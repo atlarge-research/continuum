@@ -1,4 +1,4 @@
-#!/bin/bash
-cp -r ../images src/
-docker buildx build --platform linux/amd64,linux/arm64 -t redplanet00/kubeedge-applications:image_classification_publisher --push .
-rm -r src/images
+#!/usr/bin/env bash
+set -euo pipefail
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec python3 -B "${SCRIPT_DIR}/../build_image.py" publisher "$@"

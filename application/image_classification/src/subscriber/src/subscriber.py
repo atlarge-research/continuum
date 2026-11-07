@@ -12,7 +12,7 @@ import numpy as np
 import paho.mqtt.client as mqtt
 
 # pylint: disable-next=import-error
-import tflite_runtime.interpreter as tflite
+from ai_edge_litert import interpreter as tflite
 from PIL import Image
 
 MQTT_LOCAL_IP = os.environ["MQTT_LOCAL_IP"]
@@ -27,7 +27,7 @@ endpoints_connected = multiprocessing.Value("i", ENDPOINT_CONNECTED)
 images_processed = multiprocessing.Value("i", 0)
 
 
-def on_connect(client, _userdata, _flags, rc):
+def on_connect(client, _userdata, _flags, rc, _properties):
     """Execute when connecting to MQTT broker
 
     Args:
@@ -36,11 +36,12 @@ def on_connect(client, _userdata, _flags, rc):
         _flags: Connection flags
         rc (str): Result code
     """
+    rc = rc.value
     print("Connected with result code " + str(rc) + "\n", end="")
     client.subscribe(MQTT_TOPIC_SUB)
 
 
-def on_subscribe(_mqttc, _obj, _mid, _granted_qos):
+def on_subscribe(_mqttc, _obj, _mid, _granted_qos, _properties):
     """Execute when subscribing to a topic on a MQTT broker
 
     Args:
@@ -75,7 +76,7 @@ def on_message(_client, _userdata, msg):
     work_queue.put([time.time_ns(), msg.payload])
 
 
-def on_publish(_mqttc, _obj, _mid):
+def on_publish(_mqttc, _obj, _mid, _reason_code, _properties):
     """Execute when publishing / sending data
 
     Args:
@@ -98,7 +99,9 @@ def connect_remote_client(current, ip):
     """
     # Save IPs from connected endpoints
     print("[%s] Connect to remote broker on endpoint %s" % (current.name, ip))
-    remote_client = mqtt.Client()
+    remote_client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311
+    )
     remote_client.on_publish = on_publish
 
     remote_client.connect(ip, port=1883, keepalive=120)
@@ -221,7 +224,9 @@ def main():
     print("Topic: " + str(MQTT_TOPIC_SUB))
 
     with multiprocessing.Pool(CPU_THREADS, do_tflite, (work_queue,)):
-        local_client = mqtt.Client()
+        local_client = mqtt.Client(
+            callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311
+        )
         local_client.on_connect = on_connect
         local_client.on_message = on_message
         local_client.on_subscribe = on_subscribe

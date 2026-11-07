@@ -25,7 +25,7 @@ MAX_IMGS = FREQUENCY * DURATION
 RECEIVED = 0
 
 
-def on_connect(local_client, _userdata, _flags, rc):
+def on_connect(local_client, _userdata, _flags, rc, _properties):
     """Execute when connecting to MQTT broker
 
     Args:
@@ -34,11 +34,12 @@ def on_connect(local_client, _userdata, _flags, rc):
         _flags: Connection flags
         rc (str): Result code
     """
+    rc = rc.value
     print("Connected with result code " + str(rc) + "\n", end="")
     local_client.subscribe(MQTT_TOPIC_PUB)
 
 
-def on_subscribe(_mqttc, _obj, _mid, _granted_qos):
+def on_subscribe(_mqttc, _obj, _mid, _granted_qos, _properties):
     """Execute when subscribing to a topic on a MQTT broker
 
     Args:
@@ -80,7 +81,7 @@ def on_message(_client, _userdata, msg):
     RECEIVED += 1
 
 
-def on_publish(_mqttc, _obj, _mid):
+def on_publish(_mqttc, _obj, _mid, _reason_code, _properties):
     """Execute when publishing / sending data
 
     Args:
@@ -97,7 +98,9 @@ def connect():
     print("Broker ip: " + str(MQTT_LOCAL_IP))
     print("Topic: " + str(MQTT_TOPIC_PUB))
 
-    local_client = mqtt.Client()
+    local_client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311
+    )
     local_client.on_connect = on_connect
     local_client.on_message = on_message
     local_client.on_subscribe = on_subscribe
@@ -121,7 +124,9 @@ def send():
     print("Broker ip: " + str(MQTT_REMOTE_IP))
     print("Topic: " + str(MQTT_TOPIC_SUB))
 
-    remote_client = mqtt.Client()
+    remote_client = mqtt.Client(
+        callback_api_version=mqtt.CallbackAPIVersion.VERSION2, protocol=mqtt.MQTTv311
+    )
     remote_client.on_publish = on_publish
 
     remote_client.connect(MQTT_REMOTE_IP, port=1883, keepalive=120)

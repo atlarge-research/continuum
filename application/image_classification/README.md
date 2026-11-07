@@ -1,28 +1,65 @@
-# Application: Image Classification
-This application supports deployment on cloud, edge and endpoint. It consists of two parts: An image generator and an image processor.
+# Image classification
 
-- **Image generator**: This part emulates a security camera: X images are generated per second, which then need processing either locally or by offloading. The image generator always runs on the endpoint as cameras are endpoints.
-- **Image processor**: Processes generated images, using object detection. This can run in any part of the continuum.
+The publisher sends the existing 60 JPEG inputs over MQTT. The subscriber classifies them with MobileNetV1 1.0/224 and returns the original timing payload. Publisher and subscriber have private candidate build recipes below. Qualification of the combined recipe remains open.
+
+- **Image generator.** Emulates a security camera that generates a configured number of images per second. It runs on endpoints and can offload processing.
+- **Image processor.** Classifies generated images on the assigned resources.
 
 ## Folders
-- **Combined**: Docker source code for local processing on endpoints. This contains both the image generator and processor parts.
-- **Images**: The images used for the image generator part. We include these 60 images from ImageNet in our image generator Docker containers, and then loop over them when we need to "generate" an image.
-- **Model**: MobileNetV2 model from Tensorflow, used for image processing
-- **Publisher**: Docker source code for the image generator. It publishes generated images to an MQTT broker running in the cloud or edge.
-- **Subscriber**: Docker source code for the image processor. It is subscribed to an MQTT topic using its local MQTT broker (edge or cloud), receives the images, and processes them. 
+
+- **Combined.** Docker source for local processing on endpoints, including generation and processing.
+- **Images.** The 60 ImageNet JPEGs used by the generator, cycled as more images are needed.
+- **Model.** TensorFlow MobileNetV1 1.0/224 model and labels.
+- **Publisher.** Image generator that publishes to the cloud or edge MQTT broker.
+- **Subscriber.** Image processor subscribed to its local cloud or edge MQTT broker.
 
 ## How to use
-If you just want to use the application, ignore this folder, and use the following Docker containers from DockerHub:
+
+The following mutable image tags are historical references. Current pilot execution uses independently verified immutable leaf/config pins.
 
 - redplanet00/kubeedge-applications:image_classification_subscriber
 - redplanet00/kubeedge-applications:image_classification_publisher
 - redplanet00/kubeedge-applications:image_classification_combined
 
 ## Building and updating
-If you want to update the application, you are free to do so. Instructions on how to build the docker containers can be found in the `docker.sh` files present in the combined, publisher, and subscriber folders.
 
-## Misc.
-Notes in the application
+Publisher and subscriber pin a CPython 3.12 Bookworm linux/amd64 leaf in their Dockerfiles. `requirements.in` records direct dependencies. `requirements.txt` records the complete wheel closure and SHA-256 hashes. Both select Paho MQTT 2.2.0 callback API v2 and MQTT v3.1.1, retaining numeric connection logs and the original topics, framing, QoS and print protocol. Subscriber uses LiteRT 2.3.0, NumPy 2.5.4 and Pillow 13.0.0. Historical pilot image identities retain their separate receipts.
 
-- The image processing happening when offloading to the cloud or edge (subscriber) uses multiprocessing. Given a worker with 4 cores, the mean thread listens to the local MQTT broker for new data, and adds this to a queue. The 4 other worker threads pick images from this queue and process them independently (given n threads we process n images in parallel if there are enough images).
-- The data generation rate is a parameter that can be set in the framework. Given a generation rate of 2, we generate 2 images per second, and we check this by using time and sleep libraries.
+Supply an acquired exact wheelhouse and fresh output paths beneath an existing canonical parent. Preparation creates an owner-private allowlisted context, normalizes file modes and timestamps to the source commit epoch, and records every input hash plus producer Git revision and full/relevant dirty status. `consumer_git` remains null until the later experiment consumer records its revision separately. Publisher selects the existing JPEG names 1–60. Subscriber selects the exact model and labels. Each role copies its explicit file allowlist.
+
+```bash
+bash application/image_classification/src/publisher/docker.sh prepare --wheelhouse /private/wheels --output /private/publisher-inputs
+bash application/image_classification/src/subscriber/docker.sh prepare --wheelhouse /private/wheels --output /private/subscriber-inputs
+```
+
+Retain the printed `expected.json` SHA independently. Preparation and the build's fresh context check require the fixed literal pinned FROM as the first line, exactly one stage, and the supported Dockerfile syntax. Offline pip installs use hashes and binary wheels, followed by `pip check`. RUN instructions use network isolation. Acquire the pinned FROM leaf into the private builder store as needed before building. Frontend base-resolution networking remains part of independent builder qualification.
+
+Building requires a previously independently qualified, running, owner-isolated rootless BuildKit instance and pinned `buildctl`. The caller qualifies rootless isolation and daemon/storage configuration. The helper binds canonical private roots, socket UID/type/inode, authenticated Unix peer PID/UID, live PID start ticks and pinned client bytes, then executes a private client copy. Builder lifecycle, configuration and storage management remain with the qualified operator.
+
+The admission JSON has fixed fields. They include `kind` = `ContinuumQualifiedPrivateBuildkit`, `schema_version` = 1, integer `uid`, canonical absolute `root`, `root_dev`, `root_ino`, canonical `store` below root, `store_dev`, `store_ino`, canonical `socket` below root, `socket_dev`, `socket_ino`, `listener_pid`, `listener_start_ticks`, canonical `buildctl`, `buildctl_sha256`, `platform` = `linux/amd64`, and `qualified_rootless_isolation` = true. Independent builder qualification must supply the identity fields and admission SHA.
+
+```bash
+bash application/image_classification/src/publisher/docker.sh build --prepared /private/publisher-inputs --expected-sha256 EXPECTED_SHA --builder-admission /private/builder.json --builder-admission-sha256 ADMISSION_SHA --output /private/publisher-build --timeout-seconds 1800
+```
+
+Subscriber accepts the same arguments through its wrapper. The fixed frontend is `dockerfile.v0`, producing local gzip OCI, BuildKit metadata and raw stdout/stderr. Verification covers raw blobs, leaf/config/platform and ordered streamed uncompressed layer diff IDs. Attestation manifests are retained as metadata, with provenance verification still open.
+
+Limits are 128 MiB per input, 256 MiB total wheelhouse, 512 MiB OCI archive, 1 GiB total uncompressed layers, 4096 archive members and a 1–3600 second timeout. A monitored 16 MiB combined log budget terminates the exact client when exceeded. Output can overshoot between polls. Supported layer streams are gzip and plain tar.
+
+`observed.json` records exact expected/admission hashes, command, artifacts and runnable leaf/config. Failure retains its primary error, raw logs and partial outputs, exits nonzero and prints the receipt path. KeyboardInterrupt/SystemExit attempt a failed receipt and rethrow the original cancellation with a receipt locator and builder-effect uncertainty note. Receipt-publication and exact-client cleanup errors stay secondary. Recovery requires inspection of the preserved attempt and the independently managed builder before a fresh invocation.
+
+Keep allocations private and quiescent during invocation. The supported output is a local OCI archive. Publication requires separate explicit approval. Two clean builds, image-content review, Bookworm execution, real broker compatibility and distribution approval remain qualification gates.
+
+## Exact model and internal fixture provenance
+
+`model.tflite` SHA-256 is `a6e60eb9b50ca82aedbe12f1340b3bfbc57d1e771b71d2f98bfed3cd01e339f9`. It is member `./mobilenet_v1_1.0_224.tflite` of the February 2018 archive, SHA-256 `1ccb74dbd9c5f7aea879120614e91617db9534bdfaa53dfea54b7c14162e126b`. Acquire and verify both archive and member hashes before preparation. [TensorFlow model archive](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_02_22/mobilenet_v1_1.0_224.tgz)
+
+`labels.txt` SHA-256 is `0b3bf061c4308369f2bba235681459528ea80dbb97c8abd697d2d1ff07dfbc98`. It is member `mobilenet_v1_1.0_224/labels.txt` of the frozen archive, SHA-256 `366a2d53008df0d2a82b375e2020bbc57e43bbe19971370e47b7f74ea0aaab91`. Verify both archive and member hashes. [TensorFlow label archive](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_1.0_224_frozen.tgz)
+
+Binding model/label notices to image distribution remains open because the exact archives omit LICENSE/NOTICE members. Rights approval for the original 60 ImageNet JPEGs also remains open. Fixture use is internal and private. Publication and a substitute dataset each require their respective approval. The qualified CPU candidate probe establishes new-runtime finite outputs for these fixtures and mocked API/framing/source-log compatibility. Historical output equivalence and actual Bookworm/broker qualification remain open. Preserve failed fixture attempts separately from accepted evidence.
+
+## Runtime behavior
+
+The main process owns the MQTT client and queue. Paho's network loop uses a background thread to handle arrivals. A `multiprocessing.Pool` runs `CPU_THREADS` worker processes, each performing inference with LiteRT `num_threads=1`.
+
+The framework sets the generation rate. The publisher uses time and sleep calls to pace its image sends.
