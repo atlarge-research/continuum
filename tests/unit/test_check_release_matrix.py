@@ -4,6 +4,7 @@
 # pylint: disable=too-many-lines
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -303,34 +304,51 @@ When converting this seed into issues:
                     ],
                 )
 
-    def test_old_main_ref_must_exist_in_git_worktree(self):
+    def test_old_main_inventory_uses_pinned_commit(self):
+        root = Path(__file__).resolve().parents[2]
+        revision = "59c3ce0ef74777aa33941475ced4bf5f283642f3"
+        args = ["ls-tree", "-r", "--name-only", revision, "--", "configuration/tests"]
+        paths = [f"configuration/tests/qemu/{index:02}.cfg" for index in range(1, 22)]
+        output = "\n".join([*reversed(paths), "configuration/tests/README.md"])
+        result = subprocess.CompletedProcess(args, 0, output, "")
+        with mock.patch.object(subprocess, "run", return_value=result) as git_command:
+            actual = list(check_release_matrix.iter_old_main_legacy_test_configs(root))
+        self.assertEqual(actual, paths)
+        git_command.assert_called_once_with(
+            ["git", "-C", str(root), "--no-replace-objects", *args],
+            capture_output=True,
+            check=False,
+            text=True,
+        )
+
+    def test_old_main_inventory_must_be_readable_in_git_worktree(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
             self._write_repo(root, self._passing_matrix())
 
-            with mock.patch.object(
-                check_release_matrix,
-                "_is_git_work_tree",
-                return_value=True,
-            ), mock.patch.object(
-                check_release_matrix,
-                "_old_main_ref_available",
-                return_value=False,
-            ), mock.patch.object(
-                check_release_matrix,
-                "iter_old_main_legacy_test_configs",
-                return_value=[],
-            ):
-                self.assertEqual(
-                    check_release_matrix.find_matrix_issues(root),
-                    [
-                        check_release_matrix.MatrixIssue(
-                            "old-main-ref-unavailable",
-                            "local git ref origin/main is required for old-main parity "
-                            "inventory checks",
-                        )
-                    ],
-                )
+            for error in ("fatal: not a tree object", "fatal: could not read tree"):
+                def git_command(_root, args, error=error):
+                    if "--is-inside-work-tree" in args:
+                        return subprocess.CompletedProcess(args, 0, "true\n", "")
+                    if args[0] == "rev-parse":
+                        status = 128 if "not a tree object" in error else 0
+                        return subprocess.CompletedProcess(args, status, "", error)
+                    self.assertIn("ls-tree", args)
+                    return subprocess.CompletedProcess(args, 128, "", error)
+
+                with self.subTest(error=error), mock.patch.object(
+                    check_release_matrix, "_git_command", git_command
+                ):
+                    self.assertEqual(
+                        check_release_matrix.find_matrix_issues(root),
+                        [
+                            check_release_matrix.MatrixIssue(
+                                "old-main-inventory-unavailable",
+                                "could not read configuration/tests at pinned old-main commit "
+                                "59c3ce0ef74777aa33941475ced4bf5f283642f3",
+                            )
+                        ],
+                    )
 
     def test_unreferenced_parity_yaml_is_reported(self):
         with tempfile.TemporaryDirectory() as tempdir:

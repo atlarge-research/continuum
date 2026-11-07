@@ -14,7 +14,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[2]
-OLD_MAIN_REF = "origin/main"
+OLD_MAIN_COMMIT = "59c3ce0ef74777aa33941475ced4bf5f283642f3"
 MATRIX_PATH = Path("docs/release_certification_matrix.md")
 NOTES_PATH = Path("docs/release_notes_m1_draft.md")
 PARITY_BACKLOG_PATH = Path("docs/old_main_parity_issue_seed.md")
@@ -277,26 +277,23 @@ def _is_git_work_tree(root: Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
-def _old_main_ref_available(root: Path) -> bool:
-    """Return whether the local old-main ref is available for parity inventory."""
-    result = _git_command(root, ["rev-parse", "--verify", "%s^{commit}" % (OLD_MAIN_REF,)])
-    return result.returncode == 0
-
-
 def iter_old_main_legacy_test_configs(root: Path) -> Iterable[str]:
-    """Yield legacy test config paths from the local old-main git reference."""
+    """Yield legacy test config paths from the pinned old-main commit."""
     result = _git_command(
         root,
         [
+            "--no-replace-objects",
             "ls-tree",
             "-r",
             "--name-only",
-            OLD_MAIN_REF,
+            OLD_MAIN_COMMIT,
             "--",
             "configuration/tests",
         ],
     )
     if result.returncode != 0:
+        if _is_git_work_tree(root):
+            result.check_returncode()
         return
     for line in sorted(result.stdout.splitlines()):
         if line.endswith(".cfg"):
@@ -1511,19 +1508,19 @@ def find_matrix_issues(root: Path = ROOT) -> list[MatrixIssue]:
     text = _matrix_text(root)
     issues: list[MatrixIssue] = []
 
-    if _is_git_work_tree(root) and not _old_main_ref_available(root):
+    legacy_configs = set(iter_legacy_test_configs(root))
+    try:
+        legacy_configs.update(iter_old_main_legacy_test_configs(root))
+    except subprocess.CalledProcessError:
         issues.append(
             MatrixIssue(
-                "old-main-ref-unavailable",
-                "local git ref %s is required for old-main parity inventory checks"
-                % (OLD_MAIN_REF,),
+                "old-main-inventory-unavailable",
+                "could not read configuration/tests at pinned old-main commit %s"
+                % (OLD_MAIN_COMMIT,),
             )
         )
 
-    legacy_configs = sorted(
-        set(iter_legacy_test_configs(root)) | set(iter_old_main_legacy_test_configs(root))
-    )
-    for legacy_config in legacy_configs:
+    for legacy_config in sorted(legacy_configs):
         if legacy_config not in text:
             issues.append(MatrixIssue("legacy-config-missing", legacy_config))
 
