@@ -34,6 +34,29 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         self.addCleanup(self.fixture.doCleanups)
         self.experiment, self.plan = self.fixture.experiment, self.fixture.plan
 
+    def test_retained_verification_is_optional_for_old_callers_and_required_for_resume(self):
+        from modules.software import phase_execution
+        runtime = SoftwareRuntime("fixture", mock.Mock(), mock.Mock(), mock.Mock())
+        self.assertIsNone(runtime.verify_retained)
+        with self.assertRaisesRegex(ValueError, "retained"):
+            replace(runtime, verify_retained=True)
+        owner = next(iter(load_software_runtimes(self.experiment, self.plan, repo_root=ROOT)))
+        with mock.patch.object(phase_execution, "load_software_runtimes", return_value={owner: runtime}), \
+             self.assertRaisesRegex(ValueError, owner.id):
+            phase_execution.retained_runtimes(self.experiment, self.plan, repo_root=ROOT)
+        runtime.prepare.assert_not_called()
+
+    def test_cold_software_imports_have_no_process_side_effects(self):
+        import subprocess
+        import sys
+        code = ("import subprocess; from unittest.mock import patch; "
+                "p=patch.object(subprocess,'Popen',side_effect=AssertionError('unexpected effect')); "
+                "p.start(); import modules.software.endpoint_runtime.runtime; "
+                "import modules.software.kubernetes.runtime; import modules.software.phase_execution")
+        result = subprocess.run([sys.executable, "-B", "-c", code], cwd=ROOT,
+                                capture_output=True, timeout=10, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def bindings(self):
         """Load every selected software owner with pure preflight."""
         return load_software_runtimes(self.experiment, self.plan, repo_root=ROOT)

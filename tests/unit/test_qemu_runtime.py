@@ -1717,6 +1717,38 @@ class RetainedAdmissionTests(unittest.TestCase):
             self.experiment, self.capacities, repo_root=self.repo, reserved_ips=self.reserved,
         )
 
+    def test_guarded_exit_runs_after_final_checks_and_can_teardown_once(self):
+        def finish(verified, failure, teardown):
+            self.assertTrue(verified)
+            self.assertIsNone(failure)
+            self.assertNotIn("unlock", self.events)
+            teardown()
+            with self.assertRaisesRegex(RuntimeError, "once"):
+                teardown()
+        with patch.object(runtime.qemu, "scrub_unattached_seeds"):
+            with runtime.admit_retained(
+                self.experiment, self.capacities, repo_root=self.repo,
+                reserved_ips=self.reserved, on_guarded_exit=finish,
+            ):
+                self.events.append("body")
+        self.destroy.assert_called_once()
+
+    def test_guarded_exit_keeps_original_body_failure(self):
+        original = KeyboardInterrupt("body")
+        observed = []
+        def finish(verified, failure, _teardown):
+            observed.append((verified, failure, self.events[-1]))
+        with self.assertRaises(KeyboardInterrupt) as caught:
+            with runtime.admit_retained(
+                self.experiment, self.capacities, repo_root=self.repo,
+                reserved_ips=self.reserved, on_guarded_exit=finish,
+            ):
+                raise original
+        self.assertIs(caught.exception, original)
+        self.assertIs(observed[0][1], original)
+        self.assertFalse(observed[0][0])
+        self.destroy.assert_not_called()
+
     def test_replays_receipts_and_checks_exact_domains_under_guard(self):
         with self.admit() as (state, deployment):
             self.assertEqual(state, self.state)

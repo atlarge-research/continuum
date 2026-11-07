@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,10 @@ from input.configuration.descriptor_discovery import ModuleKind
 from tests.unit import test_owned_plan
 from tests.unit import test_ordinary_workload
 from modules.runtime_dispatch import load_benchmark_runtime
+from tests.unit.test_scoped_software import flannel_fixture as _flannel_fixture
+from infrastructure.pinned_image_registry import PreparedImageBatch, StagedImage
+from infrastructure.registry_forwarding import RegistryForwards
+from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,501 @@ class SuccessfulBenchmark:
 
 
 class PilotExecutionTests(unittest.TestCase):
+    def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
+                               cli=False, produce_entries=False):
+        """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
+        import base64
+        import pwd
+        import shutil
+        from input.configuration.resolved_lock import _intent
+        from input.configuration.resolve_experiment import resolve_experiment
+        from modules.infrastructure.qemu import phase_attempt
+        from tests.unit.test_scoped_software import pod, node
+        if ordinary:
+            self.ordinary_endpoint("example.org/finite@sha256:" + "4" * 64)
+        settings = json.loads(prepare_lock(self.experiment).serialized)["payload"]["settings"]
+        document, environment, software = _intent(settings)
+        inputs = self.root / "inputs"
+        inputs.mkdir()
+        software.update(kind="ContinuumSoftware", schema_version=1)
+        profile = inputs / "software.yaml"
+        profile.write_text(yaml.safe_dump(software))
+        environment.update(kind="ContinuumEnvironment", schema_version=1)
+        environment["provider"]["config"]["delete_on_exit"] = False
+        prior_env = inputs / "prior-environment.yaml"
+        prior_env.write_text(yaml.safe_dump(environment))
+        document.update(kind="ContinuumExperiment", schema_version=1,
+                        use={"environment": str(prior_env), "software": str(profile)})
+        benchmark = document.pop("benchmark")
+        document["run"].update(targets=["infrastructure", "software"], prepare_for_resume=False)
+        prior_source = inputs / "prior.yaml"
+        prior_source.write_text(yaml.safe_dump(document))
+        prior = resolve_experiment(prior_source)
+        prepared = prepare_lock(prior)
+        document["benchmark"] = benchmark
+        document["run"]["targets"] = ["benchmark"]
+        environment["provider"]["config"]["delete_on_exit"] = delete
+        current_env = inputs / "environment.yaml"
+        current_env.write_text(yaml.safe_dump(environment))
+        document["use"]["environment"] = str(current_env)
+        source = inputs / "benchmark.yaml"
+        source.write_text(yaml.safe_dump(document))
+        current = resolve_experiment(source)
+        capacities = (HostCapacity("local", tuple(range(64))),)
+        owner = pwd.getpwuid(os.geteuid()).pw_name
+        launch = qemu_runtime._plan_guests(current, capacities, Path(__file__).resolve().parents[2], owner)
+        domains = tuple(qemu_runtime.qemu._bound_domain(launch.config, launch.owner,
+                        str(UUID(int=index)), guest.name)
+                        for index, guest in enumerate(launch.guests, 1))
+        deployment = qemu_runtime._deployment(launch, domains)
+        root = self.base / ".continuum"
+        root.mkdir(mode=0o700)
+        directory = self.evidence / UUID(int=100).hex
+        directory.mkdir(mode=0o700)
+        state = pilot_execution.record_infrastructure(prior, prepared, deployment.owners,
+            deployment.allocations, str(UUID(int=100)), deployment.bindings,
+            pilot_execution.datetime.now(pilot_execution.timezone.utc))
+        attempt = None
+        if producer == "fresh":
+            write_state(prior, prepared, deployment.owners, deployment.allocations, state)
+        if producer == "retained":
+            infra = replace(prior, run=replace(prior.run, targets=("infrastructure",),
+                                              prepare_for_resume=True))
+            infra_lock = prepare_lock(infra)
+            write_private_receipt(root / "experiment_lock.json", infra_lock.serialized, "lock")
+            write_state(infra, infra_lock, deployment.owners, deployment.allocations, state)
+            prior = replace(prior, run=replace(prior.run, targets=("software",),
+                                               required_prior_phase="infrastructure"))
+            prepared = prepare_lock(prior)
+            attempt = phase_attempt.begin_attempt(prior, prepared, state, directory)
+        state = pilot_execution.advance_state(state, prior, prepared, deployment.owners,
+            deployment.allocations, "software", pilot_execution.datetime.now(pilot_execution.timezone.utc))
+        write_state(prior, prepared, deployment.owners, deployment.allocations, state)
+        write_private_receipt(root / "experiment_lock.json", prepared.serialized, "lock")
+        write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+        completion = pilot_execution.PhaseLegCompletion(str(UUID(int=100)), directory,
+            "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(), "software",
+            "intentionally-retained", "verified", None, (), ())
+        leg = {**pilot_execution._leg_receipt(completion), "kind": "ContinuumPhaseLeg"}
+        if producer == "fresh":
+            raw = (root / "state.json").read_bytes()
+            write_private_receipt(directory / "deployment_state.json", raw, "snapshot")
+            leg.update(requested_targets=["infrastructure", "software"],
+                       deployment_teardown={"requested": False, "status": "not_requested"},
+                       deployment_state={"path": "deployment_state.json", "size": len(raw),
+                                         "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()})
+            filename = "phase_leg.json"
+        else:
+            phase_attempt.complete_attempt(attempt, prepared, state)
+            leg.update(kind="ContinuumRetainedLeg", same_source_revision="operator-precondition")
+            filename = "retained_leg.json"
+        write_private_receipt(directory / filename, canonical_json(leg) + b"\n", "leg")
+        deployment.ssh_key.parent.mkdir(mode=0o700)
+        write_private_receipt(deployment.ssh_key, b"fixture; never executed", "key")
+        pins = b"".join((guest.ip + " ssh-ed25519 " + base64.b64encode(
+            b"\0\0\0\x0bssh-ed25519\0\0\0 " + bytes([index]) * 32).decode() + "\n").encode()
+            for index, guest in enumerate(deployment.bindings, 1))
+        write_private_receipt(deployment.known_hosts, pins, "pins")
+        self.raw["reserved_ips"] = sorted(guest.ip for guest in deployment.bindings)
+        if ordinary:
+            self.raw.pop("flannel_manifest", None)
+        self.write_admission()
+        if fail == "missing evidence":
+            (directory / filename).unlink()
+        if fail == "existing attempt":
+            write_private_receipt(root / "benchmark_attempt.json", b"{}\n", "fixture marker")
+        if fail == "duplicate evidence":
+            copied = self.evidence / UUID(int=300).hex
+            shutil.copytree(directory, copied)
+            duplicate = json.loads((copied / filename).read_bytes())
+            duplicate["run_id"] = str(UUID(int=300))
+            write_private_receipt(copied / filename, canonical_json(duplicate) + b"\n", "copy")
+        original_state = (root / "state.json").read_bytes()
+        events = []
+        running_benchmark = True
+        @contextmanager
+        def guard():
+            events.append("guard")
+            yield
+            events.append("unguard")
+        @contextmanager
+        def resource(name, value):
+            events.append(name)
+            yield value
+            events.append("close " + name)
+            if fail == name + " cleanup":
+                raise RuntimeError(name + " cleanup")
+        def metadata(declarations, _transport, *, mode):
+            declarations = tuple(declarations)
+            return PreparedImageBatch(declarations, mode, {
+                (item.source_ref, item.platform, item.expected_config_digest): ImageIdentity(
+                    LeafManifest(item.source_manifest_digest,
+                        BlobDescriptor(item.expected_config_digest, 1, "config"), ()), item.platform)
+                for item in declarations})
+        def stage(batch, registry, *_args, **_kwargs):
+            events.append("stage")
+            return tuple(StagedImage(item.local_name,
+                f"{registry.guest_authority}/{item.local_name.partition(':')[0]}@{item.source_manifest_digest}",
+                batch.sources[(item.source_ref, item.platform, item.expected_config_digest)],
+                ((item.owner, item.role),)) for item in batch.declarations)
+        def forwards(registry, declarations, staged, targets, **_kwargs):
+            self.assertEqual(set(targets), {vm for item in declarations for vm in item.target_vm_ids})
+            return resource("forwards", RegistryForwards(registry, tuple(targets.values()),
+                             tuple(Mock(spec=["assert_live"]) for _ in targets)))
+        software_phase, = (p for p in prepare_lock(current).plan.phases if p.phase == "software")
+        images = {i.role: (f"127.0.0.1:5000/{i.local_name}",
+                  f"127.0.0.1:5000/{i.local_name.partition(':')[0]}@{i.source_manifest_digest}",
+                  i.expected_config_digest) for i in software_phase.images}
+        clouds = [g for g in deployment.bindings if g.name.startswith("cloud")]
+        def pods():
+            result = []
+            from modules.software.kubernetes.runtime_assets import KUBE_IMAGE_SLOTS, FLANNEL_CONTAINERS
+            for index, guest in enumerate(clouds):
+                name = guest.name.replace("_", "")
+                for role in ("kube-proxy", "coredns", *(slot[0] for slot in KUBE_IMAGE_SLOTS if slot[3] and index == 0)):
+                    result.append(pod(name, "kube-system", role + "-" + name,
+                                      {"containers": {role: role}}, images))
+                result.append(pod(name, "kube-flannel", "kube-flannel-ds-" + name,
+                                  FLANNEL_CONTAINERS, images, immutable=True))
+            return result
+        def query(context, guest, args, **_kwargs):
+            events.append("query")
+            self.assertFalse((root / "benchmark_attempt.json").exists())
+            self.assertNotIn("pull", args)
+            if args[0] == "kubectl":
+                self.assertIn(f"--kubeconfig=/home/{clouds[0].name}/.kube/config", args)
+            if args[:3] == ("sudo", "-n", "crictl"):
+                self.assertIn("--runtime-endpoint=unix:///run/containerd/containerd.sock", args)
+                self.assertIn("--image-endpoint=unix:///run/containerd/containerd.sock", args)
+            if fail == "software identity":
+                raise ValueError("software identity")
+            if args[0] == "systemctl":
+                value = "active" if args[1] == "is-active" else "enabled"
+                if fail == "service":
+                    value = "inactive"
+            elif args[0] == "dpkg-query":
+                value = "1.6.9-1"
+            elif args[0] == "/usr/bin/python3":
+                value = json.dumps({"ID": "fixture-daemon", "OSType": "linux",
+                                    "Architecture": "x86_64", "Name": guest.name.replace("_", "")})
+            elif "view" in args:
+                value = "https://" + ("192.0.2.99" if fail == "config" else clouds[0].ip) + ":6443"
+            elif "version" in args:
+                value = json.dumps({key: {"gitVersion": "v1.27.1" if fail == "version" else "v1.27.0"}
+                                    for key in ("clientVersion", "serverVersion")})
+            elif "nodes" in args:
+                rows = [node(g.name.replace("_", ""), g.ip) for g in clouds]
+                for row in rows:
+                    row["status"]["nodeInfo"] = {"kubeletVersion": "v1.27.0"}
+                value = json.dumps({"items": rows})
+            elif "inspecti" in args:
+                image = next(i for i in images.values() if args[-1] in i[:2])
+                value = json.dumps({"status": {"id": "wrong" if fail == "image" else image[2],
+                                                "repoDigests": [image[1]]}})
+            elif "crictl" in args and "info" in args:
+                value = json.dumps({"config": {"sandboxImage": images["pause"][1], "registry": {
+                    "mirrors": {"127.0.0.1:5000": {"endpoint": ["http://127.0.0.1:5000"]}}}}})
+            elif "crictl" in args:
+                value = json.dumps({"items": [{"id": f"{index+1:064x}", "metadata": p["metadata"], "state": "SANDBOX_READY"}
+                    for index, p in enumerate(pods()) if p["spec"]["nodeName"] == guest.name.replace("_", "")]})
+            elif "ctr" in args:
+                value = json.dumps({"Image": images["pause"][1]})
+            else:
+                value = json.dumps({"items": pods()})
+            path = context.evidence_root / f"query-{len(list(context.evidence_root.iterdir()))}.json"
+            write_private_receipt(path, canonical_json({"synthetic_argv": list(args), "stdout": value}), "query")
+            if fail == "lock drift":
+                write_private_receipt(root / "experiment_lock.json", b"{}\n", "drift fixture")
+            return value.splitlines()
+        def virsh(_config, _owner, *args):
+            if args[0] == "list":
+                return [d.uuid for d in domains]
+            d = next(d for d in domains if d.uuid == args[-1])
+            return [f'<domain><name>{d.name}</name><uuid>{d.uuid}</uuid><devices>'
+                f'<disk type="file" device="disk"><source file="{d.disks[0]}"/><target dev="vda"/></disk>'
+                f'<disk type="file" device="disk"><source file="{d.disks[1]}"/><target dev="vdb"/></disk></devices></domain>']
+        def attest(*_args):
+            if running_benchmark:
+                self.assertTrue((root / "benchmark_attempt.json").exists())
+            events.append("sshd")
+            return {}
+        def execute(exp, plan, _dep, _runner, staged, _forwards, invocation):
+            events.append("benchmark")
+            self.assertIs(exp, plan_experiment[0])
+            if fail == "benchmark":
+                self.expected_primary = KeyboardInterrupt("benchmark")
+                raise self.expected_primary
+            artifact = invocation / "fixture.stdout"
+            artifact.write_bytes(b"synthetic functional evidence, not a physical result")
+            image = staged[0]
+            declaration, = (d for d in plan.image_declarations if (d.owner, d.role) == image.bindings[0])
+            guest = next(g for g in deployment.bindings if g.vm_id == declaration.target_vm_ids[0])
+            evidence = BenchmarkExecution(exp.benchmark.descriptor.name, {}, ("fixture.stdout",),
+                {"fixture.stdout": "fixture.stdout"}, ({"role": declaration.role, "vm_id": guest.vm_id,
+                 "source_ref": declaration.source_ref, "staged_ref": image.immutable_ref,
+                 "manifest_digest": image.identity.manifest_digest, "config_digest": image.identity.config_digest,
+                 "observed_image_id": image.identity.config_digest},), ({"role": declaration.role,
+                 "vm_id": guest.vm_id, "guest_name": guest.name, "runtime_node": guest.name.replace("_", "")},),
+                {"planned": 1, "completed": 1}, {"elapsed": 1.0}, "succeeded", None, "succeeded", None)
+            if fail == "missing data":
+                from modules.benchmarks.execution import BenchmarkFailure
+                raise BenchmarkFailure(replace(evidence, status="missing_required_data"))
+            if fail == "returned failure":
+                return replace(evidence, status="missing_required_data")
+            return evidence
+        module = __import__("importlib").import_module(f"modules.benchmarks.{current.benchmark.descriptor.name}.runtime")
+        plan_experiment = []
+        original_load = load_benchmark_runtime
+        def load(prepared, **kwargs):
+            plan_experiment.append(prepared.experiment)
+            return original_load(prepared, **kwargs)
+        def identity(*_args, **_kwargs):
+            events.append("identity")
+            if fail == "identity" and events.count("identity") > 1:
+                raise RuntimeError("final identity")
+        def destroy(*_args):
+            events.append("destroy")
+            if fail == "teardown":
+                raise RuntimeError("owned teardown")
+        actual_write_state = pilot_execution.write_state
+        def publish(*args):
+            result = actual_write_state(*args)
+            if fail == "state sync" and args[-1].phase_completed == "benchmark":
+                raise ReceiptDurabilityError("state replaced; sync uncertain")
+            return result
+        self.continuation = (events, root, original_state, directory)
+        with ExitStack() as stack:
+            for target, effect in {
+                "modules.runtime_dispatch.load_benchmark_runtime": load,
+                "modules.pilot_execution.RegctlTransport": lambda _path: resource("regctl", object()),
+                "modules.pilot_execution.preflight_pinned_images": metadata,
+                "modules.pilot_execution.preflight_owned_registry": Mock(),
+                "modules.pilot_execution._read_flannel": lambda _path: _flannel_fixture(),
+                "modules.pilot_execution.owned_registry": lambda *_args: resource("registry", self.registry),
+                "modules.pilot_execution.stage_pinned_images": stage,
+                "modules.pilot_execution.registry_forwards": forwards,
+                "modules.software.phase_execution.retained_query": query,
+                "modules.infrastructure.qemu.runtime.admit_hosts": Mock(return_value=capacities),
+                "modules.infrastructure.qemu.runtime._inspect_workspace_root": Mock(),
+                "modules.infrastructure.qemu.runtime.account_guard": guard,
+                "infrastructure.qemu.qemu._system_virsh": virsh,
+                "modules.infrastructure.qemu.runtime._verify_guest_ssh": identity,
+                "infrastructure.qemu.qemu.destroy_bound_domains": destroy,
+                "infrastructure.qemu.qemu.scrub_unattached_seeds": Mock(),
+                "subprocess.Popen": Mock(side_effect=AssertionError("no real process sink")),
+                "modules.infrastructure.qemu.sshd_admission.attest_sshd": attest,
+                "modules.pilot_execution.write_state": publish,
+            }.items():
+                stack.enter_context(patch(target, effect))
+            from modules.software.kubernetes import runtime_assets
+            stack.enter_context(patch.object(runtime_assets, "render_flannel",
+                                             return_value="offline pinned-source fixture"))
+            if produce_entries:
+                # Produce the predecessor through normal entries and real state/receipt writers.
+                # Only QEMU effects and the already tested SOFTWARE installation are inert sinks.
+                running_benchmark = False
+                shutil.rmtree(directory)
+                shutil.rmtree(root)
+                prior_document = yaml.safe_load(prior_source.read_bytes())
+                if producer == "retained":
+                    prior_document["run"].update(targets=["infrastructure"], prepare_for_resume=True)
+                producer_source = inputs / "actual-producer.yaml"
+                producer_source.write_text(yaml.safe_dump(prior_document))
+                producer_experiment = resolve_experiment(producer_source)
+                producer_launch = qemu_runtime.plan(
+                    producer_experiment, capacities, repo_root=Path(__file__).resolve().parents[2],
+                    username=owner,
+                    base_recipes=pilot_execution._base_recipes(producer_experiment,
+                        prepare_lock(producer_experiment), load_admission(self.path),
+                        repo_root=Path(__file__).resolve().parents[2]),
+                )
+
+                @contextmanager
+                def inert_deploy(*_args, **_kwargs):
+                    root.mkdir(mode=0o700)
+                    deployment.ssh_key.parent.mkdir(mode=0o700)
+                    write_private_receipt(deployment.ssh_key, b"fixture; never executed", "key")
+                    write_private_receipt(deployment.known_hosts, pins, "pins")
+                    yield deployment
+
+                self.raw["reserved_ips"] = sorted(producer_launch.addresses)
+                self.write_admission()
+                with patch.object(qemu_runtime, "prepare", return_value=producer_launch), \
+                        patch.object(qemu_runtime, "deploy", side_effect=inert_deploy), \
+                        patch.object(pilot_execution, "execute_software", Mock()):
+                    predecessor = run_pilot(producer_source, self.path,
+                        repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
+                    self.assertEqual(predecessor.phase_completed,
+                                     "infrastructure" if producer == "retained" else "software")
+                    self.raw["reserved_ips"] = sorted(g.ip for g in deployment.bindings)
+                    self.write_admission()
+                    if producer == "retained":
+                        prior_document["run"].update(targets=["software"], prepare_for_resume=False)
+                        consumer_source = inputs / "actual-software.yaml"
+                        consumer_source.write_text(yaml.safe_dump(prior_document))
+                        predecessor = run_pilot(consumer_source, self.path,
+                            repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
+                        self.assertEqual(predecessor.phase_completed, "software")
+                directory = predecessor.directory
+                original_state = (root / "state.json").read_bytes()
+                events.clear()
+                running_benchmark = True
+            if cli:
+                import continuum
+                stack.enter_context(patch("modules.pilot_execution._run_retained_benchmark",
+                    wraps=pilot_execution._run_retained_benchmark))
+                # The real CLI uses the installed run callback; only its workload transport is replaced.
+                from modules.runtime_dispatch import BenchmarkRuntime
+                def installed(prepared, **kwargs):
+                    runtime = load(prepared, **kwargs)
+                    return BenchmarkRuntime(runtime.procedure_id, runtime.preflight, execute,
+                                            runtime.finalize_result)
+                stack.enter_context(patch("modules.runtime_dispatch.load_benchmark_runtime", installed))
+                stack.enter_context(patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": str(self.path)}))
+                result = continuum.cli([str(source)])
+            else:
+                result = run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                    attest_sshd=attest, run_benchmark=execute, finalize_result=module.finalize_result,
+                    benchmark_success_type=BenchmarkExecution)
+        self.continuation = (events, root, original_state, directory)
+        self.assertEqual(len(plan_experiment), 1)
+        return result
+
+    def test_retained_benchmark_normal_entry_both_procedures_producers_and_delete(self):
+        from modules.benchmarks.result_bundle import load_result_bundle
+        for ordinary in (False, True):
+            for producer in ("fresh", "retained"):
+                if ordinary and producer == "retained":
+                    continue  # The historical software consumer supports only the stock tuple.
+                for delete in (False, True):
+                    with self.subTest(ordinary=ordinary, producer=producer, delete=delete):
+                        case = PilotExecutionTests()
+                        case.setUp()
+                        self.addCleanup(case.doCleanups)
+                        result = case.benchmark_continuation(ordinary=ordinary, producer=producer,
+                                                             delete=delete)
+                        receipt = load_result_bundle(result.parent)
+                        self.assertTrue(receipt["acceptance"]["passed"])
+                        self.assertEqual(receipt["deployment_teardown"]["requested"], delete)
+                        events, root, _old, _dir = case.continuation
+                        self.assertTrue((root / "benchmark_attempt_completed.json").exists())
+                        self.assertEqual(events.count("destroy"), int(delete))
+                        self.assertLess(events.index("close regctl"), events.index("identity", events.index("benchmark")))
+
+    def test_retained_benchmark_consumes_actual_normal_producer_entries(self):
+        from modules.benchmarks.result_bundle import load_result_bundle
+        for producer in ("fresh", "retained"):
+            with self.subTest(producer=producer):
+                case = PilotExecutionTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                result = case.benchmark_continuation(producer=producer, produce_entries=True)
+                self.assertTrue(load_result_bundle(result.parent)["acceptance"]["passed"])
+
+    def test_retained_benchmark_bundle_survives_predecessor_and_source_removal(self):
+        import shutil
+        from modules.benchmarks.result_bundle import load_result_bundle
+        case = PilotExecutionTests()
+        case.setUp()
+        try:
+            result = case.benchmark_continuation(ordinary=True, delete=False)
+            moved = self.root / "moved-retained-result"
+            shutil.move(result.parent, moved)
+        finally:
+            case.doCleanups()
+        receipt = load_result_bundle(moved)
+        self.assertTrue(receipt["acceptance"]["passed"])
+        role = "retained.retained.software_leg.json"
+        predecessor = moved / receipt["artifacts"][role]["path"]
+        predecessor.write_bytes(b"substituted predecessor")
+        with self.assertRaises(ValueError):
+            load_result_bundle(moved)
+
+    def test_retained_benchmark_pre_attempt_rejections_preserve_guests_and_state(self):
+        for failure in ("missing evidence", "existing attempt", "software identity", "config", "image",
+                        "lock drift", "version", "service",
+                        "duplicate evidence"):
+            with self.subTest(failure=failure):
+                case = PilotExecutionTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                with self.assertRaises(ValueError):
+                    case.benchmark_continuation(producer="retained", fail=failure)
+                events, root, state, _directory = case.continuation
+                self.assertEqual((root / "state.json").read_bytes(), state)
+                self.assertNotIn("destroy", events)
+                self.assertNotIn("sshd", events)
+                self.assertNotIn("stage", events)
+                if failure != "existing attempt":
+                    self.assertFalse((root / "benchmark_attempt.json").exists())
+
+    def test_retained_benchmark_failures_cleanup_once_and_never_complete(self):
+        from modules.benchmarks.result_bundle import load_result_bundle
+        for delete in (False, True):
+            for failure in ("benchmark", "missing data", "returned failure", "registry cleanup", "regctl cleanup",
+                            "identity", "teardown", "state sync"):
+                if failure == "teardown" and not delete:
+                    continue
+                with self.subTest(delete=delete, failure=failure):
+                    case = PilotExecutionTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    with self.assertRaises(BaseException) as caught:
+                        case.benchmark_continuation(ordinary=True, delete=delete, fail=failure)
+                    if failure == "benchmark":
+                        self.assertIs(caught.exception, case.expected_primary)
+                    events, root, _old, _directory = case.continuation
+                    self.assertEqual(events.count("destroy"), int(delete))
+                    self.assertFalse((root / "benchmark_attempt_completed.json").exists())
+                    self.assertTrue((root / "benchmark_attempt.json").exists())
+                    path, = case.evidence.glob("*/result.json")
+                    receipt = load_result_bundle(path.parent)
+                    self.assertFalse(receipt["acceptance"]["passed"])
+                    self.assertEqual(receipt["deployment_teardown"]["requested"], delete)
+
+    def test_retained_final_evidence_errors_preserve_primary_and_block_publication(self):
+        for operation in ("mkdir", "inventory"):
+            for failure in (None, "benchmark", "registry cleanup"):
+                with self.subTest(operation=operation, failure=failure):
+                    case = PilotExecutionTests()
+                    case.setUp()
+                    self.addCleanup(case.doCleanups)
+                    evidence_error = OSError("retained final evidence failure")
+                    original_mkdir = Path.mkdir
+
+                    def mkdir(path, *args, **kwargs):
+                        if path.name == "retained" and kwargs == {
+                            "mode": 0o700, "exist_ok": True,
+                        }:
+                            raise evidence_error
+                        return original_mkdir(path, *args, **kwargs)
+
+                    with ExitStack() as patches:
+                        if operation == "mkdir":
+                            patches.enter_context(patch.object(Path, "mkdir", mkdir))
+                        else:
+                            patches.enter_context(patch.object(
+                                pilot_execution, "_retained_artifacts", side_effect=evidence_error,
+                            ))
+                        with self.assertRaises(BaseException) as caught:
+                            case.benchmark_continuation(ordinary=True, fail=failure)
+                    if failure == "benchmark":
+                        self.assertIs(caught.exception, case.expected_primary)
+                    elif failure == "registry cleanup":
+                        self.assertIsInstance(caught.exception, pilot_execution.PilotCleanupFailure)
+                        resource, error = caught.exception.failures[0]
+                        self.assertEqual(resource, "registry")
+                        self.assertEqual(str(error), "registry cleanup")
+                    else:
+                        self.assertIs(caught.exception, evidence_error)
+                    if failure is not None:
+                        self.assertIs(caught.exception.__cause__, evidence_error)
+                        self.assertTrue(any("evidence finalization" in note for note in
+                                            caught.exception.__notes__))
+                    self.assertEqual(list(case.evidence.glob("*/result.json")), [])
+                    events, _root, _state, _directory = case.continuation
+                    self.assertEqual(events.count("destroy"), 1)
+
     def fresh_case(self, *, software=False, delete=True):
         """Resolve actual positional YAML without a benchmark or legacy configuration."""
         from input.configuration.resolve_experiment import resolve_experiment
@@ -347,8 +847,6 @@ class PilotExecutionTests(unittest.TestCase):
         experiments = (
             replace(self.experiment, benchmark=None,
                     run=replace(self.experiment.run, targets=('infrastructure',))),
-            replace(self.experiment, run=replace(self.experiment.run, targets=('benchmark',),
-                                                required_prior_phase='software')),
             replace(self.experiment, run=replace(self.experiment.run,
                 targets=('software', 'benchmark'), required_prior_phase='infrastructure')),
         )

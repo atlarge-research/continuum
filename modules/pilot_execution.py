@@ -15,7 +15,7 @@ import re
 import stat
 import sys
 import tempfile
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
 from infrastructure.machine import Machine
@@ -35,20 +35,24 @@ from infrastructure.qemu.qemu import BaseRecipe, validate_base_recipe_variables
 from infrastructure.registry_forwarding import registry_forwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import Phase
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import prepare_lock, load_lock
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
 from modules.infrastructure.qemu import python_bootstrap
-from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt
+from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt, _private_bytes
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
     record_infrastructure,
     write_state,
 )
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
-from modules.software.phase_execution import execute_software
-from modules.runtime_dispatch import load_software_runtimes, software_action_groups
+from modules.software.phase_execution import (
+    execute_software, retained_runtimes, verify_retained_software,
+)
+from modules.runtime_dispatch import (
+    load_software_runtimes, software_action_groups, RetainedSoftwareEvidence,
+)
 
 _ADMISSION_LIMIT = 64 * 1024
 _PHASES = ("infrastructure", "software", "benchmark")
@@ -102,6 +106,9 @@ class PilotCompletion:
     primary_failure: BaseException | None
     cleanup_failures: tuple[tuple[str, BaseException], ...]
     uncertain_resources: tuple[str, ...]
+    delete_requested: bool = True
+    deployment_teardown: str | None = None
+    retained_artifacts: tuple[tuple[str, str], ...] = ()
 
     @property
     def teardown_failure(self) -> BaseException | None:
@@ -541,6 +548,12 @@ def run_pilot(
         raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    if experiment.run.targets == ("benchmark",):
+        return _run_retained_benchmark(
+            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            run_benchmark=run_benchmark, finalize_result=finalize_result,
+            benchmark_success_type=benchmark_success_type,
+        )
     if (experiment.run.targets == ("software",)
         or (experiment.run.targets == ("infrastructure",) and experiment.run.prepare_for_resume)):
         return _run_retained_experiment(
@@ -1041,3 +1054,299 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
         raise RetainedLegFailure(result) from result.primary_failure
     return result
+
+
+def _retained_document(path):
+    """Read exact canonical framework receipt bytes with the existing private reader."""
+    raw = _private_bytes(path)
+    value = json.loads(raw, object_pairs_hook=_strict_pairs)
+    if not isinstance(value, dict) or canonical_json(value) + b"\n" != raw:
+        raise ValueError(f"Expected a canonical retained receipt: {path}")
+    return raw, value
+
+
+def _admit_prior_software(experiment, prepared, state, admission, directory, images):
+    """Bind one successful prior leg, never a latest result or historical retry grant."""
+    root = admission.base_path / ".continuum"
+    if any(os.path.lexists(root / name) for name in
+           ("benchmark_attempt.json", "benchmark_attempt_completed.json")):
+        raise ValueError("existing benchmark attempt requires separate recovery or reuse authority")
+    lock, _document = _retained_document(root / "experiment_lock.json")
+    state_raw, state_doc = _retained_document(root / "state.json")
+    if (state_doc["phase_completed"] != "software"
+        or state_doc["deployment_id"] != state.deployment_id
+        or state_doc["resume_fingerprint"] != prepared.resume_fingerprint):
+        raise ValueError("retained software predecessor changed")
+    prior, _plan = load_lock(root / "experiment_lock.json")
+    prior_prepared = prepare_lock(prior)
+    if (prior_prepared.serialized != lock or prior.run.targets[-1:] != ("software",)
+        or prior.provider.config["delete_on_exit"] is not False
+        or prior_prepared.resume_fingerprint != prepared.resume_fingerprint):
+        raise ValueError("retained lock does not describe compatible retained software")
+    sha = lambda raw: "sha256:" + hashlib.sha256(raw).hexdigest()
+    candidates = []
+    entries = tuple(path for path in admission.evidence_root.iterdir()
+                    if re.fullmatch(r"[0-9a-f]{32}", path.name))
+    if len(entries) > 1024:
+        raise ValueError("retained software evidence candidate bound exceeded")
+    for source in entries:
+        info = source.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != admission.uid
+            or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError("unsafe retained software evidence directory")
+        path = source / "experiment_lock.json"
+        if not path.exists() or _private_bytes(path) != lock:
+            continue
+        for filename in ("retained_leg.json", "phase_leg.json"):
+            path = source / filename
+            if not os.path.lexists(path):
+                continue
+            raw, receipt = _retained_document(path)
+            expected = {
+                "schema_version": 1, "run_id": str(UUID(hex=source.name)),
+                "lock_sha256": sha(lock), "phase_completed": "software",
+                "guests": "intentionally-retained", "temporary_resource_cleanup": "verified",
+                "primary_failure_type": None, "cleanup_failures": [], "uncertain_resources": [],
+            }
+            if (not is_int(receipt.get("schema_version"))
+                or any(receipt.get(key) != value for key, value in expected.items())):
+                continue
+            copies = {"software_leg.json": raw}
+            if filename == "phase_leg.json":
+                if (set(receipt) != set(expected) | {
+                        "kind", "requested_targets", "deployment_teardown", "deployment_state"}
+                    or receipt["kind"] != "ContinuumPhaseLeg"
+                    or receipt["requested_targets"] != ["infrastructure", "software"]
+                    or receipt["deployment_teardown"] != {"requested": False, "status": "not_requested"}
+                    or receipt["deployment_teardown"]["requested"] is not False
+                    or receipt["run_id"] != state.deployment_id
+                    or any(os.path.lexists(root / name) for name in
+                           ("phase_attempt.json", "phase_attempt_completed.json"))):
+                    raise ValueError("fresh software predecessor evidence differs")
+                snapshot = _private_bytes(source / "deployment_state.json")
+                if (snapshot != state_raw or receipt["deployment_state"] != {
+                    "path": "deployment_state.json", "size": len(snapshot), "sha256": sha(snapshot),
+                }):
+                    raise ValueError("fresh software predecessor snapshot differs")
+                copies["software_state.json"] = snapshot
+            else:
+                _retained_plan(prior, prior_prepared, admission)
+                if (set(receipt) != set(expected) | {"kind", "same_source_revision"}
+                    or receipt["kind"] != "ContinuumRetainedLeg"
+                    or receipt["same_source_revision"] != "operator-precondition"):
+                    raise ValueError("software predecessor leg receipt differs")
+                started_raw, started = _retained_document(root / "phase_attempt.json")
+                completed_raw, completed = _retained_document(root / "phase_attempt_completed.json")
+                previous_lock = _private_bytes(source / "predecessor_lock.json")
+                previous_state = _private_bytes(source / "predecessor_state.json")
+                expected_started = {
+                    "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
+                    "deployment_id": state.deployment_id, "phase": "software",
+                    "resume_fingerprint": prepared.resume_fingerprint,
+                    "predecessor_lock_sha256": sha(previous_lock),
+                    "predecessor_state_sha256": sha(previous_state),
+                    "intended_lock_sha256": sha(lock), "same_source_revision": "operator-precondition",
+                }
+                expected_completed = {
+                    "kind": "ContinuumPhaseAttemptCompletion", "schema_version": 1,
+                    "status": "completed", "started_sha256": sha(started_raw),
+                    "deployment_id": state.deployment_id, "phase": "software",
+                    "resume_fingerprint": prepared.resume_fingerprint,
+                    "lock_sha256": sha(lock), "state_sha256": sha(state_raw),
+                }
+                if (set(started) != set(expected_started) | {"attempt_id"}
+                    or str(UUID(started["attempt_id"])) != started["attempt_id"]
+                    or not is_int(started["schema_version"])
+                    or any(started.get(key) != value for key, value in expected_started.items())
+                    or not is_int(completed.get("schema_version"))
+                    or completed != expected_completed):
+                    raise ValueError("software predecessor attempt is incomplete or mismatched")
+                copies.update(software_attempt=started_raw, software_attempt_completed=completed_raw,
+                              software_predecessor_lock=previous_lock,
+                              software_predecessor_state=previous_state)
+            candidates.append((source, raw, copies))
+    if len(candidates) != 1:
+        raise ValueError("requires one exact successful retained software evidence directory")
+    source, raw, copies = candidates[0]
+    output = directory / "retained"
+    output.mkdir(mode=0o700)
+    for name, contents in copies.items():
+        write_private_receipt(output / (name if name.endswith(".json") else name + ".json"),
+                              contents, "retained software predecessor")
+    if (lock != _private_bytes(root / "experiment_lock.json")
+        or state_raw != _private_bytes(root / "state.json")):
+        raise ValueError("software predecessor changed while preserving evidence")
+    return RetainedSoftwareEvidence(prior_prepared, state, source, sha(raw), images,
+                                    f"127.0.0.1:{admission.registry_port}")
+
+
+def _retained_artifacts(directory):
+    paths = [directory / name for name in ("predecessor_lock.json", "predecessor_state.json")]
+    paths.extend(directory.glob("python-vm-*.json"))
+    for name in ("retained", "software"):
+        paths.extend(path for path in (directory / name).rglob("*") if path.is_file())
+    return tuple(("retained." + path.relative_to(directory).as_posix().replace("/", "."),
+                  path.relative_to(directory).as_posix()) for path in sorted(paths) if path.is_file())
+
+
+def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+                            run_benchmark=None, finalize_result=None, benchmark_success_type=None):
+    """Execute one software-to-benchmark continuation with independent guarded cleanup."""
+    from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
+    from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
+
+    runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
+    runtimes = retained_runtimes(experiment, prepared.plan, repo_root=repo_root)
+    if run_benchmark is None:
+        run_benchmark, finalize_result = runtime.run_benchmark, runtime.finalize_result
+        benchmark_success_type = BenchmarkExecution
+    if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
+        raise ValueError("pilot requires a concrete benchmark success result type")
+    admission = load_admission(admission_path, retained=True)
+    qemu_runtime._validate_local_scope(experiment)
+    if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase != "software"
+        or Path(experiment.provider.config["base_path"]) != admission.base_path
+        or prepared.experiment is not experiment or prepared.plan.targets != ("benchmark",)):
+        raise ValueError("benchmark continuation requires exact retained software")
+    bundle = python_bootstrap.prepare_bundle(admission.guest_python_bundle, admission.guest_python_manifest)
+    flannel = _software_flannel(experiment, admission)
+    progress, run_id, directory = _Progress(), uuid4(), None
+    delete = experiment.provider.config["delete_on_exit"]
+    teardown_status = "not_started" if delete else "not_requested"
+    attempt, completed_state = None, None
+
+    def guarded_exit(verified, failure, teardown):
+        nonlocal teardown_status
+        if failure is not None and progress.primary is None:
+            progress.primary = failure
+        if not verified:
+            progress.uncertain_resources.append("retained-identity")
+        if attempt is None:
+            return
+        if delete:
+            try:
+                teardown()
+                teardown_status = "succeeded"
+            except BaseException as exc:
+                teardown_status = "failed"
+                progress.cleanup_failures.append(("qemu", exc))
+        if (verified and progress.primary is None and not progress.cleanup_failures
+            and not progress.uncertain_resources and completed_state is not None):
+            try:
+                path = complete_attempt(attempt, prepared, completed_state)
+                write_private_receipt(directory / "retained/benchmark_attempt_completed.json",
+                                      _private_bytes(path), "benchmark attempt snapshot")
+            except BaseException as exc:
+                progress.primary = exc
+
+    with ExitStack() as resources:
+        try:
+            transport = _enter_owned(resources, RegctlTransport(admission.regctl), "regctl", progress)
+            software, = (phase for phase in prepared.plan.phases if phase.phase == "software")
+            benchmark, = (phase for phase in prepared.plan.phases if phase.phase == "benchmark")
+            software_images = preflight_pinned_images(software.images, transport,
+                                                      mode=experiment.run.registry_refresh)
+            batch = preflight_pinned_images(benchmark.images, transport,
+                                            mode=experiment.run.registry_refresh)
+            require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
+            preflight_owned_registry(admission.registry_port)
+            directory = admission.evidence_root / run_id.hex
+            directory.mkdir(mode=0o700)
+            validate_registry_invocation(directory, run_id.hex, admission.registry_port)
+            write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _validate_host(admission)
+            capacities = qemu_runtime.admit_hosts({}, (Machine("local", True),))
+            with qemu_runtime.admit_retained(
+                experiment, capacities, repo_root=repo_root, reserved_ips=admission.reserved_ips,
+                on_guarded_exit=guarded_exit,
+            ) as (state, deployment):
+                progress.deployment_entered, progress.phase = True, state.phase_completed
+                try:
+                    prior = _admit_prior_software(experiment, prepared, state, admission,
+                                                  directory, software_images)
+                    _workload_python(bundle, deployment, directory, progress, verify_only=True)
+                    config = {"base": str(repo_root), "username": deployment.owners[0].login,
+                              "infrastructure": {"base_path": str(admission.base_path)},
+                              "ssh_pinned_host_keys": True,
+                              "ssh_known_hosts_file": str(deployment.known_hosts)}
+                    runner = AnsibleRunner(config, (Machine("local", True),))
+                    verify_retained_software(
+                        experiment, prepared.plan, deployment.bindings, runner,
+                        ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
+                        invocation_dir=directory, prior_evidence=prior, runtimes=runtimes,
+                        flannel_source=flannel,
+                    )
+                    prior_lock_path = admission.base_path / ".continuum/experiment_lock.json"
+                    if _private_bytes(prior_lock_path) != prior.prior.serialized:
+                        raise ValueError("software predecessor lock changed during verification")
+                    attempt = begin_attempt(experiment, prepared, state, directory)
+                    write_private_receipt(directory / "retained/benchmark_attempt.json",
+                                          attempt.serialized, "benchmark attempt snapshot")
+                    ids = tuple(sorted({i for image in benchmark.images for i in image.target_vm_ids}))
+                    targets = {guest.vm_id: guest for guest in deployment.bindings if guest.vm_id in ids}
+                    proofs = attest_sshd(deployment, ids)
+                    registry = _enter_owned(resources, owned_registry(directory, run_id.hex,
+                                            admission.registry_port), "registry", progress)
+                    staged = stage_pinned_images(batch, registry, transport,
+                                max_declared_blob_bytes=admission.max_declared_blob_bytes)
+                    forwards = _enter_owned(resources, registry_forwards(
+                        registry, benchmark.images, staged, targets, ssh_key=deployment.ssh_key,
+                        known_hosts=deployment.known_hosts, ssh_admissions=proofs,
+                    ), "forwards", progress)
+                    result = run_benchmark(experiment, prepared.plan, deployment, runner,
+                                           staged, forwards, directory)
+                    if type(result) is not benchmark_success_type:
+                        raise ValueError("benchmark did not return the admitted success result type")
+                    progress.benchmark = result
+                    if result.status != "succeeded" or result.cleanup != "succeeded":
+                        raise ValueError("benchmark did not complete with verified workload cleanup")
+                    completed_state = advance_state(state, experiment, prepared, deployment.owners,
+                        deployment.allocations, "benchmark", datetime.now(timezone.utc))
+                    write_state(experiment, prepared, deployment.owners, deployment.allocations,
+                                completed_state)
+                    progress.phase = completed_state.phase_completed
+                    write_private_receipt(admission.base_path / ".continuum/experiment_lock.json",
+                                          prepared.serialized, "lock")
+                except BaseException as exc:
+                    progress.primary = exc
+                finally:
+                    resources.close()
+                _raise_retained_failure(progress)
+        except BaseException as exc:
+            if progress.primary is None:
+                progress.primary = exc
+    if directory is None:
+        _raise_retained_failure(progress)
+        raise RuntimeError("benchmark continuation did not allocate evidence")
+    cleanup = "failed" if progress.cleanup_failures else "unverified" if (
+        progress.uncertain_resources or not progress.deployment_entered
+    ) else "verified"
+    failure = progress.primary
+    if failure is None and progress.cleanup_failures:
+        failure = progress.cleanup_failures[0][1] if len(progress.cleanup_failures) == 1 else (
+            PilotCleanupFailure(tuple(progress.cleanup_failures))
+        )
+    try:
+        transaction = directory / "retained"
+        transaction.mkdir(mode=0o700, exist_ok=True)
+        write_private_receipt(transaction / "transaction.json", canonical_json({
+            "delete_requested": delete, "deployment_teardown": teardown_status,
+            "attempt_armed": attempt is not None, "phase_completed": progress.phase,
+            "primary_failure_type": type(progress.primary).__name__ if progress.primary else None,
+            "cleanup_failures": [{"resource": name, "failure_type": type(exc).__name__}
+                                 for name, exc in progress.cleanup_failures],
+            "uncertain_resources": progress.uncertain_resources,
+        }) + b"\n", "retained benchmark transaction")
+        record = PilotCompletion(str(run_id), directory,
+            "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(), progress.phase,
+            progress.benchmark, cleanup, progress.primary, tuple(progress.cleanup_failures),
+            tuple(progress.uncertain_resources), delete, teardown_status, _retained_artifacts(directory))
+        path = finalize_result(record)
+    except BaseException as exc:
+        if failure is not None:
+            failure.add_note(f"Retained benchmark evidence finalization failed: {exc!r}")
+            raise failure from exc
+        raise
+    if failure is not None:
+        raise failure
+    return path

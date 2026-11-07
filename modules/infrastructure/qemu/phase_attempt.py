@@ -1,4 +1,4 @@
-"""Single-use software attempt receipts, published only under the runtime UID guard.
+"""Single-use phase attempt receipts, published only under the runtime UID guard.
 
 These receipts are historical evidence, never live admission or retry authority.
 The started marker remains immutable, including when completion syncing fails.
@@ -70,16 +70,20 @@ def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
     """
     if prepared.experiment is not experiment:
         raise ValueError("attempt requires this experiment's prepared lock")
+    phase = {("software",): "software", ("benchmark",): "benchmark"}.get(
+        experiment.run.targets,
+    )
+    predecessor = {"software": "infrastructure", "benchmark": "software"}.get(phase)
     if (
-        experiment.run.targets != ("software",)
-        or experiment.run.required_prior_phase != "infrastructure"
-        or state.phase_completed != "infrastructure"
+        phase is None or experiment.run.required_prior_phase != predecessor
+        or state.phase_completed != predecessor
         or state.resume_fingerprint != prepared.resume_fingerprint
     ):
-        raise ValueError("attempt requires an exact infrastructure to software transition")
+        raise ValueError("attempt requires an exact infrastructure/software next-phase transition")
     root = Path(experiment.provider.config["base_path"]) / ".continuum"
-    path = root / "phase_attempt.json"
-    if os.path.lexists(path) or os.path.lexists(root / "phase_attempt_completed.json"):
+    stem = "phase_attempt" if phase == "software" else "benchmark_attempt"
+    path = root / (stem + ".json")
+    if os.path.lexists(path) or os.path.lexists(root / (stem + "_completed.json")):
         raise ValueError("existing phase attempt requires separate recovery or reuse authority")
     lock = _private_bytes(root / "experiment_lock.json")
     state_raw = _private_bytes(root / "state.json")
@@ -94,13 +98,13 @@ def begin_attempt(experiment, prepared, state, directory: Path) -> PhaseAttempt:
     raw = canonical_json({
         "kind": "ContinuumPhaseAttempt", "schema_version": 1, "status": "started",
         "attempt_id": str(uuid4()), "deployment_id": state.deployment_id,
-        "phase": "software", "resume_fingerprint": prepared.resume_fingerprint,
+        "phase": phase, "resume_fingerprint": prepared.resume_fingerprint,
         "predecessor_lock_sha256": _sha(lock), "predecessor_state_sha256": _sha(state_raw),
         "intended_lock_sha256": _sha(prepared.serialized),
         "same_source_revision": "operator-precondition",
     }) + b"\n"
     write_private_receipt(path, raw, "started phase attempt")
-    return PhaseAttempt(path, raw, state.deployment_id, "software",
+    return PhaseAttempt(path, raw, state.deployment_id, phase,
                         prepared.resume_fingerprint, state, prepared)
 
 
@@ -112,13 +116,14 @@ def complete_attempt(attempt: PhaseAttempt, prepared, state) -> Path:
     """
     if (
         prepared is not attempt.prepared
-        or state.phase_completed != "software" or state.deployment_id != attempt.deployment_id
+        or attempt.phase not in {"software", "benchmark"}
+        or state.phase_completed != attempt.phase or state.deployment_id != attempt.deployment_id
         or state.resume_fingerprint != attempt.resume_fingerprint
         or prepared.resume_fingerprint != attempt.resume_fingerprint
         or state.guests != attempt.predecessor.guests
         or state.created_at < attempt.predecessor.created_at
     ):
-        raise ValueError("attempt completion requires the matching successful software state")
+        raise ValueError("attempt completion requires the matching successful software/benchmark state")
     root = attempt.path.parent
     if _private_bytes(attempt.path) != attempt.serialized:
         raise ValueError("started phase attempt changed")
@@ -126,7 +131,8 @@ def complete_attempt(attempt: PhaseAttempt, prepared, state) -> Path:
     state_raw = _private_bytes(root / "state.json")
     if lock != prepared.serialized or state_raw != _state_bytes(state):
         raise ValueError("attempt completion lock or state changed")
-    path = root / "phase_attempt_completed.json"
+    path = root / ("phase_attempt_completed.json" if attempt.phase == "software"
+                   else "benchmark_attempt_completed.json")
     if os.path.lexists(path):
         raise ValueError("phase attempt already has a completion receipt")
     write_private_receipt(path, canonical_json({

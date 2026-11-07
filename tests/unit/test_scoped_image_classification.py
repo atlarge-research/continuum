@@ -55,6 +55,44 @@ def _publisher_logs():
 class WorkloadEvidenceTests(unittest.TestCase):
     """Exercise the exact metrics and ownership checks used during execution."""
 
+    def test_retained_forwarding_covers_consumers_and_full_software_superset(self):
+        from tests.unit.test_scoped_software import ScopedSoftwareTests
+        fixture = ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        experiment = replace(fixture.experiment, run=replace(
+            fixture.experiment.run, targets=("benchmark",), required_prior_phase="software",
+        ))
+        plan = prepare_lock(experiment).plan
+        deployment = SimpleNamespace(bindings=fixture.guests)
+        consumers = tuple(g for g in fixture.guests if g.vm_id != 1)
+        forwards = replace(fixture.forwards, guests=consumers)
+        staged = tuple(image for image in fixture.staged
+                       if any(owner.startswith("benchmark.stage:") for owner, _role in image.bindings))
+        scope = runtime._scope(experiment, plan, deployment, staged, forwards)
+        self.assertEqual(scope.controller, fixture.guests[0])
+        with self.assertRaises(ValueError):
+            runtime._scope(experiment, plan, deployment, staged, fixture.forwards)
+        runtime._scope(fixture.experiment, fixture.plan, deployment, fixture.staged, fixture.forwards)
+        with self.assertRaisesRegex(ValueError, "guest identities"):
+            runtime._scope(experiment, plan, SimpleNamespace(bindings=consumers),
+                           fixture.staged, forwards)
+
+    def test_forwarding_rejects_missing_wrong_duplicate_or_foreign_guests(self):
+        from tests.unit.test_scoped_software import ScopedSoftwareTests
+        fixture = ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        deployment = SimpleNamespace(bindings=fixture.guests)
+        variants = (fixture.guests[:-1],
+                    (*fixture.guests[:-1], replace(fixture.guests[-1], ip="192.0.2.99")),
+                    (*fixture.guests, fixture.guests[-1]),
+                    (*fixture.guests, replace(fixture.guests[-1], vm_id=99)))
+        for guests in variants:
+            with self.subTest(ids=[g.vm_id for g in guests]), self.assertRaises(ValueError):
+                runtime._scope(fixture.experiment, fixture.plan, deployment, fixture.staged,
+                               replace(fixture.forwards, guests=guests))
+
     def test_shared_extraction_preserves_capture_patch_seam_and_result_type(self):
         """Classification callers keep the same callable and public typed evidence."""
         # pylint: disable=protected-access

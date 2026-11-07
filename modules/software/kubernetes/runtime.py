@@ -14,7 +14,9 @@ from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, check_cri_image, check_kubeadm_aliases, check_pause_container,
     check_system_pods, prepare_kubernetes_assets, ready_sandbox_ids,
+    retained_kubernetes_assets,
 )
+from modules.software.phase_execution import retained_query
 from resource_manager.kubernetes.kubernetes import wait_for_scoped_cluster
 
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
@@ -136,7 +138,13 @@ def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30):
     return output
 
 
-def _readiness(runner, controller, names, ssh_key, known_hosts):
+def _readiness(runner, controller, names, ssh_key, known_hosts, *, query=None):
+    if query is not None:
+        wait_for_scoped_cluster(
+            lambda: (query(controller, ("kubectl", "--request-timeout=10s", "get",
+                                        "nodes", "-o", "json")), []), names, attempts=1,
+        )
+        return
     command = _guest_command(
         controller, ssh_key, known_hosts,
         ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"),
@@ -182,9 +190,9 @@ def _check_guest_images(query, targets, assets, *, pull=False):
             check_cri_image(actual, image.immutable_ref, image.config_digest)
 
 
-def _check_installed_pods(query, controller, names, targets, assets):
+def _check_installed_pods(query, controller, names, targets, assets, *, attempts=5):
     controller_name = controller.name.replace("_", "")
-    for attempt in range(5):
+    for attempt in range(attempts):
         try:
             pods = _json(query, controller, (
                 "kubectl", "--request-timeout=10s", "get", "pods", "-A", "-o", "json",
@@ -200,7 +208,7 @@ def _check_installed_pods(query, controller, names, targets, assets):
                     check_pause_container(actual, assets.image("pause").immutable_ref)
             return
         except ValueError:
-            if attempt == 4:
+            if attempt + 1 == attempts:
                 raise
             time.sleep(5)
 
@@ -235,4 +243,45 @@ def prepare(context):
     return PreparedSoftware(tuple(inventory for _action in context.actions), after_action)
 
 
-RUNTIME = SoftwareRuntime("kubernetes", preflight, base_recipe, prepare)
+def verify_retained(context, prior_evidence):
+    """Check existing stock services/images without fresh kubeadm or image pulls."""
+    assets = retained_kubernetes_assets(
+        context.selection, context.targets, context.images, prior_evidence.images,
+        prior_evidence.registry_authority, context.flannel_source,
+    )
+    _inventory_unused, controller, names = _inventory(context, assets, "")
+    kubeconfig = f"/home/{guest_login_name(controller.name)}/.kube/config"
+    endpoint = "unix:///run/containerd/containerd.sock"
+    deadline = time.monotonic() + 180
+
+    def query(guest, arguments, *, timeout=30):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("retained Kubernetes verification deadline exhausted")
+        if arguments[0] == "kubectl":
+            arguments = ("kubectl", f"--kubeconfig={kubeconfig}", *arguments[1:])
+        elif arguments[:3] == ("sudo", "-n", "crictl"):
+            arguments = (*arguments[:3], f"--runtime-endpoint={endpoint}",
+                         f"--image-endpoint={endpoint}", *arguments[3:])
+        elif arguments[:3] == ("sudo", "-n", "ctr"):
+            arguments = (*arguments[:3], "--address=/run/containerd/containerd.sock",
+                         *arguments[3:])
+        return retained_query(context, guest, arguments, timeout=min(timeout, remaining))
+
+    server = query(controller, ("kubectl", "config", "view", "--minify", "-o",
+                                "jsonpath={.clusters[0].cluster.server}"))
+    if server != [f"https://{controller.ip}:6443"]:
+        raise ValueError("retained Kubernetes configuration targets a different controller")
+    version = _json(query, controller, ("kubectl", "--request-timeout=10s", "version", "-o", "json"))
+    expected = context.selection.config["kube_version"]
+    if any(version[key]["gitVersion"] != expected for key in ("clientVersion", "serverVersion")):
+        raise ValueError("retained Kubernetes configured version differs")
+    _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts, query=query)
+    nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"))
+    if any(row["status"]["nodeInfo"]["kubeletVersion"] != expected for row in nodes["items"]):
+        raise ValueError("retained Kubernetes kubelet version differs")
+    _check_guest_images(query, context.targets, assets)
+    _check_installed_pods(query, controller, names, context.targets, assets, attempts=1)
+
+
+RUNTIME = SoftwareRuntime("kubernetes", preflight, base_recipe, prepare, verify_retained)

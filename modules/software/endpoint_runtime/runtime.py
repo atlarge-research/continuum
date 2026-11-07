@@ -1,11 +1,13 @@
 """Own the existing endpoint Docker/Mosquitto software recipe and exact inventory."""
 
 from ipaddress import IPv4Address
+import json
 import re
 
 from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.qemu.qemu import BaseRecipe
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
+from modules.software.phase_execution import retained_query
 
 
 _PLAYBOOK = "playbooks/resource_manager/endpoint_install.yml"
@@ -58,4 +60,39 @@ def prepare(context):
     return PreparedSoftware((inventory,), after_action)
 
 
-RUNTIME = SoftwareRuntime("endpoint_runtime", preflight, base_recipe, prepare)
+_DOCKER_INFO = r'''
+import json,os,subprocess,tempfile
+with tempfile.TemporaryDirectory(prefix="continuum-docker-check-") as private:
+    os.chmod(private,0o700)
+    result=subprocess.run(["/usr/bin/docker","--host=unix:///var/run/docker.sock",
+        "--config",private,"info","--format","{{json .}}"],
+        env={"PATH":"/usr/bin:/bin","HOME":private,"DOCKER_CONFIG":private},
+        timeout=15,check=False)
+    raise SystemExit(result.returncode)
+'''
+
+
+def verify_retained(context, _prior_evidence):
+    """Check the endpoint's installed service contract without repairing it."""
+    for resource, guest in context.targets:
+        if resource.tier != "endpoint":
+            raise ValueError("retained endpoint verification requires assigned endpoints")
+        for service in ("docker", "mosquitto"):
+            for verb, expected in (("is-active", "active"), ("is-enabled", "enabled")):
+                if retained_query(context, guest, ("systemctl", verb, service), timeout=10) != [expected]:
+                    raise ValueError(f"VM {guest.vm_id}: retained {service} service differs")
+        version = retained_query(context, guest, (
+            "dpkg-query", "--show", "--showformat=${Version}", "mosquitto",
+        ), timeout=10)
+        if version != ["1.6.9-1"]:
+            raise ValueError(f"VM {guest.vm_id}: retained Mosquitto package differs")
+        info = json.loads("\n".join(retained_query(
+            context, guest, ("/usr/bin/python3", "-I", "-B", "-c", _DOCKER_INFO), timeout=20,
+        )))
+        if (not isinstance(info.get("ID"), str) or not info["ID"]
+            or info.get("OSType") != "linux" or info.get("Architecture") not in {"x86_64", "amd64"}
+            or info.get("Name") != guest.name.replace("_", "")):
+            raise ValueError(f"VM {guest.vm_id}: retained Docker daemon identity differs")
+
+
+RUNTIME = SoftwareRuntime("endpoint_runtime", preflight, base_recipe, prepare, verify_retained)

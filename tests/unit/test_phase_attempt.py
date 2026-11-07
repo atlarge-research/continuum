@@ -28,6 +28,32 @@ class PhaseAttemptTests(unittest.TestCase):
             self.experiment, self.prepared, self.state, self.directory,
         )
 
+    def test_benchmark_uses_separate_single_use_markers(self):
+        software_attempt = self.begin()
+        software = self.publish_software()
+        phase_attempt.complete_attempt(software_attempt, self.prepared, software)
+        old_started = software_attempt.path.read_bytes()
+        old_completed = (software_attempt.path.parent / "phase_attempt_completed.json").read_bytes()
+        experiment = replace(self.experiment, run=replace(
+            self.experiment.run, targets=("benchmark",), required_prior_phase="software",
+        ))
+        prepared = prepare_lock(experiment)
+        directory = self.directory / "benchmark"
+        directory.mkdir()
+        attempt = phase_attempt.begin_attempt(experiment, prepared, software, directory)
+        self.assertEqual(attempt.path.name, "benchmark_attempt.json")
+        benchmark = advance_state(software, experiment, prepared, self.owners,
+                                  self.allocations, "benchmark", software.created_at)
+        write_state(experiment, prepared, self.owners, self.allocations, benchmark)
+        self.lock_path.write_bytes(prepared.serialized)
+        completed = phase_attempt.complete_attempt(attempt, prepared, benchmark)
+        self.assertEqual(completed.name, "benchmark_attempt_completed.json")
+        self.assertEqual(software_attempt.path.read_bytes(), old_started)
+        self.assertEqual((software_attempt.path.parent / "phase_attempt_completed.json").read_bytes(),
+                         old_completed)
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            phase_attempt.begin_attempt(experiment, prepared, software, directory)
+
     def test_preserves_exact_predecessors_and_blocks_replay(self):
         lock = self.lock_path.read_bytes()
         state = (self.base / ".continuum/state.json").read_bytes()

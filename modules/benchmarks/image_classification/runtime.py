@@ -153,9 +153,25 @@ def _scope(experiment, plan, deployment, staged, forwards):
         raise ValueError("Expected unique admitted benchmark guest addresses")
     phase, = (phase for phase in plan.phases if phase.phase == "benchmark")
     forwarded = {guest.vm_id: guest for guest in forwards.guests}
-    if any(forwarded.get(vm_id) != guests[vm_id] for vm_id in
-           (controller_id, worker_id, *endpoint_ids)):
-        raise ValueError("Verified forwards do not cover the exact admitted benchmark guests")
+    consumers = {vm_id for declaration in declarations.values()
+                 for vm_id in declaration.target_vm_ids}
+    staged_targets = {
+        vm_id for image in staged for declaration in plan.image_declarations
+        if (declaration.owner, declaration.role) in image.bindings
+        and image.local_name == declaration.local_name
+        and image.identity.manifest_digest == declaration.source_digest
+        and image.identity.config_digest == declaration.expected_config_digest
+        and image.identity.platform == declaration.platform
+        and image.immutable_ref == (
+            f"{forwards.registry.guest_authority}/{declaration.local_name.partition(':')[0]}"
+            f"@{declaration.source_digest}"
+        )
+        for vm_id in declaration.target_vm_ids
+    }
+    if (len(forwarded) != len(forwards.guests)
+        or any(guests.get(vm_id) != guest for vm_id, guest in forwarded.items())
+        or not consumers <= set(forwarded) <= staged_targets):
+        raise ValueError("Verified forwards do not cover the exact admitted benchmark consumers")
     refs = {image.local_name: image.immutable_ref for image in staged}
     images = {}
     for role, declaration in declarations.items():

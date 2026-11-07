@@ -4,8 +4,10 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -15,11 +17,11 @@ import yaml
 from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
 from infrastructure.machine import Machine
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage, PreparedImageBatch
 from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu import python_bootstrap
-from modules.software.phase_execution import execute_software
+from modules.software.phase_execution import execute_software, retained_query
 from modules.software.kubernetes.runtime_assets import (
     FLANNEL_CONTAINERS,
     FLANNEL_PINS,
@@ -29,6 +31,7 @@ from modules.software.kubernetes.runtime_assets import (
     check_kubeadm_aliases,
     check_pause_container,
     render_flannel,
+    retained_kubernetes_assets,
 )
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
@@ -473,6 +476,129 @@ class ScopedReadinessTests(unittest.TestCase):
         ):
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 check_scoped_nodes({"items": rows}, expected)
+
+
+class RetainedQueryTests(unittest.TestCase):
+    def setUp(self):
+        fixture = ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.guest = fixture.guests[0]
+        self.context = SimpleNamespace(
+            targets=((fixture.experiment.infrastructure.resources[0], self.guest),),
+            known_hosts=fixture.known_hosts, ssh_key=fixture.key, evidence_root=fixture.root,
+        )
+        self.popen = subprocess.Popen
+
+    def query(self, program, *, timeout=2):
+        captured = []
+
+        def local_child(argv, **kwargs):
+            captured.append(argv)
+            self.assertEqual(kwargs["env"], {})
+            return self.popen([sys.executable, "-I", "-B", "-c", program], **kwargs)
+
+        with patch("modules.software.phase_execution.subprocess.Popen", side_effect=local_child):
+            result = retained_query(self.context, self.guest, ("fixed-read", "a b"), timeout=timeout)
+        self.assertEqual(captured[0][0], "/usr/bin/ssh")
+        self.assertEqual(captured[0][-1], "fixed-read 'a b'")
+        self.assertIn("StrictHostKeyChecking=yes", captured[0])
+        return result
+
+    def receipt(self):
+        return json.loads((self.context.evidence_root / "query-0.json").read_bytes())
+
+    def test_exact_scope_and_success_capture(self):
+        with patch("modules.software.phase_execution.subprocess.Popen") as popen:
+            with self.assertRaisesRegex(ValueError, "assignment"):
+                retained_query(self.context, replace(self.guest, ip="192.0.2.9"), ("fixed",))
+            popen.assert_not_called()
+        self.assertEqual(self.query("print('bounded result')"), ["bounded result"])
+        self.assertFalse(self.receipt()["partial"])
+        self.assertEqual(self.receipt()["returncode"], 0)
+
+    def test_nonzero_and_stderr_are_preserved_before_rejection(self):
+        with self.assertRaisesRegex(ValueError, "query failed"):
+            self.query("import sys; print('prefix'); print('diagnostic',file=sys.stderr); sys.exit(7)")
+        self.assertEqual(self.receipt()["returncode"], 7)
+        self.assertEqual((self.context.evidence_root / "query-0.stdout").read_bytes(), b"prefix\n")
+        self.assertEqual((self.context.evidence_root / "query-0.stderr").read_bytes(), b"diagnostic\n")
+
+    def test_cap_keeps_bounded_raw_prefix_and_owned_child_status(self):
+        with self.assertRaisesRegex(ValueError, "output exceeded"):
+            self.query("import os; os.write(1,b'x'*(3*1024*1024))")
+        self.assertTrue(self.receipt()["partial"])
+        self.assertEqual((self.context.evidence_root / "query-0.stdout").stat().st_size, 2*1024*1024)
+        self.assertIsNotNone(self.receipt()["returncode"])
+
+    def test_timeout_preserves_output_and_exact_primary_if_receipt_fails(self):
+        with self.assertRaises(TimeoutError):
+            self.query("import time; print('prefix',flush=True); time.sleep(2)", timeout=.2)
+        self.assertEqual(self.receipt()["failure"], "TimeoutError")
+        self.assertEqual((self.context.evidence_root / "query-0.stdout").read_bytes(), b"prefix\n")
+        primary = KeyboardInterrupt("exact primary")
+        with patch("modules.software.phase_execution.subprocess.Popen", side_effect=primary), \
+                patch("modules.software.phase_execution.write_private_receipt", side_effect=OSError("disk")):
+            with self.assertRaises(KeyboardInterrupt) as failure:
+                retained_query(self.context, self.guest, ("fixed",))
+        self.assertIs(failure.exception, primary)
+        self.assertIn("evidence failed", getattr(primary, "__notes__")[0])
+
+
+class RetainedOwnerInputTests(unittest.TestCase):
+    def test_metadata_assets_bind_exact_sources_targets_and_authority_without_forwards(self):
+        fixture = ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        module, = (s for s in fixture.experiment.software if s.descriptor.name == "kubernetes")
+        resources = {r.vm_id: r for r in fixture.experiment.infrastructure.resources}
+        targets = tuple((resources[g.vm_id], g) for g in fixture.guests
+                        if g.vm_id in module.assigned_vm_ids)
+        phase, = (p for p in fixture.plan.phases if p.phase == "software")
+        staged = {s.local_name: s for s in fixture.staged}
+        batch = PreparedImageBatch(phase.images, "reuse", {
+            (d.source_ref, d.platform, d.expected_config_digest): staged[d.local_name].identity
+            for d in phase.images
+        })
+        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                   hashlib.sha256(fixture.flannel_source).hexdigest()):
+            assets = retained_kubernetes_assets(module, targets, phase.images, batch,
+                                               fixture.authority, fixture.flannel_source)
+            self.assertEqual(len(assets.images), 9)
+            for image in assets.images:
+                self.assertIn(image.immutable_ref, {s.immutable_ref for s in fixture.staged})
+            for authority in ("public.example:5000", "127.0.0.1:80"):
+                with self.subTest(authority=authority), self.assertRaises(ValueError):
+                    retained_kubernetes_assets(module, targets, phase.images, batch,
+                                               authority, fixture.flannel_source)
+            with self.assertRaises(ValueError):
+                retained_kubernetes_assets(module, targets, phase.images,
+                    replace(batch, sources={}), fixture.authority, fixture.flannel_source)
+            changed = (replace(phase.images[0], target_vm_ids=(999,)), *phase.images[1:])
+            with self.assertRaises(ValueError):
+                retained_kubernetes_assets(module, targets, changed,
+                    replace(batch, declarations=changed), fixture.authority, fixture.flannel_source)
+
+    def test_endpoint_actual_program_uses_fixed_socket_and_removes_private_config(self):
+        from modules.software.endpoint_runtime.runtime import _DOCKER_INFO
+        paths = []
+
+        def fake_docker(argv, **kwargs):
+            self.assertEqual(argv[:2], ["/usr/bin/docker", "--host=unix:///var/run/docker.sock"])
+            private = Path(argv[3])
+            paths.append(private)
+            self.assertEqual(private.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(kwargs["env"], {"PATH": "/usr/bin:/bin", "HOME": str(private),
+                                            "DOCKER_CONFIG": str(private)})
+            self.assertEqual(kwargs["timeout"], 15)
+            return SimpleNamespace(returncode=0)
+
+        with patch("subprocess.run", side_effect=fake_docker):
+            with self.assertRaises(SystemExit) as completed:
+                exec(compile(_DOCKER_INFO, "<retained-endpoint-proof>", "exec"), {})
+        self.assertEqual(completed.exception.code, 0)
+        self.assertEqual(len(paths), 1)
+        self.assertFalse(paths[0].exists())
 
 
 class ScopedJoinRoleTests(unittest.TestCase):

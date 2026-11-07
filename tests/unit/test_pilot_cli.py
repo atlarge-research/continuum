@@ -15,6 +15,16 @@ from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_positional_retained_benchmark_reports_real_portable_acceptance(self):
+        for delete in (False, True):
+            with self.subTest(delete=delete):
+                fixture = coordinator_fixture.PilotExecutionTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                with patch.object(continuum.input, "start") as legacy:
+                    self.assertEqual(fixture.benchmark_continuation(
+                        ordinary=True, delete=delete, cli=True), 0)
+                legacy.assert_not_called()
     def test_positional_fresh_phase_routes_publish_real_receipts_without_benchmark(self):
         for software in (False, True):
             for delete in (False, True):

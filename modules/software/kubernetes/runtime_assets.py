@@ -8,7 +8,7 @@ import re
 
 import yaml
 
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage, PreparedImageBatch
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.image_requirements import verified_image_ref
 
@@ -131,24 +131,8 @@ def render_flannel(source: bytes, refs: dict[str, str]) -> str:
         raise ValueError(f"unexpected pinned Flannel manifest structure: {exc}") from exc
 
 
-def prepare_kubernetes_assets(
-    module, targets, declarations, staged, forwards: RegistryForwards, flannel_source,
-) -> KubernetesAssets:
-    """Bind exact live forwarded guests to the Kubernetes owner's staged image identities."""
-    if not isinstance(forwards, RegistryForwards):
-        raise ValueError("Kubernetes requires verified registry forward handles")
-    registry = forwards.registry
-    if (
-        not isinstance(registry, OwnedRegistry)
-        or registry.guest_authority != registry.loopback
-        or registry.listener_nonce is None
-    ):
-        raise ValueError("Kubernetes requires the owned forwarded loopback registry")
-    bound = {guest.vm_id: guest for guest in forwards.guests}
-    if len(bound) != len(forwards.guests) or any(
-        bound.get(guest.vm_id) != guest for _resource, guest in targets
-    ):
-        raise ValueError("Kubernetes images must be forwarded to every exact assigned guest")
+def _expected_images(module, targets, declarations):
+    """Share the module's one finite stock image table across install and verification."""
     owner = f"software.module:{module.id}"
     selected = {decl.role: decl for decl in declarations if decl.owner == owner}
     nodes = tuple(sorted(guest.vm_id for _resource, guest in targets))
@@ -169,6 +153,54 @@ def prepare_kubernetes_assets(
     })
     if set(selected) != set(expected) or len(controllers) != 1:
         raise ValueError("Kubernetes requires every planned stock and Flannel image")
+    return owner, selected, expected
+
+
+def retained_kubernetes_assets(module, targets, declarations, batch, authority, flannel_source):
+    """Bind expected installed identities from authenticated metadata, without staging authority."""
+    if (not isinstance(batch, PreparedImageBatch) or batch.declarations != tuple(declarations)
+        or re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", authority) is None
+        or not 1024 <= int(authority.rpartition(":")[2]) <= 65535):
+        raise ValueError("Kubernetes requires exact retained image metadata and authority")
+    owner, selected, expected = _expected_images(module, targets, declarations)
+    images = []
+    for role, (alias, ids, source, config) in sorted(expected.items()):
+        declaration = selected[role]
+        identity = batch.sources.get((source, "linux/amd64", config))
+        if (declaration.owner != owner or declaration.local_name != alias
+            or declaration.target_vm_ids != ids or declaration.source_ref != source
+            or declaration.platform != "linux/amd64"
+            or declaration.expected_config_digest != config or identity is None
+            or identity.manifest_digest != declaration.source_manifest_digest
+            or identity.config_digest != config or identity.platform != "linux/amd64"):
+            raise ValueError(f"unverified retained Kubernetes image binding for {role}")
+        images.append(RuntimeImage(role, f"{authority}/{alias}",
+                                   f"{authority}/{alias.partition(':')[0]}@{identity.manifest_digest}",
+                                   config, ids))
+    flannel = render_flannel(flannel_source, {image.role: image.immutable_ref for image in images
+                                             if image.role in {"flannel", "flannel-cni-plugin"}})
+    return KubernetesAssets(authority, tuple(images), flannel)
+
+
+def prepare_kubernetes_assets(
+    module, targets, declarations, staged, forwards: RegistryForwards, flannel_source,
+) -> KubernetesAssets:
+    """Bind exact live forwarded guests to the Kubernetes owner's staged image identities."""
+    if not isinstance(forwards, RegistryForwards):
+        raise ValueError("Kubernetes requires verified registry forward handles")
+    registry = forwards.registry
+    if (
+        not isinstance(registry, OwnedRegistry)
+        or registry.guest_authority != registry.loopback
+        or registry.listener_nonce is None
+    ):
+        raise ValueError("Kubernetes requires the owned forwarded loopback registry")
+    bound = {guest.vm_id: guest for guest in forwards.guests}
+    if len(bound) != len(forwards.guests) or any(
+        bound.get(guest.vm_id) != guest for _resource, guest in targets
+    ):
+        raise ValueError("Kubernetes images must be forwarded to every exact assigned guest")
+    owner, selected, expected = _expected_images(module, targets, declarations)
     staged_by_alias = {
         image.local_name: image for image in staged if isinstance(image, StagedImage)
     }

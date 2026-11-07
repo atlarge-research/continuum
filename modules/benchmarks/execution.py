@@ -120,8 +120,18 @@ def publish_completion(completion, *, procedure_id, expected_artifact_roles, mis
         outcome = {"status": "execution_failed", "detail": "Benchmark phase did not complete"}
     if mismatch is not None and outcome["detail"] != mismatch:
         outcome = {"status": "execution_failed", "detail": f"{outcome['detail']}; {mismatch}"}
+    requested = getattr(completion, "delete_requested", True)
+    explicit_teardown = getattr(completion, "deployment_teardown", None)
+    if type(requested) is not bool:
+        raise ValueError("Benchmark completion requires a boolean delete policy")
+    if explicit_teardown is not None and completion.cleanup != "verified" and primary is None:
+        outcome = {"status": "execution_failed", "detail": "Retained resource cleanup unverified"}
     teardown = completion.teardown_failure
     teardown_status = "succeeded" if completion.cleanup == "verified" and not teardown else "failed"
+    if explicit_teardown is not None:
+        teardown_status = explicit_teardown
+    elif not requested:
+        teardown_status = "not_requested"
     teardown_details = [str(teardown)] if teardown else []
     for attribute in ("cleanup_failures", "uncertain_resources"):
         items = getattr(completion, attribute, ()) or getattr(teardown, attribute, ())
@@ -132,6 +142,16 @@ def publish_completion(completion, *, procedure_id, expected_artifact_roles, mis
     lock_file = completion.directory / _ROOT_ARTIFACTS["experiment.lock"]
     lock_sha256 = completion.lock_sha256.removeprefix("sha256:")
     artifacts = dict(evidence.artifacts)
+    extra = getattr(completion, "retained_artifacts", ())
+    if (not isinstance(extra, tuple) or any(not isinstance(pair, tuple) or len(pair) != 2
+                                          for pair in extra)):
+        raise ValueError("Invalid retained benchmark artifact bindings")
+    if len({pair[0] for pair in extra}) != len(extra):
+        raise ValueError("Duplicate retained benchmark artifact role")
+    extra = dict(extra)
+    if set(extra).intersection((*_ROOT_ARTIFACTS, *evidence.expected_artifact_roles, *artifacts)):
+        raise ValueError("Retained benchmark artifact role collision")
+    artifacts.update(extra)
     if lock_file.is_file() and hashlib.sha256(lock_file.read_bytes()).hexdigest() == lock_sha256:
         artifacts.update(_ROOT_ARTIFACTS)
     result = {
@@ -140,12 +160,12 @@ def publish_completion(completion, *, procedure_id, expected_artifact_roles, mis
         "observed_images": list(evidence.images), "placements": list(evidence.placements),
         "counts": evidence.counts, "metrics": evidence.metrics, "outcome": outcome,
         "workload_cleanup": {"status": evidence.cleanup, "detail": evidence.cleanup_detail},
-        "deployment_teardown": {"requested": True, "status": teardown_status,
+        "deployment_teardown": {"requested": requested, "status": teardown_status,
                                 "detail": "; ".join(teardown_details) or None},
     }
     path = write_result_bundle(
         completion.directory, result=result,
-        expected_artifact_roles=(*_ROOT_ARTIFACTS, *evidence.expected_artifact_roles),
+        expected_artifact_roles=(*_ROOT_ARTIFACTS, *evidence.expected_artifact_roles, *extra),
         artifact_paths=artifacts,
     )
     logging.info("%s result saved to %s", label, path)

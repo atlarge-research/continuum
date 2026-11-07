@@ -556,7 +556,8 @@ def _load_retained_state(experiment, workspace, allocations):
 
 
 @contextmanager
-def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None):
+def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None,
+                   on_guarded_exit=None):
     """Hold the UID guard through retained identity verification and the caller's body.
 
     The caller must use the same source revision and establish separate authority
@@ -584,12 +585,35 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
         qemu.verify_bound_domains(launch.config, launch.owner, domains)
         _verify_guest_ssh(launch, timeout_seconds=30)
         qemu.verify_bound_domains(launch.config, launch.owner, domains)
-        yield state, _deployment(launch, domains)
-        qemu.verify_bound_domains(launch.config, launch.owner, domains)
-        _verify_guest_ssh(launch, timeout_seconds=30)
-        qemu.verify_bound_domains(launch.config, launch.owner, domains)
-        if on_verified_exit is not None:
-            on_verified_exit()
+        verified, failure, teardown_called = False, None, False
+
+        def teardown():
+            nonlocal teardown_called
+            if teardown_called:
+                raise RuntimeError("retained teardown can run only once")
+            teardown_called = True
+            qemu.destroy_bound_domains(launch.config, launch.owner, domains)
+            qemu.scrub_unattached_seeds(launch.config, launch.owner)
+
+        try:
+            yield state, _deployment(launch, domains)
+            qemu.verify_bound_domains(launch.config, launch.owner, domains)
+            _verify_guest_ssh(launch, timeout_seconds=30)
+            qemu.verify_bound_domains(launch.config, launch.owner, domains)
+            if on_verified_exit is not None:
+                on_verified_exit()
+            verified = True
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if on_guarded_exit is not None:
+                try:
+                    on_guarded_exit(verified, failure, teardown)
+                except BaseException as secondary:
+                    if failure is None:
+                        raise
+                    failure.add_note(f"Retained guarded exit failed: {secondary!r}")
 
 
 def _rollback(config, owner, baseline, bound):

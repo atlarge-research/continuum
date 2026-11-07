@@ -23,8 +23,10 @@ if TYPE_CHECKING:
     from infrastructure.ansible import AnsibleRunner
     from infrastructure.qemu.qemu import BaseRecipe
     from infrastructure.pinned_image_registry import StagedImage
+    from infrastructure.pinned_image_registry import PreparedImageBatch
     from infrastructure.registry_forwarding import RegistryForwards
     from modules.infrastructure.qemu.deployment_state import GuestBinding
+    from modules.infrastructure.qemu.deployment_state import DeploymentState
     from resource_manager.owned_plan import OwnedAction
     from modules.benchmarks.execution import BenchmarkExecution
 
@@ -90,6 +92,7 @@ class SoftwareRuntime:
     preflight: Callable[..., None]
     base_recipe: Callable[["ModuleSelection", str], "BaseRecipe"]
     prepare: Callable[[SoftwareContext], PreparedSoftware]
+    verify_retained: Callable[[SoftwareContext, RetainedSoftwareEvidence], None] | None = None
 
     def __post_init__(self):
         if not isinstance(self.module_type, str) or not re.fullmatch(
@@ -99,6 +102,20 @@ class SoftwareRuntime:
         if not all(callable(callback) for callback in
                    (self.preflight, self.base_recipe, self.prepare)):
             raise ValueError("Invalid software runtime callback")
+        if self.verify_retained is not None and not callable(self.verify_retained):
+            raise ValueError("Invalid retained software verification callback")
+
+
+@dataclass(frozen=True)
+class RetainedSoftwareEvidence:
+    """Admitted predecessor and authenticated source metadata, never staged image authority."""
+
+    prior: PreparedLock
+    state: DeploymentState
+    directory: Path
+    receipt_sha256: str
+    images: PreparedImageBatch
+    registry_authority: str
 
 
 def _load_installed_runtime(descriptor, repo_root):

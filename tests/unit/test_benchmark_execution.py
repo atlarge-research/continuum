@@ -18,6 +18,32 @@ from modules.benchmarks.result_bundle import load_result_bundle
 class SharedExecutionTests(unittest.TestCase):
     """Check shared contracts without performing SSH or Docker actions."""
 
+    def test_explicit_retention_and_artifact_roles_preserve_failure_acceptance(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            root.chmod(0o700)
+            (root / "experiment_lock.json").write_bytes(b"lock")
+            (root / "predecessor.json").write_bytes(b"safe retained provenance")
+            completion = SimpleNamespace(
+                directory=root, run_id="run", lock_sha256=hashlib.sha256(b"lock").hexdigest(),
+                phase_completed="software", benchmark=None, primary_failure=ValueError("input"),
+                teardown_failure=None, cleanup="verified", delete_requested=False,
+                deployment_teardown="not_requested",
+                retained_artifacts=(("retained.predecessor", "predecessor.json"),),
+            )
+            ordinary.finalize_result(completion)
+            receipt = load_result_bundle(root)
+            self.assertEqual(receipt["deployment_teardown"]["status"], "not_requested")
+            self.assertFalse(receipt["deployment_teardown"]["requested"])
+            self.assertIn("retained.predecessor", receipt["expected_artifact_roles"])
+            self.assertFalse(receipt["acceptance"]["passed"])
+            completion.retained_artifacts = (("experiment.lock", "predecessor.json"),)
+            with self.assertRaisesRegex(ValueError, "collision"):
+                ordinary.finalize_result(completion)
+            completion.retained_artifacts = (("retained.a", "predecessor.json"),) * 2
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                ordinary.finalize_result(completion)
+
     def test_finalizer_rejects_other_procedure_and_preserves_selected_fallback(self):
         """Common execution types do not authorize another procedure's successful evidence."""
         root = Path(tempfile.mkdtemp())
