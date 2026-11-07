@@ -1,0 +1,371 @@
+"""Stage exact platform manifests into a caller-proved local registry."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import selectors
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from types import MappingProxyType
+from typing import Iterable, Mapping
+
+from input.configuration.image_requirements import (
+    ImageDeclaration,
+    _is_registry_authority,
+    validate_image_declarations,
+)
+
+from . import oci_image_identity as oci
+
+
+REGCTL_SHA256 = "8e0e62a497fcdb8048d18aa927a139613176ba0531f412bc541044e28f9856bd"
+_MAX_METADATA = 4 * 1024 * 1024
+_READ_TIMEOUT = 30
+_COPY_TIMEOUT = 900
+_ACCEPT = ", ".join((
+    oci.OCI_MANIFEST, oci.DOCKER_MANIFEST,
+    "application/vnd.oci.image.index.v1+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+))
+
+
+@dataclass(frozen=True)
+class OwnedRegistry:
+    """A registry admitted by the caller after checking the owned, pinned daemon.
+
+    The caller proves both listeners reach that daemon and that the fixed local
+    filesystem store cannot redirect downloads or return off-loopback upload
+    Location values. This value carries that admission, without probing Docker.
+    """
+
+    loopback: str
+    guest_authority: str
+    daemon_id: str
+    local_store_without_redirects: bool
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.daemon_id, str)
+            or not re.fullmatch("[0-9a-f]{64}", self.daemon_id)
+            or self.local_store_without_redirects is not True
+        ):
+            raise ValueError("Expected proof of an owned daemon and fixed local registry storage")
+        if not isinstance(self.loopback, str) or not isinstance(self.guest_authority, str):
+            raise ValueError("Expected matched loopback and guest registry authorities")
+        if (
+            not self.loopback.startswith("127.0.0.1:")
+            or not _is_registry_authority(self.loopback)
+            or not _is_registry_authority(self.guest_authority)
+            or self.loopback.rpartition(":")[2] != self.guest_authority.rpartition(":")[2]
+        ):
+            raise ValueError("Expected matched loopback and guest registry authorities")
+
+
+@dataclass(frozen=True)
+class StagedImage:
+    """One verified artifact and its exact module bindings for this execution."""
+
+    local_name: str
+    immutable_ref: str
+    identity: oci.ImageIdentity
+    bindings: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class PreparedImageBatch:
+    """Validated declarations and source identities obtained before local lifecycle actions."""
+
+    declarations: tuple[ImageDeclaration, ...]
+    mode: str
+    sources: Mapping[tuple[str, str, str | None], oci.ImageIdentity]
+
+
+def _capture(argv, env, timeout, limit):
+    """Capture bounded bytes directly from a subprocess with a total deadline."""
+    deadline = time.monotonic() + timeout
+    output = bytearray()
+    with subprocess.Popen(
+        argv, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    ) as process, selectors.DefaultSelector() as selector:
+        try:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    raise TimeoutError
+                chunk = os.read(process.stdout.fileno(), min(65536, limit + 1 - len(output)))
+                if not chunk:
+                    break
+                output.extend(chunk)
+                if len(output) > limit:
+                    raise RuntimeError(f"{Path(argv[0]).name} output limit exceeded")
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if status:
+                raise RuntimeError(f"{Path(argv[0]).name} exited with status {status}")
+        except (TimeoutError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(f"{Path(argv[0]).name} timed out") from exc
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return bytes(output)
+
+
+def _public_authority(source):
+    first, slash, _ = source.partition("/")
+    if not slash or not _is_registry_authority(first):
+        return "docker.io"
+    if first.split(":", 1)[0] in {"127.0.0.1", "localhost"}:
+        raise ValueError("Pinned image origin must use an external TLS registry")
+    return first
+
+
+def _local_read(registry, path, *, head=False):
+    argv = [
+        "/usr/bin/curl", "--disable", "--silent", "--show-error", "--noproxy", "*",
+        "--proto", "=http", "--max-time", str(_READ_TIMEOUT),
+        "--header", f"Accept: {_ACCEPT}",
+        "--write-out", "%{http_code}",
+    ]
+    if head:
+        argv.append("--head")
+    else:
+        argv.extend(("--max-filesize", str(_MAX_METADATA)))
+    argv.append(f"http://{registry.loopback}/v2/{path}")
+    result = _capture(argv, {}, _READ_TIMEOUT + 1, _MAX_METADATA + 3)
+    body, status = result[:-3], result[-3:]
+    if status == b"404":
+        return None
+    if status != b"200":
+        raise RuntimeError(f"Owned registry read failed with HTTP status {status!r}")
+    return body
+
+
+class RegctlTransport:
+    """Use an owner-private verified regctl copy for the lifetime of a context."""
+
+    def __init__(self, binary: Path):
+        self._source_binary = Path(binary)
+        self._directory = None
+
+    def __enter__(self):
+        if self._directory is not None:
+            raise RuntimeError("Regctl transport is already open")
+        binary = self._source_binary
+        if not binary.is_absolute() or not binary.is_file():
+            raise ValueError("Expected a trusted absolute regctl binary path")
+        with binary.open("rb") as stream:
+            contents = stream.read(16_000_001)
+        if len(contents) > 16_000_000 or hashlib.sha256(contents).hexdigest() != REGCTL_SHA256:
+            raise ValueError("Unexpected regctl binary SHA-256")
+
+        directory = tempfile.TemporaryDirectory(prefix="continuum-regctl-")
+        try:
+            executable = Path(directory.name) / "regctl"
+            executable.write_bytes(contents)
+            executable.chmod(0o500)
+            config = Path(directory.name) / "config.json"
+            config.write_text('{"incDockerCred":false,"incDockerCert":false}', encoding="utf-8")
+        except OSError:
+            directory.cleanup()
+            raise
+        self._directory = directory
+        return self
+
+    def __exit__(self, _exc_type, _exc_value, _traceback):
+        self._directory.cleanup()
+        self._directory = None
+
+    def _run(self, arguments, timeout=_READ_TIMEOUT, limit=_MAX_METADATA):
+        if self._directory is None:
+            raise RuntimeError("Regctl transport is not open")
+        directory = Path(self._directory.name)
+        return _capture(
+            [str(directory / "regctl"), *arguments],
+            {"REGCTL_CONFIG": str(directory / "config.json")}, timeout, limit,
+        )
+
+    def source_manifest(self, source):
+        """Read raw manifest bytes from the TLS-verified source."""
+        return self._run([
+            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "manifest", "get", "--format", "raw-body", source,
+        ])
+
+    def source_config(self, source, digest):
+        """Read an exact source config blob by digest."""
+        return self._run([
+            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "blob", "get", "--format", "raw-body", source.partition("@")[0], digest,
+        ])
+
+    def copy(self, source, registry, alias):
+        """Copy a pinned leaf and repair missing blobs without an insecure source fallback."""
+        self._run([
+            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "--host", f"reg={registry.loopback},tls=disabled",
+            "image", "copy", "--force-recursive", source, f"{registry.loopback}/{alias}",
+        ], timeout=_COPY_TIMEOUT, limit=65536)
+
+    @staticmethod
+    def local_manifest(registry, repository, reference):
+        """Read the owned registry's exact manifest by tag or by digest."""
+        return _local_read(registry, f"{repository}/manifests/{reference}")
+
+    @staticmethod
+    def local_config(registry, repository, digest):
+        """Read the owned registry's config blob by digest."""
+        return _local_read(registry, f"{repository}/blobs/{digest}")
+
+    @staticmethod
+    def local_blob_present(registry, repository, layer):
+        """Check the requested blob exists in this repository with the declared size."""
+        headers = _local_read(registry, f"{repository}/blobs/{layer.digest}", head=True)
+        if headers is None:
+            return False
+        lengths = []
+        for line in headers.splitlines():
+            name, _, value = line.partition(b":")
+            if name.lower() == b"content-length":
+                lengths.append(value.strip())
+        return lengths == [str(layer.size).encode("ascii")]
+
+
+def _source_identity(transport, declaration):
+    source = declaration.source_ref
+    digest = declaration.source_manifest_digest
+    manifest = transport.source_manifest(source)
+    leaf = oci.verify_leaf_manifest(manifest, digest)
+    if leaf.config.size > _MAX_METADATA:
+        raise ValueError("Pinned source config exceeds the metadata limit")
+    config = transport.source_config(source, leaf.config.digest)
+    return oci.verify_leaf(
+        manifest, config, digest, declaration.platform,
+        expected_config_digest=declaration.expected_config_digest,
+    )
+
+
+def _cached_identity(transport, registry, declaration, expected_config):
+    repository, _, tag = declaration.local_name.partition(":")
+    manifest = transport.local_manifest(registry, repository, tag or "latest")
+    if manifest is None:
+        return None
+    digest = declaration.source_manifest_digest
+    try:
+        leaf = oci.verify_leaf_manifest(manifest, digest)
+    except ValueError:
+        return None
+    if leaf.config.size > _MAX_METADATA or leaf.config.digest != expected_config:
+        return None
+    if transport.local_manifest(registry, repository, digest) != manifest:
+        return None
+    config = transport.local_config(registry, repository, leaf.config.digest)
+    try:
+        identity = oci.verify_leaf(
+            manifest, config, digest, declaration.platform, expected_config_digest=expected_config,
+        )
+    except ValueError:
+        identity = None
+    return identity if identity is not None and all(
+        transport.local_blob_present(registry, repository, layer) for layer in leaf.layers
+    ) else None
+
+
+def _source_key(declaration):
+    return declaration.source_ref, declaration.platform, declaration.expected_config_digest
+
+
+def _verified_source(sources, transport, declaration):
+    key = _source_key(declaration)
+    if key not in sources:
+        sources[key] = _source_identity(transport, declaration)
+    return sources[key]
+
+
+def preflight_pinned_images(
+    declarations: Iterable[ImageDeclaration],
+    transport: RegctlTransport,
+    *,
+    mode: str,
+) -> PreparedImageBatch:
+    """Authenticate every origin read-only before any cache or provisioning action."""
+    if mode not in ("missing", "all"):
+        raise ValueError("Invalid registry refresh mode")
+    declarations = validate_image_declarations(declarations)
+    for declaration in declarations:
+        if declaration.source_digest is None or (
+            declaration.source_digest != declaration.source_manifest_digest
+        ):
+            raise ValueError("Pinned staging requires an explicit runnable platform leaf")
+
+    sources = {}
+    for declaration in declarations:
+        _verified_source(sources, transport, declaration)
+    return PreparedImageBatch(declarations, mode, MappingProxyType(sources))
+
+
+def stage_pinned_images(
+    batch: PreparedImageBatch,
+    registry: OwnedRegistry,
+    transport: RegctlTransport,
+    *,
+    max_declared_blob_bytes: int,
+) -> tuple[StagedImage, ...]:
+    """Stage a verified batch, admitting copies by declared config and layer sizes.
+
+    The byte estimate counts descriptors per destination alias before copy.
+    Actual network traffic depends on existing blobs, retries and protocol overhead.
+    """
+    if not isinstance(batch, PreparedImageBatch) or not isinstance(registry, OwnedRegistry):
+        raise ValueError("Pinned staging requires a prepared batch and proved registry binding")
+    if (
+        not isinstance(max_declared_blob_bytes, int)
+        or isinstance(max_declared_blob_bytes, bool)
+        or max_declared_blob_bytes < 0
+    ):
+        raise ValueError("Invalid pinned image declared blob budget")
+
+    aliases = {}
+    for declaration in batch.declarations:
+        aliases.setdefault(declaration.local_name, []).append(declaration)
+    ready = {}
+    to_copy = {}
+    for alias, group in sorted(aliases.items()):
+        declaration = group[0]
+        origin = batch.sources[_source_key(declaration)]
+        if batch.mode == "missing":
+            identity = _cached_identity(transport, registry, declaration, origin.config_digest)
+            if identity is not None:
+                ready[alias] = identity
+                continue
+        to_copy[alias] = origin
+
+    declared_blob_bytes = sum(
+        identity.manifest.config.size + sum(layer.size for layer in identity.layers)
+        for identity in to_copy.values()
+    )
+    if declared_blob_bytes > max_declared_blob_bytes:
+        raise ValueError(f"Pinned image declared blob budget exceeded: {declared_blob_bytes} bytes")
+
+    for alias, origin in to_copy.items():
+        declaration = aliases[alias][0]
+        transport.copy(declaration.source_ref, registry, alias)
+        identity = _cached_identity(transport, registry, declaration, origin.config_digest)
+        if identity != origin:
+            raise ValueError(f"Cannot verify staged pinned image alias {alias!r}")
+        ready[alias] = identity
+
+    return tuple(
+        StagedImage(
+            alias,
+            f"{registry.guest_authority}/{alias.partition(':')[0]}@{identity.manifest_digest}",
+            identity,
+            tuple((declaration.owner, declaration.role) for declaration in aliases[alias]),
+        )
+        for alias, identity in sorted(ready.items())
+    )

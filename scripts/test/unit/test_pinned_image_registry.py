@@ -1,0 +1,260 @@
+"""Offline tests for pinned registry staging."""
+
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from infrastructure import pinned_image_registry as registry
+from input.configuration.image_requirements import ImageDeclaration
+
+
+def _sha(blob):
+    return "sha256:" + hashlib.sha256(blob).hexdigest()
+
+
+LAYER = b"one compressed layer"
+CONFIG = json.dumps({
+    "os": "linux", "architecture": "amd64",
+    "rootfs": {"type": "layers", "diff_ids": [_sha(b"uncompressed layer")]},
+}).encode()
+MANIFEST = json.dumps({
+    "schemaVersion": 2,
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "config": {
+        "mediaType": "application/vnd.oci.image.config.v1+json",
+        "size": len(CONFIG), "digest": _sha(CONFIG),
+    },
+    "layers": [{
+        "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+        "size": len(LAYER), "digest": _sha(LAYER),
+    }],
+}, indent=2).encode()
+PIN = _sha(MANIFEST)
+SOURCE = f"docker.io/library/proof@{PIN}"
+
+
+def _declaration(role="worker", alias="proof:stable", config_digest=None):
+    return ImageDeclaration(
+        "benchmark.stage:proof", role, SOURCE, alias, (1,), "linux/amd64", config_digest,
+    )
+
+
+def _binding(loopback="127.0.0.1:5000", guest="192.0.2.1:5000"):
+    return registry.OwnedRegistry(loopback, guest, "a" * 64, local_store_without_redirects=True)
+
+
+class PinnedRegistryTests(unittest.TestCase):
+    """Exercise real verification with stubbed registry transport boundaries."""
+
+    def setUp(self):
+        self.binding = _binding()
+        self.transport = mock.Mock()
+        self.transport.source_manifest.return_value = MANIFEST
+        self.transport.source_config.return_value = CONFIG
+        self.transport.local_manifest.side_effect = self._read_local_manifest
+        self.transport.local_config.return_value = CONFIG
+        self.transport.local_blob_present.return_value = True
+        self.transport.copy.side_effect = self._copy
+        self.local = {}
+
+    def _read_local_manifest(self, _registry, repository, reference):
+        return self.local.get((repository, reference))
+
+    def _copy(self, _source, _registry, alias):
+        repository, _, tag = alias.partition(":")
+        self.local[repository, tag or "latest"] = MANIFEST
+        self.local[repository, PIN] = MANIFEST
+
+    def _stage(self, declarations, mode="missing", limit=4096):
+        batch = registry.preflight_pinned_images(declarations, self.transport, mode=mode)
+        return registry.stage_pinned_images(
+            batch, self.binding, self.transport, max_declared_blob_bytes=limit,
+        )
+
+    def test_unknown_config_is_authenticated_before_any_cache_access(self):
+        """A rejected origin leaves the destination untouched."""
+        self.transport.source_config.return_value = CONFIG + b" "
+        with self.assertRaisesRegex(ValueError, "config digest"):
+            self._stage([_declaration()])
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+
+    def test_preflight_resolves_all_unknown_origins_before_any_registry_access(self):
+        """RUN can authenticate source pins before it performs any local lifecycle action."""
+        batch = registry.preflight_pinned_images([_declaration()], self.transport, mode="missing")
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+        self.transport.source_manifest.assert_called_once_with(SOURCE)
+        registry.stage_pinned_images(
+            batch, self.binding, self.transport, max_declared_blob_bytes=4096,
+        )
+        self.transport.source_manifest.assert_called_once_with(SOURCE)
+
+    def test_verified_warm_hit_authenticates_origin_and_never_copies(self):
+        """A config constraint still requires online origin proof before cache access."""
+        self._copy(SOURCE, self.binding, "proof:stable")
+        staged = self._stage([_declaration(config_digest=_sha(CONFIG))])
+        self.assertEqual(staged[0].immutable_ref, f"192.0.2.1:5000/proof@{PIN}")
+        self.assertEqual(staged[0].identity.config_digest, _sha(CONFIG))
+        self.transport.source_manifest.assert_called_once_with(SOURCE)
+        self.transport.copy.assert_not_called()
+        self.assertEqual(
+            [call.args[-1] for call in self.transport.local_manifest.call_args_list],
+            ["stable", PIN],
+        )
+        self.transport.local_blob_present.assert_called_once_with(
+            self.binding, "proof", staged[0].identity.layers[0],
+        )
+
+    def test_known_config_constraint_cannot_replace_live_source_proof(self):
+        """A malformed second origin blocks every cache read and copy."""
+        other = ImageDeclaration(
+            "benchmark.stage:proof", "other", SOURCE.replace("/proof@", "/other@"),
+            "other:stable", (1,), "linux/amd64", _sha(CONFIG),
+        )
+        self.transport.source_manifest.side_effect = [MANIFEST, MANIFEST + b"\n"]
+        with self.assertRaisesRegex(ValueError, "manifest digest"):
+            self._stage([_declaration(config_digest=_sha(CONFIG)), other])
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+
+    def test_binding_requires_explicit_owned_daemon_and_local_store_proof(self):
+        """Matching authority and port alone cannot admit a registry."""
+        with self.assertRaises(ValueError):
+            registry.OwnedRegistry(
+                "127.0.0.1:5000", "192.0.2.1:5000", "a" * 64,
+                local_store_without_redirects=False,
+            )
+        with self.assertRaises(ValueError):
+            registry.OwnedRegistry(
+                "127.0.0.1:5000", "192.0.2.1:5000", "invalid",
+                local_store_without_redirects=True,
+            )
+
+    def test_stale_alias_and_missing_blobs_are_repaired(self):
+        """Digest availability alone cannot hide a stale alias or incomplete image."""
+        self.local["proof", "stable"] = MANIFEST + b"\n"
+        self.local["proof", PIN] = MANIFEST
+        self._stage([_declaration(config_digest=_sha(CONFIG))])
+        self.transport.copy.assert_called_once_with(SOURCE, self.binding, "proof:stable")
+        self.transport.copy.reset_mock()
+        self.transport.local_blob_present.side_effect = [False, True]
+        self._stage([_declaration(config_digest=_sha(CONFIG))])
+        self.transport.copy.assert_called_once()
+
+    def test_deduplicates_roles_sharing_alias_and_refreshes_all(self):
+        """Both roles share one immutable artifact and one copy in all mode."""
+        self._copy(SOURCE, self.binding, "proof:stable")
+        staged = self._stage([_declaration(), _declaration("endpoint")], "all")
+        self.assertEqual(len(staged), 1)
+        self.assertEqual(staged[0].bindings, (
+            ("benchmark.stage:proof", "endpoint"), ("benchmark.stage:proof", "worker"),
+        ))
+        self.transport.source_manifest.assert_called_once_with(SOURCE)
+        self.transport.copy.assert_called_once()
+
+    def test_failure_after_first_copy_returns_no_partial_batch(self):
+        """A successful first alias cannot be used when the second fails verification."""
+        self.transport.copy.side_effect = lambda source, binding, alias: (
+            self._copy(source, binding, alias) if alias == "one:stable" else None
+        )
+        with self.assertRaisesRegex(ValueError, "two:stable"):
+            self._stage([_declaration(alias="one:stable"),
+                         _declaration("worker2", alias="two:stable")])
+        self.assertEqual(self.transport.copy.call_count, 2)
+        self.transport.source_manifest.assert_called_once_with(SOURCE)
+
+    def test_budget_and_non_loopback_destination_fail_closed(self):
+        """Transfer budgets and the destination address gate all writes."""
+        with self.assertRaisesRegex(ValueError, "declared blob budget"):
+            self._stage([_declaration()], limit=len(LAYER))
+        self.transport.copy.assert_not_called()
+        with self.assertRaises(ValueError):
+            _binding(loopback="192.0.2.3:5000")
+        with self.assertRaises(ValueError):
+            _binding(guest="192.0.2.1:5001")
+        with self.assertRaises(ValueError):
+            _binding(guest="registry:5000/path")
+
+    def test_transport_failure_does_not_trigger_copy(self):
+        """An unavailable registry is different from a confirmed cache miss."""
+        self.transport.local_manifest.side_effect = RuntimeError("registry returned 403")
+        with self.assertRaisesRegex(RuntimeError, "403"):
+            self._stage([_declaration(config_digest=_sha(CONFIG))])
+        self.transport.copy.assert_not_called()
+
+
+class BoundedCommandTests(unittest.TestCase):
+    """Exercise real subprocess behavior independently of the pinned executable."""
+
+    def test_preserves_raw_output_and_rejects_excess_or_timeout(self):
+        """Raw capture preserves trailing whitespace and stops bounded failures."""
+        # pylint: disable=protected-access
+        command = [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\x00a\\n ')"]
+        self.assertEqual(registry._capture(command, {}, 5, 10), b"\x00a\n ")
+        with self.assertRaisesRegex(RuntimeError, "output limit"):
+            registry._capture(command, {}, 5, 2)
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            registry._capture([sys.executable, "-c", "import time; time.sleep(2)"], {}, 0.1, 10)
+        with self.assertRaisesRegex(RuntimeError, "status 4"):
+            registry._capture([sys.executable, "-c", "raise SystemExit(4)"], {}, 5, 10)
+
+    def test_regctl_is_pinned_and_scopes_the_insecure_override_to_owned_loopback(self):
+        """The invocation imports no Docker credentials and confines HTTP to loopback."""
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / "regctl"
+            binary.write_bytes(b"fixture")
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                with registry.RegctlTransport(binary):
+                    self.fail("An unpinned tool must not open")
+            fixture_sha = hashlib.sha256(b"fixture").hexdigest()
+            binding = _binding()
+            with mock.patch.object(registry, "_capture") as capture:
+                invoked = []
+
+                def inspect(argv, env, _timeout, _limit):
+                    executable = Path(argv[0])
+                    invoked.append(executable)
+                    self.assertNotEqual(executable, binary)
+                    self.assertEqual(executable.read_bytes(), b"fixture")
+                    self.assertEqual(executable.parent.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(argv[1:], [
+                        "--host", "reg=docker.io,tls=enabled",
+                        "--host", "reg=127.0.0.1:5000,tls=disabled", "image", "copy",
+                        "--force-recursive", SOURCE, "127.0.0.1:5000/proof:stable",
+                    ])
+                    self.assertEqual(set(env), {"REGCTL_CONFIG"})
+                    self.assertEqual(json.loads(Path(env["REGCTL_CONFIG"]).read_bytes()), {
+                        "incDockerCred": False, "incDockerCert": False,
+                    })
+                    return b""
+
+                capture.side_effect = inspect
+                with mock.patch.object(registry, "REGCTL_SHA256", fixture_sha):
+                    with registry.RegctlTransport(binary) as transport:
+                        binary.write_bytes(b"replacement")
+                        transport.copy(SOURCE, binding, "proof:stable")
+                    with self.assertRaisesRegex(RuntimeError, "not open"):
+                        transport.copy(SOURCE, binding, "proof:stable")
+                self.assertFalse(invoked[0].exists())
+            capture.assert_called_once()
+
+    def test_owned_registry_reads_distinguish_missing_and_failed(self):
+        """Loopback read classifies 404 as missing and rejects a failed HTTP status."""
+        binding = _binding()
+        with mock.patch.object(registry, "_capture", side_effect=[
+            MANIFEST + b"200", b"404", b"403",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 9999999\r\n\r\n200",
+        ]) as capture:
+            transport = registry.RegctlTransport
+            self.assertEqual(transport.local_manifest(binding, "proof", "stable"), MANIFEST)
+            self.assertIsNone(transport.local_manifest(binding, "proof", PIN))
+            with self.assertRaisesRegex(RuntimeError, "403"):
+                transport.local_config(binding, "proof", _sha(CONFIG))
+            layer = registry.oci.BlobDescriptor(_sha(LAYER), 9_999_999, "media")
+            self.assertTrue(transport.local_blob_present(binding, "proof", layer))
+            self.assertNotIn("--max-filesize", capture.call_args.args[0])
