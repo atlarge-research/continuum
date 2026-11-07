@@ -6,8 +6,136 @@
     version: "{{ rm_k8s_observability_version }}"
     depth: 1
     update: false
+  when: rm_k8s_observability_prepared_source | length == 0
+
+- name: Check prepared monitoring cluster before any apply
+  when: rm_k8s_observability_prepared_source | length > 0
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  block:
+    - name: Validate finite prepared monitoring handoff
+      ansible.builtin.assert:
+        that:
+          - rm_k8s_observability_path is match('^/run/continuum-observability-[0-9a-f]{32}$')
+          - rm_k8s_observability_expected_nodes | length >= 2
+          - rm_k8s_observability_absent_objects | length == 34
+          - rm_k8s_observability_crds | length == 10
+
+    - name: Read prepared monitoring Kubernetes version
+      ansible.builtin.command:
+        argv: [kubectl, --request-timeout=10s, version, -o, json]
+      register: rm_k8s_observability_server
+      changed_when: false
+
+    - name: Require the qualified monitoring Kubernetes minor
+      ansible.builtin.assert:
+        that:
+          - (rm_k8s_observability_server.stdout | from_json).serverVersion.major == '1'
+          - (rm_k8s_observability_server.stdout | from_json).serverVersion.minor == '27'
+
+    - name: Read exact prepared monitoring cluster nodes
+      ansible.builtin.command:
+        argv: [kubectl, --request-timeout=10s, get, nodes, -o, json]
+      register: rm_k8s_observability_nodes
+      changed_when: false
+
+    - name: Require the exact bound provider node set
+      ansible.builtin.assert:
+        that:
+          - >-
+            (rm_k8s_observability_nodes.stdout | from_json)['items'] |
+            map(attribute='metadata.name') | list | sort ==
+            rm_k8s_observability_expected_nodes.keys() | list | sort
+
+    - name: Require assigned node addresses and readiness
+      ansible.builtin.assert:
+        that:
+          - >-
+            item.status.addresses | selectattr('type', 'equalto', 'InternalIP') |
+            map(attribute='address') | list == [rm_k8s_observability_expected_nodes[item.metadata.name]]
+          - >-
+            item.status.conditions | selectattr('type', 'equalto', 'Ready') |
+            selectattr('status', 'equalto', 'True') | list | length == 1
+      loop: "{{ (rm_k8s_observability_nodes.stdout | from_json)['items'] }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Inspect every possible preexisting monitoring write target
+      ansible.builtin.command:
+        argv: >-
+          {{ ['kubectl', '--request-timeout=10s', 'get', item.resource, '--ignore-not-found', '-o', 'json']
+             + (['--namespace', item.namespace] if item.namespace is not none else []) }}
+      loop: "{{ rm_k8s_observability_absent_objects }}"
+      register: rm_k8s_observability_collisions
+      changed_when: false
+      loop_control:
+        label: "{{ item.namespace | default('cluster', true) }}/{{ item.resource }}"
+
+    - name: Refuse all existing cluster and outside-monitoring objects before either apply
+      ansible.builtin.assert:
+        that:
+          - item.stdout | trim | length == 0
+        fail_msg: "Refusing existing monitoring write target {{ item.item.resource }} in {{ item.item.namespace }}"
+      loop: "{{ rm_k8s_observability_collisions.results }}"
+      loop_control:
+        label: "{{ item.item.namespace | default('cluster', true) }}/{{ item.item.resource }}"
+
+    - name: Inspect private prepared monitoring destination
+      ansible.builtin.stat:
+        path: "{{ rm_k8s_observability_path }}"
+        follow: false
+      register: rm_k8s_observability_destination
+
+    - name: Refuse a reused prepared monitoring directory
+      ansible.builtin.assert:
+        that:
+          - not rm_k8s_observability_destination.stat.exists
+
+    - name: Create private prepared monitoring directory
+      ansible.builtin.file:
+        path: "{{ rm_k8s_observability_path }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy exact verified prepared monitoring manifests and provenance
+      ansible.builtin.copy:
+        src: "{{ rm_k8s_observability_prepared_source }}/"
+        dest: "{{ rm_k8s_observability_path }}/"
+        mode: "0600"
+        directory_mode: "0700"
+
+    - name: Apply exact prepared monitoring setup manifests
+      ansible.builtin.command:
+        argv: [kubectl, --request-timeout=30s, apply, --server-side, -f, "{{ rm_k8s_observability_path }}/manifests/setup"]
+      changed_when: false
+
+    - name: Wait for the exact prepared monitoring CRDs
+      ansible.builtin.command:
+        argv: [kubectl, --request-timeout=30s, wait, --for=condition=Established, "crd/{{ item }}", --timeout=5m]
+      loop: "{{ rm_k8s_observability_crds }}"
+      changed_when: false
+
+    - name: Apply exact prepared monitoring workload manifests
+      ansible.builtin.command:
+        argv: [kubectl, --request-timeout=30s, apply, -f, "{{ rm_k8s_observability_path }}/manifests/"]
+      changed_when: false
+
+  rescue:
+    - name: Preserve prepared monitoring installation failure
+      ansible.builtin.copy:
+        content: "{{ {'task': ansible_failed_task.name, 'result': ansible_failed_result} | to_json }}\n"
+        dest: "{{ rm_k8s_observability_evidence_root }}/installation-failure.json"
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      failed_when: false
+
+    - name: Report the original prepared monitoring installation failure
+      ansible.builtin.fail:
+        msg: "{{ ansible_failed_task.name }}: {{ ansible_failed_result }}"
 
 - name: Apply kube-prometheus setup manifests
+  when: rm_k8s_observability_prepared_source | length == 0
   ansible.builtin.command: >-
     kubectl apply --server-side
     -f {{ rm_k8s_observability_path }}/manifests/setup
@@ -16,12 +144,14 @@
   changed_when: false
 
 - name: Wait for CRDs to be established
+  when: rm_k8s_observability_prepared_source | length == 0
   ansible.builtin.command: kubectl wait --for=condition=Established --all crd --timeout=5m
   environment:
     KUBECONFIG: /etc/kubernetes/admin.conf
   changed_when: false
 
 - name: Apply kube-prometheus manifests
+  when: rm_k8s_observability_prepared_source | length == 0
   ansible.builtin.command: kubectl apply -f {{ rm_k8s_observability_path }}/manifests/
   environment:
     KUBECONFIG: /etc/kubernetes/admin.conf
@@ -229,6 +359,19 @@
           pods: "{{ rm_k8s_observability_pod_status }}"
           processes: "{{ rm_k8s_observability_process_status }}"
           forwarding_logs: "{{ rm_k8s_observability_log_status }}"
+
+    - name: Preserve module monitoring readiness failure
+      ansible.builtin.copy:
+        content: >-
+          {{ {'task': rm_k8s_observability_failed_task, 'result': rm_k8s_observability_failed_result,
+              'resources': rm_k8s_observability_resource_status, 'pods': rm_k8s_observability_pod_status,
+              'processes': rm_k8s_observability_process_status, 'logs': rm_k8s_observability_log_status} | to_json }}
+        dest: "{{ rm_k8s_observability_evidence_root }}/readiness-failure.json"
+        mode: "0600"
+      when: rm_k8s_observability_evidence_root | default('') | length > 0
+      delegate_to: localhost
+      become: false
+      failed_when: false
 
     - name: Fail with original observability readiness error
       ansible.builtin.fail:

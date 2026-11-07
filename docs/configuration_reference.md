@@ -211,6 +211,10 @@ assign_to:
 
 The resolved resources are the module's exhaustive authorization envelope. Module roles, capabilities, and topology rules may partition or validate resources inside that envelope, but must never implicitly add resources outside it. `any_of` is software-only; benchmark-stage selectors remain match-only.
 
+The module-owned `observability` runtime accepts `config: {}` and requires the whole assignment of exactly one bound `capability.observability_host` provider. The assigned cloud nodes comprise one controller and at least one worker. Its playbook runs on that controller. Image obligations and hostname affinity cover the assigned workers and the controller's node-exporter. The initial port uses kube-prometheus source commit `1155c2e69edc68938e6a6ad7a89355c7ddbba551`, its verified source-member inventory and eleven immutable Linux/AMD64 image/config pairs. Before application, the role requires the running Kubernetes server to report version 1.27. Source preparation verifies a size-limited HTTPS download in private temporary inputs, preserves setup CRD bytes and rewrites the eight known workload manifests. Before the first apply, the role requires absence of the monitoring namespace, every cluster-scoped and outside-monitoring write target, and the operator's kubelet Service/Endpoints.
+
+Observability source, decoded controller responses, normalized verification and partial-failure receipts are retained under the invocation's private `software/module-<index>/` evidence directory. The module preserves the existing Grafana/Prometheus readiness and owned forwarding checks. Qualification of the exact retained 4g case, current guest services, SSH access hints and fresh image pulls remains open. Those gates require admitted CLI, network and physical execution. Legacy role callers use their existing checkout branch until the approved cutover. [Retained scope and monitoring acceptance](rework_kickoff.md#agreed-merge-scope)
+
 Accepted module types:
 
 - Orchestrators: `none`, `kubernetes`, `kubeedge`, `kubecontrol`, `kube_kata`, `mist`

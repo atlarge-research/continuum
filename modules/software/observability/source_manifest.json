@@ -1,0 +1,1208 @@
+{
+  "files": {
+    "LICENSE": {
+      "sha256": "cb5e8e7e5f4a3988e1063c142c60dc2df75605f4c46515e776e3aca6df976e14",
+      "size": 11325
+    },
+    "manifests/alertmanager-alertmanager.yaml": {
+      "sha256": "ab7ce1a833a991a503b704c0e94f6cc89782d9f5685841f26877229f4a95c16c",
+      "size": 928
+    },
+    "manifests/alertmanager-networkPolicy.yaml": {
+      "sha256": "67704511f6959d41ce45289fabb84f1569771995e33d50861a8ecc057ef99660",
+      "size": 977
+    },
+    "manifests/alertmanager-podDisruptionBudget.yaml": {
+      "sha256": "9a7adcff4596353b41eb68f9875c8387035d498087575ae6d41cdd2ebff60889",
+      "size": 561
+    },
+    "manifests/alertmanager-prometheusRule.yaml": {
+      "sha256": "09332f6767c6c26c5958645a8166416f53283411efec04db417e3dd6fd6dd997",
+      "size": 6892
+    },
+    "manifests/alertmanager-secret.yaml": {
+      "sha256": "d5af8ecf425114cec190ba13de9f35c96570d0d970ff59439585929ac682be3c",
+      "size": 1443
+    },
+    "manifests/alertmanager-service.yaml": {
+      "sha256": "ba07bc32633d11728bb08e0bca81544fc7fe704db07a65ea4e94154fb4fecf08",
+      "size": 650
+    },
+    "manifests/alertmanager-serviceAccount.yaml": {
+      "sha256": "bd148aa4d156cec7786254c6bdd3a4b3b9debcf64b341c9fb6c75b233a651f64",
+      "size": 351
+    },
+    "manifests/alertmanager-serviceMonitor.yaml": {
+      "sha256": "35c1fcf84e21a49b71841286cd7a08987739f729f538f27bf014ea5e08983781",
+      "size": 637
+    },
+    "manifests/blackboxExporter-clusterRole.yaml": {
+      "sha256": "8b32b7043ceea2fd308699e71fbe831a23ab2eca86baf398fdb38c8ebd760f25",
+      "size": 287
+    },
+    "manifests/blackboxExporter-clusterRoleBinding.yaml": {
+      "sha256": "74d75f4518dd2075befc4d3da9bf8569ded693e31c1449dde795e980a75bfaa2",
+      "size": 461
+    },
+    "manifests/blackboxExporter-configuration.yaml": {
+      "sha256": "023b28b55c69f2c61d489992165c7123289ad7a8fbd3d9248f2cae8694917ec3",
+      "size": 1392
+    },
+    "manifests/blackboxExporter-deployment.yaml": {
+      "sha256": "40e8674a95981aebb7eb088358bca7baf9dc62c0a2d7f09b7338638043e15037",
+      "size": 3521
+    },
+    "manifests/blackboxExporter-networkPolicy.yaml": {
+      "sha256": "5ceffc70445898779a058eae3745a2dbda157fd78bf3eb2b14cb4befc9281285",
+      "size": 722
+    },
+    "manifests/blackboxExporter-service.yaml": {
+      "sha256": "42c48618755492cda9cd45eee7636bbc39fc9f5ef0fbd1876ccf34520a781013",
+      "size": 540
+    },
+    "manifests/blackboxExporter-serviceAccount.yaml": {
+      "sha256": "86fcdf2f88221ba2a5b37364761795ee5dec74382043e969882d07b0f043267f",
+      "size": 315
+    },
+    "manifests/blackboxExporter-serviceMonitor.yaml": {
+      "sha256": "ea8388d510706f8f76c1709f533db16ff7cf711df6179455ce7c69f195710d0c",
+      "size": 680
+    },
+    "manifests/grafana-config.yaml": {
+      "sha256": "998d68f85c6d9f283dd239ae3475f3413bf1d341af3368acf658233ff4e566f9",
+      "size": 344
+    },
+    "manifests/grafana-dashboardDatasources.yaml": {
+      "sha256": "2705d1745538aa1c551753ab66e906f65404fa4dfa972fc0717bbd982f9a8e33",
+      "size": 680
+    },
+    "manifests/grafana-dashboardDefinitions.yaml": {
+      "sha256": "3a9b23ad48ea291b7ef0081bf48489b194324ac510e6b9b7d11536cc5cc442bf",
+      "size": 1633131
+    },
+    "manifests/grafana-dashboardSources.yaml": {
+      "sha256": "eacbb28801705386358761bae9b8e7086bbe1847772be304edd575731aa1c89f",
+      "size": 658
+    },
+    "manifests/grafana-deployment.yaml": {
+      "sha256": "a04ffe10ee2913051e8e582dbe84c01292025ffb1b448c76c865d7b548e487f2",
+      "size": 9895
+    },
+    "manifests/grafana-networkPolicy.yaml": {
+      "sha256": "8e97069d0bb511a1ab2512f07ff556d824e15b528dcfe88c60c48c06a78376bd",
+      "size": 651
+    },
+    "manifests/grafana-prometheusRule.yaml": {
+      "sha256": "c2f90553ab0a4ee6fe7c1ba9867a773e5f49084deb5f926f9a4ed9c23bc2b666",
+      "size": 1422
+    },
+    "manifests/grafana-service.yaml": {
+      "sha256": "54d7dcf74ed35a6ceeb7774bad04fe4e79b940c3ee3b591aade24c362b5efc2a",
+      "size": 452
+    },
+    "manifests/grafana-serviceAccount.yaml": {
+      "sha256": "b7f48e0939bb3b9d01cb422094b7f61e84347fee838bd755fff93cfe8d1c35c0",
+      "size": 293
+    },
+    "manifests/grafana-serviceMonitor.yaml": {
+      "sha256": "bb8a843f17e5ffb8eab9a6795aa42591870e3aae4e06210bf68e5ed0f9f54b40",
+      "size": 398
+    },
+    "manifests/kubePrometheus-prometheusRule.yaml": {
+      "sha256": "1fda579a82b5e4a6e1324143402c1cca3b5c16618da9d886eac361d0d6147be0",
+      "size": 4301
+    },
+    "manifests/kubeStateMetrics-clusterRole.yaml": {
+      "sha256": "a56923f0a350b4e947d7b0106d24041fc7d8f81b2fd00f315ba1b402e6924241",
+      "size": 1997
+    },
+    "manifests/kubeStateMetrics-clusterRoleBinding.yaml": {
+      "sha256": "fe97fefae2c434a8adbb30e4487918905fdc0f152af8a4ffd59a30f3a43301f1",
+      "size": 464
+    },
+    "manifests/kubeStateMetrics-deployment.yaml": {
+      "sha256": "3d21d8ccb8a6a52c56aceb18b3476b4b259bdc02667d667cfb07644fd0007a3c",
+      "size": 3468
+    },
+    "manifests/kubeStateMetrics-networkPolicy.yaml": {
+      "sha256": "895630ab3b5d9326631e56e8db4427c82db55b2f5f2a7d77ee349e5dbca19927",
+      "size": 723
+    },
+    "manifests/kubeStateMetrics-prometheusRule.yaml": {
+      "sha256": "3c53a1346c5f3d415049f6eed1e5a5de530606a855e0ac6ddf6bbce88cf1dc8a",
+      "size": 3182
+    },
+    "manifests/kubeStateMetrics-service.yaml": {
+      "sha256": "84d67ba7a0124b80ca3a0cff3d52f47a935fee3f5fa6606c0c1234a830c8fa85",
+      "size": 580
+    },
+    "manifests/kubeStateMetrics-serviceAccount.yaml": {
+      "sha256": "b28a16fdb69b0dcbbccafe9e67117807a20416a244863c07243e8b172aa8c009",
+      "size": 316
+    },
+    "manifests/kubeStateMetrics-serviceMonitor.yaml": {
+      "sha256": "38686d1a46d3aa5b5e650ccfe957a6d98e16dd0dc1a983cc2fda0e880927ae1b",
+      "size": 1167
+    },
+    "manifests/kubernetesControlPlane-prometheusRule.yaml": {
+      "sha256": "6c460e708ab2672ab0a802206855cda91516b9ed77e6824dbd0e636462a21d6f",
+      "size": 72491
+    },
+    "manifests/kubernetesControlPlane-serviceMonitorApiserver.yaml": {
+      "sha256": "449f6c239f9e61f6aed0a200c293737c751f84e6cf45ee49a669e0a7cfea0df7",
+      "size": 7028
+    },
+    "manifests/kubernetesControlPlane-serviceMonitorCoreDNS.yaml": {
+      "sha256": "db510ef74d4bf39d59a0b51a668bbdb2ca990bdf87714c6989cdc54410767b97",
+      "size": 591
+    },
+    "manifests/kubernetesControlPlane-serviceMonitorKubeControllerManager.yaml": {
+      "sha256": "37b9879c83302fa7ef6a68a322c41e629eb5d500178bea405a62cee6a3f720de",
+      "size": 6547
+    },
+    "manifests/kubernetesControlPlane-serviceMonitorKubeScheduler.yaml": {
+      "sha256": "e36c0481b9f92e6d1dc58fb9ff52f1ad049d47278e883e0bfb7e4022e77cd7d1",
+      "size": 577
+    },
+    "manifests/kubernetesControlPlane-serviceMonitorKubelet.yaml": {
+      "sha256": "f191f354f179d57de9a737bb7121695d584554aedcf67e141906d76edf92c314",
+      "size": 7811
+    },
+    "manifests/nodeExporter-clusterRole.yaml": {
+      "sha256": "499f41ed8aaa33143d5753459a8766137cf1048873ea2a01454cbc809a7e442c",
+      "size": 461
+    },
+    "manifests/nodeExporter-clusterRoleBinding.yaml": {
+      "sha256": "0849bd13f0df05be77f3ae8fa3b13d1de3447ab4d4b213e454ce3042036a869b",
+      "size": 444
+    },
+    "manifests/nodeExporter-daemonset.yaml": {
+      "sha256": "d1675c8f7c9fa7e6961c3db373d65584090a536ca67830370d92e57eae5a8347",
+      "size": 3647
+    },
+    "manifests/nodeExporter-networkPolicy.yaml": {
+      "sha256": "99f5d09aa13cc5f47538b487ce732c5e595e045e652456507750e023d73dc0d9",
+      "size": 671
+    },
+    "manifests/nodeExporter-prometheusRule.yaml": {
+      "sha256": "e29e8e607b3ad129dc75a536e068cc8a4b5e7fee5b418404c764312d3331d747",
+      "size": 19720
+    },
+    "manifests/nodeExporter-service.yaml": {
+      "sha256": "4e2ebbc8f3af737d3d2b358cbc9ead97efb27c3fb400d1811903c39fdc585fdd",
+      "size": 492
+    },
+    "manifests/nodeExporter-serviceAccount.yaml": {
+      "sha256": "3cbfb2a7c391c1743819ee9c6409156d97d0a8e8481ae017bbba867175b7799d",
+      "size": 306
+    },
+    "manifests/nodeExporter-serviceMonitor.yaml": {
+      "sha256": "a6cb25e0ec2fdc7c43228de34c1c0b48d467b202f330d5afe03ca7790bbcf2b6",
+      "size": 850
+    },
+    "manifests/prometheus-clusterRole.yaml": {
+      "sha256": "97ba91a139ddd4e3e521a66db2bceb293cd83afa66dc3db1d66fd365f2478f3e",
+      "size": 430
+    },
+    "manifests/prometheus-clusterRoleBinding.yaml": {
+      "sha256": "55f3d7a4d25dacdc7d74f06394e4e265e8879f848c4b158b26718f30e6cf6c44",
+      "size": 483
+    },
+    "manifests/prometheus-networkPolicy.yaml": {
+      "sha256": "01838984822fee0e7dd7de80a332bd9c991f9d8cabb07d5f7ffbe1cc2617a668",
+      "size": 1073
+    },
+    "manifests/prometheus-podDisruptionBudget.yaml": {
+      "sha256": "a900758c4206f46ffaf5c63c9e0ca2ad17790f294d9db7009586acf830222eb9",
+      "size": 546
+    },
+    "manifests/prometheus-prometheus.yaml": {
+      "sha256": "a2dd0fec3d3e49f488967c45b6719e6f4368d4a7ef4223090f1c9279222ef1fc",
+      "size": 1238
+    },
+    "manifests/prometheus-prometheusRule.yaml": {
+      "sha256": "0ddb0d36ed6a36091d80f68cc3976942b9cffc1c323a043db907c885ea1759fa",
+      "size": 16586
+    },
+    "manifests/prometheus-roleBindingConfig.yaml": {
+      "sha256": "45a33ec645c87cc0b7593fbde616c798e0ba3d282a9a2eee477ff792d6471c39",
+      "size": 507
+    },
+    "manifests/prometheus-roleBindingSpecificNamespaces.yaml": {
+      "sha256": "a30df8f75262f31dcf17eac3f2a4b2a012cd309e7b16d76c01920eb813271fd6",
+      "size": 1661
+    },
+    "manifests/prometheus-roleConfig.yaml": {
+      "sha256": "2ba6520e0b93e2aabe2533dabcc49f1a896b6ce4c6ac534503343f66e67dec38",
+      "size": 402
+    },
+    "manifests/prometheus-roleSpecificNamespaces.yaml": {
+      "sha256": "9af7822d82d9766c80f9bf7f89aa4e52573d7f204ee08ea453d4ea1061e77feb",
+      "size": 2161
+    },
+    "manifests/prometheus-service.yaml": {
+      "sha256": "911656749a83e2cfb4ca4931458137a66a6c75a157108b13c50f54dc08fb1ef3",
+      "size": 637
+    },
+    "manifests/prometheus-serviceAccount.yaml": {
+      "sha256": "5c0db53d014e178ce2783980c2cc243d28c5fce16489a89163b7a454572f98ff",
+      "size": 342
+    },
+    "manifests/prometheus-serviceMonitor.yaml": {
+      "sha256": "a69eb05f5a0fd9bef888add85738ebf95bab2d75cf6a4c7639508669b2a3d9e1",
+      "size": 624
+    },
+    "manifests/prometheusAdapter-apiService.yaml": {
+      "sha256": "e973bedde73d6354c5a76dad07440a3eb53e54501226b63751b61ef89dead789",
+      "size": 483
+    },
+    "manifests/prometheusAdapter-clusterRole.yaml": {
+      "sha256": "491519d0b1df0afa0924f01edc66b8c286d421270faa9dac369872c9552c0d5a",
+      "size": 410
+    },
+    "manifests/prometheusAdapter-clusterRoleAggregatedMetricsReader.yaml": {
+      "sha256": "c4fe7417e724ab06904a697dee2bf173c4c1a642d0d1733ff839d38085b05651",
+      "size": 577
+    },
+    "manifests/prometheusAdapter-clusterRoleBinding.yaml": {
+      "sha256": "adee6dd130f35ea10005092596fce1c30a6a6e85125b5b48ab0fd4c0a35a30f6",
+      "size": 472
+    },
+    "manifests/prometheusAdapter-clusterRoleBindingDelegator.yaml": {
+      "sha256": "f2dce6acc9d995200f92ef6756ecfa344dab5acfc9bbb14a940fcbf2754aa135",
+      "size": 495
+    },
+    "manifests/prometheusAdapter-clusterRoleServerResources.yaml": {
+      "sha256": "73b898d12f0871d9e9405d052975354fc014ec5856edfde42575eced50f6d355",
+      "size": 379
+    },
+    "manifests/prometheusAdapter-configMap.yaml": {
+      "sha256": "863ac196679f27418638a421270620b67f0ab68fe91c4be97dd9ee5fcf3217b7",
+      "size": 2205
+    },
+    "manifests/prometheusAdapter-deployment.yaml": {
+      "sha256": "15c203b5896ad059716c73a8bb2d9dd3bd0786f59d454bb7fc2f80bd787c9ae3",
+      "size": 3338
+    },
+    "manifests/prometheusAdapter-networkPolicy.yaml": {
+      "sha256": "51f215fe388ad66766d68f6d83c1fc30030cf6f0b31d220c4c383677c5db390c",
+      "size": 565
+    },
+    "manifests/prometheusAdapter-podDisruptionBudget.yaml": {
+      "sha256": "e09aeee4ea748a8144f4df33f70b2c526285ea67348fc49a94650212e1094938",
+      "size": 502
+    },
+    "manifests/prometheusAdapter-roleBindingAuthReader.yaml": {
+      "sha256": "2fbb0e67e7e66686f10d93626290b9b4246c8a1d5d803b75f8341e8b9a6482bd",
+      "size": 516
+    },
+    "manifests/prometheusAdapter-service.yaml": {
+      "sha256": "e116aaaa57bced2905a57bd5f415b642ae5bd6a52aa11c3e2b798314dfb3bdd4",
+      "size": 502
+    },
+    "manifests/prometheusAdapter-serviceAccount.yaml": {
+      "sha256": "1b07a4ff3776cb0ba562f679ea158d3236e9bbf5e5474891db4a3f8b21e0118b",
+      "size": 324
+    },
+    "manifests/prometheusAdapter-serviceMonitor.yaml": {
+      "sha256": "e0793f871f041a181932eed4a5e1ab737892dfbdc0fa5a0be6c9912636c33c99",
+      "size": 907
+    },
+    "manifests/prometheusOperator-clusterRole.yaml": {
+      "sha256": "71b14fee933742c0071c968334a2d79af69e6e4ee3f65a06abdefe676929b331",
+      "size": 1549
+    },
+    "manifests/prometheusOperator-clusterRoleBinding.yaml": {
+      "sha256": "96581b65b0022deff7fd3ec9593827550c22d7df372ce468a8e920f27013edea",
+      "size": 471
+    },
+    "manifests/prometheusOperator-deployment.yaml": {
+      "sha256": "b3dbfd3c7c1bc042f7990a0ec847f2c2ffe9831eab933fe24a0a2c3157030f49",
+      "size": 2662
+    },
+    "manifests/prometheusOperator-networkPolicy.yaml": {
+      "sha256": "efe45f1edb1ad452ec8c3b43e051757eb365400dc1028da253a7f4212bdb98d6",
+      "size": 694
+    },
+    "manifests/prometheusOperator-prometheusRule.yaml": {
+      "sha256": "18e81702df6ca6d08933a8119c25a5ea47e830220135c32ddda5262593cafed4",
+      "size": 5785
+    },
+    "manifests/prometheusOperator-service.yaml": {
+      "sha256": "28fbb6a21b7c6d3d4ebf36714ce9629393a27431d228028f944f9d5c3cb9706a",
+      "size": 515
+    },
+    "manifests/prometheusOperator-serviceAccount.yaml": {
+      "sha256": "d7cd7b5ecf502b3f886c0ecf251652c8659b285e1c4771474eaef336682b5624",
+      "size": 321
+    },
+    "manifests/prometheusOperator-serviceMonitor.yaml": {
+      "sha256": "46f55e6271bc223919e4300b3366bdab6cdf0d3ec688c7e6cbc93fb2df8db37e",
+      "size": 715
+    },
+    "manifests/setup/0alertmanagerConfigCustomResourceDefinition.yaml": {
+      "sha256": "706324ea4049a1e8e0368fed5d54b53393fe01eeff77ec5860741d3c7dbab2e8",
+      "size": 249042
+    },
+    "manifests/setup/0alertmanagerCustomResourceDefinition.yaml": {
+      "sha256": "2a60ab52d7a5b7ffd61145d2c0282d4b737247b7d7c2863d01b179b427a8cb7b",
+      "size": 371972
+    },
+    "manifests/setup/0podmonitorCustomResourceDefinition.yaml": {
+      "sha256": "928e75b6a5b279a7ea662f5a26bdeec72d4b867724d45436276a084bb0db4661",
+      "size": 31966
+    },
+    "manifests/setup/0probeCustomResourceDefinition.yaml": {
+      "sha256": "55a098d5fd20de98c46b1ad7e0c4224c7f7f0b85250a4e9c380d95a904386dcd",
+      "size": 33661
+    },
+    "manifests/setup/0prometheusCustomResourceDefinition.yaml": {
+      "sha256": "284f2e431511685fedb0280cd1e942a7a5ed9fefadacc2cf06f347221e39010c",
+      "size": 485296
+    },
+    "manifests/setup/0prometheusagentCustomResourceDefinition.yaml": {
+      "sha256": "53e33ca245fcebad8efdd4bba6317e580f46eb2ea7c6cf4e63739877e663d4a9",
+      "size": 418991
+    },
+    "manifests/setup/0prometheusruleCustomResourceDefinition.yaml": {
+      "sha256": "6f8ec01beaefd25c65687475f1aaab48755b82b362adc025716608a6026a7183",
+      "size": 5782
+    },
+    "manifests/setup/0scrapeconfigCustomResourceDefinition.yaml": {
+      "sha256": "fdd13d64a5d0ab3dc345c14554741a7ff6cfce2f72e4e174b2d4de9207a48ba1",
+      "size": 51093
+    },
+    "manifests/setup/0servicemonitorCustomResourceDefinition.yaml": {
+      "sha256": "549c01663b8651c7893b51774e5c7a2abfaf163638e11af2607bdb16672261bd",
+      "size": 33497
+    },
+    "manifests/setup/0thanosrulerCustomResourceDefinition.yaml": {
+      "sha256": "14a1b9aaf2761b9b5fdce0e63bc2e34fea64c4648e6feb6d005cbe3fa8632195",
+      "size": 345968
+    },
+    "manifests/setup/namespace.yaml": {
+      "sha256": "8d1ab1f117e5da9a9a48cf3e7d437fbdf4f856188e15ec51287cb4fa0b0f3962",
+      "size": 60
+    }
+  },
+  "images": [
+    {
+      "config_digest": "sha256:0aa9adb9f6ef0fe0861f31c3040960af04a62ca066f2d345bec69f294a05a290",
+      "role": "grafana",
+      "source_ref": "grafana/grafana@sha256:2bb250738e77723217ecc6f903907f23a7235a59ef10f233440f66f13246019b",
+      "tag": "grafana/grafana:9.5.3"
+    },
+    {
+      "config_digest": "sha256:d771cc9785a13659c0e9363cae1d238bb58114a3340f805564daaed2494475f8",
+      "role": "configmap-reload",
+      "source_ref": "jimmidyson/configmap-reload@sha256:91467ba755a0c41199a63fe80a2c321c06edc4d3affb4f0ab6b3d20a49ed88d1",
+      "tag": "jimmidyson/configmap-reload:v0.5.0"
+    },
+    {
+      "config_digest": "sha256:5daa1d756e47b711ea1d7df1b23bf1916de95c90828611af00b6e69cd5d1f86d",
+      "role": "kube-rbac-proxy",
+      "source_ref": "quay.io/brancz/kube-rbac-proxy@sha256:3a666e76d1916ee3690e05471792163f3248bb7a94b28eab26b115bbdd5824f5",
+      "tag": "quay.io/brancz/kube-rbac-proxy:v0.14.2"
+    },
+    {
+      "config_digest": "sha256:76f38790ac37121fcf90565e52d9c67250b7a03488efab30f8d76e7690469b87",
+      "role": "prometheus-config-reloader",
+      "source_ref": "quay.io/prometheus-operator/prometheus-config-reloader@sha256:0f196c644c6197d9a19962ad3dbaed17f71dd5f7f5708674ae9e5d9b13bcf21d",
+      "tag": "quay.io/prometheus-operator/prometheus-config-reloader:v0.67.1"
+    },
+    {
+      "config_digest": "sha256:1b6ec194a1a03efb0fa81effd85e416b6d9003c8cd246a9c05fdb500b65a9fe2",
+      "role": "prometheus-operator",
+      "source_ref": "quay.io/prometheus-operator/prometheus-operator@sha256:68b893dadba4f491f81897ae85ef14664c91efb40585e2736979b2a591530964",
+      "tag": "quay.io/prometheus-operator/prometheus-operator:v0.67.1"
+    },
+    {
+      "config_digest": "sha256:9f27df16978d8a27fc102b72eae63c6e9cd6d4e1675c414ec79df7f280868098",
+      "role": "alertmanager",
+      "source_ref": "quay.io/prometheus/alertmanager@sha256:b97390a5b2b52cf4dd66098a091ac0575d18fbf35acf2501fb0f180e3488ad15",
+      "tag": "quay.io/prometheus/alertmanager:v0.26.0"
+    },
+    {
+      "config_digest": "sha256:10f8ea10f4fc044f021d4e13708a84e89753d0db28dfb301dd1f745f8d889c8b",
+      "role": "blackbox-exporter",
+      "source_ref": "quay.io/prometheus/blackbox-exporter@sha256:0ced91b67caa42c84f4eb56d5afd14f8b0035d4707063cda0ec96f2a6445692f",
+      "tag": "quay.io/prometheus/blackbox-exporter:v0.24.0"
+    },
+    {
+      "config_digest": "sha256:458e026e6aa62a8da4522cb09766da69d7365ebeb456d5a43a214fc6bd232a3c",
+      "role": "node-exporter",
+      "source_ref": "quay.io/prometheus/node-exporter@sha256:40ba9ef2dc8d7564d76656feca7f679062d2df71653618211d38c0ec51ebc28c",
+      "tag": "quay.io/prometheus/node-exporter:v1.6.1"
+    },
+    {
+      "config_digest": "sha256:3b907f5313b7de82873c71ab09043cdcc39d09f5024510040c7c6e271208a53a",
+      "role": "prometheus",
+      "source_ref": "quay.io/prometheus/prometheus@sha256:29630076fd1d007729faec35ed9610053bad211ab5bd6c98cdfc7a7bdbdaaf4e",
+      "tag": "quay.io/prometheus/prometheus:v2.46.0"
+    },
+    {
+      "config_digest": "sha256:8465800dbe52dc0ca865e06af0b2ec37a4ff38e7baefa3285a18d809f084be0d",
+      "role": "kube-state-metrics",
+      "source_ref": "registry.k8s.io/kube-state-metrics/kube-state-metrics@sha256:c30cae7072ffb03f3e7934516db89b3be6c9e5521c0d04d5bbc6e115c9bfa3a7",
+      "tag": "registry.k8s.io/kube-state-metrics/kube-state-metrics:v2.9.2"
+    },
+    {
+      "config_digest": "sha256:7382c96160fef54405a3486eab6b629bf28c5e41ba44108a86d45d66353c7112",
+      "role": "prometheus-adapter",
+      "source_ref": "registry.k8s.io/prometheus-adapter/prometheus-adapter@sha256:6e4118fa85b64e568d30b0f489c214cd4d6401ac186d9d165e0f17f3197ddf6e",
+      "tag": "registry.k8s.io/prometheus-adapter/prometheus-adapter:v0.11.1"
+    }
+  ],
+  "objects": [
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "alertmanagerconfigs.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "alertmanagers.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "podmonitors.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "probes.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "prometheusagents.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "prometheuses.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "prometheusrules.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "scrapeconfigs.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "servicemonitors.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiextensions.k8s.io/v1",
+      "kind": "CustomResourceDefinition",
+      "name": "thanosrulers.monitoring.coreos.com",
+      "namespace": null
+    },
+    {
+      "api_version": "apiregistration.k8s.io/v1",
+      "kind": "APIService",
+      "name": "v1beta1.metrics.k8s.io",
+      "namespace": null
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "DaemonSet",
+      "name": "node-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "name": "blackbox-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "name": "grafana",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "name": "kube-state-metrics",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "apps/v1",
+      "kind": "Deployment",
+      "name": "prometheus-operator",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "Alertmanager",
+      "name": "main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "Prometheus",
+      "name": "k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "alertmanager-main-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "grafana-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "kube-prometheus-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "kube-state-metrics-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "kubernetes-monitoring-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "node-exporter-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "prometheus-k8s-prometheus-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "PrometheusRule",
+      "name": "prometheus-operator-rules",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "blackbox-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "coredns",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "grafana",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "kube-apiserver",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "kube-controller-manager",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "kube-scheduler",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "kube-state-metrics",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "kubelet",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "node-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "monitoring.coreos.com/v1",
+      "kind": "ServiceMonitor",
+      "name": "prometheus-operator",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "blackbox-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "grafana",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "kube-state-metrics",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "node-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "networking.k8s.io/v1",
+      "kind": "NetworkPolicy",
+      "name": "prometheus-operator",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "policy/v1",
+      "kind": "PodDisruptionBudget",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "policy/v1",
+      "kind": "PodDisruptionBudget",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "policy/v1",
+      "kind": "PodDisruptionBudget",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "blackbox-exporter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "kube-state-metrics",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "node-exporter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "prometheus-adapter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "prometheus-k8s",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "prometheus-operator",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "resource-metrics-server-resources",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRole",
+      "name": "system:aggregated-metrics-reader",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "blackbox-exporter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "kube-state-metrics",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "node-exporter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "prometheus-adapter",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "prometheus-k8s",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "prometheus-operator",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "ClusterRoleBinding",
+      "name": "resource-metrics:system:auth-delegator",
+      "namespace": null
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "Role",
+      "name": "prometheus-k8s",
+      "namespace": "default"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "Role",
+      "name": "prometheus-k8s",
+      "namespace": "kube-system"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "Role",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "Role",
+      "name": "prometheus-k8s-config",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "name": "prometheus-k8s",
+      "namespace": "default"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "name": "prometheus-k8s",
+      "namespace": "kube-system"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "name": "resource-metrics-auth-reader",
+      "namespace": "kube-system"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "rbac.authorization.k8s.io/v1",
+      "kind": "RoleBinding",
+      "name": "prometheus-k8s-config",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "adapter-config",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "blackbox-exporter-configuration",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-alertmanager-overview",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-apiserver",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-cluster-total",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-controller-manager",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-grafana-overview",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-cluster",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-multicluster",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-namespace",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-node",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-pod",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-workload",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-k8s-resources-workloads-namespace",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-kubelet",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-namespace-by-pod",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-namespace-by-workload",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-node-cluster-rsrc-use",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-node-rsrc-use",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-nodes",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-nodes-aix",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-nodes-darwin",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-persistentvolumesusage",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-pod-total",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-prometheus",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-prometheus-remote-write",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-proxy",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-scheduler",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboard-workload-total",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ConfigMap",
+      "name": "grafana-dashboards",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Namespace",
+      "name": "monitoring",
+      "namespace": null
+    },
+    {
+      "api_version": "v1",
+      "kind": "Secret",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Secret",
+      "name": "grafana-config",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Secret",
+      "name": "grafana-datasources",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "blackbox-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "grafana",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "kube-state-metrics",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "node-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "Service",
+      "name": "prometheus-operator",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "alertmanager-main",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "blackbox-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "grafana",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "kube-state-metrics",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "node-exporter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "prometheus-adapter",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "prometheus-k8s",
+      "namespace": "monitoring"
+    },
+    {
+      "api_version": "v1",
+      "kind": "ServiceAccount",
+      "name": "prometheus-operator",
+      "namespace": "monitoring"
+    }
+  ]
+}

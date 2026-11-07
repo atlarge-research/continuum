@@ -6,6 +6,7 @@ from input.configuration.descriptor_discovery import (
     ModuleKind,
 )
 from resource_manager.owned_plan import PlaybookAction
+from modules.software.observability.runtime_assets import image_declarations
 
 
 def _plan_actions(selection, resources):
@@ -27,4 +28,5 @@ DESCRIPTOR = ModuleDescriptor(
     software_role="addon",
     requires=(CapabilityRequirement("capability.observability_host"),),
     plan_actions=_plan_actions,
+    plan_images=image_declarations,
 )

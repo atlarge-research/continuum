@@ -1,4 +1,5 @@
 from pathlib import Path
+from copy import deepcopy
 import json
 import os
 import re
@@ -387,6 +388,16 @@ class KubernetesBaseInstallPlaybookTests(unittest.TestCase):
 
 
 class KubernetesObservabilityRoleTests(unittest.TestCase):
+    def test_prepared_stack_collision_guard_precedes_both_apply_commands(self):
+        root = Path(__file__).resolve().parents[2]
+        tasks = yaml.safe_load((root / "roles/resource_manager/k8s_observability/tasks/main.yml").read_bytes())
+        names = [task["name"] for task in tasks]
+        self.assertIn("Check prepared monitoring cluster before any apply", names)
+        self.assertLess(names.index("Check prepared monitoring cluster before any apply"),
+                        names.index("Apply kube-prometheus setup manifests"))
+        git, = (task for task in tasks if "ansible.builtin.git" in task)
+        self.assertIn("prepared_source", git["when"])
+
     def test_observability_role_fetches_kube_prometheus_before_apply(self):
         repo_root = Path(__file__).resolve().parents[2]
         tasks_path = repo_root / "roles/resource_manager/k8s_observability/tasks/main.yml"
@@ -399,8 +410,93 @@ class KubernetesObservabilityRoleTests(unittest.TestCase):
         self.assertIn("ansible.builtin.git", tasks[0])
         self.assertIn("kube-prometheus", defaults["rm_k8s_observability_repo"])
         self.assertEqual(defaults["rm_k8s_observability_version"], "release-0.13")
-        self.assertIn("manifests/setup", tasks[1]["ansible.builtin.command"])
-        self.assertIn("--server-side", tasks[1]["ansible.builtin.command"])
+        apply, = (task for task in tasks if task["name"] == "Apply kube-prometheus setup manifests")
+        self.assertIn("manifests/setup", apply["ansible.builtin.command"])
+        self.assertIn("--server-side", apply["ansible.builtin.command"])
+
+
+@unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
+class KubernetesObservabilityCollisionTests(unittest.TestCase):
+    """Execute collision assertions with an inert command action, before any write task."""
+
+    def test_each_outside_monitoring_rbac_collision_prevents_both_applies(self):
+        from modules.software.observability.runtime import _guards
+        from modules.software.observability.runtime_assets import SOURCE_OBJECTS
+
+        repo = Path(__file__).resolve().parents[2]
+        tasks = yaml.safe_load((repo / "roles/resource_manager/k8s_observability/tasks/main.yml").read_bytes())
+        block = next(task["block"] for task in tasks
+                     if task["name"] == "Check prepared monitoring cluster before any apply")
+        stop = next(index for index, task in enumerate(block)
+                    if task["name"] == "Refuse all existing cluster and outside-monitoring objects before either apply")
+        collisions = (
+            ("role.rbac.authorization.k8s.io/prometheus-k8s", "default"),
+            ("role.rbac.authorization.k8s.io/prometheus-k8s", "kube-system"),
+            ("rolebinding.rbac.authorization.k8s.io/prometheus-k8s", "default"),
+            ("rolebinding.rbac.authorization.k8s.io/prometheus-k8s", "kube-system"),
+            ("rolebinding.rbac.authorization.k8s.io/resource-metrics-auth-reader", "kube-system"),
+        )
+        for resource, namespace in collisions:
+            with self.subTest(resource=resource, namespace=namespace), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                actions = root / "actions"
+                actions.mkdir()
+                trace = root / "trace.jsonl"
+                sentinel = root / "unrelated"
+                sentinel.write_bytes(b"preserve unrelated evidence")
+                (actions / "inert_command.py").write_text('''
+import json
+from pathlib import Path
+from ansible.plugins.action import ActionBase
+
+class ActionModule(ActionBase):
+    def run(self, tmp=None, task_vars=None):
+        args = self._task.args['argv']
+        with Path(task_vars['trace']).open('a') as stream:
+            stream.write(json.dumps(args) + '\\n')
+        if 'version' in args:
+            result = {'serverVersion': {'major': '1', 'minor': '27'}}
+        elif 'nodes' in args:
+            result = {'items': [{'metadata': {'name': name}, 'status': {
+                'addresses': [{'type': 'InternalIP', 'address': address}],
+                'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+                for name, address in task_vars['rm_k8s_observability_expected_nodes'].items()]}
+        else:
+            selected = args[args.index('--namespace') + 1] if '--namespace' in args else None
+            result = {'metadata': {'name': 'preexisting'}} if (
+                task_vars['collision_resource'] in args and selected == task_vars['collision_namespace']) else None
+        return {'changed': False, 'rc': 0, 'stdout': json.dumps(result) if result else '', 'stderr': ''}
+''', encoding="utf-8")
+                config = root / "ansible.cfg"
+                config.write_text("[defaults]\naction_plugins = " + str(actions) + "\n", encoding="utf-8")
+                guard_tasks = deepcopy(block[:stop + 1])
+                guard_tasks.append({"name": "Forbidden apply marker",
+                                    "ansible.builtin.command": {"argv": ["kubectl", "apply", "FORBIDDEN"]}})
+                for task in guard_tasks:
+                    if "ansible.builtin.command" in task:
+                        task["inert_command"] = task.pop("ansible.builtin.command")
+                play = [{"hosts": "localhost", "connection": "local", "gather_facts": False,
+                         "become": False, "vars": {
+                             "trace": str(trace), "collision_resource": resource,
+                             "collision_namespace": namespace,
+                             "rm_k8s_observability_path": "/run/continuum-observability-" + "a" * 32,
+                             "rm_k8s_observability_expected_nodes": {"control": "192.0.2.1", "worker": "192.0.2.2"},
+                             "rm_k8s_observability_absent_objects": _guards(SOURCE_OBJECTS),
+                             "rm_k8s_observability_crds": [row["name"] for row in SOURCE_OBJECTS
+                                                           if row["kind"] == "CustomResourceDefinition"],
+                         }, "tasks": guard_tasks}]
+                path = root / "play.yml"
+                path.write_text(yaml.safe_dump(play, sort_keys=False), encoding="utf-8")
+                environment = dict(os.environ, ANSIBLE_CONFIG=str(config), ANSIBLE_HOME=str(root / "home"),
+                                   ANSIBLE_LOCAL_TEMP=str(root / "tmp"), ANSIBLE_NOCOLOR="1")
+                result = subprocess.run([shutil.which("ansible-playbook"), "-i", "localhost,", str(path)],
+                                        cwd=repo, env=environment, capture_output=True, text=True,
+                                        check=False, timeout=30)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("Refusing existing monitoring write target", result.stdout + result.stderr)
+                calls = [json.loads(line) for line in trace.read_text().splitlines()]
+                self.assertFalse(any("apply" in call for call in calls))
+                self.assertEqual(sentinel.read_bytes(), b"preserve unrelated evidence")
 
 
 @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
@@ -410,7 +506,8 @@ class KubernetesObservabilityExecutionTests(unittest.TestCase):
     def _run_policy(self, root, scenario="success", external="192.0.2.2"):
         repo_root = Path(__file__).resolve().parents[2]
         source = repo_root / "roles/resource_manager/k8s_observability/tasks/main.yml"
-        tasks = yaml.safe_load(source.read_text(encoding="utf-8"))[4:]
+        tasks = [task for task in yaml.safe_load(source.read_text(encoding="utf-8"))
+                 if task["name"] == "Verify Kubernetes observability readiness"]
         trace = root / "calls.jsonl"
         binaries = root / "bin"
         actions = root / "actions"
