@@ -305,7 +305,6 @@ def resolve_experiment(
 ) -> ResolvedExperiment:
     """Resolve the three canonical YAML documents once into immutable settings."""
     path = Path(path).resolve()
-    registry = descriptors if descriptors is not None else discover_modules()
     experiment, experiment_source = _load(
         path, "ContinuumExperiment", {"use", "run", "infrastructure", "benchmark"}
     )
@@ -318,6 +317,26 @@ def resolve_experiment(
     ).resolve()
     environment, env_source = _load(env_path, "ContinuumEnvironment", {"provider"})
     profile, sw_source = _load(sw_path, "ContinuumSoftware", {"software"})
+    return resolve_documents(
+        experiment,
+        environment,
+        profile,
+        (experiment_source, env_source, sw_source),
+        descriptors=descriptors,
+    )
+
+
+def resolve_documents(
+    experiment: dict,
+    environment: dict,
+    profile: dict,
+    sources: tuple[SourceIdentity, ...],
+    *,
+    descriptors: DescriptorRegistry | None = None,
+) -> ResolvedExperiment:
+    """Validate composed intent with its original source context, without reading files."""
+    path, env_path, sw_path = (source.path for source in sources)
+    registry = descriptors if descriptors is not None else discover_modules()
     run = _resolve_run(experiment.get("run"), path)
     infrastructure = _resolve_infrastructure(experiment.get("infrastructure"), path)
     provider = _resolve_provider(environment.get("provider"), env_path, registry)
@@ -352,6 +371,6 @@ def resolve_experiment(
         provider,
         modules,
         benchmark,
-        (experiment_source, env_source, sw_source),
+        sources,
         bindings,
     )

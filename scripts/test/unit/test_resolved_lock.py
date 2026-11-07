@@ -1,0 +1,217 @@
+"""Tests for canonical resolved lock writing, replay and resume compatibility."""
+
+from dataclasses import replace
+import hashlib
+import json
+from pathlib import Path
+import stat
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import (
+    LockDurabilityError,
+    load_lock,
+    prepare_lock,
+    write_lock,
+)
+from resource_manager.owned_plan import plan_snapshot
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CASE = ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
+
+
+class ResolvedLockTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "experiment.yaml"
+        self.env_path = self.root / "environment.yaml"
+        self.software_path = self.root / "software.yaml"
+        self.lock_path = self.root / "private" / "experiment.lock.json"
+        self.source = yaml.safe_load(CASE.read_bytes())
+        self.source["benchmark"] = self.source["benchmark"]["pipeline"][0]
+        self.source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
+        self.source["use"] = {"environment": "environment.yaml", "software": "software.yaml"}
+        profiles = ROOT / "configs/profiles"
+        self.environment = yaml.safe_load(
+            (profiles / "environment/local-qemu-netperf-ip101.yaml").read_bytes()
+        )
+        self.environment["provider"]["config"]["base_path"] = str(self.root / "old/../base")
+        self.software = yaml.safe_load(
+            (profiles / "software/k8s-endpoint-runtime.yaml").read_bytes()
+        )
+        del self.software["software"]["modules"][0]["config"]["kube_version"]
+
+    def resolve(self):
+        for path, source in (
+            (self.path, self.source),
+            (self.env_path, self.environment),
+            (self.software_path, self.software),
+        ):
+            path.write_text(yaml.safe_dump(source), encoding="utf-8")
+        return resolve_experiment(self.path)
+
+    def rewrite_with_checksum(self, document):
+        payload = document["payload"]
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        document["payload_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
+        self.lock_path.write_text(json.dumps(document), encoding="utf-8")
+
+    def test_replay_preserves_defaults_scope_plan_and_source_receipts_offline(self):
+        original = self.resolve()
+        expected_sources = [
+            hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in (self.path, self.env_path, self.software_path)
+        ]
+        self.path.write_text("tampered", encoding="utf-8")
+        self.env_path.unlink()
+        self.software_path.unlink()
+        written = write_lock(self.lock_path, original)
+        document = json.loads(self.lock_path.read_bytes())
+        self.assertEqual(stat.S_IMODE(self.lock_path.stat().st_mode), 0o600)
+        self.assertEqual(document["schema_version"], 2)
+        self.assertEqual(
+            [entry["sha256"] for entry in document["payload"]["sources"]], expected_sources
+        )
+        self.assertEqual(original.provider.config["base_path"], str(self.root / "base"))
+        self.assertEqual(original.software[0].config["kube_version"], "v1.27.0")
+        resolved, plan = load_lock(self.lock_path)
+        self.assertEqual(resolved, original)
+        self.assertEqual(prepare_lock(resolved).serialized, written.serialized)
+        self.assertEqual(plan_snapshot(plan), plan_snapshot(written.plan))
+        self.assertEqual(resolved.sources, original.sources)
+
+    def test_rejects_legacy_lock_and_detects_checksum_mismatch(self):
+        write_lock(self.lock_path, self.resolve())
+        document = json.loads(self.lock_path.read_bytes())
+        document["payload"]["settings"]["run"]["registry_refresh"] = "all"
+        self.lock_path.write_text(json.dumps(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "payload checksum"):
+            load_lock(self.lock_path)
+        self.lock_path.write_text('{"kind":"ContinuumExperimentLock","schema_version":1}')
+        with self.assertRaisesRegex(ValueError, "schema_version"):
+            load_lock(self.lock_path)
+
+    def test_roundtrip_preserves_exponents_and_non_bmp_unicode(self):
+        overrides = self.source["infrastructure"]["network"]["overrides"]
+        overrides["cloud_latency_avg"] = 1e-7
+        overrides["cloud_throughput"] = 1e25
+        self.source["benchmark"]["tags"]["benchmark.role"] = "sample 🛰"
+        original = self.resolve()
+        write_lock(self.lock_path, original)
+        replay, _ = load_lock(self.lock_path)
+        self.assertEqual(replay, original)
+        self.assertEqual(replay.infrastructure.network.overrides["cloud_latency_avg"], 1e-7)
+        self.assertEqual(replay.infrastructure.network.overrides["cloud_throughput"], 1e25)
+        self.assertEqual(replay.benchmark.tags["benchmark.role"], "sample 🛰")
+
+    def test_rejects_duplicate_keys_and_nonfinite_json_numbers(self):
+        write_lock(self.lock_path, self.resolve())
+        source = self.lock_path.read_text(encoding="utf-8")
+        for raw, diagnostic in (
+            (source.replace('"schema_version":2', '"schema_version":1,"schema_version":2'),
+             "duplicate JSON key"),
+            (source.replace('"schema_version":2', '"schema_version":NaN'), "non-finite"),
+            (source.replace('"schema_version":2', '"schema_version":1e999'), "non-finite"),
+        ):
+            with self.subTest(diagnostic=diagnostic):
+                self.lock_path.write_text(raw, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    load_lock(self.lock_path)
+
+    def test_rejects_rechecksummed_tampering_and_boolean_integer_equivalence(self):
+        written = write_lock(self.lock_path, self.resolve())
+        for field in ("action", "scope", "assignment"):
+            with self.subTest(field=field):
+                document = json.loads(written.serialized)
+                payload = document["payload"]
+                module = payload["settings"]["software"]["modules"][0]
+                if field == "action":
+                    payload["plan"]["phases"][1]["actions"][0]["vm_ids"][0] = True
+                elif field == "scope":
+                    module["scope_identities"][0]["vm_id"] = 9
+                else:
+                    module["resolved_vm_ids"][0] = 9
+                self.rewrite_with_checksum(document)
+                with self.assertRaisesRegex(ValueError, "recomputed"):
+                    load_lock(self.lock_path)
+
+    def test_rejects_invalid_source_receipts_even_with_recomputed_checksum(self):
+        written = write_lock(self.lock_path, self.resolve())
+        for key, value in (("sha256", "A" * 64), ("path", "relative.yaml"), ("role", "software")):
+            with self.subTest(key=key):
+                document = json.loads(written.serialized)
+                document["payload"]["sources"][0][key] = value
+                self.rewrite_with_checksum(document)
+                with self.assertRaisesRegex(ValueError, "sources"):
+                    load_lock(self.lock_path)
+
+    def test_replay_keeps_single_clause_software_union(self):
+        self.software["software"]["modules"][0]["assign_to"] = {
+            "any_of": [{"cluster": "cloud-1"}]
+        }
+        original = self.resolve()
+        written = write_lock(self.lock_path, original)
+        resolved, _ = load_lock(self.lock_path)
+        self.assertEqual(prepare_lock(resolved).serialized, written.serialized)
+        self.assertEqual(
+            next(module.selector.id for module in resolved.software if module.id == "k8s-main"),
+            original.software[0].selector.id,
+        )
+
+    def test_semantic_validation_uses_original_profile_path_without_reading_it(self):
+        written = write_lock(self.lock_path, self.resolve())
+        self.software_path.unlink()
+        document = json.loads(written.serialized)
+        module = document["payload"]["settings"]["software"]["modules"][0]
+        module["config"]["invalid_option"] = True
+        self.rewrite_with_checksum(document)
+        with self.assertRaisesRegex(ValueError, "software.yaml.*invalid_option"):
+            load_lock(self.lock_path)
+
+    def test_resume_fingerprint_separates_phase_intent_from_installed_contract(self):
+        fresh = prepare_lock(self.resolve()).resume_fingerprint
+        self.software["software"]["modules"].reverse()
+        self.assertEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        self.software["software"]["modules"].reverse()
+        self.source["run"] = {"targets": ["infrastructure"], "prepare_for_resume": True}
+        del self.source["benchmark"]
+        self.assertEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        self.source["run"] = {"targets": ["software"], "registry_refresh": "all"}
+        self.environment["provider"]["config"]["delete_on_exit"] = True
+        self.assertEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        self.software["software"]["modules"][0]["config"]["cache_worker"] = True
+        self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        self.software["software"]["modules"][0]["config"]["cache_worker"] = False
+        self.environment["provider"]["config"]["base_path"] = str(self.root / "other")
+        self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+        self.environment["provider"]["config"]["base_path"] = str(self.root / "base")
+        self.source["infrastructure"]["clusters"][0]["resources"]["vms"]["spec"]["cores"] = 3
+        self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint, fresh)
+
+    def test_pre_replace_failure_preserves_old_lock_and_cleans_temp(self):
+        experiment = self.resolve()
+        before = write_lock(self.lock_path, experiment)
+        updated = replace(experiment, run=replace(experiment.run, registry_refresh="all"))
+        with patch("input.configuration.resolved_lock.os.replace", side_effect=OSError("replace")):
+            with self.assertRaisesRegex(OSError, "replace"):
+                write_lock(self.lock_path, updated)
+        self.assertEqual(self.lock_path.read_bytes(), before.serialized)
+        self.assertEqual(list(self.lock_path.parent.iterdir()), [self.lock_path])
+
+    def test_post_replace_directory_sync_error_identifies_published_lock(self):
+        experiment = self.resolve()
+        prepare = replace(experiment, run=replace(experiment.run, registry_refresh="all"))
+        write_lock(self.lock_path, experiment)
+        with patch(
+            "input.configuration.resolved_lock.os.fsync", side_effect=(None, OSError("sync"))
+        ):
+            with self.assertRaisesRegex(LockDurabilityError, "replaced.*directory"):
+                write_lock(self.lock_path, prepare)
+        self.assertEqual(self.lock_path.read_bytes(), prepare_lock(prepare).serialized)
