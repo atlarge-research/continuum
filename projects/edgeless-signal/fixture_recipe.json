@@ -1,0 +1,64 @@
+{
+  "bounds": {
+    "archive_members": 6000,
+    "cache_bytes": 67108864,
+    "decoded_source_bytes": 16777216,
+    "matrix_bytes": 16777216,
+    "metadata_bytes_each": 1048576,
+    "wall_seconds": 1800,
+    "wav_bytes": 16384
+  },
+  "identity": "r06-tomato-v1",
+  "kind": "R06TomatoFixtureRecipe",
+  "label_map": {
+    "Tomato Cut": 1,
+    "Tomato Dry": 0
+  },
+  "model_gate": "No model execution, training, weights, inference or function qualification in this recipe.",
+  "preprocessing": {
+    "attribution": "The published companion script omits its loader/scaling/split. This exact scaling and split are new Continuum R06 choices.",
+    "labels_dtype": "uint8",
+    "scale": "IEEE754float32(v/32768) for each int16 v in original order",
+    "shape": [
+      1001,
+      1
+    ],
+    "tensor_byte_order": "little",
+    "tensor_dtype": "float32",
+    "transforms": "No resample, crop, pad, DC removal, normalization fitting, augmentation, FFT or filtering.",
+    "wav": "exact standard 2046-byte RIFF/WAVE PCM format1 little-endian signed16 mono500000Hz1001frames"
+  },
+  "schema_version": 1,
+  "seed": 20261107,
+  "selection": {
+    "duplicates": "Reject equal WAV, PCM or tensor content across all tomato samples; no replacements.",
+    "fixture_domain": "fixture",
+    "fixture_order": "label; ranked plant; numeric sound_id",
+    "fixture_plants_per_label": 8,
+    "fixture_remainder": "excluded_fixture_plant_remainder: exclude every other sound of fixture plants from training and validation",
+    "ranking": "SHA256(UTF8(JSON([identity,seed,domain,label,numeric_plant_id],separators=(comma,colon)))) with numeric plant_id tie break",
+    "sample_id": "tomato:<canonical plant_id>:<canonical sound_id>",
+    "sounds": "two smallest numeric sound_ids",
+    "sounds_per_fixture_plant": 2,
+    "training_validation_order": "numeric label; numeric plant_id; numeric sound_id",
+    "validation_domain": "validation",
+    "validation_plants_per_label": "ceil(all remaining plants / 5)"
+  },
+  "sources": {
+    "archive": {
+      "bytes": 10003060,
+      "sha256": "5134d53a9d5e8d225bfa1c31d13d0c7f9da09b4c9edb9749168aa9a2ef0a1b63",
+      "url": "https://zenodo.org/records/7796180/files/PlantSounds.zip?download=1"
+    },
+    "code": {
+      "bytes": 2389,
+      "sha256": "276e96a9757254516c19c5f1cd4f5845d1204c891b74c221b30e0ab014deef17",
+      "url": "https://zenodo.org/records/7612742/files/CNN_sounds_classifier.py?download=1"
+    },
+    "readme": {
+      "bytes": 806,
+      "sha256": "2e5c7c4b47f967d8a0ef073a0faa39a793ce5689fd0f618bbf7907a5451871ba",
+      "url": "https://zenodo.org/records/7796180/files/README.md?download=1"
+    }
+  }
+}
