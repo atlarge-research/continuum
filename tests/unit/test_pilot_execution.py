@@ -297,6 +297,32 @@ class PilotExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "machine"):
             load_admission(self.path)
 
+    def test_pilot_routes_retained_legs_with_one_resolved_experiment(self):
+        for targets in (("infrastructure",), ("software",)):
+            with self.subTest(targets=targets):
+                experiment = replace(self.experiment, run=replace(
+                    self.experiment.run, targets=targets,
+                ))
+                prepared = Mock(experiment=experiment)
+                with (
+                    patch.object(pilot_execution, "resolve_experiment", return_value=experiment)
+                    as resolve,
+                    patch.object(pilot_execution, "prepare_lock", return_value=prepared) as prepare,
+                    patch.object(pilot_execution, "_run_retained_experiment", create=True)
+                    as retained,
+                    patch.object(pilot_execution, "load_admission") as admission,
+                ):
+                    result = run_pilot(
+                        "case.yaml", "admission.json", repo_root=self.root,
+                        attest_sshd=Mock(), run_benchmark=Mock(), finalize_result=Mock(),
+                        benchmark_success_type=SuccessfulBenchmark,
+                    )
+                self.assertIs(result, retained.return_value)
+                resolve.assert_called_once_with("case.yaml")
+                prepare.assert_called_once_with(experiment)
+                self.assertEqual(retained.call_args.args, (experiment, prepared, "admission.json"))
+                admission.assert_not_called()
+
     def test_admission_rejects_a_writable_untrusted_ancestor(self):
         self.root.chmod(0o777)
         with self.assertRaisesRegex(ValueError, "untrusted ancestor"):

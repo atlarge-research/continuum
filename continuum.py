@@ -251,7 +251,34 @@ def main(args):
 
 def _report_pilot_result(result_path):
     from modules.benchmarks.result_bundle import load_result_bundle
+    from input.configuration.runtime_receipt import read_json_object
+    from modules.pilot_execution import RetainedLegCompletion
 
+    if isinstance(result_path, RetainedLegCompletion):
+        completion = result_path
+        if (
+            completion.phase_completed not in ("infrastructure", "software")
+            or completion.guests != "intentionally-retained" or completion.cleanup != "verified"
+            or completion.primary_failure is not None or completion.cleanup_failures
+            or completion.uncertain_resources
+        ):
+            return 1
+        result_path = completion.directory / "retained_leg.json"
+        document = read_json_object(result_path, "retained leg")
+        expected = {
+            "kind": "ContinuumRetainedLeg", "schema_version": 1,
+            "run_id": completion.run_id, "lock_sha256": completion.lock_sha256,
+            "phase_completed": completion.phase_completed, "guests": completion.guests,
+            "temporary_resource_cleanup": completion.cleanup,
+            "primary_failure_type": None, "cleanup_failures": [], "uncertain_resources": [],
+        }
+        if (
+            type(document.get("schema_version")) is not int
+            or any(document.get(key) != value for key, value in expected.items())
+        ):
+            return 1
+        print(result_path)
+        return 0
     result = load_result_bundle(result_path.parent)
     print(result_path)
     return 0 if result["acceptance"]["passed"] else 1
@@ -263,14 +290,20 @@ def _run_admitted_pilot(source, admission_path, *, verbose):
         BenchmarkExecution, finalize_result, run_benchmark,
     )
     from modules.infrastructure.qemu.sshd_admission import attest_sshd
-    from modules.pilot_execution import run_pilot
+    from modules.pilot_execution import RetainedLegFailure, run_pilot
 
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
-    result_path = run_pilot(
-        source, admission_path, repo_root=Path(__file__).resolve().parent,
-        attest_sshd=attest_sshd, run_benchmark=run_benchmark, finalize_result=finalize_result,
-        benchmark_success_type=BenchmarkExecution,
-    )
+    try:
+        result_path = run_pilot(
+            source, admission_path, repo_root=Path(__file__).resolve().parent,
+            attest_sshd=attest_sshd, run_benchmark=run_benchmark, finalize_result=finalize_result,
+            benchmark_success_type=BenchmarkExecution,
+        )
+    except RetainedLegFailure as exc:
+        receipt = exc.completion.directory / "retained_leg.json"
+        if receipt.is_file():
+            logging.error("Retained leg evidence saved to %s", receipt)
+        raise
     return _report_pilot_result(result_path)
 
 

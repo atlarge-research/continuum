@@ -432,9 +432,13 @@ def run_pilot(
     source, admission_path, *, repo_root, attest_sshd, run_benchmark, finalize_result,
     benchmark_success_type,
 ):
-    """Run the staged pilot; caller binds the concrete benchmark and result adapters."""
+    """Run an admitted fresh benchmark or one supported retained preparation leg."""
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    if experiment.run.targets in (("infrastructure",), ("software",)):
+        return _run_retained_experiment(
+            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+        )
     admission = load_admission(admission_path)
     _validate_pilot(experiment, prepared, admission)
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
@@ -657,6 +661,13 @@ def run_retained_leg(source, admission_path, *, repo_root, attest_sshd):
     """
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    return _run_retained_experiment(
+        experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+    )
+
+
+def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd):
+    """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
     admission = load_admission(admission_path, retained=software)
     producer, declarations = _retained_plan(experiment, admission)
