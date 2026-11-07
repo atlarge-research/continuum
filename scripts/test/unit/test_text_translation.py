@@ -33,6 +33,45 @@ class TextTranslationOptionTests(unittest.TestCase):
 class TextTranslationImageSelectionTests(unittest.TestCase):
     """Validate immutable sources and source-independent run-local names."""
 
+    def test_typed_translation_pin_keeps_index_platform_and_config_distinct(self):
+        """The translation index is explicitly tied to its trusted amd64 leaf and config."""
+        source = (
+            "redplanet00/continuum-text-translation-publisher"
+            "@sha256:502142b93182c63f1225165f44d0308537aac95ee75a99b6f0ba19e668f6f6bf"
+        )
+        declaration = image_requirements.ImageDeclaration(
+            "benchmark.stage:translation", "endpoint", source,
+            "text_translation_publisher_en-nl-8aad73b-r1", (1,), "linux/amd64",
+        )
+        self.assertNotEqual(declaration.source_digest, declaration.source_manifest_digest)
+        self.assertEqual(
+            declaration.source_manifest_digest,
+            "sha256:131c660632302a286541d4d7c1e5e313751eae0d260a59d7929899af3c0a010f",
+        )
+        self.assertEqual(
+            declaration.expected_config_digest,
+            "sha256:5fab1472b1ba67c56b86dcb48c7d9aeee270604a42514f0edf6f853988f57cfe",
+        )
+        prefix = f"local:5000/{declaration.local_name}@"
+        expected = prefix + declaration.source_manifest_digest
+        self.assertEqual(
+            image_requirements.verified_image_ref(
+                (declaration,), {declaration.local_name: expected},
+                "local:5000", declaration.owner, declaration.role,
+            ),
+            expected,
+        )
+        with self.assertRaisesRegex(ValueError, "Unexpected verified image digest"):
+            image_requirements.verified_image_ref(
+                (declaration,), {declaration.local_name: prefix + declaration.source_digest},
+                "local:5000", declaration.owner, declaration.role,
+            )
+        with self.assertRaisesRegex(ValueError, "Translation"):
+            image_requirements.ImageDeclaration(
+                "benchmark.stage:translation", "endpoint", source,
+                declaration.local_name, (1,), "linux/arm64",
+            )
+
     def test_catalog_pins_published_images_by_oci_index_digest(self):
         """The maintained images are selected only by their published OCI digests."""
         source_refs = image_requirements._resolve_catalog_sources(  # pylint: disable=protected-access

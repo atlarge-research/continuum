@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Callable
+from typing import Callable, Iterable, Mapping
 
 from . import config_access, module_registry
 
@@ -125,7 +125,18 @@ _LOCAL_IMAGE_CONFIG_DIGEST_BY_SOURCE = {
     _TEXT_TRANSLATION_PUBLISHER_SOURCE: _TEXT_TRANSLATION_PUBLISHER_CONFIG_DIGEST,
     _TEXT_TRANSLATION_SUBSCRIBER_SOURCE: _TEXT_TRANSLATION_SUBSCRIBER_CONFIG_DIGEST,
 }
+_TRANSLATION_PLATFORM_MANIFESTS = {
+    _TEXT_TRANSLATION_PUBLISHER_SOURCE:
+        "sha256:131c660632302a286541d4d7c1e5e313751eae0d260a59d7929899af3c0a010f",
+    _TEXT_TRANSLATION_SUBSCRIBER_SOURCE:
+        "sha256:183227758afcf34482871ef704ffc6c26d2a3f616bab2b9cd2b9f8618f41d821",
+}
 _SHA256_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
+_REPOSITORY_COMPONENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
+_AUTHORITY_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+_OWNER_OR_ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
+_PINNED_PLATFORMS = frozenset({"linux/amd64", "linux/arm64", "linux/arm64/v8"})
 
 
 @dataclass(frozen=True)
@@ -155,6 +166,168 @@ def source_ref_is_digest_pinned(source_ref: str) -> bool:
 def is_valid_sha256_digest(value: object) -> bool:
     """Return whether a value is a canonical sha256 digest string."""
     return isinstance(value, str) and _SHA256_DIGEST_PATTERN.fullmatch(value) is not None
+
+
+def is_supported_image_platform(value: object) -> bool:
+    """Return whether the pinned-image path supports this guest platform."""
+    return isinstance(value, str) and value in _PINNED_PLATFORMS
+
+
+def _has_registry_marker(value: str) -> bool:
+    return "." in value or ":" in value or value == "localhost"
+
+
+def _is_registry_authority(value: str) -> bool:
+    host, separator, port = value.partition(":")
+    return (
+        _has_registry_marker(value)
+        and len(host) <= 253
+        and all(_AUTHORITY_LABEL.fullmatch(label) for label in host.split("."))
+        and (not separator or bool(re.fullmatch(r"[1-9][0-9]{0,4}", port))
+             and int(port) <= 65535)
+    )
+
+
+def _validate_image_name(value: str, *, local: bool) -> str | None:
+    """Check the supported repository/tag grammar and return the digest, if present."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("Expected a nonempty image reference")
+    reference, digest_separator, digest = value.partition("@")
+    if digest_separator and (local or not is_valid_sha256_digest(digest)):
+        raise ValueError(f"Invalid image digest reference: {value!r}")
+    prefix, slash, name = reference.rpartition("/")
+    repository_name, tag_separator, tag = name.partition(":")
+    if tag_separator and (digest_separator or not _TAG.fullmatch(tag)):
+        raise ValueError(f"Invalid image tag: {value!r}")
+    if not (local or digest_separator or tag_separator):
+        raise ValueError(f"Expected an explicit source tag or digest: {value!r}")
+    repository = prefix.split("/") + [repository_name] if slash else [repository_name]
+    first = repository[0]
+    if len(repository) > 1 and _has_registry_marker(first):
+        if local or not _is_registry_authority(first):
+            raise ValueError(f"Invalid image registry authority: {value!r}")
+        repository = repository[1:]
+    if (
+        len("/".join(repository)) > 255
+        or any(not _REPOSITORY_COMPONENT.fullmatch(part) for part in repository)
+    ):
+        raise ValueError(f"Invalid image repository: {value!r}")
+    return digest if digest_separator else None
+
+
+@dataclass(frozen=True)
+class ImageDeclaration:
+    """A module's image binding for one named role and explicitly planned guests."""
+
+    owner: str
+    role: str
+    source_ref: str
+    local_name: str
+    target_vm_ids: tuple[int, ...]
+    platform: str | None = None
+    expected_config_digest: str | None = None
+
+    def __post_init__(self):
+        if any(
+            not isinstance(part, str) or not _OWNER_OR_ROLE.fullmatch(part)
+            for part in (self.owner, self.role)
+        ):
+            raise ValueError("Invalid image declaration owner or role")
+        source_digest = _validate_image_name(self.source_ref, local=False)
+        _validate_image_name(self.local_name, local=True)
+        if self.local_name.endswith(":latest"):
+            object.__setattr__(self, "local_name", self.local_name.rsplit(":", 1)[0])
+        if (
+            not isinstance(self.target_vm_ids, tuple)
+            or not self.target_vm_ids
+            or any(
+                not isinstance(vm_id, int) or isinstance(vm_id, bool) or vm_id < 1
+                for vm_id in self.target_vm_ids
+            )
+            or len(set(self.target_vm_ids)) != len(self.target_vm_ids)
+        ):
+            raise ValueError("Image targets must be distinct positive VM IDs")
+        object.__setattr__(self, "target_vm_ids", tuple(sorted(self.target_vm_ids)))
+        if self.source_ref in _TRANSLATION_PLATFORM_MANIFESTS:
+            config_digest = _LOCAL_IMAGE_CONFIG_DIGEST_BY_SOURCE[self.source_ref]
+            if (
+                self.platform != "linux/amd64"
+                or self.local_name != _LOCAL_IMAGE_NAMES_BY_SOURCE[self.source_ref]
+                or self.expected_config_digest not in (None, config_digest)
+            ):
+                raise ValueError("Translation image declaration disagrees with its trusted pin")
+            object.__setattr__(self, "expected_config_digest", config_digest)
+        if (source_digest is not None or self.platform is not None) and (
+            not is_supported_image_platform(self.platform)
+        ):
+            raise ValueError("Image declaration requires a supported guest platform")
+        if self.expected_config_digest is not None and (
+            source_digest is None or not is_valid_sha256_digest(self.expected_config_digest)
+        ):
+            raise ValueError("Invalid expected image config digest")
+
+    @property
+    def source_digest(self) -> str | None:
+        """Return the digest pinned in the external source reference."""
+        return self.source_ref.partition("@")[2] or None
+
+    @property
+    def source_manifest_digest(self) -> str | None:
+        """Return the runnable leaf pin, using the trusted leaf for translation indexes."""
+        return _TRANSLATION_PLATFORM_MANIFESTS.get(self.source_ref, self.source_digest)
+
+
+def validate_image_declarations(
+    declarations: Iterable[ImageDeclaration],
+) -> tuple[ImageDeclaration, ...]:
+    """Order declarations and reject conflicting bindings before registry access."""
+    bindings = {}
+    aliases = {}
+    for declaration in declarations:
+        if not isinstance(declaration, ImageDeclaration):
+            raise ValueError("Expected a typed image declaration")
+        binding = (declaration.owner, declaration.role)
+        if binding in bindings:
+            raise ValueError(f"Duplicate image declaration: {binding!r}")
+        bindings[binding] = declaration
+        identity = (
+            declaration.source_ref, declaration.platform, declaration.expected_config_digest,
+        )
+        if aliases.setdefault(declaration.local_name, identity) != identity:
+            raise ValueError(f"Conflicting image alias: {declaration.local_name!r}")
+    return tuple(bindings[binding] for binding in sorted(bindings))
+
+
+def verified_image_ref(
+    declarations: Iterable[ImageDeclaration],
+    verified_refs: Mapping[str, str],
+    registry: str,
+    owner: str,
+    role: str,
+) -> str:
+    """Resolve an execution's verified immutable image for an exact owner and role."""
+    for declaration in validate_image_declarations(declarations):
+        if (declaration.owner, declaration.role) == (owner, role):
+            break
+    else:
+        raise ValueError(f"No image declaration for {(owner, role)!r}")
+
+    if not isinstance(registry, str) or not _is_registry_authority(registry):
+        raise ValueError("Invalid runtime image registry authority")
+    if not isinstance(verified_refs, Mapping):
+        raise ValueError("Missing verified runtime image references")
+    repository = _local_repo_name(declaration.local_name)
+    prefix = f"{registry}/{repository}@"
+    verified = verified_refs.get(declaration.local_name)
+    if not isinstance(verified, str) or not verified.startswith(prefix):
+        raise ValueError(f"Missing or invalid verified image for {(owner, role)!r}")
+    digest = verified[len(prefix):]
+    if not is_valid_sha256_digest(digest):
+        raise ValueError(f"Invalid verified image digest for {(owner, role)!r}")
+    expected_digest = declaration.source_manifest_digest
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError(f"Unexpected verified image digest for {(owner, role)!r}")
+    return verified
 
 
 def expected_local_config_digest(source_ref: str) -> str | None:
