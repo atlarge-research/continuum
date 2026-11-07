@@ -1,6 +1,7 @@
 """Offline coverage of the local canonical QEMU runtime boundary."""
 
 from dataclasses import replace
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -41,6 +42,134 @@ def _experiment(base_path):
 
 class QemuRuntimeTests(unittest.TestCase):
     """Check pure planning and the boundary around host effects."""
+
+    def test_deploy_keeps_guard_across_phase_and_exact_failure_teardown(self):
+        """Use the original verified identities when the phase body fails."""
+        launch = _phase_launch()
+        qemu = runtime.qemu
+        installer = Mock()
+        events = []
+        domains = _bound_fixture(launch)
+        baseline = frozenset({"protected"})
+
+        @contextmanager
+        def guard():
+            events.append("lock")
+            try:
+                yield
+            finally:
+                events.append("unlock")
+
+        def destroy(_config, _owner, bound):
+            self.assertEqual(bound, domains)
+            events.append("destroy")
+            raise RuntimeError("teardown failure")
+
+        with (
+            patch.object(runtime, "inspect", return_value=baseline),
+            patch.object(runtime, "account_guard", side_effect=guard),
+            patch.object(runtime, "_create_workspace"),
+            patch.object(qemu, "start", side_effect=lambda *_a, **_k: events.append("start"))
+            as start,
+            patch.object(qemu, "bind_new_domains", return_value=(domains, ())) as bind,
+            patch.object(runtime, "_verify_guest_ssh"),
+            patch.object(qemu, "destroy_bound_domains", side_effect=destroy),
+            patch.object(qemu, "scrub_unattached_seeds"),
+        ):
+            with self.assertLogs(level="ERROR"):
+                with self.assertRaisesRegex(RuntimeError, "phase failure"):
+                    with runtime.deploy(launch, base_installer=installer, **_deployment_options(launch)) as live:
+                        events.append("phase")
+                        self.assertEqual(live.bindings[0].uuid, domains[0].uuid)
+                        self.assertEqual(live.allocations[0].vm_id, 1)
+                        self.assertEqual(live.owners[0].workspace, Path("/allocation"))
+                        self.assertEqual(live.ssh_key, Path(launch.config["ssh_key"]))
+                        self.assertEqual(live.known_hosts, Path(launch.config["ssh_known_hosts_file"]))
+                        raise RuntimeError("phase failure")
+        self.assertEqual(events, ["lock", "start", "phase", "destroy", "unlock"])
+        self.assertEqual(bind.call_count, 2)
+        self.assertIs(start.call_args.kwargs["base_installer"], installer)
+
+    def test_changed_binding_during_ssh_never_reaches_phase_or_targets_replacement(self):
+        """Rollback stays pinned to the initial identities when a domain changes."""
+        launch = _phase_launch()
+        domains = _bound_fixture(launch)
+        replacement = (replace(domains[0], uuid="replacement"), *domains[1:])
+        with (
+            patch.object(runtime, "inspect", return_value=frozenset()),
+            patch.object(runtime, "account_guard"),
+            patch.object(runtime, "_create_workspace"),
+            patch.object(runtime.qemu, "start"),
+            patch.object(runtime.qemu, "bind_new_domains",
+                         side_effect=[(domains, ()), (replacement, ())]),
+            patch.object(runtime, "_verify_guest_ssh"),
+            patch.object(runtime.qemu, "destroy_bound_domains") as destroy,
+            patch.object(runtime.qemu, "scrub_unattached_seeds"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "bindings changed during pinned SSH"):
+                with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)):
+                    self.fail("changed bindings admitted")
+        destroy.assert_called_once_with(launch.config, launch.owner, domains)
+
+    def test_deploy_success_retains_or_destroys_exact_domains_as_requested(self):
+        """Teardown runs after the phase body and only when configured."""
+        for delete in (False, True):
+            with self.subTest(delete=delete):
+                launch = _phase_launch()
+                launch.config["infrastructure"]["delete"] = delete
+                domains = _bound_fixture(launch)
+                with (
+                    patch.object(runtime, "inspect", return_value=frozenset()),
+                    patch.object(runtime, "account_guard"),
+                    patch.object(runtime, "_create_workspace"),
+                    patch.object(runtime.qemu, "start"),
+                    patch.object(runtime.qemu, "bind_new_domains", return_value=(domains, ())),
+                    patch.object(runtime, "_verify_guest_ssh"),
+                    patch.object(runtime.qemu, "destroy_bound_domains") as destroy,
+                    patch.object(runtime.qemu, "scrub_unattached_seeds") as scrub,
+                ):
+                    with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)):
+                        destroy.assert_not_called()
+                        scrub.assert_not_called()
+                    if delete:
+                        destroy.assert_called_once_with(launch.config, launch.owner, domains)
+                        scrub.assert_called_once_with(launch.config, launch.owner)
+                    else:
+                        destroy.assert_not_called()
+                        scrub.assert_not_called()
+
+    def test_partial_requested_teardown_scrubs_and_preserves_destroy_failure(self):
+        """Secondary scrub failure must not replace the exact teardown error."""
+        launch = _phase_launch()
+        domains = _bound_fixture(launch)
+        with (
+            patch.object(runtime, "inspect", return_value=frozenset()),
+            patch.object(runtime, "account_guard"),
+            patch.object(runtime, "_create_workspace"),
+            patch.object(runtime.qemu, "start"),
+            patch.object(runtime.qemu, "bind_new_domains", return_value=(domains, ())),
+            patch.object(runtime, "_verify_guest_ssh"),
+            patch.object(runtime.qemu, "destroy_bound_domains",
+                         side_effect=RuntimeError("destroy failed")) as destroy,
+            patch.object(runtime.qemu, "scrub_unattached_seeds",
+                         side_effect=RuntimeError("scrub failed")) as scrub,
+        ):
+            with self.assertLogs(level="ERROR") as messages:
+                with self.assertRaisesRegex(RuntimeError, "destroy failed"):
+                    with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)):
+                        pass
+        destroy.assert_called_once_with(launch.config, launch.owner, domains)
+        scrub.assert_called_once_with(launch.config, launch.owner)
+        self.assertIn("scrub failed", " ".join(messages.output))
+
+    def test_deploy_requires_scoped_installer_before_inspecting_host(self):
+        """No recipe may fall back to the old inventory-wide installer."""
+        launch = _phase_launch()
+        with patch.object(runtime, "inspect") as inspect:
+            with self.assertRaisesRegex(ValueError, "scoped base installer"):
+                with runtime.deploy(launch, **_deployment_options(launch)):
+                    self.fail("incomplete recipe admitted")
+        inspect.assert_not_called()
 
     def test_guest_host_key_mismatch_fails_without_retry_or_secret_output(self):
         """A different host key cannot be learned during guest verification."""
@@ -599,3 +728,31 @@ def _with_kubernetes(experiment, vm_ids=(1, 2)):
             freeze({"kube_version": "v1.27.0"}), freeze({}),
         ),),
     )
+
+
+def _phase_launch():
+    return runtime.plan(
+        _with_kubernetes(_experiment(Path("/allocation"))),
+        (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
+        base_recipes={
+            "k8s": runtime.qemu.BaseRecipe(("playbooks/resource_manager/k8s_base_install.yml",), {}),
+        },
+    )
+
+
+def _bound_fixture(launch):
+    return tuple(
+        runtime.qemu.BoundDomain(
+            "local", f"verified-{index}", guest.name,
+            (f"/allocation/.continuum/images/{guest.name}.qcow2",
+             f"/allocation/.continuum/images/user_data_{guest.name}.img"),
+        )
+        for index, guest in enumerate(launch.guests, start=1)
+    )
+
+
+def _deployment_options(launch):
+    return {
+        "bridge": "br0", "gateway": "192.168.0.1", "reserved_ips": launch.addresses,
+        "libvirt_uid": 999,
+    }

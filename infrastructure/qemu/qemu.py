@@ -1454,7 +1454,8 @@ def os_image(config, machines, runner=None):
         logging.info("OS image is already there")
 
 
-def _validate_canonical_base_install(config, machines, base_installer):
+def validate_canonical_base_install(config, machines, base_installer):
+    """Reject incomplete recipes or a missing scoped installer before host effects."""
     if "qemu_base_recipes" not in config:
         return
     names = [name for machine in machines for name in machine.base_names]
@@ -1464,9 +1465,10 @@ def _validate_canonical_base_install(config, machines, base_installer):
     if config["prefetch_image_requirements"]:
         raise ValueError("Canonical QEMU base preloads require a separate pinned-image contract")
     slots = [_canonical_base_recipe(config, name) for name in names]
-    if any(recipe.playbooks for recipe in slots):
-        if not callable(base_installer):
-            raise ValueError("Canonical QEMU base recipes require a scoped base installer")
+    if not callable(base_installer) and (
+        base_installer is not None or any(recipe.playbooks for recipe in slots)
+    ):
+        raise ValueError("Canonical QEMU base recipes require a scoped base installer")
 
 
 def _install_canonical_base_recipes(config, selected_entries, base_installer, *,
@@ -1628,7 +1630,7 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
         base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
     """
-    _validate_canonical_base_install(config, machines, base_installer)
+    validate_canonical_base_install(config, machines, base_installer)
     pinned = config.get("ssh_pinned_host_keys", False)
     if pinned and (len(machines) != 1 or not machines[0].is_local):
         raise ValueError("Pinned QEMU base preparation requires one local owner")
@@ -1877,7 +1879,7 @@ def start_vms(
         placement_backed: The owner buckets already contain canonical placements.
         fresh_workspace: The caller has already verified a fresh exclusive workspace.
     """
-    _validate_canonical_base_install(config, machines, base_installer)
+    validate_canonical_base_install(config, machines, base_installer)
     logging.info("Start VM creation using QEMU")
 
     if runner is None:
@@ -1957,7 +1959,7 @@ def start(
         fresh_workspace: The caller has already verified a fresh exclusive workspace.
         base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
     """
-    _validate_canonical_base_install(config, machines, base_installer)
+    validate_canonical_base_install(config, machines, base_installer)
     if guests is not None:
         guests = tuple(guests)
         generate.validate_placements(

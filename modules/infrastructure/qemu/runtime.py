@@ -20,6 +20,9 @@ from types import MappingProxyType
 from infrastructure import orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
+from modules.infrastructure.qemu.deployment_state import (
+    GuestAllocation, GuestBinding, OwnerWorkspace,
+)
 from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
 
@@ -48,6 +51,18 @@ class LaunchPlan:
     def addresses(self) -> frozenset[str]:
         """The exact guest and base addresses that must be reserved."""
         return frozenset([*(guest.ip for guest in self.guests), *self.owner.base_ips])
+
+
+@dataclass(frozen=True)
+class Deployment:
+    """Verified workload identities and SSH artifact locations for phase callers."""
+
+    owners: tuple[OwnerWorkspace, ...]
+    allocations: tuple[GuestAllocation, ...]
+    bindings: tuple[GuestBinding, ...]
+    domains: tuple[qemu.BoundDomain, ...]
+    ssh_key: Path
+    known_hosts: Path
 
 
 def _validate_scope(experiment, base_recipes):
@@ -379,12 +394,62 @@ def _verify_guest_ssh(launch):
         )
 
 
-def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
-    """Launch the checked local pilot under the account guard and return its bindings."""
-    if any(recipe.playbooks for recipe in launch.config["qemu_base_recipes"].values()):
-        raise ValueError(
-            "QEMU software pilot requires a scoped base installer and a held deployment context"
-        )
+def _deployment(launch, domains):
+    config, owner = launch.config, launch.owner
+    workspace = OwnerWorkspace(
+        owner.name, config["username"], Path(config["infrastructure"]["base_path"]),
+    )
+    allocations = tuple(
+        GuestAllocation(guest.placement.resource.vm_id, guest.placement.owner_id,
+                        guest.name, guest.ip)
+        for guest in launch.guests
+    )
+    by_name = {domain.name: domain for domain in domains}
+    if len(domains) != len(allocations) or set(by_name) != {guest.name for guest in allocations}:
+        raise RuntimeError("Live QEMU guests differ from the planned workload guests")
+    bindings = []
+    for guest in allocations:
+        domain = by_name[guest.name]
+        if domain.owner_id != workspace.owner_id or domain.owner_id != guest.owner_id:
+            raise RuntimeError(f"Live QEMU owner differs for VM {guest.vm_id}")
+        bindings.append(GuestBinding(
+            guest.vm_id, guest.owner_id, workspace.login, guest.name, domain.uuid, guest.ip,
+            Path(domain.disks[0]), Path(domain.disks[1]),
+        ))
+    return Deployment(
+        (workspace,), allocations, tuple(bindings), domains, Path(config["ssh_key"]),
+        Path(config["ssh_known_hosts_file"]),
+    )
+
+
+def _rollback(config, owner, baseline, bound):
+    try:
+        if bound is None:
+            bound, problems = qemu.bind_new_domains(config, owner, baseline)
+            if problems:
+                logging.error("QEMU launch rollback skipped protected domains: %s",
+                              "; ".join(problems))
+        qemu.destroy_bound_domains(config, owner, bound)
+    except (Exception, SystemExit, KeyboardInterrupt) as cleanup_error:
+        logging.error("QEMU launch rollback failed: %s", cleanup_error)
+    _scrub_seeds_after_error(config, owner)
+
+
+def _scrub_seeds_after_error(config, owner):
+    try:
+        qemu.scrub_unattached_seeds(config, owner)
+    except (Exception, SystemExit, KeyboardInterrupt) as cleanup_error:
+        logging.error("QEMU seed cleanup failed: %s", cleanup_error)
+
+
+@contextmanager
+def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer=None):
+    """Hold the account guard through verified provisioning, phases and teardown."""
+    config, owner = launch.config, launch.owner
+    if "qemu_base_recipes" not in config:
+        raise ValueError("QEMU deployment requires explicit canonical base recipes")
+    qemu.validate_canonical_base_install(config, (owner,), base_installer)
+    delete_on_exit = config["infrastructure"]["delete"]
     checks = {
         "bridge": bridge, "gateway": gateway, "reserved_ips": tuple(reserved_ips),
         "libvirt_uid": libvirt_uid,
@@ -393,35 +458,42 @@ def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     with account_guard():
         if inspect(launch, **checks) != baseline:
             raise RuntimeError("System libvirt inventory changed before QEMU launch")
-        config, owner = launch.config, launch.owner
         _create_workspace(launch, libvirt_uid)
         config["ssh_pinned_host_keys"] = True
+        bound = None
         try:
+            installer_options = (
+                {"base_installer": base_installer} if base_installer is not None else {}
+            )
             qemu.start(config, (owner,), guests=launch.guests,
-                       bridge_gateway=(bridge, gateway), fresh_workspace=True)
+                       bridge_gateway=(bridge, gateway), fresh_workspace=True, **installer_options)
             bound, problems = qemu.bind_new_domains(config, owner, baseline)
             if problems:
+                logging.error("QEMU launch rollback skipped protected domains: %s",
+                              "; ".join(problems))
                 raise RuntimeError("QEMU domain verification failed: " + "; ".join(problems))
-            if {domain.name for domain in bound} != {guest.name for guest in launch.guests}:
-                raise RuntimeError("Live QEMU guests differ from the planned workload guests")
+            deployment = _deployment(launch, bound)
             _verify_guest_ssh(launch)
             observed, problems = qemu.bind_new_domains(config, owner, baseline)
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
-        except (Exception, SystemExit, KeyboardInterrupt):
-            try:
-                bound, problems = qemu.bind_new_domains(config, owner, baseline)
-                if problems:
-                    logging.error("QEMU launch rollback skipped protected domains: %s",
-                                  "; ".join(problems))
-                qemu.destroy_bound_domains(config, owner, bound)
-            except (Exception, SystemExit) as cleanup_error:
-                logging.error("QEMU launch rollback failed: %s", cleanup_error)
-            try:
-                qemu.scrub_unattached_seeds(config, owner)
-            except (Exception, SystemExit) as cleanup_error:
-                logging.error("QEMU seed cleanup failed: %s", cleanup_error)
+            yield deployment
+        except BaseException:
+            _rollback(config, owner, baseline, bound)
             raise
-        if config["infrastructure"]["delete"]:
-            qemu.destroy_bound_domains(config, owner, bound)
-        return bound
+        if delete_on_exit:
+            try:
+                qemu.destroy_bound_domains(config, owner, bound)
+            except BaseException:
+                _scrub_seeds_after_error(config, owner)
+                raise
+            qemu.scrub_unattached_seeds(config, owner)
+
+
+def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
+    """Run the software-free pilot through the same held deployment context."""
+    with deploy(
+        launch, bridge=bridge, gateway=gateway, reserved_ips=reserved_ips,
+        libvirt_uid=libvirt_uid,
+    ) as deployment:
+        return deployment.domains
