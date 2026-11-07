@@ -2,6 +2,14 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## SCOPE checkpoint · November 7, 2026
+
+The implementation worktree starts from `862b42139564b959596f762fe848b57ddd124c9e` on local branch `codex/continuum-rework`. Combined offline unittest discovery passed 1,228 tests on the clean base. The configuration handoff and selected case ownership and capacity notes landed at `aa44ee4`. The proposed removal inventory is source-bound and awaits CUT dependency closure and approval. [CFG handoff](configuration_restructuring_design.md#scope-handoff-for-cfg) · [Scope accounting](configuration_inventory.md#br23-scope-accounting-proposal)
+
+On node4, the frozen v15 inventory and H Columbo receipts matched their documented hashes. The Columbo node archive at `/mnt/sdb/matthijs/kubernetes-node-linux-amd64-v1270.tar.gz` matched its recorded SHA-256, as did the copy in `archive-kube-compiled/v1270-optimized/`. The nested source archive hashes to `8d2d2d4c5c8cd57a2ad5c4b47714abd5c1127d4c7543a092e4344eb9a0cd5a38` and records Go 1.20.3. A clean build, source attribution, published manifest identities and separate Kata input qualification remain open. [Columbo artifact contract](columbo_on_continuum.md#br23-instrumented-kubernetes)
+
+The pinned Wasm Git LFS fetch returned 404 for all nine objects. On node4, the original author ZIP `/mnt/sdb/matthijs/mkozub-2025may.zip` hashes to `3376a3c8665ed2a811ed2e1e193b5fb7143df0b057062af834ef1a78dbe1be21`. Each of its nine matching members verified against the pointer SHA-256 at `2e1d6ed1022b660beb5b859fb8d21e327d8e97c7`. The recovered bytes provide input provenance. Exact runtime handler and engine qualification, guest installation, workload pins and the density measurements remain open. [Wasm case contract](reproduction_inventory.md#r12-webassembly-paper)
+
 ## Engineering checkpoint · November 6, 2026
 
 The whole-branch review uses `pr-23-curated` at `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. The overnight QEMU-20261106 validation below ran on `dd744c20c23c5a6364785da231cf38055584150e` in the separate worktree. That source includes `5eaa1a054df55a2bbc6b29732554ac1e5eaab026` for fail-closed run flags and `89b7dd627fbc08ddc20d96dd58ee5e1f6711515b` for physical-worker trust. The three packets passed independent read-only review. The later flag removal and account-wide startup reclamation have their own source and evidence. [Whole-branch review](rework_kickoff.md#what-the-evidence-supports)

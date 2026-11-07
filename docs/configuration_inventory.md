@@ -46,6 +46,14 @@ The four templates are experiment, environment, software and legacy cfg. Each al
 
 The frozen v15 ledger records 257 historical final dispositions pending, including historical templates and provider tests; this differs from 259-file legacy cfg coverage. One recorded preservation/current disposition is not an approved final disposition. Its `final_configuration_gate_closed:false` remains factual: historical scope and required structured equivalents are open even though the selected H runtime matrix is separately accepted. The classification/disposition table transcribes the frozen inventory, not universal per-input runtime certification. No historical input was removed and no cloud execution/spending was authorized.
 
+## BR23 scope accounting proposal
+
+The SCOPE proposal binds to clean implementation base `862b42139564b959596f762fe848b57ddd124c9e`. It accounts for all 257 pending v15 inputs, proposing 131 ports into selected cases or canonical replacements and 126 historical archives. The two legacy R03 and R04 anchors outside the pending set also have exact pinned paths. All 51 shipped YAML paths at the base have proposed treatments. The separate 35-row certification crosswalk maps 11 rows to selected gates and records 24 as historical dispositions while preserving source-bound outcomes.
+
+On node4, the private copy is `/mnt/sdb/matthijs/continuum-br23-scope-20261107.vD7drwN2/`. `pending-257.json` records path, source hash, treatment and target cases. `proposed-paths.json` contains 344 exact candidate paths with reachable Git source and blob identities, including all 259 legacy cfgs. Its SHA-256 is `8d23220322fb4cad2af7510cae2e87af2cd00f678f7ad12448403652a59d5513`. `shipped-yaml.json`, `matrix-crosswalk.json` and `metadata.json` carry the other classifications, evidence mapping and dependencies.
+
+Removal approval is open. Resolve active consumers, replacement and fixture coverage, backend-dependent paths and durable source reachability before submitting the exact applicable cut. Final accounting must refresh against the frozen candidate and include the new canonical cases and profiles. [Deletion and inventory rules](rework_milestone_release_plan.md#2-approved-consolidated-policies)
+
 ## Preserved evidence and refresh requirement
 
 Refresh the inventory for the final candidate. After `dd744c2`, `f1fd0d7` removed two obsolete flags from all 30 shipped experiment YAMLs and changed test carriers. Subsequent cleanup work changed test carriers again. Reclassify new reproduction and platform inputs, verify each required equivalent, and resolve the 257 open historical dispositions against the approved scope. Keep each earlier inventory bound to its original source. [Clean-cut packet](rework_kickoff.md#integration-and-release)
