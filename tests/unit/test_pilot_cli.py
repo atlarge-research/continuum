@@ -13,6 +13,18 @@ from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_admitted_cli_leaves_benchmark_binding_to_the_resolved_selection(self):
+        with (
+            patch("modules.pilot_execution.run_pilot", return_value=Path("/saved/result.json"))
+            as run,
+            patch.object(continuum, "_report_pilot_result", return_value=0),
+        ):
+            self.assertEqual(
+                continuum._run_admitted_pilot("case.yaml", "admission.json", verbose=False), 0,
+            )
+        self.assertEqual(run.call_args.args, ("case.yaml", "admission.json"))
+        self.assertEqual(set(run.call_args.kwargs), {"repo_root", "attest_sshd"})
+
     def test_admission_routes_before_legacy_config_and_logging(self):
         with (
             patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": "/approved/admission.json"}),

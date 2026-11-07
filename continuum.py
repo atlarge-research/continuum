@@ -286,9 +286,6 @@ def _report_pilot_result(result_path):
 
 def _run_admitted_pilot(source, admission_path, *, verbose):
     # The admitted path is staged before the coordinated legacy cutover.
-    from modules.benchmarks.image_classification.runtime import (
-        BenchmarkExecution, finalize_result, run_benchmark,
-    )
     from modules.infrastructure.qemu.sshd_admission import attest_sshd
     from modules.pilot_execution import RetainedLegFailure, run_pilot
 
@@ -296,8 +293,7 @@ def _run_admitted_pilot(source, admission_path, *, verbose):
     try:
         result_path = run_pilot(
             source, admission_path, repo_root=Path(__file__).resolve().parent,
-            attest_sshd=attest_sshd, run_benchmark=run_benchmark, finalize_result=finalize_result,
-            benchmark_success_type=BenchmarkExecution,
+            attest_sshd=attest_sshd,
         )
     except RetainedLegFailure as exc:
         receipt = exc.completion.directory / "retained_leg.json"

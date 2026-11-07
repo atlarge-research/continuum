@@ -36,6 +36,7 @@ from modules.pilot_execution import (
     run_pilot,
 )
 from modules import pilot_execution
+from modules.benchmarks.execution import BenchmarkExecution
 from input.configuration.resolved_lock import prepare_lock
 from tests.unit import test_owned_plan
 
@@ -311,17 +312,71 @@ class PilotExecutionTests(unittest.TestCase):
                     patch.object(pilot_execution, "_run_retained_experiment", create=True)
                     as retained,
                     patch.object(pilot_execution, "load_admission") as admission,
+                    patch("modules.runtime_dispatch.load_benchmark_runtime") as load,
                 ):
                     result = run_pilot(
                         "case.yaml", "admission.json", repo_root=self.root,
-                        attest_sshd=Mock(), run_benchmark=Mock(), finalize_result=Mock(),
-                        benchmark_success_type=SuccessfulBenchmark,
+                        attest_sshd=Mock(),
                     )
                 self.assertIs(result, retained.return_value)
                 resolve.assert_called_once_with("case.yaml")
                 prepare.assert_called_once_with(experiment)
                 self.assertEqual(retained.call_args.args, (experiment, prepared, "admission.json"))
                 admission.assert_not_called()
+                load.assert_not_called()
+
+    def test_partial_callbacks_fail_before_resolution(self):
+        for callback in ("run_benchmark", "finalize_result", "benchmark_success_type"):
+            with (
+                self.subTest(callback=callback),
+                patch.object(pilot_execution, "resolve_experiment") as resolve,
+                patch.object(pilot_execution, "_run_retained_experiment") as retained,
+                self.assertRaisesRegex(ValueError, "callback"),
+            ):
+                run_pilot(
+                    "case.yaml", "admission.json", repo_root=self.root,
+                    attest_sshd=Mock(), **{callback: Mock()},
+                )
+            resolve.assert_not_called()
+            retained.assert_not_called()
+
+    def test_installed_runtime_uses_the_single_prepared_lock_before_effects(self):
+        prepared = prepare_lock(self.experiment)
+        binding = Mock()
+        with (
+            patch.object(pilot_execution, "resolve_experiment", return_value=self.experiment)
+            as resolve,
+            patch.object(pilot_execution, "prepare_lock", return_value=prepared) as prepare,
+            patch("modules.runtime_dispatch.load_benchmark_runtime", return_value=binding)
+            as load,
+            patch.object(pilot_execution, "load_admission",
+                         side_effect=ValueError("stop before host effects")) as admission,
+            self.assertRaisesRegex(ValueError, "stop before host effects"),
+        ):
+            run_pilot(
+                "case.yaml", "admission.json", repo_root=self.root, attest_sshd=Mock(),
+            )
+        resolve.assert_called_once_with("case.yaml")
+        prepare.assert_called_once_with(self.experiment)
+        load.assert_called_once_with(prepared, repo_root=self.root)
+        admission.assert_called_once_with("admission.json")
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_installed_runtime_rejection_precedes_host_effects(self):
+        with (
+            patch.object(pilot_execution, "resolve_experiment", return_value=self.experiment),
+            patch("modules.runtime_dispatch.load_benchmark_runtime",
+                  side_effect=ValueError("runtime preflight")),
+            patch.object(pilot_execution, "load_admission") as admission,
+            self.assertRaisesRegex(ValueError, "runtime preflight"),
+        ):
+            run_pilot(
+                "case.yaml", "admission.json", repo_root=self.root, attest_sshd=Mock(),
+            )
+        admission.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
 
     def test_admission_rejects_a_writable_untrusted_ancestor(self):
         self.root.chmod(0o777)
@@ -359,7 +414,7 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertEqual(hosts["vm_1"]["ansible_host"], address)
         self.assertEqual(list(self.evidence.iterdir()), [])
 
-    def invoke(self, *, fail=None):
+    def invoke(self, *, fail=None, installed_runtime=False):
         @contextmanager
         def deploy(_launch, **kwargs):
             self.events.append("guard")
@@ -399,6 +454,11 @@ class PilotExecutionTests(unittest.TestCase):
             self.events.append("benchmark")
             if fail in {"benchmark", "both", "cleanup"}:
                 raise RuntimeError("benchmark")
+            if installed_runtime:
+                return BenchmarkExecution(
+                    "image_classification", {}, (), {}, (), (), {}, {}, "passed", None,
+                    "verified", None,
+                )
             return None if fail == "no result" else SuccessfulBenchmark("observed")
 
         def finalize(record):
@@ -458,11 +518,30 @@ class PilotExecutionTests(unittest.TestCase):
             }
             for name, effect in effects.items():
                 stack.enter_context(patch(prefix + name, effect))
+            callbacks = {
+                "run_benchmark": benchmark, "finalize_result": finalize,
+                "benchmark_success_type": SuccessfulBenchmark,
+            }
+            if installed_runtime:
+                stack.enter_context(patch(
+                    "modules.runtime_dispatch.load_benchmark_runtime",
+                    return_value=Mock(run_benchmark=benchmark, finalize_result=finalize),
+                ))
+                callbacks = {}
             return run_pilot(
                 Path("experiment.yaml"), self.path, repo_root=self.root,
-                attest_sshd=verify, run_benchmark=benchmark, finalize_result=finalize,
-                benchmark_success_type=SuccessfulBenchmark,
+                attest_sshd=verify, **callbacks,
             )
+
+    def test_installed_runtime_callbacks_execute_and_finalize_after_cleanup(self):
+        result = self.invoke(installed_runtime=True)
+        self.assertIs(type(self.record.benchmark), BenchmarkExecution)
+        self.assertEqual(self.record.cleanup, "verified")
+        self.assertEqual(self.record.phase_completed, "benchmark")
+        self.assertEqual(result, self.record.directory)
+        self.assertEqual(self.events[-5:], [
+            "benchmark", "close forwards", "close registry", "teardown", "finalize",
+        ])
 
     def test_success_finalizes_only_after_forward_registry_and_guest_cleanup(self):
         result = self.invoke()

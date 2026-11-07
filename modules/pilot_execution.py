@@ -429,16 +429,29 @@ def _run_phases(
 
 
 def run_pilot(
-    source, admission_path, *, repo_root, attest_sshd, run_benchmark, finalize_result,
-    benchmark_success_type,
+    source, admission_path, *, repo_root, attest_sshd, run_benchmark=None, finalize_result=None,
+    benchmark_success_type=None,
 ):
     """Run an admitted fresh benchmark or one supported retained preparation leg."""
+    callbacks = (run_benchmark, finalize_result, benchmark_success_type)
+    if any(callback is None for callback in callbacks) and not all(
+        callback is None for callback in callbacks
+    ):
+        raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
     if experiment.run.targets in (("infrastructure",), ("software",)):
         return _run_retained_experiment(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
         )
+    if run_benchmark is None:
+        from modules.benchmarks.execution import BenchmarkExecution
+        from modules.runtime_dispatch import load_benchmark_runtime
+
+        runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
+        run_benchmark = runtime.run_benchmark
+        finalize_result = runtime.finalize_result
+        benchmark_success_type = BenchmarkExecution
     admission = load_admission(admission_path)
     _validate_pilot(experiment, prepared, admission)
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
