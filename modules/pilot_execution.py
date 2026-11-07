@@ -49,7 +49,6 @@ from modules.infrastructure.qemu.deployment_state import (
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from modules.software.phase_execution import execute_software
 from modules.runtime_dispatch import load_software_runtimes, software_action_groups
-from resource_manager.owned_plan import ModuleInvocation
 
 _ADMISSION_LIMIT = 64 * 1024
 _PHASES = ("infrastructure", "software", "benchmark")
@@ -76,7 +75,7 @@ class PilotAdmission:
     registry_port: int
     max_declared_blob_bytes: int
     regctl: Path
-    flannel_manifest: Path
+    flannel_manifest: Path | None
     guest_python_bundle: Path
     guest_python_manifest: Path
 
@@ -208,14 +207,15 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid pilot admission JSON: {exc}") from exc
     path_keys = (
-        "python", "base_path", "evidence_root", "regctl", "flannel_manifest",
+        "python", "base_path", "evidence_root", "regctl",
         "guest_python_bundle", "guest_python_manifest",
     )
     number_keys = ("uid", "libvirt_uid", "registry_port", "max_declared_blob_bytes")
     required = set(path_keys + number_keys + ("machine_id", "bridge", "gateway", "reserved_ips"))
     if (
         not isinstance(payload, dict)
-        or set(payload) != required | {"kind", "schema_version"}
+        or not required | {"kind", "schema_version"} <= set(payload)
+        or not set(payload) <= required | {"kind", "schema_version", "flannel_manifest"}
         or payload["kind"] != "ContinuumPilotAdmission"
         or not is_int(payload["schema_version"]) or payload["schema_version"] != 1
     ):
@@ -237,6 +237,10 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     if len(addresses) != len(set(addresses)) or gateway in addresses:
         raise ValueError("pilot reserved IPv4 addresses must be distinct from the gateway")
     paths = {key: _canonical_path(payload[key], key) for key in path_keys}
+    flannel = payload.get("flannel_manifest")
+    paths["flannel_manifest"] = (
+        None if flannel is None else _canonical_path(flannel, "flannel_manifest")
+    )
     admission = PilotAdmission(
         **paths, **{key: payload[key] for key in number_keys},
         machine_id=payload["machine_id"], bridge=payload["bridge"], gateway=gateway,
@@ -257,9 +261,11 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     _trusted_ancestors(base)
     _trusted_ancestors(evidence)
     if any(not paths[key].is_file() for key in (
-        "python", "regctl", "flannel_manifest", "guest_python_bundle", "guest_python_manifest",
+        "python", "regctl", "guest_python_bundle", "guest_python_manifest",
     )):
         raise ValueError("pilot launcher and artifact admissions must name regular files")
+    if flannel is not None and not paths["flannel_manifest"].is_file():
+        raise ValueError("pilot Flannel admission must name a regular file")
     return admission
 
 
@@ -269,6 +275,15 @@ def _read_flannel(path: Path) -> bytes:
     if hashlib.sha256(contents).hexdigest() != FLANNEL_MANIFEST_SHA256:
         raise ValueError("pilot Flannel manifest differs from the exact release hash")
     return contents
+
+
+def _software_flannel(experiment, admission):
+    """Collect the existing Kubernetes asset only for its selected software owner."""
+    if not any(module.descriptor.name == "kubernetes" for module in experiment.software):
+        return None
+    if admission.flannel_manifest is None:
+        raise ValueError("selected Kubernetes requires an admitted flannel_manifest")
+    return _read_flannel(admission.flannel_manifest)
 
 
 def _validate_pilot(experiment, prepared, admission):
@@ -282,35 +297,8 @@ def _validate_pilot(experiment, prepared, admission):
         or Path(options["base_path"]) != admission.base_path
     ):
         raise ValueError("pilot requires admitted fresh local QEMU with teardown")
-    if (
-        sorted(module.descriptor.name for module in experiment.software) != sorted(_BASE_PLAYBOOKS)
-        or experiment.benchmark is None
-        or experiment.benchmark.descriptor.name != "image_classification"
-    ):
-        raise ValueError(
-            "pilot requires stock Kubernetes, endpoint runtime and image classification"
-        )
-    _, software, benchmark = prepared.plan.phases
-    _validate_classification_scope(experiment, benchmark)
-    if len(software.images) != 9 or len(benchmark.images) != 2:
-        raise ValueError("pilot requires exact stock, Flannel and benchmark image pins")
-
-
-def _validate_classification_scope(experiment, phase):
-    controllers, workers, endpoints = _validate_stock_topology(experiment)
-    benchmark = experiment.benchmark
-    assigned = set(benchmark.assigned_vm_ids)
-    entry, = phase.actions
-    images = {image.role: set(image.target_vm_ids) for image in phase.images}
-    if (
-        not workers <= assigned <= controllers | workers
-        or benchmark.config["applications_per_worker"] != 1
-        or entry.owner.id != benchmark.id or not isinstance(entry.action, ModuleInvocation)
-        or entry.action.participant_capability != "capability.endpoint_runtime"
-        or set(entry.action.vm_ids) != assigned | endpoints
-        or images != {"subscriber": workers, "publisher": endpoints}
-    ):
-        raise ValueError("pilot classification targets differ from the qualified assignments")
+    if prepared.experiment is not experiment or prepared.plan.targets != experiment.run.targets:
+        raise ValueError("pilot requires the exact prepared experiment and target phases")
 
 
 def _validate_stock_topology(experiment):
@@ -526,11 +514,12 @@ def run_pilot(
         return _run_retained_experiment(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
         )
+    from modules.runtime_dispatch import load_benchmark_runtime
+
+    runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
     if run_benchmark is None:
         from modules.benchmarks.execution import BenchmarkExecution
-        from modules.runtime_dispatch import load_benchmark_runtime
 
-        runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
         run_benchmark = runtime.run_benchmark
         finalize_result = runtime.finalize_result
         benchmark_success_type = BenchmarkExecution
@@ -540,10 +529,11 @@ def run_pilot(
         admission.guest_python_bundle, admission.guest_python_manifest,
     )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
-    flannel = _read_flannel(admission.flannel_manifest)
+    flannel = _software_flannel(experiment, admission)
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
+    qemu_runtime.validate_request(experiment, base_recipes=recipes)
 
     progress = _Progress()
     directory = None
@@ -773,8 +763,10 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
         admission.guest_python_bundle, admission.guest_python_manifest,
     )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
-    flannel = _read_flannel(admission.flannel_manifest)
+    flannel = _software_flannel(experiment, admission)
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
+    if producer:
+        qemu_runtime.validate_request(experiment, base_recipes=recipes)
     progress = _Progress()
     run_id, directory = uuid4(), None
     with ExitStack() as outer:

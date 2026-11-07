@@ -61,6 +61,45 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_endpoint_only_request_has_no_cloud_base_or_orchestrator(self):
+        from tests.unit import test_pilot_execution as coordinator_fixture
+        fixture = coordinator_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        fixture.ordinary_endpoint("docker.io/library/busybox@sha256:" + "a" * 64)
+        experiment = fixture.experiment
+        recipes = fixture.recipes()
+        with patch.object(runtime, "admit_hosts") as admit:
+            selected = runtime.validate_request(experiment, base_recipes=recipes)
+        admit.assert_not_called()
+        self.assertEqual(set(selected), {"endpoint"})
+        launch = runtime.plan(
+            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+            username="operator", base_recipes=recipes,
+        )
+        self.assertEqual(len(launch.guests), 1)
+        self.assertEqual(launch.owner.cloud_controller_names + launch.owner.cloud_names, [])
+        name, = launch.owner.base_names
+        self.assertTrue(name.startswith("base_endpoint_"))
+        self.assertEqual(set(launch.config["qemu_base_recipes"]), {name})
+        self.assertEqual(launch.config["domains"]["software"]["modules"][0]["type"], "none")
+        self.assertEqual(len(launch.addresses), 2)
+
+    def test_public_request_rejection_never_probes_hosts(self):
+        experiment = _with_kubernetes(_experiment(Path("/allocation")))
+        recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
+        invalid = replace(experiment, provider=replace(experiment.provider, config=freeze({
+            **experiment.provider.config, "cpu_pin": True,
+        })))
+        with patch.object(runtime, "admit_hosts") as admit:
+            with self.assertRaisesRegex(ValueError, "local unpinned"):
+                runtime.validate_request(invalid, base_recipes={"k8s": recipe})
+            with self.assertRaisesRegex(ValueError, "must use"):
+                runtime.validate_request(experiment, base_recipes={
+                    "k8s": runtime.qemu.BaseRecipe(("unreviewed.yml",), cache_identity()),
+                })
+        admit.assert_not_called()
+
     """Check pure planning and the boundary around host effects."""
 
     def test_deploy_keeps_guard_across_phase_and_exact_failure_teardown(self):

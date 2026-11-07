@@ -9,10 +9,31 @@ import unittest
 from unittest.mock import patch
 
 import continuum
+from tests.unit import test_pilot_execution as coordinator_fixture
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_positional_cli_runs_one_endpoint_selected_ordinary_runtime_offline(self):
+        for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
+            with self.subTest(repository=repository):
+                fixture = coordinator_fixture.PilotExecutionTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                source = fixture.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
+                with (
+                    patch.object(continuum, "_report_pilot_result", return_value=0) as report,
+                    patch.object(continuum.input, "start") as legacy,
+                ):
+                    self.assertEqual(fixture.invoke(
+                        installed_runtime=True, source=source, cli=True,
+                    ), 0)
+                legacy.assert_not_called()
+                fixture.runtime_load.assert_called_once()
+                report.assert_called_once_with(fixture.record.directory)
+                self.assertEqual(fixture.record.benchmark.procedure_id, "ordinary_workload")
+                self.assertEqual(fixture.record.cleanup, "verified")
+
     def test_admitted_cli_leaves_benchmark_binding_to_the_resolved_selection(self):
         with (
             patch("modules.pilot_execution.run_pilot", return_value=Path("/saved/result.json"))

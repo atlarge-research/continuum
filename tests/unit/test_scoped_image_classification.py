@@ -77,6 +77,35 @@ class WorkloadEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exact Kubernetes worker"):
             runtime.preflight(replace(prepared, plan=plan))
 
+    def test_first_slice_shape_software_and_images_remain_module_owned(self):
+        fixture = plan_fixture.OwnedPlanTests()
+        fixture.setUp()
+        prepared = prepare_lock(fixture._pinned_experiment())
+        experiment = prepared.experiment
+        worker = next(vm for vm in experiment.infrastructure.resources
+                      if vm.tags.get("role") == "worker")
+        extra = replace(worker, vm_id=99, index_in_cluster=2)
+        variants = (
+            replace(experiment, infrastructure=replace(
+                experiment.infrastructure,
+                resources=(*experiment.infrastructure.resources, extra),
+            )),
+            replace(experiment, software=experiment.software[:1]),
+            replace(experiment, software=(
+                replace(experiment.software[0], assigned_vm_ids=(1,)),
+                experiment.software[1],
+            )),
+        )
+        for changed in variants:
+            with self.subTest(changed=changed), self.assertRaisesRegex(
+                ValueError, "First classification slice",
+            ):
+                runtime.preflight(replace(prepared, experiment=changed))
+        phases = tuple(replace(phase, images=phase.images[:-1])
+                       if phase.phase == "software" else phase for phase in prepared.plan.phases)
+        with self.assertRaisesRegex(ValueError, "stock and Flannel image pins"):
+            runtime.preflight(replace(prepared, plan=replace(prepared.plan, phases=phases)))
+
     def test_actual_records_required_even_with_expected_summary(self):
         """Constant summaries cannot substitute for per-image sends, replies and processing."""
         # pylint: disable=protected-access

@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -43,6 +44,8 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import ModuleIdentity
 from input.configuration.descriptor_discovery import ModuleKind
 from tests.unit import test_owned_plan
+from tests.unit import test_ordinary_workload
+from modules.runtime_dispatch import load_benchmark_runtime
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,53 @@ class SuccessfulBenchmark:
 
 
 class PilotExecutionTests(unittest.TestCase):
+    def ordinary_endpoint(self, source_ref):
+        """Build actual YAML for one endpoint; image pins are offline fixtures only."""
+        fixture = test_ordinary_workload.OrdinaryWorkloadTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        environment = yaml.safe_load((Path(__file__).resolve().parents[2] /
+            "configs/profiles/environment/local-qemu-delete-on-exit.yaml").read_bytes())
+        environment["provider"]["config"]["base_path"] = str(self.base)
+        environment_path = fixture.directory / "environment.yaml"
+        environment_path.write_text(yaml.safe_dump(environment), encoding="utf-8")
+        fixture.source["use"]["environment"] = str(environment_path)
+        fixture.source["infrastructure"]["clusters"] = [
+            fixture.source["infrastructure"]["clusters"][1],
+        ]
+        fixture.source["infrastructure"]["network"] = {
+            "emulation": False, "wireless_preset": "4g", "overrides": {},
+        }
+        fixture.source["benchmark"]["config"]["image_pins"]["workload"]["source_ref"] = source_ref
+        self.experiment = fixture.resolve()
+        self.launch = qemu_runtime.plan(
+            self.experiment, (HostCapacity("local", tuple(range(8))),),
+            repo_root=Path(__file__).resolve().parents[2], username="runner",
+            base_recipes=self.recipes(),
+        )
+        planned, = self.launch.guests
+        images = self.base / ".continuum/images"
+        guest = GuestBinding(
+            planned.placement.resource.vm_id, "local", "runner", planned.name,
+            str(UUID(int=1)), planned.ip, images / f"{planned.name}.qcow2",
+            images / f"user_data_{planned.name}.img",
+        )
+        self.deployment = replace(self.deployment, bindings=(guest,), allocations=(
+            GuestAllocation(guest.vm_id, guest.owner_id, guest.name, guest.ip),
+        ))
+        self.reserved = set(self.launch.addresses)
+        self.raw["reserved_ips"] = sorted(self.reserved)
+        self.raw.pop("flannel_manifest", None)
+        self.manifest.unlink(missing_ok=True)
+        self.write_admission()
+        return fixture.directory / "experiment.yaml"
+
+    def recipes(self):
+        return {module.id: BaseRecipe((
+            pilot_execution._BASE_PLAYBOOKS[module.descriptor.name],
+            "playbooks/infrastructure/common_base_install.yml",
+        ), dict(python_bootstrap.cache_identity())) for module in self.experiment.software}
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -150,7 +200,7 @@ class PilotExecutionTests(unittest.TestCase):
                         required_prior_phase="infrastructure" if software else None),
         )
 
-    def invoke_retained(self, *, software=False, fail=None):
+    def invoke_retained(self, *, software=False, fail=None, real_flannel=False):
         experiment = self.retained_experiment(software)
         if software:
             prior = self.retained_experiment()
@@ -236,9 +286,11 @@ class PilotExecutionTests(unittest.TestCase):
                 "_read_flannel": Mock(return_value=b"fixture"),
                 "AnsibleRunner": Mock(), "_base_installer": Mock(),
                 "_base_recipes": Mock(side_effect=ValueError("base preflight"))
-                if fail == "base preflight" else Mock(return_value={}),
+                if fail == "base preflight" else Mock(return_value=self.recipes()),
                 "write_state": save,
             }.items():
+                if name == "_read_flannel" and real_flannel:
+                    continue
                 stack.enter_context(patch(prefix + name, effect))
             return pilot_execution.run_retained_leg(
                 "fixture.yaml", self.path, repo_root=self.root, attest_sshd=attest,
@@ -566,7 +618,8 @@ class PilotExecutionTests(unittest.TestCase):
                          + "/ansible-python")
         self.assertEqual(len(list(self.evidence.glob("python-base-*.json"))), 1)
 
-    def invoke(self, *, fail=None, installed_runtime=False):
+    def invoke(self, *, fail=None, installed_runtime=False, source=None, cli=False,
+               real_flannel=False):
         @contextmanager
         def deploy(_launch, **kwargs):
             self.events.append("guard")
@@ -593,7 +646,8 @@ class PilotExecutionTests(unittest.TestCase):
             self.assertEqual(set(guests), targets)
             self.assertEqual(set(kwargs["ssh_admissions"]), targets)
             self.events.append("forwards")
-            yield Mock(spec=["assert_live"])
+            self.forward_context = Mock(spec=["assert_live"])
+            yield self.forward_context
             self.events.append("close forwards")
             if fail == "cleanup":
                 raise RuntimeError("forward cleanup")
@@ -604,11 +658,17 @@ class PilotExecutionTests(unittest.TestCase):
 
         def benchmark(*_args):
             self.events.append("benchmark")
+            self.assertIs(_args[0], self.selected_prepared.experiment)
+            self.assertIs(_args[1], self.selected_prepared.plan)
+            self.assertIs(_args[2], self.deployment)
+            self.assertIs(_args[4], self.staged)
+            self.assertIs(_args[5], self.forward_context)
             if fail in {"benchmark", "both", "cleanup"}:
                 raise RuntimeError("benchmark")
             if installed_runtime:
                 return BenchmarkExecution(
-                    "image_classification", {}, (), {}, (), (), {}, {}, "passed", None,
+                    self.experiment.benchmark.descriptor.name, {}, (), {}, (), (), {}, {},
+                    "passed", None,
                     "verified", None,
                 )
             return None if fail == "no result" else SuccessfulBenchmark("observed")
@@ -620,18 +680,29 @@ class PilotExecutionTests(unittest.TestCase):
 
         def preflight(*_args, **_kwargs):
             self.events.append("preflight")
+            self.assertEqual(tuple(_args[0]), self.selected_prepared.plan.image_declarations)
             if fail == "preflight":
                 raise ValueError("source pin")
-            return object()
+            self.image_batch = object()
+            return self.image_batch
 
         def software(*_args, **_kwargs):
             self.events.append("software")
+            self.assertIs(_args[0], self.selected_prepared.experiment)
+            self.assertIs(_args[1], self.selected_prepared.plan)
+            self.assertEqual(_args[2], self.deployment.bindings)
+            self.assertIs(_kwargs["staged_images"], self.staged)
+            self.assertIs(_kwargs["forwards"], self.forward_context)
+            self.assertEqual(_kwargs["flannel_source"],
+                             b"test fixture" if self.manifest.exists() else None)
             if fail == "software":
                 raise RuntimeError("software")
 
         def stage(*_args, **_kwargs):
             self.events.append("stage")
-            return ()
+            self.assertIs(_args[0], self.image_batch)
+            self.staged = ()
+            return self.staged
 
         def cold_budget(*_args, **_kwargs):
             self.events.append("budget")
@@ -663,27 +734,44 @@ class PilotExecutionTests(unittest.TestCase):
                 "stage_pinned_images": stage,
                 "registry_forwards": forwards,
                 "execute_software": software,
-                "_read_flannel": Mock(return_value=self.manifest.read_bytes()),
+                "_read_flannel": Mock(return_value=b"test fixture"),
                 "_base_installer": Mock(return_value=Mock()),
                 "_base_recipes": Mock(side_effect=ValueError("base preflight"))
-                if fail == "base preflight" else Mock(return_value={}),
+                if fail == "base preflight" else Mock(return_value=self.recipes()),
                 "AnsibleRunner": Mock(),
                 "write_state": save,
             }
             for name, effect in effects.items():
+                if name == "resolve_experiment" and source is not None:
+                    continue
+                if name == "_read_flannel" and real_flannel:
+                    continue
                 stack.enter_context(patch(prefix + name, effect))
+            def selected_runtime(prepared, **kwargs):
+                self.selected_prepared = prepared
+                selected = load_benchmark_runtime(prepared, **kwargs)
+                return replace(selected, run_benchmark=benchmark, finalize_result=finalize)
+            self.runtime_load = stack.enter_context(patch(
+                "modules.runtime_dispatch.load_benchmark_runtime", side_effect=selected_runtime,
+            ))
             callbacks = {
                 "run_benchmark": benchmark, "finalize_result": finalize,
                 "benchmark_success_type": SuccessfulBenchmark,
             }
             if installed_runtime:
-                stack.enter_context(patch(
-                    "modules.runtime_dispatch.load_benchmark_runtime",
-                    return_value=Mock(run_benchmark=benchmark, finalize_result=finalize),
-                ))
                 callbacks = {}
+            if cli:
+                import continuum
+                stack.enter_context(patch(
+                    "modules.infrastructure.qemu.sshd_admission.attest_sshd", side_effect=verify,
+                ))
+                stack.enter_context(patch.dict(os.environ, {
+                    "CONTINUUM_PILOT_ADMISSION": str(self.path),
+                }))
+                return continuum.cli([str(source)])
             return run_pilot(
-                Path("experiment.yaml"), self.path, repo_root=self.root,
+                source or Path("experiment.yaml"), self.path,
+                repo_root=Path(__file__).resolve().parents[2],
                 attest_sshd=verify, **callbacks,
             )
 
@@ -697,8 +785,111 @@ class PilotExecutionTests(unittest.TestCase):
             "benchmark", "close forwards", "close registry", "teardown", "finalize",
         ])
 
+    def test_one_endpoint_ordinary_coordinator_keeps_owned_context_and_optional_assets(self):
+        for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
+            with self.subTest(repository=repository):
+                self.events.clear()
+                source = self.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
+                with patch.object(pilot_execution, "_read_flannel") as read:
+                    result = self.invoke(installed_runtime=True, source=source)
+                read.assert_not_called()
+                self.runtime_load.assert_called_once()
+                self.assertEqual(len(self.selected_prepared.experiment.infrastructure.resources), 1)
+                self.assertEqual(self.record.benchmark.procedure_id, "ordinary_workload")
+                self.assertEqual(self.record.cleanup, "verified")
+                self.assertEqual(self.record.phase_completed, "benchmark")
+                state = json.loads((self.base / ".continuum/state.json").read_bytes())
+                self.assertEqual(state["phase_completed"], "benchmark")
+                self.assertEqual((result / "experiment_lock.json").read_bytes(),
+                                 self.selected_prepared.serialized)
+                self.assertEqual(self.events[-5:], [
+                    "benchmark", "close forwards", "close registry", "teardown", "finalize",
+                ])
+                # The next fixture gets a fresh, empty allocation as admission requires.
+                shutil.rmtree(self.base / ".continuum")
+
+    def test_optional_flannel_schema_is_strict_and_preserves_existing_receipts(self):
+        self.assertEqual(load_admission(self.path).flannel_manifest, self.manifest)
+        for value in (None,):
+            self.raw["flannel_manifest"] = value
+            self.write_admission()
+            self.assertIsNone(load_admission(self.path).flannel_manifest)
+        del self.raw["flannel_manifest"]
+        self.write_admission()
+        self.assertIsNone(load_admission(self.path).flannel_manifest)
+        for value in (False, 3, [], {}, "relative"):
+            with self.subTest(value=value):
+                self.raw["flannel_manifest"] = value
+                self.write_admission()
+                with self.assertRaisesRegex(ValueError, "flannel_manifest"):
+                    load_admission(self.path)
+        self.raw.pop("flannel_manifest")
+        self.raw["unexpected"] = None
+        self.write_admission()
+        with self.assertRaisesRegex(ValueError, "schema or fields"):
+            load_admission(self.path)
+
+    def test_kubernetes_missing_or_wrong_flannel_stops_before_transport(self):
+        for retained in (False, True):
+            for missing in (False, True):
+                with self.subTest(retained=retained, missing=missing):
+                    self.raw["flannel_manifest"] = None if missing else str(self.manifest)
+                    self.write_admission()
+                    with self.assertRaisesRegex(ValueError, "flannel_manifest|Flannel"):
+                        if retained:
+                            self.invoke_retained(real_flannel=True)
+                        else:
+                            self.invoke(real_flannel=True)
+                    self.assertEqual(self.events, [])
+
+    def test_provider_recipe_validation_rejects_before_image_transport(self):
+        with patch.object(qemu_runtime, "validate_request", side_effect=ValueError("pure QEMU")):
+            with self.assertRaisesRegex(ValueError, "pure QEMU"):
+                self.invoke()
+        self.assertEqual(self.events, [])
+
+    def test_unreviewed_recipe_rejects_before_transport_without_host_probe(self):
+        recipes = self.recipes()
+        owner = next(iter(recipes))
+        recipes[owner] = BaseRecipe(("unreviewed.yml",), python_bootstrap.cache_identity())
+        with (
+            patch.object(self, "recipes", return_value=recipes),
+            patch.object(qemu_runtime, "admit_hosts") as admit,
+            self.assertRaisesRegex(ValueError, "must use"),
+        ):
+            self.invoke()
+        admit.assert_not_called()
+        self.assertEqual(self.events, [])
+
+    def test_missing_ordinary_pin_rejects_before_runtime_or_transport(self):
+        source = self.ordinary_endpoint("docker.io/library/busybox@sha256:" + "a" * 64)
+        document = yaml.safe_load(source.read_bytes())
+        del document["benchmark"]["config"]["image_pins"]
+        source.write_text(yaml.safe_dump(document), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "image_pins"):
+            self.invoke(installed_runtime=True, source=source)
+        self.runtime_load.assert_not_called()
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_fresh_software_only_still_rejects_without_benchmark_loading(self):
+        experiment = replace(self.retained_experiment(software=True), run=replace(
+            self.retained_experiment(software=True).run, required_prior_phase=None,
+        ))
+        with (
+            patch.object(pilot_execution, "resolve_experiment", return_value=experiment),
+            patch("modules.runtime_dispatch.load_benchmark_runtime") as load,
+            patch.object(pilot_execution, "RegctlTransport") as transport,
+            self.assertRaisesRegex(ValueError, "exact infrastructure preparation or software resume"),
+        ):
+            run_pilot("case.yaml", self.path, repo_root=Path(__file__).resolve().parents[2],
+                      attest_sshd=Mock())
+        load.assert_not_called()
+        transport.assert_not_called()
+
     def test_success_finalizes_only_after_forward_registry_and_guest_cleanup(self):
         result = self.invoke()
+        self.runtime_load.assert_called_once()
         self.assertEqual(
             self.events,
             ["preflight", "budget", "registry preflight", "guard", "deploy",

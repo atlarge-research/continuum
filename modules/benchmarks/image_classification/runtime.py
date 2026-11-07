@@ -69,6 +69,23 @@ def _planned_scope(experiment, plan):
         raise ValueError("Expected one exact owned classification invocation")
 
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
+    controllers = {vm.vm_id for vm in resources.values()
+                   if vm.tier == "cloud" and vm.tags.get("role") == "controller"}
+    workers = {vm.vm_id for vm in resources.values()
+               if vm.tier == "cloud" and vm.tags.get("role") == "worker"}
+    endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
+    if (len(experiment.infrastructure.resources) != 4
+        or tuple(map(len, (controllers, workers, endpoints))) != (1, 1, 2)):
+        raise ValueError("First classification slice requires one controller, one worker "
+                         "and two endpoints")
+    assignments = {module.descriptor.name: set(module.assigned_vm_ids)
+                   for module in experiment.software}
+    if (len(experiment.software) != 2
+        or assignments != {"kubernetes": controllers | workers, "endpoint_runtime": endpoints}):
+        raise ValueError("First classification slice requires exact stock software assignments")
+    software, = (phase for phase in plan.phases if phase.phase == "software")
+    if len(software.images) != 9:
+        raise ValueError("First classification slice requires exact stock and Flannel image pins")
     kubernetes, = (module for module in experiment.software
                    if module.descriptor.name == "kubernetes")
     controller_id, = (vm_id for vm_id in kubernetes.assigned_vm_ids

@@ -210,10 +210,15 @@ def _bind_recipe(config, name, recipe):
     return bound
 
 
+def validate_request(experiment, *, base_recipes=None):
+    """Validate resolved provider and base intent without probing hosts or image sources."""
+    _validate_scope(experiment, base_recipes)
+    return _select_recipes(experiment, base_recipes)
+
+
 def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
-    _validate_scope(experiment, base_recipes)
-    recipes_by_tier = _select_recipes(experiment, base_recipes)
+    recipes_by_tier = validate_request(experiment, base_recipes=base_recipes)
     launch = _plan_guests(experiment, capacities, repo_root, username)
     empty = qemu.BaseRecipe((), {})
     slots = {}
@@ -289,8 +294,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
 
 def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
     """Check the pilot scope, then probe the local allocation read-only."""
-    _validate_scope(experiment, base_recipes)
-    _select_recipes(experiment, base_recipes)
+    validate_request(experiment, base_recipes=base_recipes)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
     return plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
