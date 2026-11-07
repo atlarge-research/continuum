@@ -959,6 +959,108 @@ def cleanup_startup(config, machines):
     _cleanup_domains(config, machines, startup=True)
 
 
+def inspect_fresh_start(config, owner, *, required_vcpus):
+    """Read the system inventory and refuse any account-wide reclaim in a pilot."""
+    output = _system_virsh(config, owner, "domcapabilities", "--virttype", "kvm")
+    try:
+        capabilities = ElementTree.fromstring("\n".join(output))
+        vcpus = int(capabilities.find("./vcpu").attrib["max"])
+    except (ElementTree.ParseError, AttributeError, KeyError, ValueError) as exc:
+        raise RuntimeError(f"Cannot verify KVM domain capabilities on {owner.name}") from exc
+    if capabilities.findtext("domain") != "kvm" or vcpus < required_vcpus:
+        raise RuntimeError(f"KVM on {owner.name} cannot host a {required_vcpus}-vCPU guest")
+    _, targets, uuids = _cleanup_targets(config, owner, startup=True)
+    if targets:
+        names = ", ".join(f"{name} ({uuid})" for uuid, name in targets)
+        raise RuntimeError(
+            f"Unexpected same-account QEMU reclaim candidates on {owner.name}: {names}"
+        )
+    return frozenset(uuids)
+
+
+@dataclass(frozen=True)
+class BoundDomain:
+    """Verified identity of one transient domain and its two runtime disks."""
+
+    owner_id: str
+    uuid: str
+    name: str
+    disks: tuple[str, str]
+
+
+def _bound_domain(config, owner, uuid, name):
+    root = os.path.join(config["infrastructure"]["base_path"], ".continuum", "images")
+    disks = _expected_disk_pair(name, root)
+    return BoundDomain(owner.name, uuid, name, (disks["vda"], disks["vdb"]))
+
+
+def _inspect_local_domain(config, owner, uuid, transient):
+    domain = _domain_xml(config, owner, uuid)
+    name = domain.findtext("name")
+    planned_names = (
+        owner.cloud_controller_names + owner.cloud_names + owner.edge_names
+        + owner.endpoint_names + owner.base_names
+    )
+    if name not in planned_names:
+        return None
+    bound = _bound_domain(config, owner, uuid, name)
+    expected = dict(zip(("vda", "vdb"), bound.disks))
+    if (
+        uuid not in transient
+        or _domain_file_disks(domain) != expected
+        or any(os.path.realpath(path) != path for path in bound.disks)
+    ):
+        raise RuntimeError(f"Protected QEMU domain {name} ({uuid}) on {owner.name}")
+    return bound
+
+
+def bind_new_domains(config, owner, before):
+    """Bind each new local domain independently and report any protected conflicts."""
+    if not owner.is_local:
+        raise ValueError("QEMU pilot can only bind local domains")
+    new = set(_domain_uuids(config, owner)) - before
+    transient = set(_domain_uuids(config, owner, "--transient"))
+    bound, problems = [], []
+    for uuid in sorted(new):
+        try:
+            domain = _inspect_local_domain(config, owner, uuid, transient)
+        except RuntimeError as exc:
+            problems.append(str(exc))
+            continue
+        if domain is not None:
+            bound.append(domain)
+    return tuple(bound), tuple(problems)
+
+
+def destroy_bound_domains(config, owner, bound):
+    """Destroy only previously bound UUIDs which still have their exact ownership."""
+    if not bound:
+        return
+    if not owner.is_local:
+        raise ValueError("QEMU pilot can only destroy local domains")
+    live = set(_domain_uuids(config, owner))
+    transient = set(_domain_uuids(config, owner, "--transient"))
+    failures = []
+    for domain in bound:
+        if domain.uuid not in live:
+            continue
+        try:
+            current = _inspect_local_domain(config, owner, domain.uuid, transient)
+            if domain != current:
+                raise RuntimeError(
+                    f"QEMU domain {domain.name} ({domain.uuid}) changed ownership on {owner.name}"
+                )
+            _system_virsh(config, owner, "destroy", domain.uuid)
+        except RuntimeError as exc:
+            failures.append(str(exc))
+    remaining = set(_domain_uuids(config, owner))
+    retained = sorted(remaining.intersection(domain.uuid for domain in bound))
+    if retained:
+        failures.append(f"Bound QEMU domains remain on {owner.name}: {', '.join(retained)}")
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
 def delete_vms(config, machines):
     """Tear down only the state-attributed transient domains of this deployment."""
     _cleanup_domains(config, machines, startup=False)
@@ -1462,7 +1564,7 @@ def launch_vms(config, machines):
             job.result()
 
 
-def start_vms(config, machines, runner=None, *, placement_backed=False):
+def start_vms(config, machines, runner=None, *, placement_backed=False, fresh_workspace=False):
     """Create and launch QEMU cloud and edge VMs
 
     Args:
@@ -1470,6 +1572,7 @@ def start_vms(config, machines, runner=None, *, placement_backed=False):
         machines (list(Machine object)): List of machine objects representing physical machines
         runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
         placement_backed: The owner buckets already contain canonical placements.
+        fresh_workspace: The caller has already verified a fresh exclusive workspace.
     """
     logging.info("Start VM creation using QEMU")
 
@@ -1477,11 +1580,12 @@ def start_vms(config, machines, runner=None, *, placement_backed=False):
         runner = ansible.AnsibleRunner(config, machines)
 
     # Delete older VM images
-    runner.run_playbook(
-        "playbooks/infrastructure/qemu_cleanup.yml",
-        inventory="machine",
-        env=_machine_playbook_env(),
-    )
+    if not fresh_workspace:
+        runner.run_playbook(
+            "playbooks/infrastructure/qemu_cleanup.yml",
+            inventory="machine",
+            env=_machine_playbook_env(),
+        )
 
     # Check if os and base image need to be created, and if so do create them
     os_image(config, machines, runner=runner)
@@ -1526,13 +1630,15 @@ def start_vms(config, machines, runner=None, *, placement_backed=False):
     launch_vms(config, machines)
 
 
-def start(config, machines, *, guests=None):
+def start(config, machines, *, guests=None, bridge_gateway=None, fresh_workspace=False):
     """Manage infrastructure provider QEMU
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
         guests: Optional canonical identities with their individual VM placements.
+        bridge_gateway: The checked bridge name and IPv4 gateway, if already known.
+        fresh_workspace: The caller has already verified a fresh exclusive workspace.
     """
     if guests is not None:
         guests = tuple(guests)
@@ -1566,10 +1672,14 @@ def start(config, machines, *, guests=None):
 
     if guests is None:
         generate.start(config, machines)
-    else:
+    elif bridge_gateway is None:
         generate.start(config, machines, guests=guests)
+    else:
+        generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway)
     copy(config, machines)
 
     logging.info("Setting up the infrastructure")
+    if fresh_workspace:
+        inventory_options["fresh_workspace"] = True
     start_vms(config, machines, runner=runner, **inventory_options)
     infrastructure.add_ssh(config, machines)

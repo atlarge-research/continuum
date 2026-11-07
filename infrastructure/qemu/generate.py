@@ -391,13 +391,14 @@ def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata)
         ))
 
 
-def start(config, machines, *, guests=None):
+def start(config, machines, *, guests=None, bridge_gateway=None):
     """Create QEMU config files for each machine
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
         guests: Canonical QEMU guests whose placement defines each domain's limits.
+        bridge_gateway: The checked bridge and gateway for a canonical launch.
     """
     logging.info("Start writing QEMU config files for cloud / edge")
 
@@ -422,34 +423,29 @@ def start(config, machines, *, guests=None):
         ssh_key = f.read().rstrip()
         f.close()
 
-    # --------------------------------------------------------------------------------------------
-    # NOTE
-    # If an error occurs in the following lines, please:
-    # 1. Comment this part of the code between the two ---- lines out
-    # 2. Set the "bridge_name" variable to the name of your bridge (e.g. br0, virbr0, etc.)
-    # 3. Set the gateway variable to the IP of your gateway (e.g. 10.0.2.2, 192.168.122.1, etc)
-    # --------------------------------------------------------------------------------------------
-    bridge_name_override, gateway_override = _bridge_runtime_overrides()
-    if bridge_name_override:
-        bridge_name = bridge_name_override
-        if find_bridge(config, machines[0], bridge_name) == 0:
-            logging.error("ERROR: Could not find configured network bridge %s", bridge_name)
-            sys.exit(1)
+    if bridge_gateway is not None:
+        bridge_name, gateway = bridge_gateway
     else:
-        bridge = find_bridge(config, machines[0], "br0")
-        bridge_name = "br0"
-        if bridge == 0:
-            bridge = find_bridge(config, machines[0], "virbr0")
-            bridge_name = "virbr0"
-            if bridge == 0:
-                logging.error("ERROR: Could not find a network bridge")
+        bridge_name_override, gateway_override = _bridge_runtime_overrides()
+        if bridge_name_override:
+            bridge_name = bridge_name_override
+            if find_bridge(config, machines[0], bridge_name) == 0:
+                logging.error("ERROR: Could not find configured network bridge %s", bridge_name)
                 sys.exit(1)
+        else:
+            bridge = find_bridge(config, machines[0], "br0")
+            bridge_name = "br0"
+            if bridge == 0:
+                bridge = find_bridge(config, machines[0], "virbr0")
+                bridge_name = "virbr0"
+                if bridge == 0:
+                    logging.error("ERROR: Could not find a network bridge")
+                    sys.exit(1)
 
-    gateway = gateway_override or _find_bridge_gateway(config, machines[0], bridge_name)
-    if not gateway:
-        logging.error("ERROR: Could not find gateway address")
-        sys.exit(1)
-    # --------------------------------------------------------------------------------------------
+        gateway = gateway_override or _find_bridge_gateway(config, machines[0], bridge_name)
+        if not gateway:
+            logging.error("ERROR: Could not find gateway address")
+            sys.exit(1)
 
     for name, ip, limits in domains:
         _write_guest(config, name, ip, limits, bridge_name, gateway, ssh_key, using_kata)
