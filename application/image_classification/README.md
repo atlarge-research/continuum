@@ -50,7 +50,7 @@ The admission JSON has fixed fields. They include `kind` = `ContinuumQualifiedPr
 bash application/image_classification/src/publisher/docker.sh build --prepared /private/publisher-inputs --expected-sha256 EXPECTED_SHA --builder-admission /private/builder.json --builder-admission-sha256 ADMISSION_SHA --output /private/publisher-build --timeout-seconds 1800
 ```
 
-Subscriber accepts the same arguments through its wrapper. The fixed frontend is `dockerfile.v0`, producing local gzip OCI, BuildKit metadata and raw stdout/stderr. Verification covers raw blobs, leaf/config/platform and ordered streamed uncompressed layer diff IDs. Attestation manifests are retained as metadata, with provenance verification still open.
+Subscriber accepts the same arguments through its wrapper. The fixed frontend is `dockerfile.v0`, producing local gzip OCI, BuildKit metadata and raw stdout/stderr. The OCI exporter requests `rewrite-timestamp=true` with `SOURCE_DATE_EPOCH` to normalize filesystem timestamps, following [BuildKit’s reproducibility guidance](https://github.com/moby/buildkit/blob/v0.34.1/docs/build-repro.md#source_date_epoch). Matching runnable leaf/config digests and layer diff IDs across two fresh builder stores still requires native comparison. Verification covers raw blobs, leaf/config/platform and ordered streamed uncompressed layer diff IDs. Attestation manifests are retained as metadata, with provenance verification still open.
 
 Limits are 128 MiB per input, 256 MiB total wheelhouse, 512 MiB OCI archive, 1 GiB total uncompressed layers, 4096 archive members and a 1–3600 second timeout. A monitored 16 MiB combined log budget terminates the exact client when exceeded. Output can overshoot between polls. Supported layer streams are gzip and plain tar.
 

@@ -1159,7 +1159,8 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
             "--local", "context=" + str(context), "--local", "dockerfile=" + str(context),
             "--opt", "platform=linux/amd64", "--opt", "attest:provenance=mode=max",
             "--opt", "build-arg:SOURCE_DATE_EPOCH=" + str(expected["producer_git"]["epoch"]),
-            "--output", "type=oci,compression=gzip,dest=" + str(directory / "image.oci.tar"),
+            "--output",
+            "type=oci,compression=gzip,rewrite-timestamp=true,dest=" + str(directory / "image.oci.tar"),
             "--metadata-file", str(directory / "buildkit-metadata.json"), "--progress", "plain",
         ]
         receipt["argv"] = argv

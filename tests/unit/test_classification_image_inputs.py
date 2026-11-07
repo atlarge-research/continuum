@@ -1488,7 +1488,10 @@ class ClassificationImageInputsTests(unittest.TestCase):
         proof.write_text("{}")
         proof_sha = hashlib.sha256(proof.read_bytes()).hexdigest()
 
+        commands = []
+
         def invocation(argv, directory, _timeout):
+            commands.append((argv, directory))
             self.assertEqual(argv[:3], [admitted["client"], "--addr", admitted["address"]])
             self.assertIn("dockerfile.v0", argv)
             self.assertFalse(any("push" in str(arg) or "registry" in str(arg) for arg in argv))
@@ -1506,6 +1509,17 @@ class ClassificationImageInputsTests(unittest.TestCase):
                 proof, proof_sha, self.workspace / "build", 1,
             )
         admission.assert_called_once()
+        self.assertEqual(len(commands), 1)
+        argv, directory = commands[0]
+        self.assertEqual(
+            argv[argv.index("--output") + 1],
+            "type=oci,compression=gzip,rewrite-timestamp=true,dest="
+            + str(directory / "image.oci.tar"),
+        )
+        self.assertIn(
+            "build-arg:SOURCE_DATE_EPOCH="
+            + str(json.loads(prepared.read_bytes())["producer_git"]["epoch"]), argv,
+        )
         receipt = json.loads(raised.exception.receipt.read_bytes())
         self.assertEqual(receipt["status"], "failed")
         self.assertTrue((raised.exception.receipt.parent / "image.oci.tar").exists())
