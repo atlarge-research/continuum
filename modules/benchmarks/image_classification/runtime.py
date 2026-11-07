@@ -2,17 +2,12 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
-import logging
 import math
-import os
 import re
-import selectors
 import shlex
 import statistics
 import subprocess
-import tempfile
 import time
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
@@ -29,7 +24,10 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks.result_bundle import load_result_bundle, write_result_bundle
+from modules.benchmarks.execution import (
+    BenchmarkExecution, BenchmarkFailure, capture as _capture, publish_completion,
+    docker_image_matches, owned_docker_container_matches,
+)
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -39,33 +37,6 @@ _COMMAND = 30
 _CONTAINER = re.compile(r"[0-9a-f]{64}")
 _NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _SUBSCRIBER = "subscriber"
-_ROOT_ARTIFACTS = {"experiment.lock": "experiment_lock.json"}
-
-
-@dataclass(frozen=True)
-class BenchmarkExecution:
-    """Workload evidence and cleanup, before coordinator deployment teardown."""
-
-    procedure_id: str
-    resolved_inputs: dict
-    expected_artifact_roles: tuple[str, ...]
-    artifacts: dict
-    images: tuple[dict, ...]
-    placements: tuple[dict, ...]
-    counts: dict
-    metrics: dict
-    status: str
-    detail: str | None
-    cleanup: str
-    cleanup_detail: str | None
-
-
-class BenchmarkFailure(RuntimeError):
-    """A failed benchmark carrying whatever its owned lifecycle observed."""
-
-    def __init__(self, evidence):
-        super().__init__(evidence.detail or evidence.cleanup_detail or evidence.status)
-        self.evidence = evidence
 
 
 @dataclass(frozen=True)
@@ -325,39 +296,6 @@ def _metrics(worker, publishers, expected):
     return counts, _finite(metrics)
 
 
-def _capture(argv, payload, timeout):
-    deadline = time.monotonic() + timeout
-    data = [bytearray(), bytearray()]
-    with tempfile.TemporaryFile() as request, selectors.DefaultSelector() as selector:
-        if payload:
-            request.write(payload)
-            request.seek(0)
-        with subprocess.Popen(
-            argv, stdin=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={},
-        ) as child:
-            try:
-                selector.register(child.stdout, selectors.EVENT_READ, 0)
-                selector.register(child.stderr, selectors.EVENT_READ, 1)
-                while selector.get_map():
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError("Scoped benchmark SSH command timed out")
-                    for key, _events in selector.select(remaining):
-                        chunk = os.read(key.fd, 65536)
-                        if not chunk:
-                            selector.unregister(key.fileobj)
-                            continue
-                        stream = data[key.data]
-                        stream.extend(chunk)
-                        if len(stream) > 32 * 1024 * 1024:
-                            raise RuntimeError("Scoped benchmark command output exceeded its limit")
-                code = child.wait(timeout=max(0, deadline - time.monotonic()))
-            finally:
-                if child.poll() is None:
-                    child.kill()
-    return code, bytes(data[0]), bytes(data[1])
-
-
 @dataclass
 class _Publisher:
     guest: object
@@ -580,10 +518,10 @@ class _Run:
         raw = self.docker(publisher, "container", "inspect", publisher.container_id)
         result, = json.loads(raw)
         _, image = self.scope.images["publisher"]
-        config = result["Config"]
-        if (result["Id"] != publisher.container_id or result["Name"] != f"/{publisher.name}"
-            or config["Image"] != image.immutable_ref or result["Image"] != publisher.image_id
-            or not _matches_labels({"labels": config["Labels"]}, self.publisher_labels(publisher))):
+        if not owned_docker_container_matches(
+            result, publisher.container_id, publisher.name, self.publisher_labels(publisher),
+            image.immutable_ref, publisher.image_id,
+        ):
             raise ValueError("Refusing publisher whose exact image and ownership differ")
         publisher.verified = True
         return result
@@ -597,9 +535,9 @@ class _Run:
             self.docker(publisher, "image", "pull", "--platform=linux/amd64", ref, timeout=180)
             raw = self.docker(publisher, "image", "inspect", ref)
             result, = json.loads(raw)
-            if (ref not in result["RepoDigests"] or result["Os"] != "linux"
-                or result["Architecture"] != "amd64" or result["Id"] not in
-                    {image.identity.config_digest, image.identity.manifest_digest}):
+            if not docker_image_matches(
+                result, ref, image.identity.manifest_digest, image.identity.config_digest,
+            ):
                 raise ValueError("Publisher local image differs from the immutable staged image")
             publisher.image_id = result["Id"]
             self.save(f"publisher.{publisher.guest.vm_id}.image.json", raw)
@@ -843,51 +781,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
 
 def finalize_result(completion):
     """Publish the portable classification result after coordinator deployment teardown."""
-    primary = completion.primary_failure
-    evidence = completion.benchmark
-    if isinstance(primary, BenchmarkFailure):
-        evidence = primary.evidence
-    if not isinstance(evidence, BenchmarkExecution):
-        evidence = BenchmarkExecution(
-            "image_classification", {}, _expected_roles(()), {}, (), (), {}, {},
-            "execution_failed", str(primary) if primary else "Classification evidence is missing",
-            "not_started", None,
-        )
-    outcome = {"status": evidence.status, "detail": evidence.detail}
-    if primary is not None and not isinstance(primary, BenchmarkFailure):
-        outcome = {"status": "execution_failed", "detail": str(primary)}
-    elif primary is None and completion.phase_completed != "benchmark":
-        outcome = {"status": "execution_failed", "detail": "Benchmark phase did not complete"}
-    teardown = completion.teardown_failure
-    teardown_status = "succeeded" if completion.cleanup == "verified" and not teardown else "failed"
-    teardown_details = [str(teardown)] if teardown else []
-    for attribute in ("cleanup_failures", "uncertain_resources"):
-        items = getattr(completion, attribute, ()) or getattr(teardown, attribute, ())
-        if items:
-            teardown_details.append(f"{attribute}: {items}")
-    if completion.cleanup != "verified" and not teardown_details:
-        teardown_details.append(f"Deployment cleanup {completion.cleanup}")
-    lock_file = completion.directory / _ROOT_ARTIFACTS["experiment.lock"]
-    lock_sha256 = completion.lock_sha256.removeprefix("sha256:")
-    artifacts = dict(evidence.artifacts)
-    if lock_file.is_file() and hashlib.sha256(lock_file.read_bytes()).hexdigest() == lock_sha256:
-        artifacts.update(_ROOT_ARTIFACTS)
-    result = {
-        "run_id": completion.run_id, "procedure_id": evidence.procedure_id,
-        "lock_sha256": f"sha256:{lock_sha256}", "resolved_inputs": evidence.resolved_inputs,
-        "observed_images": list(evidence.images), "placements": list(evidence.placements),
-        "counts": evidence.counts, "metrics": evidence.metrics, "outcome": outcome,
-        "workload_cleanup": {"status": evidence.cleanup, "detail": evidence.cleanup_detail},
-        "deployment_teardown": {"requested": True, "status": teardown_status,
-                                "detail": "; ".join(teardown_details) or None},
-    }
-    path = write_result_bundle(
-        completion.directory, result=result,
-        expected_artifact_roles=(*_ROOT_ARTIFACTS, *evidence.expected_artifact_roles),
-        artifact_paths=artifacts,
+    return publish_completion(
+        completion, procedure_id="image_classification",
+        expected_artifact_roles=_expected_roles(()),
+        missing_detail="Classification evidence is missing", label="Classification",
     )
-    logging.info("Classification result saved to %s", path)
-    if (primary is None and teardown is None
-        and not load_result_bundle(path.parent)["acceptance"]["passed"]):
-        raise RuntimeError(f"Classification result failed acceptance at {path}")
-    return path

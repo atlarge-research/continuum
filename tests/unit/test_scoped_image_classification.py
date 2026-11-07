@@ -9,6 +9,7 @@ import unittest
 from unittest import mock
 
 from modules.benchmarks import result_bundle
+from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
 
 
@@ -48,6 +49,13 @@ def _publisher_logs():
 
 class WorkloadEvidenceTests(unittest.TestCase):
     """Exercise the exact metrics and ownership checks used during execution."""
+
+    def test_shared_extraction_preserves_capture_patch_seam_and_result_type(self):
+        """Classification callers keep the same callable and public typed evidence."""
+        # pylint: disable=protected-access
+        self.assertIs(runtime._capture, shared_execution.capture)
+        self.assertIs(runtime.BenchmarkExecution, shared_execution.BenchmarkExecution)
+        self.assertIs(runtime.BenchmarkFailure, shared_execution.BenchmarkFailure)
 
     def test_actual_records_required_even_with_expected_summary(self):
         """Constant summaries cannot substitute for per-image sends, replies and processing."""
@@ -152,7 +160,7 @@ class ResultFinalizerTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, workspace)
         (workspace / "experiment_lock.json").write_bytes(b"lock\n")
         execution = runtime.BenchmarkExecution(
-            "classify", {}, ("worker.stdout",), {}, (), (), {}, {},
+            "image_classification", {}, ("worker.stdout",), {}, (), (), {}, {},
             "succeeded", None, "succeeded", None,
         )
         completion = SimpleNamespace(
