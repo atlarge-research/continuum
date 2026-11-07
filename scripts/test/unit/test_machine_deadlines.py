@@ -26,6 +26,33 @@ class MachineDeadlineTests(unittest.TestCase):
     def _python(self, source, **kwargs):
         return self.machine.process({}, [sys.executable, "-u", "-c", source], **kwargs)
 
+    def test_pinned_guest_ssh_uses_only_run_trust_and_never_repairs(self):
+        """Canonical SSH rejects host-key changes even in the retrying path."""
+        config = {
+            "ssh_key": str(self.root / "identity"),
+            "ssh_known_hosts_file": str(self.root / "known_hosts"),
+            "ssh_pinned_host_keys": True,
+        }
+        with (
+            mock.patch.object(machine_module.subprocess, "Popen") as launch,
+            mock.patch.object(machine_module, "_repair_known_hosts") as repair,
+        ):
+            launch.return_value.communicate.return_value = (
+                b"", b"REMOTE HOST IDENTIFICATION HAS CHANGED!",
+            )
+            launch.return_value.returncode = 255
+            self.machine.process(config, ["hostname"], ssh="guest@192.0.2.2")
+            repair.assert_not_called()
+            launch.assert_called_once()
+        command = launch.call_args.args[0]
+        self.assertEqual(command[:3], ["ssh", "-F", "/dev/null"])
+        for option in (
+            "StrictHostKeyChecking=yes", "GlobalKnownHostsFile=/dev/null",
+            "IdentityAgent=none", "ControlPath=none", "HostKeyAlgorithms=ssh-ed25519",
+        ):
+            self.assertIn(option, command)
+        self.assertIn("-i", command)
+
     def test_timeout_preserves_partial_output_and_reaps_child(self):
         """A sleeping command returns its output and an explicit failure promptly."""
         started = time.monotonic()

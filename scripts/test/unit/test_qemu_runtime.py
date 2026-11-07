@@ -42,6 +42,187 @@ def _experiment(base_path):
 class QemuRuntimeTests(unittest.TestCase):
     """Check pure planning and the boundary around host effects."""
 
+    def test_guest_host_key_mismatch_fails_without_retry_or_secret_output(self):
+        """A different host key cannot be learned during guest verification."""
+        launch = runtime.plan(
+            _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
+            repo_root=Path("/source"), username="operator",
+        )
+        guest = launch.guests[0]
+        launch.config["ssh_pinned_host_keys"] = True
+        with (
+            patch.object(launch.owner, "process", return_value=[
+                (["untrusted output"], ["REMOTE HOST IDENTIFICATION HAS CHANGED!"]),
+            ]) as process,
+            patch.object(runtime.qemu.time, "sleep") as sleep,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "Cannot verify pinned QEMU guest identity"):
+                runtime.qemu.verify_pinned_guest(
+                    launch.config, launch.owner, guest.name, guest.ip,
+                    deadline=runtime.time.monotonic() + 5,
+                )
+        process.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_stopped_base_seed_retirement_keeps_only_workload_pins(self):
+        """A stopped base key is never trusted during workload startup."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "run"
+            launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
+                                  repo_root=Path(directory), username="operator")
+            owner = launch.owner
+            name = owner.base_names[0]
+            paths = runtime.qemu._base_image_paths(launch.config, name)
+            trust = Path(launch.config["ssh_known_hosts_file"])
+            seed = Path(paths["cloud_init"])
+            trust.parent.mkdir(parents=True)
+            seed.parent.mkdir()
+            seed.touch()
+            trust.write_text(
+                f"{owner.base_ips[0]} ssh-ed25519 temporary\n"
+                f"{launch.guests[0].ip} ssh-ed25519 workload\n", encoding="ascii",
+            )
+            runtime.qemu._retire_base_seeds(launch.config, [(owner, name, name, "missing")])
+            self.assertFalse(seed.exists())
+            self.assertEqual(trust.read_text(encoding="ascii"),
+                             f"{launch.guests[0].ip} ssh-ed25519 workload\n")
+            self.assertEqual(trust.stat().st_mode & 0o777, 0o600)
+
+    def test_cached_base_slots_retire_unused_seeds_before_all_or_partial_hits(self):
+        """A cached base image is kept, while its unused new seed and trust are retired."""
+        for partial_hit in (False, True):
+            with self.subTest(partial_hit=partial_hit), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory) / "run"
+                launch = runtime.plan(
+                    _experiment(base), (HostCapacity("local", (3, 11)),),
+                    repo_root=Path(directory), username="operator",
+                )
+                config, owner = launch.config, launch.owner
+                config["ssh_pinned_host_keys"] = True
+                cached = owner.base_names[0]
+                if partial_hit:
+                    owner.base_names.append("base1_operator")
+                    owner.base_ips.append("192.168.90.3")
+                    config["qemu_base_recipes"] = dict(config["qemu_base_recipes"])
+                    config["qemu_base_recipes"]["base1_operator"] = runtime.qemu.BaseRecipe((), {})
+                files, trust = _fixture_seed_files(launch, owner.base_names)
+                paths = runtime.qemu._base_image_paths(config, cached)
+                Path(paths["image"]).parent.mkdir()
+                Path(paths["image"]).touch()
+                Path(paths["cloud_init"]).touch()
+                runner = Mock()
+                runner.run_playbook.side_effect = RuntimeError("prepare boundary")
+                entries = (["base1"], [(owner, "base1_operator", "base1", "missing")])
+                with (
+                    patch.object(runtime.qemu, "_expected_base_image_metadata", return_value={}),
+                    patch.object(runtime.qemu, "_select_base_image_rebuilds",
+                                 return_value=entries if partial_hit else ([], [])),
+                    patch.object(runtime.qemu, "_domain_uuids", return_value=[]),
+                ):
+                    if partial_hit:
+                        with self.assertRaisesRegex(RuntimeError, "prepare boundary"):
+                            runtime.qemu.base_image(config, (owner,), runner=runner)
+                    else:
+                        runtime.qemu.base_image(config, (owner,), runner=runner)
+                self.assertFalse(any(path.exists() for path in files[cached]))
+                self.assertNotIn(owner.base_ips[0], trust.read_text(encoding="ascii"))
+                self.assertTrue(Path(paths["image"]).is_file())
+                self.assertTrue(Path(paths["cloud_init"]).is_file())
+                if partial_hit:
+                    self.assertTrue(all(path.exists() for path in files["base1_operator"]))
+                    self.assertIn(owner.base_ips[1], trust.read_text(encoding="ascii"))
+
+    def test_failure_seed_scrub_leaves_seeds_referenced_by_live_domains(self):
+        """Only stopped or never launched domains may lose seed artifacts."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "run"
+            launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
+                                  repo_root=Path(directory), username="operator")
+            live, stopped = launch.guests
+            files, trust = _fixture_seed_files(launch, [live.name, stopped.name])
+            config, owner = launch.config, launch.owner
+            config["ssh_pinned_host_keys"] = True
+            seeds = {
+                guest.name: Path(runtime.qemu._base_image_paths(config, guest.name)["cloud_init"])
+                for guest in launch.guests
+            }
+            for path in seeds.values():
+                path.parent.mkdir(exist_ok=True)
+                path.touch()
+            with (
+                patch.object(runtime.qemu, "_domain_uuids", return_value=["live"]),
+                patch.object(runtime.qemu, "_domain_xml",
+                             return_value=_domain(live.name, seeds[live.name].parent)),
+            ):
+                runtime.qemu.scrub_unattached_seeds(config, owner)
+                runtime.qemu.scrub_unattached_seeds(config, owner)
+            self.assertTrue(seeds[live.name].exists())
+            self.assertFalse(seeds[stopped.name].exists())
+            self.assertTrue(all(path.exists() for path in files[live.name]))
+            self.assertFalse(any(path.exists() for path in files[stopped.name]))
+            self.assertIn(live.ip, trust.read_text(encoding="ascii"))
+            self.assertNotIn(stopped.ip, trust.read_text(encoding="ascii"))
+
+    def test_base_binding_change_after_ssh_stops_privileged_installer(self):
+        """The pinned SSH reply is insufficient when the base UUID changed."""
+        qemu = runtime.qemu
+        launch = runtime.plan(
+            _with_kubernetes(_experiment(Path("/allocation"))),
+            (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
+            base_recipes={"k8s": qemu.BaseRecipe((
+                "playbooks/resource_manager/k8s_base_install.yml",
+            ), {})},
+        )
+        config, owner = launch.config, launch.owner
+        config["ssh_pinned_host_keys"] = True
+        name = owner.base_names[0]
+        binding = qemu.BoundDomain("local", "first-uuid", name, ("/first", "/second"))
+        changed = replace(binding, uuid="changed-uuid")
+        entries = (["base_cloud_kubernetes_np1_mm0"],
+                   [(owner, name, "base_cloud_kubernetes_np1_mm0", "missing")])
+        installer = Mock(side_effect=RuntimeError("installer unexpectedly reached"))
+        with (
+            patch.object(qemu, "_expected_base_image_metadata", return_value={}),
+            patch.object(qemu, "_select_base_image_rebuilds", return_value=entries),
+            patch.object(qemu, "_remove_seed_yaml"),
+            patch.object(qemu, "_domain_uuids", return_value=[]),
+            patch.object(qemu, "_owner_process",
+                         return_value=[(["Domain base created from /domain.xml"], [])]),
+            patch.object(qemu, "bind_new_domains",
+                         side_effect=[((binding,), ()), ((changed,), ())]),
+            patch.object(qemu, "verify_pinned_guest") as verify,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "base domain bindings changed"):
+                qemu.base_image(config, (owner,), runner=Mock(), base_installer=installer)
+        verify.assert_called_once()
+        installer.assert_not_called()
+
+    def test_base_playbook_cannot_inherit_permissive_ansible_ssh_policy(self):
+        """The base install uses the same strict trust file as direct guest SSH."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory) / "run"
+            launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
+                                  repo_root=Path(directory), username="operator")
+            config = launch.config
+            config["ssh_pinned_host_keys"] = True
+            Path(config["tmp_dir"]).mkdir(parents=True)
+            ansible = runtime.qemu.ansible
+            with patch.dict(os.environ, {
+                "ANSIBLE_HOST_KEY_CHECKING": "False",
+                "ANSIBLE_SSH_ARGS": "-o StrictHostKeyChecking=no",
+            }):
+                runner = ansible.AnsibleRunner(config, (launch.owner,))
+                environment = runner._env()
+                ansible.create_inventory_vm(config, (launch.owner,), placement_backed=True)
+            inventory = (Path(config["tmp_dir"]) / "inventory_vms").read_text(encoding="utf-8")
+            self.assertEqual(environment["ANSIBLE_HOST_KEY_CHECKING"], "True")
+            self.assertIn("ansible_host_key_checking=True", inventory)
+            for text in (environment["ANSIBLE_SSH_ARGS"], inventory):
+                self.assertIn("StrictHostKeyChecking=yes", text)
+                self.assertIn("IdentityAgent=none", text)
+                self.assertIn(config["ssh_known_hosts_file"], text)
+                self.assertNotIn("StrictHostKeyChecking=no", text)
+
     def test_base_recipe_is_complete_and_bound_to_concrete_slot(self):
         """Canonical software cannot inherit a broad or missing legacy recipe."""
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
@@ -365,6 +546,7 @@ class QemuRuntimeTests(unittest.TestCase):
                     identities, identities, identities, identities,
                     ("protected-uuid", "conflict-uuid"),
                 ]),
+                patch.object(runtime.qemu, "scrub_unattached_seeds") as scrub,
                 patch.object(runtime.qemu, "_system_virsh") as virsh,
             ):
                 with self.assertLogs(level="ERROR") as messages:
@@ -377,6 +559,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 "fresh_workspace": True,
             })
             virsh.assert_called_once_with(launch.config, launch.owner, "destroy", "new-uuid")
+            scrub.assert_called_once_with(launch.config, launch.owner)
             self.assertIn("conflict-uuid", " ".join(messages.output))
             self.assertTrue(image_path.is_dir())
 
@@ -388,6 +571,23 @@ def _domain(name, image_path):
         f"<disk type='file'><target dev='vdb'/><source file='{image_path}/user_data_{name}.img'/>"
         "</disk></devices></domain>"
     )
+
+
+def _fixture_seed_files(launch, names):
+    config, owner = launch.config, launch.owner
+    trust = Path(config["ssh_known_hosts_file"])
+    trust.parent.mkdir(parents=True)
+    temporary = Path(config["tmp_dir"])
+    temporary.mkdir()
+    files = {}
+    for name in names:
+        copies = tuple(path / f"user_data_{name}.yml" for path in (temporary, temporary.parent))
+        for path in copies:
+            path.touch()
+        files[name] = copies
+    addresses = (*owner.base_ips, *(guest.ip for guest in launch.guests))
+    trust.write_text("".join(f"{ip} ssh-ed25519 fixture\n" for ip in addresses), encoding="ascii")
+    return files, trust
 
 
 def _with_kubernetes(experiment, vm_ids=(1, 2)):

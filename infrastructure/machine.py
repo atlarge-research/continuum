@@ -18,6 +18,8 @@ import tempfile
 import threading
 import time
 
+from infrastructure.ansible import scoped_ssh_options
+
 _RESUME_SSH_MARKER = "CONTINUUM_RESUME_SSH_READY_V1"
 _SYNTHETIC_NONZERO_MARKER = "Command exited with non-zero return code"
 _PROCESS_CLEANUP_GRACE_SECONDS = 2
@@ -517,12 +519,18 @@ BASE_NAMES                  %s""" % (
                     continue
 
                 physical_host = s == self.name
+                pinned = config.get("ssh_pinned_host_keys") and not physical_host
                 # IMPORTANT: options MUST come before destination
-                ssh_argv = ["ssh", *_ssh_connection_options(config)]
-                if physical_host:
+                if pinned:
+                    if not ssh_key:
+                        raise ValueError("Pinned guest SSH requires the run identity key")
+                    ssh_argv = ["ssh", *scoped_ssh_options(config["ssh_known_hosts_file"])]
+                elif physical_host:
+                    ssh_argv = ["ssh", *_ssh_connection_options(config)]
                     ssh_argv += _VERIFIED_WORKER_OPTIONS
                 else:
-                    ssh_argv += [
+                    ssh_argv = [
+                        "ssh", *_ssh_connection_options(config),
                         "-o",
                         f"UserKnownHostsFile={known_hosts}",
                         "-o",
@@ -530,7 +538,7 @@ BASE_NAMES                  %s""" % (
                     ]
                 if ssh_key and s != self.name:
                     ssh_argv += ["-i", config["ssh_key"]]
-                if physical_host:
+                if physical_host or pinned:
                     ssh_argv.append("--")
 
                 # remote command portion
@@ -627,7 +635,9 @@ BASE_NAMES                  %s""" % (
 
         # Retry policy (configurable via config keys, but defaults keep behavior compact)
         max_transient_retries = int(config.get("ssh_transient_retries", 3))
-        max_hostkey_retries = int(config.get("ssh_hostkey_retries", 2))
+        max_hostkey_retries = (
+            0 if config.get("ssh_pinned_host_keys") else int(config.get("ssh_hostkey_retries", 2))
+        )
         max_auth_retries = int(config.get("ssh_auth_retries", 1))
         max_output_retries = int(config.get("output_retries", 5))
 

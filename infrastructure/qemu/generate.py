@@ -6,15 +6,20 @@ too many things can change depending on user input.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_CEILING
 import logging
 import os
+from pathlib import Path
 import re
 import sys
 import socket
 import struct
+import subprocess
+import tempfile
 from xml.sax.saxutils import escape
+
+import yaml
 
 from infrastructure import orchestration_schema
 from input.configuration import config_access
@@ -143,9 +148,17 @@ final_message: "The system is finally up, after $UPTIME seconds"
 """
 
 
-def _render_user_data(hostname, guest_user, ssh_key, ip, gateway):
+@dataclass(frozen=True)
+class HostKey:
+    """An ephemeral controller-side SSH key for one cloud-init seed."""
+
+    private: str = field(repr=False)
+    public: str
+
+
+def _render_user_data(hostname, guest_user, ssh_key, ip, gateway, *, host_key=None):
     """Render cloud-init user-data for one generated QEMU guest."""
-    return USER_DATA % (
+    rendered = USER_DATA % (
         hostname,
         hostname,
         guest_user,
@@ -155,6 +168,58 @@ def _render_user_data(hostname, guest_user, ssh_key, ip, gateway):
         ip,
         gateway,
     )
+    if host_key is None:
+        return rendered
+    data = yaml.safe_load(rendered)
+    data["users"][0]["lock_passwd"] = True
+    data.pop("chpasswd")
+    data.update({
+        "disable_root": True,
+        "ssh_deletekeys": True,
+        "ssh_genkeytypes": [],
+        "ssh_quiet_keygen": True,
+        "ssh_keys": {"ed25519_private": host_key.private, "ed25519_public": host_key.public},
+    })
+    return "#cloud-config\n" + yaml.safe_dump(data, sort_keys=False)
+
+
+def prepare_host_keys(config, machines, guests):
+    """Seed distinct identities and publish public keys before connecting to guests."""
+    if any(not owner.is_local for owner in machines):
+        raise ValueError("Pinned QEMU guest keys require a local deployment")
+    targets = [(guest.name, guest.ip) for guest in guests]
+    targets.extend(
+        (name, ip) for owner in machines for name, ip in zip(owner.base_names, owner.base_ips)
+    )
+    if len({name for name, _ in targets}) != len(targets) or len({
+        ip for _, ip in targets
+    }) != len(targets):
+        raise ValueError("Pinned QEMU guest keys require distinct domains and addresses")
+    keys = {}
+    with tempfile.TemporaryDirectory(dir=config["tmp_dir"]) as directory:
+        for index, (name, _) in enumerate(targets):
+            path = Path(directory) / str(index)
+            try:
+                subprocess.run(
+                    ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(path)],
+                    check=True, timeout=15, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                )
+                fields = path.with_suffix(".pub").read_text(encoding="ascii").split()
+                if len(fields) < 2 or fields[0] != "ssh-ed25519":
+                    raise ValueError("unexpected host key")
+                keys[name] = HostKey(
+                    path.read_text(encoding="ascii"), " ".join(fields[:2]),
+                )
+            except (OSError, ValueError, subprocess.SubprocessError):
+                raise RuntimeError(f"Cannot generate pinned SSH identity for {name}") from None
+    if len({key.public for key in keys.values()}) != len(targets):
+        raise RuntimeError("Duplicate generated QEMU SSH host identities")
+    path = config["ssh_known_hosts_file"]
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as stream:
+        for name, ip in targets:
+            stream.write(f"{ip} {keys[name].public}\n")
+    return keys
 
 
 def find_bridge(config, machine, bridge):
@@ -366,7 +431,7 @@ def _legacy_guest_domains(config, machines):
                 yield name, ip, limits
 
 
-def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata):
+def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata, host_key):
     pins = "\n".join(
         f'        <vcpupin vcpu="{vcpu}" cpuset="{cpu}"/>'
         for vcpu, cpu in enumerate(limits.pins)
@@ -384,14 +449,21 @@ def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata)
             limits.cores, limits.period, limits.quota, pins, escape(bridge, entities),
             base_path, xml_name, read, write, read, write, base_path, xml_name,
         ))
-    with open(_tmp_path(config, f"user_data_{name}.yml"), "w", encoding="utf-8") as stream:
-        stream.write(_render_user_data(
-            name.replace("_", ""), orchestration_schema.guest_login_name(name),
-            ssh_key, ip, gateway,
-        ))
+    path = _tmp_path(config, f"user_data_{name}.yml")
+    rendered = _render_user_data(
+        name.replace("_", ""), orchestration_schema.guest_login_name(name),
+        ssh_key, ip, gateway, host_key=host_key,
+    )
+    if host_key is None:
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(rendered)
+    else:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(rendered)
 
 
-def start(config, machines, *, guests=None, bridge_gateway=None):
+def start(config, machines, *, guests=None, bridge_gateway=None, host_keys=None):
     """Create QEMU config files for each machine
 
     Args:
@@ -399,8 +471,12 @@ def start(config, machines, *, guests=None, bridge_gateway=None):
         machines (list(Machine object)): List of machine objects representing physical machines
         guests: Canonical QEMU guests whose placement defines each domain's limits.
         bridge_gateway: The checked bridge and gateway for a canonical launch.
+        host_keys: The exact generated host key for each pinned guest and base.
     """
     logging.info("Start writing QEMU config files for cloud / edge")
+    if config.get("ssh_pinned_host_keys") and host_keys is None:
+        raise ValueError("Pinned QEMU domain generation requires per-domain SSH host keys")
+    keys = host_keys if host_keys is not None else {}
 
     if guests is None:
         domains = _legacy_guest_domains(config, machines)
@@ -411,6 +487,11 @@ def start(config, machines, *, guests=None, bridge_gateway=None):
             cpu_pin=config["infrastructure"].get("cpu_pin"),
         )
         domains = [(guest.name, guest.ip, limit) for guest, limit in zip(guests, limits)]
+    if host_keys is not None:
+        expected = {guest.name for guest in guests or ()}
+        expected.update(name for owner in machines for name in owner.base_names)
+        if guests is None or set(keys) != expected:
+            raise ValueError("Pinned SSH keys must match the exact QEMU domains")
 
     using_kata = False
     if config_access.orchestrator_name(config) == "kube_kata" and "kata" in str(
@@ -448,9 +529,11 @@ def start(config, machines, *, guests=None, bridge_gateway=None):
             sys.exit(1)
 
     for name, ip, limits in domains:
-        _write_guest(config, name, ip, limits, bridge_name, gateway, ssh_key, using_kata)
+        _write_guest(config, name, ip, limits, bridge_name, gateway, ssh_key, using_kata,
+                     keys[name] if host_keys is not None else None)
 
     base_limits = _DomainLimits(_KIB_PER_GIB, 1, 0, 0, (), 0, 0)
     for machine in machines:
         for ip, name in zip(machine.base_ips, machine.base_names):
-            _write_guest(config, name, ip, base_limits, bridge_name, gateway, ssh_key, using_kata)
+            _write_guest(config, name, ip, base_limits, bridge_name, gateway, ssh_key, using_kata,
+                         keys[name] if host_keys is not None else None)

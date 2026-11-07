@@ -652,6 +652,8 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     }
     if variables is not None:
         recipe_inputs["canonical_variables"] = variables
+    if config.get("ssh_pinned_host_keys"):
+        recipe_inputs["pinned_guest_seed_policy"] = 1
     source_files = []
     if recipe_inputs["mahimahi_enabled"]:
         source = os.path.join(
@@ -1467,10 +1469,13 @@ def _validate_canonical_base_install(config, machines, base_installer):
             raise ValueError("Canonical QEMU base recipes require a scoped base installer")
 
 
-def _install_canonical_base_recipes(config, selected_entries, base_installer):
+def _install_canonical_base_recipes(config, selected_entries, base_installer, *,
+                                    before=None, bound=()):
     for owner, name, _normalized, _reason in selected_entries:
         recipe = _canonical_base_recipe(config, name)
         if recipe.playbooks:
+            if before is not None:
+                _verify_base_bindings(config, owner, before, bound)
             ip = owner.base_ips[owner.base_names.index(name)]
             base_installer(owner, name, ip, recipe)
 
@@ -1480,6 +1485,138 @@ def _verify_canonical_base_snapshot(config, machines, entries, timezone, expecte
         observed = _expected_base_image_metadata(config, machines, name, timezone=timezone)
         if observed != expected_by_slot[name]:
             raise RuntimeError(f"QEMU base recipe changed during preparation of {name}")
+
+
+def verify_pinned_guest(config, owner, name, ip, *, deadline):
+    """Require the pinned host identity and expected hostname, without repair."""
+    if not config.get("ssh_pinned_host_keys"):
+        raise ValueError("Guest identity verification requires pinned SSH trust")
+    login = orchestration_schema.guest_login_name(name)
+    while (remaining := deadline - time.monotonic()) > 0:
+        [(output, errors)] = owner.process(
+            config, ["hostname"], ssh=f"{login}@{ip}", timeout_seconds=min(10, remaining),
+        )
+        if not errors and output == [name.replace("_", "")]:
+            return
+        error_type = m._classify_ssh_error(errors, output)
+        retryable = error_type in ("transient", "auth") or (
+            error_type is None and any("timed out" in error.lower() for error in errors)
+        )
+        if not retryable:
+            break
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+    raise RuntimeError(f"Cannot verify pinned QEMU guest identity for {name} at {ip}")
+
+
+_SEAL_BASE_GUEST = """\
+set -eu
+login=$1
+home=$(getent passwd "$login" | cut -d: -f6)
+test "$home" = "/home/$login"
+usermod -L -e 1970-01-02 -s /usr/sbin/nologin -G '' "$login"
+rm -rf -- "$home/.ssh"
+rm -f -- /root/.ssh/authorized_keys /root/.ssh/authorized_keys2
+rm -f -- /etc/sudoers.d/90-cloud-init-users /etc/ssh/ssh_host_*
+cloud-init clean --logs
+rm -rf -- /var/lib/cloud/seed /var/lib/cloud/instances /var/lib/cloud/instance /run/cloud-init
+printf 'uninitialized\n' > /etc/machine-id
+if [ ! -L /var/lib/dbus/machine-id ]; then rm -f -- /var/lib/dbus/machine-id; fi
+"""
+
+
+def _seal_pinned_base(config, owner, name, ip):
+    """Retire the one-use base credentials through the pinned guest connection."""
+    if not config.get("ssh_pinned_host_keys"):
+        raise ValueError("Base sealing requires pinned SSH trust")
+    login = orchestration_schema.guest_login_name(name)
+    [(output, errors)] = owner.process(
+        config, ["sudo", "-n", "sh", "-c", shlex.quote(_SEAL_BASE_GUEST),
+                 "sh", shlex.quote(login)],
+        ssh=f"{login}@{ip}", timeout_seconds=60,
+    )
+    if output or errors:
+        raise RuntimeError(f"Cannot seal credentials of QEMU base {name}")
+
+
+def _unlink_seed(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+
+
+def _remove_seed_yaml(config, names):
+    workspace = os.path.join(config["infrastructure"]["base_path"], ".continuum")
+    for name in names:
+        filename = f"user_data_{name}.yml"
+        for directory in (workspace, config["tmp_dir"]):
+            _unlink_seed(os.path.join(directory, filename))
+
+
+def _retire_seed_trust(config, retired):
+    if not retired:
+        return
+    path = config["ssh_known_hosts_file"]
+    try:
+        with open(path, "r", encoding="ascii") as stream:
+            previous = stream.readlines()
+    except FileNotFoundError:
+        return
+    remaining = [line for line in previous if line.partition(" ")[0] not in retired]
+    if remaining == previous:
+        return
+    temp = path + ".retiring"
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="ascii") as stream:
+            stream.writelines(remaining)
+        os.replace(temp, path)
+    finally:
+        _unlink_seed(temp)
+
+
+def _retire_base_seeds(config, entries):
+    """Discard stopped bases' controller-side seed artifacts and public trust."""
+    retired = set()
+    for owner, name, _, _ in entries:
+        retired.add(owner.base_ips[owner.base_names.index(name)])
+        _unlink_seed(_base_image_paths(config, name)["cloud_init"])
+    _retire_seed_trust(config, retired)
+
+
+def scrub_unattached_seeds(config, owner):
+    """Scrub only the run's exact seed artifacts with a stable no-attachment proof."""
+    if not owner.is_local or not config.get("ssh_pinned_host_keys"):
+        raise ValueError("Seed scrub requires a pinned local QEMU workspace")
+    uuids = set(_domain_uuids(config, owner))
+    transient = set(_domain_uuids(config, owner, "--transient"))
+    names, disk_sources = set(), set()
+    for uuid in sorted(uuids):
+        domains = [_domain_xml(config, owner, uuid)]
+        if uuid not in transient:
+            domains.append(_domain_xml(config, owner, uuid, "--inactive"))
+        for domain in domains:
+            names.add(domain.findtext("name"))
+            disk_sources.update(
+                os.path.realpath(path) for path in _disk_paths(config, owner, domain, startup=True)
+            )
+    if not transient <= uuids or set(_domain_uuids(config, owner)) != uuids:
+        raise RuntimeError("QEMU inventory changed before seed cleanup")
+    retired = set()
+    for bucket in (*_GUEST_BUCKETS, "base"):
+        for name, ip in zip(getattr(owner, f"{bucket}_names"), getattr(owner, f"{bucket}_ips")):
+            path = _base_image_paths(config, name)["cloud_init"]
+            if name not in names and os.path.realpath(path) not in disk_sources:
+                _remove_seed_yaml(config, (name,))
+                _unlink_seed(path)
+                retired.add(ip)
+    _retire_seed_trust(config, retired)
+
+
+def _verify_base_bindings(config, owner, before, expected):
+    observed, problems = bind_new_domains(config, owner, before)
+    if problems or set(observed) != set(expected):
+        raise RuntimeError("QEMU base domain bindings changed after pinned SSH verification")
 
 
 def base_image(config, machines, runner=None, *, base_installer=None):
@@ -1492,6 +1629,9 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
     """
     _validate_canonical_base_install(config, machines, base_installer)
+    pinned = config.get("ssh_pinned_host_keys", False)
+    if pinned and (len(machines) != 1 or not machines[0].is_local):
+        raise ValueError("Pinned QEMU base preparation requires one local owner")
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
 
@@ -1511,10 +1651,19 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         rebuild_names, selected_entries = _select_base_image_rebuilds(
             config, machines, timezone=timezone,
         )
+    if pinned:
+        owner = machines[0]
+        selected_names = {name for _, name, _, _ in selected_entries}
+        cached = set(owner.base_names) - selected_names
+        _remove_seed_yaml(config, cached)
+        _retire_seed_trust(config, {
+            ip for name, ip in zip(owner.base_names, owner.base_ips) if name in cached
+        })
     if not rebuild_names:
         logging.info("Base image(s) are all already present")
         return
 
+    before = set(_domain_uuids(config, machines[0])) if pinned else None
     logging.info("Create base image set via qemu_prepare_base.yml")
     runner.run_playbook(
         "playbooks/infrastructure/qemu_prepare_base.yml",
@@ -1526,6 +1675,8 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         },
         env=_machine_playbook_env(),
     )
+    if pinned:
+        _remove_seed_yaml(config, [name for _, name, _, _ in selected_entries])
 
     base_ips = []
     for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
@@ -1556,14 +1707,28 @@ def base_image(config, machines, runner=None, *, base_installer=None):
             )
         base_ips.append(base_ip)
 
-    # Fix SSH keys for each base image
-    infrastructure.add_ssh(config, machines, base=base_ips)
+    if pinned:
+        bound, problems = bind_new_domains(config, machines[0], before)
+        base_bindings = {domain.name: domain for domain in bound}
+        if problems or set(base_bindings) != {name for _, name, _, _ in selected_entries}:
+            raise RuntimeError("Cannot bind the exact QEMU base domains before SSH")
+        deadline = time.monotonic() + 600
+        for owner, name, _, _ in selected_entries:
+            verify_pinned_guest(
+                config, owner, name, owner.base_ips[owner.base_names.index(name)],
+                deadline=deadline,
+            )
+    else:
+        infrastructure.add_ssh(config, machines, base=base_ips)
 
     # Install software concurrently (infra_only won't get anything installed)
     if expected_by_slot is not None:
         _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
                                         expected_by_slot)
-        _install_canonical_base_recipes(config, selected_entries, base_installer)
+        _install_canonical_base_recipes(
+            config, selected_entries, base_installer,
+            before=before, bound=bound if pinned else (),
+        )
         common_hosts = ":".join(name for _, name, _, _ in selected_entries)
     else:
         playbooks = _base_install_playbooks_for_base_names(config, machines, rebuild_names)
@@ -1573,6 +1738,8 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         common_hosts = _common_base_install_hosts_for_base_names(rebuild_names)
 
     # Install common infrastructure software (netperf + optional Mahimahi)
+    if pinned:
+        _verify_base_bindings(config, machines[0], before, bound)
     runner.run_playbook(
         "playbooks/infrastructure/common_base_install.yml",
         inventory="vms",
@@ -1620,15 +1787,23 @@ def base_image(config, machines, runner=None, *, base_installer=None):
             if base_name_r in rebuild_names:
                 sshs.append("%s@%s" % (orchestration_schema.guest_login_name(base_name), ip))
 
-    results = machines[0].process(config, command, ssh=sshs)
-
-    results = _validated_process_results(results, len(sshs), "base VM cloud-init cleanup")
-    for ssh, (output, error) in zip(sshs, results):
-        logging.info("Check output for command [sudo cloud-init clean] on [%s]", ssh)
-        ansible.check_output((output, error))
+    if pinned:
+        transient = set(_domain_uuids(config, machines[0], "--transient"))
+        for owner, name, _, _ in selected_entries:
+            binding = base_bindings[name]
+            if _inspect_local_domain(config, owner, binding.uuid, transient) != binding:
+                raise RuntimeError(f"QEMU base identity changed before sealing {name}")
+            _seal_pinned_base(config, owner, name, owner.base_ips[owner.base_names.index(name)])
+    else:
+        results = machines[0].process(config, command, ssh=sshs)
+        results = _validated_process_results(results, len(sshs), "base VM cloud-init cleanup")
+        for ssh, (output, error) in zip(sshs, results):
+            logging.info("Check output for command [sudo cloud-init clean] on [%s]", ssh)
+            ansible.check_output((output, error))
 
     for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
-        command = ["virsh", "--connect", "qemu:///system", "shutdown", raw_base_name]
+        target = base_bindings[raw_base_name].uuid if pinned else raw_base_name
+        command = ["virsh", "--connect", "qemu:///system", "shutdown", target]
         output = _single_process_result(
             _owner_process(machine, config, command),
             "base VM shutdown on %s" % (machine.name,),
@@ -1640,6 +1815,10 @@ def base_image(config, machines, runner=None, *, base_installer=None):
             )
 
     _confirm_base_vms_stopped(config, selected_entries)
+    if pinned:
+        if {domain.uuid for domain in bound}.intersection(_domain_uuids(config, machines[0])):
+            raise RuntimeError("A pinned QEMU base domain survived shutdown")
+        _retire_base_seeds(config, selected_entries)
 
     if expected_by_slot is not None:
         _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
@@ -1755,6 +1934,12 @@ def start_vms(
         )
         logging.info("qemu_create_vms playbook output:\n%s", "".join(output))
 
+    if config.get("ssh_pinned_host_keys"):
+        _remove_seed_yaml(config, [
+            name for owner in machines
+            for name in (owner.cloud_controller_names + owner.cloud_names + owner.edge_names
+                         + owner.endpoint_names)
+        ])
     launch_vms(config, machines)
 
 
@@ -1779,6 +1964,8 @@ def start(
             (guest.placement for guest in guests),
             cpu_pin=config["infrastructure"].get("cpu_pin"),
         )
+        if not fresh_workspace or not config.get("ssh_pinned_host_keys"):
+            raise ValueError("Canonical QEMU launch requires fresh, pinned SSH identities")
     logging.info("Set up QEMU")
     m.gather_ips(config, machines)
     m.gather_ssh(config, machines)
@@ -1788,6 +1975,9 @@ def start(
 
     logging.info("Generate configuration files for Infrastructure and Ansible")
     infrastructure.create_keypair(config, machines)
+    host_keys = (
+        generate.prepare_host_keys(config, machines, guests) if guests is not None else None
+    )
     runner = ansible.AnsibleRunner(config, machines)
 
     inventory_options = {"placement_backed": True} if guests is not None else {}
@@ -1805,10 +1995,10 @@ def start(
 
     if guests is None:
         generate.start(config, machines)
-    elif bridge_gateway is None:
-        generate.start(config, machines, guests=guests)
     else:
-        generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway)
+        generate.start(config, machines, guests=guests, bridge_gateway=bridge_gateway,
+                       host_keys=host_keys)
+        del host_keys
     copy(config, machines)
 
     logging.info("Setting up the infrastructure")
@@ -1817,4 +2007,5 @@ def start(
     if base_installer is not None:
         inventory_options["base_installer"] = base_installer
     start_vms(config, machines, runner=runner, **inventory_options)
-    infrastructure.add_ssh(config, machines)
+    if guests is None:
+        infrastructure.add_ssh(config, machines)

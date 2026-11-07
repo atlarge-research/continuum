@@ -14,6 +14,7 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import time
 from types import MappingProxyType
 
 from infrastructure import orchestration_schema
@@ -369,23 +370,20 @@ def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     return qemu.inspect_fresh_start(launch.config, launch.owner, required_vcpus=required_vcpus)
 
 
-def _check_guest_connectivity(launch):
-    """Check SSH and the expected hostname after trust-on-first-use key discovery."""
+def _verify_guest_ssh(launch):
+    """Verify each workload guest with its preseeded host key."""
+    deadline = time.monotonic() + 600
     for guest in launch.guests:
-        user = orchestration_schema.guest_login_name(guest.name)
-        target = f"{user}@{guest.ip}"
-        [(output, errors)] = launch.owner.process(
-            launch.config, ["hostname"], ssh=target, timeout_seconds=30,
+        qemu.verify_pinned_guest(
+            launch.config, launch.owner, guest.name, guest.ip, deadline=deadline,
         )
-        if errors or output != [guest.name.replace("_", "")]:
-            raise RuntimeError(f"Cannot verify SSH connectivity and hostname at {target}")
 
 
 def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     """Launch the checked local pilot under the account guard and return its bindings."""
     if any(recipe.playbooks for recipe in launch.config["qemu_base_recipes"].values()):
         raise ValueError(
-            "QEMU software pilot requires a scoped base installer and pinned guest SSH"
+            "QEMU software pilot requires a scoped base installer and a held deployment context"
         )
     checks = {
         "bridge": bridge, "gateway": gateway, "reserved_ips": tuple(reserved_ips),
@@ -397,6 +395,7 @@ def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
             raise RuntimeError("System libvirt inventory changed before QEMU launch")
         config, owner = launch.config, launch.owner
         _create_workspace(launch, libvirt_uid)
+        config["ssh_pinned_host_keys"] = True
         try:
             qemu.start(config, (owner,), guests=launch.guests,
                        bridge_gateway=(bridge, gateway), fresh_workspace=True)
@@ -405,7 +404,10 @@ def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
                 raise RuntimeError("QEMU domain verification failed: " + "; ".join(problems))
             if {domain.name for domain in bound} != {guest.name for guest in launch.guests}:
                 raise RuntimeError("Live QEMU guests differ from the planned workload guests")
-            _check_guest_connectivity(launch)
+            _verify_guest_ssh(launch)
+            observed, problems = qemu.bind_new_domains(config, owner, baseline)
+            if problems or set(observed) != set(bound):
+                raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
         except (Exception, SystemExit, KeyboardInterrupt):
             try:
                 bound, problems = qemu.bind_new_domains(config, owner, baseline)
@@ -415,6 +417,10 @@ def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
                 qemu.destroy_bound_domains(config, owner, bound)
             except (Exception, SystemExit) as cleanup_error:
                 logging.error("QEMU launch rollback failed: %s", cleanup_error)
+            try:
+                qemu.scrub_unattached_seeds(config, owner)
+            except (Exception, SystemExit) as cleanup_error:
+                logging.error("QEMU seed cleanup failed: %s", cleanup_error)
             raise
         if config["infrastructure"]["delete"]:
             qemu.destroy_bound_domains(config, owner, bound)

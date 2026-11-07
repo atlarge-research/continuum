@@ -8,6 +8,8 @@ from types import SimpleNamespace
 from unittest import mock
 from xml.etree import ElementTree
 
+import yaml
+
 from infrastructure.machine import Machine
 from infrastructure.qemu import generate
 from infrastructure.qemu import qemu
@@ -17,6 +19,50 @@ from modules.infrastructure.qemu.placement import Placement
 
 class QemuGeneratorTests(unittest.TestCase):
     """Validate rendered domain resources and cloud-init identity."""
+
+    def test_host_keys_pin_distinct_addresses_and_private_sources_are_ephemeral(self):
+        """A base and workload get separate pins before either can start."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            trust = root / "known_hosts"
+            owner = Machine("local", True)
+            owner.base_names = ["base0_operator"]
+            owner.base_ips = ["192.0.2.3"]
+            guest = SimpleNamespace(name="cloud1_operator", ip="192.0.2.2")
+
+            def keygen(argv, **_kwargs):
+                path = Path(argv[-1])
+                path.write_text(f"private-{path.name}", encoding="ascii")
+                path.with_suffix(".pub").write_text(
+                    f"ssh-ed25519 public-{path.name} unused-comment", encoding="ascii",
+                )
+
+            with mock.patch.object(generate.subprocess, "run", side_effect=keygen):
+                keys = generate.prepare_host_keys(
+                    {"tmp_dir": str(root), "ssh_known_hosts_file": str(trust)}, [owner], [guest],
+                )
+            self.assertEqual(trust.read_text(encoding="ascii"),
+                             "192.0.2.2 ssh-ed25519 public-0\n192.0.2.3 ssh-ed25519 public-1\n")
+            self.assertEqual(trust.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(list(root.iterdir()), [trust])
+            self.assertNotIn("private-", repr(keys))
+
+    def test_pinned_seed_disables_password_and_embeds_only_its_own_host_key(self):
+        """The workload has a new first-boot identity and no password login."""
+        key = generate.HostKey("synthetic private key\n", "ssh-ed25519 TEST")
+        self.assertNotIn("synthetic private key", repr(key))
+        data = yaml.safe_load(generate._render_user_data(
+            "cloudoperator", "cloud_operator", "ssh-rsa authorized", "192.0.2.2",
+            "192.0.2.1", host_key=key,
+        ))
+        self.assertEqual(data["ssh_keys"]["ed25519_private"], "synthetic private key\n")
+        self.assertEqual(data["ssh_keys"]["ed25519_public"], "ssh-ed25519 TEST")
+        self.assertTrue(data["ssh_deletekeys"])
+        self.assertEqual(data["ssh_genkeytypes"], [])
+        self.assertTrue(data["users"][0]["lock_passwd"])
+        self.assertFalse(data["ssh_pwauth"])
+        self.assertTrue(data["disable_root"])
+        self.assertNotIn("chpasswd", data)
 
     def test_placement_preflight_rejects_unrenderable_limits_and_pins(self):
         """Invalid canonical settings fail with the affected VM and limit."""
@@ -83,10 +129,14 @@ class QemuGeneratorTests(unittest.TestCase):
             machine = Machine("local", True)
             machine.base_names.append("base0_operator")
             machine.base_ips.append("192.168.90.2")
+            keys = {
+                name: generate.HostKey(f"private-{name}", f"ssh-ed25519 key-{name}")
+                for name in (*guest_names, "base0_operator")
+            }
             with mock.patch.object(machine, "process", return_value=[(["1\n"], [])]):
                 with mock.patch.object(generate, "_bridge_runtime_overrides",
                                        return_value=("virbr0", "192.168.1.1")):
-                    generate.start(config, [machine], guests=guests)
+                    generate.start(config, [machine], guests=guests, host_keys=keys)
 
             first, second, base = (
                 ElementTree.parse(root / f"domain_{name}.xml")
@@ -104,8 +154,12 @@ class QemuGeneratorTests(unittest.TestCase):
             self.assertEqual(second.findtext(".//iotune/read_bytes_sec"), "0")
             self.assertEqual(second.findall("cputune/vcpupin"), [])
             self.assertEqual(base.findtext("memory"), "1048576")
-            self.assertIn("192.168.1.8/16", (root / "user_data_cloud_controller_operator.yml")
-                          .read_text(encoding="utf-8"))
+            seed = root / "user_data_cloud_controller_operator.yml"
+            seed_contents = seed.read_text(encoding="utf-8")
+            self.assertIn("192.168.1.8/16", seed_contents)
+            self.assertIn("private-cloud_controller_operator", seed_contents)
+            self.assertNotIn("private-cloud9_operator", seed_contents)
+            self.assertEqual(seed.stat().st_mode & 0o777, 0o600)
 
     def test_canonical_storage_limits_cannot_round_to_unlimited_or_overflow(self):
         """Reject values outside the representable nonzero libvirt range."""

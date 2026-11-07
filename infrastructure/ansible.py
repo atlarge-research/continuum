@@ -29,6 +29,9 @@ def scoped_ssh_options(known_hosts):
         "-F", "/dev/null",
         "-o", "BatchMode=yes",
         "-o", "IdentitiesOnly=yes",
+        "-o", "IdentityAgent=none",
+        "-o", "ForwardAgent=no",
+        "-o", "HostKeyAlgorithms=ssh-ed25519",
         "-o", "StrictHostKeyChecking=yes",
         "-o", f'UserKnownHostsFile="{path}"',
         "-o", "GlobalKnownHostsFile=/dev/null",
@@ -229,9 +232,16 @@ class AnsibleRunner:
 
     def _env(self, env=None):
         merged = os.environ.copy()
+        if self.config.get("ssh_pinned_host_keys"):
+            merged = {key: value for key, value in merged.items() if not key.startswith("ANSIBLE_")}
         merged.update(self.default_env)
         if env:
             merged.update(env)
+        if self.config.get("ssh_pinned_host_keys"):
+            merged["ANSIBLE_HOST_KEY_CHECKING"] = "True"
+            merged["ANSIBLE_SSH_ARGS"] = shlex.join(
+                scoped_ssh_options(self.config["ssh_known_hosts_file"]),
+            )
         return merged
 
 
@@ -495,7 +505,12 @@ def create_inventory_vm(config, machines, *, placement_backed=False):
     with open(_tmp_path(config, "inventory_vms"), "w", encoding="utf-8") as f:
         f.write("[all:vars]\n")
         f.write("ansible_python_interpreter=/usr/bin/python3\n")
-        f.write("ansible_ssh_common_args='-o StrictHostKeyChecking=no'\n")
+        if config.get("ssh_pinned_host_keys"):
+            args = shlex.join(scoped_ssh_options(config["ssh_known_hosts_file"]))
+            f.write(f"ansible_ssh_args={shlex.quote(args)}\n")
+            f.write("ansible_host_key_checking=True\n")
+        else:
+            f.write("ansible_ssh_common_args='-o StrictHostKeyChecking=no'\n")
         f.write("ansible_ssh_private_key_file=%s\n" % (config["ssh_key"]))
         f.write("continuum_repo_root=%s\n" % (repo_root))
         f.write(
@@ -730,6 +745,12 @@ def generate_group_vars(config, machines, inventory_dir):
         "continuum_mode": config["mode"],
         "continuum_username": config["username"],
     }
+    if config.get("ssh_pinned_host_keys"):
+        del all_vars["ansible_ssh_common_args"]
+        all_vars["ansible_host_key_checking"] = True
+        all_vars["ansible_ssh_args"] = shlex.join(
+            scoped_ssh_options(config["ssh_known_hosts_file"]),
+        )
 
     if "registry" in config:
         all_vars["continuum_registry_ip"] = config["registry"]
