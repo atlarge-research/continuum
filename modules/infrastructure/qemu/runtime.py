@@ -31,8 +31,10 @@ _PILOT_BASE_INSTALLERS = {
     "kubernetes": ("cloud", "playbooks/resource_manager/k8s_base_install.yml"),
     "endpoint_runtime": ("endpoint", "playbooks/resource_manager/endpoint_base_install.yml"),
 }
+STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
 _RECIPE_OVERRIDES = {
     "continuum_kubeversion": str,
+    "continuum_k8s_package_version": str,
     "continuum_install_binary_override": bool,
     "continuum_registry_ip": str,
     "registry_ip": str,
@@ -120,6 +122,12 @@ def _select_recipes(experiment, base_recipes):
             raise ValueError(f"QEMU pilot base recipe for {module.id!r} has unsupported variables")
         if recipe.variables.get("continuum_install_binary_override"):
             raise ValueError("QEMU pilot stock base recipes forbid the binary override")
+        package_key = "continuum_k8s_package_version"
+        if package_key in recipe.variables and (
+            module.descriptor.name != "kubernetes"
+            or recipe.variables[package_key] != STOCK_K8S_PACKAGE_VERSION
+        ):
+            raise ValueError("QEMU pilot accepts only the exact stock Kubernetes package pin")
         selected[tier] = recipe
     return selected
 

@@ -83,9 +83,9 @@
 - name: Install Kubernetes binaries
   ansible.builtin.apt:
     name:
-      - kubelet
-      - kubeadm
-      - kubectl
+      - "kubelet{{ '=' ~ continuum_k8s_package_version if continuum_k8s_package_version is defined else '' }}"
+      - "kubeadm{{ '=' ~ continuum_k8s_package_version if continuum_k8s_package_version is defined else '' }}"
+      - "kubectl{{ '=' ~ continuum_k8s_package_version if continuum_k8s_package_version is defined else '' }}"
     state: present
     update_cache: true
 

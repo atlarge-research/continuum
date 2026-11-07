@@ -307,6 +307,39 @@ def preflight_pinned_images(
     return PreparedImageBatch(declarations, mode, MappingProxyType(sources))
 
 
+def _aliases(batch):
+    aliases = {}
+    for declaration in batch.declarations:
+        aliases.setdefault(declaration.local_name, []).append(declaration)
+    return aliases
+
+
+def _validate_blob_budget(limit):
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise ValueError("Invalid pinned image declared blob budget")
+
+
+def _require_blob_budget(identities, limit):
+    size = sum(
+        identity.manifest.config.size + sum(layer.size for layer in identity.layers)
+        for identity in identities
+    )
+    if size > limit:
+        raise ValueError(f"Pinned image declared blob budget exceeded: {size} bytes")
+    return size
+
+
+def require_cold_blob_budget(batch: PreparedImageBatch, *, max_declared_blob_bytes: int) -> int:
+    """Admit the exact config/layer bytes per destination alias in a cold registry."""
+    if not isinstance(batch, PreparedImageBatch):
+        raise ValueError("Cold image budget requires a prepared image batch")
+    _validate_blob_budget(max_declared_blob_bytes)
+    identities = (
+        batch.sources[_source_key(group[0])] for group in _aliases(batch).values()
+    )
+    return _require_blob_budget(identities, max_declared_blob_bytes)
+
+
 def stage_pinned_images(
     batch: PreparedImageBatch,
     registry: OwnedRegistry,
@@ -321,16 +354,8 @@ def stage_pinned_images(
     """
     if not isinstance(batch, PreparedImageBatch) or not isinstance(registry, OwnedRegistry):
         raise ValueError("Pinned staging requires a prepared batch and proved registry binding")
-    if (
-        not isinstance(max_declared_blob_bytes, int)
-        or isinstance(max_declared_blob_bytes, bool)
-        or max_declared_blob_bytes < 0
-    ):
-        raise ValueError("Invalid pinned image declared blob budget")
-
-    aliases = {}
-    for declaration in batch.declarations:
-        aliases.setdefault(declaration.local_name, []).append(declaration)
+    _validate_blob_budget(max_declared_blob_bytes)
+    aliases = _aliases(batch)
     ready = {}
     to_copy = {}
     for alias, group in sorted(aliases.items()):
@@ -343,12 +368,7 @@ def stage_pinned_images(
                 continue
         to_copy[alias] = origin
 
-    declared_blob_bytes = sum(
-        identity.manifest.config.size + sum(layer.size for layer in identity.layers)
-        for identity in to_copy.values()
-    )
-    if declared_blob_bytes > max_declared_blob_bytes:
-        raise ValueError(f"Pinned image declared blob budget exceeded: {declared_blob_bytes} bytes")
+    _require_blob_budget(to_copy.values(), max_declared_blob_bytes)
 
     for alias, origin in to_copy.items():
         declaration = aliases[alias][0]

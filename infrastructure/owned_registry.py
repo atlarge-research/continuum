@@ -88,11 +88,12 @@ def _safe_mount_path(path):
     )
 
 
-def _validate_inputs(root, run_token, port):
+def validate_registry_invocation(root: Path, run_token: str, port: int) -> None:
+    """Validate the exact private mount root and registry invocation arguments."""
+    root = Path(root)
     if not isinstance(run_token, str) or not re.fullmatch(r"[0-9a-f]{32}", run_token):
         raise ValueError("Expected a 32-digit hexadecimal run token")
-    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
-        raise ValueError("Expected an unprivileged registry port")
+    _validate_port(port)
     if not root.is_absolute() or root.resolve(strict=True) != root or not _safe_mount_path(root):
         raise ValueError("Unsafe registry mount path")
     status = root.stat()
@@ -111,6 +112,19 @@ def _assert_port_available(port):
             listener.bind(("127.0.0.1", port))
     except OSError as exc:
         raise RuntimeError(f"Registry loopback port {port} is unavailable") from exc
+
+
+def _validate_port(port):
+    if not isinstance(port, int) or isinstance(port, bool) or not 1024 <= port <= 65535:
+        raise ValueError("Expected an unprivileged registry port")
+
+
+def preflight_owned_registry(port: int) -> str:
+    """Inspect the pinned cached image and check loopback availability without starting it."""
+    _validate_port(port)
+    image_id = _check_image()
+    _assert_port_available(port)
+    return image_id
 
 
 def _allocate(root, run_token, port, image_id):
@@ -356,9 +370,8 @@ def owned_registry(root: Path, run_token: str, port: int):
     loopback isolates the listener from the LAN but is shared by local accounts.
     """
     root = Path(root)
-    _validate_inputs(root, run_token, port)
-    image_id = _check_image()
-    _assert_port_available(port)
+    validate_registry_invocation(root, run_token, port)
+    image_id = preflight_owned_registry(port)
     run = _allocate(root, run_token, port, image_id)
     config = _config(run)
     run.config.write_bytes(config)
