@@ -154,7 +154,7 @@ def verify_leaf(
     *,
     expected_config_digest: str | None = None,
 ) -> ImageIdentity:
-    """Authenticate the runnable manifest and the exact bytes of its platform config."""
+    """Authenticate a runnable manifest and config for the exact expected image platform."""
     manifest = verify_leaf_manifest(manifest_bytes, expected_manifest_digest)
     if expected_config_digest is not None and expected_config_digest != manifest.config.digest:
         raise ValueError("Manifest does not match the expected config digest")
@@ -177,7 +177,7 @@ def verify_leaf(
     variant = config.get("variant", "")
     observed = (os_name, architecture, variant)
     if not is_supported_image_platform(platform):
-        raise ValueError(f"Unsupported expected guest platform: {platform!r}")
+        raise ValueError(f"Unsupported expected image platform: {platform!r}")
     expected_os, expected_arch, *expected_variant = platform.split("/")
     if observed != (expected_os, expected_arch, expected_variant[0] if expected_variant else ""):
         raise ValueError(f"Image config platform {observed!r} does not match {platform!r}")

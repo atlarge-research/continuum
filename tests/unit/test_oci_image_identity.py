@@ -3,6 +3,7 @@
 import hashlib
 import json
 import unittest
+from copy import deepcopy
 
 from infrastructure import oci_image_identity as oci
 from input.configuration import image_requirements as requirements
@@ -58,6 +59,105 @@ class OciLeafIdentityTests(unittest.TestCase):
                          (_digest(b"one"), _digest(b"two")))
         with self.assertRaisesRegex(ValueError, "manifest digest"):
             oci.verify_leaf(blob + b"\n", CONFIG, _digest(blob), "linux/amd64")
+
+    def test_recovered_wasi_docker_leaf_preserves_exact_metadata_identity(self):
+        """Raw metadata only: no layer payload, registry, guest pull or engine execution."""
+        leaf = "sha256:84bad8b4bd4b606fa9b959e94ab0ecdb6fee17d9d6eba5fc5ff218feb5c05ba0"
+        config = "sha256:ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398"
+        identity = oci.verify_leaf(
+            WASI_MANIFEST, WASI_CONFIG, leaf, "wasi/wasm", expected_config_digest=config
+        )
+        self.assertEqual(
+            (identity.manifest_digest, identity.config_digest, identity.platform),
+            (leaf, config, "wasi/wasm"),
+        )
+        self.assertEqual(identity.manifest.config.size, 654)
+        self.assertEqual(
+            identity.layers,
+            (
+                oci.BlobDescriptor(
+                    "sha256:4368b956f626e22367c8d7680324ff0e53aa5dff0d618f842c15f9a4acbb6ff9",
+                    462217,
+                    "application/vnd.docker.image.rootfs.diff.tar.gzip",
+                ),
+            ),
+        )
+        # Existing OCI media decoding also accepts WASI; no Docker-only bypass.
+        minimal = json.dumps(
+            {
+                "os": "wasi",
+                "architecture": "wasm",
+                "rootfs": {
+                    "type": "layers",
+                    "diff_ids": [_digest(b"one"), _digest(b"two")],
+                },
+            }
+        ).encode()
+        raw = json.dumps(_manifest(minimal)).encode()
+        self.assertEqual(oci.verify_leaf(raw, minimal, _digest(raw), "wasi/wasm").platform, "wasi/wasm")
+
+    def test_wasi_reuses_platform_config_and_rootfs_fail_closed_checks(self):
+        """Neither platform admission nor a known leaf bypasses authenticated metadata."""
+        for manifest, config, platform in (
+            (WASI_MANIFEST, WASI_CONFIG, "linux/amd64"),
+            (json.dumps(_manifest()).encode(), CONFIG, "wasi/wasm"),
+        ):
+            with self.subTest(platform=platform), self.assertRaisesRegex(ValueError, "platform"):
+                oci.verify_leaf(manifest, config, _digest(manifest), platform)
+        original = json.loads(WASI_CONFIG)
+        invalid = [
+            dict(original, os="linux"),
+            dict(original, architecture="wasm32"),
+            dict(original, variant="v1"),
+            dict(original, rootfs={"type": "other"}),
+            dict(original, rootfs={"type": "layers", "diff_ids": []}),
+            dict(original, rootfs={"type": "layers", "diff_ids": ["sha256:bad"]}),
+        ]
+        for value in invalid:
+            config = json.dumps(value).encode()
+            manifest = json.loads(WASI_MANIFEST)
+            manifest["config"] = _descriptor(manifest["config"]["mediaType"], config)
+            raw = json.dumps(manifest).encode()
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                oci.verify_leaf(raw, config, _digest(raw), "wasi/wasm")
+        for mutate in ("index", "schema", "media", "size", "pin", "bytes", "duplicate"):
+            manifest = deepcopy(json.loads(WASI_MANIFEST))
+            config, options = WASI_CONFIG, {}
+            if mutate == "index":
+                manifest["mediaType"] = "application/vnd.oci.image.index.v1+json"
+            elif mutate == "schema":
+                manifest["schemaVersion"] = 1
+            elif mutate == "media":
+                manifest["layers"][0]["mediaType"] = "application/octet-stream"
+            elif mutate == "size":
+                manifest["config"]["size"] += 1
+            elif mutate == "pin":
+                options["expected_config_digest"] = DIGEST
+            elif mutate == "bytes":
+                config += b" "
+            else:
+                config = WASI_CONFIG[:-1] + b',"os":"wasi"}'
+                manifest["config"] = _descriptor(manifest["config"]["mediaType"], config)
+            raw = json.dumps(manifest).encode()
+            with self.subTest(mutate=mutate), self.assertRaises(ValueError):
+                oci.verify_leaf(raw, config, _digest(raw), "wasi/wasm", **options)
+
+    def test_recovered_python_index_and_unknown_attestation_are_not_runnable_leaves(self):
+        """A caller still needs the executable leaf; no index selection is introduced."""
+        self.assertEqual(
+            _digest(PYTHON_INDEX),
+            "sha256:38bd861baac8dbe3404a3b523fd733059d4b6be9579f9cf116e9c5e51feb3fbb",
+        )
+        index = json.loads(PYTHON_INDEX)
+        self.assertEqual(
+            {
+                tuple(row["platform"][key] for key in ("os", "architecture"))
+                for row in index["manifests"]
+            },
+            {("linux", "amd64"), ("unknown", "unknown")},
+        )
+        with self.assertRaisesRegex(ValueError, "runnable"):
+            oci.verify_leaf_manifest(PYTHON_INDEX, _digest(PYTHON_INDEX))
 
     def test_checks_config_size_and_digest_and_expected_config(self):
         """The config must match both its descriptor and any trusted independent pin."""
@@ -135,6 +235,66 @@ class ImageDeclarationTests(unittest.TestCase):
             "local_name": "proof/worker", "target_vm_ids": (2, 1), "platform": "linux/amd64",
             **overrides,
         })
+
+    def test_image_platforms_do_not_imply_guest_execution_platforms(self):
+        """Keep exact image platform admission, including preexisting ARM declarations."""
+        self.assertEqual(
+            requirements.REGISTRY_GUEST_IMAGE_PLATFORMS, frozenset({"linux/amd64", "wasi/wasm"})
+        )
+        for platform in ("linux/amd64", "linux/arm64", "linux/arm64/v8", "wasi/wasm"):
+            self.assertTrue(requirements.is_supported_image_platform(platform))
+            self.assertEqual(self.declaration(platform=platform).platform, platform)
+        for platform in (
+            None,
+            {},
+            1,
+            "WASI/wasm",
+            "wasi/wasm/v1",
+            "wasi/wasm32",
+            "linux/wasm",
+            "wasi/amd64",
+            "unknown/unknown",
+        ):
+            with self.subTest(platform=platform):
+                self.assertFalse(requirements.is_supported_image_platform(platform))
+                with self.assertRaises(ValueError):
+                    self.declaration(platform=platform)
+
+    def test_alias_identity_includes_platform_source_and_config_for_wasi(self):
+        """Sharing an exact artifact never permits a different platform or config pin."""
+        worker = self.declaration(platform="wasi/wasm", expected_config_digest=DIGEST)
+        other = self.declaration(role="other", platform="wasi/wasm", expected_config_digest=DIGEST)
+        self.assertEqual(len(requirements.validate_image_declarations((worker, other))), 2)
+        verified = "local:5000/proof/worker@" + DIGEST
+        self.assertEqual(
+            requirements.verified_image_ref(
+                (worker, other),
+                {worker.local_name: verified},
+                "local:5000",
+                worker.owner,
+                worker.role,
+            ),
+            verified,
+        )
+        for change in (
+            {"platform": "linux/amd64"},
+            {"expected_config_digest": _digest(b"other")},
+            {"source_ref": SOURCE.replace(DIGEST, _digest(b"other"))},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "Conflicting"):
+                requirements.validate_image_declarations(
+                    (
+                        worker,
+                        self.declaration(
+                            **{
+                                "role": "other",
+                                "platform": "wasi/wasm",
+                                "expected_config_digest": DIGEST,
+                                **change,
+                            }
+                        ),
+                    )
+                )
 
     def test_pinned_source_rejects_loopback_and_ambiguous_numeric_authorities(self):
         """Registry authorities must not route an external source through loopback."""
@@ -225,3 +385,58 @@ class ImageDeclarationTests(unittest.TestCase):
             with self.subTest(candidate=candidate), self.assertRaisesRegex(ValueError, "verified"):
                 resolve([worker], {worker.local_name: candidate}, "local:5000",
                         worker.owner, worker.role)
+
+
+WASI_MANIFEST = (
+    b'{\n  "schemaVersion": 2,\n  "mediaType": "applicat'
+    b'ion/vnd.docker.distribution.manifest.v2+json",\n '
+    b' "config": {\n    "mediaType": "application/vnd.d'
+    b'ocker.container.image.v1+json",\n    "digest": "s'
+    b'ha256:ef235c23bc9fc557460d61da28ceaa014c6cc81a0f'
+    b'24683d418a270c59436398",\n    "size": 654\n  },\n  '
+    b'"layers": [\n    {\n      "mediaType": "applicatio'
+    b'n/vnd.docker.image.rootfs.diff.tar.gzip",\n      '
+    b'"digest": "sha256:4368b956f626e22367c8d7680324ff'
+    b'0e53aa5dff0d618f842c15f9a4acbb6ff9",\n      "size'
+    b'": 462217\n    }\n  ]\n}'
+)
+
+
+WASI_CONFIG = (
+    b'{"architecture":"wasm","config":{"Env":["PATH=/u'
+    b'sr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:'
+    b'/sbin:/bin"],"Entrypoint":["/main.wasm"],"Workin'
+    b'gDir":"/","OnBuild":null},"created":"2024-04-30T'
+    b'00:20:38.047652959Z","history":[{"created":"2024'
+    b'-04-30T00:20:38.047652959Z","created_by":"COPY t'
+    b'arget/wasm32-wasi/debug/untitled.wasm /main.wasm'
+    b' # buildkit","comment":"buildkit.dockerfile.v0"}'
+    b',{"created":"2024-04-30T00:20:38.047652959Z","cr'
+    b'eated_by":"ENTRYPOINT [\\"/main.wasm\\"]","comment'
+    b'":"buildkit.dockerfile.v0","empty_layer":true}],'
+    b'"os":"wasi","rootfs":{"type":"layers","diff_ids"'
+    b':["sha256:4aaa4fdf9549dcfc2c59113efc43e65dc634a8'
+    b'11cf49dbbb4cf9a1c51254a177"]}}'
+)
+
+
+PYTHON_INDEX = (
+    b'{\n  "mediaType": "application/vnd.oci.image.inde'
+    b'x.v1+json",\n  "schemaVersion": 2,\n  "manifests":'
+    b' [\n    {\n      "mediaType": "application/vnd.oci'
+    b'.image.manifest.v1+json",\n      "digest": "sha25'
+    b'6:fd610b24a34f7d30d573840fb513f320215ca57d4e75d5'
+    b'2bc5abb537a7ef570f",\n      "size": 1622,\n      "'
+    b'platform": {\n        "architecture": "amd64",\n  '
+    b'      "os": "linux"\n      }\n    },\n    {\n      "'
+    b'mediaType": "application/vnd.oci.image.manifest.'
+    b'v1+json",\n      "digest": "sha256:669d65d3903d43'
+    b'4d68d5a15de7b6a973ccfe5289594ec13987ff9edc847e1f'
+    b'd9",\n      "size": 566,\n      "annotations": {\n '
+    b'       "vnd.docker.reference.digest": "sha256:fd'
+    b'610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5'
+    b'abb537a7ef570f",\n        "vnd.docker.reference.t'
+    b'ype": "attestation-manifest"\n      },\n      "pla'
+    b'tform": {\n        "architecture": "unknown",\n   '
+    b'     "os": "unknown"\n      }\n    }\n  ]\n}'
+)

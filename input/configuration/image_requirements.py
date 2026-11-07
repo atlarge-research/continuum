@@ -138,7 +138,8 @@ _AUTHORITY_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _NUMERIC_HOST_PART = re.compile(r"(?:[0-9]+|0x[0-9a-f]+)")
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _OWNER_OR_ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
-_PINNED_PLATFORMS = frozenset({"linux/amd64", "linux/arm64", "linux/arm64/v8"})
+REGISTRY_GUEST_IMAGE_PLATFORMS = frozenset({"linux/amd64", "wasi/wasm"})
+_PINNED_PLATFORMS = REGISTRY_GUEST_IMAGE_PLATFORMS | {"linux/arm64", "linux/arm64/v8"}
 
 
 @dataclass(frozen=True)
@@ -171,7 +172,7 @@ def is_valid_sha256_digest(value: object) -> bool:
 
 
 def is_supported_image_platform(value: object) -> bool:
-    """Return whether the pinned-image path supports this guest platform."""
+    """Return whether the pinned-image path supports this exact image platform."""
     return isinstance(value, str) and value in _PINNED_PLATFORMS
 
 
@@ -287,7 +288,7 @@ class ImageDeclaration:
         if (source_digest is not None or self.platform is not None) and (
             not is_supported_image_platform(self.platform)
         ):
-            raise ValueError("Image declaration requires a supported guest platform")
+            raise ValueError("Image declaration requires a supported image platform")
         if self.expected_config_digest is not None and (
             source_digest is None or not is_valid_sha256_digest(self.expected_config_digest)
         ):

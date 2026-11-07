@@ -18,6 +18,7 @@ from ipaddress import IPv4Address
 from pathlib import Path
 
 from input.configuration.image_requirements import (
+    REGISTRY_GUEST_IMAGE_PLATFORMS,
     is_valid_sha256_digest,
     validate_image_declarations,
 )
@@ -122,7 +123,7 @@ def read(port, path, nonce, digest=None, size=None):
 def probe(data):
     system = os.uname()
     if (system.sysname, system.machine) != ("Linux", "x86_64"):
-        raise ValueError("Guest does not match the linux/amd64 image platform")
+        raise ValueError("Guest execution-host platform must be Linux/x86_64")
     port = data["port"]
     if data["mode"] == "admit":
         policy(data["user"], data["effective_config_sha256"])
@@ -223,8 +224,11 @@ def _assigned_images(registry, declarations, staged):
         repository = item.local_name.partition(":")[0]
         expected_ref = f"{registry.guest_authority}/{repository}@{item.source_manifest_digest}"
         identity = image.identity
-        if item.source_manifest_digest is None or item.platform != "linux/amd64":
-            raise ValueError(f"Expected a pinned linux/amd64 image for {item.owner}/{item.role}")
+        if (item.source_manifest_digest is None
+            or item.platform not in REGISTRY_GUEST_IMAGE_PLATFORMS):
+            raise ValueError(
+                f"Expected a pinned forwardable image platform for {item.owner}/{item.role}"
+            )
         if (
             item.local_name != image.local_name
             or expected_ref != image.immutable_ref

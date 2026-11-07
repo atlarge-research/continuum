@@ -8,12 +8,14 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from dataclasses import replace
 
 from infrastructure import oci_image_identity as oci
 from infrastructure import pinned_image_registry as pinned
 from infrastructure import registry_forwarding as forwards
 from input.configuration.image_requirements import ImageDeclaration
 from modules.infrastructure.qemu.deployment_state import GuestBinding
+from tests.unit.test_oci_image_identity import WASI_CONFIG, WASI_MANIFEST
 
 
 AUTHORITY = "127.0.0.1:15243"
@@ -44,6 +46,25 @@ def _images(vm_ids=(2, 4)):
         pin.local_name, f"{AUTHORITY}/publisher@{LEAF}", identity, ((OWNER, "publisher"),),
     )
     return (pin,), (staged,)
+
+
+def _mixed_images():
+    """Keep image platform evidence distinct from the admitted Linux execution host."""
+    declarations, images = _images((2,))
+    linux = replace(declarations[0], owner="software.module:base", role="base")
+    image = replace(images[0], bindings=((linux.owner, linux.role),))
+    leaf = "sha256:" + hashlib.sha256(WASI_MANIFEST).hexdigest()
+    config = "sha256:" + hashlib.sha256(WASI_CONFIG).hexdigest()
+    wasm = ImageDeclaration(
+        OWNER, "wasm", "docker.io/example/wasm@" + leaf, "wasm:pilot", (2, 4), "wasi/wasm", config
+    )
+    identity = oci.verify_leaf(
+        WASI_MANIFEST, WASI_CONFIG, leaf, "wasi/wasm", expected_config_digest=config
+    )
+    staged = pinned.StagedImage(
+        wasm.local_name, f"{AUTHORITY}/wasm@{leaf}", identity, ((wasm.owner, wasm.role),)
+    )
+    return (linux, wasm), (image, staged)
 
 
 class RegistryForwardingTests(unittest.TestCase):
@@ -120,6 +141,147 @@ class RegistryForwardingTests(unittest.TestCase):
             self.assertEqual(payload["nonce"], NONCE)
             self.assertEqual(payload["images"][0]["leaf"], LEAF)
             self.assertEqual(payload["images"][0]["alias"], "publisher:pilot")
+
+    def test_mixed_platforms_forward_exact_target_union_and_per_guest_metadata(self):
+        """WASI adds metadata obligations only on the explicitly assigned Linux guests."""
+        self.declarations, self.staged = _mixed_images()
+        with mock.patch.object(forwards, "_start_forward", side_effect=self._start), mock.patch.object(
+            forwards, "_probe", return_value=True
+        ) as probe:
+            with self._context() as active:
+                self.assertEqual(active.vm_ids, (2, 4))
+                self.assertEqual(active.guests, (self.guests[2], self.guests[4]))
+        payloads = {
+            call.args[2]: call.args[1]
+            for call in probe.call_args_list
+            if call.args[1]["mode"] == "verify"
+        }
+        self.assertEqual(
+            {row["alias"] for row in payloads[2]["images"]}, {"publisher:pilot", "wasm:pilot"}
+        )
+        self.assertEqual({row["alias"] for row in payloads[4]["images"]}, {"wasm:pilot"})
+        wasm = next(row for row in payloads[4]["images"] if row["alias"] == "wasm:pilot")
+        self.assertEqual(
+            (wasm["leaf"], wasm["config"], wasm["size"]),
+            (self.staged[1].identity.manifest_digest, self.staged[1].identity.config_digest, 654),
+        )
+        for argv, handle in self.children:
+            self.assertIn("StrictHostKeyChecking=yes", argv)
+            self.assertIn(f"UserKnownHostsFile={self.known}", argv)
+            self.assertIn("IdentityAgent=none", argv)
+            handle.close.assert_called_once()
+
+    def test_mixed_staged_tampering_and_nonforwardable_arm_never_reach_ssh(self):
+        """Admission retains every binding, immutable identity and host-scope proof."""
+        declarations, staged = _mixed_images()
+        linux, wasm = staged
+        variants = (
+            (
+                declarations,
+                (linux, replace(wasm, identity=replace(wasm.identity, platform="linux/amd64"))),
+            ),
+            (
+                declarations,
+                (linux, replace(wasm, identity=replace(wasm.identity, platform="unknown/unknown"))),
+            ),
+            (declarations, (linux, replace(wasm, bindings=((OWNER, "wrong"),)))),
+            (declarations, (linux,)),
+            (declarations, (linux, wasm, wasm)),
+            (declarations, (*staged, replace(wasm, local_name="extra", bindings=((OWNER, "extra"),)))),
+            (declarations, (linux, replace(wasm, local_name="wrong"))),
+            (
+                declarations,
+                (linux, replace(wasm, immutable_ref=wasm.immutable_ref.replace("/wasm@", "/other@"))),
+            ),
+            (
+                declarations,
+                (linux, replace(wasm, immutable_ref=wasm.immutable_ref.replace("15243", "15244"))),
+            ),
+            (
+                declarations,
+                (
+                    linux,
+                    replace(
+                        wasm,
+                        identity=replace(
+                            wasm.identity, manifest=replace(wasm.identity.manifest, digest=LEAF)
+                        ),
+                    ),
+                ),
+            ),
+            (
+                declarations,
+                (
+                    linux,
+                    replace(
+                        wasm,
+                        identity=replace(
+                            wasm.identity,
+                            manifest=replace(
+                                wasm.identity.manifest,
+                                config=replace(wasm.identity.manifest.config, digest=CONFIG),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            (
+                declarations,
+                (
+                    linux,
+                    replace(
+                        wasm,
+                        identity=replace(
+                            wasm.identity,
+                            manifest=replace(
+                                wasm.identity.manifest,
+                                config=replace(wasm.identity.manifest.config, size=0),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        for platform in ("linux/arm64", "linux/arm64/v8"):
+            variants += (
+                (
+                    (replace(declarations[1], platform=platform),),
+                    (replace(wasm, identity=replace(wasm.identity, platform=platform)),),
+                ),
+            )
+        for index, (pins, images) in enumerate(variants):
+            self.declarations, self.staged = pins, images
+            with self.subTest(index=index), mock.patch.object(
+                forwards, "_probe"
+            ) as probe, mock.patch.object(forwards, "_start_forward") as start:
+                with self.assertRaises(ValueError):
+                    with self._context():
+                        self.fail("Invalid staged metadata reached guests")
+                probe.assert_not_called()
+                start.assert_not_called()
+
+    def test_wasi_cannot_supply_an_unadmitted_target_or_missing_sshd_proof(self):
+        self.declarations, self.staged = _mixed_images()
+        for guests, admissions in (
+            ({2: self.guests[2]}, self._admissions()),
+            (self.guests, {2: self._admissions()[2]}),
+        ):
+            with mock.patch.object(forwards, "_probe") as probe, mock.patch.object(
+                forwards, "_start_forward"
+            ) as start:
+                with self.assertRaises(ValueError):
+                    with forwards.registry_forwards(
+                        self.registry,
+                        self.declarations,
+                        self.staged,
+                        guests,
+                        ssh_key=self.key,
+                        known_hosts=self.known,
+                        ssh_admissions=admissions,
+                    ):
+                        self.fail("Missing admitted target reached guests")
+                probe.assert_not_called()
+                start.assert_not_called()
 
     def test_partial_failure_closes_handles_in_reverse_and_preserves_primary_error(self):
         """Cleanup errors cannot replace the failure that stopped startup."""
@@ -265,6 +427,33 @@ class GuestProbeTests(unittest.TestCase):
                     self.scope["policy"]("guest", digest)
                 with self.assertRaisesRegex(ValueError, "GatewayPorts"):
                     self.scope["policy"]("guest", "sha256:" + hashlib.sha256(wildcard).hexdigest())
+
+    def test_mixed_image_metadata_keeps_guest_execution_host_linux_x86_64_only(self):
+        """The guest program verifies registry bytes without executing WASI artifacts."""
+        declarations, images = _mixed_images()
+        binding = pinned.OwnedRegistry(AUTHORITY, AUTHORITY, "d" * 64, True, NONCE)
+        # pylint: disable=protected-access
+        assigned = forwards._assigned_images(binding, declarations, images)
+        data = {"mode": "verify", "port": 15243, "nonce": NONCE, "images": list(assigned[2].values())}
+        read = mock.Mock()
+        self.scope["read"] = read
+        self.scope["listeners"] = mock.Mock(return_value=[AUTHORITY])
+        for system, machine in (("Linux", "aarch64"), ("Darwin", "x86_64"), ("wasi", "wasm")):
+            with self.subTest(system=system, machine=machine), mock.patch(
+                "os.uname", return_value=mock.Mock(sysname=system, machine=machine)
+            ):
+                with self.assertRaisesRegex(ValueError, "execution-host platform"):
+                    self.scope["probe"](data)
+                read.assert_not_called()
+        with mock.patch("os.uname", return_value=mock.Mock(sysname="Linux", machine="x86_64")):
+            self.assertTrue(self.scope["probe"](data))
+        self.assertEqual(read.call_count, 7)
+        for call in read.call_args_list:
+            self.assertEqual(call.args[0], 15243)
+            self.assertEqual(call.args[2], NONCE)
+        self.assertEqual(
+            {call.args[-1] for call in read.call_args_list if "/blobs/" in call.args[1]}, {8, 654}
+        )
 
     def test_active_daemon_checks_start_ticks_and_available_executable(self):
         """Reject PID reuse and non-stock executables from the actual guest process record."""

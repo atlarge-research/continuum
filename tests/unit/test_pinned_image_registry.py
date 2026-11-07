@@ -5,11 +5,13 @@ import json
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from infrastructure import pinned_image_registry as registry
 from input.configuration.image_requirements import ImageDeclaration
+from tests.unit.test_oci_image_identity import WASI_CONFIG, WASI_MANIFEST
 
 
 def _sha(blob):
@@ -186,6 +188,167 @@ class PinnedRegistryTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "403"):
             self._stage([_declaration(config_digest=_sha(CONFIG))])
         self.transport.copy.assert_not_called()
+
+
+class MixedPlatformRegistryTests(unittest.TestCase):
+    """Exercise the existing metadata/staging pipeline without image or guest execution."""
+
+    def setUp(self):
+        self.binding = _binding()
+        self.linux = ImageDeclaration(
+            "software.module:base", "base", SOURCE, "base", (1, 2), "linux/amd64", _sha(CONFIG)
+        )
+        self.wasm = ImageDeclaration(
+            "benchmark.stage:workload",
+            "worker",
+            "docker.io/example/wasm@" + _sha(WASI_MANIFEST),
+            "wasm",
+            (2, 4),
+            "wasi/wasm",
+            _sha(WASI_CONFIG),
+        )
+        self.blobs = {
+            SOURCE: (MANIFEST, CONFIG),
+            self.wasm.source_ref: (WASI_MANIFEST, WASI_CONFIG),
+        }
+        self.events, self.local, self.configs = [], {}, {}
+        self.transport = mock.Mock()
+        self.transport.source_manifest.side_effect = self.source_manifest
+        self.transport.source_config.side_effect = lambda source, _digest: self.blobs[source][1]
+        self.transport.local_manifest.side_effect = lambda _r, repo, ref: self.local.get(
+            (repo, ref)
+        )
+        self.transport.local_config.side_effect = lambda _r, repo, _digest: self.configs.get(repo)
+        self.transport.local_blob_present.return_value = True
+        self.transport.copy.side_effect = self.copy
+
+    def source_manifest(self, source):
+        """Observe origin ordering independently of the registry implementation."""
+        self.events.append(("source", source))
+        return self.blobs[source][0]
+
+    def copy(self, source, _binding_value, alias):
+        """Populate only metadata in a fake owned registry, retaining both lookup paths."""
+        self.events.append(("copy", alias))
+        manifest, config = self.blobs[source]
+        repo, _, tag = alias.partition(":")
+        self.local[repo, tag or "latest"] = manifest
+        self.local[repo, _sha(manifest)] = manifest
+        self.configs[repo] = config
+
+    def batch(self, declarations=None, mode="missing"):
+        """Use real origin verification rather than constructed typed identities."""
+        return registry.preflight_pinned_images(
+            (self.linux, self.wasm) if declarations is None else declarations,
+            self.transport,
+            mode=mode,
+        )
+
+    def test_mixed_source_preflight_budget_stage_and_shared_role_bindings(self):
+        shared = replace(self.wasm, role="other", target_vm_ids=(4,))
+        batch = self.batch((self.linux, self.wasm, shared))
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+        self.assertEqual({key[1] for key in batch.sources}, {"linux/amd64", "wasi/wasm"})
+        budget = len(CONFIG) + len(LAYER) + len(WASI_CONFIG) + 462217
+        with self.assertRaisesRegex(ValueError, "declared blob budget"):
+            registry.require_cold_blob_budget(batch, max_declared_blob_bytes=budget - 1)
+        with self.assertRaisesRegex(ValueError, "declared blob budget"):
+            registry.stage_pinned_images(
+                batch, self.binding, self.transport, max_declared_blob_bytes=budget - 1
+            )
+        self.transport.copy.assert_not_called()
+        self.assertEqual(
+            registry.require_cold_blob_budget(batch, max_declared_blob_bytes=budget), budget
+        )
+        staged = registry.stage_pinned_images(
+            batch, self.binding, self.transport, max_declared_blob_bytes=budget
+        )
+        self.assertEqual([event[0] for event in self.events], ["source", "source", "copy", "copy"])
+        self.assertEqual(
+            [image.identity.platform for image in staged], ["linux/amd64", "wasi/wasm"]
+        )
+        self.assertEqual(
+            staged[1].bindings, ((self.wasm.owner, "other"), (self.wasm.owner, "worker"))
+        )
+        self.assertEqual(staged[1].identity.config_digest, self.wasm.expected_config_digest)
+        self.assertEqual(
+            staged[1].immutable_ref, self.binding.guest_authority + "/wasm@" + _sha(WASI_MANIFEST)
+        )
+        self.transport.copy.reset_mock()
+        registry.stage_pinned_images(
+            self.batch(), self.binding, self.transport, max_declared_blob_bytes=0
+        )
+        self.transport.copy.assert_not_called()
+
+    def test_wasi_source_platform_and_index_fail_before_cache_or_copy(self):
+        for mismatch in (
+            replace(self.linux, platform="wasi/wasm"),
+            replace(self.wasm, platform="linux/amd64"),
+        ):
+            with self.subTest(platform=mismatch.platform), self.assertRaisesRegex(
+                ValueError, "platform"
+            ):
+                self.batch((mismatch,))
+        index = json.dumps(
+            {
+                "schemaVersion": 2,
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "manifests": [],
+            }
+        ).encode()
+        pin = replace(self.wasm, source_ref="docker.io/example/index@" + _sha(index))
+        self.blobs[pin.source_ref] = index, WASI_CONFIG
+        with self.assertRaisesRegex(ValueError, "runnable"):
+            self.batch((pin,))
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+
+    def test_source_cache_key_cannot_reuse_linux_proof_as_wasi_for_the_same_leaf(self):
+        """Platform is part of the source proof key, even with identical source/config pins."""
+        mismatched = replace(
+            self.linux,
+            owner="software.module:z",
+            role="wasm",
+            local_name="wasm",
+            platform="wasi/wasm",
+        )
+        with self.assertRaisesRegex(ValueError, "platform"):
+            self.batch((self.linux, mismatched))
+        self.assertEqual(self.transport.source_manifest.call_count, 2)
+        self.transport.local_manifest.assert_not_called()
+        self.transport.copy.assert_not_called()
+
+    def test_wasi_stale_metadata_missing_blob_and_refresh_need_exact_postcopy_identity(self):
+        for stale in ("manifest", "platform", "blob", "all"):
+            with self.subTest(stale=stale):
+                self.copy(self.wasm.source_ref, self.binding, "wasm")
+                if stale == "manifest":
+                    self.local["wasm", "latest"] += b" "
+                elif stale == "platform":
+                    self.configs["wasm"] = WASI_CONFIG.replace(b'"wasi"', b'"linux"')
+                self.transport.copy.reset_mock()
+                self.transport.local_blob_present.side_effect = (
+                    [False, True] if stale == "blob" else None
+                )
+                staged = registry.stage_pinned_images(
+                    self.batch((self.wasm,), mode="all" if stale == "all" else "missing"),
+                    self.binding,
+                    self.transport,
+                    max_declared_blob_bytes=500000,
+                )
+                self.assertEqual(staged[0].identity.platform, "wasi/wasm")
+                self.transport.copy.assert_called_once()
+        self.transport.local_blob_present.side_effect = None
+        self.transport.copy.side_effect = lambda *_args: None
+        self.local["wasm", "latest"] = MANIFEST
+        with self.assertRaisesRegex(ValueError, "Cannot verify"):
+            registry.stage_pinned_images(
+                self.batch((self.wasm,)),
+                self.binding,
+                self.transport,
+                max_declared_blob_bytes=500000,
+            )
 
 
 class BoundedCommandTests(unittest.TestCase):

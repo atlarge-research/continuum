@@ -20,6 +20,7 @@ from input.configuration.resolved_experiment import CapabilityBinding, ModuleIde
 from input.configuration.resolved_lock import load_lock, write_lock
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
+from tests.unit.test_oci_image_identity import WASI_CONFIG, WASI_MANIFEST
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -76,6 +77,97 @@ class OwnedPlanTests(unittest.TestCase):
         self.assertEqual(benchmark.actions[0].owner.id, "classify-images")
         self.assertEqual(benchmark.actions[0].action.vm_ids, (2, 3, 4))
         self.assertTrue(all("images" not in phase for phase in plan_snapshot(plan)["phases"]))
+
+    def test_wasi_image_callback_preserves_mixed_platform_identity_and_assignment_scope(self):
+        """A synthetic descriptor uses the existing API without an installed Wasm module."""
+        experiment = self._pinned_experiment()
+        leaf = "sha256:" + hashlib.sha256(WASI_MANIFEST).hexdigest()
+        config = "sha256:" + hashlib.sha256(WASI_CONFIG).hexdigest()
+        source = "docker.io/example/wasm@" + leaf
+
+        def images(_selection, owner, resources, _actions):
+            self.assertEqual(tuple(vm.vm_id for vm in resources), (2, 3, 4))
+            return (ImageDeclaration(owner, "worker", source, "wasm", (2,), "wasi/wasm", config),)
+
+        benchmark = replace(
+            experiment.benchmark,
+            descriptor=replace(experiment.benchmark.descriptor, plan_images=images),
+        )
+        plan = build_plan(replace(experiment, benchmark=benchmark))
+        snapshot = plan_snapshot(plan)
+        self.assertTrue(
+            all(image["platform"] == "linux/amd64" for image in snapshot["phases"][1]["images"])
+        )
+        self.assertEqual(
+            snapshot["phases"][2]["images"],
+            [
+                {
+                    "owner": "benchmark.stage:classify-images",
+                    "role": "worker",
+                    "source_ref": source,
+                    "local_name": "wasm",
+                    "target_vm_ids": [2],
+                    "platform": "wasi/wasm",
+                    "expected_config_digest": config,
+                }
+            ],
+        )
+        self.assertEqual(plan.phases[2].actions, build_plan(experiment).phases[2].actions)
+
+    def test_wasi_callback_cannot_change_owner_target_authority_or_cross_phase_alias(self):
+        """Image platform never grants new action, assignment or alias authority."""
+        experiment = self._pinned_experiment()
+        leaf = "sha256:" + hashlib.sha256(WASI_MANIFEST).hexdigest()
+        source = "docker.io/example/wasm@" + leaf
+        for owner, targets, alias, expected in (
+            ("benchmark.stage:unrelated", (2,), "wasm", "image owner"),
+            ("benchmark.stage:classify-images", (1,), "wasm", "image targets outside"),
+            ("benchmark.stage:classify-images", (2,), "pause:3.9", "Conflicting image alias"),
+        ):
+
+            def images(
+                _selection,
+                _owner,
+                _resources,
+                _actions,
+                owner_value=owner,
+                target_value=targets,
+                alias_value=alias,
+            ):
+                return (
+                    ImageDeclaration(
+                        owner_value, "worker", source, alias_value, target_value, "wasi/wasm"
+                    ),
+                )
+
+            benchmark = replace(
+                experiment.benchmark,
+                descriptor=replace(
+                    experiment.benchmark.descriptor,
+                    plan_images=images,
+                ),
+            )
+            with self.subTest(expected=expected), self.assertRaisesRegex(ValueError, expected):
+                build_plan(replace(experiment, benchmark=benchmark))
+        descriptor = replace(
+            experiment.software[0].descriptor,
+            plan_images=lambda _s, owner, _r, _a: (
+                ImageDeclaration(owner, "worker", source, "wasm", (3,), "wasi/wasm"),
+            ),
+        )
+        software = (replace(experiment.software[0], descriptor=descriptor), experiment.software[1])
+        with self.assertRaisesRegex(ValueError, "image targets outside"):
+            build_plan(replace(experiment, software=software))
+        descriptor = replace(
+            experiment.benchmark.descriptor,
+            plan_images=lambda _s, owner, _r, _a: (
+                ImageDeclaration(owner, "worker", "example/wasm:mutable", "wasm", (2,), "wasi/wasm"),
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "requires a pinned source"):
+            build_plan(
+                replace(experiment, benchmark=replace(experiment.benchmark, descriptor=descriptor))
+            )
 
     def _pinned_experiment(self, experiment=None):
         kube, vision = pilot_pin_fixture()
