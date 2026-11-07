@@ -108,6 +108,8 @@ def execute_software(
     """Prepare all selected owners before dispatching their original ordered scoped actions."""
     # One lifetime retains all module preparations and snapshots through every scoped action.
     # pylint: disable=too-many-locals
+    if "software" not in plan.targets:
+        raise ValueError("software phase is not selected by the resolved plan")
     if not all(Path(path).is_absolute() for path in (ssh_key, known_hosts, invocation_dir)):
         raise ValueError("scoped software requires absolute trust and invocation paths")
     scoped_ssh_options(known_hosts)

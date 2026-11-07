@@ -160,8 +160,8 @@ def load_benchmark_runtime(prepared: PreparedLock, *, repo_root: Path) -> Benchm
 
 def software_action_groups(experiment, plan):
     """Validate generic software ownership and retain each owner's original subsequence."""
-    if "software" not in plan.targets or plan.targets != experiment.run.targets:
-        raise ValueError("software phase is not selected by the resolved plan")
+    if plan.targets != experiment.run.targets:
+        raise ValueError("software intent targets differ from the resolved plan")
     phase, = (phase for phase in plan.phases if phase.phase == "software")
     selected = {
         ModuleIdentity(ModuleKind.SOFTWARE, module.id): module for module in experiment.software

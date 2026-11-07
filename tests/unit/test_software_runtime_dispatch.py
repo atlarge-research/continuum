@@ -14,6 +14,7 @@ from modules.runtime_dispatch import (
     SoftwareRuntime,
     load_software_runtimes,
 )
+from input.configuration.resolved_lock import prepare_lock
 from tests.unit import test_scoped_software as scoped_fixture
 from tests.unit import test_ordinary_workload as ordinary_fixture
 from resource_manager.owned_plan import build_plan
@@ -50,6 +51,26 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         self.assertEqual(recipes["endpoint-runtime"].playbooks,
                          ("playbooks/resource_manager/endpoint_base_install.yml",))
         self.assertEqual(dict(recipes["endpoint-runtime"].variables), {})
+        self.fixture.runner.run_command.assert_not_called()
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_retained_infrastructure_intent_loads_without_software_execution_authority(self):
+        experiment = replace(self.experiment, benchmark=None, run=replace(
+            self.experiment.run, targets=("infrastructure",), prepare_for_resume=True,
+            required_prior_phase=None,
+        ))
+        prepared = prepare_lock(experiment)
+        runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=ROOT)
+        self.assertEqual({owner.id for owner in runtimes}, {
+            module.id for module in experiment.software
+        })
+        self.fixture.experiment = experiment
+        with (
+            mock.patch("modules.software.phase_execution.load_software_runtimes") as load,
+            self.assertRaisesRegex(ValueError, "software phase"),
+        ):
+            self.fixture.execute(plan=prepared.plan)
+        load.assert_not_called()
         self.fixture.runner.run_command.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 

@@ -38,6 +38,8 @@ from modules.pilot_execution import (
 from modules import pilot_execution
 from modules.benchmarks.execution import BenchmarkExecution
 from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_experiment import ModuleIdentity
+from input.configuration.descriptor_discovery import ModuleKind
 from tests.unit import test_owned_plan
 
 
@@ -206,6 +208,8 @@ class PilotExecutionTests(unittest.TestCase):
                 "execute_software": execute,
                 "_read_flannel": Mock(return_value=b"fixture"),
                 "AnsibleRunner": Mock(), "_base_installer": Mock(),
+                "_base_recipes": Mock(side_effect=ValueError("base preflight"))
+                if fail == "base preflight" else Mock(return_value={}),
                 "write_state": save,
             }.items():
                 stack.enter_context(patch(prefix + name, effect))
@@ -222,6 +226,27 @@ class PilotExecutionTests(unittest.TestCase):
         receipt = json.loads((result.directory / "retained_leg.json").read_bytes())
         self.assertEqual(receipt["same_source_revision"], "operator-precondition")
         self.assertNotIn("benchmark", receipt)
+
+    def test_retained_images_use_the_original_prepared_intent_without_repreparing(self):
+        experiment = self.retained_experiment()
+        prepared = prepare_lock(experiment)
+        software, = (phase for phase in prepared.plan.phases if phase.phase == "software")
+        with patch.object(pilot_execution, "prepare_lock") as prepare:
+            producer, images = pilot_execution._retained_plan(
+                experiment, prepared, load_admission(self.path),
+            )
+        self.assertTrue(producer)
+        self.assertIs(images, software.images)
+        prepare.assert_not_called()
+
+    def test_retained_base_preflight_rejection_precedes_effects_and_attempts(self):
+        for software in (False, True):
+            with self.subTest(software=software):
+                with self.assertRaisesRegex(ValueError, "base preflight"):
+                    self.invoke_retained(software=software, fail="base preflight")
+                self.assertEqual(self.events, [])
+                self.assertEqual(list(self.evidence.iterdir()), [])
+                self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
 
     def test_producer_publication_failure_reaches_rollback_and_preserves_primary(self):
         with self.assertRaisesRegex(RuntimeError, "publication failed") as failure:
@@ -513,6 +538,8 @@ class PilotExecutionTests(unittest.TestCase):
                 "execute_software": software,
                 "_read_flannel": Mock(return_value=self.manifest.read_bytes()),
                 "_base_installer": Mock(return_value=Mock()),
+                "_base_recipes": Mock(side_effect=ValueError("base preflight"))
+                if fail == "base preflight" else Mock(return_value={}),
                 "AnsibleRunner": Mock(),
                 "write_state": save,
             }
@@ -709,6 +736,32 @@ class PilotExecutionTests(unittest.TestCase):
                 self.assertNotIn("deploy", self.events)
                 self.assertEqual(list(self.evidence.iterdir()), [])
 
+    def test_base_preflight_rejection_precedes_transport_and_guest_effects(self):
+        with self.assertRaisesRegex(ValueError, "base preflight"):
+            self.invoke(fail="base preflight")
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_module_base_recipe_receives_exact_selection_and_rejects_untyped_output(self):
+        prepared = prepare_lock(self.experiment)
+        selection = self.experiment.software[0]
+        owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
+        runtime = Mock()
+        runtime.base_recipe.return_value = object()
+        admission = load_admission(self.path)
+        with (
+            patch.object(pilot_execution, "load_software_runtimes", return_value={owner: runtime})
+            as load,
+            self.assertRaisesRegex(ValueError, "typed QEMU base recipe"),
+        ):
+            _base_recipes(self.experiment, prepared, admission, repo_root=self.root)
+        load.assert_called_once_with(self.experiment, prepared.plan, repo_root=self.root)
+        runtime.base_recipe.assert_called_once_with(
+            selection, f"127.0.0.1:{admission.registry_port}",
+        )
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
     def test_state_durability_error_keeps_last_confirmed_phase(self):
         with self.assertRaises(ReceiptDurabilityError):
             self.invoke(fail="state sync")
@@ -718,7 +771,16 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertEqual(observed["phase_completed"], "benchmark")
 
     def test_package_pin_is_only_for_stock_cloud_and_renders_exact_apt_names(self):
-        recipes = _base_recipes(self.experiment, load_admission(self.path))
+        prepared = prepare_lock(self.experiment)
+        root = Path(__file__).resolve().parents[2]
+        with patch.object(
+            pilot_execution, "load_software_runtimes",
+            wraps=pilot_execution.load_software_runtimes,
+        ) as load:
+            recipes = _base_recipes(
+                self.experiment, prepared, load_admission(self.path), repo_root=root,
+            )
+        load.assert_called_once_with(self.experiment, prepared.plan, repo_root=root)
         key = "continuum_k8s_package_version"
         self.assertEqual(recipes["k8s-main"].variables[key], "1.27.0-2.1")
         self.assertNotIn(key, recipes["endpoint-runtime"].variables)

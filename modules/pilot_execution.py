@@ -47,6 +47,7 @@ from modules.infrastructure.qemu.deployment_state import (
 )
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from modules.software.phase_execution import execute_software
+from modules.runtime_dispatch import load_software_runtimes
 from resource_manager.owned_plan import ModuleInvocation
 
 _ADMISSION_LIMIT = 64 * 1024
@@ -324,18 +325,20 @@ def _validate_stock_topology(experiment):
     return controllers, workers, endpoints
 
 
-def _base_recipes(experiment, admission):
+def _base_recipes(experiment, prepared, admission, *, repo_root):
+    """Admit full software intent and collect module-owned recipes before host effects."""
+    if prepared.experiment is not experiment:
+        raise ValueError("base recipes require the exact prepared experiment")
+    runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=repo_root)
     authority = f"127.0.0.1:{admission.registry_port}"
-    return {
-        module.id: BaseRecipe(
-            (_BASE_PLAYBOOKS[module.descriptor.name],),
-            {
-                "registry_ip": authority,
-                "continuum_k8s_package_version": qemu_runtime.STOCK_K8S_PACKAGE_VERSION,
-            } if module.descriptor.name == "kubernetes" else {},
-        )
-        for module in experiment.software
+    selections = {module.id: module for module in experiment.software}
+    recipes = {
+        owner.id: runtime.base_recipe(selections[owner.id], authority)
+        for owner, runtime in runtimes.items()
     }
+    if any(not isinstance(recipe, BaseRecipe) for recipe in recipes.values()):
+        raise ValueError("software module must return a typed QEMU base recipe")
+    return recipes
 
 
 def _base_installer(launch, invocation_dir):
@@ -458,6 +461,7 @@ def run_pilot(
     flannel = _read_flannel(admission.flannel_manifest)
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
+    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
 
     progress = _Progress()
     directory = None
@@ -473,7 +477,7 @@ def run_pilot(
             )
             preflight_owned_registry(admission.registry_port)
             launch = qemu_runtime.prepare(
-                experiment, repo_root=repo_root, base_recipes=_base_recipes(experiment, admission)
+                experiment, repo_root=repo_root, base_recipes=recipes,
             )
             if launch.addresses != frozenset(admission.reserved_ips):
                 raise ValueError("planned QEMU addresses differ from the admitted allocation")
@@ -591,7 +595,7 @@ def _producer_deployment(manager, progress):
         raise
 
 
-def _retained_plan(experiment, admission):
+def _retained_plan(experiment, prepared, admission):
     qemu_runtime._validate_local_scope(experiment)
     options = experiment.provider.config
     producer = experiment.run.targets == ("infrastructure",)
@@ -610,12 +614,9 @@ def _retained_plan(experiment, admission):
     ):
         raise ValueError("retained pilot requires exact infrastructure preparation or software resume")
     _validate_stock_topology(experiment)
-    # Preflight the full software install intent even when this leg only provisions bases.
-    install = replace(experiment, run=replace(
-        experiment.run, targets=("software",), prepare_for_resume=False,
-        required_prior_phase="infrastructure",
-    ))
-    images = prepare_lock(install).plan.image_declarations
+    # The original lock preserves full software intent even when only bases are prepared.
+    phase, = (phase for phase in prepared.plan.phases if phase.phase == "software")
+    images = phase.images
     if len(images) != 9:
         raise ValueError("retained pilot requires the exact nine stock software image pins")
     return producer, images
@@ -683,9 +684,10 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
     admission = load_admission(admission_path, retained=software)
-    producer, declarations = _retained_plan(experiment, admission)
+    producer, declarations = _retained_plan(experiment, prepared, admission)
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _read_flannel(admission.flannel_manifest)
+    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
     progress = _Progress()
     run_id, directory = uuid4(), None
     with ExitStack() as outer:
@@ -699,7 +701,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
             launch = None
             if producer:
                 launch = qemu_runtime.prepare(
-                    experiment, repo_root=repo_root, base_recipes=_base_recipes(experiment, admission),
+                    experiment, repo_root=repo_root, base_recipes=recipes,
                 )
                 if launch.addresses != frozenset(admission.reserved_ips):
                     raise ValueError("planned QEMU addresses differ from the admitted allocation")
