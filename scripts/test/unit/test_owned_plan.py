@@ -17,6 +17,7 @@ from input.configuration.descriptor_discovery import (
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.image_requirements import ImageDeclaration
 from input.configuration.resolved_experiment import CapabilityBinding, ModuleIdentity
+from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
 
 
@@ -82,7 +83,10 @@ class OwnedPlanTests(unittest.TestCase):
         benchmark = experiment.benchmark
         return replace(
             experiment,
-            software=(replace(k8s, config={**k8s.config, "image_pins": kube}), endpoint),
+            software=(replace(k8s, config={
+                **k8s.config, "image_pins": kube,
+                "flannel_manifest_sha256": FLANNEL_MANIFEST_SHA256,
+            }), endpoint),
             benchmark=replace(benchmark, config={**benchmark.config, "image_pins": vision}),
         )
 
@@ -99,6 +103,8 @@ class OwnedPlanTests(unittest.TestCase):
             "coredns": ("coredns:v1.10.1", [1, 2]),
             "kube-proxy": ("kube-proxy:v1.27.0", [1, 2]),
             "pause": ("pause:3.9", [1, 2]),
+            "flannel": ("flannel", [1, 2]),
+            "flannel-cni-plugin": ("flannel-cni-plugin", [1, 2]),
         }
         self.assertEqual(
             {image["role"]: (image["local_name"], image["target_vm_ids"])
@@ -113,7 +119,11 @@ class OwnedPlanTests(unittest.TestCase):
         for image in images[1] + images[2]:
             self.assertEqual(image["platform"], "linux/amd64")
             self.assertTrue(image["expected_config_digest"].startswith("sha256:"))
-        self.assertEqual(len(plan.image_declarations), 9)
+        self.assertEqual(len(plan.image_declarations), 11)
+        self.assertEqual(
+            plan_snapshot(plan)["phases"][1]["actions"][0]["extra_vars"],
+            {"flannel_manifest_sha256": FLANNEL_MANIFEST_SHA256},
+        )
 
     def test_original_cluster_selector_can_include_controller_without_subscriber_image(self):
         """The original cloud-cluster selection still narrows workload images by role."""

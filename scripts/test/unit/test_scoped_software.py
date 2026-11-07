@@ -1,6 +1,7 @@
 """Offline tests for exact guest software scope and Kubernetes readiness."""
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -13,8 +14,21 @@ import yaml
 
 from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
 from infrastructure.machine import Machine
+from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
+from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.software.phase_execution import execute_software
+from modules.software.kubernetes.runtime_assets import (
+    FLANNEL_CONTAINERS,
+    FLANNEL_PINS,
+    KUBE_IMAGE_SLOTS,
+    check_containerd_config,
+    check_cri_image,
+    check_kubeadm_aliases,
+    check_pause_container,
+    render_flannel,
+)
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
 from scripts.test.unit import test_owned_plan
@@ -24,7 +38,7 @@ class ScopedSoftwareTests(unittest.TestCase):
     def setUp(self):
         fixture = test_owned_plan.OwnedPlanTests()
         fixture.setUp()
-        self.experiment = fixture.experiment
+        self.experiment = fixture._pinned_experiment()
         self.plan = build_plan(self.experiment)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -41,6 +55,33 @@ class ScopedSoftwareTests(unittest.TestCase):
         )
         self.runner = Mock(spec=AnsibleRunner)
         self.inventories = []
+        self.authority = "127.0.0.1:5000"
+        self.forwards = RegistryForwards(
+            OwnedRegistry(self.authority, self.authority, "1" * 64, True, "2" * 32),
+            self.guests,
+            tuple(Mock(spec=["assert_live"]) for _guest in self.guests),
+        )
+        self.staged = tuple(
+            StagedImage(
+                image.local_name,
+                f"{self.authority}/{image.local_name.split(':')[0]}@{image.source_manifest_digest}",
+                ImageIdentity(
+                    LeafManifest(image.source_manifest_digest,
+                                 BlobDescriptor(image.expected_config_digest, 1, "config"), ()),
+                    "linux/amd64",
+                ),
+                ((image.owner, image.role),),
+            )
+            for image in self.plan.image_declarations
+        )
+        self.images = {
+            declaration.role: (
+                f"{self.authority}/{image.local_name}", image.immutable_ref,
+                image.identity.config_digest,
+            )
+            for declaration, image in zip(self.plan.image_declarations, self.staged)
+        }
+        self.flannel_source = flannel_fixture()
 
         def capture(playbook, inventory, aliases, known_hosts):
             self.assertEqual(inventory.stat().st_mode & 0o777, 0o600)
@@ -52,24 +93,71 @@ class ScopedSoftwareTests(unittest.TestCase):
             self.assertIn("UpdateHostKeys=no", ssh_options)
 
         self.runner.run_scoped_playbook.side_effect = capture
-        self.runner.run_command.return_value = (
-            [json.dumps({"items": [
+        self.runner.run_command.side_effect = self.command
+
+    def command(self, argv, **_options):
+        login, *args = argv[argv.index("--") + 1:]
+        vm_id = next(guest.vm_id for guest in self.guests if login.endswith("@" + guest.ip))
+        if args[:2] == ["kubeadm", "version"]:
+            return ["v1.27.0"], []
+        if args[:4] == ["kubeadm", "config", "images", "list"]:
+            return [self.images[slot[0]][0] for slot in KUBE_IMAGE_SLOTS], []
+        if args[:3] == ["sudo", "-n", "test"] or "pull" in args:
+            return [], []
+        pause = self.images["pause"][1]
+        if args[-1] == "info":
+            result = {"config": {"sandboxImage": pause, "registry": {
+                "mirrors": {self.authority: {"endpoint": ["http://" + self.authority]}},
+            }}}
+        elif "inspecti" in args:
+            image = next(image for image in self.images.values() if args[-1] in image[:2])
+            result = {"status": {"id": image[2], "repoDigests": [image[1]]}}
+        elif "nodes" in args:
+            result = {"items": [
                 node(guest.name.replace("_", ""), guest.ip) for guest in self.guests[:2]
-            ]})],
-            [],
-        )
+            ]}
+        elif args[0] == "kubectl" and "pods" in args:
+            result = {"items": self.pods()}
+        elif "crictl" in args and "pods" in args:
+            hostname = self.guests[vm_id - 1].name.replace("_", "")
+            result = {"items": [
+                {"id": f"{index + 1:064x}", "metadata": pod["metadata"], "state": "SANDBOX_READY"}
+                for index, pod in enumerate(self.pods()) if pod["spec"]["nodeName"] == hostname
+            ]}
+        elif "ctr" in args:
+            result = {"Image": pause}
+        else:
+            raise AssertionError(f"unexpected guest command: {args}")
+        return [json.dumps(result)], []
+
+    def pods(self):
+        pods = []
+        for index, guest in enumerate(self.guests[:2]):
+            name = guest.name.replace("_", "")
+            for role in ("kube-proxy", "coredns", *(slot[0] for slot in KUBE_IMAGE_SLOTS
+                                                   if slot[3] and index == 0)):
+                pods.append(pod(name, "kube-system", f"{role}-{name}",
+                                {"containers": {role: role}}, self.images))
+            pods.append(pod(name, "kube-flannel", f"kube-flannel-ds-{name}",
+                            FLANNEL_CONTAINERS, self.images, immutable=True))
+        return pods
 
     def execute(self, plan=None, guests=None):
-        execute_software(
-            self.experiment, self.plan if plan is None else plan,
-            self.guests if guests is None else guests,
-            self.runner, ssh_key=self.key, known_hosts=self.known_hosts,
-            invocation_dir=self.root,
-        )
+        digest = hashlib.sha256(self.flannel_source).hexdigest()
+        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256", digest):
+            execute_software(
+                self.experiment, self.plan if plan is None else plan,
+                self.guests if guests is None else guests,
+                self.runner, ssh_key=self.key, known_hosts=self.known_hosts,
+                invocation_dir=self.root, staged_images=self.staged, forwards=self.forwards,
+                flannel_source=self.flannel_source,
+            )
 
     def test_exact_scoped_inventories_and_controller_readiness(self):
         self.execute()
-        kube, endpoints = self.inventories
+        registry, kube, endpoints = self.inventories
+        self.assertTrue(registry[0].endswith("/k8s_registry.yml"))
+        self.assertEqual(registry[2], ("vm_1", "vm_2"))
         self.assertEqual(kube[2], ("vm_1", "vm_2"))
         self.assertEqual(endpoints[2], ("vm_3", "vm_4"))
         self.assertEqual(list(kube[1]["all"]["children"]["cloudcontroller"]["hosts"]), ["vm_1"])
@@ -77,16 +165,19 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.assertEqual(list(endpoints[1]["all"]["children"]["endpoints"]["hosts"]),
                          ["vm_3", "vm_4"])
         self.assertEqual(list(self.root.iterdir()), [])
-        self.assertIn("kubectl", self.runner.run_command.call_args.args[0])
+        self.assertEqual(
+            kube[1]["all"]["vars"]["rm_k8s_control_plane_image_repository"], self.authority
+        )
+        self.assertIn("ctr", self.runner.run_command.call_args.args[0])
         self.assertIn("-F", self.runner.run_command.call_args.args[0])
 
     def test_bad_later_action_is_rejected_before_first_ansible_call(self):
         software = self.plan.phases[1]
-        endpoint = software.actions[1]
+        endpoint = software.actions[-1]
         for changes in ({"vm_ids": (1,)}, {"extra_vars": {"ansible_host": "other"}}):
             with self.subTest(changes=changes):
                 tampered = replace(endpoint, action=replace(endpoint.action, **changes))
-                phase = replace(software, actions=(software.actions[0], tampered))
+                phase = replace(software, actions=(*software.actions[:-1], tampered))
                 plan = replace(self.plan, phases=(self.plan.phases[0], phase, self.plan.phases[2]))
                 with self.assertRaises(ValueError):
                     self.execute(plan=plan)
@@ -96,6 +187,108 @@ class ScopedSoftwareTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "duplicate"):
             self.execute(guests=(self.guests[0], *self.guests))
         self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_missing_forward_or_changed_staged_identity_fails_before_remote_dispatch(self):
+        forwards = self.forwards
+        staged = self.staged
+        for missing in (True, False):
+            with self.subTest(missing_forward=missing):
+                self.forwards = replace(forwards, guests=forwards.guests[1:]) if missing else forwards
+                self.staged = staged if missing else (
+                    replace(staged[0], immutable_ref=staged[1].immutable_ref), *staged[1:]
+                )
+                with self.assertRaises(ValueError):
+                    self.execute()
+                self.runner.run_command.assert_not_called()
+                self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_wrong_kubeadm_aliases_or_existing_admin_config_prevent_guest_mutation(self):
+        for stale in (True, False):
+            def rejected(argv, **kwargs):
+                if stale and "/etc/kubernetes/admin.conf" in argv:
+                    return [], ["admin.conf exists"]
+                if not stale and "images" in argv:
+                    return ["registry.k8s.io/pause:3.9"], []
+                return self.command(argv, **kwargs)
+
+            with self.subTest(stale_admin_conf=stale):
+                self.runner.run_command.side_effect = rejected
+                with self.assertRaises(ValueError):
+                    self.execute()
+                self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_wrong_live_pod_image_or_pause_sandbox_prevents_endpoint_dispatch(self):
+        for bad_sandbox in (True, False):
+            self.runner.run_scoped_playbook.reset_mock()
+
+            def rejected(argv, **kwargs):
+                if bad_sandbox and "ctr" in argv:
+                    return ['{"Image":"registry.k8s.io/pause:3.9"}'], []
+                if not bad_sandbox and "kubectl" in argv and "pods" in argv:
+                    pods = self.pods()
+                    pods[0]["status"]["containerStatuses"][0]["imageID"] = "unexpected"
+                    return [json.dumps({"items": pods})], []
+                return self.command(argv, **kwargs)
+
+            with self.subTest(bad_sandbox=bad_sandbox):
+                self.runner.run_command.side_effect = rejected
+                with patch("modules.software.phase_execution.time.sleep"):
+                    with self.assertRaises(ValueError):
+                        self.execute()
+                self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
+
+    def test_unexpected_active_pod_or_ready_sandbox_prevents_endpoint_dispatch(self):
+        for unexpected_pod in (True, False):
+            self.runner.run_scoped_playbook.reset_mock()
+
+            def rejected(argv, **kwargs):
+                output, errors = self.command(argv, **kwargs)
+                metadata = {"namespace": "default", "name": "unplanned"}
+                if unexpected_pod and "kubectl" in argv and "pods" in argv:
+                    payload = json.loads(output[0])
+                    payload["items"].append({
+                        "metadata": metadata, "status": {"phase": "Running"},
+                        "spec": {"containers": [{"image": "docker.io/public/unplanned:latest"}]},
+                    })
+                    output = [json.dumps(payload)]
+                if not unexpected_pod and "crictl" in argv and "pods" in argv:
+                    payload = json.loads(output[0])
+                    payload["items"].append({
+                        "id": "f" * 64, "metadata": metadata, "state": "SANDBOX_READY",
+                    })
+                    output = [json.dumps(payload)]
+                return output, errors
+
+            with self.subTest(unexpected_pod=unexpected_pod):
+                self.runner.run_command.side_effect = rejected
+                with patch("modules.software.phase_execution.time.sleep"):
+                    with self.assertRaisesRegex(ValueError, "unexpected active|unexpected READY"):
+                        self.execute()
+                self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
+
+    def test_stock_images_cannot_be_moved_to_another_phase(self):
+        infrastructure, software, benchmark = self.plan.phases
+        moved = replace(self.plan, phases=(
+            infrastructure, replace(software, images=()),
+            replace(benchmark, images=benchmark.images + software.images),
+        ))
+        with self.assertRaisesRegex(ValueError, "planned stock and Flannel"):
+            self.execute(plan=moved)
+        self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_missing_coredns_replica_prevents_endpoint_dispatch(self):
+        def incomplete(argv, **kwargs):
+            if "kubectl" in argv and "pods" in argv:
+                pods = self.pods()
+                pods.remove(next(row for row in pods if row["metadata"]["name"].startswith("coredns-")))
+                return [json.dumps({"items": pods})], []
+            return self.command(argv, **kwargs)
+
+        self.runner.run_command.side_effect = incomplete
+        with patch("modules.software.phase_execution.time.sleep"):
+            with self.assertRaisesRegex(ValueError, "CoreDNS"):
+                self.execute()
+        self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
 
     def test_missing_selected_module_is_rejected_before_execution(self):
         software = replace(self.plan.phases[1], actions=self.plan.phases[1].actions[:1])
@@ -119,15 +312,22 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.runner.run_scoped_playbook.assert_called_once()
 
     def test_readiness_retries_only_bounded_ssh_commands_and_fails(self):
-        self.runner.run_command.return_value = ([], ["Command timed out after 30.000s"])
+        def readiness_timeout(argv, **kwargs):
+            if "nodes" in argv:
+                return [], ["Command timed out after 30.000s"]
+            return self.command(argv, **kwargs)
+
+        self.runner.run_command.side_effect = readiness_timeout
         with patch("resource_manager.kubernetes.kubernetes.time.sleep") as sleep:
             with self.assertRaisesRegex(ValueError, "did not become Ready"):
                 self.execute()
-        self.assertEqual(self.runner.run_command.call_count, 5)
+        attempts = [call for call in self.runner.run_command.call_args_list
+                    if "nodes" in call.args[0]]
+        self.assertEqual(len(attempts), 5)
         self.assertEqual(sleep.call_count, 4)
-        for call in self.runner.run_command.call_args_list:
+        for call in attempts:
             self.assertEqual(call.kwargs, {"check": False, "timeout_seconds": 30})
-        self.runner.run_scoped_playbook.assert_called_once()
+        self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
 
 
 class ScopedAnsibleCommandTests(unittest.TestCase):
@@ -172,6 +372,37 @@ def node(name, ip, ready="True"):
     }
 
 
+def flannel_fixture():
+    images = {role: tag for role, tag, _leaf, _config in FLANNEL_PINS}
+    return yaml.safe_dump({
+        "kind": "DaemonSet",
+        "metadata": {"name": "kube-flannel-ds", "namespace": "kube-flannel"},
+        "spec": {"template": {"spec": {
+            section: [{"name": name, "image": images[role]} for name, role in roles.items()]
+            for section, roles in FLANNEL_CONTAINERS.items()
+        }}},
+    }).encode()
+
+
+def pod(node_name, namespace, name, containers, images, *, immutable=False):
+    result = {
+        "metadata": {"name": name, "namespace": namespace},
+        "spec": {"nodeName": node_name}, "status": {"phase": "Running"},
+    }
+    for section, roles in containers.items():
+        result["spec"][section] = [
+            {"name": container, "image": images[role][int(immutable)]}
+            for container, role in roles.items()
+        ]
+        statuses = "initContainerStatuses" if section == "initContainers" else "containerStatuses"
+        result["status"][statuses] = [
+            {"name": container, "imageID": images[role][1], "ready": True,
+             "state": {"terminated": {"exitCode": 0}}}
+            for container, role in roles.items()
+        ]
+    return result
+
+
 class ScopedReadinessTests(unittest.TestCase):
     def test_requires_exact_unique_ready_nodes_and_internal_ips(self):
         expected = {"cloud1": "192.168.100.2", "cloud2": "192.168.100.3"}
@@ -202,3 +433,45 @@ class ScopedJoinRoleTests(unittest.TestCase):
         self.assertEqual(worker["block"][0]["ansible.builtin.copy"]["mode"], "0600")
         cleanup = worker["always"][0]["ansible.builtin.file"]
         self.assertEqual(cleanup, {"path": "{{ continuum_scoped_join_file }}", "state": "absent"})
+
+
+class KubernetesRuntimeAssetTests(unittest.TestCase):
+    def test_rewrite_hash_bound_flannel_with_only_exact_named_image_replacements(self):
+        source = flannel_fixture()
+        refs = {
+            "flannel": "127.0.0.1:5000/flannel@sha256:" + "1" * 64,
+            "flannel-cni-plugin": "127.0.0.1:5000/flannel-cni-plugin@sha256:" + "2" * 64,
+        }
+        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                   hashlib.sha256(source).hexdigest()):
+            rendered = render_flannel(source, refs)
+            self.assertEqual(rendered.count(refs["flannel"]), 2)
+            self.assertEqual(rendered.count(refs["flannel-cni-plugin"]), 1)
+            self.assertNotIn("ghcr.io", rendered)
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                render_flannel(source + b" ", refs)
+
+    def test_rejects_wrong_kubeadm_aliases_and_containerd_runtime_config(self):
+        authority = "127.0.0.1:5000"
+        aliases = (authority + "/pause:3.9", authority + "/etcd:3.5.7-0")
+        check_kubeadm_aliases(list(reversed(aliases)), aliases)
+        with self.assertRaisesRegex(ValueError, "kubeadm aliases"):
+            check_kubeadm_aliases([aliases[0], "registry.k8s.io/etcd:3.5.7-0"], aliases)
+        pause = authority + "/pause@sha256:" + "1" * 64
+        config = {"config": {"sandboxImage": pause, "registry": {
+            "mirrors": {authority: {"endpoint": ["http://" + authority]}},
+        }}}
+        check_containerd_config(config, authority, pause)
+        config["config"]["registry"]["mirrors"][authority]["endpoint"].append("https://public")
+        with self.assertRaisesRegex(ValueError, "containerd"):
+            check_containerd_config(config, authority, pause)
+
+    def test_cri_identity_and_sandbox_ref_are_separately_verified(self):
+        reference = "127.0.0.1:5000/pause@sha256:" + "1" * 64
+        config = "sha256:" + "2" * 64
+        check_cri_image({"status": {"id": config, "repoDigests": [reference]}}, reference, config)
+        with self.assertRaisesRegex(ValueError, "CRI image"):
+            check_cri_image({"status": {"id": config, "repoDigests": []}}, reference, config)
+        check_pause_container({"Image": reference}, reference)
+        with self.assertRaisesRegex(ValueError, "sandbox"):
+            check_pause_container({"Image": "registry.k8s.io/pause:3.9"}, reference)

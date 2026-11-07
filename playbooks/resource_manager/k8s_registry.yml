@@ -1,0 +1,9 @@
+---
+- name: Configure the verified Kubernetes guest registry
+  hosts: cloudcontroller:clouds
+  become: true
+  tasks:
+    - name: Render and restart the installed containerd runtime
+      ansible.builtin.include_role:
+        name: containerd_setup
+        tasks_from: runtime_config.yml

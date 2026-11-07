@@ -313,8 +313,12 @@ raise SystemExit(code)
 class ContainerdSetupRoleTests(unittest.TestCase):
     def test_containerd_setup_fails_on_unreplaced_registry_placeholder(self):
         repo_root = Path(__file__).resolve().parents[3]
-        task_path = repo_root / "roles/resource_manager/containerd_setup/tasks/main.yml"
-        tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+        role = repo_root / "roles/resource_manager/containerd_setup/tasks"
+        main = yaml.safe_load((role / "main.yml").read_text(encoding="utf-8"))
+        imported = main[-1]["ansible.builtin.import_tasks"]
+        self.assertEqual(imported, "runtime_config.yml")
+        self.assertTrue(any("ansible.builtin.apt" in task for task in main[:-1]))
+        tasks = yaml.safe_load((role / imported).read_text(encoding="utf-8"))
 
         self.assertIsInstance(tasks, list)
 

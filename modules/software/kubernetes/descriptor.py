@@ -7,28 +7,22 @@ from input.configuration.descriptor_discovery import (
     resolve_image_pins,
 )
 from input.configuration.image_requirements import ImageDeclaration
+from modules.software.kubernetes.runtime_assets import (
+    FLANNEL_MANIFEST_SHA256,
+    FLANNEL_PINS,
+    KUBE_IMAGE_SLOTS,
+)
 from resource_manager import orchestrator_options
 from resource_manager.owned_plan import PlaybookAction
 
 
 # Slot, stock repository path, kubeadm alias tag override, controller-only.
-_IMAGE_SLOTS = (
-    ("kube-apiserver", "kube-apiserver", None, True),
-    ("kube-controller-manager", "kube-controller-manager", None, True),
-    ("kube-scheduler", "kube-scheduler", None, True),
-    ("etcd", "etcd", "3.5.7-0", True),
-    ("kube-proxy", "kube-proxy", None, False),
-    ("coredns", "coredns/coredns", "v1.10.1", False),
-    ("pause", "pause", "3.9", False),
-)
-
-
 def _resolve_options(options, path, key):
     settings = (
         orchestrator_options.kubernetes_common_options(orchestrator_options.KUBE_VERSIONS_CURRENT)
         + orchestrator_options.kube_deployment_options()
     )
-    allowed = {setting[0] for setting in settings} | {"image_pins"}
+    allowed = {setting[0] for setting in settings} | {"image_pins", "flannel_manifest_sha256"}
     validation_utils.fail_unknown_keys(path, key, options, allowed)
     resolved = {}
     for name, value_type, validate, _required, default in settings:
@@ -39,9 +33,9 @@ def _resolve_options(options, path, key):
     if "image_pins" in options:
         pins = resolve_image_pins(
             options["image_pins"], path, f"{key}.image_pins",
-            {slot[0] for slot in _IMAGE_SLOTS},
+            {slot[0] for slot in KUBE_IMAGE_SLOTS},
         )
-        for role, repository, _tag, _controller_only in _IMAGE_SLOTS:
+        for role, repository, _tag, _controller_only in KUBE_IMAGE_SLOTS:
             expected_repository = f"registry.k8s.io/{repository}"
             if pins[role]["source_ref"].partition("@")[0] != expected_repository:
                 validation_utils.fail(
@@ -49,6 +43,14 @@ def _resolve_options(options, path, key):
                     f"expected stock Kubernetes repository {expected_repository}",
                 )
         resolved["image_pins"] = pins
+        if (
+            options.get("flannel_manifest_sha256", FLANNEL_MANIFEST_SHA256)
+            != FLANNEL_MANIFEST_SHA256
+        ):
+            validation_utils.fail(path, f"{key}.flannel_manifest_sha256", "unexpected release hash")
+        resolved["flannel_manifest_sha256"] = FLANNEL_MANIFEST_SHA256
+    elif "flannel_manifest_sha256" in options:
+        validation_utils.fail(path, f"{key}.flannel_manifest_sha256", "requires stock image pins")
     return resolved
 
 
@@ -62,11 +64,20 @@ def _placement_tags(resources, _options):
 
 
 def _plan_actions(selection, _resources):
-    return (
+    cluster = (
         PlaybookAction(
             "playbooks/resource_manager/k8s_cluster.yml",
             selection.assigned_vm_ids,
         ),
+    )
+    if "image_pins" not in selection.config:
+        return cluster
+    return (
+        PlaybookAction(
+            "playbooks/resource_manager/k8s_registry.yml", selection.assigned_vm_ids,
+            {"flannel_manifest_sha256": selection.config["flannel_manifest_sha256"]},
+        ),
+        *cluster,
     )
 
 
@@ -85,7 +96,13 @@ def _plan_images(selection, owner, resources, _actions):
             controllers if controller_only else nodes, "linux/amd64",
             pins[role]["config_digest"],
         )
-        for role, _repository, tag, controller_only in _IMAGE_SLOTS
+        for role, _repository, tag, controller_only in KUBE_IMAGE_SLOTS
+    ) + tuple(
+        ImageDeclaration(
+            owner, role, f"{tag.rsplit(':', 1)[0]}@{leaf}", role,
+            nodes, "linux/amd64", config_digest,
+        )
+        for role, tag, leaf, config_digest in FLANNEL_PINS
     )
 
 

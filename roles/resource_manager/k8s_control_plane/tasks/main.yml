@@ -62,6 +62,14 @@
     path: /etc/kubernetes/admin.conf
   register: rm_k8s_control_plane_admin_conf
 
+- name: Require a fresh stock control plane and a verified local repository
+  ansible.builtin.assert:
+    that:
+      - not rm_k8s_control_plane_admin_conf.stat.exists
+      - rm_k8s_control_plane_kubeadm_config_file | length == 0
+      - rm_k8s_control_plane_image_repository is match('^127[.]0[.]0[.]1:[0-9]+$')
+  when: continuum_scoped_kubernetes | default(false) | bool
+
 - name: Initialize Kubernetes cluster with kubeadm config file
   ansible.builtin.command: >-
     kubeadm init
@@ -73,6 +81,7 @@
   when:
     - not rm_k8s_control_plane_admin_conf.stat.exists
     - rm_k8s_control_plane_kubeadm_config_file | length > 0
+    - not (continuum_scoped_kubernetes | default(false) | bool)
 
 - name: Initialize Kubernetes cluster with default kubeadm options
   ansible.builtin.command: >-
@@ -118,17 +127,41 @@
   ansible.builtin.stat:
     path: /etc/cni/net.d/10-flannel.conflist
   register: rm_k8s_control_plane_flannel_state
-  when: (rm_k8s_control_plane_cloud_mode | int) > 0
+  when:
+    - (rm_k8s_control_plane_cloud_mode | int) > 0
+    - not (continuum_scoped_kubernetes | default(false) | bool)
 
 - name: Install Flannel CNI
   ansible.builtin.command: >-
     kubectl apply -f {{ rm_k8s_control_plane_flannel_manifest }}
   when:
     - (rm_k8s_control_plane_cloud_mode | int) > 0
+    - not (continuum_scoped_kubernetes | default(false) | bool)
     - not rm_k8s_control_plane_flannel_state.stat.exists
   environment:
     KUBECONFIG: /etc/kubernetes/admin.conf
   changed_when: false
+
+- name: Apply the verified Flannel manifest to the scoped cluster
+  when: continuum_scoped_kubernetes | default(false) | bool
+  block:
+    - name: Write the invocation's verified Flannel manifest
+      ansible.builtin.copy:
+        dest: "{{ continuum_scoped_flannel_path }}"
+        mode: "0600"
+        content: "{{ continuum_scoped_flannel_manifest }}"
+
+    - name: Apply Flannel from the invocation's local manifest
+      ansible.builtin.command:
+        argv: [kubectl, apply, -f, "{{ continuum_scoped_flannel_path }}"]
+      changed_when: true
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+  always:
+    - name: Remove the invocation's Flannel manifest
+      ansible.builtin.file:
+        path: "{{ continuum_scoped_flannel_path }}"
+        state: absent
 
 - name: Publish the scoped worker join token on the launcher
   when:
@@ -139,6 +172,7 @@
     - name: Generate a short-lived kubeadm worker join command
       ansible.builtin.command:
         argv: [kubeadm, token, create, --ttl, 15m, --print-join-command]
+      changed_when: true
       register: rm_k8s_control_plane_scoped_join
 
     - name: Write the private worker join command on the launcher
