@@ -220,7 +220,12 @@ def _owned_images(selection, resources, actions):
         "benchmark.stage"
     )
     owner = f"{namespace}:{selection.id}"
-    targets = {vm_id for entry in actions for vm_id in entry.action.vm_ids}
+    if selection.descriptor.kind == ModuleKind.SOFTWARE:
+        targets = {vm.vm_id for vm in resources if vm.vm_id in selection.assigned_vm_ids}
+        scope = "assignment"
+    else:
+        targets = {vm_id for entry in actions for vm_id in entry.action.vm_ids}
+        scope = "action"
     scoped_resources = tuple(vm for vm in resources if vm.vm_id in targets)
     declarations = callback(selection, owner, scoped_resources, actions)
     if not isinstance(declarations, tuple):
@@ -229,7 +234,7 @@ def _owned_images(selection, resources, actions):
         if not isinstance(declaration, ImageDeclaration) or declaration.owner != owner:
             raise ValueError(f"{owner}: invalid image owner or declaration")
         if outside := set(declaration.target_vm_ids) - targets:
-            raise ValueError(f"{owner}: image targets outside action scope: {sorted(outside)}")
+            raise ValueError(f"{owner}: image targets outside {scope} scope: {sorted(outside)}")
         if declaration.source_digest is None:
             raise ValueError(f"{owner}: image declaration requires a pinned source")
     return declarations

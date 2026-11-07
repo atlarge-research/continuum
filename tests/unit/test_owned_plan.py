@@ -17,6 +17,7 @@ from input.configuration.descriptor_discovery import (
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.image_requirements import ImageDeclaration
 from input.configuration.resolved_experiment import CapabilityBinding, ModuleIdentity
+from input.configuration.resolved_lock import load_lock, write_lock
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
 
@@ -184,6 +185,72 @@ class OwnedPlanTests(unittest.TestCase):
         descriptor = replace(benchmark.descriptor, plan_images=images)
         with self.assertRaisesRegex(ValueError, "Conflicting image alias"):
             build_plan(replace(experiment, benchmark=replace(benchmark, descriptor=descriptor)))
+
+    def test_software_images_use_assignment_without_widening_controller_action(self):
+        """An assigned worker can need an image installed by a controller action."""
+        def images(selection, owner, resources, actions):
+            self.assertEqual(tuple(vm.vm_id for vm in resources), (1, 2))
+            self.assertEqual(selection.assigned_vm_ids, (1, 2))
+            self.assertEqual(actions[0].action.vm_ids, (1,))
+            return (ImageDeclaration(
+                owner, "fixture", "example/agent@sha256:" + "a" * 64,
+                "fixture", (2,), "linux/amd64",
+            ),)
+
+        descriptor = replace(
+            self.k8s.descriptor, plan_images=images,
+            plan_actions=lambda selection, resources: (PlaybookAction(
+                "playbooks/resource_manager/k8s_cluster.yml", (1,),
+            ),),
+        )
+        experiment = replace(self.experiment, software=(
+            replace(self.k8s, descriptor=descriptor), self.endpoint,
+        ))
+        descriptors = dict(discover_modules())
+        descriptors[(ModuleKind.SOFTWARE, "kubernetes")] = descriptor
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "experiment.lock.json"
+            prepared = write_lock(path, experiment)
+            _, replayed = load_lock(path, descriptors=descriptors)
+        self.assertEqual(replayed, prepared.plan)
+        phase = replayed.phases[1]
+        self.assertEqual(phase.actions[0].action.vm_ids, (1,))
+        self.assertEqual(phase.images[0].target_vm_ids, (2,))
+
+    def test_software_image_assignment_excludes_unknown_resources(self):
+        """A fabricated assigned ID grants no image authority."""
+        def images(_selection, owner, resources, _actions):
+            self.assertEqual(tuple(vm.vm_id for vm in resources), (1, 2))
+            return (ImageDeclaration(
+                owner, "fixture", "example/agent@sha256:" + "a" * 64,
+                "fixture", (99,), "linux/amd64",
+            ),)
+
+        descriptor = replace(
+            self.k8s.descriptor, plan_images=images,
+            plan_actions=lambda selection, resources: (PlaybookAction(
+                "playbooks/resource_manager/k8s_cluster.yml", (1,),
+            ),),
+        )
+        experiment = replace(self.experiment, software=(
+            replace(self.k8s, descriptor=descriptor, assigned_vm_ids=(1, 2, 99)), self.endpoint,
+        ))
+        with self.assertRaisesRegex(ValueError, "image targets outside"):
+            build_plan(experiment)
+
+    def test_benchmark_images_cannot_exceed_invocation_scope(self):
+        """Software assignment authority leaves benchmark participants bounded."""
+        def images(_selection, owner, resources, _actions):
+            self.assertEqual(tuple(vm.vm_id for vm in resources), (2, 3, 4))
+            return (ImageDeclaration(
+                owner, "fixture", "example/agent@sha256:" + "a" * 64,
+                "fixture", (1,), "linux/amd64",
+            ),)
+
+        benchmark = self.experiment.benchmark
+        descriptor = replace(benchmark.descriptor, plan_images=images)
+        with self.assertRaisesRegex(ValueError, "image targets outside"):
+            build_plan(replace(self.experiment, benchmark=replace(benchmark, descriptor=descriptor)))
 
     def test_generic_pinned_image_can_derive_config_identity_during_preflight(self):
         """Keep config digest constraints optional at the generic planning boundary."""
