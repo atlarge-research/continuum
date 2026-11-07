@@ -18,7 +18,7 @@ import stat
 import time
 from types import MappingProxyType
 
-from infrastructure import orchestration_schema
+from infrastructure import ansible, orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
 from input.configuration.resolved_lock import load_lock, prepare_lock
@@ -288,8 +288,12 @@ def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
     validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
-    return plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
-                base_recipes=base_recipes)
+    launch = plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
+                  base_recipes=base_recipes)
+    launch.config["physical_python_proofs"] = ansible.admit_physical_python(
+        launch.config, (launch.owner,),
+    )
+    return launch
 
 
 @contextmanager
@@ -624,6 +628,9 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
     with account_guard():
         if inspect(launch, **checks) != baseline:
             raise RuntimeError("System libvirt inventory changed before QEMU launch")
+        config["physical_python_proofs"] = ansible.admit_physical_python(
+            config, (owner,), proofs=config.get("physical_python_proofs"),
+        )
         _create_workspace(launch, libvirt_uid)
         config["ssh_pinned_host_keys"] = True
         bound = None

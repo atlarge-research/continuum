@@ -4745,7 +4745,339 @@ class AddonCompatibilityTests(unittest.TestCase):
         )
 
 
+class PhysicalPythonAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.machine = Machine("local", True)
+        self.config = {"base": str(pathlib.Path(__file__).resolve().parents[2])}
+        self.observation = {
+            "identity": {"user": self.machine.user, "uid": os.geteuid(),
+                         "machine_id": "a" * 32, "boot_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+                         "executable": sys.executable, "canonical": "/private/python",
+                         "sha256": "c" * 64, "version": [3, 12, 16]},
+            "time": 100.0, "monotonic": 10.0, "finished": 101.0,
+            "redirects": [],
+            "TLS": [{"hostname": "cloud-images.ubuntu.com", "not_before": 0.0,
+                     "not_after": 1000.0, "verify_mode": 2, "check_hostname": True}],
+            "origin": {"source": infrastructure_ansible._PHYSICAL_ORIGIN,
+                       "final": infrastructure_ansible._PHYSICAL_ORIGIN, "body_bytes": 0},
+        }
+
+    def test_scoped_callback_pins_builtin_after_hostile_environment(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "ANSIBLE_STDOUT_CALLBACK": "hostile", "ANSIBLE_COLLECTIONS_PATH": "/ambient",
+            "ANSIBLE_CALLBACK_PLUGINS": "/ambient/plugins",
+        }):
+            config = {"base": directory, "infrastructure": {"base_path": directory},
+                      "ssh_pinned_host_keys": True, "ssh_known_hosts_file": "/private/known_hosts"}
+            runner = infrastructure_ansible.AnsibleRunner(config, (self.machine,))
+            environment = runner._env({
+                "ANSIBLE_STDOUT_CALLBACK": "caller", "ANSIBLE_COLLECTIONS_PATH": "/caller",
+                "ANSIBLE_CALLBACK_PLUGINS": "/caller/plugins",
+                "ANSIBLE_CALLBACK_RESULT_FORMAT": "json", "ANSIBLE_CALLBACK_FORMAT_PRETTY": "True",
+                "ANSIBLE_HOST_KEY_CHECKING": "False",
+            })
+        self.assertEqual(environment["ANSIBLE_STDOUT_CALLBACK"], "ansible.builtin.default")
+        self.assertEqual(environment["ANSIBLE_CALLBACK_RESULT_FORMAT"], "yaml")
+        self.assertEqual(environment["ANSIBLE_CALLBACK_FORMAT_PRETTY"], "False")
+        self.assertEqual(environment["ANSIBLE_HOST_KEY_CHECKING"], "True")
+        self.assertNotIn("ANSIBLE_COLLECTIONS_PATH", environment)
+        self.assertNotIn("ANSIBLE_CALLBACK_PLUGINS", environment)
+
+    def test_physical_callback_requires_exact_typed_bound_proof(self):
+        import hashlib
+        output = "native stdout"
+        proof = infrastructure_ansible.PhysicalPythonProof(
+            (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
+            "core", json.dumps(self.observation), hashlib.sha256(output.encode()).hexdigest(), output,
+        )
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            infrastructure_ansible, "_physical_core_identity", return_value="core",
+        ):
+            config = {"base": directory, "infrastructure": {"base_path": directory},
+                      "physical_python_proofs": {"local": proof}}
+            runner = infrastructure_ansible.AnsibleRunner(config, (self.machine,))
+            self.assertEqual(runner._env()["ANSIBLE_STDOUT_CALLBACK"], "ansible.builtin.default")
+            for invalid in ({}, {"local": {}}, {"other": proof}):
+                config["physical_python_proofs"] = invalid
+                with self.assertRaises(ValueError):
+                    runner._env()
+            config["physical_python_proofs"] = {"local": proof}
+            with mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="other"):
+                with self.assertRaises(ValueError):
+                    runner._env()
+
+    def test_legacy_callback_retained_and_internal_scope_is_strict(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "ANSIBLE_STDOUT_CALLBACK": "legacy", "ANSIBLE_COLLECTIONS_PATH": "/legacy",
+        }):
+            runner = infrastructure_ansible.AnsibleRunner(
+                {"base": directory, "infrastructure": {"base_path": directory}}, (self.machine,),
+            )
+            self.assertEqual(runner._env()["ANSIBLE_STDOUT_CALLBACK"], "legacy")
+            self.assertEqual(runner._env()["ANSIBLE_COLLECTIONS_PATH"], "/legacy")
+            self.assertEqual(runner._env(scoped=True)["ANSIBLE_STDOUT_CALLBACK"],
+                             "ansible.builtin.default")
+            with self.assertRaises(ValueError):
+                runner._env(scoped={"admitted": True})
+
+    def test_scoped_playbook_pins_builtin_without_ambient_collection_paths(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "ANSIBLE_STDOUT_CALLBACK": "hostile", "ANSIBLE_COLLECTIONS_PATH": "/ambient",
+        }):
+            pathlib.Path(directory, "play.yml").write_text("---\n[]\n")
+            executor = mock.Mock()
+            executor.process.return_value = [(["PLAY RECAP"], [])]
+            runner = infrastructure_ansible.AnsibleRunner(
+                {"base": directory, "infrastructure": {"base_path": directory}}, (executor,),
+            )
+            runner.run_scoped_playbook("play.yml", "/private/inventory", ("vm_1",),
+                                       "/private/known_hosts")
+            environment = executor.process.call_args.kwargs["env"]
+        self.assertEqual(environment["ANSIBLE_STDOUT_CALLBACK"], "ansible.builtin.default")
+        self.assertNotIn("ANSIBLE_COLLECTIONS_PATH", environment)
+
+    def test_probe_redirects_keep_head_and_record_each_hop(self):
+        import ast
+        import urllib.request
+
+        source = ast.parse(infrastructure_ansible._PHYSICAL_PROBE)
+        self.assertFalse(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                             and node.func.attr == "read" for node in ast.walk(source)))
+        definitions = [node for node in ast.walk(source)
+                       if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                       and node.name in ("approved", "Redirect")]
+        namespace = {
+            "urllib": urllib,
+            "expected": urllib.parse.urlsplit(infrastructure_ansible._PHYSICAL_ORIGIN),
+            "result": {"redirects": []},
+        }
+        exec(compile(ast.Module(body=definitions, type_ignores=[]), "probe-redirect", "exec"),
+             namespace)
+        redirect = namespace["Redirect"]()
+        request = urllib.request.Request(infrastructure_ansible._PHYSICAL_ORIGIN, method="HEAD")
+        for status, target in ((301, "https://cloud-images.ubuntu.com/first"),
+                               (302, "https://cloud-images.ubuntu.com/final")):
+            previous = request.full_url
+            request = redirect.redirect_request(request, None, status, "Moved", {}, target)
+            self.assertEqual(request.get_method(), "HEAD")
+            self.assertIsNone(request.data)
+            self.assertEqual(namespace["result"]["redirects"][-1], {
+                "source": previous, "status": status, "target": target,
+            })
+        with self.assertRaisesRegex(ValueError, "unapproved redirect"):
+            redirect.redirect_request(request, None, 302, "Moved", {},
+                                      "https://cloud-images.ubuntu.com/third")
+        for target in ("http://cloud-images.ubuntu.com/file", "https://foreign.example/file",
+                       "https://cloud-images.ubuntu.com:8443/file",
+                       "https://user@cloud-images.ubuntu.com/file"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                namespace["Redirect"]().redirect_request(request, None, 302, "Moved", {}, target)
+
+    def test_cached_proof_requires_native_output_and_hash_before_probe(self):
+        import hashlib
+
+        for native_hash, output in (("", ""), ("wrong", "native stdout"),
+                                    (hashlib.sha256(b"").hexdigest(), ""), ("d" * 64, 17)):
+            proof = infrastructure_ansible.PhysicalPythonProof(
+                (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
+                "core", json.dumps(self.observation), native_hash, output,
+            )
+            with (
+                self.subTest(native_hash=native_hash, output=output),
+                mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="core"),
+                mock.patch.object(infrastructure_ansible, "_physical_observe",
+                                  return_value=self.observation) as observe,
+                mock.patch.object(infrastructure_ansible, "_physical_native") as native,
+                self.assertRaisesRegex(ValueError, "native"),
+            ):
+                infrastructure_ansible.admit_physical_python(
+                    self.config, (self.machine,), proofs={"local": proof},
+                )
+            observe.assert_not_called()
+            native.assert_not_called()
+
+    def test_redirect_codec_requires_exact_bounded_https_chain(self):
+        original = infrastructure_ansible._PHYSICAL_ORIGIN
+        final = "https://cloud-images.ubuntu.com/final"
+        valid = [{"source": original, "status": 302, "target": final}]
+        cases = [(valid, final, True), (valid, original, False), (valid * 3, final, False),
+                 ([{"source": "wrong", "status": 302, "target": final}], final, False),
+                 ([{"source": original, "status": True, "target": final}], final, False),
+                 ([{"source": original, "status": 302, "target": "http://cloud-images.ubuntu.com/final"}], final, False),
+                 ([{"source": original, "status": 302, "target": "https://foreign.example/final"}], final, False)]
+        for history, destination, accepted in cases:
+            observation = copy.deepcopy(self.observation)
+            observation["redirects"] = history
+            observation["origin"]["final"] = destination
+            with self.subTest(history=history, destination=destination), mock.patch.object(
+                self.machine, "process", return_value=[([json.dumps(observation)], [])],
+            ):
+                if accepted:
+                    result = infrastructure_ansible._physical_observe(
+                        self.config, self.machine, sys.executable, original,
+                    )
+                    self.assertEqual(result["redirects"], history)
+                else:
+                    with self.assertRaisesRegex(ValueError, "redirect"):
+                        infrastructure_ansible._physical_observe(
+                            self.config, self.machine, sys.executable, original,
+                        )
+
+    def test_actual_probe_codec_rejects_malformed_identity_tls_and_clock(self):
+        variants = []
+        for section, key, value in (("identity", "uid", True),
+                                    ("identity", "version", [3, 8, 10]),
+                                    ("identity", "user", "someone_else"),
+                                    ("origin", "body_bytes", 1)):
+            item = copy.deepcopy(self.observation)
+            item[section][key] = value
+            variants.append(item)
+        for key, value in (("time", float("nan")), ("finished", 99), ("TLS", [])):
+            item = copy.deepcopy(self.observation)
+            item[key] = value
+            variants.append(item)
+        for item in variants:
+            with self.subTest(item=item), mock.patch.object(
+                self.machine, "process", return_value=[([json.dumps(item)], [])],
+            ), self.assertRaises((ValueError, TypeError)):
+                infrastructure_ansible._physical_observe(
+                    self.config, self.machine, sys.executable, infrastructure_ansible._PHYSICAL_ORIGIN,
+                )
+
+    def test_duplicate_probe_keys_and_failed_transport_reject(self):
+        for result in [(["{\"identity\":1,\"identity\":2}"], []),
+                       ([], ["timed out"]), (["x" * 196609], [])]:
+            with mock.patch.object(self.machine, "process", return_value=[result]), \
+                 self.assertRaises(ValueError):
+                infrastructure_ansible._physical_observe(
+                    self.config, self.machine, sys.executable, infrastructure_ansible._PHYSICAL_ORIGIN,
+                )
+
+    def test_typed_proof_recheck_has_no_new_head_or_native_effect(self):
+        import hashlib
+
+        observation = copy.deepcopy(self.observation)
+        after = copy.deepcopy(observation)
+        after["time"], after["monotonic"] = 102.0, 12.0
+        with (
+            mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="core"),
+            mock.patch.object(infrastructure_ansible, "_physical_observe",
+                              side_effect=[observation, after, after]) as observe,
+            mock.patch.object(infrastructure_ansible, "_physical_native",
+                              return_value=(hashlib.sha256(b"native stdout").hexdigest(),
+                                            "native stdout")) as native,
+        ):
+            proofs = infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+            self.assertIsInstance(proofs["local"], infrastructure_ansible.PhysicalPythonProof)
+            checked = infrastructure_ansible.admit_physical_python(
+                self.config, (self.machine,), proofs=proofs,
+            )
+        self.assertIs(checked["local"], proofs["local"])
+        self.assertEqual(native.call_count, 1)
+        self.assertFalse(observe.call_args_list[0].kwargs["identity_only"])
+        self.assertTrue(all(call.kwargs["identity_only"] for call in observe.call_args_list[1:]))
+
+    def test_expired_changed_and_incomplete_proofs_reject(self):
+        import hashlib
+
+        proof = infrastructure_ansible.PhysicalPythonProof(
+            (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
+            "core", json.dumps(self.observation), hashlib.sha256(b"native stdout").hexdigest(),
+            "native stdout",
+        )
+        for mutation in ("expiry", "clock", "boot", "trust"):
+            observed = copy.deepcopy(self.observation)
+            if mutation == "expiry":
+                observed["time"], observed["monotonic"] = 401.0, 311.0
+            elif mutation == "clock":
+                observed["time"] = 99.0
+            else:
+                observed["identity"][mutation] = "changed"
+            with (
+                self.subTest(mutation=mutation),
+                mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="core"),
+                mock.patch.object(infrastructure_ansible, "_physical_observe", return_value=observed),
+                self.assertRaisesRegex(ValueError, "changed or expired"),
+            ):
+                infrastructure_ansible.admit_physical_python(
+                    self.config, (self.machine,), proofs={"local": proof},
+                )
+        with mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="core"), \
+             self.assertRaisesRegex(ValueError, "coverage"):
+            infrastructure_ansible.admit_physical_python(self.config, (self.machine,), proofs={})
+
+    def test_remote_candidate_is_system_python(self):
+        worker = Machine("owner@worker.example", False)
+        self.assertEqual(infrastructure_ansible._physical_interpreter(worker), "/usr/bin/python3")
+
+    def test_remote_codec_uses_actual_target_version_range(self):
+        worker = Machine("owner@worker.example", False)
+        for version in ([3, 9, 1], [3, 10, 14], [3, 12, 3], [3, 14, 0],
+                        [3, 8, 10], [3, 15, 0]):
+            observed = copy.deepcopy(self.observation)
+            observed["identity"].update(user="owner", executable="/usr/bin/python3",
+                                         version=version)
+            with self.subTest(version=version), mock.patch.object(
+                worker, "process", return_value=[([json.dumps(observed)], [])],
+            ):
+                if version in ([3, 8, 10], [3, 15, 0]):
+                    with self.assertRaises(ValueError):
+                        infrastructure_ansible._physical_observe(
+                            self.config, worker, "/usr/bin/python3",
+                            infrastructure_ansible._PHYSICAL_ORIGIN,
+                        )
+                else:
+                    result = infrastructure_ansible._physical_observe(
+                        self.config, worker, "/usr/bin/python3",
+                        infrastructure_ansible._PHYSICAL_ORIGIN,
+                    )
+                    self.assertEqual(result["identity"]["version"], version)
+
+    def test_missing_local_candidate_and_unapproved_source_reject_before_probe(self):
+        with mock.patch.object(infrastructure_ansible.sys, "executable", "/missing/python"), \
+             self.assertRaises(ValueError):
+            infrastructure_ansible._physical_interpreter(self.machine)
+        with mock.patch("yaml.safe_load", return_value={"qemu_os_image_source_url": "http://bad"}), \
+             mock.patch.object(infrastructure_ansible, "_physical_observe") as observe, \
+             self.assertRaisesRegex(ValueError, "approved"):
+            infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+        observe.assert_not_called()
+
+    def test_direct_start_physical_failure_precedes_keys_and_staging(self):
+        with (
+            mock.patch.object(qemu_module, "validate_canonical_base_install"),
+            mock.patch.object(infrastructure_ansible, "admit_physical_python",
+                              side_effect=ValueError("physical TLS failed")),
+            mock.patch.object(infrastructure_module, "create_keypair") as keys,
+            mock.patch.object(infrastructure_ansible, "AnsibleRunner") as runner,
+            self.assertRaisesRegex(ValueError, "physical TLS failed"),
+        ):
+            qemu_module.start(self.config, (self.machine,))
+        keys.assert_not_called()
+        runner.assert_not_called()
+
+
 class QemuMachinePlaybookEnvTests(unittest.TestCase):
+    def test_physical_local_override_keeps_remote_system_interpreter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = {
+                "tmp_dir": directory, "username": "owner",
+                "domains": {"run": {"targets": ["infrastructure"]}},
+                "infrastructure": {"base_path": directory, "cloud_nodes": 0,
+                                   "edge_nodes": 0, "endpoint_nodes": 0},
+            }
+            local, remote = Machine("local", True), Machine("owner@worker.example", False)
+            local.base_names = remote.base_names = ["base_cloud_owner"]
+            infrastructure_ansible.create_inventory_machine(config, (local, remote))
+            inventory = pathlib.Path(directory, "inventory").read_text()
+            local_line = next(line for line in inventory.splitlines()
+                              if line.startswith("localhost "))
+            remote_line = next(line for line in inventory.splitlines()
+                               if "ansible_host=worker.example" in line)
+            self.assertIn("ansible_python_interpreter=" + shlex.quote(sys.executable), local_line)
+            self.assertNotIn(sys.executable, remote_line)
+            self.assertIn("ansible_python_interpreter=/usr/bin/python3\n", inventory)
+
     def test_physical_inventory_enforces_strict_host_keys(self):
         """Set the Ansible plugin switch and the strict OpenSSH policy for workers."""
         with tempfile.TemporaryDirectory() as directory:

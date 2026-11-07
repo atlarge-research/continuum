@@ -2363,6 +2363,9 @@ def start(
         )
         if not fresh_workspace or not config.get("ssh_pinned_host_keys"):
             raise ValueError("Canonical QEMU launch requires fresh, pinned SSH identities")
+    config["physical_python_proofs"] = ansible.admit_physical_python(
+        config, machines, proofs=config.get("physical_python_proofs"),
+    )
     logging.info("Set up QEMU")
     m.gather_ips(config, machines)
     m.gather_ssh(config, machines)

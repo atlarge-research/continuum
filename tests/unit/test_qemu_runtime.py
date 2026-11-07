@@ -63,6 +63,42 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def setUp(self):
+        physical = patch.object(runtime.ansible, 'admit_physical_python', return_value={})
+        physical.start()
+        self.addCleanup(physical.stop)
+
+    def test_physical_rejection_precedes_canonical_workspace(self):
+        launch = _phase_launch()
+        with (
+            patch.object(runtime, 'inspect', return_value=frozenset()),
+            patch.object(runtime, 'account_guard'),
+            patch.object(runtime.ansible, 'admit_physical_python',
+                         side_effect=ValueError('physical identity changed')),
+            patch.object(runtime, '_create_workspace') as workspace,
+            patch.object(runtime.qemu, 'start') as start,
+        ):
+            with self.assertRaisesRegex(ValueError, 'physical identity changed'):
+                with runtime.deploy(launch, base_installer=Mock(),
+                                    **_deployment_options(launch)):
+                    self.fail('physical failure reached deployment')
+        workspace.assert_not_called()
+        start.assert_not_called()
+
+    def test_common_only_preparation_always_admits_physical_python(self):
+        repository = Path(__file__).resolve().parents[2]
+        experiment = _experiment(Path('/private/allocation'))
+        proofs = {'local': Mock()}
+        with (
+            patch.object(runtime, 'admit_hosts', return_value=(HostCapacity('local', (1, 2, 3, 4)),)),
+            patch.object(runtime.ansible, 'admit_physical_python', return_value=proofs) as admit,
+        ):
+            launch = runtime.prepare(experiment, repo_root=repository)
+        admit.assert_called_once_with(launch.config, (launch.owner,))
+        self.assertIs(launch.config['physical_python_proofs'], proofs)
+        self.assertTrue(all(recipe.playbooks == (_COMMON,)
+                            for recipe in launch.config['qemu_base_recipes'].values()))
+
     def test_core_common_default_covers_actual_shared_generic_base(self):
         """Cold infrastructure uses its real shared slot and qualified core sources."""
         experiment = _experiment(Path('/private/allocation'))
@@ -1561,6 +1597,9 @@ class RetainedAdmissionTests(unittest.TestCase):
     """Use typed receipts with mocked host admission, libvirt and guest SSH."""
 
     def setUp(self):
+        physical = patch.object(runtime.ansible, 'admit_physical_python', return_value={})
+        physical.start()
+        self.addCleanup(physical.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()
