@@ -768,7 +768,7 @@ def _deployment_options(launch):
 
 
 class RetainedAdmissionTests(unittest.TestCase):
-    """Use real typed receipts and simulate only libvirt and guest SSH."""
+    """Use typed receipts with mocked host admission, libvirt and guest SSH."""
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -838,6 +838,8 @@ class RetainedAdmissionTests(unittest.TestCase):
         self.running = self.transient = tuple(domain.uuid for domain in self.domains)
         self.disk_drift = False
         self.ssh_error = None
+        # Host ancestry is environment-owned, including sandbox UID remapping.
+        self.enterContext(patch.object(runtime, "_inspect_workspace_root"))
         self.enterContext(patch.object(qemu, "_system_virsh", self.system_virsh))
         self.enterContext(patch.object(qemu, "verify_pinned_guest", self.check_ssh))
         self.enterContext(patch.object(runtime, "account_guard", self.guard))
