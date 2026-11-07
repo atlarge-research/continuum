@@ -111,18 +111,21 @@
   ansible.builtin.command: ./autogen.sh
   args:
     chdir: "{{ mahimahi_build_dir }}"
+  changed_when: true
   when: not mahimahi_installed.stat.exists
 
 - name: Run Mahimahi configure step
   ansible.builtin.command: ./configure
   args:
     chdir: "{{ mahimahi_build_dir }}"
+  changed_when: true
   when: not mahimahi_installed.stat.exists
 
 - name: Build Mahimahi
   ansible.builtin.command: make
   args:
     chdir: "{{ mahimahi_build_dir }}"
+  changed_when: true
   when: not mahimahi_installed.stat.exists
 
 - name: Install Mahimahi

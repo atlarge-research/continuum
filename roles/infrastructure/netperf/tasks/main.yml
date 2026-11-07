@@ -38,12 +38,14 @@
   ansible.builtin.command: ./configure --enable-spin
   args:
     chdir: "{{ netperf_build_dir }}"
+  changed_when: true
   when: not netperf_installed.stat.exists
 
 - name: Build Netperf
   ansible.builtin.command: make
   args:
     chdir: "{{ netperf_build_dir }}"
+  changed_when: true
   when: not netperf_installed.stat.exists
 
 - name: Install Netperf

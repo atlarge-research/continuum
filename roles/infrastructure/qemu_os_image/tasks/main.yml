@@ -71,6 +71,7 @@
     qemu-img resize
     {{ base_path }}/.continuum/images/{{ qemu_os_image_qcow2_name }}
     {{ qemu_os_image_resize_delta }}
+  changed_when: true
   when: not qemu_os_image_resize_marker.stat.exists
 
 - name: Persist resize marker
