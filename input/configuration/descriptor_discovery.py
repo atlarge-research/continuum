@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -99,6 +99,7 @@ class ModuleDescriptor:
     placement_tags: PlacementTags | None = field(default=None, compare=False, repr=False)
     plan_actions: PlanActions | None = field(default=None, compare=False, repr=False)
     plan_images: PlanImages | None = field(default=None, compare=False, repr=False)
+    _origin: Path | None = field(default=None, init=False, compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.kind, ModuleKind):
@@ -146,6 +147,8 @@ def _load_descriptor(path: Path, kind: ModuleKind) -> ModuleDescriptor:
     descriptor = getattr(module, "DESCRIPTOR", None)
     if not isinstance(descriptor, ModuleDescriptor) or descriptor.kind != kind:
         raise ValueError(f"{path}: expected a {kind.name.lower()} ModuleDescriptor")
+    descriptor = replace(descriptor)
+    object.__setattr__(descriptor, "_origin", path.absolute())
     return descriptor
 
 

@@ -1,6 +1,7 @@
 """Offline checks for the pinned first-slice image-classification procedure."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 import shutil
 import tempfile
@@ -11,6 +12,8 @@ from unittest import mock
 from modules.benchmarks import result_bundle
 from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
+from input.configuration.resolved_lock import prepare_lock
+from tests.unit import test_owned_plan as plan_fixture
 
 
 LEAF = "sha256:" + "a" * 64
@@ -56,6 +59,21 @@ class WorkloadEvidenceTests(unittest.TestCase):
         self.assertIs(runtime._capture, shared_execution.capture)
         self.assertIs(runtime.BenchmarkExecution, shared_execution.BenchmarkExecution)
         self.assertIs(runtime.BenchmarkFailure, shared_execution.BenchmarkFailure)
+
+    def test_pure_preflight_checks_owned_roles_before_deployment(self):
+        """A controller assignment cannot become a subscriber execution target."""
+        fixture = plan_fixture.OwnedPlanTests()
+        fixture.setUp()
+        prepared = prepare_lock(fixture._pinned_experiment())
+        self.assertIsNone(runtime.preflight(prepared))
+        phase = prepared.plan.phases[-1]
+        changed = replace(phase, images=tuple(
+            replace(image, target_vm_ids=(1,)) if image.role == "subscriber" else image
+            for image in phase.images
+        ))
+        plan = replace(prepared.plan, phases=(*prepared.plan.phases[:-1], changed))
+        with self.assertRaisesRegex(ValueError, "exact Kubernetes worker"):
+            runtime.preflight(replace(prepared, plan=plan))
 
     def test_actual_records_required_even_with_expected_summary(self):
         """Constant summaries cannot substitute for per-image sends, replies and processing."""

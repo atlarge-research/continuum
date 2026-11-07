@@ -29,6 +29,7 @@ from modules.benchmarks.execution import (
     docker_image_matches, owned_docker_container_matches,
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
+from modules.runtime_dispatch import BenchmarkRuntime
 from resource_manager.owned_plan import ModuleInvocation
 
 
@@ -49,7 +50,7 @@ class _Scope:
     images: dict
 
 
-def _scope(experiment, plan, deployment, staged, forwards):
+def _planned_scope(experiment, plan):
     benchmark = experiment.benchmark
     if (
         benchmark is None or benchmark.descriptor.name != "image_classification"
@@ -67,11 +68,6 @@ def _scope(experiment, plan, deployment, staged, forwards):
         raise ValueError("Expected one exact owned classification invocation")
 
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
-    guests = {guest.vm_id: guest for guest in deployment.bindings}
-    if len(guests) != len(deployment.bindings) or set(guests) != set(resources):
-        raise ValueError("Expected exact admitted benchmark guest identities")
-    if len({guest.ip for guest in guests.values()}) != len(guests):
-        raise ValueError("Expected unique admitted benchmark guest addresses")
     kubernetes, = (module for module in experiment.software
                    if module.descriptor.name == "kubernetes")
     controller_id, = (vm_id for vm_id in kubernetes.assigned_vm_ids
@@ -92,6 +88,50 @@ def _scope(experiment, plan, deployment, staged, forwards):
         or set(entry.action.vm_ids) != set(benchmark.assigned_vm_ids) | set(endpoint_ids)
     ):
         raise ValueError("Expected one exact Kubernetes worker and two endpoint participants")
+    pins = benchmark.config["image_pins"]
+    for role, declaration in declarations.items():
+        if (
+            declaration.owner != owner or declaration.platform != "linux/amd64"
+            or declaration.source_ref != pins[role]["source_ref"]
+            or declaration.expected_config_digest != pins[role]["config_digest"]
+        ):
+            raise ValueError(f"Classification {role} declaration differs from its resolved inputs")
+    providers = {module.id: module for module in experiment.software}
+    binding, = (
+        binding for binding in experiment.capability_bindings
+        if binding.consumer == entry.owner
+        and binding.capability == "capability.endpoint_runtime"
+    )
+    covered = {
+        vm_id for provider in binding.providers
+        if provider.kind == ModuleKind.SOFTWARE and provider.id in providers
+        and "capability.endpoint_runtime" in providers[provider.id].descriptor.provides
+        for vm_id in providers[provider.id].assigned_vm_ids
+    }
+    if not set(endpoint_ids) <= covered:
+        raise ValueError("Classification endpoint capability does not cover its planned participants")
+    options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
+    if options["applications_per_worker"] != 1:
+        raise ValueError("First classification slice requires one subscriber on the worker")
+    return owner, controller_id, worker_id, endpoint_ids, declarations, options
+
+
+def preflight(prepared):
+    """Check classification scope, capabilities and pins before any runtime effects."""
+    _planned_scope(prepared.experiment, prepared.plan)
+
+
+def _scope(experiment, plan, deployment, staged, forwards):
+    owner, controller_id, worker_id, endpoint_ids, declarations, options = _planned_scope(
+        experiment, plan,
+    )
+    resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
+    guests = {guest.vm_id: guest for guest in deployment.bindings}
+    if len(guests) != len(deployment.bindings) or set(guests) != set(resources):
+        raise ValueError("Expected exact admitted benchmark guest identities")
+    if len({guest.ip for guest in guests.values()}) != len(guests):
+        raise ValueError("Expected unique admitted benchmark guest addresses")
+    phase, = (phase for phase in plan.phases if phase.phase == "benchmark")
     forwarded = {guest.vm_id: guest for guest in forwards.guests}
     if any(forwarded.get(vm_id) != guests[vm_id] for vm_id in
            (controller_id, worker_id, *endpoint_ids)):
@@ -114,9 +154,6 @@ def _scope(experiment, plan, deployment, staged, forwards):
         ):
             raise ValueError(f"Unexpected staged {role} identity")
         images[role] = (declaration, image)
-    options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
-    if options["applications_per_worker"] != 1:
-        raise ValueError("First classification slice requires one subscriber on the worker")
     for vm_id in (controller_id, worker_id, *endpoint_ids):
         guest = guests[vm_id]
         if str(IPv4Address(guest.ip)) != guest.ip or not _NAME.fullmatch(_hostname(guest)):
@@ -786,3 +823,6 @@ def finalize_result(completion):
         expected_artifact_roles=_expected_roles(()),
         missing_detail="Classification evidence is missing", label="Classification",
     )
+
+
+RUNTIME = BenchmarkRuntime("image_classification", preflight, run_benchmark, finalize_result)

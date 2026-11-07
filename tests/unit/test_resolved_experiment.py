@@ -4,7 +4,9 @@ import dataclasses
 import hashlib
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import yaml
 
@@ -314,6 +316,30 @@ class ModuleDiscoveryTests(unittest.TestCase):
         for path in paths + [first]:
             path.unlink()
         self.assertEqual(len(descriptor_discovery.discover_modules(self.root)), 0)
+
+    def test_trusted_origin_is_stamped_on_a_fresh_noncomparing_copy(self):
+        """Configuration equality ignores provenance, but execution can require it."""
+        kind = descriptor_discovery.ModuleKind.BENCHMARK
+        path = self.add(kind, "sample", "sample")
+        registry = descriptor_discovery.discover_modules(self.root)
+        descriptor = registry[(kind, "sample")]
+        self.assertEqual(descriptor._origin, path.resolve())
+        injected = dataclasses.replace(descriptor)
+        self.assertIsNone(injected._origin)
+        self.assertEqual(injected, descriptor)
+        self.assertNotIn("_origin", repr(descriptor))
+
+    def test_origin_stamp_does_not_mutate_an_exported_descriptor_singleton(self):
+        """Two package loads cannot change another descriptor object's provenance."""
+        kind = descriptor_discovery.ModuleKind.BENCHMARK
+        original = descriptor_discovery.ModuleDescriptor(kind, "sample")
+        path = self.add(kind, "sample", "sample")
+        path.write_text("from origin_fixture import ORIGINAL as DESCRIPTOR\n", encoding="utf-8")
+        with mock.patch.dict("sys.modules", {"origin_fixture": SimpleNamespace(ORIGINAL=original)}):
+            loaded = descriptor_discovery.discover_modules(self.root)[(kind, "sample")]
+        self.assertIsNot(loaded, original)
+        self.assertIsNone(original._origin)
+        self.assertEqual(loaded._origin, path.resolve())
 
     def test_duplicate_registration(self):
         for folder in ("first", "second"):

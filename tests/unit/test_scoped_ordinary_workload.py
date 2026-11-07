@@ -17,6 +17,7 @@ from modules.benchmarks.ordinary_workload import runtime
 from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from resource_manager.owned_plan import build_plan
+from input.configuration.resolved_lock import prepare_lock
 from tests.unit import test_ordinary_workload as ordinary_fixture
 
 
@@ -176,6 +177,21 @@ class OrdinaryRuntimeTests(unittest.TestCase):
             self.assertEqual(measurements[name]["status"], "unavailable")
         self.assertEqual((moved / execution.artifacts["workload.stdout"]).read_bytes(),
                          b"literal stdout\x00\n")
+
+    def test_pure_preflight_validates_same_plan_before_guest_calls(self):
+        """Module admission rejects a changed owned target before guest runtime checks."""
+        prepared = prepare_lock(self.experiment)
+        self.assertIsNone(runtime.preflight(prepared))
+        self.assertEqual(self.calls, [])
+        phase = prepared.plan.phases[-1]
+        entry, = phase.actions
+        changed = replace(phase, actions=(replace(
+            entry, action=replace(entry.action, vm_ids=(4,)),
+        ),))
+        plan = replace(prepared.plan, phases=(*prepared.plan.phases[:-1], changed))
+        with self.assertRaisesRegex(ValueError, "assignment"):
+            runtime.preflight(replace(prepared, plan=plan))
+        self.assertEqual(self.calls, [])
 
     def test_image_volumes_reject_before_create(self):
         """Image-declared volumes must not allocate anonymous daemon storage."""

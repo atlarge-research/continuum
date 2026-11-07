@@ -28,6 +28,7 @@ from modules.benchmarks.execution import (
     publish_completion,
 )
 from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.runtime_dispatch import BenchmarkRuntime
 from resource_manager.owned_plan import ModuleInvocation
 
 if TYPE_CHECKING:
@@ -79,7 +80,7 @@ class _Scope:
     options: dict
 
 
-def _scope(experiment, plan, deployment, staged, forwards):
+def _planned_scope(experiment, plan):
     benchmark = experiment.benchmark
     if (benchmark is None or benchmark.descriptor.name != "ordinary_workload"
         or "benchmark" not in plan.targets or plan.targets != experiment.run.targets):
@@ -89,14 +90,8 @@ def _scope(experiment, plan, deployment, staged, forwards):
     vm_id, = benchmark.assigned_vm_ids
     resource, = (resource for resource in experiment.infrastructure.resources
                  if resource.vm_id == vm_id)
-    guests = {guest.vm_id: guest for guest in deployment.bindings}
-    if (len(guests) != len(deployment.bindings)
-        or set(guests) != {resource.vm_id for resource in experiment.infrastructure.resources}
-        or not all(isinstance(guest, GuestBinding) for guest in guests.values())):
-        raise ValueError("Expected exact admitted deployment guest bindings")
-    guest = guests[vm_id]
     if not all((
-        resource.tier == "endpoint", str(IPv4Address(guest.ip)) == guest.ip,
+        resource.tier == "endpoint",
         entry.owner.kind == ModuleKind.BENCHMARK, entry.owner.id == benchmark.id,
         entry.owner_type == "ordinary_workload", entry.action == ModuleInvocation((vm_id,)),
     )):
@@ -115,8 +110,6 @@ def _scope(experiment, plan, deployment, staged, forwards):
         for provider in binding.providers
     ):
         raise ValueError("Endpoint runtime capability does not cover the assigned guest")
-    if sum(forwarded == guest for forwarded in forwards.guests) != 1:
-        raise ValueError("Verified registry forwards do not cover the exact assigned guest")
     declaration, = phase.images
     owner = f"benchmark.stage:{benchmark.id}"
     pin = benchmark.config["image_pins"]["workload"]
@@ -127,6 +120,33 @@ def _scope(experiment, plan, deployment, staged, forwards):
         declaration.expected_config_digest == pin["config_digest"],
     )):
         raise ValueError("Ordinary workload image declaration differs from its resolved inputs")
+    options = {
+        "argv": list(benchmark.config["argv"]),
+        "timeout_seconds": benchmark.config["timeout_seconds"],
+        "image_pins": {"workload": dict(pin)},
+    }
+    return vm_id, declaration, options
+
+
+def preflight(prepared):
+    """Check this procedure's prepared plan before infrastructure or image effects."""
+    _planned_scope(prepared.experiment, prepared.plan)
+
+
+def _scope(experiment, plan, deployment, staged, forwards):
+    vm_id, declaration, options = _planned_scope(experiment, plan)
+    guests = {guest.vm_id: guest for guest in deployment.bindings}
+    if (len(guests) != len(deployment.bindings)
+        or set(guests) != {resource.vm_id for resource in experiment.infrastructure.resources}
+        or not all(isinstance(guest, GuestBinding) for guest in guests.values())):
+        raise ValueError("Expected exact admitted deployment guest bindings")
+    guest = guests[vm_id]
+    if str(IPv4Address(guest.ip)) != guest.ip:
+        raise ValueError("Invalid admitted ordinary workload guest address")
+    if sum(forwarded == guest for forwarded in forwards.guests) != 1:
+        raise ValueError("Verified registry forwards do not cover the exact assigned guest")
+    owner = declaration.owner
+    phase, = (phase for phase in plan.phases if phase.phase == "benchmark")
     image, = (image for image in staged if (owner, "workload") in image.bindings)
     refs = {image.local_name: image.immutable_ref for image in staged}
     ref = verified_image_ref(
@@ -136,11 +156,6 @@ def _scope(experiment, plan, deployment, staged, forwards):
         or image.identity.manifest_digest != declaration.source_digest
         or image.identity.config_digest != declaration.expected_config_digest):
         raise ValueError("Staged ordinary workload identity differs from the authenticated source")
-    options = {
-        "argv": list(benchmark.config["argv"]),
-        "timeout_seconds": benchmark.config["timeout_seconds"],
-        "image_pins": {"workload": dict(pin)},
-    }
     return _Scope(guest, declaration, image, tuple(options["argv"]),
                   options["timeout_seconds"], options)
 
@@ -464,3 +479,6 @@ def finalize_result(completion):
         completion, procedure_id="ordinary_workload", expected_artifact_roles=_ARTIFACTS,
         missing_detail="Ordinary workload evidence is missing", label="Ordinary workload",
     )
+
+
+RUNTIME = BenchmarkRuntime("ordinary_workload", preflight, run_benchmark, finalize_result)
