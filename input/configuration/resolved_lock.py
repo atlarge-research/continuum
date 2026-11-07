@@ -4,14 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
-import json
-import math
 import os
 from pathlib import Path
 import re
-import tempfile
 
 from resource_manager.owned_plan import ExecutionPlan, build_plan, plan_snapshot
 
@@ -20,14 +17,16 @@ from .descriptor_discovery import DescriptorRegistry
 from .resolve_experiment import resolve_documents
 from .resolved_experiment import ModuleSelection, ResolvedExperiment, SourceIdentity
 from .resume_contract import hash_resume_contract
+from .runtime_receipt import (
+    ReceiptDurabilityError as LockDurabilityError,
+    canonical_json as _canonical,
+    read_json_object,
+    write_private_receipt,
+)
 
 _KIND = "ContinuumExperimentLock"
 _VERSION = 2
 _SOURCE_ROLES = ("experiment", "environment", "software")
-
-
-class LockDurabilityError(OSError):
-    """The replacement is visible, but syncing its directory failed."""
 
 
 @dataclass(frozen=True)
@@ -37,45 +36,7 @@ class PreparedLock:
     plan: ExecutionPlan
     serialized: bytes
     resume_fingerprint: str
-
-
-def _canonical(value) -> bytes:
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-
-
-def _unique_keys(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
-        result[key] = value
-    return result
-
-
-def _reject_nonfinite(value):
-    raise ValueError(f"non-finite JSON number {value!r}")
-
-
-def _finite_float(value: str) -> float:
-    number = float(value)
-    if not math.isfinite(number):
-        _reject_nonfinite(value)
-    return number
-
-
-def _read_document(path: Path) -> dict:
-    try:
-        document = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_keys,
-            parse_constant=_reject_nonfinite,
-            parse_float=_finite_float,
-        )
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(f"{path}: invalid schema v{_VERSION} lock JSON: {exc}") from exc
-    if not isinstance(document, dict):
-        raise ValueError(f"{path}: lock document must be a JSON object")
-    return document
+    experiment: ResolvedExperiment = field(repr=False, compare=False)
 
 
 def _plain(value):
@@ -241,39 +202,13 @@ def prepare_lock(experiment: ResolvedExperiment) -> PreparedLock:
         "payload_sha256": hashlib.sha256(_canonical(payload)).hexdigest(),
         "payload": payload,
     }
-    return PreparedLock(plan, _canonical(document) + b"\n", fingerprint)
+    return PreparedLock(plan, _canonical(document) + b"\n", fingerprint, experiment)
 
 
-def write_lock(path: Path, experiment: ResolvedExperiment) -> PreparedLock:
+def write_lock(path: os.PathLike[str], experiment: ResolvedExperiment) -> PreparedLock:
     """Atomically publish a private lock and return the plan whose bytes were written."""
     prepared = prepare_lock(experiment)
-    path = Path(path)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
-        ) as filep:
-            temporary = Path(filep.name)
-            os.fchmod(filep.fileno(), 0o600)
-            filep.write(prepared.serialized)
-            filep.flush()
-            os.fsync(filep.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
-
-    try:
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
-    except OSError as exc:
-        raise LockDurabilityError(
-            f"{path}: lock replaced but directory sync failed: {exc}"
-        ) from exc
+    write_private_receipt(Path(path), prepared.serialized, "lock")
     return prepared
 
 
@@ -302,7 +237,7 @@ def load_lock(
 ) -> tuple[ResolvedExperiment, ExecutionPlan]:
     """Replay with installed descriptors and the original source context, entirely offline."""
     path = Path(path)
-    document = _read_document(path)
+    document = read_json_object(path, f"schema v{_VERSION} lock")
     if document.get("kind") != _KIND:
         raise ValueError(f"{path}: expected kind {_KIND}")
     version = document.get("schema_version")

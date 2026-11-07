@@ -1,0 +1,84 @@
+"""Strict JSON reading and private atomic publication for runtime receipts."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from pathlib import Path
+import tempfile
+
+
+class ReceiptDurabilityError(OSError):
+    """The replacement is visible, but syncing its directory failed."""
+
+
+def canonical_json(value) -> bytes:
+    """Serialize a JSON value deterministically and reject non-finite numbers."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+
+
+def _unique_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _reject_nonfinite(value):
+    raise ValueError(f"non-finite JSON number {value!r}")
+
+
+def _finite_float(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number):
+        _reject_nonfinite(value)
+    return number
+
+
+def read_json_object(path: Path, label: str) -> dict:
+    """Read one strict JSON object, with errors attributed to the receipt."""
+    try:
+        document = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_keys,
+            parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: invalid {label} JSON: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ValueError(f"{path}: {label} document must be a JSON object")
+    return document
+
+
+def write_private_receipt(path: Path, contents: bytes, label: str) -> None:
+    """Replace a receipt atomically and sync the containing directory."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+        ) as filep:
+            temporary = Path(filep.name)
+            os.fchmod(filep.fileno(), 0o600)
+            filep.write(contents)
+            filep.flush()
+            os.fsync(filep.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError as exc:
+        raise ReceiptDurabilityError(
+            f"{path}: {label} replaced but directory sync failed: {exc}"
+        ) from exc
