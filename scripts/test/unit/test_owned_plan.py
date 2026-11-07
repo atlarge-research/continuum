@@ -1,6 +1,7 @@
 """Offline verification of owned action planning."""
 
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -14,12 +15,34 @@ from input.configuration.descriptor_discovery import (
     discover_modules,
 )
 from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.image_requirements import ImageDeclaration
 from input.configuration.resolved_experiment import CapabilityBinding, ModuleIdentity
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
 
 
 _ROOT = Path(__file__).resolve().parents[3]
 _CASE = _ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
+
+
+def pilot_pin_fixture():
+    """Return synthetic immutable pins without retaining temporary public pilot inputs."""
+    def pin(repository, label):
+        digest = "sha256:" + hashlib.sha256(label.encode()).hexdigest()
+        return {"source_ref": f"{repository}@{digest}", "config_digest": digest}
+
+    kube_names = (
+        "kube-proxy", "kube-controller-manager", "kube-scheduler", "kube-apiserver",
+        "etcd", "coredns", "pause",
+    )
+    kube = {
+        name: pin("registry.k8s.io/" + ("coredns/coredns" if name == "coredns" else name), name)
+        for name in kube_names
+    }
+    benchmark = {
+        name: pin("docker.io/example/image-classification", name)
+        for name in ("publisher", "subscriber")
+    }
+    return kube, benchmark
 
 
 class OwnedPlanTests(unittest.TestCase):
@@ -50,6 +73,97 @@ class OwnedPlanTests(unittest.TestCase):
         )
         self.assertEqual(benchmark.actions[0].owner.id, "classify-images")
         self.assertEqual(benchmark.actions[0].action.vm_ids, (2, 3, 4))
+        self.assertTrue(all("images" not in phase for phase in plan_snapshot(plan)["phases"]))
+
+    def _pinned_experiment(self):
+        kube, vision = pilot_pin_fixture()
+        benchmark = self.experiment.benchmark
+        return replace(
+            self.experiment,
+            software=(replace(self.k8s, config={**self.k8s.config, "image_pins": kube}),
+                      self.endpoint),
+            benchmark=replace(benchmark, config={**benchmark.config, "image_pins": vision}),
+        )
+
+    def test_pilot_images_follow_exact_owned_roles_and_capability_targets(self):
+        """Lock every exact role, alias and VM ID in its approved phase."""
+        plan = build_plan(self._pinned_experiment())
+        images = [phase.get("images", []) for phase in plan_snapshot(plan)["phases"]]
+        self.assertEqual(images[0], [])
+        expected_kube = {
+            "kube-apiserver": ("kube-apiserver:v1.27.0", [1]),
+            "kube-controller-manager": ("kube-controller-manager:v1.27.0", [1]),
+            "kube-scheduler": ("kube-scheduler:v1.27.0", [1]),
+            "etcd": ("etcd:3.5.7-0", [1]),
+            "coredns": ("coredns:v1.10.1", [1, 2]),
+            "kube-proxy": ("kube-proxy:v1.27.0", [1, 2]),
+            "pause": ("pause:3.9", [1, 2]),
+        }
+        self.assertEqual(
+            {image["role"]: (image["local_name"], image["target_vm_ids"])
+             for image in images[1]}, expected_kube,
+        )
+        self.assertEqual({image["owner"] for image in images[1]}, {"software.module:k8s-main"})
+        self.assertEqual(
+            [(image["owner"], image["role"], image["target_vm_ids"]) for image in images[2]],
+            [("benchmark.stage:classify-images", "publisher", [3, 4]),
+             ("benchmark.stage:classify-images", "subscriber", [2])],
+        )
+        for image in images[1] + images[2]:
+            self.assertEqual(image["platform"], "linux/amd64")
+            self.assertTrue(image["expected_config_digest"].startswith("sha256:"))
+        self.assertEqual(len(plan.image_declarations), 9)
+
+    def test_image_callback_cannot_change_owner_or_widen_action_scope(self):
+        """Validate module-emitted identity and VM IDs independently of callback input."""
+        for owner, targets, diagnostic in (
+            ("software.module:unrelated", (1,), "image owner"),
+            ("software.module:k8s-main", (3,), "image targets outside"),
+        ):
+            with self.subTest(owner=owner, targets=targets):
+                def image_callback(
+                    _selection, _owner, _resources, _actions,
+                    emitted_owner=owner, emitted_targets=targets,
+                ):
+                    return (ImageDeclaration(
+                        emitted_owner, "fixture", "example/image:tag", "fixture", emitted_targets,
+                    ),)
+
+                descriptor = replace(self.k8s.descriptor, plan_images=image_callback)
+                experiment = replace(self.experiment, software=(
+                    replace(self.k8s, descriptor=descriptor), self.endpoint,
+                ))
+                with self.assertRaisesRegex(ValueError, diagnostic):
+                    build_plan(experiment)
+
+    def test_cross_phase_alias_collision_fails_before_staging(self):
+        """Require one identity for each local alias across the complete plan."""
+        experiment = self._pinned_experiment()
+        benchmark = experiment.benchmark
+        pin = benchmark.config["image_pins"]["publisher"]
+
+        def images(_selection, owner, _resources, _actions):
+            return (ImageDeclaration(owner, "publisher", pin["source_ref"], "pause:3.9",
+                                     (3,), "linux/amd64", pin["config_digest"]),)
+
+        descriptor = replace(benchmark.descriptor, plan_images=images)
+        with self.assertRaisesRegex(ValueError, "Conflicting image alias"):
+            build_plan(replace(experiment, benchmark=replace(benchmark, descriptor=descriptor)))
+
+    def test_generic_pinned_image_can_derive_config_identity_during_preflight(self):
+        """Keep config digest constraints optional at the generic planning boundary."""
+        def images(_selection, owner, _resources, _actions):
+            return (ImageDeclaration(
+                owner, "fixture", "library/busybox@sha256:" + "a" * 64,
+                "fixture", (1,), "linux/amd64",
+            ),)
+
+        descriptor = replace(self.k8s.descriptor, plan_images=images)
+        experiment = replace(self.experiment, software=(
+            replace(self.k8s, descriptor=descriptor), self.endpoint,
+        ))
+        image = build_plan(experiment).phases[1].images[0]
+        self.assertIsNone(image.expected_config_digest)
 
     def test_software_intent_survives_infrastructure_only_preparation(self):
         run = replace(self.experiment.run, targets=("infrastructure",), prepare_for_resume=True)

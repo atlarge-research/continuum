@@ -12,10 +12,12 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Literal, Mapping, Tuple
 
 from . import validation_utils, yaml_io
+from .image_requirements import _validate_image_name, is_valid_sha256_digest
 
 if TYPE_CHECKING:
-    from resource_manager.owned_plan import Action
+    from resource_manager.owned_plan import Action, OwnedAction
 
+    from .image_requirements import ImageDeclaration
     from .resolved_experiment import ModuleSelection, ProviderSelection, Resource
 
 
@@ -49,6 +51,34 @@ PlacementTags = Callable[
 PlanActions = Callable[
     ["ModuleSelection | ProviderSelection", Tuple["Resource", ...]], Tuple["Action", ...]
 ]
+PlanImages = Callable[
+    ["ModuleSelection", str, Tuple["Resource", ...], Tuple["OwnedAction", ...]],
+    Tuple["ImageDeclaration", ...],
+]
+
+
+def resolve_image_pins(value, path: Path, key: str, roles: set[str]) -> dict:
+    """Validate an explicit, complete set of immutable role pins from module options."""
+    if not isinstance(value, dict) or set(value) != roles:
+        expected = ", ".join(sorted(roles))
+        validation_utils.fail(path, key, f"expected exactly these roles: {expected}")
+    result = {}
+    for role in sorted(roles):
+        pin = value[role]
+        role_key = f"{key}.{role}"
+        if not isinstance(pin, dict) or set(pin) != {"source_ref", "config_digest"}:
+            validation_utils.fail(path, role_key, "expected source_ref and config_digest")
+        source = pin["source_ref"]
+        try:
+            digest = _validate_image_name(source, local=False)
+        except ValueError as exc:
+            raise ValueError(f"{path}: {role_key}.source_ref: {exc}") from exc
+        if digest is None:
+            validation_utils.fail(path, f"{role_key}.source_ref", "expected a SHA-256 source pin")
+        if not is_valid_sha256_digest(pin["config_digest"]):
+            validation_utils.fail(path, f"{role_key}.config_digest", "expected a SHA-256 digest")
+        result[role] = {"source_ref": source, "config_digest": pin["config_digest"]}
+    return result
 
 
 def _no_options(options: dict, path: Path, key: str) -> dict:
@@ -68,6 +98,7 @@ class ModuleDescriptor:
     resolve_options: OptionResolver = field(default=_no_options, compare=False, repr=False)
     placement_tags: PlacementTags | None = field(default=None, compare=False, repr=False)
     plan_actions: PlanActions | None = field(default=None, compare=False, repr=False)
+    plan_images: PlanImages | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.kind, ModuleKind):
@@ -81,10 +112,12 @@ class ModuleDescriptor:
                 )
         elif self.software_role is not None or self.placement_tags is not None:
             raise ValueError(f"invalid software-only settings for module {self.name!r}")
+        if self.kind == ModuleKind.INFRASTRUCTURE and self.plan_images is not None:
+            raise ValueError(f"infrastructure module {self.name!r} cannot declare workload images")
         capabilities = {requirement.capability for requirement in self.requires}
         if len(capabilities) != len(self.requires):
             raise ValueError(f"duplicate requirement capability for module {self.name!r}")
-        optional_callbacks = (self.placement_tags, self.plan_actions)
+        optional_callbacks = (self.placement_tags, self.plan_actions, self.plan_images)
         if not callable(self.resolve_options) or any(
             callback is not None and not callable(callback) for callback in optional_callbacks
         ):

@@ -5,23 +5,61 @@ from input.configuration.descriptor_discovery import (
     CapabilityRequirement,
     ModuleDescriptor,
     ModuleKind,
+    resolve_image_pins,
 )
+from input.configuration.image_requirements import ImageDeclaration
 from resource_manager.owned_plan import ModuleInvocation
 
 _ENDPOINT_CAPABILITY = "capability.endpoint_runtime"
+_IMAGE_ALIASES = {
+    "publisher": "image-classification-publisher",
+    "subscriber": "image-classification-subscriber",
+}
 
 
 def _resolve_options(options, path, key):
+    resolved = {name: value for name, value in options.items() if name != "image_pins"}
     benchmark_stage_contract.validate_stage_config_contract(
-        "image_classification", options, path, key.removesuffix(".config")
+        "image_classification", resolved, path, key.removesuffix(".config")
     )
-    return options
+    if "image_pins" in options:
+        resolved["image_pins"] = resolve_image_pins(
+            options["image_pins"], path, f"{key}.image_pins", set(_IMAGE_ALIASES),
+        )
+    return resolved
 
 
 def _plan_actions(selection, resources):
     targets = set(selection.assigned_vm_ids)
     targets.update(vm.vm_id for vm in resources if vm.tier == "endpoint")
     return (ModuleInvocation(tuple(sorted(targets)), _ENDPOINT_CAPABILITY),)
+
+
+def _plan_images(selection, owner, resources, actions):
+    pins = selection.config.get("image_pins")
+    if pins is None:
+        return ()
+    invocation = actions[0].action
+    if invocation.participant_capability != _ENDPOINT_CAPABILITY:
+        raise ValueError(f"{owner}: pinned publisher requires bound endpoint participants")
+    assigned = set(selection.assigned_vm_ids)
+    workers = tuple(
+        vm.vm_id for vm in resources if vm.vm_id in assigned and vm.tags.get("role") == "worker"
+    )
+    endpoints = tuple(
+        vm.vm_id for vm in resources if vm.vm_id not in assigned and vm.tier == "endpoint"
+    )
+    if not workers or set(workers) != assigned or not endpoints:
+        raise ValueError(
+            f"{owner}: pinned images require assigned workers and endpoint participants"
+        )
+    return tuple(
+        ImageDeclaration(
+            owner, role, pins[role]["source_ref"], _IMAGE_ALIASES[role], targets,
+            "linux/amd64", pins[role]["config_digest"],
+        )
+        for role, targets in (("publisher", endpoints), ("subscriber", workers))
+    )
 
 
 DESCRIPTOR = ModuleDescriptor(
@@ -34,4 +72,5 @@ DESCRIPTOR = ModuleDescriptor(
     ),
     resolve_options=_resolve_options,
     plan_actions=_plan_actions,
+    plan_images=_plan_images,
 )

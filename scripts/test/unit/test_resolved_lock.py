@@ -19,6 +19,7 @@ from input.configuration.resolved_lock import (
     write_lock,
 )
 from resource_manager.owned_plan import plan_snapshot
+from scripts.test.unit.test_owned_plan import pilot_pin_fixture
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -97,6 +98,60 @@ class ResolvedLockTests(unittest.TestCase):
         self.lock_path.write_text('{"kind":"ContinuumExperimentLock","schema_version":1}')
         with self.assertRaisesRegex(ValueError, "schema_version"):
             load_lock(self.lock_path)
+
+    def _configure_pins(self):
+        kube, vision = pilot_pin_fixture()
+        self.software["software"]["modules"][0]["config"]["image_pins"] = kube
+        self.source["benchmark"]["config"]["image_pins"] = vision
+        self.source["benchmark"]["assign_to"]["match"]["role"] = "worker"
+        return kube, vision
+
+    def test_pinned_lock_replays_and_software_pins_control_resume_compatibility(self):
+        """Only installed software image intent contributes to the resume fingerprint."""
+        kube, vision = self._configure_pins()
+        original = write_lock(self.lock_path, self.resolve())
+        _, replayed = load_lock(self.lock_path)
+        self.assertEqual(replayed.image_declarations, original.plan.image_declarations)
+        document = json.loads(self.lock_path.read_bytes())
+        document["payload"]["plan"]["phases"][2]["images"][0]["target_vm_ids"] = [1]
+        self.rewrite_with_checksum(document)
+        with self.assertRaisesRegex(ValueError, "recomputed"):
+            load_lock(self.lock_path)
+
+        vision["publisher"]["config_digest"] = "sha256:" + "f" * 64
+        benchmark_changed = prepare_lock(self.resolve())
+        self.assertNotEqual(benchmark_changed.serialized, original.serialized)
+        self.assertEqual(benchmark_changed.resume_fingerprint, original.resume_fingerprint)
+
+        kube["etcd"]["config_digest"] = "sha256:" + "e" * 64
+        self.assertNotEqual(prepare_lock(self.resolve()).resume_fingerprint,
+                            original.resume_fingerprint)
+
+    def test_incomplete_unpinned_or_unofficial_module_pins_fail_resolution(self):
+        """Reject partial roles, mutable sources and instrumented Kubernetes repositories."""
+        kube, vision = self._configure_pins()
+        subscriber = vision.pop("subscriber")
+        with self.assertRaisesRegex(ValueError, "image_pins"):
+            self.resolve()
+        vision["subscriber"] = subscriber
+        original = subscriber["source_ref"]
+        subscriber["source_ref"] = "docker.io/example/image-classification:tag"
+        with self.assertRaisesRegex(ValueError, "image_pins"):
+            self.resolve()
+        subscriber["source_ref"] = original
+        subscriber["source_ref"] = original.replace("docker.io", "fake.localhost")
+        with self.assertRaisesRegex(ValueError, "image_pins.*loopback"):
+            self.resolve()
+        subscriber["source_ref"] = original
+        config_digest = subscriber.pop("config_digest")
+        with self.assertRaisesRegex(ValueError, "image_pins.*config_digest"):
+            self.resolve()
+        subscriber["config_digest"] = config_digest
+        kube["etcd"]["source_ref"] = kube["etcd"]["source_ref"].replace(
+            "registry.k8s.io/etcd", "docker.io/example/etcd",
+        )
+        with self.assertRaisesRegex(ValueError, "registry.k8s.io/etcd"):
+            self.resolve()
 
     def test_roundtrip_preserves_exponents_and_non_bmp_unicode(self):
         overrides = self.source["infrastructure"]["network"]["overrides"]

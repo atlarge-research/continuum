@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import PurePosixPath
 from typing import Union
 
 from input.configuration import selector_scope, validation_utils
 from input.configuration.descriptor_discovery import ModuleKind
+from input.configuration.image_requirements import ImageDeclaration, validate_image_declarations
 from input.configuration.resolved_experiment import (
     CapabilityBinding,
     ModuleIdentity,
@@ -56,6 +57,7 @@ class PhasePlan:
 
     phase: Phase
     actions: tuple[OwnedAction, ...]
+    images: tuple[ImageDeclaration, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,11 @@ class ExecutionPlan:
 
     targets: tuple[Phase, ...]
     phases: tuple[PhasePlan, ...]
+
+    @property
+    def image_declarations(self) -> tuple[ImageDeclaration, ...]:
+        """Return the validated obligations across the full phase intent."""
+        return tuple(image for phase in self.phases for image in phase.images)
 
 
 def _identity(module: ModuleSelection) -> ModuleIdentity:
@@ -205,6 +212,29 @@ def _actions(
     return tuple(actions)
 
 
+def _owned_images(selection, resources, actions):
+    callback = selection.descriptor.plan_images
+    if callback is None:
+        return ()
+    namespace = "software.module" if selection.descriptor.kind == ModuleKind.SOFTWARE else (
+        "benchmark.stage"
+    )
+    owner = f"{namespace}:{selection.id}"
+    targets = {vm_id for entry in actions for vm_id in entry.action.vm_ids}
+    scoped_resources = tuple(vm for vm in resources if vm.vm_id in targets)
+    declarations = callback(selection, owner, scoped_resources, actions)
+    if not isinstance(declarations, tuple):
+        raise ValueError(f"{owner}: image hook must return a tuple")
+    for declaration in declarations:
+        if not isinstance(declaration, ImageDeclaration) or declaration.owner != owner:
+            raise ValueError(f"{owner}: invalid image owner or declaration")
+        if outside := set(declaration.target_vm_ids) - targets:
+            raise ValueError(f"{owner}: image targets outside action scope: {sorted(outside)}")
+        if declaration.source_digest is None:
+            raise ValueError(f"{owner}: image declaration requires a pinned source")
+    return declarations
+
+
 def build_plan(experiment: ResolvedExperiment) -> ExecutionPlan:
     """Derive owned actions from the immutable experiment without touching live guests."""
     resources = experiment.infrastructure.resources
@@ -221,21 +251,32 @@ def build_plan(experiment: ResolvedExperiment) -> ExecutionPlan:
     infrastructure = _actions(
         experiment.provider, "infrastructure", resources, selections, bindings
     )
-    software = tuple(
-        action
-        for module in _software_order(experiment.software, experiment.capability_bindings)
-        for action in _actions(module, "software", resources, selections, bindings)
-    )
+    software = []
+    software_images = []
+    for module in _software_order(experiment.software, experiment.capability_bindings):
+        actions = _actions(module, "software", resources, selections, bindings)
+        software.extend(actions)
+        software_images.extend(_owned_images(module, resources, actions))
     benchmark = (
         _actions(experiment.benchmark, "benchmark", resources, selections, bindings)
         if experiment.benchmark is not None else ()
     )
+    benchmark_images = (
+        _owned_images(experiment.benchmark, resources, benchmark)
+        if experiment.benchmark is not None else ()
+    )
+    # Check collisions across phases, then preserve each phase's deterministic owner order.
+    images = validate_image_declarations((*software_images, *benchmark_images))
     return ExecutionPlan(
         experiment.run.targets,
         (
             PhasePlan("infrastructure", infrastructure),
-            PhasePlan("software", software),
-            PhasePlan("benchmark", benchmark),
+            PhasePlan("software", tuple(software), tuple(
+                image for image in images if image.owner.startswith("software.module:")
+            )),
+            PhasePlan("benchmark", benchmark, tuple(
+                image for image in images if image.owner.startswith("benchmark.stage:")
+            )),
         ),
     )
 
@@ -269,10 +310,13 @@ def _action_snapshot(entry: OwnedAction) -> dict:
 
 def plan_snapshot(plan: ExecutionPlan) -> dict:
     """Serialize the execution contract using deterministic JSON-shaped values."""
-    return {
-        "targets": list(plan.targets),
-        "phases": [
-            {"phase": phase.phase, "actions": [_action_snapshot(entry) for entry in phase.actions]}
-            for phase in plan.phases
-        ],
-    }
+    phases = []
+    for phase in plan.phases:
+        snapshot = {
+            "phase": phase.phase,
+            "actions": [_action_snapshot(entry) for entry in phase.actions],
+        }
+        if phase.images:
+            snapshot["images"] = [_plain(asdict(image)) for image in phase.images]
+        phases.append(snapshot)
+    return {"targets": list(plan.targets), "phases": phases}

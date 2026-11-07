@@ -17,6 +17,7 @@ from typing import Iterable, Mapping
 from input.configuration.image_requirements import (
     ImageDeclaration,
     _is_registry_authority,
+    external_tls_authority,
     validate_image_declarations,
 )
 
@@ -116,15 +117,6 @@ def _capture(argv, env, timeout, limit):
     return bytes(output)
 
 
-def _public_authority(source):
-    first, slash, _ = source.partition("/")
-    if not slash or not _is_registry_authority(first):
-        return "docker.io"
-    if first.split(":", 1)[0] in {"127.0.0.1", "localhost"}:
-        raise ValueError("Pinned image origin must use an external TLS registry")
-    return first
-
-
 def _local_read(registry, path, *, head=False):
     argv = [
         "/usr/bin/curl", "--disable", "--silent", "--show-error", "--noproxy", "*",
@@ -193,21 +185,21 @@ class RegctlTransport:
     def source_manifest(self, source):
         """Read raw manifest bytes from the TLS-verified source."""
         return self._run([
-            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "manifest", "get", "--format", "raw-body", source,
         ])
 
     def source_config(self, source, digest):
         """Read an exact source config blob by digest."""
         return self._run([
-            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "blob", "get", "--format", "raw-body", source.partition("@")[0], digest,
         ])
 
     def copy(self, source, registry, alias):
         """Copy a pinned leaf and repair missing blobs without an insecure source fallback."""
         self._run([
-            "--host", f"reg={_public_authority(source)},tls=enabled",
+            "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "--host", f"reg={registry.loopback},tls=disabled",
             "image", "copy", "--force-recursive", source, f"{registry.loopback}/{alias}",
         ], timeout=_COPY_TIMEOUT, limit=65536)

@@ -243,6 +243,14 @@ class BoundedCommandTests(unittest.TestCase):
                 self.assertFalse(invoked[0].exists())
             capture.assert_called_once()
 
+    def test_regctl_rejects_loopback_alias_before_running_any_command(self):
+        """The transport independently applies the typed external authority policy."""
+        transport = registry.RegctlTransport(Path("/unused/pinned-regctl"))
+        with mock.patch.object(transport, "_run") as run:
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                transport.source_manifest(SOURCE.replace("docker.io", "127.0.0.2"))
+            run.assert_not_called()
+
     def test_owned_registry_reads_distinguish_missing_and_failed(self):
         """Loopback read classifies 404 as missing and rejects a failed HTTP status."""
         binding = _binding()

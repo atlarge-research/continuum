@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from ipaddress import AddressValueError, IPv4Address
 from typing import Callable, Iterable, Mapping
 
 from . import config_access, module_registry
@@ -134,6 +135,7 @@ _TRANSLATION_PLATFORM_MANIFESTS = {
 _SHA256_DIGEST_PATTERN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _REPOSITORY_COMPONENT = re.compile(r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*")
 _AUTHORITY_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_NUMERIC_HOST_PART = re.compile(r"(?:[0-9]+|0x[0-9a-f]+)")
 _TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
 _OWNER_OR_ROLE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]*")
 _PINNED_PLATFORMS = frozenset({"linux/amd64", "linux/arm64", "linux/arm64/v8"})
@@ -188,6 +190,21 @@ def _is_registry_authority(value: str) -> bool:
     )
 
 
+def _require_external_authority(authority: str) -> None:
+    host = authority.partition(":")[0]
+    if host == "localhost" or host.endswith(".localhost"):
+        raise ValueError("Pinned image source cannot use a loopback registry authority")
+    if all(_NUMERIC_HOST_PART.fullmatch(part) for part in host.split(".")):
+        try:
+            address = IPv4Address(host)
+        except AddressValueError as exc:
+            raise ValueError("Pinned image source requires a canonical numeric authority") from exc
+        if str(address) != host:
+            raise ValueError("Pinned image source requires a canonical numeric authority")
+        if address.is_loopback or address.is_unspecified:
+            raise ValueError("Pinned image source cannot use a loopback or unspecified authority")
+
+
 def _validate_image_name(value: str, *, local: bool) -> str | None:
     """Check the supported repository/tag grammar and return the digest, if present."""
     if not isinstance(value, str) or not value:
@@ -206,6 +223,8 @@ def _validate_image_name(value: str, *, local: bool) -> str | None:
     if len(repository) > 1 and _has_registry_marker(first):
         if local or not _is_registry_authority(first):
             raise ValueError(f"Invalid image registry authority: {value!r}")
+        if digest_separator:
+            _require_external_authority(first)
         repository = repository[1:]
     if (
         len("/".join(repository)) > 255
@@ -213,6 +232,14 @@ def _validate_image_name(value: str, *, local: bool) -> str | None:
     ):
         raise ValueError(f"Invalid image repository: {value!r}")
     return digest if digest_separator else None
+
+
+def external_tls_authority(source_ref: str) -> str:
+    """Return the TLS registry authority for a validated immutable source reference."""
+    if _validate_image_name(source_ref, local=False) is None:
+        raise ValueError("External TLS image source requires a pinned digest")
+    first, separator, _ = source_ref.partition("/")
+    return first if separator and _has_registry_marker(first) else "docker.io"
 
 
 @dataclass(frozen=True)

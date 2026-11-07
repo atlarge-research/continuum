@@ -1,9 +1,26 @@
 """Kubernetes configuration and placement descriptor."""
 
 from input.configuration import validation_utils
-from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
+from input.configuration.descriptor_discovery import (
+    ModuleDescriptor,
+    ModuleKind,
+    resolve_image_pins,
+)
+from input.configuration.image_requirements import ImageDeclaration
 from resource_manager import orchestrator_options
 from resource_manager.owned_plan import PlaybookAction
+
+
+# Slot, stock repository path, kubeadm alias tag override, controller-only.
+_IMAGE_SLOTS = (
+    ("kube-apiserver", "kube-apiserver", None, True),
+    ("kube-controller-manager", "kube-controller-manager", None, True),
+    ("kube-scheduler", "kube-scheduler", None, True),
+    ("etcd", "etcd", "3.5.7-0", True),
+    ("kube-proxy", "kube-proxy", None, False),
+    ("coredns", "coredns/coredns", "v1.10.1", False),
+    ("pause", "pause", "3.9", False),
+)
 
 
 def _resolve_options(options, path, key):
@@ -11,13 +28,27 @@ def _resolve_options(options, path, key):
         orchestrator_options.kubernetes_common_options(orchestrator_options.KUBE_VERSIONS_CURRENT)
         + orchestrator_options.kube_deployment_options()
     )
-    validation_utils.fail_unknown_keys(path, key, options, {setting[0] for setting in settings})
+    allowed = {setting[0] for setting in settings} | {"image_pins"}
+    validation_utils.fail_unknown_keys(path, key, options, allowed)
     resolved = {}
     for name, value_type, validate, _required, default in settings:
         value = options.get(name, default)
         if not isinstance(value, value_type) or not validate(value):
             validation_utils.fail(path, f"{key}.{name}", f"invalid Kubernetes option {value!r}")
         resolved[name] = value
+    if "image_pins" in options:
+        pins = resolve_image_pins(
+            options["image_pins"], path, f"{key}.image_pins",
+            {slot[0] for slot in _IMAGE_SLOTS},
+        )
+        for role, repository, _tag, _controller_only in _IMAGE_SLOTS:
+            expected_repository = f"registry.k8s.io/{repository}"
+            if pins[role]["source_ref"].partition("@")[0] != expected_repository:
+                validation_utils.fail(
+                    path, f"{key}.image_pins.{role}.source_ref",
+                    f"expected stock Kubernetes repository {expected_repository}",
+                )
+        resolved["image_pins"] = pins
     return resolved
 
 
@@ -39,6 +70,25 @@ def _plan_actions(selection, _resources):
     )
 
 
+def _plan_images(selection, owner, resources, _actions):
+    pins = selection.config.get("image_pins")
+    if pins is None:
+        return ()
+    controllers = tuple(vm.vm_id for vm in resources if vm.tags.get("role") == "controller")
+    if not controllers:
+        raise ValueError(f"{owner}: pinned Kubernetes images require a planned controller")
+    nodes = tuple(vm.vm_id for vm in resources)
+    version = selection.config["kube_version"]
+    return tuple(
+        ImageDeclaration(
+            owner, role, pins[role]["source_ref"], f"{role}:{tag or version}",
+            controllers if controller_only else nodes, "linux/amd64",
+            pins[role]["config_digest"],
+        )
+        for role, _repository, tag, controller_only in _IMAGE_SLOTS
+    )
+
+
 DESCRIPTOR = ModuleDescriptor(
     ModuleKind.SOFTWARE,
     "kubernetes",
@@ -47,4 +97,5 @@ DESCRIPTOR = ModuleDescriptor(
     resolve_options=_resolve_options,
     placement_tags=_placement_tags,
     plan_actions=_plan_actions,
+    plan_images=_plan_images,
 )

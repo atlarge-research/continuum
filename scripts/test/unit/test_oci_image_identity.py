@@ -136,6 +136,28 @@ class ImageDeclarationTests(unittest.TestCase):
             **overrides,
         })
 
+    def test_pinned_source_rejects_loopback_and_ambiguous_numeric_authorities(self):
+        """Registry authorities must not route an external source through loopback."""
+        for host in (
+            "localhost", "foo.localhost", "localhost:5000", "127.0.0.2", "127.1", "0.0.0.0",
+            "0177.0.0.1", "0x7f.0.0.1", "2130706433:5000", "0x7f000001:5000",
+        ):
+            with self.subTest(host=host), self.assertRaises(ValueError):
+                self.declaration(source_ref=f"{host}/project/proof@{DIGEST}")
+
+    def test_pinned_source_resolves_explicit_and_implicit_registry_authorities(self):
+        """Preserve Docker Hub shorthand and accept canonical external authorities."""
+        for source, authority in (
+            ("busybox", "docker.io"), ("owner/proof", "docker.io"),
+            ("docker.io/library/busybox", "docker.io"),
+            ("registry.example:5000/project/proof", "registry.example:5000"),
+            ("192.0.2.1:5000/project/proof", "192.0.2.1:5000"),
+        ):
+            with self.subTest(source=source):
+                ref = f"{source}@{DIGEST}"
+                self.assertEqual(requirements.external_tls_authority(ref), authority)
+                self.assertEqual(self.declaration(source_ref=ref).source_ref, ref)
+
     def test_validates_explicit_refs_and_local_aliases(self):
         """Reject ambiguous, malformed and out-of-scope reference syntax."""
         for source in ("https://" + SOURCE, SOURCE[:-1], SOURCE.replace("@", ":tag@"),
