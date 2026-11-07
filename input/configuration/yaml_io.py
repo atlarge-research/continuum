@@ -3,9 +3,59 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from pathlib import Path
 
 import yaml
+
+
+class _StrictLoader(yaml.SafeLoader):
+    """Safe YAML loading with unambiguous string-keyed mappings."""
+
+    def construct_mapping(self, node, deep=False):
+        if not isinstance(node, yaml.MappingNode):
+            raise ValueError("expected a mapping node")
+        mapping = {}
+        for key_node, value_node in node.value:
+            key = self.construct_object(key_node, deep=deep)
+            if not isinstance(key, str):
+                raise ValueError("mapping keys must be strings")
+            if key in mapping:
+                raise ValueError(f"duplicate mapping key {key!r}")
+            mapping[key] = self.construct_object(value_node, deep=deep)
+        return mapping
+
+
+def _validate_source_values(value, active: set, visited: set) -> None:
+    if isinstance(value, (dict, list)):
+        identity = id(value)
+        if identity in active:
+            raise ValueError("recursive YAML alias")
+        if identity in visited:
+            return
+        active.add(identity)
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            _validate_source_values(child, active, visited)
+        active.remove(identity)
+        visited.add(identity)
+    elif isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("numeric values must be finite")
+    elif value is not None and type(value) not in (str, int, float, bool):
+        raise ValueError(f"unsupported YAML value of type {type(value).__name__}")
+
+
+def load_yaml_source(path: Path) -> tuple[dict, str]:
+    """Return a strict YAML mapping and the digest of the bytes that were parsed."""
+    contents = path.read_bytes()
+    try:
+        data = yaml.load(contents, Loader=_StrictLoader)
+        if not isinstance(data, dict):
+            raise ValueError("expected a top-level mapping")
+        _validate_source_values(data, set(), set())
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{path}: invalid YAML: {exc}") from exc
+    return data, hashlib.sha256(contents).hexdigest()
 
 
 def repo_root() -> Path:

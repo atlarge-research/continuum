@@ -1,0 +1,344 @@
+"""Offline tests for the BR23 config and descriptor contracts."""
+
+import dataclasses
+import hashlib
+from pathlib import Path
+import tempfile
+import unittest
+
+import yaml
+
+from input.configuration import descriptor_discovery
+from input.configuration.resolve_experiment import resolve_experiment
+
+ROOT = Path(__file__).resolve().parents[3]
+CASE = ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
+
+
+class ResolvedExperimentTests(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.path = Path(workspace.name) / "experiment.yaml"
+        self.profile = self.path.with_name("software.yaml")
+        self.experiment = yaml.safe_load(CASE.read_bytes())
+        self.experiment["benchmark"] = self.experiment["benchmark"]["pipeline"][0]
+        self.experiment["run"]["targets"] = ["benchmark", "software", "infrastructure"]
+        self.experiment["use"]["software"] = str(self.profile)
+        profile = ROOT / "configs/profiles/software/k8s-endpoint-runtime.yaml"
+        self.software = yaml.safe_load(profile.read_bytes())
+        self.descriptors = descriptor_discovery.discover_modules()
+
+    def resolve(self):
+        self.path.write_text(yaml.safe_dump(self.experiment), encoding="utf-8")
+        self.profile.write_text(yaml.safe_dump(self.software), encoding="utf-8")
+        return resolve_experiment(self.path, descriptors=self.descriptors)
+
+    def test_real_kubernetes_image_case(self):
+        result = self.resolve()
+        self.assertEqual(result, self.resolve())
+        self.assertEqual(result.run.targets, ("infrastructure", "software", "benchmark"))
+        self.assertEqual(result.run.registry_refresh, "missing")
+        self.assertIsNone(result.run.required_prior_phase)
+        self.assertEqual(result.provider.descriptor.name, "qemu")
+        self.assertTrue(result.provider.config["netperf"])
+        self.assertEqual(result.provider.config["ip"]["middle"], 101)
+        self.assertEqual(
+            [(vm.vm_id, vm.cluster_id, vm.spec.cores) for vm in result.infrastructure.resources],
+            [
+                (1, "cloud-1", 2),
+                (2, "cloud-1", 2),
+                (3, "endpoint-1", 1),
+                (4, "endpoint-1", 1),
+            ],
+        )
+        self.assertEqual(
+            [module.id for module in result.software], ["k8s-main", "endpoint-runtime"]
+        )
+        self.assertEqual(result.software[0].config["kube_version"], "v1.27.0")
+        self.assertEqual(result.benchmark.config["frequency"], 5)
+        self.assertEqual(result.benchmark.config["duration"], 30)
+        self.assertEqual(result.benchmark.tags["benchmark.role"], "classify")
+        self.assertIn(
+            (self.path, hashlib.sha256(self.path.read_bytes()).hexdigest()),
+            [(source.path, source.sha256) for source in result.sources],
+        )
+        with self.assertRaises(TypeError):
+            result.provider.config["ip"]["middle"] = 200
+        with self.assertRaises(TypeError):
+            result.infrastructure.resources[0].tags["tier"] = "edge"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            result.infrastructure.resources[0].spec.cores = 99
+
+    def test_distinct_specs_in_same_tier(self):
+        self.experiment["infrastructure"]["clusters"].append(
+            {"id": "cloud-0", "tier": "cloud", "resources": {"vms": {"count": 1}}}
+        )
+        result = self.resolve()
+        self.assertEqual(
+            [(vm.cluster_id, vm.spec.cores) for vm in result.infrastructure.resources[:3]],
+            [("cloud-0", 1), ("cloud-1", 2), ("cloud-1", 2)],
+        )
+        self.assertEqual(result.software[0].assigned_vm_ids, (2, 3))
+
+    def test_kubernetes_default_and_software_emitted_role(self):
+        del self.software["software"]["modules"][0]["config"]["kube_version"]
+        self.experiment["benchmark"]["assign_to"]["match"]["role"] = "worker"
+        result = self.resolve()
+        self.assertEqual(result.software[0].config["kube_version"], "v1.27.0")
+        self.assertEqual(result.benchmark.assigned_vm_ids, (2,))
+        self.assertEqual(result.infrastructure.resources[0].tags["role"], "controller")
+
+    def test_endpoint_runtime_requires_full_participant_scope(self):
+        self.experiment["infrastructure"]["clusters"].append(
+            {"id": "endpoint-2", "tier": "endpoint", "resources": {"vms": {"count": 1}}}
+        )
+        with self.assertRaisesRegex(ValueError, "capability.endpoint_runtime"):
+            self.resolve()
+        self.software["software"]["modules"].pop()
+        with self.assertRaisesRegex(ValueError, "capability.endpoint_runtime"):
+            self.resolve()
+
+    def test_kubernetes_controller_cannot_be_assigned_to_an_endpoint(self):
+        self.software["software"]["modules"][0]["assign_to"] = {"match": {"cluster": "endpoint-1"}}
+        with self.assertRaisesRegex(ValueError, "Kubernetes requires cloud VM assignments"):
+            self.resolve()
+
+    def test_software_free_and_resume_phases(self):
+        self.experiment["run"]["targets"] = ["benchmark"]
+        self.assertEqual(self.resolve().run.required_prior_phase, "software")
+        self.software["software"]["modules"].clear()
+        self.experiment["run"]["targets"] = ["infrastructure", "benchmark"]
+        with self.assertRaisesRegex(ValueError, "requires the software phase"):
+            self.resolve()
+        del self.experiment["benchmark"]
+        self.experiment["infrastructure"]["clusters"].pop()
+        for targets, required in [
+            (["infrastructure", "software"], None),
+            (["software"], "infrastructure"),
+        ]:
+            with self.subTest(targets=targets):
+                self.experiment["run"]["targets"] = targets
+                result = self.resolve()
+                self.assertEqual(result.software, ())
+                self.assertEqual(result.run.required_prior_phase, required)
+
+    def test_software_phase_requires_endpoint_runtime_on_an_endpoint(self):
+        del self.experiment["benchmark"]
+        self.experiment["run"]["targets"] = ["infrastructure", "software"]
+        endpoint_runtime = self.software["software"]["modules"].pop()
+        with self.assertRaisesRegex(ValueError, "capability.endpoint_runtime"):
+            self.resolve()
+        endpoint_runtime["assign_to"] = {"match": {"cluster": "cloud-1"}}
+        self.software["software"]["modules"].append(endpoint_runtime)
+        with self.assertRaisesRegex(ValueError, "capability.endpoint_runtime"):
+            self.resolve()
+        endpoint_runtime["assign_to"] = {"match": {"cluster": "endpoint-1"}}
+        self.assertEqual(self.resolve().software[1].assigned_vm_ids, (3, 4))
+
+    def test_infrastructure_only_needs_no_endpoint_software(self):
+        del self.experiment["benchmark"]
+        self.experiment["run"]["targets"] = ["infrastructure"]
+        self.software["software"]["modules"].clear()
+        result = self.resolve()
+        self.assertEqual(result.software, ())
+        self.assertEqual(result.infrastructure.resources[-1].tier, "endpoint")
+
+    def test_alternative_provider_can_provision_but_cannot_prepare_or_resume(self):
+        root = self.path.parent / "test_modules"
+        module = root / "infrastructure" / "alternate" / "descriptor.py"
+        module.parent.mkdir(parents=True)
+        module.write_text(
+            "from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind\n"
+            "DESCRIPTOR = ModuleDescriptor(ModuleKind.INFRASTRUCTURE, 'alternate')\n",
+            encoding="utf-8",
+        )
+        self.descriptors = self.descriptors | descriptor_discovery.discover_modules(root)
+        environment = self.path.with_name("environment.yaml")
+        environment.write_text(
+            "schema_version: 1\nkind: ContinuumEnvironment\nprovider: {name: alternate}\n",
+            encoding="utf-8",
+        )
+        self.experiment["use"]["environment"] = str(environment)
+        del self.experiment["benchmark"]
+        self.experiment["run"]["targets"] = ["infrastructure"]
+        self.assertEqual(self.resolve().provider.descriptor.name, "alternate")
+        self.experiment["run"]["prepare_for_resume"] = True
+        with self.assertRaisesRegex(ValueError, "requires QEMU"):
+            self.resolve()
+        self.experiment["run"] = {"targets": ["software"]}
+        with self.assertRaisesRegex(ValueError, "requires QEMU"):
+            self.resolve()
+
+    def test_rejects_retired_target_and_pipeline(self):
+        self.experiment["run"]["targets"][-1] = "application"
+        with self.assertRaisesRegex(ValueError, "unsupported run target 'application'"):
+            self.resolve()
+        self.experiment["run"]["targets"][-1] = "infrastructure"
+        self.experiment["benchmark"] = {"pipeline": [self.experiment["benchmark"]]}
+        with self.assertRaisesRegex(ValueError, "benchmark.pipeline"):
+            self.resolve()
+
+    def test_rejects_unknown_benchmark_and_module_option(self):
+        self.experiment["benchmark"]["type"] = "external.not_installed"
+        with self.assertRaisesRegex(ValueError, "unknown benchmark module"):
+            self.resolve()
+        self.experiment["benchmark"]["type"] = "image_classification"
+        self.software["software"]["modules"][0]["config"]["extra"] = False
+        with self.assertRaisesRegex(ValueError, "config.extra"):
+            self.resolve()
+
+    def replace_descriptor(self, name, **fields):
+        key = (descriptor_discovery.ModuleKind.SOFTWARE, name)
+        self.descriptors = dict(self.descriptors)
+        self.descriptors[key] = dataclasses.replace(self.descriptors[key], **fields)
+
+    def test_module_cannot_supply_its_own_requirement(self):
+        requirement = descriptor_discovery.CapabilityRequirement("orchestrator.kubernetes")
+        self.replace_descriptor("kubernetes", requires=(requirement,))
+        with self.assertRaisesRegex(ValueError, "orchestrator.kubernetes"):
+            self.resolve()
+
+    def test_dependency_cycle(self):
+        for name, capability in [
+            ("kubernetes", "capability.endpoint_runtime"),
+            ("endpoint_runtime", "orchestrator.kubernetes"),
+        ]:
+            requirement = descriptor_discovery.CapabilityRequirement(capability, "experiment")
+            self.replace_descriptor(name, requires=(requirement,))
+        with self.assertRaisesRegex(ValueError, "dependency cycle"):
+            self.resolve()
+
+    def test_conflicting_software_role_tags(self):
+        self.replace_descriptor(
+            "endpoint_runtime",
+            placement_tags=lambda resources, config: {resources[0].vm_id: {"role": "broker"}},
+        )
+        self.software["software"]["modules"][1]["assign_to"] = {"match": {"cluster": "cloud-1"}}
+        with self.assertRaisesRegex(ValueError, "conflicting placement tag.*role"):
+            self.resolve()
+
+    def test_placement_callback_cannot_target_unassigned_vm(self):
+        self.replace_descriptor(
+            "endpoint_runtime",
+            placement_tags=lambda resources, config: {1: {"role": "broker"}},
+        )
+        with self.assertRaisesRegex(ValueError, "unassigned VM 1"):
+            self.resolve()
+
+    def test_endpoint_participant_requirement_binds_every_provider_used(self):
+        self.experiment["infrastructure"]["clusters"].append(
+            {"id": "endpoint-2", "tier": "endpoint", "resources": {"vms": {"count": 1}}}
+        )
+        self.software["software"]["modules"].append(
+            {
+                "id": "endpoint-runtime-2",
+                "type": "endpoint_runtime",
+                "assign_to": {"match": {"cluster": "endpoint-2"}},
+                "config": {},
+            }
+        )
+        bindings = self.resolve().capability_bindings
+        self.assertEqual(len(bindings), 1)
+        self.assertEqual(bindings[0].consumer.id, "classify-images")
+        self.assertEqual(
+            tuple(provider.id for provider in bindings[0].providers),
+            ("endpoint-runtime", "endpoint-runtime-2"),
+        )
+
+    def test_option_resolver_result_is_immutable_even_with_a_nested_tuple(self):
+        self.replace_descriptor(
+            "endpoint_runtime",
+            resolve_options=lambda options, path, key: {"nested": ({"x": 1},)},
+        )
+        config = self.resolve().software[1].config
+        with self.assertRaises(TypeError):
+            config["nested"][0]["x"] = 2
+
+    def test_option_resolver_cannot_return_nonportable_values(self):
+        for invalid in ([], {"nested": {(1, 2): "invalid"}}):
+            with self.subTest(invalid=invalid):
+                self.replace_descriptor(
+                    "endpoint_runtime", resolve_options=lambda options, path, key: invalid
+                )
+                with self.assertRaisesRegex(ValueError, r"software.modules\[1\].config"):
+                    self.resolve()
+
+    def test_rejects_ambiguous_and_non_json_yaml(self):
+        for suffix in [
+            "run: {}",
+            "bad: {x: 1, x: 2}",
+            "bad: {1: true}",
+            "bad: [2026-11-07]",
+            "bad: [!!set {value: null}]",
+            "bad: [.inf]",
+            "bad: &node {ref: *node}",
+            "bad: !!map [1, 2]",
+        ]:
+            with self.subTest(suffix=suffix):
+                self.path.write_text(
+                    yaml.safe_dump(self.experiment) + suffix + "\n", encoding="utf-8"
+                )
+                with self.assertRaisesRegex(ValueError, "invalid YAML"):
+                    resolve_experiment(self.path, descriptors=self.descriptors)
+
+
+class ModuleDiscoveryTests(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+
+    def add(self, kind, folder, name):
+        descriptor_path = self.root / kind.value / folder / "descriptor.py"
+        descriptor_path.parent.mkdir(parents=True)
+        descriptor_path.write_text(
+            "from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind\n"
+            f"DESCRIPTOR = ModuleDescriptor(ModuleKind.{kind.name}, {name!r}, "
+            f"software_role={'addon' if kind == descriptor_discovery.ModuleKind.SOFTWARE else None!r})\n",
+            encoding="utf-8",
+        )
+        return descriptor_path
+
+    def test_add_and_remove_each_kind_without_core_registration(self):
+        paths = [self.add(kind, "z_module", "z") for kind in descriptor_discovery.ModuleKind]
+        first = self.add(descriptor_discovery.ModuleKind.BENCHMARK, "a_module", "a")
+        registry = descriptor_discovery.discover_modules(self.root)
+        self.assertEqual(
+            [descriptor.name for descriptor in registry.values()], ["z", "z", "a", "z"]
+        )
+        self.assertEqual(
+            {descriptor.kind for descriptor in registry.values()},
+            set(descriptor_discovery.ModuleKind),
+        )
+        for path in paths + [first]:
+            path.unlink()
+        self.assertEqual(len(descriptor_discovery.discover_modules(self.root)), 0)
+
+    def test_duplicate_registration(self):
+        for folder in ("first", "second"):
+            self.add(descriptor_discovery.ModuleKind.SOFTWARE, folder, "duplicate")
+        with self.assertRaisesRegex(ValueError, "duplicate software module"):
+            descriptor_discovery.discover_modules(self.root)
+
+    def test_descriptor_can_define_a_local_dataclass_with_postponed_annotations(self):
+        kind = descriptor_discovery.ModuleKind.SOFTWARE
+        path = self.add(kind, "sample", "sample")
+        path.write_text(
+            "from __future__ import annotations\n"
+            "from dataclasses import dataclass\n"
+            "from typing import ClassVar\n"
+            "@dataclass\n"
+            "class Options:\n"
+            "    VERSION: ClassVar[str] = 'v1'\n" + path.read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        self.assertIn((kind, "sample"), descriptor_discovery.discover_modules(self.root))
+
+    def test_rejects_symlinked_descriptor(self):
+        path = self.add(descriptor_discovery.ModuleKind.SOFTWARE, "original", "original")
+        linked = path.parent.parent / "linked" / path.name
+        linked.parent.mkdir()
+        linked.symlink_to(path)
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            descriptor_discovery.discover_modules(self.root)
