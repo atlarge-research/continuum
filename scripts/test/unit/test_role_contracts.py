@@ -739,15 +739,23 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
             if task.get("name") == "Wait for containerd CRI endpoint before kubeadm join"
         )
         self.assertEqual(cri_task["ansible.builtin.command"], "crictl info")
-        self.assertLess(
-            task_names.index("Wait for containerd CRI endpoint before kubeadm join"),
-            task_names.index("Execute cluster join command"),
+        wait_index = task_names.index(cri_task["name"])
+        branches = (
+            ("Join the assigned worker using the invocation's private command",
+             "Execute the assigned worker join command"),
+            ("Join the worker using the legacy command", "Execute cluster join command"),
         )
-
-        join_task = next(
-            task for task in tasks if task.get("name") == "Execute cluster join command"
+        joins = []
+        for branch_name, join_name in branches:
+            branch_index = task_names.index(branch_name)
+            self.assertLess(wait_index, branch_index)
+            joins.append(next(task for task in tasks[branch_index]["block"]
+                              if task.get("name") == join_name))
+        self.assertEqual(
+            joins[0]["ansible.builtin.command"]["argv"],
+            ["/bin/bash", "{{ continuum_scoped_join_file }}"],
         )
-        self.assertIn("kubeadm reset --force", join_task["ansible.builtin.shell"])
+        self.assertIn("kubeadm reset --force", joins[1]["ansible.builtin.shell"])
 
     def test_k8s_cluster_playbook_serializes_worker_joins(self):
         repo_root = Path(__file__).resolve().parents[3]
