@@ -4,6 +4,9 @@ The file is generated from scratch instead of using an existing template file as
 too many things can change depending on user input.
 """
 
+from __future__ import annotations
+
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_CEILING
 import logging
 import os
@@ -11,12 +14,21 @@ import re
 import sys
 import socket
 import struct
+from xml.sax.saxutils import escape
 
 from infrastructure import orchestration_schema
 from input.configuration import config_access
 
 _IPV4_PATTERN = re.compile(r"(\d{1,3}(?:\.\d{1,3}){3})")
 _KIB_PER_GIB = 1048576
+_CPU_PERIOD = 100000
+_MIN_QUOTA_US = 1000
+_MAX_QUOTA_US = 17592186044415
+_MAX_MEMORY_KIB = (2**63 - 1) // 1024  # libvirt's signed byte limit on 64-bit hosts.
+_MAX_VCPUS = 2**16 - 1  # Libvirt's countCPU XML type is unsignedShort.
+_CPU_MASK_LENGTH = 16384  # Libvirt's VIR_DOMAIN_CPUMASK_LEN.
+# QEMU's THROTTLE_VALUE_MAX applies to the average and burst rates.
+_MAX_STORAGE_BYTES_PER_SECOND = 10**15
 
 
 def _tmp_path(config, name):
@@ -234,14 +246,170 @@ def _bridge_runtime_overrides():
     return bridge_name, gateway
 
 
-def start(config, machines):
+@dataclass(frozen=True)
+class _DomainLimits:
+    memory_kib: int
+    cores: int
+    period: int
+    quota: int
+    pins: tuple[int, ...]
+    read_bytes_per_second: int
+    write_bytes_per_second: int
+
+
+def _storage_bytes_per_second(limit):
+    """Convert documented decimal MB/s to a representable QEMU throttle."""
+    bytes_per_second = Decimal(str(limit)) * 1_000_000
+    if bytes_per_second == 0:
+        return 0
+    if not (
+        bytes_per_second.is_finite()
+        and 1 <= bytes_per_second <= _MAX_STORAGE_BYTES_PER_SECOND
+    ):
+        raise ValueError(f"QEMU storage limit {limit} MB/s is outside the bytes/s range")
+    return int(bytes_per_second)
+
+
+def _placement_limits(placement):
+    spec = placement.resource.spec
+    if (
+        not isinstance(spec.cores, int)
+        or isinstance(spec.cores, bool)
+        or not 1 <= spec.cores <= _MAX_VCPUS
+    ):
+        raise ValueError(f"cores must be an integer from 1 to {_MAX_VCPUS}")
+    if not 0 < spec.memory_gb <= _MAX_MEMORY_KIB / _KIB_PER_GIB:
+        raise ValueError(f"memory must be positive and fit in {_MAX_MEMORY_KIB} KiB")
+    memory_kib = _memory_gib_to_kib(spec.memory_gb)
+    if memory_kib > _MAX_MEMORY_KIB:
+        raise ValueError(f"memory must fit in {_MAX_MEMORY_KIB} KiB")
+    quota = Decimal(str(spec.cpu_quota)) * _CPU_PERIOD
+    if not quota.is_finite() or (quota != 0 and not _MIN_QUOTA_US <= quota <= _MAX_QUOTA_US):
+        raise ValueError(f"quota must be zero or from {_MIN_QUOTA_US} to {_MAX_QUOTA_US} us")
+    return _DomainLimits(
+        memory_kib,
+        spec.cores,
+        _CPU_PERIOD,
+        int(quota),
+        placement.cpu_pins,
+        _storage_bytes_per_second(spec.storage_read_mbps),
+        _storage_bytes_per_second(spec.storage_write_mbps),
+    )
+
+
+def _validated_limits(placements, *, cpu_pin):
+    owner_pins = {}
+    for placement in placements:
+        vm_id = placement.resource.vm_id
+        pins = placement.cpu_pins
+        try:
+            limits = _placement_limits(placement)
+            if cpu_pin is not None and bool(pins) != cpu_pin:
+                raise ValueError("pins do not match the requested CPU pin mode")
+            if pins and (
+                len(pins) != limits.cores
+                or any(
+                    not isinstance(cpu, int)
+                    or isinstance(cpu, bool)
+                    or not 0 <= cpu < _CPU_MASK_LENGTH
+                    for cpu in pins
+                )
+                or len(set(pins)) != len(pins)
+            ):
+                raise ValueError(
+                    f"pins require one distinct CPU ID below {_CPU_MASK_LENGTH} per vCPU"
+                )
+            assigned = owner_pins.setdefault(placement.owner_id, set())
+            if assigned.intersection(pins):
+                raise ValueError(f"pins reuse an assigned CPU on owner {placement.owner_id!r}")
+            assigned.update(pins)
+        except ValueError as exc:
+            raise ValueError(f"QEMU VM {vm_id}: {exc}") from exc
+        yield limits
+
+
+def validate_placements(placements, *, cpu_pin=None):
+    """Check canonical VM limits and pins without touching hosts or files.
+
+    The live launch path must separately verify system libvirt's allowed CPUs.
+    """
+    for _ in _validated_limits(placements, cpu_pin=cpu_pin):
+        pass
+
+
+def _legacy_guest_domains(config, machines):
+    """Read the legacy tier limits only for existing callers."""
+    infra = config["infrastructure"]
+    for machine in machines:
+        next_core = 0
+        for tier, ips, names in (
+            ("cloud", machine.cloud_controller_ips + machine.cloud_ips,
+             machine.cloud_controller_names + machine.cloud_names),
+            ("edge", machine.edge_ips, machine.edge_names),
+            ("endpoint", machine.endpoint_ips, machine.endpoint_names),
+        ):
+            for ip, name in zip(ips, names):
+                cores = infra[f"{tier}_cores"]
+                pins = ()
+                if infra["cpu_pin"]:
+                    pins = tuple(range(next_core, next_core + cores))
+                    next_core += cores
+                limits = _DomainLimits(
+                    _memory_gib_to_kib(infra[f"{tier}_memory"]),
+                    cores,
+                    _CPU_PERIOD,
+                    int(_CPU_PERIOD * infra[f"{tier}_quota"]),
+                    pins,
+                    infra[f"{tier}_read_speed"],
+                    infra[f"{tier}_write_speed"],
+                )
+                yield name, ip, limits
+
+
+def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata):
+    pins = "\n".join(
+        f'        <vcpupin vcpu="{vcpu}" cpuset="{cpu}"/>'
+        for vcpu, cpu in enumerate(limits.pins)
+    )
+    # The XML uses single quotes for attribute values.
+    entities = {"'": "&apos;"}
+    base_path = escape(config["infrastructure"]["base_path"], entities)
+    xml_name = escape(name, entities)
+    read = limits.read_bytes_per_second
+    write = limits.write_bytes_per_second
+    with open(_tmp_path(config, f"domain_{name}.xml"), "w", encoding="utf-8") as stream:
+        stream.write(DOMAIN % (
+            xml_name, limits.memory_kib,
+            "    <cpu mode='host-passthrough'/>" if using_kata else "",
+            limits.cores, limits.period, limits.quota, pins, escape(bridge, entities),
+            base_path, xml_name, read, write, read, write, base_path, xml_name,
+        ))
+    with open(_tmp_path(config, f"user_data_{name}.yml"), "w", encoding="utf-8") as stream:
+        stream.write(_render_user_data(
+            name.replace("_", ""), orchestration_schema.guest_login_name(name),
+            ssh_key, ip, gateway,
+        ))
+
+
+def start(config, machines, *, guests=None):
     """Create QEMU config files for each machine
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
+        guests: Canonical QEMU guests whose placement defines each domain's limits.
     """
     logging.info("Start writing QEMU config files for cloud / edge")
+
+    if guests is None:
+        domains = _legacy_guest_domains(config, machines)
+    else:
+        guests = tuple(guests)
+        limits = _validated_limits(
+            (guest.placement for guest in guests),
+            cpu_pin=config["infrastructure"].get("cpu_pin"),
+        )
+        domains = [(guest.name, guest.ip, limit) for guest, limit in zip(guests, limits)]
 
     using_kata = False
     if config_access.orchestrator_name(config) == "kube_kata" and "kata" in str(
@@ -283,179 +451,10 @@ def start(config, machines):
         sys.exit(1)
     # --------------------------------------------------------------------------------------------
 
-    cc = config["infrastructure"]["cloud_cores"]
-    ec = config["infrastructure"]["edge_cores"]
-    pc = config["infrastructure"]["endpoint_cores"]
+    for name, ip, limits in domains:
+        _write_guest(config, name, ip, limits, bridge_name, gateway, ssh_key, using_kata)
 
-    period = 100000
-    pinnings = []
-
+    base_limits = _DomainLimits(_KIB_PER_GIB, 1, 0, 0, (), 0, 0)
     for machine in machines:
-        # Counter for pinning vcpu to physical cpu
-        start_core = 0
-
-        # Clouds
-        for ip, name in zip(
-            machine.cloud_controller_ips + machine.cloud_ips,
-            machine.cloud_controller_names + machine.cloud_names,
-        ):
-            with open(_tmp_path(config, "domain_%s.xml" % (name)), "w", encoding="utf-8") as f:
-                memory = _memory_gib_to_kib(config["infrastructure"]["cloud_memory"])
-
-                if config["infrastructure"]["cpu_pin"]:
-                    pinnings = [
-                        '        <vcpupin vcpu="%i" cpuset="%i"/>' % (a, b)
-                        for a, b in zip(range(cc), range(start_core, start_core + cc))
-                    ]
-                    start_core += cc
-
-                f.write(
-                    DOMAIN
-                    % (
-                        name,
-                        memory,
-                        "    <cpu mode='host-passthrough'/>" if using_kata else "",
-                        cc,
-                        period,
-                        int(period * config["infrastructure"]["cloud_quota"]),
-                        "\n".join(pinnings),
-                        bridge_name,
-                        config["infrastructure"]["base_path"],
-                        name,
-                        config["infrastructure"]["cloud_read_speed"],
-                        config["infrastructure"]["cloud_write_speed"],
-                        config["infrastructure"]["cloud_read_speed"],
-                        config["infrastructure"]["cloud_write_speed"],
-                        config["infrastructure"]["base_path"],
-                        name,
-                    )
-                )
-                f.close()
-
-            with open(
-                _tmp_path(config, "user_data_%s.yml" % (name)), "w", encoding="utf-8"
-            ) as f:
-                hostname = name.replace("_", "")
-                guest_user = orchestration_schema.guest_login_name(name)
-                f.write(_render_user_data(hostname, guest_user, ssh_key, ip, gateway))
-                f.close()
-
-        # Edges
-        for ip, name in zip(machine.edge_ips, machine.edge_names):
-            with open(_tmp_path(config, "domain_%s.xml" % (name)), "w", encoding="utf-8") as f:
-                memory = _memory_gib_to_kib(config["infrastructure"]["edge_memory"])
-
-                if config["infrastructure"]["cpu_pin"]:
-                    pinnings = [
-                        '        <vcpupin vcpu="%i" cpuset="%i"/>' % (a, b)
-                        for a, b in zip(range(ec), range(start_core, start_core + ec))
-                    ]
-                    start_core += ec
-
-                f.write(
-                    DOMAIN
-                    % (
-                        name,
-                        memory,
-                        "    <cpu mode='host-passthrough'/>" if using_kata else "",
-                        ec,
-                        period,
-                        int(period * config["infrastructure"]["edge_quota"]),
-                        "\n".join(pinnings),
-                        bridge_name,
-                        config["infrastructure"]["base_path"],
-                        name,
-                        config["infrastructure"]["edge_read_speed"],
-                        config["infrastructure"]["edge_write_speed"],
-                        config["infrastructure"]["edge_read_speed"],
-                        config["infrastructure"]["edge_write_speed"],
-                        config["infrastructure"]["base_path"],
-                        name,
-                    )
-                )
-                f.close()
-
-            with open(
-                _tmp_path(config, "user_data_%s.yml" % (name)), "w", encoding="utf-8"
-            ) as f:
-                hostname = name.replace("_", "")
-                guest_user = orchestration_schema.guest_login_name(name)
-                f.write(_render_user_data(hostname, guest_user, ssh_key, ip, gateway))
-                f.close()
-
-        # Endpoints
-        for ip, name in zip(machine.endpoint_ips, machine.endpoint_names):
-            with open(_tmp_path(config, "domain_%s.xml" % (name)), "w", encoding="utf-8") as f:
-                memory = _memory_gib_to_kib(config["infrastructure"]["endpoint_memory"])
-
-                if config["infrastructure"]["cpu_pin"]:
-                    pinnings = [
-                        '        <vcpupin vcpu="%i" cpuset="%i"/>' % (a, b)
-                        for a, b in zip(range(pc), range(start_core, start_core + pc))
-                    ]
-                    start_core += pc
-
-                f.write(
-                    DOMAIN
-                    % (
-                        name,
-                        memory,
-                        "    <cpu mode='host-passthrough'/>" if using_kata else "",
-                        pc,
-                        period,
-                        int(period * config["infrastructure"]["endpoint_quota"]),
-                        "\n".join(pinnings),
-                        bridge_name,
-                        config["infrastructure"]["base_path"],
-                        name,
-                        config["infrastructure"]["endpoint_read_speed"],
-                        config["infrastructure"]["endpoint_write_speed"],
-                        config["infrastructure"]["endpoint_read_speed"],
-                        config["infrastructure"]["endpoint_write_speed"],
-                        config["infrastructure"]["base_path"],
-                        name,
-                    )
-                )
-                f.close()
-
-            with open(
-                _tmp_path(config, "user_data_%s.yml" % (name)), "w", encoding="utf-8"
-            ) as f:
-                hostname = name.replace("_", "")
-                guest_user = orchestration_schema.guest_login_name(name)
-                f.write(_render_user_data(hostname, guest_user, ssh_key, ip, gateway))
-                f.close()
-
-        # Base image(s)
         for ip, name in zip(machine.base_ips, machine.base_names):
-            with open(_tmp_path(config, "domain_%s.xml" % (name)), "w", encoding="utf-8") as f:
-                f.write(
-                    DOMAIN
-                    % (
-                        name,
-                        1048576,
-                        "    <cpu mode='host-passthrough'/>" if using_kata else "",
-                        1,
-                        0,
-                        0,
-                        "",
-                        bridge_name,
-                        config["infrastructure"]["base_path"],
-                        name,
-                        0,
-                        0,
-                        0,
-                        0,
-                        config["infrastructure"]["base_path"],
-                        name,
-                    )
-                )
-                f.close()
-
-            with open(
-                _tmp_path(config, "user_data_%s.yml" % (name)), "w", encoding="utf-8"
-            ) as f:
-                hostname = name.replace("_", "")
-                guest_user = orchestration_schema.guest_login_name(name)
-                f.write(_render_user_data(hostname, guest_user, ssh_key, ip, gateway))
-                f.close()
+            _write_guest(config, name, ip, base_limits, bridge_name, gateway, ssh_key, using_kata)

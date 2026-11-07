@@ -248,7 +248,7 @@ def check_output(out):
         sys.exit(1)
 
 
-def create_inventory_machine(config, machines):
+def create_inventory_machine(config, machines, *, placement_backed=False):
     """Create ansible inventory for creating VMs, so ssh to all physical machines is needed
 
     Remote workers must have verified host keys in the operator's OpenSSH trust store.
@@ -256,9 +256,18 @@ def create_inventory_machine(config, machines):
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
+        placement_backed: Derive group presence from the populated placement buckets.
     """
     logging.info("Generate Ansible inventory file for physical machines")
     infra_only = config_access.infra_only(config)
+    if placement_backed:
+        has_cloud = any(machine.cloud_controller or machine.clouds for machine in machines)
+        has_edge = any(machine.edges for machine in machines)
+        has_endpoint = any(machine.endpoints for machine in machines)
+    else:
+        has_cloud = config["infrastructure"]["cloud_nodes"]
+        has_edge = config["infrastructure"]["edge_nodes"]
+        has_endpoint = config["infrastructure"]["endpoint_nodes"]
     with open(_tmp_path(config, "inventory"), "w", encoding="utf-8") as f:
         # Shared variables between all groups
         f.write("[all:vars]\n")
@@ -289,7 +298,7 @@ def create_inventory_machine(config, machines):
 
         # Specific cloud/edge/endpoint groups for installing RM software
         # For machines with cloud VMs
-        if config["infrastructure"]["cloud_nodes"]:
+        if has_cloud:
             f.write("\n[clouds]\n")
             clouds = 0
 
@@ -325,7 +334,7 @@ cloud_controller=%i cloud_start=%i cloud_end=%i base_cloud=%s\n"
                 clouds += machine.clouds
 
         # For machines with edge VMs
-        if config["infrastructure"]["edge_nodes"]:
+        if has_edge:
             f.write("\n[edges]\n")
             edges = 0
 
@@ -360,7 +369,7 @@ edge_start=%i edge_end=%i base_edge=%s\n"
                 edges += machine.edges
 
         # For machines with endpoint VMs
-        if config["infrastructure"]["endpoint_nodes"]:
+        if has_endpoint:
             f.write("\n[endpoints]\n")
             endpoints = 0
             for machine in machines:
@@ -394,12 +403,13 @@ endpoint_start=%i endpoint_end=%i base_endpoint=%s\n"
                 endpoints += machine.endpoints
 
 
-def create_inventory_vm(config, machines):
+def create_inventory_vm(config, machines, *, placement_backed=False):
     """Create inventory for installing and configuring software in VMs
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
+        placement_backed: Derive group presence from the populated placement buckets.
     """
     logging.info("Generate Ansible inventory file for VMs")
     infra_only = config_access.infra_only(config)
@@ -411,6 +421,21 @@ def create_inventory_vm(config, machines):
     )
 
     repo_root = config.get("base", "")
+    if placement_backed:
+        has_controller = bool(machines[0].cloud_controller_names)
+        has_cloud = any(machine.cloud_names for machine in machines)
+        has_edge = any(machine.edge_names for machine in machines)
+        has_endpoint = any(machine.endpoint_names for machine in machines)
+        has_base_cloud = has_cloud or has_controller
+    else:
+        has_base_cloud = config["mode"] in ("cloud", "edge")
+        has_controller = (
+            has_base_cloud and config_access.orchestrator_name(config) != "mist"
+            and bool(machines[0].cloud_controller_ips_internal)
+        )
+        has_cloud = config["mode"] == "cloud"
+        has_edge = config["mode"] == "edge"
+        has_endpoint = config["infrastructure"]["endpoint_nodes"]
 
     with open(_tmp_path(config, "inventory_vms"), "w", encoding="utf-8") as f:
         f.write("[all:vars]\n")
@@ -431,9 +456,7 @@ def create_inventory_vm(config, machines):
         )
 
         # Tier specific groups
-        if (config["mode"] == "cloud" or config["mode"] == "edge") and (
-            config_access.orchestrator_name(config) != "mist"
-        ) and machines[0].cloud_controller_ips_internal:
+        if has_controller:
             f.write("cloud_ip=%s\n" % (machines[0].cloud_controller_ips_internal[0]))
             f.write("cloud_ip_external=%s\n" % (machines[0].cloud_controller_ips[0]))
 
@@ -454,7 +477,7 @@ username=%s cloud_mode=%i kubeversion=%s kubeversion_major=%s\n"
             )
 
         # Cloud worker VM group
-        if config["mode"] == "cloud":
+        if has_cloud:
             f.write("\n[clouds]\n")
 
             for machine in machines:
@@ -467,7 +490,7 @@ ansible_user=%s username=%s\n"
                     )
 
         # Edge VM group
-        if config["mode"] == "edge":
+        if has_edge:
             f.write("\n[edges]\n")
 
             for machine in machines:
@@ -480,7 +503,7 @@ ansible_user=%s username=%s\n"
                     )
 
         # Endpoint VM group
-        if config["infrastructure"]["endpoint_nodes"]:
+        if has_endpoint:
             f.write("\n[endpoints]\n")
             for machine in machines:
                 for name, ip in zip(machine.endpoint_names, machine.endpoint_ips):
@@ -508,7 +531,7 @@ ansible_user=%s username=%s\n"
         # Make specific groups for cloud/edge/endpoint base VM. Infra-only QEMU
         # can still use generic names like ``base0_user``; in that compatibility
         # path, infer base tier membership from the scheduled VM counts.
-        if config["mode"] == "cloud" or config["mode"] == "edge":
+        if has_base_cloud:
             f.write("\n[base_cloud]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):
@@ -532,7 +555,7 @@ ansible_user=%s username=%s kubeversion=%s kubeversionstrp=%s kubeversion_major=
                             )
                         )
 
-        if config["mode"] == "edge":
+        if has_edge:
             f.write("\n[base_edge]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):
@@ -558,7 +581,7 @@ ansible_user=%s username=%s\n"
                             % (name, ip, guest_user, guest_user)
                         )
 
-        if not infra_only and config["infrastructure"]["endpoint_nodes"]:
+        if not infra_only and has_endpoint:
             f.write("\n[base_endpoint]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):

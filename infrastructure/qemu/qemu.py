@@ -2,10 +2,14 @@
 Create and use QEMU Vms
 """
 
+from __future__ import annotations
+
 import base64
 import binascii
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import hashlib
+from ipaddress import IPv4Address
 import json
 import logging
 import os
@@ -22,6 +26,7 @@ from infrastructure import ansible, image_registry, infrastructure
 from infrastructure import machine as m
 from infrastructure import network, orchestration_schema
 from input.configuration import config_access
+from modules.infrastructure.qemu.placement import Placement
 from resource_manager import plans as rm_plans
 
 from . import generate, host_cache_helper
@@ -984,6 +989,136 @@ def verify_options(parser, config):
         parser.error("ERROR: Infrastructure provider should be qemu")
 
 
+@dataclass(frozen=True)
+class Guest:
+    """An assigned QEMU resource with its domain name and address."""
+
+    placement: Placement
+    name: str
+    ip: str
+
+
+_GUEST_BUCKETS = {
+    "cloud_controller": "cloud_controller",
+    "cloud": "clouds",
+    "edge": "edges",
+    "endpoint": "endpoints",
+}
+
+
+def _base_ip_names(config, machine_tiers):
+    """Yield base image names and IPs in owner order for both QEMU entry points."""
+    infra = config["infrastructure"]
+    middle, postfix = infra["middleIP_base"], config["postfixIP_lower"]
+    infra_only = config_access.infra_only(config)
+    username = config["username"]
+    if not infra_only:
+        rm = config_access.orchestrator_name(config) or "none"
+        rm = "kubeedge" if rm == "mist" else rm
+        profile = _base_profile_token(config)
+
+    for index, (machine, tiers) in enumerate(machine_tiers):
+        if infra_only:
+            names = [f"base{index}_{username}"]
+        else:
+            names = [
+                f"base_{tier}_{rm}_{profile}_{index}_{username}"
+                for tier in ("cloud", "edge") if tier in tiers
+            ]
+            if "endpoint" in tiers:
+                names.append(f"base_endpoint_{profile}_{index}_{username}")
+        for name in names:
+            yield machine, name, f"{infra['prefixIP']}.{middle}.{postfix}"
+            middle, postfix = network.next_configured_ip(config, middle, postfix)
+
+
+def _validate_empty_guest_buckets(machine):
+    for bucket, count in _GUEST_BUCKETS.items():
+        if any(getattr(machine, field) for field in (
+            count, f"{bucket}_names", f"{bucket}_ips", f"{bucket}_ips_internal",
+        )):
+            raise ValueError(f"QEMU owner {machine.name!r} has populated guest buckets")
+    if machine.base_names or machine.base_ips:
+        raise ValueError(f"QEMU owner {machine.name!r} has populated base buckets")
+
+
+def _validate_identity(name, ip, names, addresses):
+    if not re.fullmatch(r"[^/\s]+", name):
+        raise ValueError(f"invalid QEMU domain name {name!r}")
+    if name in names:
+        raise ValueError(f"duplicate QEMU domain name {name!r}")
+    try:
+        IPv4Address(ip)
+    except ValueError as exc:
+        raise ValueError(f"invalid QEMU IPv4 address {ip!r}") from exc
+    if ip in addresses:
+        raise ValueError(f"duplicate QEMU IPv4 address {ip}")
+    names.add(name)
+    addresses.add(ip)
+
+
+def set_placement_ip_names(config, machines, placements) -> tuple[Guest, ...]:
+    """Assign canonical identities, then populate existing owner-local launch buckets.
+
+    Pass the active owners in admission order. All addresses and identities are
+    checked before owner metadata is changed.
+    """
+    placements = tuple(placements)
+    infra = config["infrastructure"]
+    generate.validate_placements(placements, cpu_pin=infra.get("cpu_pin"))
+    owners = {}
+    tiers = {}
+    for machine in machines:
+        if machine.name in owners:
+            raise ValueError(f"duplicate QEMU owner {machine.name!r}")
+        _validate_empty_guest_buckets(machine)
+        owners[machine.name] = machine
+        tiers[machine.name] = set()
+
+    middle, postfix = infra["middleIP"], config["postfixIP_lower"]
+    if not 1 <= postfix < config["postfixIP_upper"] <= 255:
+        raise ValueError("invalid QEMU IPv4 postfix range")
+    names, addresses, vm_ids = set(), set(), set()
+    guests = []
+    for placement in placements:
+        resource = placement.resource
+        owner = placement.owner_id
+        if owner not in owners:
+            raise ValueError(f"QEMU placement owner {owner!r} is not active")
+        if resource.vm_id in vm_ids:
+            raise ValueError(f"duplicate QEMU VM ID {resource.vm_id}")
+        vm_ids.add(resource.vm_id)
+        tier = resource.tier
+        controller = resource.tags.get("role") == "controller"
+        if tier not in ("cloud", "edge", "endpoint") or (controller and tier != "cloud"):
+            raise ValueError(f"invalid QEMU tier or controller role for VM {resource.vm_id}")
+        bucket = "cloud_controller" if controller else tier
+        stem = bucket if controller else f"{tier}{resource.vm_id}"
+        name = f"{stem}_{config['username']}"
+        ip = f"{infra['prefixIP']}.{middle}.{postfix}"
+        _validate_identity(name, ip, names, addresses)
+        middle, postfix = network.next_configured_ip(config, middle, postfix)
+        guests.append((Guest(placement, name, ip), owners[owner], bucket))
+        tiers[owner].add(tier)
+
+    if any(not host_tiers for host_tiers in tiers.values()):
+        raise ValueError("QEMU guest identities require only active owners")
+    bases = tuple(_base_ip_names(config, ((host, tiers[host.name]) for host in machines)))
+    for _, name, ip in bases:
+        _validate_identity(name, ip, names, addresses)
+
+    for guest, machine, bucket in guests:
+        count = _GUEST_BUCKETS[bucket]
+        setattr(machine, count, getattr(machine, count) + 1)
+        getattr(machine, f"{bucket}_names").append(guest.name)
+        getattr(machine, f"{bucket}_ips").append(guest.ip)
+        getattr(machine, f"{bucket}_ips_internal").append(guest.ip)
+    for machine, name, ip in bases:
+        machine.base_names.append(name)
+        machine.base_ips.append(ip)
+    return tuple(guest for guest, _, _ in guests)
+
+
 def set_ip_names(config, machines, nodes_per_machine):
     """Set amount of cloud / edge / endpoints nodes per machine, and their IPs / hostnames.
 
@@ -997,15 +1132,10 @@ def set_ip_names(config, machines, nodes_per_machine):
     middle_ip = config["infrastructure"]["middleIP"]
     postfix_ip = config["postfixIP_lower"]
 
-    middle_ip_base = config["infrastructure"]["middleIP_base"]
-    postfix_ip_base = config["postfixIP_lower"]
-
     cloud_index = 0
     edge_index = 0
     endpoint_index = 0
-    infra_only = config_access.infra_only(config)
-
-    for i, (machine, nodes) in enumerate(zip(machines, nodes_per_machine)):
+    for machine, nodes in zip(machines, nodes_per_machine):
         # Set IP / name for controller (on first machine only)
         if (
             machine == machines[0]
@@ -1063,69 +1193,19 @@ def set_ip_names(config, machines, nodes_per_machine):
             machine.endpoint_names.append(name)
             endpoint_index += 1
 
-        # Set IP / name for base image(s)
-        if infra_only:
-            ip = "%s.%s.%s" % (
-                config["infrastructure"]["prefixIP"],
-                middle_ip_base,
-                postfix_ip_base,
-            )
-            machine.base_ips.append(ip)
-
-            name = "base%i_%s" % (i, config["username"])
-            machine.base_names.append(name)
-            middle_ip_base, postfix_ip_base = network.next_configured_ip(
-                config, middle_ip_base, postfix_ip_base
-            )
-        else:
-            # Base images for resource manager images
-            # Use KubeEdge setup code for mist computing.
-            rm = config_access.orchestrator_name(config) or "none"
-            if rm == "mist":
-                rm = "kubeedge"
-            profile_token = _base_profile_token(config)
-
-            if machine.cloud_controller + machine.clouds > 0:
-                ip = "%s.%s.%s" % (
-                    config["infrastructure"]["prefixIP"],
-                    middle_ip_base,
-                    postfix_ip_base,
-                )
-                machine.base_ips.append(ip)
-
-                name = "base_cloud_%s_%s_%i_%s" % (rm, profile_token, i, config["username"])
-                machine.base_names.append(name)
-                middle_ip_base, postfix_ip_base = network.next_configured_ip(
-                    config, middle_ip_base, postfix_ip_base
-                )
-
-            if machine.edges > 0:
-                ip = "%s.%s.%s" % (
-                    config["infrastructure"]["prefixIP"],
-                    middle_ip_base,
-                    postfix_ip_base,
-                )
-                machine.base_ips.append(ip)
-
-                name = "base_edge_%s_%s_%i_%s" % (rm, profile_token, i, config["username"])
-                machine.base_names.append(name)
-                middle_ip_base, postfix_ip_base = network.next_configured_ip(
-                    config, middle_ip_base, postfix_ip_base
-                )
-
-            if machine.endpoints > 0:
-                ip = "%s.%s.%s" % (
-                    config["infrastructure"]["prefixIP"],
-                    middle_ip_base,
-                    postfix_ip_base,
-                )
-                machine.base_ips.append(ip)
-
-                name = "base_endpoint_%s_%i_%s" % (profile_token, i, config["username"])
-                machine.base_names.append(name)
-                middle_ip_base, postfix_ip_base = network.next_configured_ip(
-                    config, middle_ip_base, postfix_ip_base
-                )
+    machine_tiers = (
+        (machine, {
+            tier for tier, count in (
+                ("cloud", machine.cloud_controller + machine.clouds),
+                ("edge", machine.edges),
+                ("endpoint", machine.endpoints),
+            ) if count
+        })
+        for machine, _ in zip(machines, nodes_per_machine)
+    )
+    for machine, name, ip in _base_ip_names(config, machine_tiers):
+        machine.base_names.append(name)
+        machine.base_ips.append(ip)
 
 
 def copy(config, machines):
@@ -1382,13 +1462,14 @@ def launch_vms(config, machines):
             job.result()
 
 
-def start_vms(config, machines, runner=None):
+def start_vms(config, machines, runner=None, *, placement_backed=False):
     """Create and launch QEMU cloud and edge VMs
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
         runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
+        placement_backed: The owner buckets already contain canonical placements.
     """
     logging.info("Start VM creation using QEMU")
 
@@ -1407,12 +1488,8 @@ def start_vms(config, machines, runner=None):
     base_image(config, machines, runner=runner)
 
     # Create VM overlay images for all tiers in one playbook call
-    if any(
-        [
-            config["infrastructure"]["cloud_nodes"],
-            config["infrastructure"]["edge_nodes"],
-            config["infrastructure"]["endpoint_nodes"],
-        ]
+    if placement_backed or any(
+        config["infrastructure"][f"{tier}_nodes"] for tier in ("cloud", "edge", "endpoint")
     ):
         cloud_vm_nodes_by_host = orchestration_schema.tier_vm_nodes_by_host(machines, "cloud")
         cloud_base_image_by_host = orchestration_schema.tier_base_image_by_host(machines, "cloud")
@@ -1449,13 +1526,20 @@ def start_vms(config, machines, runner=None):
     launch_vms(config, machines)
 
 
-def start(config, machines):
+def start(config, machines, *, guests=None):
     """Manage infrastructure provider QEMU
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
+        guests: Optional canonical identities with their individual VM placements.
     """
+    if guests is not None:
+        guests = tuple(guests)
+        generate.validate_placements(
+            (guest.placement for guest in guests),
+            cpu_pin=config["infrastructure"].get("cpu_pin"),
+        )
     logging.info("Set up QEMU")
     m.gather_ips(config, machines)
     m.gather_ssh(config, machines)
@@ -1467,8 +1551,9 @@ def start(config, machines):
     infrastructure.create_keypair(config, machines)
     runner = ansible.AnsibleRunner(config, machines)
 
-    ansible.create_inventory_machine(config, machines)
-    ansible.create_inventory_vm(config, machines)
+    inventory_options = {"placement_backed": True} if guests is not None else {}
+    ansible.create_inventory_machine(config, machines, **inventory_options)
+    ansible.create_inventory_vm(config, machines, **inventory_options)
     ansible.generate_group_vars(
         config,
         machines,
@@ -1479,9 +1564,12 @@ def start(config, machines):
     )
     ansible.copy(config, machines)
 
-    generate.start(config, machines)
+    if guests is None:
+        generate.start(config, machines)
+    else:
+        generate.start(config, machines, guests=guests)
     copy(config, machines)
 
     logging.info("Setting up the infrastructure")
-    start_vms(config, machines, runner=runner)
+    start_vms(config, machines, runner=runner, **inventory_options)
     infrastructure.add_ssh(config, machines)

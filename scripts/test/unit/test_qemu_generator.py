@@ -1,15 +1,118 @@
 """Unit tests for QEMU configuration generation."""
 
+from dataclasses import replace
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from xml.etree import ElementTree
 
+from infrastructure.machine import Machine
 from infrastructure.qemu import generate
+from infrastructure.qemu import qemu
+from input.configuration.resolved_experiment import Resource, VmSpec, freeze
+from modules.infrastructure.qemu.placement import Placement
 
 
 class QemuGeneratorTests(unittest.TestCase):
+    """Validate rendered domain resources and cloud-init identity."""
+
+    def test_placement_preflight_rejects_unrenderable_limits_and_pins(self):
+        """Invalid canonical settings fail with the affected VM and limit."""
+        spec = VmSpec(2, 1.0, 1.0, 0.0, 0.0)
+        resource = Resource(7, "cloud", "cloud", 0, spec, freeze({}))
+        cases = (
+            (replace(spec, cpu_quota=1e-20), (), "quota"),
+            (replace(spec, cpu_quota=0.00999), (), "quota"),
+            (replace(spec, cpu_quota=1e308), (), "quota"),
+            (replace(spec, memory_gb=0.0), (), "memory"),
+            (replace(spec, memory_gb=1e308), (), "memory"),
+            (replace(spec, cores=0), (), "cores"),
+            (replace(spec, cores=65536), (), "cores"),
+            (spec, (4,), "pins"),
+            (spec, (4, 4), "pins"),
+            (spec, (4, -1), "pins"),
+            (spec, (4, 16384), "pins"),
+        )
+        for vm_spec, pins, field in cases:
+            with self.subTest(spec=vm_spec, pins=pins):
+                row = Placement(replace(resource, spec=vm_spec), "local", pins)
+                with self.assertRaisesRegex(ValueError, f"VM 7.*{field}"):
+                    generate.validate_placements((row,))
+
+    def test_preflight_rejects_pin_reuse_only_within_one_owner(self):
+        """A CPU ID identifies a host-local core."""
+        spec = VmSpec(1, 1.0, 0.0, 0.0, 0.0)
+        first = Placement(Resource(1, "cloud", "cloud", 0, spec, freeze({})), "local", (4,))
+        second = replace(first, resource=replace(first.resource, vm_id=2))
+        with self.assertRaisesRegex(ValueError, "VM 2.*pins.*local"):
+            generate.validate_placements((first, second), cpu_pin=True)
+        generate.validate_placements((first, replace(second, owner_id="user@worker")),
+                                     cpu_pin=True)
+        with self.assertRaisesRegex(ValueError, "VM 1.*pins"):
+            generate.validate_placements((replace(first, cpu_pins=()),), cpu_pin=True)
+
+    def test_placement_backed_xml_renders_individual_same_tier_specs(self):
+        """Use canonical CPU, memory, quota and disk limits per domain."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            ssh_key = root / "id_rsa"
+            ssh_key.with_suffix(".pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
+            config = {
+                "tmp_dir": str(root),
+                "ssh_key": str(ssh_key),
+                "domains": {
+                    "software": {"modules": [{"id": "none", "type": "none", "config": {}}]}
+                },
+                "infrastructure": {"base_path": str(root)},
+            }
+            specs = (VmSpec(2, 0.1, 0.25, 1.25, 0.5), VmSpec(1, 1.5, 0.75, 0.0, 0.0))
+            guest_names = ("cloud_controller_operator", "cloud9_operator")
+            guests = tuple(
+                qemu.Guest(
+                    Placement(Resource(index, str(index), "cloud", 0, spec, freeze({})),
+                              "local", pins),
+                    name,
+                    f"192.168.1.{index}",
+                )
+                for index, (name, spec, pins) in enumerate(
+                    zip(guest_names, specs, ((4, 17), ())), start=8
+                )
+            )
+            machine = Machine("local", True)
+            machine.base_names.append("base0_operator")
+            machine.base_ips.append("192.168.90.2")
+            with mock.patch.object(machine, "process", return_value=[(["1\n"], [])]):
+                with mock.patch.object(generate, "_bridge_runtime_overrides",
+                                       return_value=("virbr0", "192.168.1.1")):
+                    generate.start(config, [machine], guests=guests)
+
+            first, second, base = (
+                ElementTree.parse(root / f"domain_{name}.xml")
+                for name in (*guest_names, "base0_operator")
+            )
+            self.assertEqual(first.findtext("vcpu"), "2")
+            self.assertEqual(first.findtext("memory"), "104858")
+            self.assertEqual(first.findtext("cputune/quota"), "25000")
+            self.assertEqual([node.attrib for node in first.findall("cputune/vcpupin")],
+                             [{"vcpu": "0", "cpuset": "4"}, {"vcpu": "1", "cpuset": "17"}])
+            self.assertEqual(first.findtext(".//iotune/read_bytes_sec"), "1250000")
+            self.assertEqual(first.findtext(".//iotune/write_bytes_sec_max"), "500000")
+            self.assertEqual(second.findtext("memory"), "1572864")
+            self.assertEqual(second.findtext("cputune/quota"), "75000")
+            self.assertEqual(second.findtext(".//iotune/read_bytes_sec"), "0")
+            self.assertEqual(second.findall("cputune/vcpupin"), [])
+            self.assertEqual(base.findtext("memory"), "1048576")
+            self.assertIn("192.168.1.8/16", (root / "user_data_cloud_controller_operator.yml")
+                          .read_text(encoding="utf-8"))
+
+    def test_canonical_storage_limits_cannot_round_to_unlimited_or_overflow(self):
+        """Reject values outside the representable nonzero libvirt range."""
+        for limit in (0.0000001, 1_000_000_001.0):
+            with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "storage.*bytes"):
+                generate._storage_bytes_per_second(limit)  # pylint: disable=protected-access
+
     def test_memory_gib_to_kib_rounds_up_only_when_needed(self):
         cases = (
             (0.5, 524288),
