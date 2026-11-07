@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
@@ -19,6 +20,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -39,6 +41,93 @@ _MODEL_HASHES = {
     "model.tflite": "a6e60eb9b50ca82aedbe12f1340b3bfbc57d1e771b71d2f98bfed3cd01e339f9",
     "labels.txt": "0b3bf061c4308369f2bba235681459528ea80dbb97c8abd697d2d1ff07dfbc98",
 }
+_ASSET_ARCHIVES = {
+    "flower": {
+        "url": "https://storage.googleapis.com/download.tensorflow.org/example_images/flower_photos.tgz",
+        "sha256": "4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c",
+        "bytes": 228813984, "compressed_cap": 256 * 1024**2, "decoded_cap": 256 * 1024**2,
+    },
+    "model": {
+        "url": "https://storage.googleapis.com/download.tensorflow.org/models/"
+               "mobilenet_v1_2018_02_22/mobilenet_v1_1.0_224.tgz",
+        "sha256": "1ccb74dbd9c5f7aea879120614e91617db9534bdfaa53dfea54b7c14162e126b",
+        "bytes": 94321541, "compressed_cap": 128 * 1024**2, "decoded_cap": 128 * 1024**2,
+    },
+    "labels": {
+        "url": "https://storage.googleapis.com/download.tensorflow.org/models/"
+               "mobilenet_v1_1.0_224_frozen.tgz",
+        "sha256": "366a2d53008df0d2a82b375e2020bbc57e43bbe19971370e47b7f74ea0aaab91",
+        "bytes": 19158152, "compressed_cap": 32 * 1024**2, "decoded_cap": 32 * 1024**2,
+    },
+}
+_CATEGORIES = ("daisy", "dandelion", "roses", "sunflowers", "tulips")
+_INPUT_SET = "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1"
+# The parent owns this exact child and enforces a hard archive deadline, including DNS.
+# This fixed worker has no retry, redirect, ambient proxy or caller-selected origin policy.
+_ASSET_DOWNLOAD = r'''
+import hashlib,json,os,signal,ssl,stat,sys,time,urllib.request
+url,destination,size,digest,seconds=sys.argv[1:]
+size=int(size)
+started=time.monotonic()
+started_at=time.time()
+deadline=started+float(seconds)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,*args,**kwargs):
+        raise ValueError("Asset redirects are unsupported")
+def expired(*_args):
+    raise TimeoutError("Asset connect/read deadline exceeded")
+def remaining():
+    value=min(10.0,deadline-time.monotonic())
+    if value<=0:
+        raise TimeoutError("Asset archive deadline exceeded")
+    signal.setitimer(signal.ITIMER_REAL,value)
+    return value
+signal.signal(signal.SIGALRM,expired)
+try:
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect(),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    request=urllib.request.Request(url,headers={"Accept-Encoding":"identity"})
+    with opener.open(request,timeout=remaining()) as response:
+        if response.status!=200 or response.geturl()!=url:
+            raise ValueError("Asset response source/status differs")
+        length=response.headers.get("Content-Length")
+        if length is None or int(length)!=size:
+            raise ValueError("Asset Content-Length differs")
+        if response.headers.get("Content-Encoding","identity").lower()!="identity":
+            raise ValueError("Asset content encoding differs")
+        count=0
+        hashed=hashlib.sha256()
+        fd=int(destination)
+        info=os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid()
+            or stat.S_IMODE(info.st_mode)!=0o600 or info.st_size!=0
+            or info.st_nlink!=1 or os.lseek(fd,0,os.SEEK_CUR)!=0):
+            raise ValueError("Asset output descriptor differs")
+        with os.fdopen(fd,"wb",closefd=False) as output:
+            while True:
+                remaining()
+                chunk=response.read(min(65536,size-count+1))
+                if not chunk:
+                    break
+                if len(chunk)>size-count:
+                    raise ValueError("Asset response exceeds exact byte bound")
+                output.write(chunk)
+                hashed.update(chunk)
+                count+=len(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if count!=size or hashed.hexdigest()!=digest:
+            raise ValueError("Asset response length/SHA-256 differs")
+        print(json.dumps({"url":url,"final_url":response.geturl(),"status":response.status,
+            "bytes":count,"sha256":hashed.hexdigest(),"elapsed":time.monotonic()-started,
+            "started_at_unix":started_at,"finished_at_unix":time.time(),
+            "certificate_verification":"default verified HTTPS context","redirects":0}))
+except BaseException as error:
+    print(json.dumps({"failure_type":type(error).__name__,"detail":str(error)[:4096]}),file=sys.stderr)
+    raise SystemExit(1)
+finally:
+    signal.setitimer(signal.ITIMER_REAL,0)
+'''
 _MAX_FILE = 128 * 1024**2
 _MAX_ARCHIVE = 512 * 1024**2
 _MAX_UNCOMPRESSED = 1024**3
@@ -94,7 +183,7 @@ def _publish(path, value):
 def _source_git(role):
     relevant = [
         str(_SRC / "build_image.py"), str(_SRC / role), str(_SRC.parent / "README.md"),
-        str(_SRC / ("images" if role == "publisher" else "model")),
+        str(_SRC / "assets"),
     ]
 
     def git(*args):
@@ -166,6 +255,501 @@ def _fixed_from(data):
         raise ValueError("Expected exactly one literal pinned FROM stage")
 
 
+def _asset_identity(info):
+    return tuple(getattr(info, key) for key in (
+        "st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_nlink", "st_size",
+        "st_mtime_ns", "st_ctime_ns",
+    ))
+
+
+def _asset_same(directory, name, descriptor):
+    """Compare a single anchored name to its still-held inode without following links."""
+    try:
+        named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    held = os.fstat(descriptor)
+    return (named.st_dev, named.st_ino) == (held.st_dev, held.st_ino)
+
+
+def _asset_check_directory(path, descriptor):
+    held = os.fstat(descriptor)
+    named = path.stat(follow_symlinks=False)
+    fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid")
+    if (path.resolve() != path or not stat.S_ISDIR(held.st_mode)
+        or held.st_uid != os.getuid() or stat.S_IMODE(held.st_mode) != 0o700
+        or any(getattr(named, key) != getattr(held, key) for key in fields)):
+        raise ValueError("Asset directory ownership or binding changed")
+
+
+def _asset_close(descriptor, owner, primary):
+    """Attempt owned close once; retain any earlier failure and annotate uncertainty."""
+    try:
+        os.close(descriptor)
+    except BaseException as error:
+        if primary is None:
+            raise
+        primary.add_note(f"Asset {owner} close unverified: {error}")
+
+
+@contextmanager
+def _asset_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        _asset_check_directory(path, descriptor)
+        yield descriptor
+    finally:
+        _asset_close(descriptor, "cache directory", sys.exception())
+
+
+def _asset_link(descriptor, directory, name):
+    """Linux fd-source linking requires the explicit destination dirfd; no path fallback."""
+    os.link(f"/proc/self/fd/{descriptor}", name, dst_dir_fd=directory, follow_symlinks=True)
+
+
+def _asset_receipt(directory, name, raw):
+    """Publish only acquisition evidence into its held attempt directory."""
+    if name not in ("stdout", "stderr", "acquisition.json"):
+        raise ValueError("Unexpected acquisition receipt name")
+    temporary = ".receipt-" + os.urandom(16).hex()
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(os.dup(descriptor), "wb") as output:
+            output.write(raw)
+            output.flush()
+            os.fsync(output.fileno())
+        _asset_link(descriptor, directory, name)
+        if not _asset_same(directory, name, descriptor):
+            raise ValueError("Acquisition receipt binding changed")
+        os.fsync(directory)
+    finally:
+        primary = sys.exception()
+        try:
+            if _asset_same(directory, temporary, descriptor):
+                os.unlink(temporary, dir_fd=directory)
+        except BaseException as error:
+            if primary is None:
+                raise
+            primary.add_note(f"Asset receipt temporary unlink unverified: {error}")
+        finally:
+            _asset_close(descriptor, "receipt", primary if primary is not None else sys.exception())
+
+
+def _asset_archive(path, record, selected, *, directory=None, descriptor=None, promotion=None):
+    """Read this pinned source's finite regular/directory tar stream without extraction."""
+    result, names, photos = {}, set(), {category: [] for category in _CATEGORIES}
+    fd = (os.dup(descriptor) if descriptor is not None else os.open(
+        path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=directory))
+    with os.fdopen(fd, "rb") as source:
+        source.seek(0)
+        before = os.fstat(source.fileno())
+        links = 1
+        if promotion is not None:
+            attempt_fd, output_fd = promotion
+            if (not _asset_same(attempt_fd, "payload.partial", output_fd)
+                or not _asset_same(directory, path, output_fd)
+                or (before.st_dev, before.st_ino) != (
+                    os.fstat(output_fd).st_dev, os.fstat(output_fd).st_ino)):
+                raise ValueError("Asset promotion inode binding changed")
+            links = 2
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+            or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != links
+            or before.st_size != record["bytes"] or before.st_size > record["compressed_cap"]):
+            raise ValueError("Unsafe or changed asset archive size/ownership")
+        hashed = hashlib.sha256()
+        while chunk := source.read(65536):
+            hashed.update(chunk)
+        if hashed.hexdigest() != record["sha256"]:
+            raise ValueError("Asset archive SHA-256 differs")
+        source.seek(0)
+        decoded = 0
+        with gzip.GzipFile(fileobj=source) as stream:
+            def read(size):
+                nonlocal decoded
+                if not 0 <= size <= record["decoded_cap"] - decoded:
+                    raise ValueError("Asset decoded stream exceeds its budget")
+                value = stream.read(size)
+                decoded += len(value)
+                return value
+
+            while True:
+                block = read(512)
+                if len(block) != 512:
+                    raise ValueError("Truncated asset tar header")
+                if block == b"\0" * 512:
+                    if read(512) != b"\0" * 512:
+                        raise ValueError("Invalid asset tar end marker")
+                    while True:
+                        remaining = record["decoded_cap"] - decoded
+                        if remaining <= 0:
+                            raise ValueError("Asset decoded stream exhausted its budget before EOF")
+                        tail = read(min(65536, remaining))
+                        if not tail:
+                            break
+                        if tail.strip(b"\0"):
+                            raise ValueError("Unexpected asset trailing stream")
+                    break
+                member = tarfile.TarInfo.frombuf(block, "utf-8", "strict")
+                name = PurePosixPath(member.name)
+                if (member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                    or name.is_absolute() or ".." in name.parts or "\\" in member.name
+                    or str(name) in names or len(names) >= 8192
+                    or not 0 <= member.size <= _MAX_FILE
+                    or (member.isdir() and member.size)):
+                    raise ValueError("Unsupported or duplicate asset tar member")
+                names.add(str(name))
+                if (member.isfile() and len(name.parts) == 3
+                    and name.parts[0] == "flower_photos" and name.parts[1] in photos
+                    and member.name.endswith(".jpg")):
+                    photos[name.parts[1]].append(member.name)
+                expected = selected.get(member.name)
+                if expected and (member.size != expected.get("bytes", member.size)
+                                 or member.size > expected["limit"]):
+                    raise ValueError("Selected asset member size differs")
+                chunks, remaining = [], member.size
+                while remaining:
+                    chunk = read(min(65536, remaining))
+                    if not chunk:
+                        raise ValueError("Truncated asset member")
+                    if expected:
+                        chunks.append(chunk)
+                    remaining -= len(chunk)
+                padding = (-member.size) % 512
+                if len(read(padding)) != padding:
+                    raise ValueError("Truncated asset padding")
+                if expected:
+                    value = b"".join(chunks)
+                    if _sha(value) != expected["sha256"]:
+                        raise ValueError("Selected asset member SHA-256 differs")
+                    result[member.name] = value
+        if _asset_identity(before) != _asset_identity(os.fstat(source.fileno())):
+            raise ValueError("Asset archive identity changed during verification")
+        if _asset_identity(before) != _asset_identity(
+                os.stat(path, dir_fd=directory, follow_symlinks=False)):
+            raise ValueError("Asset cache entry changed during verification")
+        if promotion is not None and not _asset_same(attempt_fd, "payload.partial", output_fd):
+            raise ValueError("Asset partial binding changed during final verification")
+    if set(result) != set(selected):
+        raise ValueError("Missing selected asset member")
+    return result, photos
+
+
+def _asset_preserve(output_fd, attempt_fd, cap):
+    """Keep rejected raw bytes reachable before rollback or the final descriptor close."""
+    if _asset_same(attempt_fd, "payload.partial", output_fd):
+        return {"name": "payload.partial", "complete": True, "method": "held partial"}
+    try:
+        _asset_link(output_fd, attempt_fd, "payload.partial")
+        if not _asset_same(attempt_fd, "payload.partial", output_fd):
+            raise ValueError("Restored asset partial binding changed")
+        os.fsync(attempt_fd)
+        return {"name": "payload.partial", "complete": True, "method": "restored link"}
+    except (OSError, ValueError) as link_error:
+        restoration = str(link_error)
+    name = "diagnostic-" + os.urandom(16).hex() + ".partial"
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                 0o600, dir_fd=attempt_fd)
+    before, count, hashed = os.fstat(output_fd), 0, hashlib.sha256()
+    try:
+        with os.fdopen(os.dup(fd), "wb") as output:
+            while count < cap:
+                chunk = os.pread(output_fd, min(65536, cap - count), count)
+                if not chunk:
+                    break
+                output.write(chunk)
+                count += len(chunk)
+                hashed.update(chunk)
+            output.flush()
+            os.fsync(output.fileno())
+        if not _asset_same(attempt_fd, name, fd):
+            raise ValueError("Asset diagnostic binding changed")
+        os.fsync(attempt_fd)
+        stable = _asset_identity(before) == _asset_identity(os.fstat(output_fd))
+        return {"name": name, "complete": stable and count == before.st_size,
+                "bytes": count, "sha256": hashed.hexdigest(), "method": "bounded fd copy",
+                "stable": stable, "truncated": count < before.st_size,
+                "link_error": restoration}
+    finally:
+        _asset_close(fd, "preservation", sys.exception())
+
+
+def _cached_asset(cache, record, selected, deadline, *, cache_fd=None):
+    if cache_fd is None:
+        with _asset_directory(cache) as held:
+            return _cached_asset(cache, record, selected, deadline, cache_fd=held)
+    _asset_check_directory(cache, cache_fd)
+    name = record["sha256"] + ".tgz"
+    try:
+        os.stat(name, dir_fd=cache_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pass
+    else:
+        result = _asset_archive(name, record, selected, directory=cache_fd)
+        _asset_check_directory(cache, cache_fd)
+        return result
+    timeout = min(600, deadline - time.monotonic())
+    if timeout <= 0:
+        raise TimeoutError("Aggregate asset acquisition deadline exceeded")
+    attempt_name = "acquire-" + os.urandom(16).hex()
+    _asset_check_directory(cache, cache_fd)
+    os.mkdir(attempt_name, 0o700, dir_fd=cache_fd)
+    attempt_fd = os.open(attempt_name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, dir_fd=cache_fd)
+    try:
+        return _acquire_asset(cache, cache_fd, attempt_name, attempt_fd, name, record,
+                              selected, timeout)
+    finally:
+        # The acquisition owns its output descriptor, including every failure path.
+        _asset_close(attempt_fd, "attempt directory", sys.exception())
+
+
+def _acquire_asset(cache, cache_fd, attempt_name, attempt_fd, name, record, selected, timeout):
+    attempt = cache / attempt_name
+    child, failure, stdout, stderr = None, None, b"", b""
+    cleanup_verified, promoted, preservation = False, False, None
+    output_fd = None
+    started = time.monotonic()
+
+    def bindings():
+        _asset_check_directory(cache, cache_fd)
+        _asset_check_directory(attempt, attempt_fd)
+        if not _asset_same(cache_fd, attempt_name, attempt_fd):
+            raise ValueError("Asset attempt binding changed")
+
+    def rollback():
+        nonlocal preservation
+        if output_fd is None:
+            return
+        try:
+            preservation = _asset_preserve(output_fd, attempt_fd, record["compressed_cap"])
+        except BaseException as error:
+            preservation = {"complete": False, "error": str(error)}
+            failure.add_note(f"Asset raw-byte preservation unverified: {error}")
+        try:
+            if promoted:
+                if not _asset_same(cache_fd, name, output_fd):
+                    failure.add_note("Asset final rollback unverified: named inode changed")
+                elif preservation.get("complete"):
+                    os.unlink(name, dir_fd=cache_fd)
+                    os.fsync(cache_fd)
+                else:
+                    failure.add_note("Asset final retained: complete raw-byte preservation unverified")
+        except BaseException as error:
+            failure.add_note(f"Asset final rollback unverified: {error}")
+
+    try:
+        try:
+            bindings()
+            output_fd = os.open("payload.partial", os.O_RDWR | os.O_CREAT | os.O_EXCL
+                                | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=attempt_fd)
+            bindings()
+            argv = [sys.executable, "-I", "-B", "-c", _ASSET_DOWNLOAD, record["url"],
+                    str(output_fd), str(record["bytes"]), record["sha256"], str(timeout)]
+            child = subprocess.Popen(  # pylint: disable=consider-using-with
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={}, close_fds=True, pass_fds=(output_fd,),
+            )
+            stdout, stderr = child.communicate(
+                timeout=max(.001, timeout - (time.monotonic() - started)))
+            bindings()
+            if child.returncode != 0 or stderr or len(stdout) > 16384:
+                raise ValueError("Fixed asset download child failed")
+            observed = json.loads(stdout, object_pairs_hook=_unique)
+            if any(observed.get(key) != value for key, value in {
+                "url": record["url"], "final_url": record["url"], "status": 200,
+                "bytes": record["bytes"], "sha256": record["sha256"], "redirects": 0,
+                "certificate_verification": "default verified HTTPS context",
+            }.items()):
+                raise ValueError("Fixed asset download observation differs")
+            _asset_archive("payload.partial", record, selected, directory=attempt_fd,
+                           descriptor=output_fd)
+            before = os.fstat(output_fd)
+            bindings()
+            if not _asset_same(attempt_fd, "payload.partial", output_fd):
+                raise ValueError("Asset partial binding changed before promotion")
+            try:
+                _asset_link(output_fd, cache_fd, name)
+            except FileExistsError:
+                result = _asset_archive(name, record, selected, directory=cache_fd)
+            else:
+                promoted = True
+                after = os.fstat(output_fd)
+                fields = ("st_dev", "st_ino", "st_mode", "st_uid", "st_gid", "st_size",
+                          "st_mtime_ns")
+                if (before.st_nlink != 1 or after.st_nlink != 2
+                    or any(getattr(before, key) != getattr(after, key) for key in fields)):
+                    raise ValueError("Asset partial changed during promotion")
+                result = _asset_archive(name, record, selected, directory=cache_fd,
+                                        promotion=(attempt_fd, output_fd))
+                verified = os.fstat(output_fd)
+                bindings()
+                os.fsync(output_fd)
+                os.fsync(cache_fd)
+                if not _asset_same(attempt_fd, "payload.partial", output_fd):
+                    raise ValueError("Asset partial binding changed after promotion")
+                os.unlink("payload.partial", dir_fd=attempt_fd)
+                final = os.fstat(output_fd)
+                if (final.st_nlink != 1
+                    or any(getattr(verified, key) != getattr(final, key) for key in fields)
+                    or not _asset_same(cache_fd, name, output_fd)):
+                    raise ValueError("Asset final binding changed after partial removal")
+                os.fsync(attempt_fd)
+                os.fsync(cache_fd)
+            bindings()
+        except BaseException as exc:
+            failure = exc
+            if isinstance(exc, subprocess.TimeoutExpired):
+                stdout, stderr = exc.output or b"", exc.stderr or b""
+        finally:
+            if child is not None:
+                try:
+                    if child.poll() is None:
+                        child.kill()
+                    child.wait(timeout=3)
+                    cleanup_verified = True
+                    if failure is not None:
+                        stdout, stderr = child.communicate(timeout=3)
+                except BaseException as error:
+                    if failure is None:
+                        failure = error
+                    else:
+                        failure.add_note(f"Asset child cleanup unverified: {error}")
+        if failure is not None:
+            rollback()
+
+        def receipt():
+            return canonical_json({
+                "url": record["url"], "archive_sha256": record["sha256"],
+                "archive_bytes": record["bytes"], "start_monotonic": started,
+                "end_monotonic": time.monotonic(), "deadline_seconds": timeout,
+                "returncode": child.returncode if child is not None else None,
+                "child_pid": getattr(child, "pid", None),
+                "child_cleanup_verified": cleanup_verified,
+                "failure_type": type(failure).__name__ if failure else None,
+                "secondary_errors": list(getattr(failure, "__notes__", ())),
+                "cache_promoted_or_verified_winner": failure is None,
+                "partial_exists": output_fd is not None and _asset_same(
+                    attempt_fd, "payload.partial", output_fd),
+                "raw_preservation": preservation,
+            }) + b"\n"
+
+        try:
+            for stream, raw in (("stdout", stdout), ("stderr", stderr)):
+                if failure is None:
+                    bindings()
+                _asset_receipt(attempt_fd, stream, raw[:16384])
+                if failure is None:
+                    bindings()
+            _asset_receipt(attempt_fd, "acquisition.json", receipt())
+            if failure is None:
+                bindings()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            else:
+                failure.add_note(f"Asset acquisition receipt failed: {error}")
+            rollback()
+            try:
+                _asset_receipt(attempt_fd, "acquisition.json", receipt())
+            except BaseException as secondary:
+                failure.add_note(f"Asset acquisition receipt failed: {secondary}")
+        if failure is not None:
+            raise failure
+        return result
+    finally:
+        if output_fd is not None:
+            _asset_close(output_fd, "output", sys.exception())
+
+
+def _asset_inputs(role):
+    cache = _SRC / ".asset-cache"
+    cache.mkdir(mode=0o700, exist_ok=True)
+    with _asset_directory(cache) as cache_fd:
+        result = _selected_asset_inputs(role, cache, cache_fd)
+        _asset_check_directory(cache, cache_fd)
+        return result
+
+
+def _selected_asset_inputs(role, cache, cache_fd):
+    """Select only the fixed licensed photos or exact model/labels from private cache."""
+    raw = _regular(_SRC / "assets/inputs.json", 2 * 1024**2)
+    manifest = json.loads(raw, object_pairs_hook=_unique)
+    if (manifest.get("kind") != "ContinuumClassificationAssetInputs"
+        or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
+        or manifest.get("input_set") != _INPUT_SET):
+        raise ValueError("Unexpected fixed classification asset manifest")
+    deadline = time.monotonic() + 1800
+    inputs = {"src/classification-inputs.json": raw}
+    if role == "publisher":
+        photos, record = manifest["photos"], _ASSET_ARCHIVES["flower"]
+        if any(photos[key] != record[target] for key, target in (
+            ("url", "url"), ("archive_sha256", "sha256"), ("archive_bytes", "bytes"),
+        )):
+            raise ValueError("Unexpected flower archive source")
+        images = photos["images"]
+        selected = {}
+        for category in _CATEGORIES:
+            group = sorted((i for i in images if i["category"] == category),
+                           key=lambda image: image["member"])
+            if len(group) != 12:
+                raise ValueError("Expected twelve flower images per category")
+            for rank, image in enumerate(group, 1):
+                if (image["member"] in selected or not image["member"].startswith(
+                        f"flower_photos/{category}/") or not image["member"].endswith(".jpg")
+                    or len(PurePosixPath(image["member"]).parts) != 3
+                    or image["context_path"] != f"src/images/flower_{category}_{rank:02d}.JPEG"
+                    or type(image["bytes"]) is not int or not 0 < image["bytes"] <= 1024**2
+                    or re.fullmatch(r"[0-9a-f]{64}", image["sha256"]) is None
+                    or not isinstance(image["dimensions"], list) or len(image["dimensions"]) != 2
+                    or any(type(n) is not int or not 0 < n <= 10000 for n in image["dimensions"])
+                    or not isinstance(image["attribution"], str) or not image["attribution"]
+                    or "\n" in image["attribution"] or "\r" in image["attribution"]):
+                    raise ValueError("Unexpected flower selection/destination")
+                selected[image["member"]] = {**image, "limit": 1024**2}
+        if len(images) != 60 or len(selected) != 60:
+            raise ValueError("Expected exactly sixty flower images")
+        license_name = photos["license_member"]
+        if license_name != "flower_photos/LICENSE.txt":
+            raise ValueError("Unexpected flower license member")
+        # License size is bounded independently; its exact full SHA binds every attribution line.
+        license_record = {"sha256": photos["license_sha256"], "limit": 2 * 1024**2}
+        # The source license size is read from its pinned archive, unlike selected image sizes.
+        selected[license_name] = license_record
+        values, actual = _cached_asset(cache, record, selected, deadline, cache_fd=cache_fd)
+        if any(sorted(actual[category])[:12] != sorted(i["member"] for i in images
+               if i["category"] == category) for category in _CATEGORIES):
+            raise ValueError("Flower selection differs from lexical source membership")
+        notice = _regular(_SRC / "assets/flower60.NOTICE.txt", 2 * 1024**2)
+        license_lines, notice_lines = values[license_name].decode().splitlines(), notice.decode().splitlines()
+        if (any(line not in notice_lines for line in license_lines[:3])
+            or any(image["attribution"] not in license_lines
+                   or image["attribution"] not in notice_lines for image in images)):
+            raise ValueError("Missing exact flower notice/attribution")
+        inputs.update({image["context_path"]: values[image["member"]] for image in images})
+        inputs["src/flower60.NOTICE.txt"] = notice
+    else:
+        if not manifest["model_labels"]["notice_binding"].startswith("pending"):
+            raise ValueError("Model/label notice binding requires separate adjudication")
+        sources = manifest["model_labels"]["sources"]
+        if len(sources) != 2 or {r["kind"] for r in sources} != {"model", "labels"}:
+            raise ValueError("Expected exact model and label archives")
+        for source in sources:
+            record = _ASSET_ARCHIVES[source["kind"]]
+            name = "model.tflite" if source["kind"] == "model" else "labels.txt"
+            member = ("./mobilenet_v1_1.0_224.tflite" if name == "model.tflite"
+                      else "mobilenet_v1_1.0_224/labels.txt")
+            if (source["url"] != record["url"] or source["archive_sha256"] != record["sha256"]
+                or source["archive_bytes"] != record["bytes"] or source["member"] != member
+                or source["member_sha256"] != _MODEL_HASHES[name]):
+                raise ValueError("Unexpected exact model/label source")
+            values, _photos = _cached_asset(cache, record,
+                {member: {"bytes": source["bytes"], "sha256": _MODEL_HASHES[name],
+                          "limit": _MAX_FILE}}, deadline, cache_fd=cache_fd)
+            inputs["src/" + name] = values[member]
+    return inputs, manifest["input_set"], _sha(raw)
+
+
 def prepare(role, wheelhouse, output):
     """Snapshot exactly one role's internal candidate inputs into a fresh private allocation."""
     directory = _fresh(output)
@@ -180,16 +764,8 @@ def prepare(role, wheelhouse, output):
         _fixed_from(inputs["Dockerfile"])
         for name in (role + ".py", "requirements.txt"):
             inputs["src/" + name] = _regular(_SRC / role / "src" / name)
-        if role == "publisher":
-            for number in range(1, 61):
-                name = f"ILSVRC2012_val_{number:08d}.JPEG"
-                inputs["src/images/" + name] = _regular(_SRC / "images" / name)
-        else:
-            for name, digest in _MODEL_HASHES.items():
-                data = _regular(_SRC / "model" / name)
-                if _sha(data) != digest:
-                    raise ValueError(f"Changed exact model/labels input: {name}")
-                inputs["src/" + name] = data
+        assets, input_set, manifest_sha256 = _asset_inputs(role)
+        inputs.update(assets)
         inputs.update({
             "wheels/" + name: data
             for name, data in _wheel_inputs(wheelhouse, inputs["src/requirements.txt"])
@@ -203,15 +779,25 @@ def prepare(role, wheelhouse, output):
             "role": role, "platform": "linux/amd64", "producer_git": source, "consumer_git": None,
             "base": {"reference": _BASE_REF, "config_digest": _BASE_CONFIG},
             "driver_sha256": _sha(_regular(Path(__file__).resolve())),
+            "input_set": input_set, "asset_manifest_sha256": manifest_sha256,
             "recipe_inputs": {
                 name: _sha(_regular(_SRC / role / name))
                 for name in ("docker.sh", "src/requirements.in")
             },
             "files": files,
-            "distribution": {"photos": "pending", "model_labels_notices": "pending"},
+            "distribution": {"photos": "approved-flower60-attribution-included"
+                             if role == "publisher" else "not_applicable",
+                             "model_labels_notices": "pending"},
         })
-    except Exception as exc:
-        _publish(directory / "failure.json", {"stage": "prepare", "detail": str(exc)})
+    except BaseException as exc:
+        try:
+            receipt = _publish(directory / "failure.json", {
+                "stage": "prepare", "detail": str(exc), "failure_type": type(exc).__name__,
+                "secondary_errors": list(getattr(exc, "__notes__", ())),
+            })
+            exc.add_note(f"Preparation receipt: {receipt}")
+        except BaseException as receipt_error:
+            exc.add_note(f"Preparation receipt failed: {receipt_error}")
         raise
 
 
@@ -517,6 +1103,13 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
             or expected["base"] != {"reference": _BASE_REF, "config_digest": _BASE_CONFIG}):
             raise ValueError("Prepared role/platform/base differs")
         context = _snapshot(prepared, expected, directory)
+        receipt["input_set"] = expected.get("input_set", "historical-unversioned")
+        if "input_set" in expected:
+            manifest_raw = _regular(context / "src/classification-inputs.json", 2 * 1024**2)
+            if (_sha(manifest_raw) != expected["asset_manifest_sha256"]
+                or json.loads(manifest_raw, object_pairs_hook=_unique)["input_set"] != expected["input_set"]):
+                raise ValueError("Prepared asset manifest identity differs")
+            receipt["asset_manifest_sha256"] = expected["asset_manifest_sha256"]
         _fixed_from(_regular(context / "Dockerfile"))
         write_private_receipt(directory / "expected.json", raw, "classification build inputs")
         binding = _admit_builder(admission, admission_sha, directory)

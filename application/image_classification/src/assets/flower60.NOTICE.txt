@@ -1,0 +1,72 @@
+Continuum approved flower60 fixture
+
+Source: https://storage.googleapis.com/download.tensorflow.org/example_images/flower_photos.tgz
+Archive SHA-256: 4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c
+Archived flower_photos/LICENSE.txt SHA-256: 701e91b9e9f46d1f9623fc793a00fd444fe2821f66b01f3a0ff4a73d82f49507
+
+All images in this archive are licensed under the Creative Commons By-Attribution License, available at:
+https://creativecommons.org/licenses/by/2.0/
+The photographers are listed below, thanks to all of them for making their work available, and please be sure to credit them for any use as per the license.
+
+Selected files retain their original bytes. Container destination names follow inputs.json.
+
+daisy/100080576_f52e8ee070_n.jpg CC-BY by mario - https://www.flickr.com/photos/64738468@N00/100080576/
+daisy/10140303196_b88d3d6cec.jpg CC-BY by Irene Grassi - https://www.flickr.com/photos/sun_sand_sea/10140303196/
+daisy/10172379554_b296050f82_n.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172379554/
+daisy/10172567486_2748826a8b.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172567486/
+daisy/10172636503_21bededa75_n.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172636503/
+daisy/102841525_bd6628ae3c.jpg CC-BY by Randen Pederson - https://www.flickr.com/photos/chefranden/102841525/
+daisy/1031799732_e7f4008c03.jpg CC-BY by Audrey - https://www.flickr.com/photos/audreyjm529/1031799732/
+daisy/10391248763_1d16681106_n.jpg CC-BY by Petras Gagilas - https://www.flickr.com/photos/gagilas/10391248763/
+daisy/10437754174_22ec990b77_m.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437754174/
+daisy/10437770546_8bb6f7bdd3_m.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437770546/
+daisy/10437929963_bc13eebe0c.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437929963/
+daisy/10466290366_cc72e33532.jpg CC-BY by South African Tourism - https://www.flickr.com/photos/south-african-tourism/10466290366/
+dandelion/10043234166_e6dd915111_n.jpg CC-BY by Vlastimil Koutecký - https://www.flickr.com/photos/vlastimil_koutecky/10043234166/
+dandelion/10200780773_c6051a7d71_n.jpg CC-BY by waferboard - https://www.flickr.com/photos/waferboard/10200780773/
+dandelion/10294487385_92a0676c7d_m.jpg CC-BY by quapan - https://www.flickr.com/photos/hinkelstone/10294487385/
+dandelion/10437652486_aa86c14985.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437652486/
+dandelion/10443973_aeb97513fc_m.jpg CC-BY by Kurt Nordstrom - https://www.flickr.com/photos/afroswede/10443973/
+dandelion/10477378514_9ffbcec4cf_m.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10477378514/
+dandelion/10486992895_20b344ce2d_n.jpg CC-BY by Manfred Moitzi - https://www.flickr.com/photos/mozman7/10486992895/
+dandelion/10617162044_8740d4dd9f_n.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10617162044/
+dandelion/10617191174_9a01753241_n.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10617191174/
+dandelion/10683189_bd6e371b97.jpg CC-BY by Serena - https://www.flickr.com/photos/zenera/10683189/
+dandelion/1074999133_1e4a1e042e.jpg CC-BY by Enrique Dans - https://www.flickr.com/photos/edans/1074999133/
+dandelion/10777398353_5a20bb218c.jpg CC-BY by Emanuele Spies - https://www.flickr.com/photos/eumanuxa/10777398353/
+roses/10090824183_d02c613f10_m.jpg CC-BY by Von Fumetti - https://www.flickr.com/photos/104286287@N06/10090824183/
+roses/102501987_3cdb8e5394_n.jpg CC-BY by Elaine with Grey Cats - https://www.flickr.com/photos/elainegreycats/102501987/
+roses/10503217854_e66a804309.jpg CC-BY by Sonny Abesamis - https://www.flickr.com/photos/enerva/10503217854/
+roses/10894627425_ec76bbc757_n.jpg CC-BY by Wonderlane - https://www.flickr.com/photos/wonderlane/10894627425/
+roses/110472418_87b6a3aa98_m.jpg CC-BY by Aart van Bezooyen - https://www.flickr.com/photos/materialboy/110472418/
+roses/11102341464_508d558dfc_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/11102341464/
+roses/11233672494_d8bf0a3dbf_n.jpg CC-BY by Mike  Sinko - https://www.flickr.com/photos/mikesinko/11233672494/
+roses/11694025703_9a906fedc1_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/11694025703/
+roses/118974357_0faa23cce9_n.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/118974357/
+roses/11944957684_2cc806276e.jpg CC-BY by Virginia McMillan - https://www.flickr.com/photos/27614859@N04/11944957684/
+roses/12045735155_42547ce4e9_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/12045735155/
+roses/12165480946_c4a3fe182d_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/12165480946/
+sunflowers/1008566138_6927679c8a.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/1008566138/
+sunflowers/1022552002_2b93faf9e7_n.jpg CC-BY by emerson12 - https://www.flickr.com/photos/emerson12/1022552002/
+sunflowers/1022552036_67d33d5bd8_n.jpg CC-BY by emerson12 - https://www.flickr.com/photos/emerson12/1022552036/
+sunflowers/10386503264_e05387e1f7_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386503264/
+sunflowers/10386522775_4f8c616999_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386522775/
+sunflowers/10386525005_fd0b7d6c55_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386525005/
+sunflowers/10386525695_2c38fea555_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386525695/
+sunflowers/10386540106_1431e73086_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386540106/
+sunflowers/10386540696_0a95ee53a8_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386540696/
+sunflowers/10386702973_e74a34c806_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386702973/
+sunflowers/1043442695_4556c4c13d_n.jpg CC-BY by matze_ott - https://www.flickr.com/photos/matze_ott/1043442695/
+sunflowers/1044296388_912143e1d4.jpg CC-BY by matze_ott - https://www.flickr.com/photos/matze_ott/1044296388/
+tulips/100930342_92e8746431_n.jpg CC-BY by Jackie Curry - https://www.flickr.com/photos/octoberdog/100930342/
+tulips/10094729603_eeca3f2cb6.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10094729603/
+tulips/10094731133_94a942463c.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10094731133/
+tulips/10128546863_8de70c610d.jpg CC-BY by Scooter Lowrimore - https://www.flickr.com/photos/vesparado/10128546863/
+tulips/10163955604_ae0b830975_n.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10163955604/
+tulips/10164073235_f29931d91e.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10164073235/
+tulips/10686568196_b1915544a8.jpg CC-BY by Kelly Hunter - https://www.flickr.com/photos/inspirekelly/10686568196/
+tulips/107693873_86021ac4ea_n.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/107693873/
+tulips/10791227_7168491604.jpg CC-BY by dcJohn - https://www.flickr.com/photos/dcjohn/10791227/
+tulips/10995953955_089572caf0.jpg CC-BY by David Merrett - https://www.flickr.com/photos/davehamster/10995953955/
+tulips/110147301_ad921e2828.jpg CC-BY by julie - https://www.flickr.com/photos/roosterfarm/110147301/
+tulips/112334842_3ecf7585dd.jpg CC-BY by Claudia A. De La Garza - https://www.flickr.com/photos/cadelagarza/112334842/

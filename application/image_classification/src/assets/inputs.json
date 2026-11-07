@@ -1,0 +1,771 @@
+{
+  "kind": "ContinuumClassificationAssetInputs",
+  "schema_version": 1,
+  "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+  "photos": {
+    "url": "https://storage.googleapis.com/download.tensorflow.org/example_images/flower_photos.tgz",
+    "archive_sha256": "4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c",
+    "license_member": "flower_photos/LICENSE.txt",
+    "license_sha256": "701e91b9e9f46d1f9623fc793a00fd444fe2821f66b01f3a0ff4a73d82f49507",
+    "license": "CC-BY-2.0, with archived per-image attributions",
+    "selection": "Twelve lexically first JPEG member names in each of five categories",
+    "total_bytes": 4588883,
+    "archive_bytes": 228813984,
+    "images": [
+      {
+        "member": "flower_photos/daisy/100080576_f52e8ee070_n.jpg",
+        "sha256": "7f9de25827f56d28a5240aa0f5901799c259b41db36b3fa69d7cb1240e2ac67a",
+        "bytes": 26797,
+        "dimensions": [
+          320,
+          263
+        ],
+        "attribution": "daisy/100080576_f52e8ee070_n.jpg CC-BY by mario - https://www.flickr.com/photos/64738468@N00/100080576/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_01.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10140303196_b88d3d6cec.jpg",
+        "sha256": "42241bfdb0ffeb1012d1899d4c44bcfd823d98302edd99cccfcc1c9b699d080f",
+        "bytes": 117247,
+        "dimensions": [
+          500,
+          313
+        ],
+        "attribution": "daisy/10140303196_b88d3d6cec.jpg CC-BY by Irene Grassi - https://www.flickr.com/photos/sun_sand_sea/10140303196/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_02.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10172379554_b296050f82_n.jpg",
+        "sha256": "9d28fe37d384974429e51febd82380e2ae17aed72dd59fb3ff938fa519bc4cc6",
+        "bytes": 36410,
+        "dimensions": [
+          320,
+          215
+        ],
+        "attribution": "daisy/10172379554_b296050f82_n.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172379554/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_03.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10172567486_2748826a8b.jpg",
+        "sha256": "4876ee5dac4f015dfe8eacc7d01271a67331ab1b48a4aabbd57228df9225ad2d",
+        "bytes": 102862,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "daisy/10172567486_2748826a8b.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172567486/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_04.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10172636503_21bededa75_n.jpg",
+        "sha256": "a27cde28ec220e2d6ee1c94f4ddfeddc0c618049223b13b007197aec46d0d078",
+        "bytes": 27419,
+        "dimensions": [
+          320,
+          250
+        ],
+        "attribution": "daisy/10172636503_21bededa75_n.jpg CC-BY by Sarah Zucca - https://www.flickr.com/photos/livetocreate_photography/10172636503/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_05.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/102841525_bd6628ae3c.jpg",
+        "sha256": "1adc5dbb8ba26a8d3d915ef8dc285241eb4d6e3e31cb2bbdcd04fc655f879c59",
+        "bytes": 132803,
+        "dimensions": [
+          500,
+          400
+        ],
+        "attribution": "daisy/102841525_bd6628ae3c.jpg CC-BY by Randen Pederson - https://www.flickr.com/photos/chefranden/102841525/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_06.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/1031799732_e7f4008c03.jpg",
+        "sha256": "ba718b80bf7616a152ba2bb43afceb8cb99edfab0706e07c777cd0c04a1c9827",
+        "bytes": 102618,
+        "dimensions": [
+          500,
+          375
+        ],
+        "attribution": "daisy/1031799732_e7f4008c03.jpg CC-BY by Audrey - https://www.flickr.com/photos/audreyjm529/1031799732/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_07.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10391248763_1d16681106_n.jpg",
+        "sha256": "68922bcdf1a0ff3dbdb21f63ef2a2c92159cd3d98d5dc5126e806d797d135f9c",
+        "bytes": 51688,
+        "dimensions": [
+          320,
+          224
+        ],
+        "attribution": "daisy/10391248763_1d16681106_n.jpg CC-BY by Petras Gagilas - https://www.flickr.com/photos/gagilas/10391248763/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_08.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10437754174_22ec990b77_m.jpg",
+        "sha256": "34a53427637c8ee788d9909a5f842cfc09091754a6a664bd1514cc930fdf12e3",
+        "bytes": 13946,
+        "dimensions": [
+          171,
+          240
+        ],
+        "attribution": "daisy/10437754174_22ec990b77_m.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437754174/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_09.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10437770546_8bb6f7bdd3_m.jpg",
+        "sha256": "032dafa74410af26bba4c25fad16d69b49cf6e2666ec17fbe70410d57f72544d",
+        "bytes": 13518,
+        "dimensions": [
+          240,
+          240
+        ],
+        "attribution": "daisy/10437770546_8bb6f7bdd3_m.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437770546/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_10.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10437929963_bc13eebe0c.jpg",
+        "sha256": "fc93c5da3aac42323db54d1e0403b96b4503bb1fff73fe48cf035b8d94a1cf83",
+        "bytes": 84219,
+        "dimensions": [
+          500,
+          320
+        ],
+        "attribution": "daisy/10437929963_bc13eebe0c.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437929963/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_11.JPEG"
+      },
+      {
+        "member": "flower_photos/daisy/10466290366_cc72e33532.jpg",
+        "sha256": "4134e654ebbd57a724529d53df593f54e0f9352e94d6660a785645aa47631a77",
+        "bytes": 172328,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "daisy/10466290366_cc72e33532.jpg CC-BY by South African Tourism - https://www.flickr.com/photos/south-african-tourism/10466290366/",
+        "category": "daisy",
+        "context_path": "src/images/flower_daisy_12.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10043234166_e6dd915111_n.jpg",
+        "sha256": "840f83be85d6452906847226f84bef50d9319e416a6ecd6e71dcaf719b49156e",
+        "bytes": 26694,
+        "dimensions": [
+          320,
+          213
+        ],
+        "attribution": "dandelion/10043234166_e6dd915111_n.jpg CC-BY by Vlastimil Kouteck\u00fd - https://www.flickr.com/photos/vlastimil_koutecky/10043234166/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_01.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10200780773_c6051a7d71_n.jpg",
+        "sha256": "23193e7c045e862dc2e555827d43756545c3a17490b84b33256ab04d210cf3e1",
+        "bytes": 23321,
+        "dimensions": [
+          320,
+          218
+        ],
+        "attribution": "dandelion/10200780773_c6051a7d71_n.jpg CC-BY by waferboard - https://www.flickr.com/photos/waferboard/10200780773/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_02.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10294487385_92a0676c7d_m.jpg",
+        "sha256": "72c716f3f242547156c047483db5898b7cccce42a4059fdf671b56c25673670b",
+        "bytes": 21655,
+        "dimensions": [
+          180,
+          240
+        ],
+        "attribution": "dandelion/10294487385_92a0676c7d_m.jpg CC-BY by quapan - https://www.flickr.com/photos/hinkelstone/10294487385/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_03.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10437652486_aa86c14985.jpg",
+        "sha256": "94273f2a4deee3a4712be2e50b76c5c872d45c6d2a703ff1e7892d35964d4162",
+        "bytes": 133778,
+        "dimensions": [
+          500,
+          339
+        ],
+        "attribution": "dandelion/10437652486_aa86c14985.jpg CC-BY by Holly Victoria Norval - https://www.flickr.com/photos/hollystar47/10437652486/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_04.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10443973_aeb97513fc_m.jpg",
+        "sha256": "f673ef797737117b25044017e4adbc76d855f32306ab5f74c0eebe8d1b564774",
+        "bytes": 26149,
+        "dimensions": [
+          180,
+          240
+        ],
+        "attribution": "dandelion/10443973_aeb97513fc_m.jpg CC-BY by Kurt Nordstrom - https://www.flickr.com/photos/afroswede/10443973/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_05.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10477378514_9ffbcec4cf_m.jpg",
+        "sha256": "5ddd3342457e0fe2e2e8041721d565d0a44b05f18e7b841e7d395f5cb0ae652e",
+        "bytes": 19841,
+        "dimensions": [
+          180,
+          240
+        ],
+        "attribution": "dandelion/10477378514_9ffbcec4cf_m.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10477378514/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_06.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10486992895_20b344ce2d_n.jpg",
+        "sha256": "e07a73ad9d407bc1b5e0b87adea0bf838913e9c6d222bd45d38568c2c446cab5",
+        "bytes": 32416,
+        "dimensions": [
+          320,
+          213
+        ],
+        "attribution": "dandelion/10486992895_20b344ce2d_n.jpg CC-BY by Manfred Moitzi - https://www.flickr.com/photos/mozman7/10486992895/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_07.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10617162044_8740d4dd9f_n.jpg",
+        "sha256": "85c90df2faa15e2e62db63ae51192cc3c6a4cfe5f241b93e8b7b87108df5d6aa",
+        "bytes": 43440,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "dandelion/10617162044_8740d4dd9f_n.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10617162044/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_08.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10617191174_9a01753241_n.jpg",
+        "sha256": "b8d02cbae23173b5fe0998297280ba7dc18b59c8a8f9adefd4eeaa9375df4070",
+        "bytes": 49709,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "dandelion/10617191174_9a01753241_n.jpg CC-BY by Ryan Hodnett - https://www.flickr.com/photos/ryanhodnett/10617191174/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_09.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10683189_bd6e371b97.jpg",
+        "sha256": "ba15d73ee9d036cc9df4a5e4b7dc9f7e350c481436f3be3ed980f8431abc3c22",
+        "bytes": 57640,
+        "dimensions": [
+          500,
+          375
+        ],
+        "attribution": "dandelion/10683189_bd6e371b97.jpg CC-BY by Serena - https://www.flickr.com/photos/zenera/10683189/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_10.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/1074999133_1e4a1e042e.jpg",
+        "sha256": "e4235e456dbac1fe98c329227fba7e58860deba15662fda527de3bc68b831aef",
+        "bytes": 69533,
+        "dimensions": [
+          500,
+          296
+        ],
+        "attribution": "dandelion/1074999133_1e4a1e042e.jpg CC-BY by Enrique Dans - https://www.flickr.com/photos/edans/1074999133/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_11.JPEG"
+      },
+      {
+        "member": "flower_photos/dandelion/10777398353_5a20bb218c.jpg",
+        "sha256": "f7e446c34eeaf651498e6c23165c29ae142ae41ec6506cb8419fcaffbb50866d",
+        "bytes": 103155,
+        "dimensions": [
+          500,
+          335
+        ],
+        "attribution": "dandelion/10777398353_5a20bb218c.jpg CC-BY by Emanuele Spies - https://www.flickr.com/photos/eumanuxa/10777398353/",
+        "category": "dandelion",
+        "context_path": "src/images/flower_dandelion_12.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/10090824183_d02c613f10_m.jpg",
+        "sha256": "6e42dd14083dcddd8d5db6d9893cca3ca3df9a95bd070d111ac3e2a87322ec90",
+        "bytes": 20205,
+        "dimensions": [
+          179,
+          240
+        ],
+        "attribution": "roses/10090824183_d02c613f10_m.jpg CC-BY by Von Fumetti - https://www.flickr.com/photos/104286287@N06/10090824183/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_01.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/102501987_3cdb8e5394_n.jpg",
+        "sha256": "668205384fe3b77d8a2a56e50a8db14de78399b1d22aeb261e8d9ed9adfc910b",
+        "bytes": 29833,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "roses/102501987_3cdb8e5394_n.jpg CC-BY by Elaine with Grey Cats - https://www.flickr.com/photos/elainegreycats/102501987/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_02.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/10503217854_e66a804309.jpg",
+        "sha256": "f1e02da9ee536673564eccb2a9070ad99730f568891e91d761c56f74d4985f76",
+        "bytes": 208607,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "roses/10503217854_e66a804309.jpg CC-BY by Sonny Abesamis - https://www.flickr.com/photos/enerva/10503217854/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_03.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/10894627425_ec76bbc757_n.jpg",
+        "sha256": "25d5b018c0e6d5b9e86bbfac035c20dc9a17ed32d856fd16d376d92c213bf2f8",
+        "bytes": 57961,
+        "dimensions": [
+          320,
+          231
+        ],
+        "attribution": "roses/10894627425_ec76bbc757_n.jpg CC-BY by Wonderlane - https://www.flickr.com/photos/wonderlane/10894627425/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_04.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/110472418_87b6a3aa98_m.jpg",
+        "sha256": "dc870f042144ad9cfd053a7e4e6378bf1bc8d689fbee03769855162e71e9c080",
+        "bytes": 27085,
+        "dimensions": [
+          180,
+          240
+        ],
+        "attribution": "roses/110472418_87b6a3aa98_m.jpg CC-BY by Aart van Bezooyen - https://www.flickr.com/photos/materialboy/110472418/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_05.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/11102341464_508d558dfc_n.jpg",
+        "sha256": "ef56d0935cfa318b6500e01d7bebf1e321ab32a7412b6dd135a5cc3af66f9e37",
+        "bytes": 70494,
+        "dimensions": [
+          320,
+          276
+        ],
+        "attribution": "roses/11102341464_508d558dfc_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/11102341464/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_06.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/11233672494_d8bf0a3dbf_n.jpg",
+        "sha256": "25b00fc2cd8b1b27ca2d245540fcdee531de28980d0ae7f1881e6eed99820061",
+        "bytes": 33581,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "roses/11233672494_d8bf0a3dbf_n.jpg CC-BY by Mike  Sinko - https://www.flickr.com/photos/mikesinko/11233672494/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_07.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/11694025703_9a906fedc1_n.jpg",
+        "sha256": "9e427df084457585425199c54cf20de2807ce81d2881e26224d832210cafdb84",
+        "bytes": 70372,
+        "dimensions": [
+          320,
+          228
+        ],
+        "attribution": "roses/11694025703_9a906fedc1_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/11694025703/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_08.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/118974357_0faa23cce9_n.jpg",
+        "sha256": "17b650264ac630e485eaf84582972caa19db3155c0b0d3295b348a3a2ca2b67c",
+        "bytes": 52997,
+        "dimensions": [
+          320,
+          241
+        ],
+        "attribution": "roses/118974357_0faa23cce9_n.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/118974357/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_09.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/11944957684_2cc806276e.jpg",
+        "sha256": "fc3661df6e8581bba0edb3d01c5466432823231b0f27763339354220b553490d",
+        "bytes": 100567,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "roses/11944957684_2cc806276e.jpg CC-BY by Virginia McMillan - https://www.flickr.com/photos/27614859@N04/11944957684/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_10.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/12045735155_42547ce4e9_n.jpg",
+        "sha256": "1562875df85548ac5bb8a530ffab263d4122ae35c16bee954d2a409dfbc6981d",
+        "bytes": 54206,
+        "dimensions": [
+          320,
+          228
+        ],
+        "attribution": "roses/12045735155_42547ce4e9_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/12045735155/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_11.JPEG"
+      },
+      {
+        "member": "flower_photos/roses/12165480946_c4a3fe182d_n.jpg",
+        "sha256": "890d4f2401b5f87fd7254062285cc949461a7edb37e335aff02cbc98bdafe228",
+        "bytes": 53127,
+        "dimensions": [
+          320,
+          256
+        ],
+        "attribution": "roses/12165480946_c4a3fe182d_n.jpg CC-BY by Prayitno / Thank you for (9 millions +) views - https://www.flickr.com/photos/prayitnophotography/12165480946/",
+        "category": "roses",
+        "context_path": "src/images/flower_roses_12.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/1008566138_6927679c8a.jpg",
+        "sha256": "3ea595aefc826f5ddce16af7c8add9a6e3c8b4d66cdb3184e0073806aa75377f",
+        "bytes": 143247,
+        "dimensions": [
+          500,
+          330
+        ],
+        "attribution": "sunflowers/1008566138_6927679c8a.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/1008566138/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_01.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/1022552002_2b93faf9e7_n.jpg",
+        "sha256": "6f2dda7667fd04b9b3ae1579b216766ae57b086dcc370af2522950b753cd4282",
+        "bytes": 42723,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "sunflowers/1022552002_2b93faf9e7_n.jpg CC-BY by emerson12 - https://www.flickr.com/photos/emerson12/1022552002/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_02.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/1022552036_67d33d5bd8_n.jpg",
+        "sha256": "fca103944f6cefb0df578833c98d4ba2979fb5ea77536d00789a56ee89ad1e75",
+        "bytes": 60755,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "sunflowers/1022552036_67d33d5bd8_n.jpg CC-BY by emerson12 - https://www.flickr.com/photos/emerson12/1022552036/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_03.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386503264_e05387e1f7_m.jpg",
+        "sha256": "e098ce088c72aca881dffd3477e6b3717ad140f50b75c2f0704385ded683931f",
+        "bytes": 38533,
+        "dimensions": [
+          240,
+          231
+        ],
+        "attribution": "sunflowers/10386503264_e05387e1f7_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386503264/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_04.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386522775_4f8c616999_m.jpg",
+        "sha256": "fd82a94e709ca402ac707fbbeae089ee2a3201262eaca46d839e072db5ed1749",
+        "bytes": 41523,
+        "dimensions": [
+          213,
+          240
+        ],
+        "attribution": "sunflowers/10386522775_4f8c616999_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386522775/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_05.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386525005_fd0b7d6c55_n.jpg",
+        "sha256": "d59bfb0ee45514699fe665f1005f2d18c77e6a6b663d1084846a2ca6584d6815",
+        "bytes": 69406,
+        "dimensions": [
+          320,
+          277
+        ],
+        "attribution": "sunflowers/10386525005_fd0b7d6c55_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386525005/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_06.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386525695_2c38fea555_n.jpg",
+        "sha256": "712f5554e7ce7b98c219bb26d3d744e86cf2f617650b9b5997ddc99c4197a0e0",
+        "bytes": 64617,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "sunflowers/10386525695_2c38fea555_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386525695/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_07.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386540106_1431e73086_m.jpg",
+        "sha256": "8d7902e46f01d5a3d1b7e3ddd1cf2b2f55d2bea29cd2bda6470d17a72a380566",
+        "bytes": 21651,
+        "dimensions": [
+          201,
+          240
+        ],
+        "attribution": "sunflowers/10386540106_1431e73086_m.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386540106/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_08.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386540696_0a95ee53a8_n.jpg",
+        "sha256": "73183c0dc368565ab408e92461349c0b1cf97e4d15210e5c8807f495e3453fbe",
+        "bytes": 43196,
+        "dimensions": [
+          320,
+          232
+        ],
+        "attribution": "sunflowers/10386540696_0a95ee53a8_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386540696/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_09.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/10386702973_e74a34c806_n.jpg",
+        "sha256": "8fe6056c2366fe078569c42e750b841d9f49f867b3c3aef6b722306d72e30854",
+        "bytes": 60265,
+        "dimensions": [
+          320,
+          240
+        ],
+        "attribution": "sunflowers/10386702973_e74a34c806_n.jpg CC-BY by Don Graham - https://www.flickr.com/photos/23155134@N06/10386702973/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_10.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/1043442695_4556c4c13d_n.jpg",
+        "sha256": "6da661d5e285bd46d88da324d010f46d3d5122e94df1e56c96ba60f1a6987dd5",
+        "bytes": 31208,
+        "dimensions": [
+          320,
+          213
+        ],
+        "attribution": "sunflowers/1043442695_4556c4c13d_n.jpg CC-BY by matze_ott - https://www.flickr.com/photos/matze_ott/1043442695/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_11.JPEG"
+      },
+      {
+        "member": "flower_photos/sunflowers/1044296388_912143e1d4.jpg",
+        "sha256": "1bdd130710ce265e0aa43da79e1cef254a4ff10afb851aa5030eca044a0769f3",
+        "bytes": 96120,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "sunflowers/1044296388_912143e1d4.jpg CC-BY by matze_ott - https://www.flickr.com/photos/matze_ott/1044296388/",
+        "category": "sunflowers",
+        "context_path": "src/images/flower_sunflowers_12.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/100930342_92e8746431_n.jpg",
+        "sha256": "64abdcbc2fd771300b6a5f927f4902a9ff548d95e5770146e6ee0f67eb2ffd86",
+        "bytes": 26200,
+        "dimensions": [
+          320,
+          209
+        ],
+        "attribution": "tulips/100930342_92e8746431_n.jpg CC-BY by Jackie Curry - https://www.flickr.com/photos/octoberdog/100930342/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_01.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10094729603_eeca3f2cb6.jpg",
+        "sha256": "3e337754ec09d00e50f30e6809df1f9288f5710e62f994d7ffb002fcb09e2fcf",
+        "bytes": 214832,
+        "dimensions": [
+          500,
+          335
+        ],
+        "attribution": "tulips/10094729603_eeca3f2cb6.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10094729603/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_02.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10094731133_94a942463c.jpg",
+        "sha256": "78ea50f581c3a70d5c45f8a3ae85ccec6998e3916e32f9d5d549ee2c47223868",
+        "bytes": 224969,
+        "dimensions": [
+          500,
+          335
+        ],
+        "attribution": "tulips/10094731133_94a942463c.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10094731133/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_03.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10128546863_8de70c610d.jpg",
+        "sha256": "dddef5112866b6f02b1ad57d3546e573e69db8461f9fe8bdfa738ab97a816f5b",
+        "bytes": 123030,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "tulips/10128546863_8de70c610d.jpg CC-BY by Scooter Lowrimore - https://www.flickr.com/photos/vesparado/10128546863/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_04.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10163955604_ae0b830975_n.jpg",
+        "sha256": "3bf1d0b1f6bb3987fbdbf9e079508091a12f2845041871c6af946e7b10943d87",
+        "bytes": 79608,
+        "dimensions": [
+          320,
+          214
+        ],
+        "attribution": "tulips/10163955604_ae0b830975_n.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10163955604/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_05.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10164073235_f29931d91e.jpg",
+        "sha256": "b8b2e5b1105af49e200e73695ec4b57b48fe5846a4f9e353d5ba7386d0acc512",
+        "bytes": 244431,
+        "dimensions": [
+          500,
+          335
+        ],
+        "attribution": "tulips/10164073235_f29931d91e.jpg CC-BY by Jocelyn Kinghorn - https://www.flickr.com/photos/joceykinghorn/10164073235/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_06.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10686568196_b1915544a8.jpg",
+        "sha256": "7f0816c32c3206deac679a2eb7a7304befafc9532f511d38fe1ded34a87b05fc",
+        "bytes": 97920,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "tulips/10686568196_b1915544a8.jpg CC-BY by Kelly Hunter - https://www.flickr.com/photos/inspirekelly/10686568196/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_07.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/107693873_86021ac4ea_n.jpg",
+        "sha256": "cd8981a7030d2becff96d8c5aeafb45e4985c2a6bd8fdca508535ff5e5ec8a59",
+        "bytes": 75864,
+        "dimensions": [
+          320,
+          231
+        ],
+        "attribution": "tulips/107693873_86021ac4ea_n.jpg CC-BY by liz west - https://www.flickr.com/photos/calliope/107693873/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_08.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10791227_7168491604.jpg",
+        "sha256": "e11298b5c1f6f51d5e466d2efe7519598307292513d505d4645984942135d66e",
+        "bytes": 29325,
+        "dimensions": [
+          500,
+          333
+        ],
+        "attribution": "tulips/10791227_7168491604.jpg CC-BY by dcJohn - https://www.flickr.com/photos/dcjohn/10791227/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_09.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/10995953955_089572caf0.jpg",
+        "sha256": "ab6fc9dfef4910fe2e69fa4fd1b69b0c932cc05619407274014e410a81f17b05",
+        "bytes": 236253,
+        "dimensions": [
+          500,
+          332
+        ],
+        "attribution": "tulips/10995953955_089572caf0.jpg CC-BY by David Merrett - https://www.flickr.com/photos/davehamster/10995953955/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_10.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/110147301_ad921e2828.jpg",
+        "sha256": "3bd20b288dd03e4392cf90f1ec82cdb4448315ccc14183accd2abe695f5d04f7",
+        "bytes": 182887,
+        "dimensions": [
+          500,
+          375
+        ],
+        "attribution": "tulips/110147301_ad921e2828.jpg CC-BY by julie - https://www.flickr.com/photos/roosterfarm/110147301/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_11.JPEG"
+      },
+      {
+        "member": "flower_photos/tulips/112334842_3ecf7585dd.jpg",
+        "sha256": "635a2a446e51d4d7c31c2c78955e8024ba881751be005b3126155c7003c42a7c",
+        "bytes": 72099,
+        "dimensions": [
+          500,
+          375
+        ],
+        "attribution": "tulips/112334842_3ecf7585dd.jpg CC-BY by Claudia A. De La Garza - https://www.flickr.com/photos/cadelagarza/112334842/",
+        "category": "tulips",
+        "context_path": "src/images/flower_tulips_12.JPEG"
+      }
+    ],
+    "transformation": "Unmodified JPEG bytes; deterministic category/rank destination names ending .JPEG",
+    "notice": "flower60.NOTICE.txt",
+    "rights_status": "approved replacement fixture with retained attribution"
+  },
+  "model_labels": {
+    "identity": "MobileNetV1 1.0/224 float32 plus exact indexed labels",
+    "sources": [
+      {
+        "kind": "model",
+        "url": "https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_2018_02_22/mobilenet_v1_1.0_224.tgz",
+        "archive_sha256": "1ccb74dbd9c5f7aea879120614e91617db9534bdfaa53dfea54b7c14162e126b",
+        "member": "./mobilenet_v1_1.0_224.tflite",
+        "member_sha256": "a6e60eb9b50ca82aedbe12f1340b3bfbc57d1e771b71d2f98bfed3cd01e339f9",
+        "bytes": 16900760,
+        "notice_members": [],
+        "archive_bytes": 94321541
+      },
+      {
+        "kind": "labels",
+        "url": "https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_1.0_224_frozen.tgz",
+        "archive_sha256": "366a2d53008df0d2a82b375e2020bbc57e43bbe19971370e47b7f74ea0aaab91",
+        "member": "mobilenet_v1_1.0_224/labels.txt",
+        "member_sha256": "0b3bf061c4308369f2bba235681459528ea80dbb97c8abd697d2d1ff07dfbc98",
+        "bytes": 25581,
+        "notice_members": [],
+        "archive_bytes": 19158152
+      }
+    ],
+    "notice_binding": "pending root adjudication before distribution",
+    "exact_bytes_source": {
+      "repository": "tensorflow/tensorflow",
+      "commit": "d8ce9f9c301d021a69953134185ab728c1c248d3",
+      "path": "tensorflow/lite/examples/label_image/README.md"
+    }
+  }
+}

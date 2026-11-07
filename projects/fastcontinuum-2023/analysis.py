@@ -174,15 +174,95 @@ def _contained(root, relative):
     return current
 
 
-def pinned_json(root, reference):
-    """A selection pins every external receipt; paths must be regular, never links."""
+def _pinned_bytes(root, reference, *, max_bytes=None):
     current = _contained(root, reference["path"])
     if not current.is_file():
         raise ValueError("Receipt is not a regular file")
-    raw = current.read_bytes()
+    with current.open("rb") as stream:
+        raw = stream.read() if max_bytes is None else stream.read(max_bytes + 1)
+    if max_bytes is not None and len(raw) > max_bytes:
+        raise ValueError("Selected receipt exceeds its byte bound")
     if digest(raw) != reference["sha256"]:
         raise ValueError("Receipt SHA-256 differs")
-    return read_json(raw)
+    return raw
+
+
+def pinned_json(root, reference):
+    """A selection pins every external receipt; paths must be regular, never links."""
+    return read_json(_pinned_bytes(root, reference))
+
+
+def _input_file(files, name):
+    record = files[name]
+    if (set(record) != {"sha256", "size", "mode"} or record["mode"] != "0644"
+        or type(record["size"]) is not int or record["size"] < 1
+        or not isinstance(record["sha256"], str) or len(record["sha256"]) != 64
+        or set(record["sha256"]) - set("0123456789abcdef")):
+        raise ValueError("Invalid producer input file fingerprint")
+    return {"sha256": record["sha256"], "size": record["size"]}
+
+
+def _producer_inputs(root, reference, expected, observed, role):
+    """Admit the copied raw manifest for flower inputs or preserve explicit historical identity."""
+    files = expected["files"]
+    if "input_set" not in expected:
+        if (observed.get("input_set", "historical-unversioned") != "historical-unversioned"
+            or "asset_manifest_sha256" in expected or "asset_manifest_sha256" in observed
+            or "asset_manifest" in reference):
+            raise ValueError("Contradictory historical producer input identity")
+        identity, manifest_sha = "historical-imagenet60-unversioned", None
+        required = ({f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)}
+                    if role == "publisher" else {"src/model.tflite", "src/labels.txt"})
+        if not required <= set(files):
+            raise ValueError("Producer model/data/source inventory is incomplete")
+        if role == "publisher" and {
+            name for name in files if name.startswith("src/images/")
+        } != required:
+            raise ValueError("Historical producer photo inventory differs")
+    else:
+        assets = Path(__file__).resolve().parents[2] / "application/image_classification/src/assets"
+        policy_raw = (assets / "inputs.json").read_bytes()
+        policy = read_json(policy_raw)
+        identity, manifest_sha = policy["input_set"], digest(policy_raw)
+        if (identity != "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1"
+            or expected["input_set"] != identity or observed.get("input_set") != identity
+            or expected.get("asset_manifest_sha256") != manifest_sha
+            or observed.get("asset_manifest_sha256") != manifest_sha):
+            raise ValueError("Unknown or contradictory versioned producer input identity")
+        raw = _pinned_bytes(root, reference["asset_manifest"], max_bytes=len(policy_raw))
+        fingerprint = _input_file(files, "src/classification-inputs.json")
+        if (raw != policy_raw or reference["asset_manifest"]["sha256"] != manifest_sha
+            or fingerprint != {"sha256": manifest_sha, "size": len(raw)}):
+            raise ValueError("Producer raw asset manifest differs")
+        if role == "publisher":
+            images = policy["photos"]["images"]
+            required = {image["context_path"] for image in images}
+            if (len(images) != 60 or len(required) != 60
+                or {name for name in files if name.startswith("src/images/")} != required):
+                raise ValueError("Producer flower photo inventory differs")
+            for image in images:
+                if _input_file(files, image["context_path"]) != {
+                    "sha256": image["sha256"], "size": image["bytes"],
+                }:
+                    raise ValueError("Producer flower photo fingerprint differs")
+            notice = (assets / "flower60.NOTICE.txt").read_bytes()
+            if _input_file(files, "src/flower60.NOTICE.txt") != {
+                "sha256": digest(notice), "size": len(notice),
+            }:
+                raise ValueError("Producer flower notice differs")
+        else:
+            required = {"src/model.tflite", "src/labels.txt"}
+            for source in policy["model_labels"]["sources"]:
+                name = "model.tflite" if source["kind"] == "model" else "labels.txt"
+                if _input_file(files, "src/" + name) != {
+                    "sha256": source["member_sha256"], "size": source["bytes"],
+                }:
+                    raise ValueError("Producer model/label fingerprint differs")
+    return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
+            "data": {name: _input_file(files, name) for name in sorted(required)},
+            "program": _input_file(files, f"src/{role}.py"),
+            "notice": _input_file(files, "src/flower60.NOTICE.txt")
+            if role == "publisher" and manifest_sha is not None else None}
 
 
 def producer_binding(root, references, observed_images):
@@ -191,12 +271,17 @@ def producer_binding(root, references, observed_images):
     # pylint: disable=too-many-boolean-expressions
     if set(references) != {image["role"] for image in observed_images}:
         raise ValueError("Missing producer source/model/data receipt")
+    inputs = {}
     for role, reference in references.items():
+        if role not in {"publisher", "subscriber"}:
+            raise ValueError("Unsupported classification producer role")
         expected = pinned_json(root, reference["expected"])
         observed = pinned_json(root, reference["observed"])
         if (expected["kind"] != "ContinuumClassificationBuildInputs"
             or observed["kind"] != "ContinuumClassificationBuildObservation"
             or expected["schema_version"] != 1 or observed["schema_version"] != 1
+            or type(expected["schema_version"]) is not int
+            or type(observed["schema_version"]) is not int
             or expected["role"] != role or observed["role"] != role
             or expected["platform"] != "linux/amd64"
             or observed["status"] != "observed"
@@ -204,15 +289,17 @@ def producer_binding(root, references, observed_images):
             or expected["producer_git"]["revision"] != reference["producer_revision"]
             or expected["files"] != reference["files"]):
             raise ValueError("Producer source/model/data receipt differs")
-        names = set(expected["files"])
-        required = ({f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)}
-                    if role == "publisher" else {"src/model.tflite", "src/labels.txt"})
-        if not required <= names or f"src/{role}.py" not in names:
-            raise ValueError("Producer model/data/source inventory is incomplete")
+        inputs[role] = _producer_inputs(root, reference, expected, observed, role)
         for image in (image for image in observed_images if image["role"] == role):
             if any(observed["image"][key] != image[key]
                    for key in ("manifest_digest", "config_digest")):
                 raise ValueError("Producer image differs from observed leaf/config")
+    generations = {(value["input_set"], value["asset_manifest_sha256"]) for value in inputs.values()}
+    if len(generations) != 1:
+        raise ValueError("incompatible_workload_input_cohort: producer generations differ")
+    identity, manifest_sha = next(iter(generations))
+    return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
+            "producers": inputs}
 
 
 def _run(root, selection, protocol, metrics, case):
@@ -261,7 +348,7 @@ def _run(root, selection, protocol, metrics, case):
         or any(result["counts"].get(f"publisher.{image['vm_id']}.{direction}") != count
                for image in publishers for direction in ("sent", "received"))):
         raise ValueError("Functional completion counts differ")
-    producer_binding(root, selection["producers"], result["observed_images"])
+    inputs = producer_binding(root, selection["producers"], result["observed_images"])
     values, unavailable = {}, {}
     for metric in metrics:
         try:
@@ -277,6 +364,7 @@ def _run(root, selection, protocol, metrics, case):
         except ValueError as exc:
             unavailable[metric] = str(exc)
     return {"metrics": values, "unavailable": unavailable, "series": metadata["series"],
+            "input_identity": inputs,
             "recorder_windows": {name: binding["recorder_windows"]
                                  for name, binding in metadata["components"].items()
                                  if "recorder_windows" in binding},
@@ -294,7 +382,7 @@ def analyze(selection, root, *, case_catalog=None):
     report = {"schema_version": 1, "study": case_catalog["study"], "policy": POLICY,
               "catalog_sha256": digest(json.dumps(case_catalog, sort_keys=True).encode()),
               "cases": []}
-    seen = set()
+    seen, cohorts = set(), {}
     for identity, case in known.items():
         record = {"case": identity, "figure": case["figure"], "status": "missing",
                   "reasons": ["case_not_selected"], "metrics": {}}
@@ -333,6 +421,15 @@ def analyze(selection, root, *, case_catalog=None):
             record["native_series"] = {run_id: value["series"] for run_id, value in values}
             record["recorder_windows"] = {run_id: value["recorder_windows"]
                                           for run_id, value in values}
+            record["input_identities"] = {run_id: value["input_identity"] for run_id, value in values}
+            identities = {json.dumps(value["input_identity"], sort_keys=True, separators=(",", ":"))
+                          for _run_id, value in values}
+            for _run_id, value in values:
+                key = json.dumps(value["input_identity"], sort_keys=True, separators=(",", ":"))
+                cohorts[key] = value["input_identity"]
+            if len(identities) != 1:
+                raise ValueError("incompatible_workload_input_cohort: repetitions differ")
+            record["input_identity"] = values[0][1]["input_identity"]
             record["unavailable_metrics"] = {
                 metric: [run_id for run_id, value in values if metric in value["unavailable"]]
                 for metric in metrics if any(metric in value["unavailable"] for _, value in values)}
@@ -354,6 +451,19 @@ def analyze(selection, root, *, case_catalog=None):
                 record["status"] = "complete"
         except (ValueError, KeyError, TypeError, OSError) as exc:
             record["reasons"].append(str(exc))
+    incompatible = len(cohorts) > 1 or any(
+        "incompatible_workload_input_cohort" in reason
+        for record in report["cases"] for reason in record["reasons"]
+    )
+    if incompatible:
+        # Resolve every selected comparison before the report can leave the reader.
+        for record in report["cases"]:
+            if record["case"] in selection["cases"]:
+                record.update(status="incomplete", metrics={}, observations_complete=False)
+                record["reasons"].append("incompatible_workload_input_cohort")
+        report["input_cohort"] = {"status": "incompatible", "identities": list(cohorts.values())}
+    else:
+        report["input_cohort"] = next(iter(cohorts.values()), None)
     return report
 
 

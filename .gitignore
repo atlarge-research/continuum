@@ -16,3 +16,4 @@ scripts/*.pdf
 .vscode/settings.json
 .venv*
 .ansible/
+application/image_classification/src/.asset-cache/

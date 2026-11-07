@@ -5,8 +5,11 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.image_classification import measurements
@@ -25,10 +28,11 @@ def load_project(name):
     return module
 
 
-def fixture(directory):
+def fixture(directory, *, run_id="pilot-01"):
     """Use the real bundle writer and native extractor, with fake log bytes only."""
     directory.mkdir(mode=0o700)
     run = _result()
+    run["run_id"] = run_id
     publisher = run["observed_images"][0]
     subscriber = dict(publisher, role="subscriber", vm_id=1)
     run["observed_images"].append(subscriber)
@@ -71,10 +75,11 @@ def fixture(directory):
     return run, metadata
 
 
-def selection_fixture(root, analysis):
+def selection_fixture(root, analysis, *, flower=False, run_id="pilot-01",
+                      case_id="r01-f05-cloud-ep1"):
     """Synthetic pinned inputs exercise admission; no actual producer/backend claim."""
-    run, metadata = fixture(root / "bundle")
-    case = next(c for c in analysis.catalog()["cases"] if c["case"] == "r01-f05-cloud-ep1")
+    run, metadata = fixture(root / "bundle", run_id=run_id)
+    case = next(c for c in analysis.catalog()["cases"] if c["case"] == case_id)
     protocol = {"case": case["case"], "source_sha256": case["current_source_SHA256"],
                 "decisions": case["required_decisions"], "worker_processes": 4,
                 "configured_demand": metadata["configured_demand"],
@@ -87,6 +92,11 @@ def selection_fixture(root, analysis):
         return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
 
     producers = {}
+    assets = ROOT / "application/image_classification/src/assets"
+    manifest_raw = (assets / "inputs.json").read_bytes() if flower else None
+    manifest = json.loads(manifest_raw) if flower else {}
+    if flower:
+        (root / "asset-manifest.json").write_bytes(manifest_raw)
     for role in ("publisher", "subscriber"):
         names = ([f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)]
                  if role == "publisher" else ["src/model.tflite", "src/labels.txt"])
@@ -95,14 +105,39 @@ def selection_fixture(root, analysis):
         expected = {"kind": "ContinuumClassificationBuildInputs", "schema_version": 1,
                     "role": role, "platform": "linux/amd64", "files": files,
                     "producer_git": {"revision": "f" * 40}}
+        if flower:
+            files.clear()
+            files[f"src/{role}.py"] = {"sha256": "e" * 64, "size": 1, "mode": "0644"}
+            files["src/classification-inputs.json"] = {
+                "sha256": hashlib.sha256(manifest_raw).hexdigest(), "size": len(manifest_raw),
+                "mode": "0644"}
+            if role == "publisher":
+                files.update({image["context_path"]: {"sha256": image["sha256"],
+                    "size": image["bytes"], "mode": "0644"} for image in manifest["photos"]["images"]})
+                notice = (assets / "flower60.NOTICE.txt").read_bytes()
+                files["src/flower60.NOTICE.txt"] = {"sha256": hashlib.sha256(notice).hexdigest(),
+                                                  "size": len(notice), "mode": "0644"}
+            else:
+                for source in manifest["model_labels"]["sources"]:
+                    name = "model.tflite" if source["kind"] == "model" else "labels.txt"
+                    files["src/" + name] = {"sha256": source["member_sha256"],
+                                           "size": source["bytes"], "mode": "0644"}
+            expected.update(input_set=manifest["input_set"],
+                            asset_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest())
         expected_ref = receipt(role + "-expected.json", expected)
         observed = {"kind": "ContinuumClassificationBuildObservation", "schema_version": 1,
                     "role": role, "expected_sha256": expected_ref["sha256"], "status": "observed",
                     "image": {key: run["observed_images"][0][key]
                               for key in ("manifest_digest", "config_digest")}}
+        if flower:
+            observed.update(input_set=expected["input_set"],
+                            asset_manifest_sha256=expected["asset_manifest_sha256"])
         producers[role] = {"expected": expected_ref,
                            "observed": receipt(role + "-observed.json", observed),
                            "producer_revision": "f" * 40, "files": files}
+        if flower:
+            producers[role]["asset_manifest"] = {"path": "asset-manifest.json",
+                                                  "sha256": expected["asset_manifest_sha256"]}
     result_sha = hashlib.sha256((root / "bundle/result.json").read_bytes()).hexdigest()
     evidence = {"run_id": run["run_id"], "result_sha256": result_sha,
                 "lock_sha256": run["lock_sha256"], "protocol": protocol}
@@ -116,11 +151,233 @@ def selection_fixture(root, analysis):
     return {"schema_version": 1, "cases": {case["case"]: chosen}}, chosen
 
 
+def repin_producer(root, run, role, change, observed_change=None):
+    """Rewrite synthetic raw receipts consistently so admission negatives reach their target."""
+    reference = run["producers"][role]
+    expected_path = root / reference["expected"]["path"]
+    expected = json.loads(expected_path.read_bytes())
+    change(expected)
+    expected_path.write_text(json.dumps(expected))
+    reference["expected"]["sha256"] = hashlib.sha256(expected_path.read_bytes()).hexdigest()
+    reference["files"] = expected["files"]
+    observed_path = root / reference["observed"]["path"]
+    observed = json.loads(observed_path.read_bytes())
+    observed["expected_sha256"] = reference["expected"]["sha256"]
+    if observed_change:
+        observed_change(observed)
+    observed_path.write_text(json.dumps(observed))
+    reference["observed"]["sha256"] = hashlib.sha256(observed_path.read_bytes()).hexdigest()
+
+
+def prefix_run(run, prefix):
+    """Keep independent synthetic runs in distinct contained subdirectories."""
+    result = copy.deepcopy(run)
+    result["directory"] = prefix + "/" + result["directory"]
+    result["evidence"]["path"] = prefix + "/" + result["evidence"]["path"]
+    for reference in result["producers"].values():
+        for key in ("expected", "observed", "asset_manifest"):
+            if key in reference:
+                reference[key]["path"] = prefix + "/" + reference[key]["path"]
+    return result
+
+
 class FastcontinuumAnalysisTests(unittest.TestCase):
     """Check catalog, mathematical definitions, native integrity and refusal gates."""
 
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")
+
+    def test_actual_fast_main_admits_changed_flower_inputs_from_moved_raw_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original = Path(temporary) / "original"
+            original.mkdir()
+            selection, _chosen = selection_fixture(original, self.analysis, flower=True)
+            (original / "selection.json").write_text(json.dumps(selection))
+            moved = Path(temporary) / "moved"
+            original.rename(moved)
+            output = moved / "report.json"
+            self.assertEqual(self.analysis.main([str(moved / "selection.json"), str(output)]), 2)
+            report = json.loads(output.read_bytes())
+            selected = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            self.assertTrue(selected.get("observations_complete"), selected["reasons"])
+            self.assertEqual(selected.get("input_identity", {}).get("input_set"),
+                             "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1")
+            self.assertEqual(selected["status"], "incomplete")
+            self.assertIn("qualification_held", selected["reasons"][0])
+
+    def test_historical_inventory_has_exact_sixty_photos_and_explicit_old_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, chosen = selection_fixture(root, self.analysis)
+            raw = (root / "publisher-expected.json").read_bytes()
+            report = self.analysis.analyze(selection, root)
+            record = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            self.assertEqual(record.get("input_identity", {}).get("input_set"),
+                             "historical-imagenet60-unversioned")
+            self.assertEqual((root / "publisher-expected.json").read_bytes(), raw)
+            repin_producer(root, chosen["runs"][0], "publisher", lambda value: value["files"].update({
+                "src/images/extra.JPEG": {"sha256": "e" * 64, "size": 1, "mode": "0644"}}))
+            report = self.analysis.analyze(selection, root)
+            record = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            self.assertFalse(record.get("observations_complete", False))
+            self.assertFalse(record["metrics"])
+
+    def test_actual_ccgrid_cli_delegates_flower_binding_and_preserves_held_cases(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            ccgrid = load_project("ccgrid-2023")
+            selection, _chosen = selection_fixture(root, ccgrid, flower=True,
+                                                   case_id="r02-f07-cloud-ep1")
+            source, output = root / "selection.json", root / "report.json"
+            source.write_text(json.dumps(selection))
+            script = ROOT / "projects/ccgrid-2023/analysis.py"
+            with mock.patch.object(sys, "argv", [str(script), str(source), str(output)]):
+                with self.assertRaises(SystemExit) as completed:
+                    runpy.run_path(str(script), run_name="__main__")
+            self.assertEqual(completed.exception.code, 2)
+            report = json.loads(output.read_bytes())
+            self.assertEqual(len(report["cases"]), 17)
+            selected = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            self.assertTrue(selected["observations_complete"])
+            self.assertEqual(selected["input_identity"], report["input_cohort"])
+            self.assertIn("flower60", selected["input_identity"]["input_set"])
+            self.assertEqual(selected["status"], "incomplete")
+
+    def test_rehashed_flower_producer_and_raw_manifest_changes_fail_before_metrics(self):
+        changes = {
+            "input_set": ("publisher", lambda e: e.update(input_set="invented")),
+            "photo_hash": ("publisher", lambda e: e["files"][
+                "src/images/flower_daisy_01.JPEG"].update(sha256="0" * 64)),
+            "photo_size": ("publisher", lambda e: e["files"][
+                "src/images/flower_daisy_01.JPEG"].update(size=1)),
+            "photo_extra": ("publisher", lambda e: e["files"].update({
+                "src/images/extra.JPEG": {"sha256": "e" * 64, "size": 1, "mode": "0644"}})),
+            "photo_missing": ("publisher", lambda e: e["files"].pop("src/images/flower_daisy_01.JPEG")),
+            "manifest_size": ("publisher", lambda e: e["files"][
+                "src/classification-inputs.json"].update(size=1)),
+            "notice": ("publisher", lambda e: e["files"]["src/flower60.NOTICE.txt"].update(sha256="0"*64)),
+            "model": ("subscriber", lambda e: e["files"]["src/model.tflite"].update(sha256="0"*64)),
+            "labels": ("subscriber", lambda e: e["files"]["src/labels.txt"].update(size=1)),
+            "manifest_identity": ("subscriber", lambda e: e.update(asset_manifest_sha256="0"*64)),
+        }
+        for name, (role, change) in changes.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                selection, chosen = selection_fixture(root, self.analysis, flower=True)
+                repin_producer(root, chosen["runs"][0], role, change)
+                record = next(c for c in self.analysis.analyze(selection, root)["cases"]
+                              if c["case"] in selection["cases"])
+                self.assertFalse(record.get("observations_complete", False), name)
+                self.assertFalse(record["metrics"])
+        for scenario in ("missing_reference", "missing_raw", "raw_changed", "raw_enlarged",
+                         "wrong_observation"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                selection, chosen = selection_fixture(root, self.analysis, flower=True)
+                run = chosen["runs"][0]
+                if scenario == "missing_reference":
+                    run["producers"]["publisher"].pop("asset_manifest")
+                elif scenario == "missing_raw":
+                    (root / "asset-manifest.json").unlink()
+                elif scenario.startswith("raw"):
+                    path = root / "asset-manifest.json"
+                    path.write_bytes(path.read_bytes() + (b" " * 100 if scenario == "raw_enlarged" else b"\n"))
+                    for reference in run["producers"].values():
+                        reference["asset_manifest"]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                else:
+                    repin_producer(root, run, "publisher", lambda _e: None,
+                                   lambda value: value.update(input_set="historical-unversioned"))
+                record = next(c for c in self.analysis.analyze(selection, root)["cases"]
+                              if c["case"] in selection["cases"])
+                self.assertFalse(record.get("observations_complete", False))
+                self.assertFalse(record["metrics"])
+
+    def test_duplicate_raw_manifest_reference_is_rejected_by_normal_selection_parser(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, _chosen = selection_fixture(root, self.analysis, flower=True)
+            source, output = root / "selection.json", root / "report.json"
+            raw = json.dumps(selection).replace('"asset_manifest": {',
+                '"asset_manifest": {}, "asset_manifest": {', 1)
+            source.write_text(raw)
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                self.analysis.main([str(source), str(output)])
+            self.assertFalse(output.exists())
+
+    def test_legacy_unknown_and_retroactively_relabelled_inputs_are_not_flower(self):
+        for marker in (None, "invented", "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                selection, chosen = selection_fixture(root, self.analysis)
+                repin_producer(root, chosen["runs"][0], "publisher",
+                               lambda expected: expected.update(input_set=marker),
+                               lambda observed: observed.update(input_set=marker))
+                record = next(c for c in self.analysis.analyze(selection, root)["cases"]
+                              if c["case"] in selection["cases"])
+                self.assertFalse(record.get("observations_complete", False))
+                self.assertFalse(record["metrics"])
+
+    def test_mixed_repetition_photo_model_and_program_vectors_withhold_all_metrics(self):
+        for name, role, field in (("photo", "publisher", "src/images/ILSVRC2012_val_00000001.JPEG"),
+                                  ("model", "subscriber", "src/model.tflite"),
+                                  ("program", "publisher", "src/publisher.py")):
+            with self.subTest(vector=name), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                for directory in (root / "a", root / "b"):
+                    directory.mkdir()
+                selection, chosen = selection_fixture(root / "a", self.analysis, run_id="one")
+                _other, second = selection_fixture(root / "b", self.analysis, run_id="two")
+                repin_producer(root / "b", second["runs"][0], role,
+                               lambda value: value["files"][field].update(sha256="f"*64))
+                chosen["runs"] = [prefix_run(chosen["runs"][0], "a"), prefix_run(second["runs"][0], "b")]
+                chosen["repetitions"] = 2
+                report = self.analysis.analyze(selection, root)
+                record = next(c for c in report["cases"] if c["case"] in selection["cases"])
+                self.assertFalse(record["metrics"])
+                self.assertFalse(record.get("observations_complete", False))
+                self.assertIn("incompatible_workload_input_cohort", record["reasons"])
+                self.assertEqual(set(record["input_identities"]), {"one", "two"})
+
+    def test_mixed_case_cohorts_clear_every_selected_comparison_before_main_publishes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for directory in (root / "a", root / "b"):
+                directory.mkdir()
+            selection, first = selection_fixture(root / "a", self.analysis, run_id="one")
+            second_selection, second = selection_fixture(root / "b", self.analysis, flower=True,
+                run_id="two", case_id="r01-f05-edge-ep1")
+            first["runs"] = [prefix_run(first["runs"][0], "a")]
+            second["runs"] = [prefix_run(second["runs"][0], "b")]
+            selection["cases"].update(second_selection["cases"])
+            source, output = root / "selection.json", root / "report.json"
+            source.write_text(json.dumps(selection))
+            self.assertEqual(self.analysis.main([str(source), str(output)]), 2)
+            report = json.loads(output.read_bytes())
+            self.assertEqual(report["input_cohort"]["status"], "incompatible")
+            selected = [c for c in report["cases"] if c["case"] in selection["cases"]]
+            self.assertEqual(len(selected), 2)
+            for record in selected:
+                self.assertEqual(record["status"], "incomplete")
+                self.assertFalse(record["metrics"])
+                self.assertIn("incompatible_workload_input_cohort", record["reasons"])
+                self.assertTrue(record["native_series"])
+
+    def test_mixed_producer_generations_cannot_form_a_run_input_cohort(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for directory in (root / "old", root / "new"):
+                directory.mkdir()
+            selection, chosen = selection_fixture(root / "old", self.analysis)
+            _new_selection, new = selection_fixture(root / "new", self.analysis, flower=True)
+            old_run = prefix_run(chosen["runs"][0], "old")
+            new_run = prefix_run(new["runs"][0], "new")
+            old_run["producers"]["subscriber"] = new_run["producers"]["subscriber"]
+            chosen["runs"] = [old_run]
+            report = self.analysis.analyze(selection, root)
+            record = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            self.assertEqual(report["input_cohort"]["status"], "incompatible")
+            self.assertFalse(record["metrics"])
+            self.assertIn("incompatible_workload_input_cohort", record["reasons"])
 
     def test_exact_catalog_and_no_serverless(self):
         """Every catalog source matches actual retained bytes."""
