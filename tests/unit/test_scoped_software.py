@@ -232,7 +232,7 @@ class ScopedSoftwareTests(unittest.TestCase):
 
             with self.subTest(bad_sandbox=bad_sandbox):
                 self.runner.run_command.side_effect = rejected
-                with patch("modules.software.phase_execution.time.sleep"):
+                with patch("modules.software.kubernetes.runtime.time.sleep"):
                     with self.assertRaises(ValueError):
                         self.execute()
                 self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
@@ -261,7 +261,7 @@ class ScopedSoftwareTests(unittest.TestCase):
 
             with self.subTest(unexpected_pod=unexpected_pod):
                 self.runner.run_command.side_effect = rejected
-                with patch("modules.software.phase_execution.time.sleep"):
+                with patch("modules.software.kubernetes.runtime.time.sleep"):
                     with self.assertRaisesRegex(ValueError, "unexpected active|unexpected READY"):
                         self.execute()
                 self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
@@ -285,7 +285,7 @@ class ScopedSoftwareTests(unittest.TestCase):
             return self.command(argv, **kwargs)
 
         self.runner.run_command.side_effect = incomplete
-        with patch("modules.software.phase_execution.time.sleep"):
+        with patch("modules.software.kubernetes.runtime.time.sleep"):
             with self.assertRaisesRegex(ValueError, "CoreDNS"):
                 self.execute()
         self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)

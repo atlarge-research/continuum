@@ -1,0 +1,197 @@
+"""Offline module-owned software admission, inventory and ordering contracts."""
+
+from copy import deepcopy
+from dataclasses import replace
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from input.configuration.descriptor_discovery import ModuleKind, discover_modules
+from modules.runtime_dispatch import (
+    PreparedSoftware,
+    SoftwareRuntime,
+    load_software_runtimes,
+)
+from tests.unit import test_scoped_software as scoped_fixture
+from tests.unit import test_ordinary_workload as ordinary_fixture
+from resource_manager.owned_plan import build_plan
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class SoftwareRuntimeDispatchTests(unittest.TestCase):
+    """Use module fixtures through the existing software execution entry point."""
+
+    def setUp(self):
+        self.fixture = scoped_fixture.ScopedSoftwareTests()
+        self.fixture.setUp()
+        self.addCleanup(self.fixture.doCleanups)
+        self.experiment, self.plan = self.fixture.experiment, self.fixture.plan
+
+    def bindings(self):
+        """Load every selected software owner with pure preflight."""
+        return load_software_runtimes(self.experiment, self.plan, repo_root=ROOT)
+
+    def test_pure_preflight_and_base_recipes_preserve_existing_qualified_inputs(self):
+        """Both owners expose current exact QEMU recipe inputs without guest calls."""
+        runtimes = self.bindings()
+        recipes = {owner.id: runtime.base_recipe(
+            next(module for module in self.experiment.software if module.id == owner.id),
+            self.fixture.authority,
+        ) for owner, runtime in runtimes.items()}
+        self.assertEqual(recipes["k8s-main"].playbooks,
+                         ("playbooks/resource_manager/k8s_base_install.yml",))
+        self.assertEqual(dict(recipes["k8s-main"].variables), {
+            "registry_ip": self.fixture.authority, "continuum_k8s_package_version": "1.27.0-2.1",
+        })
+        self.assertEqual(recipes["endpoint-runtime"].playbooks,
+                         ("playbooks/resource_manager/endpoint_base_install.yml",))
+        self.assertEqual(dict(recipes["endpoint-runtime"].variables), {})
+        self.fixture.runner.run_command.assert_not_called()
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def execute_with(self, transform):
+        """Replace only the endpoint prepared result to exercise core admission."""
+        runtimes = dict(self.bindings())
+        endpoint = next(owner for owner in runtimes if owner.id == "endpoint-runtime")
+        original = runtimes[endpoint]
+
+        def prepare(context):
+            result = original.prepare(context)
+            self.assertIsInstance(result, PreparedSoftware)
+            return transform(result)
+
+        runtimes[endpoint] = replace(original, prepare=prepare)
+        with mock.patch("modules.software.phase_execution.load_software_runtimes",
+                        return_value=runtimes):
+            self.fixture.execute()
+
+    def test_all_prepared_inventories_are_validated_before_first_playbook(self):
+        """Unsafe later inventories cannot follow an already mutated Kubernetes action."""
+        def bad_host(prepared):
+            inventory = deepcopy(prepared.inventories[0])
+            inventory["all"]["children"]["endpoints"]["hosts"]["vm_3"]["ansible_host"] = "other"
+            return replace(prepared, inventories=(inventory,))
+
+        with self.assertRaises(ValueError):
+            self.execute_with(bad_host)
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_nested_vars_and_duplicate_aliases_reject_before_first_playbook(self):
+        """Transport variables are forbidden at all nesting levels and hosts are unique."""
+        for mode in ("all", "nested", "host", "duplicate", "nested_group", "cardinality"):
+            with self.subTest(mode=mode):
+                def changed(prepared, mode=mode):
+                    inventory = deepcopy(prepared.inventories[0])
+                    endpoints = inventory["all"]["children"]["endpoints"]
+                    if mode == "all":
+                        inventory["all"]["vars"] = {"ansible_connection": "local"}
+                    elif mode == "nested":
+                        endpoints["vars"] = {"data": [{"ansible_ssh_common_args": "-oBad"}]}
+                    elif mode == "host":
+                        endpoints["hosts"]["vm_3"]["ansible_connection"] = "local"
+                    elif mode == "duplicate":
+                        inventory["all"]["children"]["other"] = deepcopy(endpoints)
+                    elif mode == "nested_group":
+                        inventory["all"]["children"] = {"outer": {"children": {
+                            "endpoints": endpoints,
+                        }, "vars": {"ansible_user": "foreign"}}}
+                    else:
+                        return replace(prepared, inventories=())
+                    return replace(prepared, inventories=(inventory,))
+
+                with self.assertRaises(ValueError):
+                    self.execute_with(changed)
+                self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_every_readonly_prepare_finishes_before_first_playbook(self):
+        """A later module's failed read-only admission prevents every playbook effect."""
+        def rejected(_prepared):
+            raise ValueError("later prepare failed")
+
+        with self.assertRaisesRegex(ValueError, "later prepare"):
+            self.execute_with(rejected)
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_original_global_order_and_each_module_subsequence_are_preserved(self):
+        """Interleaving owners does not authorize regrouping their actions."""
+        infrastructure, software, benchmark = self.plan.phases
+        registry, cluster, endpoint = software.actions
+        changed = replace(software, actions=(registry, endpoint, cluster))
+        self.fixture.execute(plan=replace(
+            self.plan, phases=(infrastructure, changed, benchmark),
+        ))
+        self.assertEqual([call[0] for call in self.fixture.inventories],
+                         [registry.action.playbook, endpoint.action.playbook,
+                          cluster.action.playbook])
+
+    def test_inventory_is_snapshotted_before_callbacks_can_change_later_objects(self):
+        """Postchecks cannot replace an already admitted later inventory."""
+        runtimes = dict(self.bindings())
+        endpoint = next(owner for owner in runtimes if owner.id == "endpoint-runtime")
+        original = runtimes[endpoint]
+        observed = []
+
+        def prepare(context):
+            prepared = original.prepare(context)
+            observed.append(prepared.inventories[0])
+            return prepared
+
+        runtimes[endpoint] = replace(original, prepare=prepare)
+        kube = next(owner for owner in runtimes if owner.id == "k8s-main")
+        kube_original = runtimes[kube]
+
+        def kube_prepare(context):
+            prepared = kube_original.prepare(context)
+
+            def after(index):
+                prepared.after_action(index)
+                observed[0]["all"]["children"]["endpoints"]["hosts"]["vm_3"]["ansible_host"] = "bad"
+
+            return replace(prepared, after_action=after)
+
+        runtimes[kube] = replace(kube_original, prepare=kube_prepare)
+        with mock.patch("modules.software.phase_execution.load_software_runtimes",
+                        return_value=runtimes):
+            self.fixture.execute()
+        endpoint_inventory = self.fixture.inventories[-1][1]
+        self.assertEqual(endpoint_inventory["all"]["children"]["endpoints"]["hosts"]["vm_3"]
+                         ["ansible_host"], self.fixture.guests[2].ip)
+
+    def test_installed_software_extension_needs_no_core_name_switch(self):
+        """A third module supplies its exact origin-bound typed handlers independently."""
+        fixture = ordinary_fixture.OrdinaryWorkloadTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        experiment = fixture.resolve()
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        package = root / "modules/software/third"
+        package.mkdir(parents=True)
+        (package / "descriptor.py").write_text(
+            "from dataclasses import replace\n"
+            "from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as BASE\n"
+            "DESCRIPTOR = replace(BASE, name='third')\n", encoding="utf-8",
+        )
+        (package / "runtime.py").write_text(
+            "from modules.runtime_dispatch import SoftwareRuntime\n"
+            "SEEN = []\n"
+            "def preflight(experiment, plan, selection, actions):\n"
+            "    SEEN.append((experiment, plan, selection, actions))\n"
+            "RUNTIME = SoftwareRuntime('third', preflight, lambda s, a: None, lambda c: None)\n",
+            encoding="utf-8",
+        )
+        descriptor = discover_modules(root / "modules")[(ModuleKind.SOFTWARE, "third")]
+        selected = replace(experiment.software[0], descriptor=descriptor)
+        experiment = replace(experiment, software=(selected,))
+        plan = build_plan(experiment)
+        runtime, = load_software_runtimes(experiment, plan, repo_root=root).values()
+        self.assertIsInstance(runtime, SoftwareRuntime)
+        self.assertEqual(runtime.module_type, "third")
+        recorded, = runtime.preflight.__globals__["SEEN"]
+        self.assertIs(recorded[0], experiment)
+        self.assertIs(recorded[1], plan)
+        self.assertIs(recorded[2], selected)

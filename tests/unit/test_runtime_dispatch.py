@@ -13,7 +13,9 @@ from unittest import mock
 
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_lock import load_lock, prepare_lock, write_lock
-from modules.runtime_dispatch import BenchmarkRuntime, load_benchmark_runtime
+from modules.runtime_dispatch import (
+    BenchmarkRuntime, load_benchmark_runtime, load_software_runtimes,
+)
 from tests.unit import test_ordinary_workload as ordinary_fixture
 from tests.unit import test_owned_plan as classification_fixture
 
@@ -113,6 +115,16 @@ class RuntimeDispatchTests(unittest.TestCase):
         ))
         with self.assertRaisesRegex(ValueError, "origin"):
             load_benchmark_runtime(prepared, repo_root=_ROOT)
+
+    def test_software_dispatch_reuses_exact_installed_origin_association(self):
+        """Software injection remains configurable but cannot bypass runtime provenance."""
+        experiment = self.prepared.experiment
+        selected, = experiment.software
+        changed = replace(experiment, software=(replace(
+            selected, descriptor=replace(selected.descriptor),
+        ),))
+        with self.assertRaisesRegex(ValueError, "origin"):
+            load_software_runtimes(changed, self.prepared.plan, repo_root=_ROOT)
 
     def test_name_package_mismatch_and_wrong_root_reject_before_runtime_import(self):
         """A descriptor's display name cannot select another package's runtime."""
