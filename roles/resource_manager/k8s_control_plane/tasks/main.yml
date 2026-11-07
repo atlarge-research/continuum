@@ -130,34 +130,58 @@
     KUBECONFIG: /etc/kubernetes/admin.conf
   changed_when: false
 
-- name: Generate kubeadm worker join command
-  ansible.builtin.command: kubeadm token create --print-join-command
-  register: rm_k8s_control_plane_join_cmd
-  changed_when: false
+- name: Publish the scoped worker join token on the launcher
+  when:
+    - continuum_scoped_join_file is defined
+    - continuum_scoped_join_workers | default(false) | bool
+  no_log: true
+  block:
+    - name: Generate a short-lived kubeadm worker join command
+      ansible.builtin.command:
+        argv: [kubeadm, token, create, --ttl, 15m, --print-join-command]
+      register: rm_k8s_control_plane_scoped_join
 
-- name: Write worker join command script
-  ansible.builtin.copy:
-    dest: /tmp/join-command.txt
-    mode: "0755"
-    content: |
-      #!/bin/bash
-      {{ rm_k8s_control_plane_join_cmd.stdout }}
+    - name: Write the private worker join command on the launcher
+      ansible.builtin.copy:
+        dest: "{{ continuum_scoped_join_dir }}/join-command.txt"
+        mode: "0600"
+        content: |
+          #!/bin/bash
+          {{ rm_k8s_control_plane_scoped_join.stdout }}
+      delegate_to: localhost
+      become: false
 
-- name: Ensure local continuum directory exists for join command
-  ansible.builtin.file:
-    path: "{{ rm_k8s_control_plane_continuum_home }}"
-    state: directory
-    mode: "0755"
-  delegate_to: localhost
-  become: false
+- name: Publish the legacy worker join command
+  when: continuum_scoped_join_file is not defined
+  block:
+    - name: Generate kubeadm worker join command
+      ansible.builtin.command: kubeadm token create --print-join-command
+      register: rm_k8s_control_plane_join_cmd
+      changed_when: false
 
-- name: Fetch join command file to local controller
-  ansible.builtin.fetch:
-    src: /tmp/join-command.txt
-    dest: "{{ rm_k8s_control_plane_continuum_home }}/"
-    flat: true
+    - name: Write worker join command script
+      ansible.builtin.copy:
+        dest: /tmp/join-command.txt
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          {{ rm_k8s_control_plane_join_cmd.stdout }}
 
-- name: Remove temporary join command on control plane
-  ansible.builtin.file:
-    path: /tmp/join-command.txt
-    state: absent
+    - name: Ensure local continuum directory exists for join command
+      ansible.builtin.file:
+        path: "{{ rm_k8s_control_plane_continuum_home }}"
+        state: directory
+        mode: "0755"
+      delegate_to: localhost
+      become: false
+
+    - name: Fetch join command file to local controller
+      ansible.builtin.fetch:
+        src: /tmp/join-command.txt
+        dest: "{{ rm_k8s_control_plane_continuum_home }}/"
+        flat: true
+
+    - name: Remove temporary join command on control plane
+      ansible.builtin.file:
+        path: /tmp/join-command.txt
+        state: absent

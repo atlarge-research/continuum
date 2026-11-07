@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import re
+import shlex
 import sys
+from pathlib import Path
 
 from infrastructure import orchestration_schema
 from input.configuration import config_access
@@ -16,6 +18,25 @@ def _tmp_path(config, name):
     """Return the canonical generated-artifact path for one temp file."""
     root = config.get("tmp_dir", os.path.join(config.get("base", "."), ".tmp"))
     return os.path.join(root, name)
+
+
+def scoped_ssh_options(known_hosts):
+    """Pin guest SSH trust to the admitted run file and disable SSH multiplexing."""
+    path = os.fspath(known_hosts)
+    if not Path(path).is_absolute() or re.search(r'["\\%$\x00-\x1f\x7f]', path):
+        raise ValueError("scoped SSH requires an unambiguous absolute known_hosts path")
+    return (
+        "-F", "/dev/null",
+        "-o", "BatchMode=yes",
+        "-o", "IdentitiesOnly=yes",
+        "-o", "StrictHostKeyChecking=yes",
+        "-o", f'UserKnownHostsFile="{path}"',
+        "-o", "GlobalKnownHostsFile=/dev/null",
+        "-o", "UpdateHostKeys=no",
+        "-o", "ControlMaster=no",
+        "-o", "ControlPath=none",
+        "-o", "ConnectTimeout=10",
+    )
 
 
 class AnsibleRunner:
@@ -115,7 +136,37 @@ class AnsibleRunner:
                 check_output((output, error))
         return results
 
-    def run_command(self, command, check=True, shell=False, env=None):
+    def run_scoped_playbook(self, playbook_path, inventory_path, host_aliases, known_hosts):
+        """Execute a trusted playbook with an exact inventory and guest SSH policy."""
+        if (
+            not host_aliases
+            or not all(re.fullmatch(r"vm_[1-9][0-9]*", alias) for alias in host_aliases)
+            or len(set(host_aliases)) != len(host_aliases)
+        ):
+            raise ValueError("scoped Ansible requires unique canonical host aliases")
+        if not Path(inventory_path).is_absolute():
+            raise ValueError("scoped Ansible requires an absolute inventory path")
+        root = Path(self.repo_root).resolve()
+        playbook = (root / playbook_path).resolve()
+        if not playbook.is_relative_to(root) or not playbook.is_file():
+            raise ValueError("scoped Ansible playbook must resolve to a repository file")
+        command = [
+            self.ansible_playbook_bin,
+            "-i", str(inventory_path),
+            "--limit", ",".join(host_aliases),
+            str(playbook),
+        ]
+        environment = {
+            key: value for key, value in os.environ.items() if not key.startswith("ANSIBLE_")
+        }
+        environment.update(self.default_env)
+        environment["ANSIBLE_HOST_KEY_CHECKING"] = "True"
+        environment["ANSIBLE_SSH_ARGS"] = shlex.join(scoped_ssh_options(known_hosts))
+        result = self._executor.process(self.config, command, env=environment)[0]
+        check_output(result)
+        return result
+
+    def run_command(self, command, check=True, shell=False, env=None, *, timeout_seconds=None):
         """Run a raw command through the shared machine executor.
 
         Args:
@@ -123,11 +174,15 @@ class AnsibleRunner:
             check (bool): If True, validate output with ``check_output``.
             shell (bool): Whether to execute using ``/bin/bash``.
             env (dict|None): Extra environment variables for the subprocess.
+            timeout_seconds (float|None): Optional end-to-end process deadline.
 
         Returns:
             tuple[list[str], list[str]]: stdout and stderr lines.
         """
-        result = self._executor.process(self.config, command, shell=shell, env=self._env(env))[0]
+        options = {} if timeout_seconds is None else {"timeout_seconds": timeout_seconds}
+        result = self._executor.process(
+            self.config, command, shell=shell, env=self._env(env), **options
+        )[0]
         if check:
             check_output(result)
         return result

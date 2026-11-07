@@ -37,55 +37,78 @@
   delay: 6
   until: rm_k8s_worker_join_cri_info.rc == 0
 
-- name: Wait for join command to exist on control machine
-  ansible.builtin.wait_for:
-    path: "{{ rm_k8s_worker_join_continuum_home }}/join-command.txt"
-    timeout: 600
-  delegate_to: localhost
-  become: false
+- name: Join the assigned worker using the invocation's private command
+  when: continuum_scoped_join_file is defined
+  no_log: true
+  block:
+    - name: Copy private join command to the worker
+      ansible.builtin.copy:
+        src: "{{ continuum_scoped_join_dir }}/join-command.txt"
+        dest: "{{ continuum_scoped_join_file }}"
+        mode: "0600"
 
-- name: Copy join command to worker
-  ansible.builtin.copy:
-    src: "{{ rm_k8s_worker_join_continuum_home }}/join-command.txt"
-    dest: /tmp/join-command.txt
-    mode: "0755"
+    - name: Execute the assigned worker join command
+      ansible.builtin.command:
+        argv: [/bin/bash, "{{ continuum_scoped_join_file }}"]
+        creates: /etc/kubernetes/kubelet.conf
+  always:
+    - name: Remove the invocation's private command from the worker
+      ansible.builtin.file:
+        path: "{{ continuum_scoped_join_file }}"
+        state: absent
 
-- name: Add ignore preflight flag to join command when requested
-  ansible.builtin.lineinfile:
-    path: /tmp/join-command.txt
-    regexp: "^(.*)$"
-    line: "\\1 --ignore-preflight-errors all"
-    backrefs: true
-  when: rm_k8s_worker_join_ignore_preflight_errors | bool
+- name: Join the worker using the legacy command
+  when: continuum_scoped_join_file is not defined
+  block:
+    - name: Wait for join command to exist on control machine
+      ansible.builtin.wait_for:
+        path: "{{ rm_k8s_worker_join_continuum_home }}/join-command.txt"
+        timeout: 600
+      delegate_to: localhost
+      become: false
 
-- name: Check whether worker already joined the cluster
-  ansible.builtin.stat:
-    path: /etc/kubernetes/kubelet.conf
-  register: rm_k8s_worker_join_kubelet_conf
+    - name: Copy join command to worker
+      ansible.builtin.copy:
+        src: "{{ rm_k8s_worker_join_continuum_home }}/join-command.txt"
+        dest: /tmp/join-command.txt
+        mode: "0755"
 
-- name: Execute cluster join command
-  ansible.builtin.shell: |
-    set -u
-    rc=1
-    for attempt in 1 2 3; do
-      bash /tmp/join-command.txt
-      rc=$?
-      if [ "$rc" -eq 0 ]; then
-        exit 0
-      fi
-      if [ "$attempt" -lt 3 ]; then
-        kubeadm reset --force || true
-        systemctl restart kubelet || true
-        sleep 45
-      fi
-    done
-    exit "$rc"
-  args:
-    executable: /bin/bash
-    creates: /etc/kubernetes/kubelet.conf
-  when: not rm_k8s_worker_join_kubelet_conf.stat.exists
+    - name: Add ignore preflight flag to join command when requested
+      ansible.builtin.lineinfile:
+        path: /tmp/join-command.txt
+        regexp: "^(.*)$"
+        line: "\\1 --ignore-preflight-errors all"
+        backrefs: true
+      when: rm_k8s_worker_join_ignore_preflight_errors | bool
 
-- name: Remove temporary join command
-  ansible.builtin.file:
-    path: /tmp/join-command.txt
-    state: absent
+    - name: Check whether worker already joined the cluster
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: rm_k8s_worker_join_kubelet_conf
+
+    - name: Execute cluster join command
+      ansible.builtin.shell: |
+        set -u
+        rc=1
+        for attempt in 1 2 3; do
+          bash /tmp/join-command.txt
+          rc=$?
+          if [ "$rc" -eq 0 ]; then
+            exit 0
+          fi
+          if [ "$attempt" -lt 3 ]; then
+            kubeadm reset --force || true
+            systemctl restart kubelet || true
+            sleep 45
+          fi
+        done
+        exit "$rc"
+      args:
+        executable: /bin/bash
+        creates: /etc/kubernetes/kubelet.conf
+      when: not rm_k8s_worker_join_kubelet_conf.stat.exists
+
+    - name: Remove temporary join command
+      ansible.builtin.file:
+        path: /tmp/join-command.txt
+        state: absent

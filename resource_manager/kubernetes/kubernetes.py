@@ -2,6 +2,7 @@
 Setup Kubernetes on cloud
 """
 
+import json
 import logging
 import re
 import sys
@@ -205,6 +206,54 @@ def _is_valid_kubernetes_job_name(name):
 def _stdout_has_readiness(out_lines):
     """Return whether kubectl emitted a positive readiness result."""
     return any("condition met" in line.lower() for line in out_lines or [])
+
+
+def check_scoped_nodes(payload, expected):
+    """Require exactly the assigned Kubernetes names, InternalIPs, and Ready conditions."""
+    if not expected:
+        raise ValueError("expected Kubernetes node set is empty")
+    try:
+        rows = payload["items"]
+        if not isinstance(rows, list):
+            raise ValueError("Kubernetes node list has an invalid items field")
+        seen = set()
+        for row in rows:
+            name = row["metadata"]["name"]
+            if not isinstance(name, str) or name not in expected or name in seen:
+                raise ValueError(f"unexpected or duplicate Kubernetes node {name!r}")
+            seen.add(name)
+            status = row["status"]
+            addresses = [
+                address["address"]
+                for address in status["addresses"] if address["type"] == "InternalIP"
+            ]
+            ready = [
+                condition["status"]
+                for condition in status["conditions"] if condition["type"] == "Ready"
+            ]
+            if addresses != [expected[name]] or ready != ["True"]:
+                raise ValueError(f"Kubernetes node {name!r} has unexpected InternalIP or readiness")
+        if seen != set(expected):
+            raise ValueError(f"Kubernetes nodes missing: {sorted(set(expected) - seen)}")
+    except (KeyError, TypeError) as exc:
+        raise ValueError("Kubernetes node list has invalid identity or status fields") from exc
+
+
+def wait_for_scoped_cluster(query, expected, *, attempts=5):
+    """Check exact cluster membership using only the admitted controller transport."""
+    failure = None
+    for attempt in range(attempts):
+        try:
+            out, err = query()
+            if _stderr_has_real_error(err):
+                raise ValueError("controller kubectl query failed")
+            check_scoped_nodes(json.loads("".join(out)), expected)
+            return
+        except ValueError as exc:
+            failure = exc
+        if attempt + 1 < attempts:
+            time.sleep(5)
+    raise ValueError(f"assigned Kubernetes nodes did not become Ready: {failure}") from failure
 
 
 def verify_running_cluster(config, machines):
