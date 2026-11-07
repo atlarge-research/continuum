@@ -9,6 +9,7 @@ from input.configuration.descriptor_discovery import (
 )
 from input.configuration.image_requirements import ImageDeclaration
 from resource_manager.owned_plan import ModuleInvocation
+from modules.benchmarks.image_classification.resources import allocations
 
 _ENDPOINT_CAPABILITY = "capability.endpoint_runtime"
 _IMAGE_ALIASES = {
@@ -22,6 +23,10 @@ def _resolve_options(options, path, key):
     benchmark_stage_contract.validate_stage_config_contract(
         "image_classification", resolved, path, key.removesuffix(".config")
     )
+    try:
+        allocations(resolved)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {key}: {exc}") from exc
     if "image_pins" in options:
         resolved["image_pins"] = resolve_image_pins(
             options["image_pins"], path, f"{key}.image_pins", set(_IMAGE_ALIASES),

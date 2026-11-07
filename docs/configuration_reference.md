@@ -284,6 +284,10 @@ Value rules:
 
 Unknown config keys for known stage types fail fast.
 
+The scoped `modules/benchmarks/image_classification/` procedure interprets `application_worker_cpu` and `application_endpoint_cpu` as CPU cores, and both memory options as GiB (2^30 bytes). It rounds CPU upward to whole millicpu and memory upward to whole bytes and records both declared and normalized allocations. The subscriber receives equal explicit CPU/memory requests and limits. Docker publishers receive the same canonical units. Historical launchers used `int(value * 1000) MiB`, and their results retain that conversion protocol. The new GiB policy follows the selected Figure 6 contract. [Selected figure contract](reproduction_inventory.md#br23-projects-and-case-manifest)
+
+Scoped classification rejects unsupported encodings before guest effects and reports the option key and reason. Rejected values include CPU below 0.01 cores, publisher memory below Docker's 6 MiB minimum, memory beyond signed 64-bit bytes and CPU beyond the safe signed 64-bit runtime conversion range. The CPU minimum follows the stock kubelet's 100000-microsecond CFS period and 1000-microsecond minimum quota. Other finite numeric inputs that meet the shared stage contract use the recorded upward rounding policy. VM capacity, runtime availability and kernel enforcement need separate qualification. [Kubernetes resources](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) · [Docker resource validation and conversion](https://github.com/moby/moby/blob/v27.3.1/daemon/daemon_unix.go)
+
 ## Shipped Examples and Profiles
 
 These shipped examples and profiles are regression-validated from disk by `tests/integration/test_example_configs.py`. A listed example is parser/profile coverage; release-certified runtime support is tracked separately in `docs/release_certification_matrix.md`.

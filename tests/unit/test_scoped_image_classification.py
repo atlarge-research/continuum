@@ -14,6 +14,8 @@ from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
 from input.configuration.resolved_lock import prepare_lock
 from tests.unit import test_owned_plan as plan_fixture
+from tests.unit.test_classification_resources import options as resource_options, cri_record
+from tests.unit.test_benchmark_result_bundle import _result as bundle_result
 
 
 LEAF = "sha256:" + "a" * 64
@@ -128,6 +130,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
         # pylint: disable=protected-access
         job = runtime._job("classification-test", {"run": TOKEN}, "worker2", REF, {
             "application_worker_cpu": 0.5, "application_worker_memory": 1.0, "duration": 30,
+            "application_endpoint_cpu": 0.5, "application_endpoint_memory": 0.5,
         }, 2)
         self.assertEqual(job["metadata"]["labels"], {"run": TOKEN})
         self.assertEqual(job["spec"]["backoffLimit"], 0)
@@ -136,6 +139,9 @@ class WorkloadEvidenceTests(unittest.TestCase):
         self.assertEqual(template["spec"]["nodeName"], "worker2")
         self.assertEqual(template["spec"]["containers"][0]["image"], REF)
         self.assertEqual(template["spec"]["restartPolicy"], "Never")
+        allocation = template["spec"]["containers"][0]["resources"]
+        self.assertEqual(allocation["requests"], {"cpu": "500m", "memory": "1073741824"})
+        self.assertEqual(allocation["limits"], allocation["requests"])
         self.assertEqual(runtime._delete_options(UID)["preconditions"], {"uid": UID})
 
     def test_wrong_pod_uid_and_collision_are_not_owned(self):
@@ -235,7 +241,7 @@ class WorkloadLifecycleTests(unittest.TestCase):
         invocation = root / TOKEN
         invocation.mkdir()
         endpoints = (SimpleNamespace(vm_id=3), SimpleNamespace(vm_id=4))
-        scope = SimpleNamespace(endpoints=endpoints, options={})
+        scope = SimpleNamespace(endpoints=endpoints, options=resource_options())
         calls = []
         with mock.patch.object(runtime, "_scope", return_value=scope), (
             mock.patch.multiple(
@@ -267,3 +273,180 @@ class WorkloadLifecycleTests(unittest.TestCase):
         self.assertEqual(evidence.status, "readiness_timeout")
         self.assertEqual(evidence.cleanup, "failed")
         self.assertEqual(evidence.cleanup_detail, "publisher cleanup refused")
+
+
+class ResourceLifecycleTests(unittest.TestCase):
+    """Bind native allocation records without adding resource policy to cleanup admission."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
+        (self.root / "benchmark").mkdir()
+        self.guest = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3", uuid=UID)
+        self.image = SimpleNamespace(immutable_ref=REF,
+                                     identity=SimpleNamespace(config_digest=CONFIG,
+                                                              manifest_digest=LEAF))
+        declaration = SimpleNamespace(source_ref=REF)
+        self.scope = SimpleNamespace(
+            options={**resource_options(), "duration": 30, "frequency": 2},
+            worker=self.guest, endpoints=(self.guest,),
+            images={"publisher": (declaration, self.image),
+                    "subscriber": (declaration, self.image)},
+        )
+        self.publisher = runtime._Publisher(self.guest, "owned-publisher", CONFIG, "c" * 64,
+                                            attempted=True)
+        self.run = runtime._Run(self.root, self.scope, None, None, TOKEN,
+                                publishers=(self.publisher,), job_uid=UID)
+        self.record = {
+            "Id": "c" * 64, "Name": "/owned-publisher", "Image": CONFIG,
+            "Config": {"Image": REF, "Labels": self.run.publisher_labels(self.publisher)},
+            "HostConfig": {"Memory": 536870912, "NanoCpus": 500000000,
+                           "CpuQuota": 0, "CpuPeriod": 0},
+        }
+
+    def test_policy_mismatch_preserves_native_record_and_owned_cleanup_still_removes(self):
+        self.record["HostConfig"]["Memory"] = 0
+        raw = json.dumps([self.record]).encode()
+        with mock.patch.object(self.run, "docker", return_value=raw):
+            with self.assertRaisesRegex(ValueError, "resources"):
+                self.run.inspect_publisher(self.publisher, policy=True)
+        self.assertTrue(self.publisher.verified)
+        observed = json.loads((self.root / "benchmark/publisher.3.resources.json").read_bytes())
+        self.assertFalse(observed["runtime_configuration_verified"])
+        self.assertEqual(observed["kernel_cgroup_limits"], "not_observed")
+        self.assertEqual(json.loads((self.root / "benchmark/publisher.3.resources.inspect.json")
+                                   .read_bytes())["HostConfig"]["Memory"], 0)
+        with mock.patch.object(self.run, "docker", side_effect=[
+            b"c" * 64 + b"\n", raw, b"", b"",
+        ]) as docker:
+            self.run.cleanup_publisher(self.publisher)
+        self.assertIn(mock.call(self.publisher, "container", "rm", "-f", "c" * 64),
+                      docker.call_args_list)
+
+    def test_policy_success_binds_exact_vm_container_and_image(self):
+        with mock.patch.object(self.run, "docker", return_value=json.dumps([self.record]).encode()):
+            self.run.inspect_publisher(self.publisher, policy=True)
+        receipt = json.loads((self.root / "benchmark/publisher.3.resources.json").read_bytes())
+        self.assertTrue(receipt["runtime_configuration_verified"])
+        self.assertEqual(receipt["binding"]["container_id"], "c" * 64)
+        self.assertEqual(receipt["binding"]["vm_id"], 3)
+        self.assertEqual(receipt["binding"]["image"], REF)
+        self.assertEqual(receipt["observed"]["memory_limit_bytes"], 536870912)
+
+    def test_foreign_container_never_receives_resource_observation(self):
+        self.record["Id"] = "d" * 64
+        with mock.patch.object(self.run, "docker", return_value=json.dumps([self.record]).encode()):
+            with self.assertRaisesRegex(ValueError, "ownership"):
+                self.run.inspect_publisher(self.publisher, policy=True)
+        self.assertEqual(self.run.artifacts, {})
+
+    def test_subscriber_policy_requires_matching_pod_and_cri_identity(self):
+        self.run.pod = {"metadata": {"name": "pod-a", "uid": UID}}
+        allocation = runtime.resource_policy.allocations(self.scope.options)["subscriber"]
+        record = cri_record(allocation)
+        record["status"] = {
+            "id": "d" * 64, "metadata": {"name": "subscriber"},
+            "labels": {"io.kubernetes.pod.uid": UID}, "imageRef": REF,
+            "logPath": f"/var/log/pods/default_pod-a_{UID}/subscriber/0.log",
+        }
+        status = {"name": "subscriber", "containerID": "containerd://" + "c" * 64,
+                  "restartCount": 0}
+        with mock.patch.object(self.run, "command", return_value=json.dumps(record).encode()):
+            with self.assertRaisesRegex(ValueError, "identity"):
+                self.run.check_subscriber(status)
+        self.assertNotIn("subscriber.resources.json", self.run.artifacts)
+
+    def test_subscriber_resource_mismatch_retains_bound_id_and_partial_native_evidence(self):
+        self.run.pod = {"metadata": {"name": "pod-a", "uid": UID}}
+        allocation = runtime.resource_policy.allocations(self.scope.options)["subscriber"]
+        record = cri_record(allocation)
+        record["info"]["runtimeSpec"]["linux"]["resources"]["memory"]["limit"] = 0
+        record["status"] = {
+            "id": "c" * 64, "metadata": {"name": "subscriber"},
+            "labels": {"io.kubernetes.pod.uid": UID}, "imageRef": REF,
+            "logPath": f"/var/log/pods/default_pod-a_{UID}/subscriber/0.log",
+        }
+        status = {"name": "subscriber", "containerID": "containerd://" + "c" * 64,
+                  "restartCount": 0}
+        with mock.patch.object(self.run, "command", return_value=json.dumps(record).encode()):
+            with self.assertRaisesRegex(ValueError, "memory"):
+                self.run.check_subscriber(status)
+        receipt = json.loads((self.root / "benchmark/subscriber.resources.json").read_bytes())
+        self.assertEqual(receipt["binding"]["pod_uid"], UID)
+        self.assertEqual(receipt["binding"]["job_uid"], UID)
+        self.assertFalse(receipt["runtime_configuration_verified"])
+        self.assertEqual(self.run.cri_id, "c" * 64)
+        self.assertIn("subscriber.inspect.json", self.run.artifacts)
+
+    def test_job_policy_mismatch_does_not_block_uid_preconditioned_cleanup(self):
+        self.run.job_attempted = True
+        job = self.run.job
+        job["metadata"]["uid"] = UID
+        job["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"] = {}
+        with self.assertRaisesRegex(ValueError, "resources"):
+            self.run.check_job_resources(job)
+        with mock.patch.object(self.run, "kube", side_effect=[
+            json.dumps(job).encode(), b"", b"", b'{"items": []}',
+        ]) as kube:
+            self.run.cleanup_job()
+        delete = next(call for call in kube.call_args_list if call.args[0] == "delete")
+        self.assertEqual(json.loads(delete.kwargs["payload"])["preconditions"], {"uid": UID})
+
+    def test_native_version_responses_and_resource_receipts_survive_bundle_move(self):
+        native_version = (b"Version:  0.1.0\nRuntimeName:  containerd\n"
+                          b"RuntimeVersion:  1.7.24\nRuntimeApiVersion:  v1\n")
+        with mock.patch.object(self.run, "command", side_effect=[
+            native_version, b"crictl version v1.27.1\n",
+        ]), (
+            mock.patch.object(self.run, "docker", return_value=b'{"Server":{"Version":"27.3.1"}}')
+        ):
+            self.run.runtime_versions()
+        versions = json.loads((self.root / "benchmark/resources.runtime.json").read_bytes())
+        self.assertEqual(versions["versions"][0]["version"]["RuntimeVersion"], "1.7.24")
+        self.run.save("resources.requested.json", runtime.canonical_json(
+            runtime.resource_policy.requested_record(self.scope.options)))
+        with mock.patch.object(self.run, "docker", return_value=json.dumps([self.record]).encode()):
+            self.run.inspect_publisher(self.publisher, policy=True)
+        expected = runtime._expected_roles(self.scope.endpoints)
+        for role in expected:
+            if role not in self.run.artifacts:
+                self.run.save(role, b"offline native fixture\n")
+        result = bundle_result()
+        result["procedure_id"] = "image_classification"
+        result["resolved_inputs"] = self.scope.options
+        result_bundle.write_result_bundle(self.root, result=result,
+                                         expected_artifact_roles=expected,
+                                         artifact_paths=self.run.artifacts)
+        moved = self.root.with_name(self.root.name + "-moved")
+        self.addCleanup(shutil.rmtree, moved)
+        self.root.rename(moved)
+        receipt = result_bundle.load_result_bundle(moved)
+        self.assertTrue(receipt["acceptance"]["passed"])
+        path = receipt["artifacts"]["publisher.3.resources.json"]["path"]
+        self.assertEqual(json.loads((moved / path).read_bytes())["binding"]["container_id"],
+                         "c" * 64)
+        (moved / path).write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "publisher.3.resources.json"):
+            result_bundle.load_result_bundle(moved)
+
+    def test_unknown_native_runtime_version_shape_preserves_raw_response_and_stops(self):
+        with mock.patch.object(self.run, "command", return_value=b"RuntimeVersion: 1.7\n"):
+            with self.assertRaisesRegex(ValueError, "runtime version"):
+                self.run.runtime_versions()
+        self.assertEqual((self.root / "benchmark/subscriber.runtime-version.txt").read_bytes(),
+                         b"RuntimeVersion: 1.7\n")
+        self.assertNotIn("resources.runtime.json", self.run.artifacts)
+
+    def test_publisher_launch_uses_normalized_cpu_and_gib_bytes(self):
+        self.run.forwards = SimpleNamespace(assert_live=lambda: None)
+        image = {"RepoDigests": [REF], "Os": "linux", "Architecture": "amd64", "Id": CONFIG}
+        with mock.patch.object(self.run, "docker", side_effect=[
+            b"", json.dumps([image]).encode(), b"c" * 64 + b"\n",
+            json.dumps([self.record]).encode(),
+        ]) as docker:
+            self.run.create_publishers()
+        create = next(call for call in docker.call_args_list if call.args[1:3]
+                      == ("container", "create"))
+        self.assertIn("--memory=536870912", create.args)
+        self.assertIn("--cpus=0.500", create.args)
+        self.assertIn("publisher.3.resources.json", self.run.artifacts)

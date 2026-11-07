@@ -29,6 +29,7 @@ from modules.benchmarks.execution import (
     docker_image_matches, owned_docker_container_matches,
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
+from modules.benchmarks.image_classification import resources as resource_policy
 from modules.runtime_dispatch import BenchmarkRuntime
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -111,6 +112,7 @@ def _planned_scope(experiment, plan):
     if not set(endpoint_ids) <= covered:
         raise ValueError("Classification endpoint capability does not cover its planned participants")
     options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
+    resource_policy.allocations(options)
     if options["applications_per_worker"] != 1:
         raise ValueError("First classification slice requires one subscriber on the worker")
     return owner, controller_id, worker_id, endpoint_ids, declarations, options
@@ -170,7 +172,8 @@ def _hostname(guest):
 
 def _job(name, labels, worker, reference, options, endpoint_count):
     cpu = options["application_worker_cpu"]
-    memory = int(options["application_worker_memory"] * 1000)
+    allocation = resource_policy.allocations(options)["subscriber"]
+    limits = {"cpu": allocation["cpu_quantity"], "memory": str(allocation["memory_bytes"])}
     return {
         "apiVersion": "batch/v1", "kind": "Job",
         "metadata": {"name": name, "namespace": "default", "labels": labels},
@@ -183,7 +186,7 @@ def _job(name, labels, worker, reference, options, endpoint_count):
                     "nodeName": worker, "restartPolicy": "Never",
                     "containers": [{
                         "name": _SUBSCRIBER, "image": reference, "imagePullPolicy": "Always",
-                        "resources": {"requests": {"cpu": str(cpu), "memory": f"{memory}Mi"}},
+                        "resources": {"requests": dict(limits), "limits": dict(limits)},
                         "env": [
                             {"name": "MQTT_LOCAL_IP", "valueFrom": {
                                 "fieldRef": {"fieldPath": "status.hostIP"},
@@ -470,8 +473,91 @@ class _Run:
             "runtime_node": _hostname(guest),
         })
 
+    def check_job_resources(self, job):
+        """Allocation policy must not participate in ownership admission or cleanup."""
+        resource_policy.check_pod_resources(
+            job["spec"]["template"]["spec"]["containers"][0].get("resources", {}),
+            resource_policy.allocations(self.scope.options)["subscriber"],
+        )
+
+    def resource_observation(self, role, guest, cid, record, checker, *, native_role,
+                             job_uid=None, pod_uid=None):
+        """Keep native policy and partial failure evidence only after identity admission."""
+        allocation = resource_policy.allocations(self.scope.options)[
+            "subscriber" if role == "subscriber" else "publisher"
+        ]
+        binding = {
+            "vm_id": guest.vm_id, "guest_name": guest.name, "guest_ip": guest.ip,
+            "guest_uuid": guest.uuid, "container_id": cid,
+            "image": self.scope.images["subscriber" if role == "subscriber" else "publisher"]
+                     [1].immutable_ref,
+        }
+        if job_uid is not None:
+            binding.update(job_uid=job_uid, pod_uid=pod_uid)
+        failure = None
+        observed = None
+        try:
+            observed = checker(record, allocation)
+        except ValueError as exc:
+            failure = exc
+        name = f"{role}.resources.json"
+        # Preserve the first observation. A later changed policy gets distinct
+        # evidence rather than replacing the successful admission snapshot.
+        if failure is not None and name in self.artifacts:
+            name = f"{role}.resources.failed.json"
+            native_role = f"{role}.resources.failed.inspect.json"
+        if name not in self.artifacts:
+            if native_role not in self.artifacts:
+                self.save(native_role, canonical_json(record) + b"\n")
+            self.save(name, canonical_json({
+                "kind": "ContinuumClassificationRuntimeResources", "schema_version": 1,
+                "binding": binding, "requested": allocation, "observed": observed,
+                "native_artifact": self.artifacts[native_role],
+                "runtime_configuration_verified": failure is None,
+                "detail": str(failure) if failure else None,
+                "kernel_cgroup_limits": "not_observed",
+            }) + b"\n")
+        if failure is not None:
+            raise failure
+
+    def runtime_versions(self):
+        """Retain native version responses for the producer-specific inspect formats."""
+        worker = self.scope.worker
+        native = "subscriber.runtime-version.txt"
+        raw = self.command(worker, ("sudo", "-n", "crictl", "version"))
+        self.save(native, raw)
+        version = {}
+        for line in raw.decode("utf-8").splitlines():
+            key, separator, value = line.partition(":")
+            if not separator or key in version or not value.strip():
+                raise ValueError("resources: invalid native crictl runtime version response")
+            version[key] = value.strip()
+        if (set(version) != {"Version", "RuntimeName", "RuntimeVersion", "RuntimeApiVersion"}
+            or version["RuntimeName"] != "containerd"):
+            raise ValueError("resources: expected the native containerd runtime version response")
+        client_native = "subscriber.crictl-version.txt"
+        client = self.command(worker, ("crictl", "--version"))
+        self.save(client_native, client)
+        versions = [{"role": "subscriber", "vm_id": worker.vm_id,
+                     "native_artifact": self.artifacts[native], "version": version,
+                     "client_native_artifact": self.artifacts[client_native],
+                     "client_version": client.decode("utf-8").strip()}]
+        for publisher in self.publishers:
+            native = f"publisher.{publisher.guest.vm_id}.runtime-version.json"
+            raw = self.docker(publisher, "version", "--format={{json .}}")
+            self.save(native, raw)
+            versions.append({"role": "publisher", "vm_id": publisher.guest.vm_id,
+                             "native_artifact": self.artifacts[native],
+                             "version": json.loads(raw)})
+        self.save("resources.runtime.json", canonical_json({
+            "kind": "ContinuumClassificationResourceRuntimes", "schema_version": 1,
+            "versions": versions, "evidence_scope": "runtime_configuration",
+            "kernel_cgroup_limits": "not_observed",
+        }) + b"\n")
+
     def prepare(self):
         self.forwards.assert_live()
+        self.runtime_versions()
         nodes = json.loads(self.kube("get", "nodes", "-o", "json"))["items"]
         for guest in (self.scope.controller, self.scope.worker):
             node, = (node for node in nodes if node["metadata"]["name"] == _hostname(guest))
@@ -494,6 +580,7 @@ class _Run:
         self.check_job(job)
         self.job_uid = job["metadata"]["uid"]
         self.save("job.created.json", canonical_json(job))
+        self.check_job_resources(job)
 
     def ready(self):
         deadline = time.monotonic() + _READINESS
@@ -502,7 +589,13 @@ class _Run:
             job = self.get_job()
             if job is None or job.get("status", {}).get("failed"):
                 raise RuntimeError("Subscriber Job disappeared or failed before readiness")
+            self.check_job_resources(job)
             pod = self.current_pod()
+            if pod is not None:
+                resource_policy.check_pod_resources(
+                    pod["spec"]["containers"][0].get("resources", {}),
+                    resource_policy.allocations(self.scope.options)["subscriber"],
+                )
             if pod is not None and pod["status"]["phase"] == "Running":
                 statuses = pod["status"].get("containerStatuses", [])
                 if len(statuses) == 1 and statuses[0].get("ready") is True:
@@ -528,7 +621,8 @@ class _Run:
         _, image = self.scope.images["subscriber"]
         raw = self.command(worker, ("sudo", "-n", "crictl", "inspect", "-o", "json", cid))
         self.save("subscriber.inspect.json", raw)
-        inspected = json.loads(raw)["status"]
+        record = json.loads(raw)
+        inspected = record["status"]
         meta = self.pod["metadata"]
         path = f"/var/log/pods/default_{meta['name']}_{meta['uid']}/subscriber/0.log"
         if (inspected["id"] != cid or inspected["metadata"]["name"] != _SUBSCRIBER
@@ -537,6 +631,10 @@ class _Run:
             or inspected["imageRef"] not in {image.identity.config_digest, image.immutable_ref}):
             raise ValueError("CRI subscriber identity does not match the owned Pod")
         self.cri_id, self.cri_log_path = cid, path
+        self.resource_observation(
+            "subscriber", worker, cid, record, resource_policy.cri_policy,
+            native_role="subscriber.inspect.json", job_uid=self.job_uid, pod_uid=meta["uid"],
+        )
         raw = self.command(
             worker, ("sudo", "-n", "crictl", "inspecti", "-o", "json", image.immutable_ref),
         )
@@ -551,7 +649,7 @@ class _Run:
     def publisher_labels(self, publisher):
         return {**self.labels, "continuum.io/vm-id": str(publisher.guest.vm_id)}
 
-    def inspect_publisher(self, publisher):
+    def inspect_publisher(self, publisher, *, policy=False):
         raw = self.docker(publisher, "container", "inspect", publisher.container_id)
         result, = json.loads(raw)
         _, image = self.scope.images["publisher"]
@@ -561,12 +659,19 @@ class _Run:
         ):
             raise ValueError("Refusing publisher whose exact image and ownership differ")
         publisher.verified = True
+        if policy:
+            self.resource_observation(
+                f"publisher.{publisher.guest.vm_id}", publisher.guest, publisher.container_id,
+                result, resource_policy.docker_policy,
+                native_role=f"publisher.{publisher.guest.vm_id}.resources.inspect.json",
+            )
         return result
 
     def create_publishers(self):
         _, image = self.scope.images["publisher"]
         ref = image.immutable_ref
         options = self.scope.options
+        allocation = resource_policy.allocations(options)["publisher"]
         for publisher in self.publishers:
             self.forwards.assert_live()
             self.docker(publisher, "image", "pull", "--platform=linux/amd64", ref, timeout=180)
@@ -589,21 +694,22 @@ class _Run:
             raw = self.docker(
                 publisher, "container", "create", "--pull=never", "--platform=linux/amd64",
                 "--network=host", f"--name={publisher.name}",
-                f"--cpus={options['application_endpoint_cpu']}",
-                f"--memory={int(options['application_endpoint_memory'] * 1000)}m",
+                f"--cpus={allocation['cpu_millicores'] // 1000}."
+                f"{allocation['cpu_millicores'] % 1000:03d}",
+                f"--memory={allocation['memory_bytes']}",
                 *labels, *flags, ref,
             )
             cid = raw.decode("ascii").strip()
             if not _CONTAINER.fullmatch(cid):
                 raise ValueError("Missing exact publisher container ID")
             publisher.container_id = cid
-            self.inspect_publisher(publisher)
+            self.inspect_publisher(publisher, policy=True)
 
     def execute(self):
         for publisher in self.publishers:
-            self.inspect_publisher(publisher)
+            self.inspect_publisher(publisher, policy=True)
             self.docker(publisher, "container", "start", publisher.container_id)
-            result = self.inspect_publisher(publisher)
+            result = self.inspect_publisher(publisher, policy=True)
             self.observe("publisher", publisher.guest, result["Image"])
         deadline = time.monotonic() + self.scope.options["duration"] + 180
         while time.monotonic() < deadline:
@@ -611,10 +717,12 @@ class _Run:
             job = self.get_job()
             if job is None:
                 raise RuntimeError("Owned subscriber Job disappeared")
+            self.check_job_resources(job)
             status = job.get("status", {})
             if status.get("failed"):
                 raise RuntimeError("Owned subscriber Job failed")
-            states = [self.inspect_publisher(publisher)["State"] for publisher in self.publishers]
+            states = [self.inspect_publisher(publisher, policy=True)["State"]
+                      for publisher in self.publishers]
             if any(state["Status"] in {"dead", "exited"} and state["ExitCode"] != 0
                    for state in states):
                 raise RuntimeError("An owned publisher exited unsuccessfully")
@@ -733,10 +841,14 @@ def _expected_roles(endpoints):
         "commands.jsonl", "job.created.json", "job.final.json", "pod.json",
         "subscriber.inspect.json", "subscriber.image.json", "subscriber.cri",
         "subscriber.stdout", "subscriber.stderr", "metrics.json",
+        "resources.requested.json", "resources.runtime.json", "subscriber.resources.json",
+        "subscriber.runtime-version.txt", "subscriber.crictl-version.txt",
     )
     return (*common, *(f"publisher.{guest.vm_id}.{artifact}"
                        for guest in endpoints
-                       for artifact in ("image.json", "inspect.json", "stdout", "stderr")))
+                       for artifact in ("image.json", "inspect.json", "stdout", "stderr",
+                                        "resources.json", "resources.inspect.json",
+                                        "runtime-version.json")))
 
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
@@ -759,6 +871,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         expected = _expected_roles(scope.endpoints)
         (directory / "benchmark").mkdir(mode=0o700)
         run = _Run(directory, scope, deployment, forwards, directory.name)
+        run.save("resources.requested.json",
+                 canonical_json(resource_policy.requested_record(scope.options)) + b"\n")
         run.publishers = tuple(
             _Publisher(guest, f"classification-{run.token}-{guest.vm_id}") for guest in scope.endpoints
         )
