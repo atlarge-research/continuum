@@ -1,4 +1,4 @@
-"""Coordinate the first canonical local QEMU, Kubernetes and image pilot."""
+"""Coordinate admitted fresh QEMU phases and historical retained preparation legs."""
 
 from __future__ import annotations
 
@@ -289,14 +289,18 @@ def _software_flannel(experiment, admission):
 def _validate_pilot(experiment, prepared, admission):
     options = experiment.provider.config
     if (
-        experiment.run.targets != _PHASES or experiment.run.prepare_for_resume
+        experiment.run.targets not in (("infrastructure",), ("infrastructure", "software"), _PHASES)
+        or experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
         or experiment.provider.descriptor.name != "qemu"
         or options["cpu_pin"] or options["external_physical_machines"] or options["netperf"]
-        or experiment.infrastructure.network.emulation or not options["delete_on_exit"]
+        or experiment.infrastructure.network.emulation
+        or ("benchmark" in experiment.run.targets and not options["delete_on_exit"])
         or Path(options["base_path"]) != admission.base_path
     ):
         raise ValueError("pilot requires admitted fresh local QEMU with teardown")
+    if experiment.run.targets == ("infrastructure",) and experiment.software:
+        raise ValueError("fresh infrastructure-only with selected software requires retained preparation")
     if prepared.experiment is not experiment or prepared.plan.targets != experiment.run.targets:
         raise ValueError("pilot requires the exact prepared experiment and target phases")
 
@@ -409,7 +413,20 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             raise ValueError("base installer received an unadmitted base slot or variables")
         tier = tier_from_base_name(name)
         group = _BASE_GROUPS.get(tier)
-        if (group is None or not recipe.playbooks
+        generic = (
+            tier is None and name == f"base0_{launch.config['username']}"
+            and owner.base_names == [name]
+            and launch.config.get('canonical_orchestrator') is None
+            and launch.config['domains']['run']['targets'] == ['infrastructure']
+            and launch.config['domains']['software']['modules'] == [
+                {'id': 'none', 'type': 'none', 'config': {}},
+            ]
+            and recipe.playbooks == ('playbooks/infrastructure/common_base_install.yml',)
+            and all(type(recipe.variables.get(key)) is type(value)
+                    and recipe.variables[key] == value
+                    for key, value in python_bootstrap.cache_identity().items())
+        )
+        if ((group is None and not generic) or not recipe.playbooks
             or recipe.playbooks[-1] != "playbooks/infrastructure/common_base_install.yml"):
             raise ValueError("base installer requires its admitted tier and common recipe")
         target = python_bootstrap.PythonTarget(name, ip, guest_login_name(name))
@@ -419,13 +436,15 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             ssh_key=Path(launch.config["ssh_key"]),
             known_hosts=Path(launch.config["ssh_known_hosts_file"]),
         )
-        inventory = {"all": {
-            "vars": {**recipe.variables, "continuum_enable_mahimahi": False},
-            "children": {"base": {"children": {group: {"hosts": {"vm_1": {
+        hosts = {"vm_1": {
                 "ansible_host": ip, "ansible_user": guest_login_name(name),
                 "ansible_ssh_private_key_file": launch.config["ssh_key"],
                 "ansible_python_interpreter": proof.ansible_interpreter,
-            }}}}}},
+        }}
+        base = {"hosts": hosts} if generic else {"children": {group: {"hosts": hosts}}}
+        inventory = {"all": {
+            "vars": {**recipe.variables, "continuum_enable_mahimahi": False},
+            "children": {"base": base},
         }}
         with tempfile.TemporaryDirectory(prefix="base-install-", dir=invocation_dir) as scratch:
             path = Path(scratch) / "inventory.json"
@@ -442,7 +461,7 @@ def _base_installer(launch, invocation_dir, bundle, progress):
 def _run_phases(
     experiment, prepared, admission, launch, deployment, directory, run_id, transport,
     batch, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack, progress,
-    python_installations,
+    python_installations, *, snapshot=False,
 ):
     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
     state = record_infrastructure(
@@ -450,31 +469,35 @@ def _run_phases(
     )
     lock_path = admission.base_path / ".continuum/experiment_lock.json"
     write_private_receipt(lock_path, prepared.serialized, "lock")
-    write_state(*state_args, state)
-    progress.phase = state.phase_completed
+    _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
+    if "software" not in prepared.plan.targets:
+        return
 
-    declarations = prepared.plan.image_declarations
+    declarations = tuple(image for phase in prepared.plan.phases
+                         if phase.phase in prepared.plan.targets for image in phase.images)
     vm_ids = tuple(sorted({vm_id for image in declarations for vm_id in image.target_vm_ids}))
     bound = {guest.vm_id: guest for guest in deployment.bindings}
     targets = {vm_id: bound[vm_id] for vm_id in vm_ids}
-    registry = _enter_owned(
-        stack, owned_registry(directory, run_id.hex, admission.registry_port),
-        "registry", progress,
-    )
-    staged = stage_pinned_images(
-        batch, registry, transport,
-        max_declared_blob_bytes=admission.max_declared_blob_bytes,
-    )
-    proofs = attest_sshd(deployment, vm_ids)
-    forwards = _enter_owned(
-        stack,
-        registry_forwards(
-            registry, declarations, staged, targets,
-            ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
-            ssh_admissions=proofs,
-        ),
-        "forwards", progress,
-    )
+    staged, forwards = (), None
+    if declarations:
+        registry = _enter_owned(
+            stack, owned_registry(directory, run_id.hex, admission.registry_port),
+            "registry", progress,
+        )
+        staged = stage_pinned_images(
+            batch, registry, transport,
+            max_declared_blob_bytes=admission.max_declared_blob_bytes,
+        )
+        proofs = attest_sshd(deployment, vm_ids)
+        forwards = _enter_owned(
+            stack,
+            registry_forwards(
+                registry, declarations, staged, targets,
+                ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
+                ssh_admissions=proofs,
+            ),
+            "forwards", progress,
+        )
     runner = AnsibleRunner(launch.config, (launch.owner,))
     execute_software(
         experiment, prepared.plan, deployment.bindings, runner,
@@ -484,9 +507,11 @@ def _run_phases(
         python_installations=_software_python(experiment, prepared, python_installations),
     )
     state = advance_state(state, *state_args, "software", datetime.now(timezone.utc))
-    write_state(*state_args, state)
-    progress.phase = state.phase_completed
-    forwards.assert_live()
+    _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
+    if forwards is not None:
+        forwards.assert_live()
+    if "benchmark" not in prepared.plan.targets:
+        return
     result = run_benchmark(
         experiment, prepared.plan, deployment, runner, staged, forwards, directory
     )
@@ -494,15 +519,21 @@ def _run_phases(
         raise ValueError("benchmark did not return the admitted success result type")
     progress.benchmark = result
     state = advance_state(state, *state_args, "benchmark", datetime.now(timezone.utc))
-    write_state(*state_args, state)
+    _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
+
+
+def _save_phase_state(state_args, state, directory, progress, *, snapshot):
+    path = write_state(*state_args, state)
     progress.phase = state.phase_completed
+    if snapshot:
+        write_private_receipt(directory / "deployment_state.json", path.read_bytes(), "state snapshot")
 
 
 def run_pilot(
     source, admission_path, *, repo_root, attest_sshd, run_benchmark=None, finalize_result=None,
     benchmark_success_type=None,
 ):
-    """Run an admitted fresh benchmark or one supported retained preparation leg."""
+    """Run admitted fresh target phases or one supported retained preparation leg."""
     callbacks = (run_benchmark, finalize_result, benchmark_success_type)
     if any(callback is None for callback in callbacks) and not all(
         callback is None for callback in callbacks
@@ -510,10 +541,17 @@ def run_pilot(
         raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
-    if experiment.run.targets in (("infrastructure",), ("software",)):
+    if (experiment.run.targets == ("software",)
+        or (experiment.run.targets == ("infrastructure",) and experiment.run.prepare_for_resume)):
         return _run_retained_experiment(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
         )
+    if experiment.run.targets in (("infrastructure",), ("infrastructure", "software")):
+        return _run_fresh_phase_experiment(
+            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+        )
+    if experiment.run.targets != _PHASES:
+        raise ValueError("pilot does not support the requested retained benchmark phase route")
     from modules.runtime_dispatch import load_benchmark_runtime
 
     runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
@@ -611,8 +649,8 @@ def run_pilot(
 
 
 @dataclass(frozen=True)
-class RetainedLegCompletion:
-    """Historical retained-leg result; no benchmark result or deletion claim."""
+class PhaseLegCompletion:
+    """Phase-only evidence, including the unchanged historical retained-leg representation."""
 
     run_id: str
     directory: Path
@@ -624,15 +662,147 @@ class RetainedLegCompletion:
     cleanup_failures: tuple[tuple[str, BaseException], ...]
     uncertain_resources: tuple[str, ...]
     same_source_revision: str = "operator-precondition"
+    targets: tuple[Phase, ...] = ()
+    delete_requested: bool | None = None
+    deployment_teardown: str | None = None
 
 
-class RetainedLegFailure(RuntimeError):
-    """Preserve primary and independent cleanup evidence for a failed retained leg."""
+class PhaseLegFailure(RuntimeError):
+    """Preserve primary and independent cleanup evidence for a failed phase leg."""
 
     def __init__(self, completion):
         self.completion = completion
         primary = completion.primary_failure
         super().__init__(str(primary) if primary is not None else "retained leg cleanup failed")
+
+
+RetainedLegCompletion = PhaseLegCompletion
+RetainedLegFailure = PhaseLegFailure
+
+
+def _leg_receipt(result):
+    """Shared nonbenchmark receipt fields; the original retained variant stays readable."""
+    return {
+        "schema_version": 1, "run_id": result.run_id, "lock_sha256": result.lock_sha256,
+        "phase_completed": result.phase_completed, "guests": result.guests,
+        "temporary_resource_cleanup": result.cleanup,
+        "primary_failure_type": (
+            type(result.primary_failure).__name__ if result.primary_failure is not None else None
+        ),
+        "cleanup_failures": [
+            {"resource": name, "failure_type": type(error).__name__}
+            for name, error in result.cleanup_failures
+        ],
+        "uncertain_resources": result.uncertain_resources,
+    }
+
+
+def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd):
+    """Execute admitted fresh infrastructure and optional software without a benchmark."""
+    admission = load_admission(admission_path)
+    _validate_pilot(experiment, prepared, admission)
+    bundle = python_bootstrap.prepare_bundle(
+        admission.guest_python_bundle, admission.guest_python_manifest,
+    )
+    scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
+    flannel = _software_flannel(experiment, admission)
+    recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
+    qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
+    declarations = tuple(image for phase in prepared.plan.phases
+                         if phase.phase in prepared.plan.targets for image in phase.images)
+    progress = _Progress()
+    run_id, directory = uuid4(), None
+    with ExitStack() as resources:
+        try:
+            transport, batch = None, None
+            if declarations:
+                transport = _enter_owned(resources, RegctlTransport(admission.regctl),
+                                         "regctl", progress)
+                batch = preflight_pinned_images(
+                    declarations, transport, mode=experiment.run.registry_refresh,
+                )
+                require_cold_blob_budget(batch,
+                                         max_declared_blob_bytes=admission.max_declared_blob_bytes)
+                preflight_owned_registry(admission.registry_port)
+            launch = qemu_runtime.prepare(experiment, repo_root=repo_root, base_recipes=recipes)
+            if launch.addresses != frozenset(admission.reserved_ips):
+                raise ValueError("planned QEMU addresses differ from the admitted allocation")
+            candidate = admission.evidence_root / run_id.hex
+            candidate.mkdir(mode=0o700)
+            try:
+                if declarations:
+                    validate_registry_invocation(candidate, run_id.hex, admission.registry_port)
+            except (OSError, ValueError):
+                candidate.rmdir()
+                raise
+            directory = candidate
+            write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _validate_host(admission)
+            with _producer_deployment(qemu_runtime.deploy(
+                launch, bridge=admission.bridge, gateway=admission.gateway,
+                reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
+                base_installer=_base_installer(launch, directory, bundle, progress),
+            ), progress) as deployment:
+                try:
+                    installations = _workload_python(bundle, deployment, directory, progress)
+                    _run_phases(
+                        experiment, prepared, admission, launch, deployment, directory, run_id,
+                        transport, batch, flannel, attest_sshd, None, None, resources, progress,
+                        installations, snapshot=True,
+                    )
+                except BaseException as exc:
+                    progress.primary = exc
+                # Includes Regctl: every temporary resource closes before success retention.
+                resources.close()
+                _raise_retained_failure(progress)
+        except BaseException as exc:
+            if progress.primary is None:
+                progress.primary = exc
+    if directory is None:
+        if progress.primary is not None:
+            raise progress.primary
+        raise RuntimeError("phase leg did not allocate an invocation directory")
+    temporary_failures = [name for name, _ in progress.cleanup_failures
+                          if name in {"regctl", "registry", "forwards"}]
+    temporary_uncertain = [name for name in progress.uncertain_resources
+                           if name in {"regctl", "registry", "forwards"}]
+    cleanup = "failed" if temporary_failures else "unverified" if temporary_uncertain else "verified"
+    verified = progress.deployment_entered and not any(
+        name.startswith("qemu") for name in progress.uncertain_resources
+    )
+    delete = experiment.provider.config["delete_on_exit"]
+    result = PhaseLegCompletion(
+        str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
+        progress.phase, ("deleted" if delete else "intentionally-retained") if verified
+        else "unverified", cleanup, progress.primary, tuple(progress.cleanup_failures),
+        tuple(progress.uncertain_resources), targets=experiment.run.targets,
+        delete_requested=delete, deployment_teardown=(
+            "succeeded" if delete else "not_requested"
+        ) if verified else "unverified",
+    )
+    try:
+        state_path = directory / "deployment_state.json"
+        state = None
+        if state_path.is_file():
+            raw = state_path.read_bytes()
+            state = {"path": state_path.name, "size": len(raw),
+                     "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()}
+        receipt = {
+            **_leg_receipt(result), "kind": "ContinuumPhaseLeg",
+            "requested_targets": result.targets,
+            "deployment_teardown": {"requested": delete, "status": result.deployment_teardown},
+            "deployment_state": state,
+        }
+        write_private_receipt(directory / "phase_leg.json", canonical_json(receipt) + b"\n",
+                              "phase leg")
+    except BaseException as exc:
+        if result.primary_failure is None:
+            result = replace(result, primary_failure=exc)
+        else:
+            logging.error("Could not publish failed phase-leg evidence")
+    if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
+        raise PhaseLegFailure(result) from result.primary_failure
+    return result
 
 
 def _raise_retained_failure(progress):
@@ -860,18 +1030,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     )
     try:
         write_private_receipt(directory / "retained_leg.json", canonical_json({
-            "kind": "ContinuumRetainedLeg", "schema_version": 1,
-            "run_id": result.run_id, "lock_sha256": result.lock_sha256,
-            "phase_completed": result.phase_completed, "guests": result.guests,
-            "temporary_resource_cleanup": result.cleanup,
-            "primary_failure_type": (
-                type(result.primary_failure).__name__ if result.primary_failure is not None else None
-            ),
-            "cleanup_failures": [
-                {"resource": name, "failure_type": type(error).__name__}
-                for name, error in result.cleanup_failures
-            ],
-            "uncertain_resources": result.uncertain_resources,
+            **_leg_receipt(result), "kind": "ContinuumRetainedLeg",
             "same_source_revision": result.same_source_revision,
         }) + b"\n", "retained leg")
     except BaseException as exc:

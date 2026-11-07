@@ -205,18 +205,25 @@ def validate_request(experiment, *, base_recipes=None, repo_root=None):
     }
     for recipe in recipes.values():
         qemu.validate_base_recipe_sources(config, recipe)
+    # Uncontributed slots still run core common setup, with the managed interpreter.
+    if {vm.tier for vm in experiment.infrastructure.resources} - set(recipes):
+        qemu.validate_base_recipe_sources(config, _common_recipe())
     return recipes
+
+
+def _common_recipe():
+    return qemu.BaseRecipe((_COMMON_BASE,), cache_identity())
 
 
 def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
     recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     launch = _plan_guests(experiment, capacities, repo_root, username)
-    empty = qemu.BaseRecipe((), {})
+    common = _common_recipe()
     slots = {}
     for name in launch.owner.base_names:
         tier = orchestration_schema.tier_from_base_name(name)
-        slots[name] = _bind_recipe(launch.config, name, recipes_by_tier.get(tier, empty))
+        slots[name] = _bind_recipe(launch.config, name, recipes_by_tier.get(tier, common))
     launch.config["qemu_base_recipes"] = MappingProxyType(slots)
     return launch
 
@@ -657,10 +664,10 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
             qemu.scrub_unattached_seeds(config, owner)
 
 
-def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
+def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer=None):
     """Run the software-free pilot through the same held deployment context."""
     with deploy(
         launch, bridge=bridge, gateway=gateway, reserved_ips=reserved_ips,
-        libvirt_uid=libvirt_uid,
+        libvirt_uid=libvirt_uid, base_installer=base_installer,
     ) as deployment:
         return deployment.domains

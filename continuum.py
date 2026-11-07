@@ -6,6 +6,7 @@ Check the documentation and help for more information.
 """
 
 import argparse
+import hashlib
 import logging
 import os
 import os.path
@@ -252,10 +253,12 @@ def main(args):
 def _report_pilot_result(result_path):
     from modules.benchmarks.result_bundle import load_result_bundle
     from input.configuration.runtime_receipt import read_json_object
-    from modules.pilot_execution import RetainedLegCompletion
+    from modules.pilot_execution import PhaseLegCompletion
 
-    if isinstance(result_path, RetainedLegCompletion):
+    if isinstance(result_path, PhaseLegCompletion):
         completion = result_path
+        if completion.targets:
+            return _report_fresh_phase_result(completion)
         if (
             completion.phase_completed not in ("infrastructure", "software")
             or completion.guests != "intentionally-retained" or completion.cleanup != "verified"
@@ -284,10 +287,73 @@ def _report_pilot_result(result_path):
     return 0 if result["acceptance"]["passed"] else 1
 
 
+def _report_fresh_phase_result(completion):
+    """Check a saved phase-only result against its exact lock and confirmed state."""
+    from input.configuration.runtime_receipt import canonical_json, read_json_object
+
+    if (completion.targets not in (("infrastructure",), ("infrastructure", "software"))
+        or completion.phase_completed != completion.targets[-1]
+        or type(completion.delete_requested) is not bool
+        or completion.cleanup != "verified" or completion.primary_failure is not None
+        or completion.cleanup_failures or completion.uncertain_resources):
+        return 1
+    delete = completion.delete_requested
+    teardown = "succeeded" if delete else "not_requested"
+    if (completion.guests != ("deleted" if delete else "intentionally-retained")
+        or completion.deployment_teardown != teardown):
+        return 1
+    path = completion.directory / "phase_leg.json"
+    try:
+        paths = (path, completion.directory / "experiment_lock.json",
+                 completion.directory / "deployment_state.json")
+        if any(item.is_symlink() or not item.is_file() for item in paths):
+            return 1
+        receipt = read_json_object(path, "phase leg")
+        expected = {
+            "kind": "ContinuumPhaseLeg", "schema_version": 1,
+            "run_id": completion.run_id, "lock_sha256": completion.lock_sha256,
+            "requested_targets": list(completion.targets),
+            "phase_completed": completion.phase_completed, "guests": completion.guests,
+            "temporary_resource_cleanup": "verified", "primary_failure_type": None,
+            "cleanup_failures": [], "uncertain_resources": [],
+            "deployment_teardown": {"requested": delete, "status": teardown},
+        }
+        if (type(receipt.get("schema_version")) is not int
+            or type(receipt.get("deployment_teardown", {}).get("requested")) is not bool
+            or any(receipt.get(key) != value for key, value in expected.items())):
+            return 1
+        lock = read_json_object(paths[1], "lock")
+        payload = lock["payload"]
+        settings = payload["settings"]
+        state = read_json_object(paths[2], "state snapshot")
+        raw_state = paths[2].read_bytes()
+        if (receipt.get("deployment_state") != {
+                "path": "deployment_state.json", "size": len(raw_state),
+                "sha256": "sha256:" + hashlib.sha256(raw_state).hexdigest(),
+            }
+            or "sha256:" + hashlib.sha256(paths[1].read_bytes()).hexdigest()
+            != completion.lock_sha256
+            or lock["kind"] != "ContinuumExperimentLock" or lock["schema_version"] != 2
+            or lock["payload_sha256"] != hashlib.sha256(canonical_json(payload)).hexdigest()
+            or settings["run"]["targets"] != list(completion.targets)
+            or settings["run"]["prepare_for_resume"] is not False
+            or settings["run"]["required_prior_phase"] is not None
+            or settings["provider"]["config"]["delete_on_exit"] is not delete
+            or state["kind"] != "ContinuumState" or state["schema_version"] != 3
+            or state["deployment_id"] != completion.run_id
+            or state["phase_completed"] != completion.phase_completed
+            or state["resume_fingerprint"] != payload["resume_fingerprint"]):
+            return 1
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return 1
+    print(path)
+    return 0
+
+
 def _run_admitted_pilot(source, admission_path, *, verbose):
     # The admitted path is staged before the coordinated legacy cutover.
     from modules.infrastructure.qemu.sshd_admission import attest_sshd
-    from modules.pilot_execution import RetainedLegFailure, run_pilot
+    from modules.pilot_execution import PhaseLegFailure, run_pilot
 
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     try:
@@ -295,10 +361,13 @@ def _run_admitted_pilot(source, admission_path, *, verbose):
             source, admission_path, repo_root=Path(__file__).resolve().parent,
             attest_sshd=attest_sshd,
         )
-    except RetainedLegFailure as exc:
-        receipt = exc.completion.directory / "retained_leg.json"
+    except PhaseLegFailure as exc:
+        receipt = exc.completion.directory / (
+            "phase_leg.json" if exc.completion.targets else "retained_leg.json"
+        )
         if receipt.is_file():
-            logging.error("Retained leg evidence saved to %s", receipt)
+            logging.error("%s leg evidence saved to %s",
+                          "Phase" if exc.completion.targets else "Retained", receipt)
         raise
     return _report_pilot_result(result_path)
 

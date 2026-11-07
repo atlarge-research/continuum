@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import replace
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -14,6 +15,72 @@ from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_positional_fresh_phase_routes_publish_real_receipts_without_benchmark(self):
+        for software in (False, True):
+            for delete in (False, True):
+                with self.subTest(software=software, delete=delete):
+                    fixture = coordinator_fixture.PilotExecutionTests()
+                    fixture.setUp()
+                    self.addCleanup(fixture.doCleanups)
+                    source = fixture.fresh_case(software=software, delete=delete)
+                    with patch.object(continuum.input, 'start') as legacy:
+                        self.assertEqual(fixture.invoke(installed_runtime=True, source=source,
+                                                        cli=True), 0)
+                    legacy.assert_not_called()
+                    fixture.runtime_load.assert_not_called()
+                    self.assertNotIn('benchmark', fixture.events)
+                    self.assertNotIn('preflight', fixture.events)
+                    receipt, = fixture.evidence.glob('*/phase_leg.json')
+                    document = json.loads(receipt.read_bytes())
+                    self.assertEqual(document['requested_targets'],
+                                     ['infrastructure', 'software'] if software
+                                     else ['infrastructure'])
+                    self.assertEqual(document['guests'], 'deleted' if delete
+                                     else 'intentionally-retained')
+                    self.assertEqual(document['deployment_teardown']['requested'], delete)
+                    for event in ('preflight', 'budget', 'registry preflight', 'registry',
+                                  'stage', 'sshd', 'forwards'):
+                        self.assertNotIn(event, fixture.events)
+                    fixture.effects['RegctlTransport'].assert_not_called()
+
+    def test_fresh_phase_report_requires_matching_saved_lock_state_and_policy(self):
+        fixture = coordinator_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=True, delete=False)
+        result = fixture.invoke(installed_runtime=True, source=source)
+        receipt = result.directory / 'phase_leg.json'
+        original = receipt.read_bytes()
+        self.assertEqual(continuum._report_pilot_result(result), 0)
+        variants = (
+            {'requested_targets': ['infrastructure']}, {'guests': 'deleted'},
+            {'phase_completed': 'infrastructure'}, {'temporary_resource_cleanup': 'failed'},
+            {'deployment_teardown': {'requested': True, 'status': 'succeeded'}},
+            {'primary_failure_type': 'OSError'}, {'uncertain_resources': ['qemu']},
+            {'deployment_state': {'path': '../state', 'size': 1, 'sha256': 'sha256:' + 'a' * 64}},
+        )
+        for changes in variants:
+            with self.subTest(changes=changes):
+                document = json.loads(original)
+                document.update(changes)
+                receipt.write_text(json.dumps(document))
+                self.assertEqual(continuum._report_pilot_result(result), 1)
+        receipt.write_bytes(original)
+        for name in ('experiment_lock.json', 'deployment_state.json', 'phase_leg.json'):
+            path = result.directory / name
+            raw = path.read_bytes()
+            path.write_bytes(raw + b' ')
+            if name != 'phase_leg.json':
+                self.assertEqual(continuum._report_pilot_result(result), 1)
+            path.unlink()
+            self.assertEqual(continuum._report_pilot_result(result), 1)
+            path.write_bytes(raw)
+        self.assertEqual(continuum._report_pilot_result(
+            replace(result, phase_completed='infrastructure')), 1)
+        self.assertEqual(continuum._report_pilot_result(
+            replace(result, delete_requested=True)), 1)
+
+
     def test_positional_cli_runs_one_endpoint_selected_ordinary_runtime_offline(self):
         for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
             with self.subTest(repository=repository):

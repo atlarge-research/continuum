@@ -56,6 +56,318 @@ class SuccessfulBenchmark:
 
 
 class PilotExecutionTests(unittest.TestCase):
+    def fresh_case(self, *, software=False, delete=True):
+        """Resolve actual positional YAML without a benchmark or legacy configuration."""
+        from input.configuration.resolve_experiment import resolve_experiment
+        repo = Path(__file__).resolve().parents[2]
+        environment = yaml.safe_load((repo / 'configs/profiles/environment/local-qemu.yaml')
+                                     .read_bytes())
+        environment['provider']['config'].update(base_path=str(self.base), delete_on_exit=delete)
+        environment_path = self.root / 'environment.yaml'
+        environment_path.write_text(yaml.safe_dump(environment))
+        profile = self.root / 'software.yaml'
+        profile.write_text(yaml.safe_dump({'schema_version': 1, 'kind': 'ContinuumSoftware',
+            'software': {'modules': [{'id': 'endpoint', 'type': 'endpoint_runtime',
+                'assign_to': {'match': {'tier': 'endpoint'}}, 'config': {}}] if software else []}}))
+        source = self.root / 'fresh.yaml'
+        source.write_text(yaml.safe_dump({'schema_version': 1, 'kind': 'ContinuumExperiment',
+            'use': {'environment': str(environment_path), 'software': str(profile)},
+            'run': {'targets': ['infrastructure', 'software'] if software else ['infrastructure']},
+            'infrastructure': {'clusters': [{'id': tier + '-1', 'tier': tier,
+                'resources': {'vms': {'count': 1, 'spec': {'cores': 2, 'memory_gb': 2,
+                                                         'cpu_quota': 1.0}}}}
+                for tier in ('cloud', 'edge', 'endpoint')]}}))
+        self.experiment = resolve_experiment(source)
+        self.launch = qemu_runtime.plan(self.experiment, (HostCapacity('local', tuple(range(8))),),
+                                       repo_root=repo, username='runner', base_recipes=self.recipes())
+        images = self.base / '.continuum/images'
+        guests = tuple(GuestBinding(g.placement.resource.vm_id, 'local', 'runner', g.name,
+            str(UUID(int=g.placement.resource.vm_id)), g.ip, images / f'{g.name}.qcow2',
+            images / f'user_data_{g.name}.img') for g in self.launch.guests)
+        self.deployment = replace(self.deployment, bindings=guests, allocations=tuple(
+            GuestAllocation(g.vm_id, g.owner_id, g.name, g.ip) for g in guests))
+        self.reserved = set(self.launch.addresses)
+        self.raw.update(reserved_ips=sorted(self.reserved))
+        self.raw.pop('flannel_manifest', None)
+        self.manifest.unlink(missing_ok=True)
+        self.write_admission()
+        self.fresh_native = True
+        return source
+
+    def test_generated_generic_cold_base_bootstraps_before_common_in_flat_inventory(self):
+        self.fresh_case()
+        self.assertEqual(self.launch.owner.base_names, ['base0_runner'])
+        name = self.launch.owner.base_names[0]
+        recipe = self.launch.config['qemu_base_recipes'][name]
+        self.assertEqual(recipe.playbooks, ('playbooks/infrastructure/common_base_install.yml',))
+        events = []
+        original = self.bootstrap_python.side_effect
+        def bootstrap(*args, **kwargs):
+            events.append('python')
+            return original(*args, **kwargs)
+        self.bootstrap_python.side_effect = bootstrap
+        def common(playbook, inventory_path, aliases, _known_hosts):
+            events.append('common')
+            self.assertEqual(playbook, 'playbooks/infrastructure/common_base_install.yml')
+            inventory = json.loads(inventory_path.read_bytes())
+            base = inventory['all']['children']['base']
+            self.assertNotIn('children', base)
+            host, = base['hosts'].values()
+            self.assertEqual(aliases, ('vm_1',))
+            self.assertNotEqual(host['ansible_python_interpreter'], '/usr/bin/python3')
+            self.assertIn('/ansible-python', host['ansible_python_interpreter'])
+        with patch.object(pilot_execution, 'AnsibleRunner') as runner:
+            runner.return_value.run_scoped_playbook.side_effect = common
+            installer = _base_installer(self.launch, self.evidence, self.bundle,
+                                        pilot_execution._Progress())
+            config, owner = self.launch.config, self.launch.owner
+            config['ssh_pinned_host_keys'] = True
+            qemu = qemu_runtime.qemu
+            binding = qemu.BoundDomain('local', 'held-base', name, ('/owned/root', '/owned/seed'))
+            provisioning = Mock()
+            normalized = qemu_runtime.orchestration_schema.normalized_base_name(name)
+            with (
+                patch.object(qemu, '_controller_timezone', return_value='Etc/UTC'),
+                patch.object(qemu, '_select_base_image_rebuilds', return_value=(
+                    [normalized], [(owner, name, normalized, 'missing')],
+                )),
+                patch.object(qemu, '_domain_uuids', return_value=[]),
+                patch.object(qemu, '_owner_process', return_value=[(
+                    [f'Domain {name} created from fixture'], [],
+                )]),
+                patch.object(qemu, 'bind_new_domains', return_value=((binding,), ())),
+                patch.object(qemu, 'verify_pinned_guest'),
+                patch.object(qemu, '_verify_base_bindings') as held,
+                patch.object(owner, 'process', side_effect=RuntimeError('timezone boundary')),
+            ):
+                with self.assertRaisesRegex(RuntimeError, 'timezone boundary'):
+                    qemu.base_image(config, (owner,), runner=provisioning,
+                                    base_installer=installer)
+            self.assertEqual(provisioning.run_playbook.call_count, 1)
+            self.assertEqual(provisioning.run_playbook.call_args.args[0],
+                             'playbooks/infrastructure/qemu_prepare_base.yml')
+            self.assertGreaterEqual(held.call_count, 2)
+        self.assertEqual(events, ['python', 'common'])
+
+    def test_fresh_phase_completion_binds_original_lock_and_durable_state(self):
+        source = self.fresh_case(software=True, delete=False)
+        result = self.invoke(installed_runtime=True, source=source)
+        self.assertEqual(result.phase_completed, 'software')
+        self.assertEqual(result.guests, 'intentionally-retained')
+        self.assertEqual(result.targets, ('infrastructure', 'software'))
+        self.assertEqual((result.directory / 'experiment_lock.json').read_bytes(),
+                         self.selected_prepared.serialized)
+        self.assertEqual((result.directory / 'deployment_state.json').read_bytes(),
+                         (self.base / '.continuum/state.json').read_bytes())
+        self.runtime_load.assert_not_called()
+        self.effects['prepare_lock'].assert_called_once_with(self.selected_prepared.experiment)
+
+    def test_fresh_phase_error_reaches_rollback_and_preserves_exact_primary(self):
+        source = self.fresh_case(software=True, delete=False)
+        self.phase_failure = RuntimeError('actual software failure')
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, source=source, fail='software')
+        result = failure.exception.completion
+        self.assertIs(result.primary_failure, self.phase_failure)
+        self.assertIs(self.rollback_primary, self.phase_failure)
+        self.assertEqual(result.phase_completed, 'infrastructure')
+        self.assertEqual(result.guests, 'unverified')
+        self.assertIn('qemu-rollback', result.uncertain_resources)
+        self.assertTrue((result.directory / 'phase_leg.json').is_file())
+
+    def test_fresh_state_durability_failure_keeps_last_confirmed_phase(self):
+        source = self.fresh_case(software=True)
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, source=source, fail='state sync')
+        result = failure.exception.completion
+        self.assertIsInstance(result.primary_failure, ReceiptDurabilityError)
+        self.assertEqual(result.phase_completed, 'infrastructure')
+        self.assertEqual(json.loads((result.directory / 'deployment_state.json').read_bytes())[
+            'phase_completed'], 'infrastructure')
+
+    def test_generic_base_exception_rejects_wrong_scope_recipe_pins_and_identity(self):
+        self.fresh_case()
+        launch = self.launch
+        name = launch.owner.base_names[0]
+        recipe = launch.config['qemu_base_recipes'][name]
+        install = _base_installer(launch, self.evidence, self.bundle, pilot_execution._Progress())
+        variants = [BaseRecipe(recipe.playbooks, {**recipe.variables, key: 'wrong'})
+                    for key in python_bootstrap.cache_identity()]
+        variants.append(BaseRecipe(('playbooks/resource_manager/endpoint_base_install.yml',
+                                    *recipe.playbooks), recipe.variables))
+        with patch.object(pilot_execution, 'AnsibleRunner') as runner:
+            for bad in variants:
+                with self.subTest(recipe=bad):
+                    launch.config['qemu_base_recipes'] = {name: bad}
+                    with self.assertRaisesRegex(ValueError, 'admitted tier'):
+                        install(launch.owner, name, launch.owner.base_ips[0], bad)
+            launch.config['qemu_base_recipes'] = {name: recipe}
+            for targets in (['infrastructure', 'software'], ['software']):
+                launch.config['domains']['run']['targets'] = targets
+                with self.assertRaisesRegex(ValueError, 'admitted tier'):
+                    install(launch.owner, name, launch.owner.base_ips[0], recipe)
+            launch.config['domains']['run']['targets'] = ['infrastructure']
+            launch.config['canonical_orchestrator'] = object()
+            with self.assertRaisesRegex(ValueError, 'admitted tier'):
+                install(launch.owner, name, launch.owner.base_ips[0], recipe)
+            launch.config['canonical_orchestrator'] = None
+            with self.assertRaisesRegex(ValueError, 'unadmitted'):
+                install(launch.owner, name, '192.168.90.99', recipe)
+            with self.assertRaisesRegex(ValueError, 'unadmitted'):
+                install(Mock(), name, launch.owner.base_ips[0], recipe)
+            runner.assert_not_called()
+            self.bootstrap_python.assert_not_called()
+
+    def test_fresh_phase_images_and_inner_cleanup_fail_before_retention(self):
+        self.experiment = replace(self.experiment, benchmark=None,
+            run=replace(self.experiment.run, targets=('infrastructure', 'software')),
+            provider=replace(self.experiment.provider, config={
+                **self.experiment.provider.config, 'delete_on_exit': False,
+            }))
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, fail='cleanup')
+        result = failure.exception.completion
+        self.assertEqual({name for name, _ in result.cleanup_failures}, {'forwards', 'registry'})
+        self.assertEqual(self.events[-3:], ['close forwards', 'close registry', 'rollback'])
+        self.assertEqual(result.guests, 'unverified')
+        self.assertEqual(result.cleanup, 'failed')
+        self.assertIs(self.rollback_primary, result.primary_failure)
+        self.assertTrue(all(image.owner.startswith('software.module:')
+                            for image in self.selected_prepared.plan.image_declarations))
+        self.runtime_load.assert_not_called()
+
+    def test_fresh_snapshot_failure_keeps_confirmed_phase_and_original_error(self):
+        source = self.fresh_case(software=True, delete=False)
+        write = pilot_execution.write_private_receipt
+        error = OSError('software snapshot')
+        def save(path, raw, label):
+            if label == 'state snapshot' and json.loads(raw)['phase_completed'] == 'software':
+                raise error
+            return write(path, raw, label)
+        with patch.object(pilot_execution, 'write_private_receipt', side_effect=save):
+            with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+                self.invoke(installed_runtime=True, source=source)
+        result = failure.exception.completion
+        self.assertIs(result.primary_failure, error)
+        self.assertEqual(result.phase_completed, 'software')
+        self.assertEqual(result.guests, 'unverified')
+        self.assertEqual(json.loads((result.directory / 'deployment_state.json').read_bytes())[
+            'phase_completed'], 'infrastructure')
+
+    def test_fresh_receipt_failure_preserves_primary_and_truthful_retained_outcome(self):
+        for failed_software in (False, True):
+            with self.subTest(failed_software=failed_software):
+                source = self.fresh_case(software=True, delete=False)
+                write = pilot_execution.write_private_receipt
+                publication = OSError('phase receipt')
+                primary = RuntimeError('software failure')
+                self.phase_failure = primary
+                def save(path, raw, label):
+                    if label == 'phase leg':
+                        raise publication
+                    return write(path, raw, label)
+                with patch.object(pilot_execution, 'write_private_receipt', side_effect=save):
+                    with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+                        self.invoke(installed_runtime=True, source=source,
+                                    fail='software' if failed_software else None)
+                result = failure.exception.completion
+                self.assertIs(result.primary_failure, primary if failed_software else publication)
+                self.assertEqual(result.guests, 'unverified' if failed_software
+                                 else 'intentionally-retained')
+                self.assertFalse((result.directory / 'phase_leg.json').exists())
+                # A second fresh invocation requires its own empty admitted base root.
+                shutil.rmtree(self.base / '.continuum')
+
+    def test_fresh_existing_invocation_is_rejected_without_publication_or_deployment(self):
+        source = self.fresh_case()
+        identity = UUID(int=101)
+        existing = self.evidence / identity.hex
+        existing.mkdir(mode=0o700)
+        (existing / 'unrelated').write_bytes(b'preserve')
+        with patch.object(pilot_execution, 'uuid4', return_value=identity):
+            with self.assertRaises(FileExistsError):
+                self.invoke(installed_runtime=True, source=source)
+        self.assertEqual(list(existing.iterdir()), [existing / 'unrelated'])
+        self.assertEqual(self.events, [])
+
+    def test_fresh_primary_and_every_cleanup_error_remain_independent(self):
+        self.experiment = replace(self.experiment, benchmark=None,
+            run=replace(self.experiment.run, targets=('infrastructure', 'software')),
+            provider=replace(self.experiment.provider, config={
+                **self.experiment.provider.config, 'delete_on_exit': False,
+            }))
+        self.phase_failure = RuntimeError('primary software failure')
+        self.fail_inner_cleanup = self.fail_rollback = True
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, fail='software')
+        result = failure.exception.completion
+        self.assertIs(result.primary_failure, self.phase_failure)
+        self.assertEqual({name for name, _ in result.cleanup_failures},
+                         {'forwards', 'registry', 'qemu-rollback'})
+        self.assertEqual(result.phase_completed, 'infrastructure')
+        self.assertEqual(result.guests, 'unverified')
+
+    def test_fresh_transport_cleanup_failure_precedes_retained_identity(self):
+        self.experiment = replace(self.experiment, benchmark=None,
+            run=replace(self.experiment.run, targets=('infrastructure', 'software')),
+            provider=replace(self.experiment.provider, config={
+                **self.experiment.provider.config, 'delete_on_exit': False,
+            }))
+        self.fail_transport_cleanup = True
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True)
+        result = failure.exception.completion
+        self.assertEqual(self.events[-2:], ['close regctl', 'rollback'])
+        self.assertEqual([name for name, _ in result.cleanup_failures], ['regctl'])
+        self.assertEqual(result.cleanup, 'failed')
+        self.assertEqual(result.guests, 'unverified')
+
+    def test_fresh_guest_uncertainty_does_not_invent_temporary_resources(self):
+        source = self.fresh_case()
+        primary = RuntimeError('guest interpreter bootstrap')
+        self.bootstrap_python.side_effect = primary
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, source=source)
+        result = failure.exception.completion
+        self.assertIs(result.primary_failure, primary)
+        self.assertEqual(result.cleanup, 'verified')
+        self.assertEqual(result.guests, 'unverified')
+        self.assertTrue(any(name.startswith('guest-python:') for name in result.uncertain_resources))
+
+    def test_fresh_software_final_identity_failure_cannot_claim_retention(self):
+        source = self.fresh_case(software=True, delete=False)
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as failure:
+            self.invoke(installed_runtime=True, source=source, fail='teardown')
+        result = failure.exception.completion
+        self.assertEqual(result.phase_completed, 'software')
+        self.assertEqual(result.deployment_teardown, 'unverified')
+        self.assertEqual(result.guests, 'unverified')
+
+    def test_named_unsupported_phase_routes_reject_before_runtime_or_effects(self):
+        experiments = (
+            replace(self.experiment, benchmark=None,
+                    run=replace(self.experiment.run, targets=('infrastructure',))),
+            replace(self.experiment, run=replace(self.experiment.run, targets=('benchmark',),
+                                                required_prior_phase='software')),
+            replace(self.experiment, run=replace(self.experiment.run,
+                targets=('software', 'benchmark'), required_prior_phase='infrastructure')),
+        )
+        for experiment in experiments:
+            with (
+                self.subTest(targets=experiment.run.targets),
+                patch.object(pilot_execution, 'resolve_experiment', return_value=experiment),
+                patch('modules.runtime_dispatch.load_benchmark_runtime') as benchmark,
+                patch.object(pilot_execution, 'RegctlTransport') as transport,
+                patch.object(qemu_runtime, 'prepare') as prepare,
+            ):
+                with self.assertRaisesRegex(ValueError, 'requires retained preparation|retained benchmark'):
+                    run_pilot('case.yaml', self.path, repo_root=Path(__file__).resolve().parents[2],
+                              attest_sshd=Mock())
+                benchmark.assert_not_called()
+                transport.assert_not_called()
+                prepare.assert_not_called()
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
     def ordinary_endpoint(self, source_ref):
         """Build actual YAML for one endpoint; image pins are offline fixtures only."""
         fixture = test_ordinary_workload.OrdinaryWorkloadTests()
@@ -347,7 +659,7 @@ class PilotExecutionTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt) as raised:
             self.invoke()
         self.assertIs(raised.exception, primary)
-        self.assertEqual(primary.__notes__, ["original remote uncertainty"])
+        self.assertEqual(getattr(primary, '__notes__'), ["original remote uncertainty"])
         self.assertIs(self.record.primary_failure, primary)
         self.assertEqual(self.record.uncertain_resources, (
             f"guest-python:{failing.name}@{failing.ip}",
@@ -498,6 +810,7 @@ class PilotExecutionTests(unittest.TestCase):
             with self.subTest(targets=targets):
                 experiment = replace(self.experiment, run=replace(
                     self.experiment.run, targets=targets,
+                    prepare_for_resume=targets == ("infrastructure",),
                 ))
                 prepared = Mock(experiment=experiment)
                 with (
@@ -620,6 +933,12 @@ class PilotExecutionTests(unittest.TestCase):
 
     def invoke(self, *, fail=None, installed_runtime=False, source=None, cli=False,
                real_flannel=False):
+        phase_only = self.experiment.benchmark is None and 'infrastructure' in (
+            self.experiment.run.targets) and not self.experiment.run.prepare_for_resume
+        self.staged, self.forward_context = (), None
+        actual_software = pilot_execution.execute_software
+        actual_recipes = pilot_execution._base_recipes
+
         @contextmanager
         def deploy(_launch, **kwargs):
             self.events.append("guard")
@@ -627,7 +946,14 @@ class PilotExecutionTests(unittest.TestCase):
             if fail == "launch":
                 raise RuntimeError("launch")
             self.events.append("deploy")
-            yield self.deployment
+            try:
+                yield self.deployment
+            except BaseException as error:
+                self.rollback_primary = error
+                self.events.append('rollback')
+                if fail == 'both' or getattr(self, 'fail_rollback', False):
+                    raise RuntimeError('rollback') from error
+                raise
             self.events.append("teardown")
             if fail in {"teardown", "both", "cleanup"}:
                 raise RuntimeError("teardown")
@@ -637,7 +963,7 @@ class PilotExecutionTests(unittest.TestCase):
             self.events.append("registry")
             yield self.registry
             self.events.append("close registry")
-            if fail == "cleanup":
+            if fail == "cleanup" or getattr(self, 'fail_inner_cleanup', False):
                 raise RuntimeError("registry cleanup")
 
         @contextmanager
@@ -649,12 +975,18 @@ class PilotExecutionTests(unittest.TestCase):
             self.forward_context = Mock(spec=["assert_live"])
             yield self.forward_context
             self.events.append("close forwards")
-            if fail == "cleanup":
+            if fail == "cleanup" or getattr(self, 'fail_inner_cleanup', False):
                 raise RuntimeError("forward cleanup")
 
         def verify(_deployment, vm_ids):
             self.events.append("sshd")
             return {vm_id: object() for vm_id in vm_ids}
+
+        @contextmanager
+        def transport_scope():
+            yield object()
+            self.events.append('close regctl')
+            raise RuntimeError('transport cleanup')
 
         def benchmark(*_args):
             self.events.append("benchmark")
@@ -696,7 +1028,10 @@ class PilotExecutionTests(unittest.TestCase):
             self.assertEqual(_kwargs["flannel_source"],
                              b"test fixture" if self.manifest.exists() else None)
             if fail == "software":
-                raise RuntimeError("software")
+                raise getattr(self, 'phase_failure', RuntimeError('software'))
+            if phase_only and getattr(self, 'fresh_native', False):
+                return actual_software(*_args, **_kwargs)
+            return None
 
         def stage(*_args, **_kwargs):
             self.events.append("stage")
@@ -716,7 +1051,9 @@ class PilotExecutionTests(unittest.TestCase):
 
         def save(*args):
             path = write_state(*args)
-            if fail == "state sync" and args[-1].phase_completed == "benchmark":
+            if fail == "state sync" and args[-1].phase_completed == (
+                self.experiment.run.targets[-1]
+            ):
                 raise ReceiptDurabilityError("state replaced but directory sync failed")
             return path
 
@@ -726,7 +1063,8 @@ class PilotExecutionTests(unittest.TestCase):
                 "resolve_experiment": Mock(return_value=self.experiment),
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
-                "RegctlTransport": Mock(return_value=ExitStack()),
+                "RegctlTransport": Mock(return_value=transport_scope()
+                    if getattr(self, 'fail_transport_cleanup', False) else ExitStack()),
                 "preflight_pinned_images": preflight,
                 "require_cold_blob_budget": cold_budget,
                 "preflight_owned_registry": registry_preflight,
@@ -737,10 +1075,16 @@ class PilotExecutionTests(unittest.TestCase):
                 "_read_flannel": Mock(return_value=b"test fixture"),
                 "_base_installer": Mock(return_value=Mock()),
                 "_base_recipes": Mock(side_effect=ValueError("base preflight"))
-                if fail == "base preflight" else Mock(return_value=self.recipes()),
+                if fail == "base preflight" else actual_recipes if phase_only
+                else Mock(return_value=self.recipes()),
                 "AnsibleRunner": Mock(),
                 "write_state": save,
             }
+            def selected_lock(experiment):
+                self.selected_prepared = prepare_lock(experiment)
+                return self.selected_prepared
+            effects['prepare_lock'] = Mock(side_effect=selected_lock)
+            self.effects = effects
             for name, effect in effects.items():
                 if name == "resolve_experiment" and source is not None:
                     continue

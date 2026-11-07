@@ -63,6 +63,80 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_core_common_default_covers_actual_shared_generic_base(self):
+        """Cold infrastructure uses its real shared slot and qualified core sources."""
+        experiment = _experiment(Path('/private/allocation'))
+        first, second = experiment.infrastructure.resources
+        experiment = replace(experiment, infrastructure=replace(
+            experiment.infrastructure, resources=(first, replace(second, tier='edge')),
+        ))
+        repo = Path(__file__).resolve().parents[2]
+        self.assertEqual(runtime.validate_request(experiment, repo_root=repo), {})
+        launch = runtime.plan(experiment, (HostCapacity('local', (1, 2, 3, 4)),),
+                              repo_root=repo, username='operator')
+        self.assertEqual(launch.owner.base_names, ['base0_operator'])
+        recipe = launch.config['qemu_base_recipes']['base0_operator']
+        self.assertEqual(recipe.playbooks, (_COMMON,))
+        for key, value in cache_identity().items():
+            self.assertEqual(recipe.variables[key], value)
+        metadata = runtime.qemu._expected_base_image_metadata(
+            launch.config, (launch.owner,), 'base0_operator', timezone='Etc/UTC',
+        )
+        self.assertIn(_COMMON, {x['path'] for x in metadata['base_install_fingerprints']})
+
+    def test_core_default_sources_reject_before_host_admission(self):
+        with _installed_base_fixture() as (root, _experiment_value, _prepared, _recipes):
+            task = root / 'roles/infrastructure/netperf/tasks/main.yml'
+            task.write_text('- example.unqualified.action: {}\n')
+            with patch.object(runtime, 'admit_hosts') as admit:
+                with self.assertRaisesRegex(ValueError, 'action'):
+                    runtime.prepare(_experiment(root / 'allocation'), repo_root=root)
+            admit.assert_not_called()
+
+    def test_common_default_covers_uncontributed_software_tier_and_cache_sources(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            endpoint = replace(experiment.infrastructure.resources[1], vm_id=3,
+                               cluster_id='endpoint', tier='endpoint')
+            experiment = replace(experiment, infrastructure=replace(
+                experiment.infrastructure,
+                resources=(*experiment.infrastructure.resources, endpoint),
+            ))
+            launch = runtime.plan(experiment, (HostCapacity('local', tuple(range(8))),),
+                                  repo_root=root, username='operator', base_recipes=recipes)
+            for name, recipe in launch.config['qemu_base_recipes'].items():
+                if name.startswith('base_endpoint_'):
+                    self.assertEqual(recipe.playbooks, (_COMMON,))
+                else:
+                    self.assertEqual(recipe.playbooks, recipes['new-owner'].playbooks)
+            name = launch.owner.base_names[-1]
+            def metadata():
+                return runtime.qemu._expected_base_image_metadata(
+                    launch.config, (launch.owner,), name, timezone='Etc/UTC',
+                )
+            before = metadata()
+            source = root / _COMMON
+            source.write_text(source.read_text() + '\n# common source revision\n')
+            self.assertNotEqual(before['base_install_fingerprints'],
+                                metadata()['base_install_fingerprints'])
+
+    def test_run_forwards_installer_and_missing_required_installer_precedes_effects(self):
+        launch = runtime.plan(_experiment(Path('/private/allocation')),
+                              (HostCapacity('local', (1, 2, 3, 4)),),
+                              repo_root=Path(__file__).resolve().parents[2], username='operator')
+        installer = Mock()
+        with patch.object(runtime, 'deploy') as deploy:
+            deploy.return_value.__enter__.return_value.domains = ('owned',)
+            self.assertEqual(runtime.run(launch, bridge='br0', gateway='192.168.0.1',
+                                         reserved_ips=launch.addresses, libvirt_uid=999,
+                                         base_installer=installer), ('owned',))
+            self.assertIs(deploy.call_args.kwargs['base_installer'], installer)
+        with patch.object(runtime, 'inspect') as inspect, patch.object(runtime.qemu, 'start') as start:
+            with self.assertRaisesRegex(ValueError, 'scoped base installer'):
+                runtime.run(launch, bridge='br0', gateway='192.168.0.1',
+                            reserved_ips=launch.addresses, libvirt_uid=999)
+            inspect.assert_not_called()
+            start.assert_not_called()
+
     def test_template_dependencies_fail_before_hosts_and_cache_fingerprinting(self):
         """Selected template bytes cannot read additional unaccounted controller sources."""
         with _installed_base_fixture() as (root, experiment, _prepared, recipes):
@@ -680,7 +754,7 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "run"
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             owner = launch.owner
             name = owner.base_names[0]
             paths = runtime.qemu._base_image_paths(launch.config, name)
@@ -706,7 +780,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 base = Path(directory) / "run"
                 launch = runtime.plan(
                     _experiment(base), (HostCapacity("local", (3, 11)),),
-                    repo_root=Path(directory), username="operator",
+                    repo_root=Path(__file__).resolve().parents[2], username="operator",
                 )
                 config, owner = launch.config, launch.owner
                 config["ssh_pinned_host_keys"] = True
@@ -732,9 +806,11 @@ class QemuRuntimeTests(unittest.TestCase):
                 ):
                     if partial_hit:
                         with self.assertRaisesRegex(RuntimeError, "prepare boundary"):
-                            runtime.qemu.base_image(config, (owner,), runner=runner)
+                            runtime.qemu.base_image(config, (owner,), runner=runner,
+                                                    base_installer=Mock())
                     else:
-                        runtime.qemu.base_image(config, (owner,), runner=runner)
+                        runtime.qemu.base_image(config, (owner,), runner=runner,
+                                                base_installer=Mock())
                 self.assertFalse(any(path.exists() for path in files[cached]))
                 self.assertNotIn(owner.base_ips[0], trust.read_text(encoding="ascii"))
                 self.assertTrue(Path(paths["image"]).is_file())
@@ -748,7 +824,7 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "run"
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             live, stopped = launch.guests
             files, trust = _fixture_seed_files(launch, [live.name, stopped.name])
             config, owner = launch.config, launch.owner
@@ -813,7 +889,7 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "run"
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             config = launch.config
             config["ssh_pinned_host_keys"] = True
             Path(config["tmp_dir"]).mkdir(parents=True)
@@ -1079,7 +1155,7 @@ class QemuRuntimeTests(unittest.TestCase):
             base = Path(directory) / "run"
             experiment = _experiment(base)
             plan = runtime.plan(experiment, (HostCapacity("local", (3, 11)),),
-                                repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             self.assertFalse(base.exists())
         self.assertEqual(tuple(guest.placement.resource for guest in plan.guests),
                          experiment.infrastructure.resources)
@@ -1183,7 +1259,7 @@ class QemuRuntimeTests(unittest.TestCase):
             parent.chmod(0o777)
             base.mkdir(mode=0o755)
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=parent, username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             with patch.object(runtime.pwd, "getpwuid") as account:
                 account.return_value.pw_name = "operator"
                 account.return_value.pw_dir = str(parent)
@@ -1195,7 +1271,7 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=base.parent / "source", username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
             qemu_uid = os.geteuid() + 1
             with patch.object(runtime, "_owner_output") as command:
                 runtime._create_workspace(launch, qemu_uid)
@@ -1226,7 +1302,8 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "run"
             plan = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
+            installer = Mock()
             with (
                 patch.object(runtime, "account_guard") as guard,
                 patch.object(runtime, "inspect", side_effect=[{"first"}, {"changed"}]) as inspect,
@@ -1234,7 +1311,8 @@ class QemuRuntimeTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(RuntimeError, "inventory changed"):
                     runtime.run(plan, bridge="br0", gateway="192.168.0.1",
-                                reserved_ips=plan.addresses, libvirt_uid=999)
+                                reserved_ips=plan.addresses, libvirt_uid=999,
+                                base_installer=installer)
                 self.assertEqual(inspect.call_count, 2)
                 guard.assert_called_once()
                 start.assert_not_called()
@@ -1284,7 +1362,8 @@ class QemuRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory) / "run"
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
-                                  repo_root=Path(directory), username="operator")
+                                  repo_root=Path(__file__).resolve().parents[2], username="operator")
+            installer = Mock()
             image_path = base / ".continuum" / "images"
             baseline = frozenset({"protected-uuid"})
             good = launch.guests[0].name
@@ -1313,11 +1392,13 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertLogs(level="ERROR") as messages:
                     with self.assertRaisesRegex(RuntimeError, "create failed"):
                         runtime.run(launch, bridge="br0", gateway="192.168.0.1",
-                                    reserved_ips=launch.addresses, libvirt_uid=999)
+                                    reserved_ips=launch.addresses, libvirt_uid=999,
+                                    base_installer=installer)
             self.assertEqual(start.call_args.kwargs, {
                 "guests": launch.guests,
                 "bridge_gateway": ("br0", "192.168.0.1"),
                 "fresh_workspace": True,
+                "base_installer": installer,
             })
             virsh.assert_called_once_with(launch.config, launch.owner, "destroy", "new-uuid")
             scrub.assert_called_once_with(launch.config, launch.owner)
