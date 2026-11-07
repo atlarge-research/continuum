@@ -11,6 +11,7 @@ import os
 import os.path
 import sys
 import time
+from pathlib import Path
 
 from application import application
 from infrastructure import (
@@ -248,18 +249,55 @@ def main(args):
             )
 
 
-if __name__ == "__main__":
-    # Get input arguments, and validate those arguments
+def _report_pilot_result(result_path):
+    from modules.benchmarks.result_bundle import load_result_bundle
+
+    result = load_result_bundle(result_path.parent)
+    print(result_path)
+    return 0 if result["acceptance"]["passed"] else 1
+
+
+def _run_admitted_pilot(source, admission_path, *, verbose):
+    # The admitted path is staged before the coordinated legacy cutover.
+    from modules.benchmarks.image_classification.runtime import (
+        BenchmarkExecution, finalize_result, run_benchmark,
+    )
+    from modules.infrastructure.qemu.sshd_admission import attest_sshd
+    from modules.pilot_execution import run_pilot
+
+    logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
+    result_path = run_pilot(
+        source, admission_path, repo_root=Path(__file__).resolve().parent,
+        attest_sshd=attest_sshd, run_benchmark=run_benchmark, finalize_result=finalize_result,
+        benchmark_success_type=BenchmarkExecution,
+    )
+    return _report_pilot_result(result_path)
+
+
+def cli(argv=None):
+    """Dispatch the positional experiment through the admitted pilot or existing runner."""
     parser_obj = argparse.ArgumentParser(
         formatter_class=make_wide(argparse.HelpFormatter, w=120, h=500)
     )
 
-    parser_obj.add_argument(
-        "config", type=lambda x: input.start(parser_obj, x), help="benchmark config file"
-    )
+    admission_path = os.environ.get("CONTINUUM_PILOT_ADMISSION")
+    if admission_path is None:
+        parser_obj.add_argument(
+            "config", type=lambda x: input.start(parser_obj, x), help="benchmark config file"
+        )
+    else:
+        parser_obj.add_argument("config", help="benchmark config file")
     parser_obj.add_argument("-v", "--verbose", action="store_true", help="increase verbosity level")
 
-    arguments = parser_obj.parse_args()
+    arguments = parser_obj.parse_args(argv)
+    if admission_path is not None:
+        try:
+            if not admission_path:
+                raise ValueError("CONTINUUM_PILOT_ADMISSION requires a private receipt path")
+            return _run_admitted_pilot(arguments.config, admission_path, verbose=arguments.verbose)
+        except Exception as exc:  # pylint: disable=broad-exception-caught
+            logging.error("Continuum pilot failed: %s", exc, exc_info=arguments.verbose)
+            return 1
 
     timestamp = set_logging(arguments)
     arguments.config["timestamp"] = timestamp
@@ -267,3 +305,8 @@ if __name__ == "__main__":
     input.print_input(arguments.config)
 
     main(arguments)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
