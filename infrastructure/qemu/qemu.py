@@ -661,7 +661,9 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         )
         recipe_inputs["mahimahi_source"] = "available" if os.path.isdir(source) else "pending-fetch"
         source_files = _files_under(source, exclude_git=True)
-    fingerprint_playbooks = playbooks + ["playbooks/infrastructure/common_base_install.yml"]
+    fingerprint_playbooks = list(playbooks)
+    if "playbooks/infrastructure/common_base_install.yml" not in fingerprint_playbooks:
+        fingerprint_playbooks.append("playbooks/infrastructure/common_base_install.yml")
     roles = _base_recipe_roles(config, fingerprint_playbooks, raw_base_name)
     if variables is None:
         copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles)
@@ -1747,25 +1749,30 @@ def base_image(config, machines, runner=None, *, base_installer=None):
             config, selected_entries, base_installer,
             before=before, bound=bound if pinned else (),
         )
-        common_hosts = ":".join(name for _, name, _, _ in selected_entries)
     else:
         playbooks = _base_install_playbooks_for_base_names(config, machines, rebuild_names)
         if playbooks:
             logging.info("Install software in the base VMs")
             runner.run_playbooks(playbooks, inventory="vms")
-        common_hosts = _common_base_install_hosts_for_base_names(rebuild_names)
 
     # Install common infrastructure software (netperf + optional Mahimahi)
     if pinned:
         _verify_base_bindings(config, machines[0], before, bound)
-    runner.run_playbook(
-        "playbooks/infrastructure/common_base_install.yml",
-        inventory="vms",
-        extra_vars={
-            "continuum_common_base_hosts": common_hosts,
-            "continuum_enable_mahimahi": _mahimahi_enabled(config),
-        },
-    )
+    common_playbook = "playbooks/infrastructure/common_base_install.yml"
+    common_names = []
+    for _, name, _, _ in selected_entries:
+        recipe = _canonical_base_recipe(config, name)
+        if recipe is None or common_playbook not in recipe.playbooks:
+            common_names.append(name)
+    if common_names:
+        runner.run_playbook(
+            common_playbook,
+            inventory="vms",
+            extra_vars={
+                "continuum_common_base_hosts": ":".join(common_names),
+                "continuum_enable_mahimahi": _mahimahi_enabled(config),
+            },
+        )
 
     # Install docker containers if required
     if image_registry.has_prefetch_requirements(config):

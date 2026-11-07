@@ -20,11 +20,13 @@ import shlex
 import stat
 import tarfile
 import tempfile
+from types import MappingProxyType
 from uuid import UUID
 
 from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.pinned_image_registry import _capture
 from infrastructure.registry_forwarding import _ssh
+from input.configuration.validation_utils import is_int
 
 _ARTIFACT_SHA256 = "b1bf05407a008b767d52014b4a17b4da2cba1c7339e2e086ca57c525de470976"
 _MANIFEST_SHA256 = "b47a8a4cc95eab881a7c3008813f24f160679a732673d5ec804a1593e215868e"
@@ -94,6 +96,37 @@ class PythonInstallation:
     manifest_sha256: str
     mapped_files: tuple[tuple[str, str], ...]
     libpython_kind: str
+
+
+def cache_identity():
+    """Return fixed bootstrap inputs for canonical base recipe metadata."""
+    return MappingProxyType({
+        "continuum_guest_python_artifact_sha256": _ARTIFACT_SHA256,
+        "continuum_guest_python_manifest_sha256": _MANIFEST_SHA256,
+        "continuum_guest_python_wrapper_sha256": hashlib.sha256(_ANSIBLE_WRAPPER).hexdigest(),
+        "continuum_guest_python_wrapper_mode": 0o700,
+    })
+
+
+def validate_installation(proof, target: PythonTarget):
+    """Validate a typed receipt supplied by the caller holding its guest allocation."""
+    if not isinstance(proof, PythonInstallation) or not isinstance(target, PythonTarget):
+        raise ValueError("guest Python requires a typed installation and exact target")
+    prefix = f"/home/{target.login}/.continuum/python/{_ARTIFACT_SHA256}"
+    expected = {
+        "target": target, "prefix": prefix,
+        "interpreter": prefix + "/python/bin/python3.12",
+        "ansible_interpreter": prefix + "/ansible-python",
+        "artifact_sha256": _ARTIFACT_SHA256, "manifest_sha256": _MANIFEST_SHA256,
+        "wrapper_sha256": hashlib.sha256(_ANSIBLE_WRAPPER).hexdigest(),
+        "wrapper_mode": 0o700, "libpython_kind": "embedded",
+    }
+    if any(getattr(proof, name) != value for name, value in expected.items()):
+        raise ValueError("guest Python installation differs from its target or fixed identity")
+    if not is_int(proof.wrapper_mode) or not is_int(proof.guest_uid) or proof.guest_uid <= 0:
+        raise ValueError("guest Python installation requires integer mode and positive guest UID")
+    _uuid(proof.boot_id)
+    return proof.ansible_interpreter
 
 
 class PythonBootstrapError(RuntimeError):

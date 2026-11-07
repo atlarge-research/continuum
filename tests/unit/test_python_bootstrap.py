@@ -71,6 +71,26 @@ class PythonBootstrapTests(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             prepared.archive_bytes = b"foreign"
 
+    def test_public_identity_and_typed_proof_guard_reject_tamper(self):
+        bundle = self.prepare()
+        identity = bootstrap.cache_identity()
+        self.assertEqual(len(identity), 4)
+        proof = bootstrap._installation(bundle, self.target, self.ready(bundle))
+        self.assertEqual(bootstrap.validate_installation(proof, self.target),
+                         proof.ansible_interpreter)
+        for damage in (
+            {"prefix": "/foreign"}, {"boot_id": str(UUID(int=0))}, {"guest_uid": True},
+            {"wrapper_mode": 0o755}, {"artifact_sha256": "0" * 64},
+            {"ansible_interpreter": proof.interpreter},
+            {"manifest_sha256": "0" * 64}, {"wrapper_sha256": "0" * 64},
+            {"interpreter": "/usr/bin/python3"},
+            {"target": replace(self.target, ip="192.168.100.4")},
+        ):
+            with self.subTest(damage=damage), self.assertRaises(ValueError):
+                bootstrap.validate_installation(replace(proof, **damage), self.target)
+        with self.assertRaisesRegex(ValueError, "typed installation"):
+            bootstrap.validate_installation({"target": self.target}, self.target)
+
     def test_hash_and_symlink_fail_before_transport(self):
         self.archive_path.write_bytes(b"wrong")
         with patch.object(bootstrap, "_capture") as capture:

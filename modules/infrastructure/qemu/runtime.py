@@ -27,6 +27,7 @@ from modules.infrastructure.qemu.deployment_state import (
 )
 from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
+from modules.infrastructure.qemu.python_bootstrap import cache_identity
 
 
 _PILOT_BASE_INSTALLERS = {
@@ -126,10 +127,21 @@ def _select_recipes(experiment, base_recipes):
                 f"QEMU pilot base recipe for {module.id!r} must own the entire {tier} tier"
             )
         recipe = requests[module.id]
-        if not isinstance(recipe, qemu.BaseRecipe) or recipe.playbooks != (playbook,):
+        if not isinstance(recipe, qemu.BaseRecipe) or recipe.playbooks != (
+            playbook, "playbooks/infrastructure/common_base_install.yml",
+        ):
             raise ValueError(f"QEMU pilot base recipe for {module.id!r} must use {playbook}")
+        identity = cache_identity()
+        supplied = set(recipe.variables).intersection(identity)
+        if (
+            supplied != set(identity) or any(
+                type(recipe.variables[key]) is not type(value) or recipe.variables[key] != value
+                for key, value in identity.items()
+            )
+        ):
+            raise ValueError("QEMU base recipe requires the exact core guest Python identity")
         if any(
-            not isinstance(value, _RECIPE_OVERRIDES.get(key, ()))
+            key not in identity and not isinstance(value, _RECIPE_OVERRIDES.get(key, ()))
             for key, value in recipe.variables.items()
         ):
             raise ValueError(f"QEMU pilot base recipe for {module.id!r} has unsupported variables")
@@ -175,6 +187,7 @@ def _bind_recipe(config, name, recipe):
     if registry and not re.fullmatch(r"[A-Za-z0-9_.:-]+", registry):
         raise ValueError("QEMU pilot base recipe registry must be a host and optional port")
     variables.update(recipe.variables)
+    variables.update(cache_identity())
     variables["registry_ip"] = variables["continuum_registry_ip"] = registry
     if variables["continuum_kubeversion"] != version.removeprefix("v"):
         raise ValueError("QEMU pilot base recipe Kubernetes version differs from resolved settings")

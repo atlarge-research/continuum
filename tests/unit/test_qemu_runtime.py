@@ -24,11 +24,21 @@ from input.configuration.resolved_experiment import (
 from input.configuration.resolved_lock import prepare_lock, write_lock
 from modules.benchmarks.image_classification.descriptor import DESCRIPTOR as BENCHMARK
 from modules.infrastructure.qemu import runtime
+from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.deployment_state import record_infrastructure, write_state
 from modules.infrastructure.qemu.descriptor import DESCRIPTOR
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
+
+
+_COMMON = "playbooks/infrastructure/common_base_install.yml"
+
+
+def _recipe(playbooks, variables):
+    if playbooks and _COMMON not in playbooks:
+        playbooks = (*playbooks, _COMMON)
+    return runtime.qemu.BaseRecipe(playbooks, {**cache_identity(), **variables})
 
 
 def _experiment(base_path):
@@ -271,7 +281,7 @@ class QemuRuntimeTests(unittest.TestCase):
                     owner.base_names.append("base1_operator")
                     owner.base_ips.append("192.168.90.3")
                     config["qemu_base_recipes"] = dict(config["qemu_base_recipes"])
-                    config["qemu_base_recipes"]["base1_operator"] = runtime.qemu.BaseRecipe((), {})
+                    config["qemu_base_recipes"]["base1_operator"] = _recipe((), {})
                 files, trust = _fixture_seed_files(launch, owner.base_names)
                 paths = runtime.qemu._base_image_paths(config, cached)
                 Path(paths["image"]).parent.mkdir()
@@ -336,7 +346,7 @@ class QemuRuntimeTests(unittest.TestCase):
         launch = runtime.plan(
             _with_kubernetes(_experiment(Path("/allocation"))),
             (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
-            base_recipes={"k8s": qemu.BaseRecipe((
+            base_recipes={"k8s": _recipe((
                 "playbooks/resource_manager/k8s_base_install.yml",
             ), {})},
         )
@@ -393,7 +403,7 @@ class QemuRuntimeTests(unittest.TestCase):
     def test_base_recipe_is_complete_and_bound_to_concrete_slot(self):
         """Canonical software cannot inherit a broad or missing legacy recipe."""
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
-        recipe = runtime.qemu.BaseRecipe(
+        recipe = _recipe(
             ("playbooks/resource_manager/k8s_base_install.yml",),
             {"continuum_kubeversion": "1.27.0"},
         )
@@ -411,18 +421,49 @@ class QemuRuntimeTests(unittest.TestCase):
         self.assertEqual(bound.playbooks, recipe.playbooks)
         self.assertEqual(bound.variables["continuum_kubeversion"], "1.27.0")
         self.assertEqual(bound.variables["continuum_resource_manager_type"], "kubernetes")
+        self.assertEqual({key: bound.variables[key] for key in cache_identity()}, cache_identity())
         with patch.object(runtime, "inspect") as inspect:
             with self.assertRaisesRegex(ValueError, "scoped base installer"):
                 runtime.run(launch, bridge="br0", gateway="192.168.0.1",
                             reserved_ips=launch.addresses, libvirt_uid=999)
         inspect.assert_not_called()
 
+    def test_python_recipe_identity_accepts_only_all_exact_core_pins(self):
+        experiment = _with_kubernetes(_experiment(Path("/allocation")))
+        identity = dict(cache_identity())
+        for key, value in identity.items():
+            variables = {**identity, key: value + 1 if isinstance(value, int) else "0" * 64}
+            recipe = _recipe(
+                ("playbooks/resource_manager/k8s_base_install.yml",), variables,
+            )
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Python"):
+                runtime._select_recipes(experiment, {"k8s": recipe})
+
+    def test_recipe_rejects_missing_common_or_python_pins(self):
+        experiment = _with_kubernetes(_experiment(Path("/allocation")))
+        stock = "playbooks/resource_manager/k8s_base_install.yml"
+        for playbooks in ((stock,), (_COMMON, stock), (stock, _COMMON, _COMMON)):
+            with self.subTest(playbooks=playbooks), self.assertRaisesRegex(
+                ValueError, "must use|ordered unique tuple",
+            ):
+                runtime._select_recipes(experiment, {
+                    "k8s": runtime.qemu.BaseRecipe(playbooks, cache_identity()),
+                })
+        for omitted in (None, *cache_identity()):
+            pins = {key: value for key, value in cache_identity().items() if key != omitted}
+            if omitted is None:
+                pins = {}
+            with self.subTest(omitted=omitted), self.assertRaisesRegex(ValueError, "Python"):
+                runtime._select_recipes(experiment, {
+                    "k8s": runtime.qemu.BaseRecipe((stock, _COMMON), pins),
+                })
+
     def test_canonical_base_metadata_hashes_the_same_recipe_passed_to_installer(self):
         """Cache receipt and exact slot callback consume the same reviewed recipe."""
         root = Path(__file__).resolve().parents[2]
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
-        playbooks = ("playbooks/resource_manager/k8s_base_install.yml",)
-        recipe = runtime.qemu.BaseRecipe(playbooks, {"continuum_kubeversion": "1.27.0"})
+        playbooks = ("playbooks/resource_manager/k8s_base_install.yml", _COMMON)
+        recipe = _recipe(playbooks, {"continuum_kubeversion": "1.27.0"})
         launch = runtime.plan(
             experiment, (HostCapacity("local", (3, 11)),), repo_root=root,
             username="operator", base_recipes={"k8s": recipe},
@@ -435,9 +476,24 @@ class QemuRuntimeTests(unittest.TestCase):
             before = qemu._expected_base_image_metadata(
                 launch.config, (owner,), name, timezone="Etc/UTC",
             )
+            for key, value in cache_identity().items():
+                changed_python = dict(launch.config)
+                original = launch.config["qemu_base_recipes"][name]
+                changed_python["qemu_base_recipes"] = {
+                    name: _recipe(playbooks, {
+                        **original.variables,
+                        key: value + 1 if isinstance(value, int) else "0" * 64,
+                    }),
+                }
+                after_python = qemu._expected_base_image_metadata(
+                    changed_python, (owner,), name, timezone="Etc/UTC",
+                )
+                with self.subTest(identity_key=key):
+                    self.assertNotEqual(before["base_recipe_inputs"],
+                                        after_python["base_recipe_inputs"])
             changed = dict(launch.config)
             changed["qemu_base_recipes"] = {
-                name: qemu.BaseRecipe(playbooks, {"continuum_kubeversion": "1.27.1"}),
+                name: _recipe(playbooks, {"continuum_kubeversion": "1.27.1"}),
             }
             after = qemu._expected_base_image_metadata(changed, (owner,), name, timezone="Etc/UTC")
         self.assertEqual(before["base_install_playbooks"], list(playbooks))
@@ -473,8 +529,8 @@ class QemuRuntimeTests(unittest.TestCase):
         cloud = "playbooks/resource_manager/k8s_base_install.yml"
         edge_client = "playbooks/resource_manager/endpoint_base_install.yml"
         recipes = {
-            "k8s": runtime.qemu.BaseRecipe((cloud,), {}),
-            "endpoint": runtime.qemu.BaseRecipe((edge_client,), {}),
+            "k8s": _recipe((cloud,), {}),
+            "endpoint": _recipe((edge_client,), {}),
         }
         launch = runtime.plan(
             experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
@@ -483,15 +539,15 @@ class QemuRuntimeTests(unittest.TestCase):
         self.assertEqual(
             {name: recipe.playbooks for name, recipe in launch.config["qemu_base_recipes"].items()},
             {
-                "base_cloud_kubernetes_np1_mm0_0_operator": (cloud,),
-                "base_endpoint_np1_mm0_0_operator": (edge_client,),
+                "base_cloud_kubernetes_np1_mm0_0_operator": (cloud, _COMMON),
+                "base_endpoint_np1_mm0_0_operator": (edge_client, _COMMON),
             },
         )
 
     def test_stock_recipe_rejects_instrumented_binary_override_before_admission(self):
         """The stock pilot must never access the private binary archive."""
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
-        recipe = runtime.qemu.BaseRecipe(
+        recipe = _recipe(
             ("playbooks/resource_manager/k8s_base_install.yml",),
             {"continuum_install_binary_override": True},
         )
@@ -504,13 +560,13 @@ class QemuRuntimeTests(unittest.TestCase):
             runtime.plan(
                 experiment, (HostCapacity("local", (3, 11)),),
                 repo_root=Path("/source"), username="operator_kubecontrol",
-                base_recipes={"k8s": runtime.qemu.BaseRecipe(recipe.playbooks, {})},
+                base_recipes={"k8s": _recipe(recipe.playbooks, {})},
             )
 
     def test_changed_installer_inputs_prevent_canonical_ready_publication(self):
         """An installer change cannot produce a ready marker for different bytes."""
         qemu = runtime.qemu
-        recipe = qemu.BaseRecipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
+        recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         launch = runtime.plan(
             experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
@@ -554,6 +610,68 @@ class QemuRuntimeTests(unittest.TestCase):
         self.assertEqual(plan.addresses, frozenset({"192.168.100.2", "192.168.100.3",
                                                    "192.168.90.2"}))
         self.assertNotIn("cloud_cores", plan.config["infrastructure"])
+
+    def test_global_common_targets_only_residual_rebuilt_raw_bases(self):
+        qemu = runtime.qemu
+        modern = "base_cloud_kubernetes_operator"
+        empty = "base_endpoint_operator"
+        legacy = "base_edge_kubeedge_operator"
+        cached = "base_cloud_cached_operator"
+        owner = Mock(is_local=True, base_names=[modern, empty, legacy, cached],
+                     base_ips=["192.168.90.2", "192.168.90.3", "192.168.90.4", "192.168.90.5"])
+        entries = [(owner, name, name, "missing") for name in (modern, empty, legacy)]
+        for recipes, expected in (
+            ({modern: qemu.BaseRecipe(("stock.yml", _COMMON), {}),
+              empty: qemu.BaseRecipe((), {}), legacy: qemu.BaseRecipe(("stock.yml",), {})},
+             [empty, legacy]),
+            ({name: qemu.BaseRecipe(("stock.yml", _COMMON), {})
+              for name in owner.base_names}, []),
+            (None, [modern, empty, legacy]),
+        ):
+            config = {"infrastructure": {"base_path": "/allocation"},
+                      "ssh_pinned_host_keys": True}
+            if recipes is not None:
+                config["qemu_base_recipes"] = recipes
+            runner = Mock()
+            with (
+                self.subTest(recipes=recipes),
+                patch.object(qemu, "validate_canonical_base_install"),
+                patch.object(qemu, "_controller_timezone", return_value="Etc/UTC"),
+                patch.object(qemu, "_expected_base_image_metadata", return_value={}),
+                patch.object(qemu, "_select_base_image_rebuilds", return_value=(
+                    [name for _, name, _, _ in entries], entries,
+                )),
+                patch.object(qemu, "_remove_seed_yaml"),
+                patch.object(qemu, "_retire_seed_trust"),
+                patch.object(qemu, "_domain_uuids", return_value=[]),
+                patch.object(qemu.orchestration_schema, "base_images_by_host", return_value={}),
+                patch.object(qemu, "_owner_process", return_value=[(
+                    ["Domain base created from /domain.xml"], [],
+                )]),
+                patch.object(qemu, "bind_new_domains") as bind,
+                patch.object(qemu, "verify_pinned_guest"),
+                patch.object(qemu, "_verify_canonical_base_snapshot"),
+                patch.object(qemu, "_install_canonical_base_recipes"),
+                patch.object(qemu, "_base_install_playbooks_for_base_names", return_value=[]),
+                patch.object(qemu, "_verify_base_bindings") as verify,
+                patch.object(qemu, "_mahimahi_enabled", return_value=False),
+                patch.object(qemu.image_registry, "has_prefetch_requirements",
+                             side_effect=RuntimeError("stop after common")),
+            ):
+                domains = tuple(qemu.BoundDomain("local", f"uuid-{index}", name, ())
+                                for index, name in enumerate((modern, empty, legacy)))
+                bind.return_value = (domains, ())
+                with self.assertRaisesRegex(RuntimeError, "stop after common"):
+                    qemu.base_image(config, (owner,), runner=runner, base_installer=Mock())
+                verify.assert_called_once_with(config, owner, set(), domains)
+            calls = [item for item in runner.run_playbook.call_args_list
+                     if item.args[0] == _COMMON]
+            self.assertEqual(len(calls), bool(expected))
+            if expected:
+                self.assertEqual(calls[0].kwargs["extra_vars"], {
+                    "continuum_common_base_hosts": ":".join(expected),
+                    "continuum_enable_mahimahi": False,
+                })
 
     def test_unqualified_requests_fail_before_host_admission(self):
         """The staged runtime only accepts local, unpinned infrastructure."""
@@ -773,7 +891,7 @@ def _phase_launch():
         _with_kubernetes(_experiment(Path("/allocation"))),
         (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
         base_recipes={
-            "k8s": runtime.qemu.BaseRecipe(("playbooks/resource_manager/k8s_base_install.yml",), {}),
+            "k8s": _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {}),
         },
     )
 
@@ -827,10 +945,10 @@ class RetainedAdmissionTests(unittest.TestCase):
         launch = runtime.plan(
             full, self.capacities, repo_root=self.repo, username=username,
             base_recipes={
-                "k8s-main": runtime.qemu.BaseRecipe(
+                "k8s-main": _recipe(
                     ("playbooks/resource_manager/k8s_base_install.yml",), {},
                 ),
-                "endpoint-runtime": runtime.qemu.BaseRecipe(
+                "endpoint-runtime": _recipe(
                     ("playbooks/resource_manager/endpoint_base_install.yml",), {},
                 ),
             },
@@ -962,10 +1080,10 @@ class RetainedAdmissionTests(unittest.TestCase):
     def test_explicit_retained_producer_accepts_exact_stock_base_recipes(self):
         producer = self.resolve(["infrastructure"], prepare=True)
         recipes = {
-            "k8s-main": runtime.qemu.BaseRecipe(
+            "k8s-main": _recipe(
                 ("playbooks/resource_manager/k8s_base_install.yml",), {},
             ),
-            "endpoint-runtime": runtime.qemu.BaseRecipe(
+            "endpoint-runtime": _recipe(
                 ("playbooks/resource_manager/endpoint_base_install.yml",), {},
             ),
         }

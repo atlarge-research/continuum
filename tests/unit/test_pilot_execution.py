@@ -20,6 +20,8 @@ from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, Lea
 from infrastructure.qemu.qemu import BaseRecipe
 from input.configuration.runtime_receipt import ReceiptDurabilityError
 from modules.infrastructure.qemu import runtime as qemu_runtime
+from modules.infrastructure.qemu import python_bootstrap
+from tests.unit.test_scoped_software import python_proof
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.deployment_state import (
     GuestAllocation,
@@ -93,6 +95,10 @@ class PilotExecutionTests(unittest.TestCase):
         self.manifest.write_bytes(b"test fixture")
         self.regctl = self.root / "regctl"
         self.regctl.write_bytes(b"test binary")
+        self.python_bundle = self.root / "guest-python.tar.gz"
+        self.python_manifest = self.root / "guest-python.json"
+        self.python_bundle.write_bytes(b"fixture bundle")
+        self.python_manifest.write_bytes(b"fixture manifest")
         self.path = self.root / "admission.json"
         self.raw = {
             "schema_version": 1, "kind": "ContinuumPilotAdmission",
@@ -102,6 +108,8 @@ class PilotExecutionTests(unittest.TestCase):
             "reserved_ips": sorted(self.reserved), "libvirt_uid": 1001, "registry_port": 5000,
             "max_declared_blob_bytes": 1000, "regctl": str(self.regctl),
             "flannel_manifest": str(self.manifest),
+            "guest_python_bundle": str(self.python_bundle),
+            "guest_python_manifest": str(self.python_manifest),
         }
         # The managed sandbox maps root-owned ancestors to nobody.
         ancestor_check = patch("modules.pilot_execution._trusted_ancestors")
@@ -110,6 +118,25 @@ class PilotExecutionTests(unittest.TestCase):
         self.write_admission()
         self.events = []
         self.registry = OwnedRegistry("127.0.0.1:5000", "127.0.0.1:5000", "a" * 64, True, "b" * 32)
+        self.bundle = object()
+        self.prepare_python = self.enterContext(patch.object(
+            python_bootstrap, "prepare_bundle", return_value=self.bundle,
+        ))
+        self.python_events = []
+
+        def installed(bundle, target, **kwargs):
+            self.assertIs(bundle, self.bundle)
+            self.python_events.append(target.name)
+            guest = Mock(name=target.name)
+            guest.name, guest.ip = target.name, target.ip
+            return python_proof(guest)
+
+        self.bootstrap_python = self.enterContext(patch.object(
+            python_bootstrap, "bootstrap_guest", side_effect=installed,
+        ))
+        self.verify_python = self.enterContext(patch.object(
+            python_bootstrap, "verify_guest", side_effect=installed,
+        ))
 
     def retained_experiment(self, software=False):
         return replace(
@@ -226,6 +253,97 @@ class PilotExecutionTests(unittest.TestCase):
         receipt = json.loads((result.directory / "retained_leg.json").read_bytes())
         self.assertEqual(receipt["same_source_revision"], "operator-precondition")
         self.assertNotIn("benchmark", receipt)
+        self.assertEqual(self.python_events, [g.name for g in self.deployment.bindings])
+        self.verify_python.assert_not_called()
+        self.assertEqual(len(list(result.directory.glob("python-vm-*.json"))),
+                         len(self.deployment.bindings))
+
+    def test_python_bundle_rejection_precedes_transport_and_evidence(self):
+        self.prepare_python.side_effect = ValueError("unadmitted Python bundle")
+        with self.assertRaisesRegex(ValueError, "unadmitted Python bundle"):
+            self.invoke()
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
+
+    def test_retained_python_verification_failure_creates_no_attempt_or_state_change(self):
+        self.verify_python.side_effect = ValueError("Python identity changed")
+        with self.assertRaisesRegex(RuntimeError, "Python identity changed") as failure:
+            self.invoke_retained(software=True)
+        self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
+        self.assertEqual(self.events, ["admit"])
+        completion = failure.exception.completion
+        self.assertEqual(completion.phase_completed, "infrastructure")
+        self.assertEqual(completion.uncertain_resources, (
+            f"guest-python:{self.deployment.bindings[0].name}@{self.deployment.bindings[0].ip}",
+        ))
+        saved = json.loads((self.base / ".continuum/state.json").read_bytes())
+        self.assertEqual(saved["phase_completed"], "infrastructure")
+        self.assertEqual(saved["deployment_id"], self.prior_state.deployment_id)
+
+    def test_partial_workload_bootstrap_preserves_primary_uncertainty_and_evidence(self):
+        primary = KeyboardInterrupt("cancelled bootstrap")
+        primary.add_note("original remote uncertainty")
+        installed = self.bootstrap_python.side_effect
+        failing = self.deployment.bindings[1]
+
+        def cancel(bundle, target, **kwargs):
+            if target.name == failing.name:
+                raise primary
+            return installed(bundle, target, **kwargs)
+
+        self.bootstrap_python.side_effect = cancel
+        with self.assertRaises(KeyboardInterrupt) as raised:
+            self.invoke()
+        self.assertIs(raised.exception, primary)
+        self.assertEqual(primary.__notes__, ["original remote uncertainty"])
+        self.assertIs(self.record.primary_failure, primary)
+        self.assertEqual(self.record.uncertain_resources, (
+            f"guest-python:{failing.name}@{failing.ip}",
+        ))
+        self.assertIsNone(self.record.phase_completed)
+        self.assertNotIn("registry", self.events)
+        self.assertIn("teardown", self.events)
+        receipts = list(self.record.directory.glob("python-vm-*.json"))
+        self.assertEqual(len(receipts), 1)
+        row = json.loads(receipts[0].read_bytes())
+        self.assertEqual(row["guest_binding"]["uuid"], self.deployment.bindings[0].uuid)
+        self.assertEqual(row["installation"]["mapped_files"], [])
+        self.assertFalse((self.base / ".continuum/state.json").exists())
+        self.assertFalse((self.base / ".continuum/experiment_lock.json").exists())
+
+    def test_module_recipe_cannot_supply_core_python_identity(self):
+        prepared = prepare_lock(self.experiment)
+        selection = self.experiment.software[0]
+        owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
+        for key, value in python_bootstrap.cache_identity().items():
+            module = Mock()
+            module.base_recipe.return_value = BaseRecipe((), {key: value})
+            with (
+                self.subTest(key=key),
+                patch.object(pilot_execution, "load_software_runtimes",
+                             return_value={owner: module}),
+                self.assertRaisesRegex(ValueError, "reserved guest Python"),
+            ):
+                _base_recipes(self.experiment, prepared, load_admission(self.path),
+                              repo_root=self.root)
+
+    def test_retained_partial_verification_retains_success_without_starting_attempt(self):
+        verify = self.verify_python.side_effect
+        failing = self.deployment.bindings[1]
+
+        def changed(bundle, target, **kwargs):
+            if target.name == failing.name:
+                raise ValueError("changed installation")
+            return verify(bundle, target, **kwargs)
+
+        self.verify_python.side_effect = changed
+        with self.assertRaisesRegex(RuntimeError, "changed installation") as raised:
+            self.invoke_retained(software=True)
+        completion = raised.exception.completion
+        self.assertEqual(len(list(completion.directory.glob("python-vm-*.json"))), 1)
+        self.assertEqual(self.events, ["admit"])
+        self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
+        self.bootstrap_python.assert_not_called()
 
     def test_retained_images_use_the_original_prepared_intent_without_repreparing(self):
         experiment = self.retained_experiment()
@@ -413,13 +531,14 @@ class PilotExecutionTests(unittest.TestCase):
         address = "192.168.90.2"
         owner = Mock(base_names=[name], base_ips=[address])
         recipe = BaseRecipe(
-            ("playbooks/resource_manager/k8s_base_install.yml",), {"registry_ip": ""}
+            ("playbooks/resource_manager/k8s_base_install.yml",
+             "playbooks/infrastructure/common_base_install.yml"), {"registry_ip": ""}
         )
         launch = Mock(owner=owner, config={
             "qemu_base_recipes": {name: recipe},
             "ssh_key": "/private/key", "ssh_known_hosts_file": "/private/known_hosts",
         })
-        install = _base_installer(launch, self.evidence)
+        install = _base_installer(launch, self.evidence, self.bundle, pilot_execution._Progress())
         expected = []
 
         def capture(_playbook, path, aliases, known_hosts):
@@ -434,10 +553,18 @@ class PilotExecutionTests(unittest.TestCase):
                 install(owner, name, "192.168.90.3", recipe)
             runner.assert_not_called()
             install(owner, name, address, recipe)
-        hosts = expected[0]["all"]["children"]["base_cloud"]["hosts"]
+        self.assertEqual(len(expected), 2)
+        self.assertEqual(expected[0], expected[1])
+        self.assertIs(expected[0]["all"]["vars"]["continuum_enable_mahimahi"], False)
+        self.assertNotIn("continuum_common_base_hosts", expected[0]["all"]["vars"])
+        hosts = expected[0]["all"]["children"]["base"]["children"]["base_cloud"]["hosts"]
         self.assertEqual(set(hosts), {"vm_1"})
         self.assertEqual(hosts["vm_1"]["ansible_host"], address)
-        self.assertEqual(list(self.evidence.iterdir()), [])
+        self.assertEqual(hosts["vm_1"]["ansible_python_interpreter"],
+                         f"/home/{name}/.continuum/python/"
+                         + python_bootstrap.cache_identity()["continuum_guest_python_artifact_sha256"]
+                         + "/ansible-python")
+        self.assertEqual(len(list(self.evidence.glob("python-base-*.json"))), 1)
 
     def invoke(self, *, fail=None, installed_runtime=False):
         @contextmanager
@@ -793,7 +920,9 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertEqual(cloud.variables[key], "1.27.0-2.1")
         endpoint = recipes["endpoint-runtime"]
         invalid = dict(recipes, **{
-            "endpoint-runtime": replace(endpoint, variables={key: "1.27.0-2.1"}),
+            "endpoint-runtime": replace(endpoint, variables={
+                **endpoint.variables, key: "1.27.0-2.1",
+            }),
         })
         with self.assertRaisesRegex(ValueError, "stock Kubernetes package pin"):
             qemu_runtime._select_recipes(self.experiment, invalid)

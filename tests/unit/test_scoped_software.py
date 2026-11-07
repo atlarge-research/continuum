@@ -18,6 +18,7 @@ from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, Lea
 from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.infrastructure.qemu import python_bootstrap
 from modules.software.phase_execution import execute_software
 from modules.software.kubernetes.runtime_assets import (
     FLANNEL_CONTAINERS,
@@ -32,6 +33,21 @@ from modules.software.kubernetes.runtime_assets import (
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
 from tests.unit import test_owned_plan
+
+
+def python_proof(guest):
+    """Build a trusted-caller receipt fixture without bootstrapping any guest."""
+    identity = python_bootstrap.cache_identity()
+    login = guest.name
+    artifact = identity["continuum_guest_python_artifact_sha256"]
+    prefix = f"/home/{login}/.continuum/python/{artifact}"
+    return python_bootstrap.PythonInstallation(
+        python_bootstrap.PythonTarget(guest.name, guest.ip, login), str(UUID(int=1)), 1001,
+        prefix, prefix + "/python/bin/python3.12", prefix + "/ansible-python",
+        identity["continuum_guest_python_wrapper_sha256"],
+        identity["continuum_guest_python_wrapper_mode"], artifact,
+        identity["continuum_guest_python_manifest_sha256"], (), "embedded",
+    )
 
 
 class ScopedSoftwareTests(unittest.TestCase):
@@ -54,6 +70,9 @@ class ScopedSoftwareTests(unittest.TestCase):
             for vm in self.experiment.infrastructure.resources
         )
         self.runner = Mock(spec=AnsibleRunner)
+        self.python_installations = {
+            guest.vm_id: python_proof(guest) for guest in self.guests
+        }
         self.inventories = []
         self.authority = "127.0.0.1:5000"
         self.forwards = RegistryForwards(
@@ -142,7 +161,7 @@ class ScopedSoftwareTests(unittest.TestCase):
                             FLANNEL_CONTAINERS, self.images, immutable=True))
         return pods
 
-    def execute(self, plan=None, guests=None):
+    def execute(self, plan=None, guests=None, python_installations=None):
         digest = hashlib.sha256(self.flannel_source).hexdigest()
         with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256", digest):
             execute_software(
@@ -151,7 +170,35 @@ class ScopedSoftwareTests(unittest.TestCase):
                 self.runner, ssh_key=self.key, known_hosts=self.known_hosts,
                 invocation_dir=self.root, staged_images=self.staged, forwards=self.forwards,
                 flannel_source=self.flannel_source,
+                python_installations=(
+                    self.python_installations if python_installations is None
+                    else python_installations
+                ),
             )
+
+    def test_python_receipt_coverage_and_tamper_fail_before_any_module_command(self):
+        proofs = dict(self.python_installations)
+        proofs.pop(next(iter(proofs)))
+        for invalid in (proofs, {**self.python_installations, 999: next(iter(proofs.values()))}, {
+            vm_id: replace(proof, wrapper_mode=0o755)
+            for vm_id, proof in self.python_installations.items()
+        }):
+            with self.subTest(size=len(invalid)), self.assertRaisesRegex(ValueError, "Python"):
+                self.execute(python_installations=invalid)
+        self.runner.run_command.assert_not_called()
+        self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_no_software_actions_require_an_empty_python_receipt_collection(self):
+        self.experiment = replace(self.experiment, software=())
+        self.plan = replace(self.plan, phases=tuple(
+            replace(phase, actions=(), images=()) if phase.phase == "software" else phase
+            for phase in self.plan.phases
+        ))
+        self.execute(python_installations={})
+        with self.assertRaisesRegex(ValueError, "exact software action"):
+            self.execute()
+        self.runner.run_command.assert_not_called()
+        self.runner.run_scoped_playbook.assert_not_called()
 
     def test_exact_scoped_inventories_and_controller_readiness(self):
         self.execute()
@@ -160,6 +207,11 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.assertEqual(registry[2], ("vm_1", "vm_2"))
         self.assertEqual(kube[2], ("vm_1", "vm_2"))
         self.assertEqual(endpoints[2], ("vm_3", "vm_4"))
+        for _playbook, inventory, _aliases in self.inventories:
+            for group in inventory["all"]["children"].values():
+                for alias, fields in group.get("hosts", {}).items():
+                    self.assertEqual(fields["ansible_python_interpreter"],
+                                     self.python_installations[int(alias[3:])].ansible_interpreter)
         self.assertEqual(list(kube[1]["all"]["children"]["cloudcontroller"]["hosts"]), ["vm_1"])
         self.assertEqual(list(kube[1]["all"]["children"]["clouds"]["hosts"]), ["vm_2"])
         self.assertEqual(list(endpoints[1]["all"]["children"]["endpoints"]["hosts"]),

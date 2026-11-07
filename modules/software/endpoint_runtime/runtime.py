@@ -30,7 +30,10 @@ def preflight(experiment, plan, selection, actions):
 
 def base_recipe(_selection, _registry_authority):
     """Return the existing qualified endpoint base installer without new variables."""
-    return BaseRecipe(("playbooks/resource_manager/endpoint_base_install.yml",), {})
+    return BaseRecipe((
+        "playbooks/resource_manager/endpoint_base_install.yml",
+        "playbooks/infrastructure/common_base_install.yml",
+    ), {})
 
 
 def prepare(context):

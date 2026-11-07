@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 from ipaddress import IPv4Address
@@ -39,6 +39,7 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
+from modules.infrastructure.qemu import python_bootstrap
 from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
@@ -47,7 +48,7 @@ from modules.infrastructure.qemu.deployment_state import (
 )
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from modules.software.phase_execution import execute_software
-from modules.runtime_dispatch import load_software_runtimes
+from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from resource_manager.owned_plan import ModuleInvocation
 
 _ADMISSION_LIMIT = 64 * 1024
@@ -76,6 +77,8 @@ class PilotAdmission:
     max_declared_blob_bytes: int
     regctl: Path
     flannel_manifest: Path
+    guest_python_bundle: Path
+    guest_python_manifest: Path
 
 
 class PilotCleanupFailure(RuntimeError):
@@ -204,7 +207,10 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
         payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_pairs)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"invalid pilot admission JSON: {exc}") from exc
-    path_keys = ("python", "base_path", "evidence_root", "regctl", "flannel_manifest")
+    path_keys = (
+        "python", "base_path", "evidence_root", "regctl", "flannel_manifest",
+        "guest_python_bundle", "guest_python_manifest",
+    )
     number_keys = ("uid", "libvirt_uid", "registry_port", "max_declared_blob_bytes")
     required = set(path_keys + number_keys + ("machine_id", "bridge", "gateway", "reserved_ips"))
     if (
@@ -250,7 +256,9 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
         )
     _trusted_ancestors(base)
     _trusted_ancestors(evidence)
-    if any(not paths[key].is_file() for key in ("python", "regctl", "flannel_manifest")):
+    if any(not paths[key].is_file() for key in (
+        "python", "regctl", "flannel_manifest", "guest_python_bundle", "guest_python_manifest",
+    )):
         raise ValueError("pilot launcher and artifact admissions must name regular files")
     return admission
 
@@ -338,10 +346,68 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
     }
     if any(not isinstance(recipe, BaseRecipe) for recipe in recipes.values()):
         raise ValueError("software module must return a typed QEMU base recipe")
-    return recipes
+    identity = python_bootstrap.cache_identity()
+    if any(
+        set(recipe.variables).intersection(identity)
+        or any(key.startswith("ansible_") for key in recipe.variables)
+        for recipe in recipes.values()
+    ):
+        raise ValueError("software module supplied reserved guest Python recipe identity")
+    return {
+        owner: BaseRecipe(recipe.playbooks, {**recipe.variables, **identity})
+        for owner, recipe in recipes.items()
+    }
 
 
-def _base_installer(launch, invocation_dir):
+def _python_installation(bundle, target, directory, progress, *, ssh_key, known_hosts,
+                         binding=None, verify_only=False):
+    """Retain each successful typed observation and preserve exact failure uncertainty."""
+    try:
+        options = {"ssh_key": ssh_key, "known_hosts": known_hosts}
+        if verify_only:
+            proof = python_bootstrap.verify_guest(bundle, target, **options)
+        else:
+            proof = python_bootstrap.bootstrap_guest(
+                bundle, target, invocation_dir=directory, **options,
+            )
+        python_bootstrap.validate_installation(proof, target)
+        receipt = {"kind": "ContinuumGuestPythonObservation", "schema_version": 1,
+                   "verification_only": verify_only, "installation": asdict(proof)}
+        if binding is None:
+            filename = f"python-base-{target.name}.json"
+        else:
+            filename = f"python-vm-{binding.vm_id}.json"
+            receipt["guest_binding"] = {
+                **asdict(binding), "overlay_path": str(binding.overlay_path),
+                "cloud_init_path": str(binding.cloud_init_path),
+            }
+        write_private_receipt(directory / filename, canonical_json(receipt) + b"\n",
+                              "guest Python observation")
+        return proof
+    except BaseException:
+        progress.uncertain_resources.append(f"guest-python:{target.name}@{target.ip}")
+        raise
+
+
+def _workload_python(bundle, deployment, directory, progress, *, verify_only=False):
+    return {
+        binding.vm_id: _python_installation(
+            bundle, python_bootstrap.PythonTarget(
+                binding.name, binding.ip, guest_login_name(binding.name),
+            ), directory, progress, ssh_key=deployment.ssh_key,
+            known_hosts=deployment.known_hosts, binding=binding, verify_only=verify_only,
+        ) for binding in deployment.bindings
+    }
+
+
+def _software_python(experiment, prepared, installations):
+    groups = software_action_groups(experiment, prepared.plan)
+    selected = {vm_id for actions in groups.values() for entry in actions
+                for vm_id in entry.action.vm_ids}
+    return {vm_id: installations[vm_id] for vm_id in selected}
+
+
+def _base_installer(launch, invocation_dir, bundle, progress):
     """Bind the callback to the launch's exact authenticated base slots and recipes."""
     def install(owner, name, ip, recipe):
         if (
@@ -354,22 +420,33 @@ def _base_installer(launch, invocation_dir):
         tier = tier_from_base_name(name)
         group = _BASE_GROUPS.get(tier)
         expected = _BASE_PLAYBOOKS.get("kubernetes" if tier == "cloud" else "endpoint_runtime")
-        if group is None or recipe.playbooks != (expected,):
-            raise ValueError("base installer requires one reviewed software recipe")
+        if group is None or recipe.playbooks != (
+            expected, "playbooks/infrastructure/common_base_install.yml",
+        ):
+            raise ValueError("base installer requires the reviewed software and common recipe")
+        target = python_bootstrap.PythonTarget(name, ip, guest_login_name(name))
+        # QEMU checks this exact held base slot immediately before this callback.
+        proof = _python_installation(
+            bundle, target, invocation_dir, progress,
+            ssh_key=Path(launch.config["ssh_key"]),
+            known_hosts=Path(launch.config["ssh_known_hosts_file"]),
+        )
         inventory = {"all": {
-            "vars": dict(recipe.variables),
-            "children": {group: {"hosts": {"vm_1": {
+            "vars": {**recipe.variables, "continuum_enable_mahimahi": False},
+            "children": {"base": {"children": {group: {"hosts": {"vm_1": {
                 "ansible_host": ip, "ansible_user": guest_login_name(name),
                 "ansible_ssh_private_key_file": launch.config["ssh_key"],
-            }}}},
+                "ansible_python_interpreter": proof.ansible_interpreter,
+            }}}}}},
         }}
         with tempfile.TemporaryDirectory(prefix="base-install-", dir=invocation_dir) as scratch:
             path = Path(scratch) / "inventory.json"
             write_private_receipt(path, canonical_json(inventory) + b"\n", "base inventory")
             runner = AnsibleRunner(launch.config, (owner,))
-            runner.run_scoped_playbook(
-                recipe.playbooks[0], path, ("vm_1",), launch.config["ssh_known_hosts_file"]
-            )
+            for playbook in recipe.playbooks:
+                runner.run_scoped_playbook(
+                    playbook, path, ("vm_1",), launch.config["ssh_known_hosts_file"]
+                )
 
     return install
 
@@ -377,6 +454,7 @@ def _base_installer(launch, invocation_dir):
 def _run_phases(
     experiment, prepared, admission, launch, deployment, directory, run_id, transport,
     batch, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack, progress,
+    python_installations,
 ):
     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
     state = record_infrastructure(
@@ -415,6 +493,7 @@ def _run_phases(
         ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
         invocation_dir=directory, staged_images=staged, forwards=forwards,
         flannel_source=flannel,
+        python_installations=_software_python(experiment, prepared, python_installations),
     )
     state = advance_state(state, *state_args, "software", datetime.now(timezone.utc))
     write_state(*state_args, state)
@@ -457,6 +536,9 @@ def run_pilot(
         benchmark_success_type = BenchmarkExecution
     admission = load_admission(admission_path)
     _validate_pilot(experiment, prepared, admission)
+    bundle = python_bootstrap.prepare_bundle(
+        admission.guest_python_bundle, admission.guest_python_manifest,
+    )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _read_flannel(admission.flannel_manifest)
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
@@ -497,15 +579,16 @@ def run_pilot(
                 qemu_runtime.deploy(
                     launch, bridge=admission.bridge, gateway=admission.gateway,
                     reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
-                    base_installer=_base_installer(launch, directory),
+                    base_installer=_base_installer(launch, directory, bundle, progress),
                 ),
                 "qemu", progress,
             )
             progress.deployment_entered = True
+            python_installations = _workload_python(bundle, deployment, directory, progress)
             _run_phases(
                 experiment, prepared, admission, launch, deployment, directory, run_id,
                 transport, batch, flannel, attest_sshd, run_benchmark, benchmark_success_type,
-                stack, progress,
+                stack, progress, python_installations,
             )
         except BaseException as exc:
             progress.primary = exc
@@ -624,7 +707,7 @@ def _retained_plan(experiment, prepared, admission):
 
 def _resume_software(
     experiment, prepared, admission, deployment, directory, run_id, transport, batch,
-    flannel, attest_sshd, progress, repo_root,
+    flannel, attest_sshd, progress, repo_root, python_installations,
 ):
     declarations = prepared.plan.image_declarations
     vm_ids = tuple(sorted({vm_id for image in declarations for vm_id in image.target_vm_ids}))
@@ -658,6 +741,7 @@ def _resume_software(
                 ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
                 invocation_dir=directory, staged_images=staged, forwards=forwards,
                 flannel_source=flannel,
+                python_installations=_software_python(experiment, prepared, python_installations),
             )
             forwards.assert_live()
         except BaseException as exc:
@@ -685,6 +769,9 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     software = experiment.run.targets == ("software",)
     admission = load_admission(admission_path, retained=software)
     producer, declarations = _retained_plan(experiment, prepared, admission)
+    bundle = python_bootstrap.prepare_bundle(
+        admission.guest_python_bundle, admission.guest_python_manifest,
+    )
     scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
     flannel = _read_flannel(admission.flannel_manifest)
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
@@ -715,9 +802,10 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                     qemu_runtime.deploy(
                         launch, bridge=admission.bridge, gateway=admission.gateway,
                         reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
-                        base_installer=_base_installer(launch, directory),
+                        base_installer=_base_installer(launch, directory, bundle, progress),
                     ), progress,
                 ) as deployment:
+                    _workload_python(bundle, deployment, directory, progress)
                     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
                     state = record_infrastructure(
                         *state_args, str(run_id), deployment.bindings, datetime.now(timezone.utc),
@@ -741,10 +829,14 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                 ) as (state, deployment):
                     progress.deployment_entered = True
                     progress.phase = state.phase_completed
+                    python_installations = _workload_python(
+                        bundle, deployment, directory, progress, verify_only=True,
+                    )
                     attempt = begin_attempt(experiment, prepared, state, directory)
                     _resume_software(
                         experiment, prepared, admission, deployment, directory, run_id,
                         transport, batch, flannel, attest_sshd, progress, repo_root,
+                        python_installations,
                     )
                     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
                     completed_state = advance_state(

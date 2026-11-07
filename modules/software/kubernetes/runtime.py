@@ -62,7 +62,10 @@ def base_recipe(selection, registry_authority):
         raise ValueError(
             "stock Kubernetes base recipe requires its pinned version and loopback registry"
         )
-    return BaseRecipe(("playbooks/resource_manager/k8s_base_install.yml",), {
+    return BaseRecipe((
+        "playbooks/resource_manager/k8s_base_install.yml",
+        "playbooks/infrastructure/common_base_install.yml",
+    ), {
         "registry_ip": registry_authority,
         "continuum_k8s_package_version": STOCK_K8S_PACKAGE_VERSION,
     })

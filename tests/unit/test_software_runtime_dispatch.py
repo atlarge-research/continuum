@@ -45,12 +45,14 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
             self.fixture.authority,
         ) for owner, runtime in runtimes.items()}
         self.assertEqual(recipes["k8s-main"].playbooks,
-                         ("playbooks/resource_manager/k8s_base_install.yml",))
+                         ("playbooks/resource_manager/k8s_base_install.yml",
+                          "playbooks/infrastructure/common_base_install.yml"))
         self.assertEqual(dict(recipes["k8s-main"].variables), {
             "registry_ip": self.fixture.authority, "continuum_k8s_package_version": "1.27.0-2.1",
         })
         self.assertEqual(recipes["endpoint-runtime"].playbooks,
-                         ("playbooks/resource_manager/endpoint_base_install.yml",))
+                         ("playbooks/resource_manager/endpoint_base_install.yml",
+                          "playbooks/infrastructure/common_base_install.yml"))
         self.assertEqual(dict(recipes["endpoint-runtime"].variables), {})
         self.fixture.runner.run_command.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
@@ -129,6 +131,22 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "reserved transport"):
             self.execute_with(unsafe)
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_readonly_module_interpreter_override_rejects_before_inventory_snapshot(self):
+        def unsafe(prepared):
+            inventory = deepcopy(prepared.inventories[0])
+            inventory["all"]["vars"] = {
+                "nested": [{"ansible_python_interpreter": "/usr/bin/python3"}],
+            }
+            return replace(prepared, inventories=(freeze(inventory),))
+
+        with (
+            mock.patch("modules.software.phase_execution._inventory_bytes") as snapshot,
+            self.assertRaisesRegex(ValueError, "reserved transport"),
+        ):
+            self.execute_with(unsafe)
+        snapshot.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 
     def test_nested_vars_and_duplicate_aliases_reject_before_first_playbook(self):

@@ -15,6 +15,7 @@ from input.configuration.resolved_experiment import ModuleIdentity
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.infrastructure.qemu.python_bootstrap import PythonTarget, validate_installation
 from modules.runtime_dispatch import (
     PreparedSoftware,
     SoftwareContext,
@@ -56,8 +57,8 @@ def _check_variables(variables, depth=0):
             _check_variables(value, depth + 1)
 
 
-def _inventory_bytes(inventory, action, bindings, ssh_key):
-    """Validate every nested static inventory scope and freeze its exact bytes before effects."""
+def _admit_inventory(inventory, action, bindings, ssh_key):
+    """Validate the module's original nested static inventory before adding core fields."""
     if not isinstance(inventory, Mapping) or set(inventory) != {"all"}:
         raise ValueError("software inventory must contain exactly the static all group")
     expected = {
@@ -98,12 +99,32 @@ def _inventory_bytes(inventory, action, bindings, ssh_key):
     group(inventory["all"])
     if aliases != set(expected):
         raise ValueError("software inventory does not cover its exact action guests")
-    return canonical_json(inventory) + b"\n"
+
+
+def _inventory_bytes(inventory, interpreters):
+    """Copy an admitted original inventory and add the core interpreter per exact alias."""
+    def snapshot(value):
+        if isinstance(value, Mapping):
+            return {key: snapshot(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [snapshot(item) for item in value]
+        return value
+
+    result = snapshot(inventory)
+
+    def inject(group):
+        for alias, fields in group.get("hosts", {}).items():
+            fields["ansible_python_interpreter"] = interpreters[int(alias[3:])]
+        for child in group.get("children", {}).values():
+            inject(child)
+
+    inject(result["all"])
+    return canonical_json(result) + b"\n"
 
 
 def execute_software(
     experiment, plan, guests, runner, *, ssh_key, known_hosts, invocation_dir,
-    staged_images=(), forwards=None, flannel_source=None,
+    python_installations, staged_images=(), forwards=None, flannel_source=None,
 ):
     """Prepare all selected owners before dispatching their original ordered scoped actions."""
     # One lifetime retains all module preparations and snapshots through every scoped action.
@@ -115,6 +136,21 @@ def execute_software(
     scoped_ssh_options(known_hosts)
     groups = software_action_groups(experiment, plan)
     resources, bindings = _admit_guests(experiment, tuple(guests))
+    selected = {vm_id for actions in groups.values() for entry in actions
+                for vm_id in entry.action.vm_ids}
+    if (
+        not isinstance(python_installations, Mapping)
+        or any(not is_int(vm_id) for vm_id in python_installations)
+        or set(python_installations) != selected
+    ):
+        raise ValueError("guest Python installations must cover the exact software action VM IDs")
+    interpreters = {
+        vm_id: validate_installation(
+            python_installations[vm_id],
+            PythonTarget(bindings[vm_id].name, bindings[vm_id].ip,
+                         guest_login_name(bindings[vm_id].name)),
+        ) for vm_id in sorted(selected)
+    }
     runtimes = load_software_runtimes(
         experiment, plan, repo_root=Path(__file__).resolve().parents[2],
     )
@@ -143,15 +179,17 @@ def execute_software(
             )
             prepared[owner] = runtime.prepare(context)
         # Every module's read-only preparation and every inventory admission precedes playbooks.
-        snapshots = {}
         for owner, result in prepared.items():
             if (not isinstance(result, PreparedSoftware)
                 or len(result.inventories) != len(groups[owner])):
                 raise ValueError("prepared software inventory/action cardinality differs")
-            snapshots[owner] = tuple(
-                _inventory_bytes(inventory, entry.action, bindings, ssh_key)
-                for inventory, entry in zip(result.inventories, groups[owner])
-            )
+            for inventory, entry in zip(result.inventories, groups[owner]):
+                _admit_inventory(inventory, entry.action, bindings, ssh_key)
+        snapshots = {
+            owner: tuple(_inventory_bytes(inventory, interpreters)
+                         for inventory in result.inventories)
+            for owner, result in prepared.items()
+        }
         indices = dict.fromkeys(groups, 0)
         for index, entry in enumerate(phase.actions):
             owner = entry.owner
