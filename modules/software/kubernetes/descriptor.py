@@ -3,6 +3,7 @@
 from input.configuration import validation_utils
 from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
 from resource_manager import orchestrator_options
+from resource_manager.owned_plan import PlaybookAction
 
 
 def _resolve_options(options, path, key):
@@ -29,6 +30,15 @@ def _placement_tags(resources, _options):
     }
 
 
+def _plan_actions(selection, _resources):
+    return (
+        PlaybookAction(
+            "playbooks/resource_manager/k8s_cluster.yml",
+            selection.assigned_vm_ids,
+        ),
+    )
+
+
 DESCRIPTOR = ModuleDescriptor(
     ModuleKind.SOFTWARE,
     "kubernetes",
@@ -36,4 +46,5 @@ DESCRIPTOR = ModuleDescriptor(
     provides=("orchestrator.kubernetes", "capability.observability_host"),
     resolve_options=_resolve_options,
     placement_tags=_placement_tags,
+    plan_actions=_plan_actions,
 )

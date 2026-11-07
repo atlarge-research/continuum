@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Callable, Literal, Mapping, Tuple
 from . import validation_utils, yaml_io
 
 if TYPE_CHECKING:
-    from .resolved_experiment import Resource
+    from resource_manager.owned_plan import Action
+
+    from .resolved_experiment import ModuleSelection, ProviderSelection, Resource
 
 
 class ModuleKind(Enum):
@@ -44,6 +46,9 @@ OptionResolver = Callable[[dict, Path, str], Mapping[str, object]]
 PlacementTags = Callable[
     [Tuple["Resource", ...], Mapping[str, object]], Mapping[int, Mapping[str, str]]
 ]
+PlanActions = Callable[
+    ["ModuleSelection | ProviderSelection", Tuple["Resource", ...]], Tuple["Action", ...]
+]
 
 
 def _no_options(options: dict, path: Path, key: str) -> dict:
@@ -62,6 +67,7 @@ class ModuleDescriptor:
     requires: tuple[CapabilityRequirement, ...] = ()
     resolve_options: OptionResolver = field(default=_no_options, compare=False, repr=False)
     placement_tags: PlacementTags | None = field(default=None, compare=False, repr=False)
+    plan_actions: PlanActions | None = field(default=None, compare=False, repr=False)
 
     def __post_init__(self):
         if not isinstance(self.kind, ModuleKind):
@@ -75,8 +81,12 @@ class ModuleDescriptor:
                 )
         elif self.software_role is not None or self.placement_tags is not None:
             raise ValueError(f"invalid software-only settings for module {self.name!r}")
-        if not callable(self.resolve_options) or (
-            self.placement_tags is not None and not callable(self.placement_tags)
+        capabilities = {requirement.capability for requirement in self.requires}
+        if len(capabilities) != len(self.requires):
+            raise ValueError(f"duplicate requirement capability for module {self.name!r}")
+        optional_callbacks = (self.placement_tags, self.plan_actions)
+        if not callable(self.resolve_options) or any(
+            callback is not None and not callable(callback) for callback in optional_callbacks
         ):
             raise ValueError(f"invalid descriptor callback for module {self.name!r}")
 

@@ -3,6 +3,7 @@
 from input.configuration import provider_schema_validation, validation_utils
 from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
 from input.configuration.runtime_option_contract import CORE_PROVIDER_CONFIG_KEYS
+from resource_manager.owned_plan import ModuleInvocation
 
 
 def _resolve_options(options, path, key):
@@ -12,4 +13,12 @@ def _resolve_options(options, path, key):
     return provider["config"]
 
 
-DESCRIPTOR = ModuleDescriptor(ModuleKind.INFRASTRUCTURE, "qemu", resolve_options=_resolve_options)
+def _plan_actions(_selection, resources):
+    return (ModuleInvocation(tuple(vm.vm_id for vm in resources)),) if resources else ()
+
+
+DESCRIPTOR = ModuleDescriptor(
+    ModuleKind.INFRASTRUCTURE, "qemu",
+    resolve_options=_resolve_options,
+    plan_actions=_plan_actions,
+)

@@ -37,11 +37,14 @@ def _providers(
     candidates: tuple[_Candidate, ...],
     resources: tuple[Resource, ...],
 ) -> tuple[ModuleIdentity, ...]:
-    providers = tuple(
-        provider
-        for provider in candidates
-        if provider.identity != consumer.identity
-        and requirement.capability in provider.descriptor.provides
+    providers = sorted(
+        (
+            provider
+            for provider in candidates
+            if provider.identity != consumer.identity
+            and requirement.capability in provider.descriptor.provides
+        ),
+        key=lambda provider: (provider.identity.id, provider.identity.kind.value),
     )
     if requirement.scope == "experiment":
         return tuple(provider.identity for provider in providers[:1])
@@ -70,8 +73,9 @@ def _resolve_batch(
     resources: tuple[Resource, ...],
     path: Path,
 ) -> tuple[tuple[_Candidate, ...], tuple[CapabilityBinding, ...]]:
+    remaining = sorted(pending, key=lambda consumer: consumer.identity.id)
     candidates = available + pending
-    for consumer in pending:
+    for consumer in remaining:
         for requirement in consumer.descriptor.requires:
             if not _providers(consumer, requirement, candidates, resources):
                 raise ValueError(
@@ -79,7 +83,6 @@ def _resolve_batch(
                     f" in its {requirement.scope} scope"
                 )
 
-    remaining = list(pending)
     bindings = []
     while remaining:
         for consumer in remaining:
