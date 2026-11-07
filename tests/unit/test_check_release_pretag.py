@@ -17,6 +17,8 @@ def _valid_cloud_audit_report_text():
         "- %s: PASS\n" % (gate,) for gate in check_release_matrix.REQUIRED_CLOUD_AUDIT_GATES
     )
     return (
+        "## Metadata\n"
+        "- Gate policy: combined-unittest-v1\n\n"
         "## Required Gates\n"
         + required_gates
         + "\n"
@@ -560,8 +562,11 @@ class CheckReleasePretagTests(unittest.TestCase):
             return result.stdout.strip()
 
         git("init", "--quiet")
+        git("config", "diff.renames", "true")
         commits = []
         for contents in (before, after):
+            for removed in before.keys() - contents.keys():
+                (root / removed).unlink()
             for relative, text in contents.items():
                 path = root / relative
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -584,6 +589,18 @@ class CheckReleasePretagTests(unittest.TestCase):
         self.assertIsNotNone(issue, "Shared runtime changes cannot renew old non-Kata evidence")
         self.assertEqual(issue.kind, "pretag-source-commit-mismatch")
         self.assertIn(path, issue.detail)
+
+    def test_real_git_runtime_rename_to_test_path_invalidates_evidence(self):
+        source = "application/runtime_helpers.py"
+        target = "tests/integration/test_runtime_helpers.py"
+        contents = "# shared runtime code\n"
+        root, base, head = self._real_git_source_delta({source: contents}, {target: contents})
+        issue = check_release_pretag._source_commit_mismatch_issue(
+            root, "docs/release_evidence_m1_2026-07-08.md", base, head
+        )
+        self.assertIsNotNone(issue)
+        self.assertEqual(issue.kind, "pretag-source-commit-mismatch")
+        self.assertIn(source, issue.detail)
 
     def test_real_git_historical_wrapper_literal_delta_invalidates_evidence(self):
         runner = "scripts/test/run_smoke_host.sh"
@@ -619,6 +636,8 @@ class CheckReleasePretagTests(unittest.TestCase):
                     "scripts/test/check_release_pretag.py",
                     "scripts/test/e2e/test_host_runner_scripts.py",
                     "scripts/test/unit/test_check_release_pretag.py",
+                    "tests/integration/test_host_runner_scripts.py",
+                    "tests/unit/test_check_release_pretag.py",
                 ],
             ):
                 self.assertEqual(

@@ -25,7 +25,7 @@ from modules.infrastructure.qemu.deployment_state import (
     write_state,
 )
 
-_ROOT = Path(__file__).resolve().parents[3]
+_ROOT = Path(__file__).resolve().parents[2]
 _CASE = _ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 _NOW = datetime(2026, 11, 7, 18, tzinfo=timezone.utc)
 _DEPLOYMENT = str(UUID(int=100))

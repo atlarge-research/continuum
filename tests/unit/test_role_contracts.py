@@ -13,7 +13,7 @@ import yaml
 
 class QemuImageRoleTests(unittest.TestCase):
     def _load_tasks(self, role_name):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/infrastructure" / role_name / "tasks/main.yml"
         return yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
@@ -115,7 +115,7 @@ if tool != "setfacl":
         config.write_text("[defaults]\n", encoding="utf-8")
         env.update({
             "ANSIBLE_CONFIG": str(config), "ANSIBLE_BECOME": "False",
-            "ANSIBLE_ROLES_PATH": str(Path(__file__).resolve().parents[3] / "roles/infrastructure"),
+            "ANSIBLE_ROLES_PATH": str(Path(__file__).resolve().parents[2] / "roles/infrastructure"),
             "ANSIBLE_LOCAL_TEMP": str(root / "ansible-local"),
             "ANSIBLE_REMOTE_TMP": str(root / "ansible-remote"),
             "ANSIBLE_NOCOLOR": "1",
@@ -169,7 +169,7 @@ if tool != "setfacl":
 class DockerSetupRoleTests(unittest.TestCase):
     def _run_install_policy(self, root, scenario):
         """Run the real task retry policy with an inert apt-action boundary."""
-        task_path = (Path(__file__).resolve().parents[3]
+        task_path = (Path(__file__).resolve().parents[2]
                      / "roles/resource_manager/docker_setup/tasks/main.yml")
         task = next(task for task in yaml.safe_load(task_path.read_text(encoding="utf-8"))
                     if task.get("name") == "Install docker engine package")
@@ -272,7 +272,7 @@ raise SystemExit(code)
                 self.assertRegex(result.stdout, r'(?:"rc"\s*:\s*|rc:\s*)' + str(rc) + r'\b')
 
     def test_docker_setup_selects_engine_family_from_package_state(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/resource_manager/docker_setup/tasks/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
@@ -299,7 +299,7 @@ raise SystemExit(code)
         )
 
     def test_docker_setup_defaults_define_both_engine_package_sets(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/docker_setup/defaults/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
 
@@ -312,7 +312,7 @@ raise SystemExit(code)
 
 class ContainerdSetupRoleTests(unittest.TestCase):
     def test_containerd_setup_fails_on_unreplaced_registry_placeholder(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         role = repo_root / "roles/resource_manager/containerd_setup/tasks"
         main = yaml.safe_load((role / "main.yml").read_text(encoding="utf-8"))
         imported = main[-1]["ansible.builtin.import_tasks"]
@@ -345,7 +345,7 @@ class ContainerdSetupRoleTests(unittest.TestCase):
 
 class EndpointInstallPlaybookTests(unittest.TestCase):
     def test_endpoint_install_includes_mosquitto_before_endpoint_runtime(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/endpoint_install.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -358,7 +358,7 @@ class EndpointInstallPlaybookTests(unittest.TestCase):
         self.assertEqual(playbook[0]["hosts"], "endpoints")
 
     def test_endpoint_base_install_targets_only_base_endpoint_hosts(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/endpoint_base_install.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -373,7 +373,7 @@ class EndpointInstallPlaybookTests(unittest.TestCase):
 
 class KubernetesBaseInstallPlaybookTests(unittest.TestCase):
     def test_k8s_base_install_includes_mosquitto_for_benchmark_workers(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/k8s_base_install.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -388,7 +388,7 @@ class KubernetesBaseInstallPlaybookTests(unittest.TestCase):
 
 class KubernetesObservabilityRoleTests(unittest.TestCase):
     def test_observability_role_fetches_kube_prometheus_before_apply(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         tasks_path = repo_root / "roles/resource_manager/k8s_observability/tasks/main.yml"
         defaults_path = repo_root / "roles/resource_manager/k8s_observability/defaults/main.yml"
         tasks = yaml.safe_load(tasks_path.read_text(encoding="utf-8"))
@@ -408,7 +408,7 @@ class KubernetesObservabilityExecutionTests(unittest.TestCase):
     """Exercise the role policy without a cluster, sockets or shared Ansible state."""
 
     def _run_policy(self, root, scenario="success", external="192.0.2.2"):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         source = repo_root / "roles/resource_manager/k8s_observability/tasks/main.yml"
         tasks = yaml.safe_load(source.read_text(encoding="utf-8"))[4:]
         trace = root / "calls.jsonl"
@@ -654,7 +654,7 @@ class ActionModule(ActionBase):
 
 class KubernetesPrereqsRoleTests(unittest.TestCase):
     def test_k8s_prereqs_installs_python_client_for_ansible_modules(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/resource_manager/k8s_prereqs/tasks/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
@@ -673,7 +673,7 @@ class KubernetesPrereqsRoleTests(unittest.TestCase):
 
 class KubernetesControlPlaneRoleTests(unittest.TestCase):
     def test_k8s_control_plane_installs_python_client_for_runtime_k8s_tasks(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/resource_manager/k8s_control_plane/tasks/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
@@ -691,7 +691,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         )
 
     def test_k8s_control_plane_waits_for_cri_before_kubeadm_init(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/resource_manager/k8s_control_plane/tasks/main.yml"
         defaults_path = repo_root / "roles/resource_manager/k8s_control_plane/defaults/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
@@ -732,7 +732,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         )
 
     def test_k8s_worker_join_waits_for_cri_before_join(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/resource_manager/k8s_worker_join/tasks/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
         task_names = [task.get("name") for task in tasks]
@@ -762,7 +762,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         self.assertIn("kubeadm reset --force", joins[1]["ansible.builtin.shell"])
 
     def test_k8s_cluster_playbook_serializes_worker_joins(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/k8s_cluster.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -770,7 +770,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         self.assertEqual(worker_play["serial"], 1)
 
     def test_kata_setup_installs_runtime_on_workers_and_runtimeclasses_on_controller(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/kata_setup.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -793,7 +793,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         )
 
     def test_kata_containers_role_starts_legacy_jaeger_all_in_one(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/kata_containers/defaults/main.yml"
         task_path = repo_root / "roles/resource_manager/kata_containers/tasks/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
@@ -835,7 +835,7 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
 
 class KubeEdgeRoleTests(unittest.TestCase):
     def test_kubeedge_prereqs_follow_profile_kubernetes_major_version(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/kubeedge_prereqs/defaults/main.yml"
         tasks_path = repo_root / "roles/resource_manager/kubeedge_prereqs/tasks/main.yml"
         defaults_text = defaults_path.read_text(encoding="utf-8")
@@ -852,7 +852,7 @@ class KubeEdgeRoleTests(unittest.TestCase):
         )
 
     def test_kubeedge_prereqs_configure_containerd_registry_for_edgecore(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         tasks_path = repo_root / "roles/resource_manager/kubeedge_prereqs/tasks/main.yml"
         tasks = yaml.safe_load(tasks_path.read_text(encoding="utf-8"))
 
@@ -873,7 +873,7 @@ class KubeEdgeRoleTests(unittest.TestCase):
         self.assertEqual(containerd_task["when"], "rm_kubeedge_prereqs_registry_ip | length > 0")
 
     def test_kubeedge_cluster_playbook_verifies_edge_readiness(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/kubeedge_cluster.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 
@@ -887,7 +887,7 @@ class KubeEdgeRoleTests(unittest.TestCase):
         self.assertEqual(readiness_task["environment"]["KUBECONFIG"], "/etc/kubernetes/admin.conf")
 
     def test_kubeedge_cloudcore_enables_edge_incluster_config_support(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/kubeedge_cloudcore/defaults/main.yml"
         tasks_path = repo_root / "roles/resource_manager/kubeedge_cloudcore/tasks/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
@@ -942,7 +942,7 @@ class KubeEdgeRoleTests(unittest.TestCase):
         self.assertFalse(any("--kube-api-url" in arg for arg in flannel_api_argv))
 
     def test_kubeedge_edge_join_enables_edge_incluster_config_support(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/kubeedge_edge_join/defaults/main.yml"
         tasks_path = repo_root / "roles/resource_manager/kubeedge_edge_join/tasks/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
@@ -957,7 +957,7 @@ class KubeEdgeRoleTests(unittest.TestCase):
         self.assertIn("Enable metaServer in edgecore config", task_names)
 
     def test_kubeedge_edge_join_incluster_config_regexes_patch_generated_config(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         tasks_path = repo_root / "roles/resource_manager/kubeedge_edge_join/tasks/main.yml"
         tasks = yaml.safe_load(tasks_path.read_text(encoding="utf-8"))
         tasks_by_name = {task.get("name"): task for task in tasks}
@@ -989,7 +989,7 @@ modules:
 
 class BenchmarkLaunchPlaybookTests(unittest.TestCase):
     def _role_entry(self, relative_path):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / relative_path
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
         roles = playbook[0]["roles"]
@@ -997,7 +997,7 @@ class BenchmarkLaunchPlaybookTests(unittest.TestCase):
         return roles[0]
 
     def test_k8s_job_deploy_role_materializes_templates_and_kubectl_apply(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         task_path = repo_root / "roles/application/k8s_job_deploy/tasks/main.yml"
         tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
 
@@ -1075,7 +1075,7 @@ print("job.batch/test created")
             env = dict(os.environ)
             env.pop("ANSIBLE_LOG_PATH", None)
             env.update({"ANSIBLE_CONFIG": str(config), "ANSIBLE_BECOME": "False",
-                        "ANSIBLE_ROLES_PATH": str(Path(__file__).resolve().parents[3]
+                        "ANSIBLE_ROLES_PATH": str(Path(__file__).resolve().parents[2]
                                                   / "roles/application"),
                         "ANSIBLE_LOCAL_TEMP": str(root / "ansible-local"),
                         "ANSIBLE_REMOTE_TMP": str(root / "ansible-remote")})
@@ -1145,7 +1145,7 @@ print("job.batch/test created")
         self.assertEqual(signal_role["vars"]["app_openfaas_deploy_scale_max"], 3)
 
     def test_openfaas_deploy_uses_versioned_stack_and_waits_for_function(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/application/openfaas_deploy/defaults/main.yml"
         tasks_path = repo_root / "roles/application/openfaas_deploy/tasks/main.yml"
         template_path = repo_root / "roles/application/openfaas_deploy/templates/function.yml.j2"
@@ -1170,7 +1170,7 @@ print("job.batch/test created")
         self.assertEqual(wait_task["environment"]["KUBECONFIG"], "{{ app_openfaas_deploy_kubeconfig }}")
 
     def test_openfaas_install_gateway_port_forward_is_endpoint_reachable(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/openfaas_install/defaults/main.yml"
         tasks_path = repo_root / "roles/resource_manager/openfaas_install/tasks/main.yml"
 
@@ -1197,7 +1197,7 @@ print("job.batch/test created")
 
 class K8sMetricsServerRoleTests(unittest.TestCase):
     def test_metrics_role_stages_cluster_resource_collector_from_active_resource_manager(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         defaults_path = repo_root / "roles/resource_manager/k8s_metrics_server/defaults/main.yml"
         tasks_path = repo_root / "roles/resource_manager/k8s_metrics_server/tasks/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
@@ -1225,7 +1225,7 @@ class K8sMetricsServerRoleTests(unittest.TestCase):
         self.assertEqual(cluster_task["ansible.builtin.copy"]["mode"], "0755")
 
     def test_metrics_playbook_stages_os_collector_on_all_cloud_nodes(self):
-        repo_root = Path(__file__).resolve().parents[3]
+        repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/k8s_metrics.yml"
         playbook = yaml.safe_load(playbook_path.read_text(encoding="utf-8"))
 

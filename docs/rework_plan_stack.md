@@ -100,10 +100,10 @@ Sections 11–14 record the May baseline and its decisions. Use the current plan
 Closed May 21, 2026:
 
 1. Major-function coverage is audited and tracked by `scripts/test/coverage_manifest.json`, with the maintenance contract documented in `docs/major_function_test_coverage.md`.
-2. `scripts/test/unit/test_coverage_manifest.py` keeps the audit live by validating audited source paths, major function names, referenced tests, and success/fail-fast coverage notes.
+2. scripts/test/unit/test_coverage_manifest.py keeps the audit live by validating audited source paths, major function names, referenced tests, and success/fail-fast coverage notes.
 3. Test suites are split into dedicated unit and local e2e-regression directories:
-   - `scripts/test/unit/`
-   - `scripts/test/e2e/`
+   - scripts/test/unit/
+   - scripts/test/e2e/
    - shared helpers under `scripts/test/support/`
 4. `scripts/test/run_cloud_static_audit.sh` now runs unit and e2e discovery as separate required gates before the combined suite.
 

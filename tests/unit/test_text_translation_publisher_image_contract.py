@@ -6,7 +6,7 @@ import re
 import unittest
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 PUBLISHER_ROOT = REPOSITORY_ROOT / "application/text_translation/src/publisher"
 PUBLISHER_SOURCE_SHA256 = "d0df9a06314c4494084d069d0517561a22478137057fd89ba380263839ff5857"
 PUBLISHER_CORPUS_SHA256 = "33db49d914c3a468e207e7428264217d99684ee872367393bdc63546615c1db4"

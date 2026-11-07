@@ -40,7 +40,7 @@ Categories are: 1 reproduction/runtime behavior; 2 correctness/safety; 3 regress
 | `scripts/test/verify_network_profiles.py` | Declared network settings are mistaken for measured latency/throughput success. Retain measured-artifact/tolerance validation and its negative regressions. |
 | `scripts/test/check_kata_host_prereqs.py` and registry-cache prerequisite checks | Claimed runtime capability/cache readiness lacks the required host capability or image identity. Retain prerequisite checks, explicitly not reproduction/application certification. |
 
-The audit compile list retains all four release checkers. Its twelve required gates are unchanged; artifact/pre-tag readiness, pytest mirrors, lint baselines, debt scan and suite prerequisites remain informational there. Applicable changed file validation still applies. Matrix command-policy checks have one required owner; source freshness is stricter, not bypassed to make old evidence pass.
+The audit compile list retains all four release checkers. The current audit requires one combined unittest run. Artifact and pre-tag readiness, lint baselines, the debt scan and suite prerequisites remain informational. Historical reports keep their original twelve-gate policy. Applicable changed file validation still applies. Matrix command-policy checks have one required owner; source freshness is stricter, not bypassed to make old evidence pass.
 
 ## Open boundaries
 

@@ -16,7 +16,7 @@ from infrastructure import network
 
 
 def _load_verify_module():
-    module_path = Path(__file__).resolve().parents[1] / "verify_network_profiles.py"
+    module_path = Path(__file__).resolve().parents[2] / "scripts/test/verify_network_profiles.py"
     spec = importlib.util.spec_from_file_location("continuum_verify_network_profiles", module_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

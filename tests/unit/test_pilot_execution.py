@@ -36,7 +36,7 @@ from modules.pilot_execution import (
     run_pilot,
 )
 from input.configuration.resolved_lock import prepare_lock
-from scripts.test.unit import test_owned_plan
+from tests.unit import test_owned_plan
 
 
 @dataclass(frozen=True)
@@ -457,7 +457,7 @@ class PilotExecutionTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "stock Kubernetes package pin"):
             qemu_runtime._select_recipes(self.experiment, invalid)
-        root = Path(__file__).resolve().parents[3]
+        root = Path(__file__).resolve().parents[2]
         tasks = yaml.safe_load(
             (root / "roles/resource_manager/k8s_prereqs/tasks/main.yml").read_bytes()
         )

@@ -286,7 +286,7 @@ Unknown config keys for known stage types fail fast.
 
 ## Shipped Examples and Profiles
 
-These shipped examples and profiles are regression-validated from disk by `scripts/test/e2e/test_example_configs.py`. A listed example is parser/profile coverage; release-certified runtime support is tracked separately in `docs/release_certification_matrix.md`.
+These shipped examples and profiles are regression-validated from disk by `tests/integration/test_example_configs.py`. A listed example is parser/profile coverage; release-certified runtime support is tracked separately in `docs/release_certification_matrix.md`.
 
 Runnable experiment examples:
 

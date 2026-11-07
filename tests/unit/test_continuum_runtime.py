@@ -4888,7 +4888,7 @@ class QemuBaseImageMetadataTests(unittest.TestCase):
     @classmethod
     def _config(cls, base_path):
         return {
-            "base": str(pathlib.Path(__file__).parents[3]),
+            "base": str(pathlib.Path(__file__).parents[2]),
             "home": base_path,
             "mode": "cloud",
             "module": {},
@@ -6523,7 +6523,7 @@ class InfrastructureWorkspacePermissionTests(unittest.TestCase):
 
 
 class MahimahiRoleTests(unittest.TestCase):
-    repo_root = pathlib.Path(__file__).resolve().parents[3]
+    repo_root = pathlib.Path(__file__).resolve().parents[2]
 
     def test_role_defaults_use_runtime_cache(self):
         defaults = (

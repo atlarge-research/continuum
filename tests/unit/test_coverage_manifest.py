@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 MANIFEST_PATH = ROOT / "scripts" / "test" / "coverage_manifest.json"
 
 
@@ -66,7 +66,7 @@ class CoverageManifestTests(unittest.TestCase):
                 continue
             with self.subTest(surface=entry["surface"]):
                 self.assertTrue(
-                    any(path.startswith("scripts/test/unit/") for path in entry["test_paths"]),
+                    any(path.startswith("tests/unit/") for path in entry["test_paths"]),
                     "expected at least one unit test path",
                 )
 

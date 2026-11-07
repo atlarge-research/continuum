@@ -17,11 +17,18 @@ import yaml
 
 try:
     from scripts.test.check_release_matrix import (
+        CURRENT_CLOUD_AUDIT_GATE_POLICY,
+        HISTORICAL_CLOUD_AUDIT_GATES,
         PRETAG_WRAPPER_COMMAND_BY_SUITE,
         REQUIRED_CLOUD_AUDIT_GATES,
     )
 except ModuleNotFoundError:  # pragma: no cover - used when run as a script path
-    from check_release_matrix import PRETAG_WRAPPER_COMMAND_BY_SUITE, REQUIRED_CLOUD_AUDIT_GATES
+    from check_release_matrix import (
+        CURRENT_CLOUD_AUDIT_GATE_POLICY,
+        HISTORICAL_CLOUD_AUDIT_GATES,
+        PRETAG_WRAPPER_COMMAND_BY_SUITE,
+        REQUIRED_CLOUD_AUDIT_GATES,
+    )
 
 
 ROOT = Path(
@@ -1920,6 +1927,23 @@ def _check_test_result_metadata(
     return issues
 
 
+def _audit_gate_policy(text: str) -> tuple[str, ...]:
+    markers = []
+    in_metadata = False
+    for line in text.splitlines():
+        if line == "## Required Gates":
+            break
+        if line.startswith("## "):
+            in_metadata = line == "## Metadata"
+        elif in_metadata and line.startswith("- Gate policy:"):
+            markers.append(line.partition(":")[2].strip())
+    if not markers:
+        return HISTORICAL_CLOUD_AUDIT_GATES
+    if markers != [CURRENT_CLOUD_AUDIT_GATE_POLICY]:
+        raise ValueError("unknown or duplicate cloud audit gate policy")
+    return REQUIRED_CLOUD_AUDIT_GATES
+
+
 def _check_cloud_static_audit(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssue]:
     try:
         text = artifact.path.read_text(encoding="utf-8")
@@ -1936,9 +1960,15 @@ def _check_cloud_static_audit(artifact: EvidenceArtifact) -> list[EvidenceArtifa
     if not required_section:
         return [EvidenceArtifactIssue("cloud-audit-missing-required-gates", str(artifact.path))]
 
+    try:
+        required_gates = _audit_gate_policy(text)
+    except ValueError as exc:
+        return [
+            EvidenceArtifactIssue("cloud-audit-gate-policy-invalid", f"{artifact.path}: {exc}"),
+        ]
     issues = []
     present_gates = {_required_gate_name(line) for line in required_section}
-    for gate in REQUIRED_CLOUD_AUDIT_GATES:
+    for gate in required_gates:
         if gate in present_gates:
             continue
         issues.append(
@@ -2142,7 +2172,11 @@ def _required_gates_pass_text(report_text: str) -> Optional[str]:
     if not required_section:
         return None
     present_gates = {_required_gate_name(line) for line in required_section}
-    if any(gate not in present_gates for gate in REQUIRED_CLOUD_AUDIT_GATES):
+    try:
+        required_gates = _audit_gate_policy(report_text)
+    except ValueError:
+        return None
+    if any(gate not in present_gates for gate in required_gates):
         return None
     if not all(line.endswith(": PASS") for line in required_section):
         return None

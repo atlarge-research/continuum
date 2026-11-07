@@ -14,7 +14,7 @@ import unittest
 from unittest import mock
 
 
-REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
+REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SUBSCRIBER_ROOT = (
     REPOSITORY_ROOT / "application" / "text_translation" / "src" / "subscriber"
 )

@@ -30,7 +30,7 @@ For code-only edits, use focused static checks:
 
 ```bash
 python3 -m py_compile scripts/<name>.py
-env PYTHONPATH=. python3 -m unittest discover scripts/test
+env PYTHONPATH=. python3 -m unittest discover -s tests -t .
 ```
 
 For migration work, run the converter on a small known `.cfg` and inspect the generated YAML diff manually. For plot or reproduction scripts, prefer checking parsers and helper functions with unit tests rather than running full experiments.

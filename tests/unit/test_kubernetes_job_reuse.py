@@ -20,7 +20,7 @@ from infrastructure import machine as machine_module
 from resource_manager.endpoint import endpoint
 
 
-_ROLE = Path(__file__).resolve().parents[3] / "roles/application/k8s_job_deploy"
+_ROLE = Path(__file__).resolve().parents[2] / "roles/application/k8s_job_deploy"
 
 
 class _KubernetesMachine:

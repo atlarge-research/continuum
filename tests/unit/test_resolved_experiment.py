@@ -11,7 +11,7 @@ import yaml
 from input.configuration import descriptor_discovery
 from input.configuration.resolve_experiment import resolve_experiment
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 CASE = ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 
 

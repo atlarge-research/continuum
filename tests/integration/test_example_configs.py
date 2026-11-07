@@ -36,7 +36,7 @@ class ExampleConfigTests(unittest.TestCase):
         self._socket_patcher.stop()
 
     def _repo_root(self):
-        return Path(__file__).resolve().parents[3]
+        return Path(__file__).resolve().parents[2]
 
     def _repo_relative_yaml_paths(self, root, directory):
         return sorted(path.relative_to(root).as_posix() for path in directory.glob("**/*.yaml"))

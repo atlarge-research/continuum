@@ -25,6 +25,7 @@ KNOWN_PATH_PREFIXES = (
     "roles/",
     "scripts/",
     "sysconfig/",
+    "tests/",
 )
 KNOWN_ROOT_PATHS = (
     ".ansible-lint",

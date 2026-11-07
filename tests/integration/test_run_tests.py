@@ -14,7 +14,7 @@ from unittest import mock
 
 
 def _load_run_tests_module():
-    module_path = Path(__file__).resolve().parents[1] / "run_tests.py"
+    module_path = Path(__file__).resolve().parents[2] / "scripts/test/run_tests.py"
     spec = importlib.util.spec_from_file_location("continuum_run_tests", module_path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -170,11 +170,11 @@ def _run_with_process(process, detection=(True, "ok"), **kwargs):
 class RunTestsCliTests(unittest.TestCase):
     def setUp(self):
         self.test_config_path = str(
-            (Path(__file__).resolve().parents[1] / "test_config.json").resolve()
+            (Path(__file__).resolve().parents[2] / "scripts/test/test_config.json").resolve()
         )
 
     def test_retired_cache_cli_flags_are_rejected(self):
-        runner = Path(__file__).resolve().parents[1] / "run_tests.py"
+        runner = Path(__file__).resolve().parents[2] / "scripts/test/run_tests.py"
         for flag in ("--use-cache", "--rebuild-base-images"):
             with self.subTest(flag=flag):
                 result = subprocess.run(
@@ -185,7 +185,7 @@ class RunTestsCliTests(unittest.TestCase):
                 self.assertIn("unrecognized arguments", result.stderr)
 
     def test_retired_cache_config_keys_fail_cleanly_at_root_and_suite(self):
-        runner = Path(__file__).resolve().parents[1] / "run_tests.py"
+        runner = Path(__file__).resolve().parents[2] / "scripts/test/run_tests.py"
         for key in ("base_image_rebuild_frequency", "use_cache", "rebuild_base_images"):
             for location in ("root", "suite"):
                 with self.subTest(key=key, location=location), tempfile.TemporaryDirectory() as tempdir:

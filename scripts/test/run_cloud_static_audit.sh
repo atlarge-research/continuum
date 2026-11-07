@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+shopt -s globstar
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
@@ -102,6 +103,7 @@ compile_files=(
     input/configuration/*.py
     resource_manager/*.py
     infrastructure/*.py
+    modules/**/*.py
     application/runtime_helpers.py
     scripts/test/run_tests.py
     scripts/test/check_docs_paths.py
@@ -112,8 +114,8 @@ compile_files=(
     scripts/test/check_release_pretag.py
     scripts/test/verify_network_profiles.py
     scripts/test/support/*.py
-    scripts/test/unit/*.py
-    scripts/test/e2e/*.py
+    tests/unit/*.py
+    tests/integration/*.py
 )
 
 run_capture compile "compile sweep" required \
@@ -126,12 +128,8 @@ run_capture shell_syntax_host_setup "host setup shell syntax check" required \
     sh -n scripts/test/setup_agent_host.sh
 run_capture diff_check "git diff whitespace check" required \
     git diff --check
-run_capture unit_unittest "unit unittest discovery" required \
-    env PYTHONPATH=. "$PYTHON" -B -m unittest discover scripts/test/unit
-run_capture e2e_unittest "e2e unittest discovery" required \
-    env PYTHONPATH=. "$PYTHON" -B -m unittest discover scripts/test/e2e
 run_capture unittest "combined unittest discovery" required \
-    env PYTHONPATH=. "$PYTHON" -B -m unittest discover scripts/test
+    env PYTHONPATH=. "$PYTHON" -B -m unittest discover -s tests -t .
 run_capture docs "docs path reference check" required \
     "$PYTHON" -B scripts/test/check_docs_paths.py
 run_capture release_claims "public release-claims check" required \
@@ -147,17 +145,10 @@ run_capture release_evidence_artifacts "release evidence artifact audit" optiona
     "$PYTHON" -B scripts/test/check_release_evidence_artifacts.py
 run_capture release_pretag "M1 pre-tag readiness check" optional \
     "$PYTHON" -B scripts/test/check_release_pretag.py
-run_capture unit_pytest "unit pytest suite" optional \
-    env PYTHONPATH=. pytest -q scripts/test/unit
-run_capture e2e_pytest "e2e pytest suite" optional \
-    env PYTHONPATH=. pytest -q scripts/test/e2e
-run_capture pytest "combined pytest suite" optional \
-    env PYTHONPATH=. pytest -q scripts/test
-
 todo_scan() {
     if command -v rg >/dev/null 2>&1; then
         rg -n "TODO|FIXME|TBD|XXX" \
-            docs input application infrastructure resource_manager continuum.py scripts/test \
+            docs input application infrastructure resource_manager continuum.py scripts/test tests \
             -g "!logs/**" \
             -g "!docs/cloud_audit_report_*.md" \
             -g "!scripts/test/run_cloud_static_audit.sh"
@@ -168,7 +159,7 @@ todo_scan() {
         --exclude="cloud_audit_report_*.md" \
         --exclude="run_cloud_static_audit.sh" \
         "TODO|FIXME|TBD|XXX" \
-        docs input application infrastructure resource_manager continuum.py scripts/test
+        docs input application infrastructure resource_manager continuum.py scripts/test tests
 }
 
 run_capture todo "TODO/FIXME debt scan" optional todo_scan
@@ -239,6 +230,9 @@ run_capture prereq_qemu_openfaas_image_parity "QEMU OpenFaaS image parity regist
 
 {
     echo "# Cloud Static Audit Report - $TIMESTAMP"
+    echo
+    echo "## Metadata"
+    echo "- Gate policy: combined-unittest-v1"
     echo
     echo "## Scope"
     echo "Cloud-safe static checks only. This runner does not start Continuum VM/runtime execution."

@@ -40,6 +40,8 @@ POST_EVIDENCE_ALLOWED_PATH_PREFIXES = (
     "scripts/test/run_cloud_static_audit.sh",
     "scripts/test/e2e/test_",
     "scripts/test/unit/test_check_release_",
+    "tests/integration/test_",
+    "tests/unit/test_check_release_",
 )
 STALE_HOST_HELPER_FINDING_RE = re.compile(
     r"\b("
@@ -173,7 +175,7 @@ def _changed_paths_between_commits(
 ) -> list[str] | None:
     """Return paths changed between the VM-evidence source and current HEAD."""
     result = subprocess.run(
-        ["git", "-C", str(root), "diff", "--name-only", base_commit, current_commit],
+        ["git", "-C", str(root), "diff", "--name-only", "--no-renames", base_commit, current_commit],
         capture_output=True,
         check=False,
         text=True,

@@ -12,7 +12,7 @@ from scripts.test import check_release_matrix
 
 class CloudStaticAuditScriptTests(unittest.TestCase):
     def setUp(self):
-        self.repo_root = Path(__file__).resolve().parents[3]
+        self.repo_root = Path(__file__).resolve().parents[2]
         self.audit_script = self.repo_root / "scripts/test/run_cloud_static_audit.sh"
 
     def test_release_readiness_checks_are_informational(self):
@@ -77,6 +77,17 @@ class CloudStaticAuditScriptTests(unittest.TestCase):
         )
 
         self.assertEqual(gate_titles, check_release_matrix.REQUIRED_CLOUD_AUDIT_GATES)
+
+    def test_audit_runs_combined_unittest_once_under_current_policy(self):
+        script_text = self.audit_script.read_text(encoding="utf-8")
+        self.assertEqual(
+            re.findall(r"-m unittest discover ([^\n]+)", script_text),
+            ["-s tests -t ."],
+        )
+        self.assertIn(
+            'echo "- Gate policy: %s"' % check_release_matrix.CURRENT_CLOUD_AUDIT_GATE_POLICY,
+            script_text,
+        )
 
     def test_all_parity_suites_have_cloud_safe_prereq_checks(self):
         script_text = self.audit_script.read_text(encoding="utf-8")

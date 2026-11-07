@@ -381,7 +381,7 @@ class QemuRuntimeTests(unittest.TestCase):
 
     def test_canonical_base_metadata_hashes_the_same_recipe_passed_to_installer(self):
         """Cache receipt and exact slot callback consume the same reviewed recipe."""
-        root = Path(__file__).resolve().parents[3]
+        root = Path(__file__).resolve().parents[2]
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         playbooks = ("playbooks/resource_manager/k8s_base_install.yml",)
         recipe = runtime.qemu.BaseRecipe(playbooks, {"continuum_kubeversion": "1.27.0"})

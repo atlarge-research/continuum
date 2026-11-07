@@ -9,7 +9,7 @@ Active experiments and profiles are tracked under `configs/experiments/` and `co
 ```bash
 python3 scripts/test/run_tests.py --list-suites
 python3 scripts/test/run_tests.py --check-prereqs --suite smoke
-env PYTHONPATH=. python3 -m unittest discover scripts/test
+env PYTHONPATH=. python3 -m unittest discover -s tests -t .
 scripts/test/run_cloud_static_audit.sh
 ```
 

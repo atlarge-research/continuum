@@ -21,7 +21,7 @@ from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
 
 
-_ROOT = Path(__file__).resolve().parents[3]
+_ROOT = Path(__file__).resolve().parents[2]
 _CASE = _ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 
 

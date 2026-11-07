@@ -31,7 +31,7 @@ from modules.software.kubernetes.runtime_assets import (
 )
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
-from scripts.test.unit import test_owned_plan
+from tests.unit import test_owned_plan
 
 
 class ScopedSoftwareTests(unittest.TestCase):
@@ -343,7 +343,7 @@ class ScopedAnsibleCommandTests(unittest.TestCase):
     def test_scoped_argv_limits_hosts_and_filters_inherited_ansible_environment(self):
         runner = object.__new__(AnsibleRunner)
         runner.ansible_playbook_bin = "ansible-playbook"
-        runner.repo_root = str(Path(__file__).resolve().parents[3])
+        runner.repo_root = str(Path(__file__).resolve().parents[2])
         runner.config = {}
         runner.default_env = {"ANSIBLE_CONFIG": str(Path(runner.repo_root) / "ansible.cfg")}
         runner._executor = Mock()
@@ -420,7 +420,7 @@ class ScopedReadinessTests(unittest.TestCase):
 
 class ScopedJoinRoleTests(unittest.TestCase):
     def test_join_secrets_use_private_paths_and_only_an_explicit_local_delegate(self):
-        root = Path(__file__).resolve().parents[3] / "roles/resource_manager"
+        root = Path(__file__).resolve().parents[2] / "roles/resource_manager"
         controller, worker = [
             next(task for task in yaml.safe_load((root / role / "tasks/main.yml").read_bytes())
                  if task.get("no_log") is True)

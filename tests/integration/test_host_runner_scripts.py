@@ -16,7 +16,7 @@ from pathlib import Path
 
 class HostRunnerScriptTests(unittest.TestCase):
     def setUp(self):
-        self.repo_root = Path(__file__).resolve().parents[3]
+        self.repo_root = Path(__file__).resolve().parents[2]
         self.setup_script = self.repo_root / "scripts/test/setup_agent_host.sh"
         self.run_smoke_script = self.repo_root / "scripts/test/run_smoke_host.sh"
 
@@ -1101,7 +1101,7 @@ class RetainedResultTailTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.repo = Path(__file__).resolve().parents[3]
+        self.repo = Path(__file__).resolve().parents[2]
         self.base = self.root / "retained"
         self.scenario = "benchmark_k8s_resume"
         self.results = self.base / self.scenario / ".continuum/test_results"

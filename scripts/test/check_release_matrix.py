@@ -39,7 +39,8 @@ ALLOWED_STATUS_LABELS = {
     "deprecated-proposed",
 }
 EVIDENCE_REQUIRED_STATUS_LABELS = {"core-ready", "certified"}
-REQUIRED_CLOUD_AUDIT_GATES = (
+CURRENT_CLOUD_AUDIT_GATE_POLICY = "combined-unittest-v1"
+HISTORICAL_CLOUD_AUDIT_GATES = (
     "compile sweep",
     "cloud audit shell syntax check",
     "smoke wrapper shell syntax check",
@@ -52,6 +53,10 @@ REQUIRED_CLOUD_AUDIT_GATES = (
     "public release-claims check",
     "release certification matrix check",
     "configured suite catalog",
+)
+REQUIRED_CLOUD_AUDIT_GATES = tuple(
+    gate for gate in HISTORICAL_CLOUD_AUDIT_GATES
+    if gate not in ("unit unittest discovery", "e2e unittest discovery")
 )
 REQUIRED_M1_PRE_TAG_COMMANDS = (
     "scripts/test/run_cloud_static_audit.sh",

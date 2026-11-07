@@ -46,15 +46,21 @@ class CheckDocsPathsTests(unittest.TestCase):
     def test_existing_test_layout_paths_are_allowed(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
-            (root / "scripts" / "test" / "unit").mkdir(parents=True)
-            (root / "scripts" / "test" / "e2e").mkdir(parents=True)
+            (root / "tests" / "unit").mkdir(parents=True)
+            (root / "tests" / "integration").mkdir(parents=True)
             self._write_doc(
                 root,
                 "guide.md",
-                "Test layout: `scripts/test/unit/` and `scripts/test/e2e/`.",
+                "Test layout has `tests/unit/` and `tests/integration/`.",
             )
 
             self.assertEqual(check_docs_paths.find_missing_references(root), [])
+
+            self._write_doc(root, "missing.md", "Missing `tests/unit/test_absent.py`.")
+            self.assertEqual(
+                check_docs_paths.find_missing_references(root),
+                [check_docs_paths.MissingReference("docs/missing.md", "tests/unit/test_absent.py")],
+            )
 
     def test_fenced_code_blocks_are_not_scanned(self):
         with tempfile.TemporaryDirectory() as tempdir:

@@ -19,10 +19,10 @@ from input.configuration.resolved_lock import (
     write_lock,
 )
 from resource_manager.owned_plan import plan_snapshot
-from scripts.test.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.test_owned_plan import pilot_pin_fixture
 
 
-ROOT = Path(__file__).resolve().parents[3]
+ROOT = Path(__file__).resolve().parents[2]
 CASE = ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 
 

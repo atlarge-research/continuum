@@ -4,7 +4,7 @@
 
 This is the tracked Phase-F audit for major runtime, parser, planner, infrastructure, application, and e2e-runner functions.
 
-The executable source of truth is `scripts/test/coverage_manifest.json`. The broad cloud-safe gate is `scripts/test/run_cloud_static_audit.sh`, and the manifest-specific guard is `scripts/test/unit/test_coverage_manifest.py`. That unit test validates that:
+The executable source of truth is `scripts/test/coverage_manifest.json`. The broad cloud-safe gate is `scripts/test/run_cloud_static_audit.sh`, and the manifest-specific guard is `tests/unit/test_coverage_manifest.py`. That unit test validates that:
 
 1. every audited source file exists,
 2. every listed major function still exists in that source file,
@@ -22,8 +22,8 @@ The audit covers these active major surfaces:
 
 The test layout is now explicit:
 
-1. `scripts/test/unit/` contains unit and local regression tests.
-2. `scripts/test/e2e/` contains local e2e-runner and operational-evidence regression tests.
+1. `tests/unit/` contains unit and local regression tests.
+2. `tests/integration/` contains local e2e-runner and operational-evidence regression tests.
 3. `scripts/test/support/` contains shared helper modules that should not be discovered as tests.
 
 ## Maintenance Rule

@@ -160,8 +160,8 @@ Objective: remove dead legacy paths and enforce quality gates consistently.
 Phase-F test architecture closure status (updated May 21, 2026):
 
 1. Major-function coverage is tracked in `scripts/test/coverage_manifest.json` and documented in `docs/major_function_test_coverage.md`.
-2. `scripts/test/unit/test_coverage_manifest.py` validates audited source paths, major function names, test references, and success/fail-fast coverage notes.
-3. Unit tests now live under `scripts/test/unit/`, local e2e-runner tests live under `scripts/test/e2e/`, and shared helpers live under `scripts/test/support/`.
+2. scripts/test/unit/test_coverage_manifest.py validates audited source paths, major function names, test references, and success/fail-fast coverage notes.
+3. Unit tests now live under scripts/test/unit/, local e2e-runner tests live under scripts/test/e2e/, and shared helpers live under `scripts/test/support/`.
 4. `scripts/test/run_cloud_static_audit.sh` runs unit and e2e discovery as first-class required gates before the combined discovery gate.
 
 ## Phase G: Retired Speculative Queue

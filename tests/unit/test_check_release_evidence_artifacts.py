@@ -240,7 +240,7 @@ class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
 
     def _required_gates_text(self, failing_gate=None):
         lines = ["## Required Gates\n"]
-        for gate in check_release_evidence_artifacts.REQUIRED_CLOUD_AUDIT_GATES:
+        for gate in check_release_evidence_artifacts.HISTORICAL_CLOUD_AUDIT_GATES:
             status = "FAIL (1)" if gate == failing_gate else "PASS"
             lines.append("- %s: %s\n" % (gate, status))
         lines.append("\n")
@@ -3529,6 +3529,42 @@ class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
                 ],
             )
 
+    def test_cloud_static_audit_gate_policy_keeps_historical_requirements(self):
+        historical = self._required_gates_text()
+        retired = ("unit unittest discovery", "e2e unittest discovery")
+        current = historical
+        for gate in retired:
+            row = "- %s: PASS\n" % gate
+            self.assertIn(row, historical)
+            without_gate = historical.replace(row, "")
+            self.assertIsNone(
+                check_release_evidence_artifacts._required_gates_pass_text(without_gate)
+            )
+            current = current.replace(row, "")
+
+        marker = "- Gate policy: combined-unittest-v1\n"
+        metadata = "## Metadata\n" + marker + "\n"
+        self.assertEqual(
+            check_release_evidence_artifacts._required_gates_pass_text(metadata + current),
+            "PASS",
+        )
+        self.assertIsNone(
+            check_release_evidence_artifacts._required_gates_pass_text(
+                current + "\n## Output Excerpts\n```\n" + marker + "```\n"
+            )
+        )
+        for invalid in (metadata + marker, metadata.replace("v1", "v9")):
+            with self.subTest(metadata=invalid), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir)
+                artifact = root / "audit.md"
+                artifact.write_text(invalid + current + self._release_readiness_text())
+                self.assertEqual(
+                    check_release_evidence_artifacts.check_cloud_static_audit_report(
+                        artifact, "audit.md", artifact,
+                    )[0].kind,
+                    "cloud-audit-gate-policy-invalid",
+                )
+
     def test_cloud_static_audit_summary_counts_match_evidence_doc(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
@@ -3889,7 +3925,7 @@ class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
                 "## Required Gates\n",
                 *(
                     "- %s: PASS\n" % (gate,)
-                    for gate in check_release_evidence_artifacts.REQUIRED_CLOUD_AUDIT_GATES
+                    for gate in check_release_evidence_artifacts.HISTORICAL_CLOUD_AUDIT_GATES
                     if gate != omitted_gate
                 ),
                 "\n",
