@@ -293,7 +293,7 @@ class PilotExecutionTests(unittest.TestCase):
                     continue
                 stack.enter_context(patch(prefix + name, effect))
             return pilot_execution.run_retained_leg(
-                "fixture.yaml", self.path, repo_root=self.root, attest_sshd=attest,
+                "fixture.yaml", self.path, repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest,
             )
 
     def test_retained_producer_has_only_infrastructure_and_no_synthetic_benchmark(self):
@@ -1104,19 +1104,11 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertNotIn(key, recipes["endpoint-runtime"].variables)
         launch = qemu_runtime.plan(
             self.experiment, (HostCapacity("local", tuple(range(16))),),
-            repo_root=self.root, username="runner", base_recipes=recipes,
+            repo_root=root, username="runner", base_recipes=recipes,
         )
         slots = launch.config["qemu_base_recipes"]
         cloud = next(recipe for name, recipe in slots.items() if name.startswith("base_cloud_"))
         self.assertEqual(cloud.variables[key], "1.27.0-2.1")
-        endpoint = recipes["endpoint-runtime"]
-        invalid = dict(recipes, **{
-            "endpoint-runtime": replace(endpoint, variables={
-                **endpoint.variables, key: "1.27.0-2.1",
-            }),
-        })
-        with self.assertRaisesRegex(ValueError, "stock Kubernetes package pin"):
-            qemu_runtime._select_recipes(self.experiment, invalid)
         root = Path(__file__).resolve().parents[2]
         tasks = yaml.safe_load(
             (root / "roles/resource_manager/k8s_prereqs/tasks/main.yml").read_bytes()

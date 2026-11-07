@@ -6,6 +6,9 @@ import os
 from copy import deepcopy
 
 from . import module_registry, selector_resolution
+from .descriptor_discovery import ModuleKind
+from .resolved_experiment import ModuleSelection
+from .runtime_receipt import canonical_json
 
 _ALLOWED_RUN_TARGETS = ("infrastructure", "software", "application")
 _ALLOWED_REGISTRY_REFRESH_MODES = ("missing", "all")
@@ -665,6 +668,22 @@ def planner_runtime_handoff(config):
 
 def orchestrator_module_index(config):
     modules = software_modules(config)
+    if "canonical_orchestrator" in config:
+        selected = config["canonical_orchestrator"]
+        if selected is None:
+            expected = {"id": "none", "type": "none", "config": {}}
+        elif (
+            isinstance(selected, ModuleSelection)
+            and selected.descriptor.kind == ModuleKind.SOFTWARE
+            and selected.descriptor.software_role == "orchestrator"
+        ):
+            expected = {"id": selected.id, "type": selected.descriptor.name,
+                        "config": dict(selected.config)}
+        else:
+            raise ValueError("Invalid canonical orchestrator selection")
+        if canonical_json(modules) != canonical_json([expected]):
+            raise ValueError("Projected software differs from the canonical orchestrator selection")
+        return 0
     orchestrator_indices = [
         index
         for index, module in enumerate(modules)

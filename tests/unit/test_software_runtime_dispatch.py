@@ -38,6 +38,14 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         """Load every selected software owner with pure preflight."""
         return load_software_runtimes(self.experiment, self.plan, repo_root=ROOT)
 
+    def test_stock_package_version_is_admitted_by_its_module_preflight(self):
+        selected = self.experiment.software[0]
+        self.assertEqual(selected.descriptor.name, "kubernetes")
+        invalid = replace(selected, config=freeze({**selected.config, "kube_version": "v1.29.0"}))
+        experiment = replace(self.experiment, software=(invalid, *self.experiment.software[1:]))
+        with self.assertRaisesRegex(ValueError, "qualified v1.27.0"):
+            load_software_runtimes(experiment, self.plan, repo_root=ROOT)
+
     def test_module_evidence_is_private_isolated_and_survives_scratch_cleanup(self):
         runtimes = dict(self.bindings())
         contexts = []
@@ -127,6 +135,10 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
                           "playbooks/infrastructure/common_base_install.yml"))
         self.assertEqual(dict(recipes["k8s-main"].variables), {
             "registry_ip": self.fixture.authority, "continuum_k8s_package_version": "1.27.0-2.1",
+            "continuum_install_binary_override": False,
+            "continuum_kubeversion": "1.27.0", "continuum_kubeversion_major": "v1.27",
+            "continuum_kubeversionstrp": "v1270",
+            "kubeversion": "1.27.0", "kubeversion_major": "v1.27", "kubeversionstrp": "v1270",
         })
         self.assertEqual(recipes["endpoint-runtime"].playbooks,
                          ("playbooks/resource_manager/endpoint_base_install.yml",

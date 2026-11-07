@@ -478,7 +478,7 @@ def create_inventory_vm(config, machines, *, placement_backed=False):
     """
     logging.info("Generate Ansible inventory file for VMs")
     infra_only = config_access.infra_only(config)
-    kube_version = str(
+    kube_version = None if "canonical_orchestrator" in config else str(
         config_access.orchestrator_overrides(config, ["kube_version"]).get(
             "kube_version",
             "v1.27.0",
@@ -534,15 +534,15 @@ def create_inventory_vm(config, machines, *, placement_backed=False):
             f.write("\n[cloudcontroller]\n")
             f.write(
                 "%s ansible_connection=ssh ansible_host=%s ansible_user=%s \
-username=%s cloud_mode=%i kubeversion=%s kubeversion_major=%s\n"
+username=%s cloud_mode=%i%s\n"
                 % (
                     machines[0].cloud_controller_names[0],
                     machines[0].cloud_controller_ips[0],
                     orchestration_schema.guest_login_name(machines[0].cloud_controller_names[0]),
                     orchestration_schema.guest_login_name(machines[0].cloud_controller_names[0]),
                     config["mode"] == "cloud",
-                    kube_version[1:],
-                    kube_version[:-2],
+                    (" kubeversion=%s kubeversion_major=%s" %
+                     (kube_version[1:], kube_version[:-2])) if kube_version is not None else "",
                 )
             )
 
@@ -605,7 +605,9 @@ ansible_user=%s username=%s\n"
             f.write("\n[base_cloud]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):
-                    if infra_only:
+                    if "canonical_orchestrator" in config:
+                        include = orchestration_schema.tier_from_base_name(name) == "cloud"
+                    elif infra_only:
                         include = machine.cloud_controller + machine.clouds > 0
                     else:
                         include = "cloud" in name
@@ -613,15 +615,15 @@ ansible_user=%s username=%s\n"
                         guest_user = orchestration_schema.guest_login_name(name)
                         f.write(
                             "%s ansible_connection=ssh ansible_host=%s \
-ansible_user=%s username=%s kubeversion=%s kubeversionstrp=%s kubeversion_major=%s\n"
+ansible_user=%s username=%s%s\n"
                             % (
                                 name,
                                 ip,
                                 guest_user,
                                 guest_user,
-                                kube_version[1:],
-                                kube_version.replace(".", ""),
-                                kube_version[:-2],
+                                (" kubeversion=%s kubeversionstrp=%s kubeversion_major=%s" %
+                                 (kube_version[1:], kube_version.replace(".", ""),
+                                  kube_version[:-2])) if kube_version is not None else "",
                             )
                         )
 
@@ -629,7 +631,9 @@ ansible_user=%s username=%s kubeversion=%s kubeversionstrp=%s kubeversion_major=
             f.write("\n[base_edge]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):
-                    if infra_only:
+                    if "canonical_orchestrator" in config:
+                        include = orchestration_schema.tier_from_base_name(name) == "edge"
+                    elif infra_only:
                         include = machine.edges > 0
                     else:
                         # The resource manager "kubeedge" has "edge" in the name,
@@ -655,7 +659,8 @@ ansible_user=%s username=%s\n"
             f.write("\n[base_endpoint]\n")
             for machine in machines:
                 for name, ip in zip(machine.base_names, machine.base_ips):
-                    if "endpoint" in name:
+                    if (orchestration_schema.tier_from_base_name(name) == "endpoint"
+                        if "canonical_orchestrator" in config else "endpoint" in name):
                         guest_user = orchestration_schema.guest_login_name(name)
                         f.write(
                             "%s ansible_connection=ssh ansible_host=%s \
@@ -722,14 +727,12 @@ def generate_group_vars(config, machines, inventory_dir):
     """
     continuum_home = os.path.join(config["infrastructure"]["base_path"], ".continuum")
     repo_root = config.get("base", "")
-    kube_version = str(
+    kube_version = None if "canonical_orchestrator" in config else str(
         config_access.orchestrator_overrides(config, ["kube_version"]).get(
             "kube_version",
             "v1.27.0",
         )
     )
-    kube_stripped = kube_version[1:] if kube_version.startswith("v") else kube_version
-    kube_major = kube_version[:-2] if len(kube_version) > 2 else kube_version
 
     all_vars = {
         "ansible_python_interpreter": "/usr/bin/python3",
@@ -739,12 +742,15 @@ def generate_group_vars(config, machines, inventory_dir):
         "continuum_home": continuum_home,
         "continuum_repo_root": repo_root,
         "continuum_resource_manager_type": config_access.orchestrator_name(config),
-        "continuum_kubeversion": kube_stripped,
-        "continuum_kubeversion_major": kube_major,
-        "continuum_kubeversionstrp": kube_version.replace(".", ""),
         "continuum_mode": config["mode"],
         "continuum_username": config["username"],
     }
+    if kube_version is not None:
+        all_vars.update({
+            "continuum_kubeversion": kube_version[1:] if kube_version.startswith("v") else kube_version,
+            "continuum_kubeversion_major": kube_version[:-2] if len(kube_version) > 2 else kube_version,
+            "continuum_kubeversionstrp": kube_version.replace(".", ""),
+        })
     if config.get("ssh_pinned_host_keys"):
         del all_vars["ansible_ssh_common_args"]
         all_vars["ansible_host_key_checking"] = True

@@ -3,9 +3,69 @@
 import unittest
 
 from input.configuration import config_access
+from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
+from input.configuration.resolved_experiment import ModuleSelection, Selector, freeze
 
 
 class ConfigAccessTests(unittest.TestCase):
+    def test_canonical_orchestrator_preserves_unknown_name_and_own_options(self):
+        selection = ModuleSelection(
+            "edge-owner", ModuleDescriptor(ModuleKind.SOFTWARE, "edge_stack",
+                                           software_role="orchestrator"),
+            Selector("cloud", ()), (1,), freeze({"release_channel": "qualified"}), freeze({}),
+        )
+        config = {"canonical_orchestrator": selection, "domains": {"software": {"modules": [{
+            "id": selection.id, "type": selection.descriptor.name,
+            "config": {"release_channel": "qualified"},
+        }]}}}
+        self.assertEqual(config_access.orchestrator_name(config), "edge_stack")
+        self.assertEqual(config_access.orchestrator_value(config, "release_channel"), "qualified")
+        self.assertEqual(config_access.orchestrator_overrides(config, ["kube_version"]), {})
+        del config["canonical_orchestrator"]
+        with self.assertRaisesRegex(ValueError, "Missing required orchestrator"):
+            config_access.orchestrator_name(config)
+
+    def test_canonical_marker_mismatch_never_falls_back_to_legacy_brand(self):
+        for marker in (False, {}, "kubernetes"):
+            config = {"canonical_orchestrator": marker, "domains": {"software": {"modules": [{
+                "id": "k8s", "type": "kubernetes", "config": {},
+            }]}}}
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "canonical"):
+                config_access.orchestrator_name(config)
+
+    def test_canonical_projection_checks_full_options_and_none_identity(self):
+        selected = ModuleSelection(
+            "owner", ModuleDescriptor(ModuleKind.SOFTWARE, "edge_stack",
+                                      software_role="orchestrator"),
+            Selector("scope", ()), (1,), freeze({"release_channel": "qualified"}), freeze({}),
+        )
+        expected = {"id": selected.id, "type": selected.descriptor.name,
+                    "config": dict(selected.config)}
+        for field, value in (("id", "other"), ("type", "kubernetes"), ("config", {})):
+            config = {"canonical_orchestrator": selected, "domains": {"software": {
+                "modules": [{**expected, field: value}],
+            }}}
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Projected"):
+                config_access.orchestrator_name(config)
+        config = {"canonical_orchestrator": None, "domains": {"software": {
+            "modules": [{"id": "none", "type": "none", "config": {}}],
+        }}}
+        self.assertEqual(config_access.orchestrator_name(config), "none")
+        config["domains"]["software"]["modules"][0]["config"] = {"kube_version": "v1.27.0"}
+        with self.assertRaisesRegex(ValueError, "Projected"):
+            config_access.orchestrator_name(config)
+
+        selected = ModuleSelection(
+            selected.id, selected.descriptor, selected.selector, selected.assigned_vm_ids,
+            freeze({"option": True}), selected.tags,
+        )
+        config = {"canonical_orchestrator": selected, "domains": {"software": {
+            "modules": [{"id": selected.id, "type": selected.descriptor.name,
+                         "config": {"option": 1}}],
+        }}}
+        with self.assertRaisesRegex(ValueError, "Projected"):
+            config_access.orchestrator_name(config)
+
     def _normalized_resources(self):
         return {
             "infrastructure": {

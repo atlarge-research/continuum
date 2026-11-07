@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
@@ -17,9 +18,10 @@ from xml.etree import ElementTree
 import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_experiment import (
     Infrastructure, ModuleSelection, Network, ProviderSelection, ResolvedExperiment,
-    Resource, Run, Selector, VmSpec, freeze,
+    Resource, Run, Selector, SourceIdentity, VmSpec, freeze,
 )
 from input.configuration.resolved_lock import prepare_lock, write_lock
 from modules.benchmarks.image_classification.descriptor import DESCRIPTOR as BENCHMARK
@@ -61,6 +63,398 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_template_dependencies_fail_before_hosts_and_cache_fingerprinting(self):
+        """Selected template bytes cannot read additional unaccounted controller sources."""
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            task = root / "roles/resource_manager/edge_base/tasks/main.yml"
+            source = task.parent.parent / "templates/main.j2"
+            source.parent.mkdir()
+            task.write_text("- ansible.builtin.template: {src: main.j2, dest: /tmp/config}\n")
+            source.write_text("release={{ release_channel | default('qualified') }}\n")
+            launch = runtime.plan(
+                experiment,
+                (HostCapacity("local", (1, 2, 3, 4, 5)),),
+                repo_root=root,
+                username="operator",
+                base_recipes=recipes,
+            )
+
+            def metadata():
+                return runtime.qemu._expected_base_image_metadata(
+                    launch.config,
+                    (launch.owner,),
+                    launch.owner.base_names[0],
+                    timezone="Etc/UTC",
+                )
+
+            before = metadata()
+            self.assertIn(
+                "roles/resource_manager/edge_base/templates/main.j2",
+                {row["path"] for row in before["base_install_fingerprints"]},
+            )
+            source.write_text("changed={{ release_channel }}\n")
+            self.assertNotEqual(
+                before["base_install_fingerprints"], metadata()["base_install_fingerprints"]
+            )
+            dependencies = (
+                "{{ lookup('file', '/outside-unfingerprinted') }}",
+                "{{ query('file', '/outside-unfingerprinted') }}",
+                "{{ q('file', '/outside-unfingerprinted') }}",
+                "{% include 'other.j2' %}",
+                "{% import 'other.j2' as other %}",
+                "{% from 'other.j2' import thing %}",
+                "{% extends 'other.j2' %}",
+                "{%-\n include 'other.j2' -%}",
+                "{%+ import 'other.j2' as other +%}",
+                "#jinja2: block_start_string:'<%', block_end_string:'%>'\n<% include 'other' %>",
+            )
+            with patch.object(runtime, "admit_hosts") as admit:
+                for content in dependencies:
+                    source.write_text(content)
+                    with self.subTest(content=content):
+                        with self.assertRaisesRegex(ValueError, "template|lookup"):
+                            runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                        with self.assertRaisesRegex(ValueError, "template|lookup"):
+                            metadata()
+            admit.assert_not_called()
+
+    def test_template_syntax_and_source_argument_overrides_are_not_unaccounted_inputs(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            task = root / "roles/resource_manager/edge_base/tasks/main.yml"
+            source = task.parent.parent / "templates/main.j2"
+            source.parent.mkdir()
+            source.write_text("<% include 'outside' %>\n{{ release_channel }}\n")
+            for extra in (
+                "    block_start_string: '<%'\n    block_end_string: '%>'\n",
+                "    variable_start_string: '[['\n    variable_end_string: ']]'\n",
+                "  args: {block_start_string: '<%', block_end_string: '%>'}\n",
+                "  args: {src: other.j2}\n",
+                "    remote_src: true\n",
+            ):
+                task.write_text(
+                    "- ansible.builtin.template:\n    src: main.j2\n" "    dest: /tmp/config\n" + extra
+                )
+                with self.subTest(extra=extra), patch.object(runtime, "admit_hosts") as admit:
+                    with self.assertRaisesRegex(ValueError, "template|arguments"):
+                        runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                    admit.assert_not_called()
+            artifact = root / "admitted-copy-input"
+            artifact.write_text("{{ lookup('file', '/outside-unfingerprinted') }}\n")
+            for role_name, variable in (
+                ("containerd_setup", "rm_containerd_setup_config_src"),
+                ("k8s_binary_override", "rm_k8s_binary_override_tarball_path"),
+            ):
+                role = root / "roles/resource_manager" / role_name
+                (role / "tasks").mkdir(parents=True)
+                (role / "defaults").mkdir()
+                (role / "defaults/main.yml").write_text("{}\n")
+                play = root / "playbooks/edge_play.yml"
+                play.write_text(f"- hosts: base_cloud:base_edge\n  roles: [{role_name}]\n")
+                recipe = recipes["new-owner"]
+                admitted = {
+                    "new-owner": runtime.qemu.BaseRecipe(
+                        recipe.playbooks,
+                        {**recipe.variables, variable: str(artifact)},
+                    )
+                }
+                selected_task = role / "tasks/main.yml"
+                for action in ("copy", "template"):
+                    selected_task.write_text(
+                        f"- ansible.builtin.{action}:\n"
+                        f"    src: '{{{{ {variable} }}}}'\n"
+                        "    dest: /tmp/config\n"
+                    )
+                    with self.subTest(role=role_name, action=action):
+                        if action == "copy":
+                            runtime.validate_request(experiment, repo_root=root, base_recipes=admitted)
+                        else:
+                            with self.assertRaisesRegex(ValueError, "literal|template"):
+                                runtime.validate_request(
+                                    experiment, repo_root=root, base_recipes=admitted
+                                )
+                            with patch.object(runtime, "admit_hosts") as admit:
+                                with self.assertRaisesRegex(ValueError, "literal|template"):
+                                    runtime.prepare(experiment, repo_root=root, base_recipes=admitted)
+                                admit.assert_not_called()
+
+    def test_unaccounted_action_implementations_fail_pure_source_admission(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            task = root / "roles/resource_manager/edge_base/tasks/main.yml"
+            for name in (
+                "example_untracked_action",
+                "example.untracked_collection.action",
+                "ansible.legacy.example_untracked_action",
+                "ansible.posix.untracked",
+                "community.general.untracked",
+                "ansible.builtin.apt_repo",
+                "ansible.builtin.example_untracked_action",
+            ):
+                task.write_text(f"- {name}: {{value: fixture}}\n")
+                with self.subTest(name=name), patch.object(runtime, "admit_hosts") as admit:
+                    with self.assertRaisesRegex(ValueError, "action"):
+                        runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                    admit.assert_not_called()
+            for name in (
+                "debug",
+                "ansible.builtin.debug",
+                "ansible.builtin.package",
+                "ansible.posix.sysctl",
+                "community.general.modprobe",
+                "community.general.alternatives",
+            ):
+                task.write_text(f"- {name}: {{value: fixture}}\n")
+                runtime.validate_request(experiment, repo_root=root, base_recipes=recipes)
+
+    def test_local_plugin_search_paths_cannot_shadow_bound_base_actions(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            launch = runtime.plan(
+                experiment,
+                (HostCapacity("local", (1, 2, 3, 4, 5)),),
+                repo_root=root,
+                username="operator",
+                base_recipes=recipes,
+            )
+            parents = (root, root / "playbooks", root / "roles/resource_manager/edge_base")
+            for parent in parents:
+                for name in (
+                    "library",
+                    "action_plugins",
+                    "lookup_plugins",
+                    "filter_plugins",
+                    "module_utils",
+                    "test_plugins",
+                    "collections/ansible_collections",
+                ):
+                    directory = parent / name
+                    directory.mkdir(parents=True)
+                    (directory / "untracked.py").write_text("raise AssertionError('never load')\n")
+                    try:
+                        with self.subTest(parent=parent, name=name), patch.object(
+                            runtime, "admit_hosts"
+                        ) as admit:
+                            with self.assertRaisesRegex(ValueError, "plugin|collection"):
+                                runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                            with self.assertRaisesRegex(ValueError, "plugin|collection"):
+                                runtime.qemu._expected_base_image_metadata(
+                                    launch.config,
+                                    (launch.owner,),
+                                    launch.owner.base_names[0],
+                                    timezone="Etc/UTC",
+                                )
+                            admit.assert_not_called()
+                    finally:
+                        shutil.rmtree(directory)
+            link = root / "action_plugins"
+            link.symlink_to(root / "absent-plugin-directory", target_is_directory=True)
+            with patch.object(runtime, "admit_hosts") as admit:
+                with self.assertRaisesRegex(ValueError, "plugin"):
+                    runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                admit.assert_not_called()
+
+    def test_collection_directives_cannot_redirect_supported_short_actions(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            task = root / "roles/resource_manager/edge_base/tasks/main.yml"
+            play = root / "playbooks/edge_play.yml"
+            original_play = play.read_text()
+            cases = (
+                (task, "- debug: {msg: fixture}\n  collections: [example.untracked]\n"),
+                (task, "- block:\n    - debug: {msg: fixture}\n  collections: [example.untracked]\n"),
+                (
+                    play,
+                    "- hosts: base_cloud:base_edge\n  collections: [example.untracked]\n"
+                    "  roles: [edge_base]\n",
+                ),
+                (
+                    play,
+                    "- hosts: base_cloud:base_edge\n  roles:\n    - role: edge_base\n"
+                    "      collections: [example.untracked]\n",
+                ),
+                (
+                    root / "roles/resource_manager/edge_base/meta/main.yml",
+                    "dependencies: [edge_dependency]\ncollections: [example.untracked]\n",
+                ),
+            )
+            for path, content in cases:
+                task.write_text("- debug: {msg: fixture}\n")
+                play.write_text(original_play)
+                path.write_text(content)
+                with self.subTest(path=path, content=content), patch.object(
+                    runtime, "admit_hosts"
+                ) as admit:
+                    with self.assertRaisesRegex(ValueError, "collection|scope|role parameters"):
+                        runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                    admit.assert_not_called()
+
+    def test_installed_unknown_orchestrator_owns_cloud_edge_base_contract(self):
+        from infrastructure import ansible
+        from modules import pilot_execution
+        with _installed_base_fixture() as (root, experiment, prepared, recipes):
+            launch = runtime.plan(
+                experiment, (HostCapacity("local", (1, 2, 3, 4, 5)),),
+                repo_root=root, username="operator", base_recipes=recipes,
+            )
+            self.assertIs(launch.config["canonical_orchestrator"], experiment.software[0])
+            self.assertEqual(launch.config["domains"]["software"]["modules"], [{
+                "id": "new-owner", "type": "edge_stack",
+                "config": {"release_channel": "qualified"},
+            }])
+            self.assertEqual(len(launch.guests), 2)
+            names = launch.owner.base_names
+            self.assertEqual(len(names), 2)
+            self.assertTrue(all("edge_stack" in name for name in names))
+            Path(launch.config["tmp_dir"]).mkdir(parents=True)
+            ansible.create_inventory_vm(launch.config, (launch.owner,), placement_backed=True)
+            inventory = (Path(launch.config["tmp_dir"]) / "inventory_vms").read_text()
+            for tier in ("cloud", "edge"):
+                section = inventory.split(f"[base_{tier}]\n")[1].split("\n[")[0]
+                self.assertEqual([line.split()[0] for line in section.splitlines()
+                                  if line.startswith("base_")],
+                                 [name for name in names if name.startswith(f"base_{tier}_")])
+            self.assertNotIn("kubeversion", inventory)
+            ansible.generate_group_vars(launch.config, (launch.owner,), root / "inventory")
+            group = yaml.safe_load((root / "inventory/group_vars/all.yml").read_bytes())
+            self.assertEqual(group["continuum_resource_manager_type"], "edge_stack")
+            self.assertFalse(any("kubeversion" in key for key in group))
+            metadata = runtime.qemu._expected_base_image_metadata(
+                launch.config, (launch.owner,), names[0], timezone="Etc/UTC",
+            )
+            paths = {item["path"] for item in metadata["base_install_fingerprints"]}
+            for source in ("roles/resource_manager/edge_base/meta/main.yml",
+                           "roles/resource_manager/edge_base/tasks/configure.yml",
+                           "roles/resource_manager/edge_base/files/payload.txt",
+                           "playbooks/edge_play.yml", "playbooks/edge_vars.yml",
+                           "roles/resource_manager/edge_base/vars/leaf.yml",
+                           "roles/resource_manager/edge_base/handlers/reload.yml",
+                           "roles/resource_manager/edge_dependency/tasks/main.yml"):
+                self.assertIn(source, paths)
+            payload = root / "roles/resource_manager/edge_base/files/payload.txt"
+            payload.write_text("changed\n", encoding="utf-8")
+            changed = runtime.qemu._expected_base_image_metadata(
+                launch.config, (launch.owner,), names[0], timezone="Etc/UTC",
+            )
+            self.assertNotEqual(metadata["base_install_fingerprints"],
+                                changed["base_install_fingerprints"])
+            observed = []
+            def capture(play, path, aliases, known):
+                observed.append((play, json.loads(path.read_bytes())))
+                self.assertEqual(aliases, ("vm_1",))
+                self.assertEqual(known, launch.config["ssh_known_hosts_file"])
+            installer = pilot_execution._base_installer(
+                launch, root, Mock(), pilot_execution._Progress(),
+            )
+            with (
+                patch.object(pilot_execution, "_python_installation", return_value=Mock(
+                    ansible_interpreter="/verified/ansible-python",
+                )) as bootstrap,
+                patch.object(pilot_execution, "AnsibleRunner") as runner,
+            ):
+                runner.return_value.run_scoped_playbook.side_effect = capture
+                for name, ip in zip(names, launch.owner.base_ips):
+                    installer(launch.owner, name, ip, launch.config["qemu_base_recipes"][name])
+            self.assertEqual(bootstrap.call_count, 2)
+            self.assertEqual([play for play, _ in observed], list(recipes["new-owner"].playbooks) * 2)
+            for index, tier in enumerate(("cloud", "edge")):
+                inventory = observed[index * 2][1]
+                self.assertEqual(inventory, observed[index * 2 + 1][1])
+                children = inventory["all"]["children"]["base"]["children"]
+                self.assertEqual(set(children), {f"base_{tier}"})
+                host, = children[f"base_{tier}"]["hosts"].values()
+                self.assertEqual(host["ansible_python_interpreter"], "/verified/ansible-python")
+                self.assertEqual(inventory["all"]["vars"]["release_channel"], "qualified")
+            self.assertIs(prepared.experiment, experiment)
+
+    def test_source_closure_rejects_dynamic_escaping_and_symlink_sources_before_admission(self):
+        with _installed_base_fixture() as (root, experiment, _prepared, recipes):
+            task = root / "roles/resource_manager/edge_base/tasks/main.yml"
+            invalid = (
+                "- ansible.builtin.import_tasks: '{{ dynamic }}'\n",
+                "- ansible.builtin.include_role: {name: '{{ dynamic }}'}\n",
+                "- ansible.builtin.include_vars: {dir: vars}\n",
+                "- ansible.builtin.copy: {src: ../../../../outside, dest: /tmp/out}\n",
+                "- ansible.builtin.debug: {msg: '{{ lookup(\"file\", \"outside\") }}'}\n",
+                "- ansible.builtin.debug: {msg: bad}\n  vars: {ansible_host: localhost}\n",
+                "- ansible.builtin.set_fact: {continuum_guest_python_version: bad}\n",
+                "- ansible.builtin.debug: {msg: bad}\n  delegate_to: localhost\n",
+                "- ansible.builtin.import_tasks: main.yml\n",
+                "- ansible.builtin.script: {cmd: '{{ dynamic }}'}\n",
+                "- ansible.builtin.set_fact: {'{{ dynamic }}': bad}\n",
+            )
+            with patch.object(runtime, "admit_hosts") as admit:
+                for content in invalid:
+                    task.write_text(content, encoding="utf-8")
+                    with self.subTest(content=content), self.assertRaises(ValueError):
+                        runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+                task.write_text("- ansible.builtin.import_tasks: linked.yml\n", encoding="utf-8")
+                task.with_name("linked.yml").symlink_to(task.with_name("configure.yml"))
+                with self.assertRaisesRegex(ValueError, "Invalid base role source"):
+                    runtime.prepare(experiment, repo_root=root, base_recipes=recipes)
+            admit.assert_not_called()
+
+    def test_generic_base_contributions_reject_conflicts_partial_tiers_and_core_overrides(self):
+        with _installed_base_fixture() as (_root, experiment, _prepared, recipes):
+            selected = experiment.software[0]
+            recipe = recipes[selected.id]
+            for key in ("ansible_host", "ansible_python_interpreter", "username",
+                        "continuum_repo_root", "continuum_resource_manager_type",
+                        "continuum_common_base_hosts", "continuum_enable_mahimahi",
+                        "inventory_hostname", "groups", "hostvars"):
+                forged = runtime.qemu.BaseRecipe(recipe.playbooks, {**recipe.variables, key: "bad"})
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "reserved"):
+                    runtime._select_recipes(experiment, {selected.id: forged})
+            for values in ({"registry_ip": False}, {"registry_ip": "host; command"},
+                           {"registry_ip": "one", "continuum_registry_ip": "two"}):
+                forged = runtime.qemu.BaseRecipe(recipe.playbooks, {**recipe.variables, **values})
+                with self.subTest(values=values), self.assertRaisesRegex(ValueError, "registry"):
+                    runtime._select_recipes(experiment, {selected.id: forged})
+            duplicate = replace(selected, id="second")
+            with self.assertRaisesRegex(ValueError, "another contributor"):
+                runtime._select_recipes(replace(experiment, software=(selected, duplicate)),
+                                        {selected.id: recipe, duplicate.id: recipe})
+            cloud, edge = experiment.infrastructure.resources
+            worker = replace(cloud, vm_id=3, tags=freeze({}))
+            partial = replace(experiment, infrastructure=replace(
+                experiment.infrastructure, resources=(cloud, edge, worker),
+            ))
+            with self.assertRaisesRegex(ValueError, "entire cloud tier"):
+                runtime._select_recipes(partial, recipes)
+
+    def test_existing_kubeedge_closure_and_explicit_binary_archive_cache_identity(self):
+        root = Path(__file__).resolve().parents[2]
+        config = {"base": str(root), "infrastructure": {"wireless_network_preset": ""},
+                  "domains": {"software": {"modules": [{
+                      "id": "legacy", "type": "kubernetes", "config": {},
+                  }]}}}
+        qemu = runtime.qemu
+        recipe = _recipe(("playbooks/resource_manager/kubeedge_base_install.yml",), {})
+        closure = qemu.validate_base_recipe_sources(config, recipe)
+        self.assertIn(str(root / "roles/resource_manager/containerd_setup/tasks/runtime_config.yml"),
+                      closure)
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "admitted.tar.gz"
+            archive.write_bytes(b"first qualified archive")
+            experiment = _with_kubernetes(_experiment(Path("/allocation")))
+            values = {"continuum_install_binary_override": True,
+                      "rm_k8s_binary_override_tarball_path": str(archive)}
+            recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), values)
+            launch = runtime.plan(experiment, (HostCapacity("local", (1, 2)),),
+                                  repo_root=root, username="operator", base_recipes={"k8s": recipe})
+            name = launch.owner.base_names[0]
+            def metadata():
+                return qemu._expected_base_image_metadata(
+                    launch.config, (launch.owner,), name, timezone="Etc/UTC",
+                )
+            before = metadata()
+            archive.write_bytes(b"second qualified archive")
+            self.assertNotEqual(before["base_install_fingerprints"],
+                                metadata()["base_install_fingerprints"])
+            inactive = _recipe(recipe.playbooks, {**values, "continuum_install_binary_override": False})
+            launch.config["qemu_base_recipes"] = {name: inactive}
+            before = metadata()
+            archive.unlink()
+            self.assertEqual(before, metadata())
+            self.assertFalse(any("k8s_binary_override" in item["path"]
+                                 for item in before["base_install_fingerprints"]))
+
     def test_endpoint_only_request_has_no_cloud_base_or_orchestrator(self):
         from tests.unit import test_pilot_execution as coordinator_fixture
         fixture = coordinator_fixture.PilotExecutionTests()
@@ -74,7 +468,7 @@ class QemuRuntimeTests(unittest.TestCase):
         admit.assert_not_called()
         self.assertEqual(set(selected), {"endpoint"})
         launch = runtime.plan(
-            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2],
             username="operator", base_recipes=recipes,
         )
         self.assertEqual(len(launch.guests), 1)
@@ -263,7 +657,7 @@ class QemuRuntimeTests(unittest.TestCase):
         """A different host key cannot be learned during guest verification."""
         launch = runtime.plan(
             _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
-            repo_root=Path("/source"), username="operator",
+            repo_root=Path(__file__).resolve().parents[2], username="operator",
         )
         guest = launch.guests[0]
         launch.config["ssh_pinned_host_keys"] = True
@@ -385,7 +779,7 @@ class QemuRuntimeTests(unittest.TestCase):
         qemu = runtime.qemu
         launch = runtime.plan(
             _with_kubernetes(_experiment(Path("/allocation"))),
-            (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
+            (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2], username="operator",
             base_recipes={"k8s": _recipe((
                 "playbooks/resource_manager/k8s_base_install.yml",
             ), {})},
@@ -445,7 +839,7 @@ class QemuRuntimeTests(unittest.TestCase):
         kubernetes, = experiment.software
         addon = replace(kubernetes, id="monitoring", descriptor=OBSERVABILITY, config=freeze({}))
         recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
-        kwargs = {"repo_root": Path("/source"), "username": "operator"}
+        kwargs = {"repo_root": Path(__file__).resolve().parents[2], "username": "operator"}
         capacities = (HostCapacity("local", (3, 11)),)
         original = runtime.plan(experiment, capacities, base_recipes={"k8s": recipe}, **kwargs)
         for modules in ((kubernetes, addon), (addon, kubernetes)):
@@ -479,7 +873,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     runtime.plan(
                         replace(experiment, software=(kubernetes, selected)),
-                        (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+                        (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2],
                         username="operator", base_recipes={"k8s": stock, "monitoring": recipe},
                     )
 
@@ -491,7 +885,7 @@ class QemuRuntimeTests(unittest.TestCase):
             {"continuum_kubeversion": "1.27.0"},
         )
         capacities = (HostCapacity("local", (3, 11)),)
-        kwargs = {"repo_root": Path("/source"), "username": "operator"}
+        kwargs = {"repo_root": Path(__file__).resolve().parents[2], "username": "operator"}
         with self.assertRaisesRegex(ValueError, "base recipes"):
             runtime.plan(experiment, capacities, **kwargs)
         with self.assertRaisesRegex(ValueError, "entire cloud tier"):
@@ -616,7 +1010,7 @@ class QemuRuntimeTests(unittest.TestCase):
             "endpoint": _recipe((edge_client,), {}),
         }
         launch = runtime.plan(
-            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2],
             username="operator", base_recipes=recipes,
         )
         self.assertEqual(
@@ -627,24 +1021,23 @@ class QemuRuntimeTests(unittest.TestCase):
             },
         )
 
-    def test_stock_recipe_rejects_instrumented_binary_override_before_admission(self):
-        """The stock pilot must never access the private binary archive."""
+    def test_explicit_binary_override_requires_its_source_before_admission(self):
+        """An explicit override is module intent; a username cannot activate it."""
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         recipe = _recipe(
             ("playbooks/resource_manager/k8s_base_install.yml",),
             {"continuum_install_binary_override": True},
         )
         with patch.object(runtime, "admit_hosts") as admit:
-            with self.assertRaisesRegex(ValueError, "stock.*binary override"):
-                runtime.prepare(experiment, repo_root=Path("/source"),
+            with self.assertRaisesRegex(RuntimeError, "rm_k8s_binary_override_tarball_path"):
+                runtime.prepare(experiment, repo_root=Path(__file__).resolve().parents[2],
                                 base_recipes={"k8s": recipe})
         admit.assert_not_called()
-        with self.assertRaisesRegex(ValueError, "stock.*binary override"):
-            runtime.plan(
-                experiment, (HostCapacity("local", (3, 11)),),
-                repo_root=Path("/source"), username="operator_kubecontrol",
-                base_recipes={"k8s": _recipe(recipe.playbooks, {})},
-            )
+        runtime.plan(
+            experiment, (HostCapacity("local", (3, 11)),),
+            repo_root=Path(__file__).resolve().parents[2], username="operator_kubecontrol",
+            base_recipes={"k8s": _recipe(recipe.playbooks, {})},
+        )
 
     def test_changed_installer_inputs_prevent_canonical_ready_publication(self):
         """An installer change cannot produce a ready marker for different bytes."""
@@ -652,7 +1045,7 @@ class QemuRuntimeTests(unittest.TestCase):
         recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         launch = runtime.plan(
-            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2],
             username="operator", base_recipes={"k8s": recipe},
         )
         owner = launch.owner
@@ -779,7 +1172,7 @@ class QemuRuntimeTests(unittest.TestCase):
         with patch.object(runtime, "admit_hosts") as admit:
             for variant in variants:
                 with self.subTest(variant=variant), self.assertRaisesRegex(ValueError, "pilot"):
-                    runtime.prepare(variant, repo_root=Path("/source"))
+                    runtime.prepare(variant, repo_root=Path(__file__).resolve().parents[2])
         admit.assert_not_called()
 
     def test_workspace_rejects_unsafe_ancestors(self):
@@ -851,7 +1244,7 @@ class QemuRuntimeTests(unittest.TestCase):
         """A collision in either namespace stops the read-only admission."""
         launch = runtime.plan(
             _experiment(Path("/allocation")), (HostCapacity("local", (3, 11)),),
-            repo_root=Path("/source"), username="operator",
+            repo_root=Path(__file__).resolve().parents[2], username="operator",
         )
         network = (
             [{"linkinfo": {"info_kind": "bridge"}, "flags": ["UP"]}],
@@ -958,6 +1351,92 @@ def _fixture_seed_files(launch, names):
     return files, trust
 
 
+@contextmanager
+def _installed_base_fixture():
+    """Install a descriptor/runtime and literal source closure outside the core catalog."""
+    from modules import pilot_execution
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        package = root / "modules/software/edge_stack"
+        package.mkdir(parents=True)
+        (package / "descriptor.py").write_text(
+            "from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind\n"
+            "from resource_manager.owned_plan import PlaybookAction\n"
+            "def resolve(options, path, key):\n"
+            "    if options != {'release_channel': 'qualified'}: raise ValueError('channel')\n"
+            "    return dict(options)\n"
+            "def actions(selection, resources):\n"
+            "    return (PlaybookAction('playbooks/edge_base.yml', selection.assigned_vm_ids),)\n"
+            "DESCRIPTOR = ModuleDescriptor(ModuleKind.SOFTWARE, 'edge_stack', "
+            "software_role='orchestrator', resolve_options=resolve, plan_actions=actions)\n",
+            encoding="utf-8",
+        )
+        (package / "runtime.py").write_text(
+            "from modules.runtime_dispatch import SoftwareRuntime\n"
+            "from infrastructure.qemu.qemu import BaseRecipe\n"
+            "def preflight(experiment, plan, selection, actions):\n"
+            "    if dict(selection.config) != {'release_channel': 'qualified'}: "
+            "raise ValueError('module option')\n"
+            "    if len(actions) != 1: raise ValueError('module actions')\n"
+            "def recipe(selection, authority):\n"
+            "    return BaseRecipe(('playbooks/edge_base.yml', "
+            "'playbooks/infrastructure/common_base_install.yml'), dict(selection.config))\n"
+            "RUNTIME = SoftwareRuntime('edge_stack', preflight, recipe, lambda context: None)\n",
+            encoding="utf-8",
+        )
+        source = Path(__file__).resolve().parents[2]
+        common = root / _COMMON
+        common.parent.mkdir(parents=True)
+        shutil.copyfile(source / _COMMON, common)
+        shutil.copytree(source / "roles/infrastructure/netperf", root / "roles/infrastructure/netperf")
+        sources = {
+            "playbooks/edge_base.yml": "- import_playbook: edge_play.yml\n",
+            "playbooks/edge_play.yml":
+                "- hosts: base_cloud:base_edge\n  vars_files: [edge_vars.yml]\n  roles: [edge_base]\n",
+            "playbooks/edge_vars.yml": "module_extra: fixed\n",
+            "roles/resource_manager/edge_base/tasks/main.yml":
+                "- ansible.builtin.import_tasks: configure.yml\n",
+            "roles/resource_manager/edge_base/tasks/configure.yml":
+                "- ansible.builtin.include_vars: leaf.yml\n"
+                "- ansible.builtin.copy: {src: payload.txt, dest: /tmp/payload}\n",
+            "roles/resource_manager/edge_base/vars/leaf.yml": "module_leaf: fixed\n",
+            "roles/resource_manager/edge_base/handlers/main.yml":
+                "- ansible.builtin.import_tasks: reload.yml\n",
+            "roles/resource_manager/edge_base/handlers/reload.yml":
+                "- ansible.builtin.debug: {msg: reloaded}\n",
+            "roles/resource_manager/edge_base/meta/main.yml": "dependencies: [edge_dependency]\n",
+            "roles/resource_manager/edge_base/files/payload.txt": "fixture\n",
+            "roles/resource_manager/edge_dependency/tasks/main.yml":
+                "- ansible.builtin.debug: {msg: qualified}\n",
+        }
+        for relative, content in sources.items():
+            path = root / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        descriptor = discover_modules(root / "modules")[(ModuleKind.SOFTWARE, "edge_stack")]
+        experiment = _experiment(root / "allocation")
+        cloud, edge = experiment.infrastructure.resources
+        edge = replace(edge, tier="edge")
+        selection = ModuleSelection(
+            "new-owner", descriptor,
+            Selector("new-scope", (freeze({"tier": "cloud"}), freeze({"tier": "edge"}))), (1, 2),
+            freeze(descriptor.resolve_options({"release_channel": "qualified"}, "fixture", "config")),
+            freeze({}),
+        )
+        experiment = replace(
+            experiment, run=replace(experiment.run, targets=("infrastructure", "software")),
+            infrastructure=replace(experiment.infrastructure, resources=(cloud, edge)),
+            software=(selection,),
+            sources=tuple(SourceIdentity(root / f"source-{index}.yaml", "a" * 64)
+                          for index in range(3)),
+        )
+        prepared = prepare_lock(experiment)
+        recipes = pilot_execution._base_recipes(
+            experiment, prepared, Mock(registry_port=5000), repo_root=root,
+        )
+        yield root, experiment, prepared, recipes
+
+
 def _with_kubernetes(experiment, vm_ids=(1, 2)):
     return replace(
         experiment,
@@ -972,7 +1451,7 @@ def _with_kubernetes(experiment, vm_ids=(1, 2)):
 def _phase_launch():
     return runtime.plan(
         _with_kubernetes(_experiment(Path("/allocation"))),
-        (HostCapacity("local", (3, 11)),), repo_root=Path("/source"), username="operator",
+        (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2], username="operator",
         base_recipes={
             "k8s": _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {}),
         },

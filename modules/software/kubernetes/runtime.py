@@ -10,7 +10,6 @@ from uuid import uuid4
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.qemu.qemu import BaseRecipe
-from modules.infrastructure.qemu.runtime import STOCK_K8S_PACKAGE_VERSION
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, check_cri_image, check_kubeadm_aliases, check_pause_container,
@@ -21,10 +20,13 @@ from resource_manager.kubernetes.kubernetes import wait_for_scoped_cluster
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
 _KUBE_REGISTRY = "playbooks/resource_manager/k8s_registry.yml"
 _READINESS_COMMAND_TIMEOUT = 30
+STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
 
 
 def preflight(experiment, plan, selection, actions):
     """Validate only the exact owner's compiled actions, role placement and image obligations."""
+    if selection.config.get("kube_version") != "v1.27.0":
+        raise ValueError("stock Kubernetes requires its qualified v1.27.0 package and image pins")
     expected = (_KUBE_REGISTRY, _KUBE_PLAYBOOK)
     manifest = selection.config.get("flannel_manifest_sha256")
     if not manifest:
@@ -68,6 +70,10 @@ def base_recipe(selection, registry_authority):
     ), {
         "registry_ip": registry_authority,
         "continuum_k8s_package_version": STOCK_K8S_PACKAGE_VERSION,
+        "continuum_install_binary_override": False,
+        "continuum_kubeversion": "1.27.0", "continuum_kubeversion_major": "v1.27",
+        "continuum_kubeversionstrp": "v1270",
+        "kubeversion": "1.27.0", "kubeversion_major": "v1.27", "kubeversionstrp": "v1270",
     })
 
 

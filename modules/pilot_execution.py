@@ -31,7 +31,7 @@ from infrastructure.pinned_image_registry import (
     require_cold_blob_budget,
     stage_pinned_images,
 )
-from infrastructure.qemu.qemu import BaseRecipe
+from infrastructure.qemu.qemu import BaseRecipe, validate_base_recipe_variables
 from infrastructure.registry_forwarding import registry_forwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import Phase
@@ -56,7 +56,7 @@ _BASE_PLAYBOOKS = {
     "kubernetes": "playbooks/resource_manager/k8s_base_install.yml",
     "endpoint_runtime": "playbooks/resource_manager/endpoint_base_install.yml",
 }
-_BASE_GROUPS = {"cloud": "base_cloud", "endpoint": "base_endpoint"}
+_BASE_GROUPS = {tier: "base_" + tier for tier in ("cloud", "edge", "endpoint")}
 
 
 @dataclass(frozen=True)
@@ -334,6 +334,8 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
     }
     if any(not isinstance(recipe, BaseRecipe) for recipe in recipes.values()):
         raise ValueError("software module must return a typed QEMU base recipe")
+    for recipe in recipes.values():
+        validate_base_recipe_variables(recipe.variables)
     identity = python_bootstrap.cache_identity()
     if any(
         set(recipe.variables).intersection(identity)
@@ -407,11 +409,9 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             raise ValueError("base installer received an unadmitted base slot or variables")
         tier = tier_from_base_name(name)
         group = _BASE_GROUPS.get(tier)
-        expected = _BASE_PLAYBOOKS.get("kubernetes" if tier == "cloud" else "endpoint_runtime")
-        if group is None or recipe.playbooks != (
-            expected, "playbooks/infrastructure/common_base_install.yml",
-        ):
-            raise ValueError("base installer requires the reviewed software and common recipe")
+        if (group is None or not recipe.playbooks
+            or recipe.playbooks[-1] != "playbooks/infrastructure/common_base_install.yml"):
+            raise ValueError("base installer requires its admitted tier and common recipe")
         target = python_bootstrap.PythonTarget(name, ip, guest_login_name(name))
         # QEMU checks this exact held base slot immediately before this callback.
         proof = _python_installation(
@@ -533,7 +533,7 @@ def run_pilot(
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
-    qemu_runtime.validate_request(experiment, base_recipes=recipes)
+    qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
 
     progress = _Progress()
     directory = None
@@ -766,7 +766,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     flannel = _software_flannel(experiment, admission)
     recipes = _base_recipes(experiment, prepared, admission, repo_root=repo_root)
     if producer:
-        qemu_runtime.validate_request(experiment, base_recipes=recipes)
+        qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     progress = _Progress()
     run_id, directory = uuid4(), None
     with ExitStack() as outer:

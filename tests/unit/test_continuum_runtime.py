@@ -37,6 +37,25 @@ from resource_manager.endpoint import endpoint as endpoint_module
 
 
 class RuntimeTargetResolutionTests(unittest.TestCase):
+    def test_canonical_infrastructure_only_groups_use_the_parsed_base_tier(self):
+        from tests.unit.test_qemu_runtime import _experiment
+        from modules.infrastructure.qemu import runtime
+        from modules.infrastructure.qemu.placement import HostCapacity
+        with tempfile.TemporaryDirectory() as directory:
+            launch = runtime.plan(
+                _experiment(pathlib.Path(directory) / "allocation"),
+                (HostCapacity("local", (1, 2)),), repo_root=pathlib.Path(__file__).resolve().parents[2],
+                username="edge_cloud_operator",
+            )
+            pathlib.Path(launch.config["tmp_dir"]).mkdir(parents=True)
+            infrastructure_ansible.create_inventory_vm(
+                launch.config, (launch.owner,), placement_backed=True,
+            )
+            inventory = (pathlib.Path(launch.config["tmp_dir"]) / "inventory_vms").read_text()
+            self.assertIn("[base_cloud]", inventory)
+            self.assertNotIn("[base_edge]", inventory)
+            self.assertNotIn("kubeversion", inventory)
+
     def test_direct_main_rejects_removed_run_flags_before_lock_or_runtime(self):
         for key in ("dry_run", "clean"):
             for target, value in (("infrastructure", False), ("software", True)):

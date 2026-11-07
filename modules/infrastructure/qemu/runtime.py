@@ -31,18 +31,7 @@ from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 
 
-_PILOT_BASE_INSTALLERS = {
-    "kubernetes": ("cloud", "playbooks/resource_manager/k8s_base_install.yml"),
-    "endpoint_runtime": ("endpoint", "playbooks/resource_manager/endpoint_base_install.yml"),
-}
-STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
-_RECIPE_OVERRIDES = {
-    "continuum_kubeversion": str,
-    "continuum_k8s_package_version": str,
-    "continuum_install_binary_override": bool,
-    "continuum_registry_ip": str,
-    "registry_ip": str,
-}
+_COMMON_BASE = "playbooks/infrastructure/common_base_install.yml"
 
 
 @dataclass(frozen=True)
@@ -117,6 +106,7 @@ def _select_recipes(experiment, base_recipes):
     }:
         raise ValueError("QEMU pilot requires explicit base recipes for all selected software")
     selected = {}
+    resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
     for module in experiment.software:
         recipe = requests[module.id]
         identity = cache_identity()
@@ -141,33 +131,23 @@ def _select_recipes(experiment, base_recipes):
             ):
                 raise ValueError(f"QEMU pilot add-on {module.id!r} has invalid empty base inputs")
             continue
-        installer = _PILOT_BASE_INSTALLERS.get(module.descriptor.name)
-        if installer is None:
-            raise ValueError(f"QEMU pilot has no reviewed base installer for {module.id!r}")
-        tier, playbook = installer
-        ids = {vm.vm_id for vm in experiment.infrastructure.resources if vm.tier == tier}
-        if not ids or ids != set(module.assigned_vm_ids) or tier in selected:
-            raise ValueError(
-                f"QEMU pilot base recipe for {module.id!r} must own the entire {tier} tier"
-            )
-        if recipe.playbooks != (
-            playbook, "playbooks/infrastructure/common_base_install.yml",
-        ):
-            raise ValueError(f"QEMU pilot base recipe for {module.id!r} must use {playbook}")
-        if any(
-            key not in identity and not isinstance(value, _RECIPE_OVERRIDES.get(key, ()))
-            for key, value in recipe.variables.items()
-        ):
-            raise ValueError(f"QEMU pilot base recipe for {module.id!r} has unsupported variables")
-        if recipe.variables.get("continuum_install_binary_override"):
-            raise ValueError("QEMU pilot stock base recipes forbid the binary override")
-        package_key = "continuum_k8s_package_version"
-        if package_key in recipe.variables and (
-            module.descriptor.name != "kubernetes"
-            or recipe.variables[package_key] != STOCK_K8S_PACKAGE_VERSION
-        ):
-            raise ValueError("QEMU pilot accepts only the exact stock Kubernetes package pin")
-        selected[tier] = recipe
+        assigned = module.assigned_vm_ids
+        if (not isinstance(assigned, tuple) or not assigned
+            or not all(is_int(vm_id) for vm_id in assigned)
+            or len(set(assigned)) != len(assigned) or not set(assigned) <= set(resources)):
+            raise ValueError(f"QEMU base recipe for {module.id!r} has invalid assignments")
+        if not recipe.playbooks or recipe.playbooks[-1] != _COMMON_BASE:
+            raise ValueError(f"QEMU base recipe for {module.id!r} must use common setup last")
+        qemu.validate_base_recipe_variables(recipe.variables)
+        for tier in sorted({resources[vm_id].tier for vm_id in assigned}):
+            ids = {vm.vm_id for vm in resources.values() if vm.tier == tier}
+            owned = {vm_id for vm_id in assigned if resources[vm_id].tier == tier}
+            if tier not in {"cloud", "edge", "endpoint"} or owned != ids or tier in selected:
+                raise ValueError(
+                    f"QEMU base recipe for {module.id!r} must own the entire {tier} tier "
+                    "without another contributor"
+                )
+            selected[tier] = recipe
     return selected
 
 
@@ -176,19 +156,11 @@ def _bind_recipe(config, name, recipe):
     if not recipe.playbooks:
         return recipe
     orchestrator = config["domains"]["software"]["modules"][0]
-    version = orchestrator["config"].get("kube_version", "v1.27.0")
     variables = {
         "continuum_repo_root": config["base"],
         "continuum_resource_manager_type": orchestrator["type"],
         "continuum_username": config["username"],
         "username": orchestration_schema.guest_login_name(name),
-        "continuum_kubeversion": version.removeprefix("v"),
-        "continuum_kubeversion_major": version[:-2],
-        "continuum_kubeversionstrp": version.replace(".", ""),
-        "kubeversion": version.removeprefix("v"),
-        "kubeversion_major": version[:-2],
-        "kubeversionstrp": version.replace(".", ""),
-        "continuum_install_binary_override": False,
         "continuum_registry_ip": "",
         "registry_ip": "",
     }
@@ -203,22 +175,42 @@ def _bind_recipe(config, name, recipe):
     variables.update(recipe.variables)
     variables.update(cache_identity())
     variables["registry_ip"] = variables["continuum_registry_ip"] = registry
-    if variables["continuum_kubeversion"] != version.removeprefix("v"):
-        raise ValueError("QEMU pilot base recipe Kubernetes version differs from resolved settings")
     bound = qemu.BaseRecipe(recipe.playbooks, variables)
-    qemu.validate_stock_base_recipe(name, bound)
     return bound
 
 
-def validate_request(experiment, *, base_recipes=None):
+def _orchestrator_context(experiment):
+    selected = tuple(module for module in experiment.software
+                     if module.descriptor.software_role == "orchestrator")
+    if len(selected) > 1:
+        raise ValueError("QEMU requires at most one canonical orchestrator")
+    orchestrator = selected[0] if selected else None
+    projected = {"id": "none", "type": "none", "config": {}} if orchestrator is None else {
+        "id": orchestrator.id, "type": orchestrator.descriptor.name,
+        "config": dict(orchestrator.config),
+    }
+    return orchestrator, projected
+
+
+def validate_request(experiment, *, base_recipes=None, repo_root=None):
     """Validate resolved provider and base intent without probing hosts or image sources."""
     _validate_scope(experiment, base_recipes)
-    return _select_recipes(experiment, base_recipes)
+    recipes = _select_recipes(experiment, base_recipes)
+    orchestrator, projected = _orchestrator_context(experiment)
+    config = {
+        "base": str(Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]),
+        "canonical_orchestrator": orchestrator,
+        "domains": {"software": {"modules": [projected]}},
+        "infrastructure": {"wireless_network_preset": ""},
+    }
+    for recipe in recipes.values():
+        qemu.validate_base_recipe_sources(config, recipe)
+    return recipes
 
 
 def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
-    recipes_by_tier = validate_request(experiment, base_recipes=base_recipes)
+    recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     launch = _plan_guests(experiment, capacities, repo_root, username)
     empty = qemu.BaseRecipe((), {})
     slots = {}
@@ -240,20 +232,12 @@ def _plan_guests(experiment, capacities, repo_root, username):
     if not base.is_absolute() or not repo.is_absolute() or base == repo or base in repo.parents:
         raise ValueError("QEMU pilot requires an absolute dedicated run directory")
     ssh_dir = base / ".continuum" / "ssh"
-    orchestrator = next(
-        (module for module in experiment.software if module.descriptor.name == "kubernetes"), None,
-    )
-    software_context = {"id": "none", "type": "none", "config": {}}
-    if orchestrator is not None:
-        software_context = {
-            "id": orchestrator.id,
-            "type": orchestrator.descriptor.name,
-            "config": {"kube_version": orchestrator.config["kube_version"]},
-        }
+    orchestrator, software_context = _orchestrator_context(experiment)
     transport_targets = ["infrastructure"]
     if experiment.software:
         transport_targets.append("software")
     config = {
+        "canonical_orchestrator": orchestrator,
         "base": str(repo),
         "home": str(base),
         "username": username,
@@ -294,7 +278,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
 
 def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
     """Check the pilot scope, then probe the local allocation read-only."""
-    validate_request(experiment, base_recipes=base_recipes)
+    validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
     return plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,

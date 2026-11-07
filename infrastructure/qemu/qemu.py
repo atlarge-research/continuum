@@ -15,6 +15,7 @@ import json
 import logging
 import math
 import os
+from pathlib import Path
 import re
 import shlex
 import sys
@@ -29,6 +30,7 @@ from infrastructure import ansible, image_registry, infrastructure
 from infrastructure import machine as m
 from infrastructure import network, orchestration_schema
 from input.configuration import config_access
+from input.configuration.runtime_receipt import canonical_json
 from modules.infrastructure.qemu.placement import Placement
 from resource_manager import plans as rm_plans
 
@@ -465,8 +467,336 @@ def _validate_base_role_sources(path):
                 raise RuntimeError("Invalid QEMU base role task shape: %s" % source)
 
 
-def _base_recipe_roles(config, playbooks, raw_base_name):
+def _canonical_source_closure(config, playbooks, variables):
+    """Resolve supported static Ansible sources or reject an incomplete closure."""
+    root = Path(config["base"])
+    if not root.is_absolute() or root.resolve(strict=True) != root:
+        raise ValueError("Canonical base source root must be canonical and nonsymlink")
+    files, roles, visited, active = set(), [], set(), set()
+
+    def no_local_plugins(directory):
+        for source in directory.iterdir():
+            if source.name in {"library", "module_utils"} or source.name.endswith("_plugins"):
+                raise ValueError(f"Unsupported local base plugin source: {source}")
+        collections = directory / "collections"
+        content = collections / "ansible_collections"
+        if collections.is_symlink() or content.exists() or content.is_symlink():
+            raise ValueError(f"Unsupported local base collection source: {collections}")
+
+    no_local_plugins(root)
+
+    def contained(path):
+        path = Path(path)
+        if ".." in path.parts or not path.is_relative_to(root):
+            raise ValueError(f"Base source escapes its repository: {path}")
+        if any(item.is_symlink() for item in (path, *path.parents) if item.is_relative_to(root)):
+            raise ValueError(f"Base source is a symlink: {path}")
+        if not path.is_file():
+            raise ValueError(f"Missing regular base source: {path}")
+        files.add(str(path))
+        return path
+
+    def literal(value, parent, label):
+        if not isinstance(value, str) or not value or "{{" in value or "{%" in value:
+            raise ValueError(f"Base source requires a literal {label}: {value!r}")
+        path = Path(value)
+        if path.is_absolute():
+            raise ValueError(f"Base source requires a repository-relative {label}: {value}")
+        return contained(parent / path)
+
+    def no_lookups(value):
+        if isinstance(value, str) and re.search(r"\b(?:lookup|query|q)\s*\(", value):
+            raise ValueError("Base source uses an unsupported controller lookup")
+        if isinstance(value, dict):
+            for child in value.values():
+                no_lookups(child)
+        elif isinstance(value, list):
+            for child in value:
+                no_lookups(child)
+
+    def main_source(directory, section):
+        candidate = directory / section / "main.yml"
+        alternate = candidate.with_suffix(".yaml")
+        if (not candidate.exists() and not alternate.exists()
+            and any(path.exists() for path in (candidate.with_suffix(".json"),
+                                              candidate.with_suffix("")))):
+            raise ValueError("Unsupported base role entrypoint format")
+        return alternate if not candidate.exists() and alternate.exists() else candidate
+
+    artifact_keys = {"rm_containerd_setup_config_src", "rm_k8s_binary_override_tarball_path"}
+
+    def source_variables(value, *, artifact_inputs=False):
+        if not isinstance(value, dict):
+            raise ValueError("Base source variables must be a mapping")
+        if any(not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key)
+               for key in value):
+            raise ValueError("Base source variable names must be literal identifiers")
+        validate_base_recipe_variables(value)
+        if any(key.startswith("continuum_guest_python_")
+               or key == "continuum_install_binary_override" for key in value):
+            raise ValueError("Base source supplied reserved core Python or binary intent variables")
+        if not artifact_inputs and artifact_keys.intersection(value):
+            raise ValueError("Base artifact inputs require recipe or literal role parameters")
+
+    def source_scope(value):
+        if any(key in value for key in ("connection", "remote_user", "port", "delegate_to",
+                                        "delegate_facts", "module_defaults", "vars_prompt",
+                                        "collections")):
+            raise ValueError("Base source supplied a reserved core transport or scope directive")
+        if "vars" in value:
+            role_include = any(key.removeprefix("ansible.builtin.") in {"include_role", "import_role"}
+                               for key in value)
+            source_variables(value["vars"], artifact_inputs=role_include)
+        if "register" in value:
+            source_variables({value["register"]: None})
+
+    def role(entry, inherited):
+        if isinstance(entry, str):
+            name, overrides = entry, {}
+        elif isinstance(entry, dict) and set(entry) <= {"role", "name", "vars", "when", "tags"}:
+            name, overrides = entry.get("role", entry.get("name")), entry.get("vars", {})
+        else:
+            raise ValueError("Unsupported base role parameters")
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
+            raise ValueError("Base source requires a literal contained role name")
+        condition = entry.get("when") if isinstance(entry, dict) else None
+        if (name == "mahimahi" and not _mahimahi_enabled(config)
+            and condition == "continuum_enable_mahimahi | default(false)"):
+            return
+        binary_guard = ('(continuum_install_binary_override | default(false)) '
+                        'or ("kubecontrol" in inventory_hostname) '
+                        'or ("kube_kata" in inventory_hostname)')
+        if (name == "k8s_binary_override"
+            and not variables.get("continuum_install_binary_override", False)
+            and condition == [binary_guard]):
+            # The scoped alias is vm_1, so the legacy hostname clauses are false.
+            return
+        BaseRecipe((), overrides)
+        source_variables(overrides, artifact_inputs=True)
+        effective = {**inherited, **overrides}
+        key = ("role", name, canonical_json(effective))
+        if key in active:
+            raise ValueError("Cyclic base role dependency")
+        if key in visited:
+            return
+        role_dir = _role_path(config, name)
+        if role_dir is None:
+            raise ValueError(f"Missing base role: {name}")
+        role_dir = Path(role_dir)
+        no_local_plugins(role_dir)
+        active.add(key)
+        for source in role_dir.rglob("*"):
+            if source.is_symlink() or not source.is_dir() and not source.is_file():
+                raise ValueError(f"Invalid base role source: {source}")
+            if source.is_file():
+                contained(source)
+                if source.suffix in {".yml", ".yaml"}:
+                    no_lookups(_recipe_yaml(source))
+                    if source.parent.name in {"defaults", "vars"}:
+                        source_variables(_recipe_yaml(source) or {},
+                                         artifact_inputs=source.parent.name == "defaults")
+        _validate_base_role_sources(str(role_dir))
+        roles.append((name, str(role_dir), effective))
+        meta = main_source(role_dir, "meta")
+        if meta.exists():
+            data = _recipe_yaml(contained(meta)) or {}
+            if not isinstance(data, dict) or not isinstance(data.get("dependencies", []), list):
+                raise ValueError("Invalid base role metadata dependencies")
+            if "collections" in data:
+                raise ValueError("Unsupported base role collection directive")
+            for dependency in data.get("dependencies", []):
+                role(dependency, effective)
+        tasks(main_source(role_dir, "tasks"), role_dir, name, effective)
+        handlers = main_source(role_dir, "handlers")
+        if handlers.exists():
+            tasks(handlers, role_dir, name, effective)
+        active.remove(key)
+        visited.add(key)
+
+    def local_input(module, value, role_dir, role_name, parent):
+        if module == "script":
+            command = value.get("cmd") if isinstance(value, dict) else value
+            if not isinstance(command, str) or not command.split():
+                raise ValueError("Unsupported local base script input")
+            source = command.split()[0]
+        elif isinstance(value, dict):
+            if (module in {"copy", "unarchive"} and value.get("remote_src") is True
+                or module == "copy" and "content" in value):
+                return
+            source = value.get("src")
+        else:
+            raise ValueError(f"Unsupported local base {module} input")
+        if not isinstance(source, str):
+            raise ValueError("Base local input path must be a string")
+        # Existing explicit copied-input resolution handles these admitted artifact paths.
+        known = {("containerd_setup", "{{ rm_containerd_setup_config_src }}"),
+                 ("k8s_binary_override", "{{ rm_k8s_binary_override_tarball_path }}")}
+        if module == "copy" and (role_name, source) in known:
+            return
+        directory = role_dir / ("templates" if module == "template" else "files") if role_dir else parent
+        path = literal(source, directory, "local input")
+        if module == "template":
+            syntax = {"block_start_string", "block_end_string", "variable_start_string",
+                      "variable_end_string", "comment_start_string", "comment_end_string"}
+            if syntax.intersection(value) or "remote_src" in value:
+                raise ValueError("Unsupported base template syntax or source override")
+            contents = path.read_text(encoding="utf-8")
+            no_lookups(contents)
+            if (re.search(r"{%[+-]?\s*(?:include|import|from|extends)\b", contents)
+                or re.search(r"(?m)^\ufeff?#jinja2\s*:", contents)):
+                raise ValueError("Unsupported base template dependency or syntax header")
+
+    def tasks(path, role_dir=None, role_name=None, overrides=None):
+        path = contained(path)
+        no_local_plugins(path.parent)
+        key = ("tasks", str(path), canonical_json(overrides or {}))
+        if key in active:
+            raise ValueError("Cyclic base task include")
+        if key in visited:
+            return
+        active.add(key)
+        document = _recipe_yaml(path)
+        if not isinstance(document, list):
+            raise ValueError(f"Invalid base task list: {path}")
+        walk_tasks(document, path.parent, role_dir, role_name, overrides or {})
+        active.remove(key)
+        visited.add(key)
+
+    def walk_tasks(document, parent, role_dir, role_name, overrides):
+        # Short names are limited to the retained base footprint and supported source forms.
+        # Qualified names use the same finite set: builtin routing can redirect other
+        # ansible.builtin identifiers to unaccounted external collections.
+        short_actions = {
+            "apt", "apt_key", "apt_repository", "command", "copy", "dpkg_selections", "fail",
+            "file", "get_url", "git", "lineinfile", "package_facts", "replace", "set_fact",
+            "stat", "systemd", "unarchive", "user", "debug", "assert", "include_tasks",
+            "import_tasks", "include_role", "import_role", "include_vars", "template", "script",
+        }
+        external_actions = {"ansible.posix.sysctl", "community.general.modprobe",
+                            "community.general.alternatives"}
+        qualified_actions = {"ansible.builtin." + name for name in short_actions | {"package"}}
+        keywords = {
+            "name", "when", "tags", "vars", "register", "changed_when", "failed_when", "args",
+            "become", "become_user", "become_method", "environment", "notify", "listen", "loop",
+            "loop_control", "retries", "delay", "until", "run_once", "check_mode", "diff",
+            "ignore_errors", "ignore_unreachable", "no_log", "any_errors_fatal", "throttle",
+            "timeout",
+        }
+        loops = {"with_items", "with_list", "with_dict", "with_nested", "with_together",
+                 "with_sequence", "with_subelements", "with_flattened"}
+        for task in document:
+            if not isinstance(task, dict):
+                raise ValueError("Invalid base task")
+            no_lookups(task)
+            source_scope(task)
+            if any(key in task for key in ("include", "action", "local_action", "with_fileglob", "with_filetree")):
+                raise ValueError("Unsupported dynamic base task source")
+            for key, value in task.items():
+                if not isinstance(key, str) or "{{" in key or "{%" in key:
+                    raise ValueError("Base task action names must be literal")
+                if key in keywords or key in loops:
+                    continue
+                module = key.removeprefix("ansible.builtin.")
+                if module in {"include", "import_playbook", "add_host", "group_by"}:
+                    raise ValueError("Unsupported base source or inventory mutation action")
+                source_modules = {"include_tasks", "import_tasks", "include_role", "import_role",
+                                  "include_vars", "copy", "template", "unarchive", "script"}
+                if (key.rsplit(".", 1)[-1] in source_modules and module not in source_modules
+                    or key.startswith("with_") and key not in loops):
+                    raise ValueError("Unsupported dynamic base source action or lookup")
+                if key not in short_actions | qualified_actions | external_actions | {
+                    "block", "rescue", "always",
+                }:
+                    raise ValueError(f"Unsupported base task action: {key}")
+                if module in source_modules and "args" in task:
+                    raise ValueError("Unsupported separate base source action arguments")
+                if module in {"include_tasks", "import_tasks"}:
+                    if isinstance(value, dict) and set(value) != {"file"}:
+                        raise ValueError("Unsupported base task include parameters")
+                    source = value.get("file") if isinstance(value, dict) else value
+                    tasks(literal(source, parent, "task include"), role_dir, role_name, overrides)
+                elif module in {"include_role", "import_role"}:
+                    if isinstance(value, str):
+                        entry = {"name": value, "vars": task.get("vars", {})}
+                    elif isinstance(value, dict) and set(value) == {"name"}:
+                        entry = {**value, "vars": task.get("vars", {})}
+                    else:
+                        raise ValueError("Unsupported base role include")
+                    role(entry, overrides)
+                elif module == "include_vars":
+                    if isinstance(value, dict) and set(value) != {"file"}:
+                        raise ValueError("Unsupported base vars include parameters")
+                    source = value.get("file") if isinstance(value, dict) else value
+                    source = literal(source, role_dir / "vars" if role_dir else parent, "vars include")
+                    value = _recipe_yaml(source)
+                    no_lookups(value)
+                    source_variables(value or {})
+                elif module in {"copy", "template", "unarchive", "script"}:
+                    local_input(module, value, role_dir, role_name, parent)
+                elif module == "set_fact":
+                    source_variables(value)
+                elif module in {"assemble", "synchronize", "patch"} or key.startswith("with_file"):
+                    raise ValueError("Unsupported local base source module")
+                elif key in {"block", "rescue", "always"}:
+                    if not isinstance(value, list):
+                        raise ValueError("Invalid nested base task block")
+                    walk_tasks(value, parent, role_dir, role_name, overrides)
+
+    def playbook(path):
+        path = contained(path)
+        no_local_plugins(path.parent)
+        key = ("playbook", str(path))
+        if key in active:
+            raise ValueError("Cyclic base playbook import")
+        if key in visited:
+            return
+        active.add(key)
+        document = _recipe_yaml(path)
+        if not isinstance(document, list) or not document:
+            raise ValueError("Invalid base playbook")
+        for play in document:
+            if not isinstance(play, dict):
+                raise ValueError("Invalid base play")
+            no_lookups(play)
+            source_scope(play)
+            if any(key.rsplit(".", 1)[-1] == "import_playbook"
+                   and key not in {"import_playbook", "ansible.builtin.import_playbook"}
+                   for key in play):
+                raise ValueError("Unsupported base playbook import action")
+            if "import_playbook" in play or "ansible.builtin.import_playbook" in play:
+                source = play.get("import_playbook", play.get("ansible.builtin.import_playbook"))
+                playbook(literal(source, path.parent, "playbook import"))
+                continue
+            sources = play.get("vars_files", [])
+            if not isinstance(sources, list):
+                raise ValueError("Unsupported base vars_files")
+            for source in sources:
+                value = _recipe_yaml(literal(source, path.parent, "vars file"))
+                no_lookups(value)
+                source_variables(value or {})
+            entries = play.get("roles", [])
+            if not isinstance(entries, list):
+                raise ValueError("Base roles must be a literal list")
+            for entry in entries:
+                role(entry, {})
+            for section in ("pre_tasks", "tasks", "post_tasks", "handlers"):
+                walk_tasks(play.get(section, []), path.parent, None, None, {})
+        active.remove(key)
+        visited.add(key)
+
+    no_lookups(variables)
+    for play in playbooks:
+        playbook(literal(play, root, "playbook"))
+    return roles, sorted(files)
+
+
+def _base_recipe_roles(config, playbooks, raw_base_name, *, variables=None, source_files=None):
     """Resolve the current recipes' literal role closure, not general Ansible logic."""
+    if variables is not None:
+        roles, files = _canonical_source_closure(config, playbooks, variables)
+        if source_files is not None:
+            source_files.extend(files)
+        return roles
     pending = [(name, {}) for playbook in playbooks
                for name in _playbook_role_names(config, playbook)]
     roles = []
@@ -506,23 +836,27 @@ def _resolved_recipe_value(value, context, label):
 
 def _copied_base_recipe_inputs(config, roles, variables=None):
     """Return required copied files and values actually consumed by these roles."""
+    canonical = variables is not None
     copied = []
     inputs = {}
     relevant = {name for name, _path, _overrides in roles}
     if not relevant.intersection({"containerd_setup", "docker_setup", "k8s_binary_override",
                                   "kubeedge_prereqs"}):
         return copied, inputs
-    version = config_access.orchestrator_overrides(config, ["kube_version"]).get(
-        "kube_version", "v1.27.0"
-    )
     context = {
         "continuum_repo_root": os.path.abspath(config.get("base", ".")),
         "continuum_resource_manager_type": config_access.orchestrator_name(config),
-        "kubeversionstrp": version.replace(".", ""),
-        "continuum_kubeversionstrp": version.replace(".", ""),
-        "kubeversion_major": version[:-2],
-        "continuum_kubeversion_major": version[:-2],
     }
+    if variables is None:
+        version = config_access.orchestrator_overrides(config, ["kube_version"]).get(
+            "kube_version", "v1.27.0"
+        )
+        context.update({
+            "kubeversionstrp": version.replace(".", ""),
+            "continuum_kubeversionstrp": version.replace(".", ""),
+            "kubeversion_major": version[:-2],
+            "continuum_kubeversion_major": version[:-2],
+        })
     variables = variables or {}
     context.update(variables)
     if relevant.intersection({"containerd_setup", "docker_setup"}):
@@ -537,12 +871,21 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
             continue
         defaults_path = os.path.join(path, "defaults", "main.yml")
         defaults = _recipe_yaml(defaults_path) or {}
-        value = variables.get(key, overrides.get(key, defaults.get(key)))
-        resolved = _resolved_recipe_value(value, context, key)
+        if (name == "k8s_binary_override" and canonical
+            and key not in variables and key not in overrides):
+            raise RuntimeError(f"Canonical base requires explicit admitted {key}")
+        value = overrides.get(key, variables.get(key, defaults.get(key)))
+        resolved = _resolved_recipe_value(value, {**context, **overrides}, key)
         if name == "kubeedge_prereqs":
             inputs["kubeedge_repo_major_minor"] = resolved
             continue
         source = _repo_path(config, resolved)
+        if canonical and name == "containerd_setup":
+            root, candidate = Path(config["base"]), Path(source)
+            if (".." in candidate.parts or not candidate.is_relative_to(root)
+                or any(item.is_symlink() for item in (candidate, *candidate.parents)
+                       if item.is_relative_to(root))):
+                raise ValueError("Canonical containerd config must be contained and nonsymlink")
         try:
             if not os.path.isfile(source):
                 raise OSError("not a regular file")
@@ -551,7 +894,7 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
                 filep.read(1)
         except OSError as exc:
             raise RuntimeError(
-                "Cannot read required QEMU base input %s: %s" % (source, exc)
+                "Cannot read required QEMU base input %s (%s): %s" % (source, key, exc)
             ) from exc
         copied.append(source)
     return copied, inputs
@@ -617,13 +960,42 @@ class BaseRecipe:
         object.__setattr__(self, "variables", MappingProxyType(dict(self.variables)))
 
 
-def validate_stock_base_recipe(name, recipe):
-    """Reject both explicit and legacy hostname-triggered binary overrides."""
-    if recipe.variables.get("continuum_install_binary_override") or (
-        "playbooks/resource_manager/k8s_base_install.yml" in recipe.playbooks
-        and any(token in name for token in ("kubecontrol", "kube_kata"))
-    ):
-        raise ValueError(f"QEMU stock base recipe {name!r} forbids the binary override")
+def validate_base_recipe_variables(variables):
+    """Keep transport, scope, login and interpreter authority in the core."""
+    reserved = {
+        "username", "base_path", "registry", "continuum_base_path", "continuum_home",
+        "continuum_repo_root", "continuum_resource_manager_type", "continuum_username",
+        "continuum_common_base_hosts", "continuum_enable_mahimahi", "continuum_base_images_by_host",
+        "inventory_hostname", "inventory_hostname_short", "inventory_file", "inventory_dir",
+        "groups", "group_names", "hostvars", "playbook_dir", "role_path", "role_name", "omit",
+    }
+    from modules.infrastructure.qemu.python_bootstrap import cache_identity
+    identity = cache_identity()
+    if any(key in reserved or key.startswith("ansible_") or (
+        key.startswith("continuum_guest_python_") and key not in identity
+    ) for key in variables):
+        raise ValueError("Base recipe supplied a reserved core variable")
+    if ("continuum_install_binary_override" in variables
+        and type(variables["continuum_install_binary_override"]) is not bool):
+        raise ValueError("Base binary override intent must be an explicit boolean")
+    for key in ("registry_ip", "continuum_registry_ip"):
+        if key in variables and (not isinstance(variables[key], str) or (
+            variables[key] and not re.fullmatch(r"[A-Za-z0-9_.:-]+", variables[key])
+        )):
+            raise ValueError(f"Base recipe {key} must be a registry host and optional port")
+    if ("registry_ip" in variables and "continuum_registry_ip" in variables
+        and variables["registry_ip"] != variables["continuum_registry_ip"]):
+        raise ValueError("Base recipe registry variables disagree")
+
+
+def validate_base_recipe_sources(config, recipe):
+    """Admit complete static sources and required copied inputs before effects."""
+    validate_base_recipe_variables(recipe.variables)
+    source_files = []
+    roles = _base_recipe_roles(config, recipe.playbooks, "", variables=recipe.variables,
+                               source_files=source_files)
+    _copied_base_recipe_inputs(config, roles, recipe.variables)
+    return source_files
 
 
 def _canonical_base_recipe(config, raw_base_name):
@@ -632,7 +1004,6 @@ def _canonical_base_recipe(config, raw_base_name):
     recipe = config["qemu_base_recipes"].get(raw_base_name)
     if not isinstance(recipe, BaseRecipe):
         raise ValueError(f"Missing canonical QEMU base recipe for {raw_base_name}")
-    validate_stock_base_recipe(raw_base_name, recipe)
     return recipe
 
 
@@ -664,7 +1035,8 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     fingerprint_playbooks = list(playbooks)
     if "playbooks/infrastructure/common_base_install.yml" not in fingerprint_playbooks:
         fingerprint_playbooks.append("playbooks/infrastructure/common_base_install.yml")
-    roles = _base_recipe_roles(config, fingerprint_playbooks, raw_base_name)
+    roles = _base_recipe_roles(config, fingerprint_playbooks, raw_base_name,
+                               variables=variables, source_files=source_files)
     if variables is None:
         copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles)
     else:
