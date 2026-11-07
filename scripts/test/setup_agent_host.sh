@@ -10,6 +10,7 @@ usage() {
   echo "Run as your normal user; never sudo this script."
   echo "CONTINUUM_SMOKE_BASE_ROOT defaults to \$HOME/continuum_smoke."
   echo "CONTINUUM_SMOKE_PYTHON defaults to \$HOME/venvs/continuum/bin/python3."
+  echo "CONTINUUM_BOOTSTRAP_PYTHON defaults to /usr/bin/python3.12 for create-venv."
 }
 COMMAND=${1:-help}
 case "$COMMAND" in
@@ -30,6 +31,7 @@ fi
 REPO_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
 BASE_ROOT=${CONTINUUM_SMOKE_BASE_ROOT:-$HOME/continuum_smoke}
 PYTHON_BIN=${CONTINUUM_SMOKE_PYTHON:-$HOME/venvs/continuum/bin/python3}
+BOOTSTRAP_PYTHON=${CONTINUUM_BOOTSTRAP_PYTHON:-/usr/bin/python3.12}
 for path in "$BASE_ROOT" "$(dirname -- "$PYTHON_BIN")"; do
   case "$path" in
     /*) ;;
@@ -47,8 +49,8 @@ esac
 
 case "$COMMAND" in
   show-config)
-    printf 'RUNNER_USER=%s\nREPO_ROOT=%s\nBASE_ROOT=%s\nPYTHON_BIN=%s\n' \
-      "$(id -un)" "$REPO_ROOT" "$BASE_ROOT" "$PYTHON_BIN"
+    printf 'RUNNER_USER=%s\nREPO_ROOT=%s\nBASE_ROOT=%s\nPYTHON_BIN=%s\nBOOTSTRAP_PYTHON=%s\n' \
+      "$(id -un)" "$REPO_ROOT" "$BASE_ROOT" "$PYTHON_BIN" "$BOOTSTRAP_PYTHON"
     ;;
   create-venv)
     VENV_ROOT=$(dirname -- "$(dirname -- "$PYTHON_BIN")")
@@ -56,7 +58,17 @@ case "$COMMAND" in
       echo "Refusing to overwrite existing venv path: $VENV_ROOT" >&2
       exit 2
     fi
-    /usr/bin/python3 -m venv "$VENV_ROOT"
+    case "$BOOTSTRAP_PYTHON" in
+      /*) ;;
+      *) echo "Bootstrap Python must be an absolute executable path." >&2; exit 2 ;;
+    esac
+    if [ ! -x "$BOOTSTRAP_PYTHON" ]; then
+      echo "Bootstrap Python missing or not executable: $BOOTSTRAP_PYTHON" >&2
+      exit 2
+    fi
+    "$BOOTSTRAP_PYTHON" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Bootstrap Python must be Python 3.12")'
+    "$BOOTSTRAP_PYTHON" -I -B -m venv "$VENV_ROOT"
+    "$PYTHON_BIN" -I -B -c 'import os, sys; sys.exit(0 if sys.prefix != sys.base_prefix and sys.version_info[:2] == (3, 12) and os.path.realpath(sys.prefix) == os.path.realpath(sys.argv[1]) else "Python must be the requested Python 3.12 venv")' "$VENV_ROOT"
     echo "Created $VENV_ROOT; install reviewed requirements as your normal user."
     ;;
   verify)
@@ -65,6 +77,8 @@ case "$COMMAND" in
       exit 2
     fi
     "$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.prefix != sys.base_prefix else "Python must be a venv")'
+    "$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Python must be Python 3.12")'
+    "$PYTHON_BIN" -I -B -c 'import os, sys; sys.exit(0 if os.path.realpath(sys.prefix) == os.path.realpath(sys.argv[1]) else "Python must belong to the requested venv")' "$(dirname -- "$(dirname -- "$PYTHON_BIN")")"
     [ -r /dev/kvm ] && [ -w /dev/kvm ] || {
       echo "Normal user needs read/write access to /dev/kvm; ask the host operator." >&2
       exit 1

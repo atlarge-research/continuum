@@ -15,6 +15,18 @@ from pathlib import Path
 
 
 class HostRunnerScriptTests(unittest.TestCase):
+    def _python312(self):
+        for candidate in (sys.executable, shutil.which("python3.12"), "/usr/bin/python3.12"):
+            if candidate and Path(candidate).is_file():
+                result = subprocess.run(
+                    [candidate, "-I", "-B", "-c",
+                     "import sys; sys.exit(sys.version_info[:2] != (3, 12))"],
+                    check=False, capture_output=True,
+                )
+                if result.returncode == 0:
+                    return str(Path(candidate).absolute())
+        raise unittest.SkipTest("positive venv creation requires an available Python 3.12")
+
     def setUp(self):
         self.repo_root = Path(__file__).resolve().parents[2]
         self.setup_script = self.repo_root / "scripts/test/setup_agent_host.sh"
@@ -142,6 +154,7 @@ class HostRunnerScriptTests(unittest.TestCase):
         self.assertIn(f"PYTHON_BIN={tempdir}/venvs/continuum/bin/python3", result.stdout)
         self.assertIn(f"REPO_ROOT={self.repo_root}", result.stdout)
         self.assertIn(f"RUNNER_USER={pwd.getpwuid(os.geteuid()).pw_name}", result.stdout)
+        self.assertIn("BOOTSTRAP_PYTHON=/usr/bin/python3.12", result.stdout)
 
     def test_setup_show_config_honors_explicit_runtime_paths(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -149,10 +162,12 @@ class HostRunnerScriptTests(unittest.TestCase):
                 "HOME": tempdir,
                 "CONTINUUM_SMOKE_BASE_ROOT": f"{tempdir}/retained",
                 "CONTINUUM_SMOKE_PYTHON": f"{tempdir}/venv/bin/python3",
+                "CONTINUUM_BOOTSTRAP_PYTHON": f"{tempdir}/provided/python3.12",
             })
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"BASE_ROOT={tempdir}/retained", result.stdout)
         self.assertIn(f"PYTHON_BIN={tempdir}/venv/bin/python3", result.stdout)
+        self.assertIn(f"BOOTSTRAP_PYTHON={tempdir}/provided/python3.12", result.stdout)
 
     def test_setup_rejects_retired_privileged_commands(self):
         for command in ("install", "install-hostctl", "install-wrapper", "sync-repo",
@@ -201,21 +216,67 @@ class HostRunnerScriptTests(unittest.TestCase):
             self.assertFalse((root / "retained").exists())
 
     def test_setup_create_venv_creates_only_requested_new_environment(self):
+        bootstrap = self._python312()
         with tempfile.TemporaryDirectory() as tempdir:
             venv = Path(tempdir) / "venvs/continuum"
             # Real venv creation; no network or dependency installation.
-            result = self._run_setup_script("create-venv", extra_env={"HOME": tempdir})
+            env = {"HOME": tempdir, "CONTINUUM_BOOTSTRAP_PYTHON": bootstrap}
+            result = self._run_setup_script("create-venv", extra_env=env)
             self.assertEqual(result.returncode, 0, result.stderr)
             probe = subprocess.run([str(venv / "bin/python3"), "-c",
-                                    "import sys; print(sys.prefix)"],
+                                    "import sys; print(sys.prefix); print(sys.version_info[:2])"],
                                    check=False, capture_output=True, text=True)
             self.assertEqual(probe.returncode, 0, probe.stderr)
-            self.assertEqual(probe.stdout.strip(), str(venv))
+            self.assertEqual(probe.stdout.splitlines(), [str(venv), "(3, 12)"])
             sentinel = venv / "keep"
             sentinel.write_text("preserve", encoding="utf-8")
-            repeat = self._run_setup_script("create-venv", extra_env={"HOME": tempdir})
+            repeat = self._run_setup_script("create-venv", extra_env=env)
             self.assertNotEqual(repeat.returncode, 0)
             self.assertEqual(sentinel.read_text(encoding="utf-8"), "preserve")
+
+    def test_setup_rejects_missing_or_relative_bootstrap_before_creation(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            for bootstrap in ("python3.12", f"{tempdir}/missing"):
+                with self.subTest(bootstrap=bootstrap):
+                    result = self._run_setup_script("create-venv", extra_env={
+                        "HOME": tempdir, "CONTINUUM_BOOTSTRAP_PYTHON": bootstrap,
+                    })
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(Path(tempdir).iterdir()), [])
+
+    def test_setup_and_runtime_reject_wrong_version_before_mutation(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            python = root / "python"
+            # Execute the actual shell-supplied version condition against a simulated 3.11.
+            python.write_text(
+                f"#!{sys.executable}\nimport sys\n"
+                "sys.version_info = (3, 11)\nexec(sys.argv[-1])\n", encoding="utf-8",
+            )
+            python.chmod(0o755)
+            env = {"HOME": tempdir, "CONTINUUM_BOOTSTRAP_PYTHON": str(python),
+                   "CONTINUUM_SMOKE_PYTHON": str(root / "venv/bin/python3"),
+                   "CONTINUUM_SMOKE_BASE_ROOT": str(root / "runtime"), "PYTHONOPTIMIZE": "1"}
+            result = self._run_setup_script("create-venv", extra_env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Python 3.12", result.stderr)
+            self.assertFalse((root / "venv").exists())
+            launcher = root / "venv/bin/python3"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(python.read_text().replace(
+                "sys.version_info = (3, 11)",
+                "sys.version_info = (3, 11); sys.prefix = sys.base_prefix + '/venv'",
+            ), encoding="utf-8")
+            launcher.chmod(0o755)
+            result = self._run_setup_script("verify", extra_env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Python 3.12", result.stderr)
+            self.assertFalse((root / "runtime").exists())
+            env["CONTINUUM_SMOKE_PYTHON"] = str(python)
+            result = self._run_smoke_script("infra_one_vm", extra_env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Python 3.12", result.stderr)
+            self.assertFalse((root / "runtime").exists())
 
     def test_run_smoke_rejects_missing_home_before_execution(self):
         result = self._run_smoke_script("list-suites", extra_env={"HOME": ""})
@@ -263,6 +324,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -418,6 +480,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'HOME=%s\\n' \"$HOME\"\n"
                 "printf 'XDG_CACHE_HOME=%s\\n' \"$XDG_CACHE_HOME\"\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
@@ -458,6 +521,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'HOME=%s\\n' \"$HOME\"\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
@@ -505,6 +569,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'HOME=%s\\n' \"$HOME\"\n"
                 "printf 'AUDIT_ROOT=%s\\n' \"$CONTINUUM_RELEASE_AUDIT_ROOT\"\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
@@ -605,6 +670,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -638,6 +704,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -671,6 +738,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -704,6 +772,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -737,6 +806,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -770,6 +840,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -803,6 +874,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -836,6 +908,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -869,6 +942,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -902,6 +976,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -935,6 +1010,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -968,6 +1044,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -1001,6 +1078,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -1034,6 +1112,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -1067,6 +1146,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python = venv_bin / "python3"
             fake_python.write_text(
                 "#!/bin/sh\n"
+                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -1126,16 +1206,30 @@ class RetainedResultTailTests(unittest.TestCase):
             payload = {"results": self.entries}
         self.summary.write_text(json.dumps(payload), encoding="utf-8")
 
-    def _inspect(self, command, *args):
+    def _inspect(self, command, *args, python=None):
         env = os.environ.copy()
         env.update({"HOME": str(self.root), "CONTINUUM_SMOKE_BASE_ROOT": str(self.base),
-                    "CONTINUUM_SMOKE_PYTHON": sys.executable})
+                    "CONTINUUM_SMOKE_PYTHON": python or sys.executable})
         return subprocess.run(
             ["sh", str(self.repo / "scripts/test/run_smoke_host.sh"), command, *args],
             check=False, capture_output=True, env=env, cwd=self.repo)
 
     def _tail(self, *args):
         return self._inspect("latest-result-tail", *args)
+
+    def test_inspection_does_not_require_runtime_version_probe(self):
+        python = self.root / "historical-python"
+        python.write_text(
+            f"#!{sys.executable}\nimport os, sys\n"
+            "if sys.argv[1:2] == ['-I']:\n    sys.exit('runtime probe forbidden')\n"
+            "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
+            encoding="utf-8",
+        )
+        python.chmod(0o755)
+        for command in ("latest-result-summary", "latest-result-tail"):
+            with self.subTest(command=command):
+                result = self._inspect(command, self.scenario, python=str(python))
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def _assert_directory_redirect_rejected(self, directory):
         marker = b"redirected-scenario-evidence"

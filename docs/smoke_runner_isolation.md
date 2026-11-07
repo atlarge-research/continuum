@@ -10,12 +10,17 @@ The generic defaults are `$HOME/continuum_smoke` and `$HOME/venvs/continuum/bin/
 
 ```bash
 sh scripts/test/setup_agent_host.sh show-config
-sh scripts/test/setup_agent_host.sh create-venv
+CONTINUUM_BOOTSTRAP_PYTHON=/usr/bin/python3.12 sh scripts/test/setup_agent_host.sh create-venv
 $HOME/venvs/continuum/bin/python3 -m pip install -r requirements.txt
+$HOME/venvs/continuum/bin/ansible-galaxy collection install -r collections/requirements.yml
 sh scripts/test/setup_agent_host.sh verify
 ```
 
-`create-venv` uses the host `/usr/bin/python3`, refuses existing destinations and does not install packages. A historical-run migration should instead install the reviewed matching freeze to preserve attribution, not silently upgrade dependencies. `verify` checks the venv, KVM/libvirt and smoke/benchmark prerequisites; it does not start VMs. It may create prerequisite artifact dirs.
+`create-venv` requires Python 3.12, defaults to `/usr/bin/python3.12`, refuses existing destinations and does not install packages. Set `CONTINUUM_BOOTSTRAP_PYTHON` to an existing absolute Python 3.12 executable when the operator provides it elsewhere; the script never installs or replaces host Python. `CONTINUUM_SMOKE_PYTHON` still selects the resulting venv's `bin/python3`. Creation and verification check the version explicitly, including when Python optimization is enabled. A historical-run migration should instead install the reviewed matching freeze to preserve attribution, not silently upgrade dependencies. `verify` checks the Python 3.12 venv, KVM/libvirt and smoke/benchmark prerequisites; it does not start VMs. It may create prerequisite artifact dirs. Retained evidence inspection commands do not require a Python 3.12 launcher.
+
+`requirements.txt` pins the controller to maintained `ansible-core` 2.21.6 and keeps explicit Python 3.12 compatibility pins for the existing analysis libraries. Install the two collections from `collections/requirements.yml` as the same normal user; the core package does not bundle them. For development tools, install `requirements-dev.txt`, which includes the controller requirements and pins the lint/format toolset. No hook installation is part of setup. [Ansible maintenance and Python support](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html#ansible-core-support-matrix)
+
+The controller interpreter, physical host interpreter and guest interpreter have separate contracts. The physical inventory uses `/usr/bin/python3`: Ubuntu 22.04's Python 3.10 is within core 2.21's target range of Python 3.9–3.14. Physical Ubuntu 20.04's Python 3.8 is outside that range; support requires a separately admitted physical-host interpreter and any required Python-APT ABI qualification. A launcher venv or the guest bootstrap below does not provide that proof and must not silently replace the physical interpreter. [Ansible support matrix](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html#ansible-core-support-matrix)
 
 ### Staged Focal guest Python bundle
 

@@ -455,6 +455,7 @@ if [ ! -x "$PYTHON_BIN" ]; then
   echo "Create the normal-user runner venv first." >&2
   exit 2
 fi
+"$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Continuum launcher requires Python 3.12")'
 
 run_child_scenarios() {
   for child_scenario in "$@"; do
