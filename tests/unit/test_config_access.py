@@ -1,10 +1,41 @@
 """Unit tests for config access helpers after PR-3 hard cutover."""
 
 import unittest
+import os
+from pathlib import Path
+import subprocess
+import sys
 
 from input.configuration import config_access
 from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
 from input.configuration.resolved_experiment import ModuleSelection, Selector, freeze
+
+
+class ColdImportTests(unittest.TestCase):
+    """Public import paths must initialize without a config_access preload."""
+
+    def test_image_registry_result_and_cli_modules_import_in_separate_fresh_processes(self):
+        root = Path(__file__).resolve().parents[2]
+        script = (
+            "import importlib, sys\n"
+            "if 'input.configuration.config_access' in sys.modules:\n"
+            "    raise SystemExit('config_access was preloaded')\n"
+            "importlib.import_module(sys.argv[1])\n"
+        )
+        for module in (
+            "input.configuration.image_requirements",
+            "infrastructure.pinned_image_registry",
+            "modules.benchmarks.result_bundle",
+            "modules.benchmarks.image_classification.runtime",
+            "continuum",
+        ):
+            with self.subTest(module=module):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", script, module],
+                    cwd=root, env={**os.environ, "PYTHONPATH": str(root)},
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class ConfigAccessTests(unittest.TestCase):

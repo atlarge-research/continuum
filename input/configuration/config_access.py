@@ -6,8 +6,6 @@ import os
 from copy import deepcopy
 
 from . import module_registry, selector_resolution
-from .descriptor_discovery import ModuleKind
-from .resolved_experiment import ModuleSelection
 from .runtime_receipt import canonical_json
 
 _ALLOWED_RUN_TARGETS = ("infrastructure", "software", "application")
@@ -669,6 +667,9 @@ def planner_runtime_handoff(config):
 def orchestrator_module_index(config):
     modules = software_modules(config)
     if "canonical_orchestrator" in config:
+        from .descriptor_discovery import ModuleKind
+        from .resolved_experiment import ModuleSelection
+
         selected = config["canonical_orchestrator"]
         if selected is None:
             expected = {"id": "none", "type": "none", "config": {}}
