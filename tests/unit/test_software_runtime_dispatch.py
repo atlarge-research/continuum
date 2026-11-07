@@ -16,6 +16,7 @@ from modules.runtime_dispatch import (
 )
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import freeze
+from input.configuration.runtime_receipt import write_private_receipt
 from tests.unit import test_scoped_software as scoped_fixture
 from tests.unit import test_ordinary_workload as ordinary_fixture
 from resource_manager.owned_plan import build_plan
@@ -36,6 +37,83 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
     def bindings(self):
         """Load every selected software owner with pure preflight."""
         return load_software_runtimes(self.experiment, self.plan, repo_root=ROOT)
+
+    def test_module_evidence_is_private_isolated_and_survives_scratch_cleanup(self):
+        runtimes = dict(self.bindings())
+        contexts = []
+        for owner, runtime in tuple(runtimes.items()):
+            def prepare(context, original=runtime.prepare):
+                contexts.append(context)
+                write_private_receipt(context.evidence_root / "proof.json", b"{}\n", "proof")
+                return original(context)
+            runtimes[owner] = replace(runtime, prepare=prepare)
+        with mock.patch("modules.software.phase_execution.load_software_runtimes",
+                        return_value=runtimes):
+            self.fixture.execute()
+        self.assertEqual(len({context.evidence_root for context in contexts}), 2)
+        for context in contexts:
+            self.assertFalse(context.scratch.exists())
+            self.assertEqual(context.evidence_root.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(context.evidence_root.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual((context.evidence_root / "proof.json").read_bytes(), b"{}\n")
+
+    def test_existing_evidence_root_rejects_before_module_preparation(self):
+        for symlink in (False, True):
+            with self.subTest(symlink=symlink), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                if symlink:
+                    (root / "software").symlink_to(self.fixture.root, target_is_directory=True)
+                else:
+                    (root / "software").mkdir()
+                with (
+                    mock.patch("modules.software.phase_execution.load_software_runtimes",
+                               return_value={owner: replace(runtime, prepare=mock.Mock())
+                                             for owner, runtime in self.bindings().items()}) as load,
+                    self.assertRaises(FileExistsError),
+                ):
+                    self.fixture.execute(invocation_dir=root)
+                for runtime in load.return_value.values():
+                    runtime.prepare.assert_not_called()
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_failure_evidence_survives_and_cleanup_preserves_primary_exception(self):
+        for failing_stage in ("prepare", "after_action"):
+            with self.subTest(stage=failing_stage), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                temporary = tempfile.TemporaryDirectory(dir=root)
+                cleanup = temporary.cleanup
+                self.addCleanup(cleanup)
+                temporary.cleanup = mock.Mock(side_effect=OSError("scratch cleanup failed"))
+                primary = RuntimeError("module failed")
+                contexts = []
+                runtimes = dict(self.bindings())
+                owner = next(iter(runtimes))
+                original = runtimes[owner].prepare
+
+                def fail():
+                    raise primary
+
+                def prepare(context):
+                    contexts.append(context)
+                    write_private_receipt(context.evidence_root / "failure.json", b"{}\n", "proof")
+                    if failing_stage == "prepare":
+                        fail()
+                    result = original(context)
+                    return replace(result, after_action=lambda _ordinal: fail())
+
+                runtimes[owner] = replace(runtimes[owner], prepare=prepare)
+                with (
+                    mock.patch("modules.software.phase_execution.load_software_runtimes",
+                               return_value=runtimes),
+                    mock.patch("modules.software.phase_execution.tempfile.TemporaryDirectory",
+                               return_value=temporary),
+                    self.assertRaises(RuntimeError) as raised,
+                ):
+                    self.fixture.execute(invocation_dir=root)
+                self.assertIs(raised.exception, primary)
+                self.assertTrue(any("scratch cleanup failed" in note
+                                    for note in getattr(primary, "__notes__", ())))
+                self.assertEqual((contexts[0].evidence_root / "failure.json").read_bytes(), b"{}\n")
 
     def test_pure_preflight_and_base_recipes_preserve_existing_qualified_inputs(self):
         """Both owners expose current exact QEMU recipe inputs without guest calls."""

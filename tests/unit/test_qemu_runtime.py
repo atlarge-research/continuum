@@ -30,6 +30,7 @@ from modules.infrastructure.qemu.descriptor import DESCRIPTOR
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
+from modules.software.observability.descriptor import DESCRIPTOR as OBSERVABILITY
 
 
 _COMMON = "playbooks/infrastructure/common_base_install.yml"
@@ -399,6 +400,49 @@ class QemuRuntimeTests(unittest.TestCase):
                 self.assertIn("IdentityAgent=none", text)
                 self.assertIn(config["ssh_known_hosts_file"], text)
                 self.assertNotIn("StrictHostKeyChecking=no", text)
+
+    def test_empty_addon_recipe_preserves_stock_base_independently_of_module_order(self):
+        experiment = _with_kubernetes(_experiment(Path("/allocation")))
+        kubernetes, = experiment.software
+        addon = replace(kubernetes, id="monitoring", descriptor=OBSERVABILITY, config=freeze({}))
+        recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
+        kwargs = {"repo_root": Path("/source"), "username": "operator"}
+        capacities = (HostCapacity("local", (3, 11)),)
+        original = runtime.plan(experiment, capacities, base_recipes={"k8s": recipe}, **kwargs)
+        for modules in ((kubernetes, addon), (addon, kubernetes)):
+            with self.subTest(order=tuple(module.id for module in modules)):
+                actual = runtime.plan(
+                    replace(experiment, software=modules), capacities,
+                    base_recipes={"k8s": recipe, "monitoring": _recipe((), {})}, **kwargs,
+                )
+                self.assertEqual(actual.config["qemu_base_recipes"],
+                                 original.config["qemu_base_recipes"])
+
+    def test_empty_addon_requires_known_typed_assignment_and_only_core_identity(self):
+        experiment = _with_kubernetes(_experiment(Path("/allocation")))
+        kubernetes, = experiment.software
+        addon = replace(kubernetes, id="monitoring", descriptor=OBSERVABILITY, config=freeze({}))
+        stock = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
+        cases = [
+            (replace(addon, assigned_vm_ids=ids), _recipe((), {}))
+            for ids in ((), (True,), (99,), (1, 1))
+        ]
+        cases.extend((addon, recipe) for recipe in (
+            _recipe((), {"extra": "value"}),
+            _recipe((), {"continuum_guest_python_wrapper_mode": True}),
+            _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {}),
+            runtime.qemu.BaseRecipe((), {}),
+        ))
+        cases.append((replace(addon, descriptor=replace(OBSERVABILITY, software_role="orchestrator")),
+                      _recipe((), {})))
+        for selected, recipe in cases:
+            with self.subTest(ids=selected.assigned_vm_ids, recipe=recipe):
+                with self.assertRaises(ValueError):
+                    runtime.plan(
+                        replace(experiment, software=(kubernetes, selected)),
+                        (HostCapacity("local", (3, 11)),), repo_root=Path("/source"),
+                        username="operator", base_recipes={"k8s": stock, "monitoring": recipe},
+                    )
 
     def test_base_recipe_is_complete_and_bound_to_concrete_slot(self):
         """Canonical software cannot inherit a broad or missing legacy recipe."""

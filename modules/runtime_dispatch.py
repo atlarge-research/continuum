@@ -67,6 +67,7 @@ class SoftwareContext:
     staged_images: tuple[StagedImage, ...]
     forwards: RegistryForwards | None
     flannel_source: bytes | None
+    evidence_root: Path
 
 
 @dataclass(frozen=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from ipaddress import IPv4Address
 from pathlib import Path
 import re
@@ -122,6 +123,22 @@ def _inventory_bytes(inventory, interpreters):
     return canonical_json(result) + b"\n"
 
 
+@contextmanager
+def _software_scratch(invocation_dir):
+    """Clean temporary inputs while keeping the original module failure primary."""
+    temporary = tempfile.TemporaryDirectory(prefix="software-", dir=invocation_dir)
+    try:
+        yield Path(temporary.name)
+    except BaseException as primary:
+        try:
+            temporary.cleanup()
+        except BaseException as failure:
+            primary.add_note(f"Software scratch cleanup failed at {temporary.name} with {failure!r}")
+        raise
+    else:
+        temporary.cleanup()
+
+
 def execute_software(
     experiment, plan, guests, runner, *, ssh_key, known_hosts, invocation_dir,
     python_installations, staged_images=(), forwards=None, flannel_source=None,
@@ -159,8 +176,9 @@ def execute_software(
     if not groups:
         return
     phase, = (phase for phase in plan.phases if phase.phase == "software")
-    with tempfile.TemporaryDirectory(prefix="software-", dir=invocation_dir) as scratch:
-        scratch = Path(scratch)
+    evidence_root = Path(invocation_dir) / "software"
+    evidence_root.mkdir(mode=0o700)
+    with _software_scratch(invocation_dir) as scratch:
         prepared = {}
         for index, module in enumerate(experiment.software):
             owner = ModuleIdentity(ModuleKind.SOFTWARE, module.id)
@@ -172,10 +190,12 @@ def execute_software(
             vm_ids = sorted({vm_id for entry in actions for vm_id in entry.action.vm_ids})
             module_scratch = scratch / f"module-{index}"
             module_scratch.mkdir(mode=0o700)
+            module_evidence = evidence_root / f"module-{index}"
+            module_evidence.mkdir(mode=0o700)
             context = SoftwareContext(
                 module, actions, tuple((resources[vm_id], bindings[vm_id]) for vm_id in vm_ids),
                 runner, Path(ssh_key), Path(known_hosts), module_scratch, phase.images,
-                tuple(staged_images), forwards, flannel_source,
+                tuple(staged_images), forwards, flannel_source, module_evidence,
             )
             prepared[owner] = runtime.prepare(context)
         # Every module's read-only preparation and every inventory admission precedes playbooks.

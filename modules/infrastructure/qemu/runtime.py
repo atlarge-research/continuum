@@ -22,6 +22,7 @@ from infrastructure import orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
 from input.configuration.resolved_lock import load_lock, prepare_lock
+from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu.deployment_state import (
     GuestAllocation, GuestBinding, OwnerWorkspace, load_resume_state, state_file_path,
 )
@@ -117,6 +118,29 @@ def _select_recipes(experiment, base_recipes):
         raise ValueError("QEMU pilot requires explicit base recipes for all selected software")
     selected = {}
     for module in experiment.software:
+        recipe = requests[module.id]
+        identity = cache_identity()
+        if not isinstance(recipe, qemu.BaseRecipe):
+            raise ValueError(f"QEMU pilot requires a typed base recipe for {module.id!r}")
+        supplied = set(recipe.variables).intersection(identity)
+        if (
+            supplied != set(identity) or any(
+                type(recipe.variables[key]) is not type(value) or recipe.variables[key] != value
+                for key, value in identity.items()
+            )
+        ):
+            raise ValueError("QEMU base recipe requires the exact core guest Python identity")
+        if module.descriptor.software_role == "addon" and not recipe.playbooks:
+            assigned = module.assigned_vm_ids
+            known = {vm.vm_id for vm in experiment.infrastructure.resources}
+            if (
+                not isinstance(assigned, tuple) or not assigned
+                or not all(is_int(vm_id) for vm_id in assigned)
+                or len(set(assigned)) != len(assigned) or not set(assigned) <= known
+                or set(recipe.variables) != set(identity)
+            ):
+                raise ValueError(f"QEMU pilot add-on {module.id!r} has invalid empty base inputs")
+            continue
         installer = _PILOT_BASE_INSTALLERS.get(module.descriptor.name)
         if installer is None:
             raise ValueError(f"QEMU pilot has no reviewed base installer for {module.id!r}")
@@ -126,20 +150,10 @@ def _select_recipes(experiment, base_recipes):
             raise ValueError(
                 f"QEMU pilot base recipe for {module.id!r} must own the entire {tier} tier"
             )
-        recipe = requests[module.id]
-        if not isinstance(recipe, qemu.BaseRecipe) or recipe.playbooks != (
+        if recipe.playbooks != (
             playbook, "playbooks/infrastructure/common_base_install.yml",
         ):
             raise ValueError(f"QEMU pilot base recipe for {module.id!r} must use {playbook}")
-        identity = cache_identity()
-        supplied = set(recipe.variables).intersection(identity)
-        if (
-            supplied != set(identity) or any(
-                type(recipe.variables[key]) is not type(value) or recipe.variables[key] != value
-                for key, value in identity.items()
-            )
-        ):
-            raise ValueError("QEMU base recipe requires the exact core guest Python identity")
         if any(
             key not in identity and not isinstance(value, _RECIPE_OVERRIDES.get(key, ()))
             for key, value in recipe.variables.items()

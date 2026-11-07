@@ -161,14 +161,19 @@ class ScopedSoftwareTests(unittest.TestCase):
                             FLANNEL_CONTAINERS, self.images, immutable=True))
         return pods
 
-    def execute(self, plan=None, guests=None, python_installations=None):
+    def execute(self, plan=None, guests=None, python_installations=None, invocation_dir=None):
+        if invocation_dir is None:
+            invocation = tempfile.TemporaryDirectory()
+            self.addCleanup(invocation.cleanup)
+            invocation_dir = Path(invocation.name)
+        self.invocation_dir = invocation_dir
         digest = hashlib.sha256(self.flannel_source).hexdigest()
         with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256", digest):
             execute_software(
                 self.experiment, self.plan if plan is None else plan,
                 self.guests if guests is None else guests,
                 self.runner, ssh_key=self.key, known_hosts=self.known_hosts,
-                invocation_dir=self.root, staged_images=self.staged, forwards=self.forwards,
+                invocation_dir=invocation_dir, staged_images=self.staged, forwards=self.forwards,
                 flannel_source=self.flannel_source,
                 python_installations=(
                     self.python_installations if python_installations is None
