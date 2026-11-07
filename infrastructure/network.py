@@ -54,7 +54,7 @@ def next_configured_ip(config, middle_ip, postfix_ip):
     return middle_ip, postfix_ip
 
 
-def generate_tc_commands(config, values, ips, disk):
+def generate_tc_commands(config, values, ips, disk, *, interface=None):
     """Generate TC commands
 
     Args:
@@ -62,6 +62,7 @@ def generate_tc_commands(config, values, ips, disk):
         values (list(float)): Avg latency, Var latency, throughput
         ips (list(str)): List of ips to filter TC for
         disk (int): Qdisc to attach to
+        interface (str): Explicit egress interface for the directed QEMU planner
 
     Returns:
         list(str): List of TC commands
@@ -70,9 +71,9 @@ def generate_tc_commands(config, values, ips, disk):
     latency_var = values[1]
     throughput = values[2]
 
-    network = "ens2"
-    if config["infrastructure"]["provider"] == "gcp":
-        network = "ens4"
+    network = interface
+    if network is None:
+        network = "ens4" if config["infrastructure"]["provider"] == "gcp" else "ens2"
 
     commands = []
 
@@ -145,9 +146,10 @@ def generate_tc_commands(config, values, ips, disk):
                 "netem",
                 "delay",
                 "%sms" % (latency_avg),
-                "%sms" % (latency_var),
-                "distribution",
-                "normal",
+                *(
+                    ["%sms" % (latency_var), "distribution", "normal"]
+                    if interface is None or float(latency_var) > 0.0 else []
+                ),
             ]
         )
 
