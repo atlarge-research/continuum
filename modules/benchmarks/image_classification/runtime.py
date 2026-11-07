@@ -30,6 +30,7 @@ from modules.benchmarks.execution import (
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.benchmarks.image_classification import resources as resource_policy
+from modules.benchmarks.image_classification.measurements import extract as extract_measurements
 from modules.runtime_dispatch import BenchmarkRuntime
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -393,6 +394,36 @@ class _Run:
         with (self.directory / path).open("xb") as stream:
             stream.write(data)
         self.artifacts[role] = path
+
+    def measurements(self):
+        """Bind available marginal samples only to admitted native observations."""
+        expected = self.scope.options["duration"] * self.scope.options["frequency"]
+        counts = {"subscriber": expected * len(self.scope.endpoints),
+                  **{f"publisher.{guest.vm_id}": expected for guest in self.scope.endpoints}}
+        components = []
+        targets = [("subscriber", self.scope.worker, self.cri_id, "subscriber.cri", "cri")]
+        targets.extend(("publisher", publisher.guest, publisher.container_id,
+                        f"publisher.{publisher.guest.vm_id}.stdout", "docker")
+                       for publisher in self.publishers if publisher.verified)
+        for role, guest, cid, artifact, native_format in targets:
+            images = [image for image in self.images
+                      if image["role"] == role and image["vm_id"] == guest.vm_id]
+            if cid is None or len(images) != 1 or artifact not in self.artifacts:
+                continue
+            components.append({
+                "role": role, "vm_id": guest.vm_id, "container_id": cid, "image": images[0],
+                "artifact": self.artifacts[artifact], "format": native_format,
+                "raw": (self.directory / self.artifacts[artifact]).read_bytes(),
+            })
+        samples, metadata, optional = extract_measurements(components, counts, configured_demand={
+            "frequency_hz_per_publisher": self.scope.options["frequency"],
+            "duration_seconds": self.scope.options["duration"],
+            "publisher_count": len(self.scope.endpoints),
+            "kind": "configured_nominal_demand_not_observed_offer_rate",
+        })
+        self.save("samples.csv", samples)
+        self.save("measurement.json", canonical_json(metadata) + b"\n")
+        return optional
 
     def command(self, guest, arguments, *, payload=None, timeout=_COMMAND, logs=None):
         key = str(self.deployment.ssh_key)
@@ -858,6 +889,7 @@ def _expected_roles(endpoints):
         "commands.jsonl", "job.created.json", "job.final.json", "pod.json",
         "subscriber.inspect.json", "subscriber.image.json", "subscriber.cri",
         "subscriber.stdout", "subscriber.stderr", "metrics.json",
+        "samples.csv", "measurement.json",
         "resources.requested.json", "resources.runtime.json", "subscriber.resources.json",
         "subscriber.runtime-version.txt", "subscriber.crictl-version.txt",
     )
@@ -910,6 +942,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         if run is not None:
             try:
                 collection_errors = run.collect()
+                optional_metrics = run.measurements()
                 if cause is None:
                     if collection_errors:
                         raise RuntimeError("; ".join(collection_errors))
@@ -924,6 +957,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                         worker_lines, publisher_lines,
                         scope.options["duration"] * scope.options["frequency"],
                     )
+                    metrics.update(optional_metrics)
                     run.save("metrics.json", canonical_json({"counts": counts, "metrics": metrics}))
                     if set(run.artifacts) != set(expected):
                         raise ValueError("Missing required classification artifacts")

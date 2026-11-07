@@ -187,6 +187,119 @@ class WorkloadEvidenceTests(unittest.TestCase):
             runtime._owned_pod(pod, UID, {"run": TOKEN}, "worker2", REF)
 
 
+class MeasurementArtifactTests(unittest.TestCase):
+    """Use real measurement/summary extraction inside the normal procedure boundary."""
+
+    def run_fixture(self, *, queue=False, missing_processing=False, fail=False):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        directory = root / TOKEN
+        directory.mkdir(mode=0o700)
+        worker = SimpleNamespace(vm_id=2, name="cloud2", ip="192.0.2.2")
+        endpoint = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3")
+        image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+            manifest_digest=LEAF, config_digest=CONFIG,
+        ))
+        scope = SimpleNamespace(worker=worker, endpoints=(endpoint,),
+            options={**resource_options(), "duration": 1, "frequency": 2},
+            images={role: (SimpleNamespace(source_ref=REF), image)
+                    for role in ("subscriber", "publisher")})
+        worker_lines = _worker_logs()
+        if queue:
+            with_queue = []
+            queue_count = 0
+            for line in worker_lines:
+                with_queue.append(line)
+                if "Processing (ns)" in line:
+                    queue_count += 1
+                    stamp = line.partition(" ")[0][:-1] + "500Z"
+                    with_queue.append(f"{stamp} [ForkPoolWorker-1] Queue wait (ns): {queue_count * 100}")
+            worker_lines = with_queue
+        if missing_processing:
+            worker_lines.pop(2)
+        native = b"".join((line.partition(" ")[0] + " stdout F "
+                            + line.partition(" ")[2] + "\n").encode() for line in worker_lines)
+        observed_runs = []
+        def prepare(run):
+            observed_runs.append(run)
+            run.cri_id = "c" * 64
+            run.observe("subscriber", worker, CONFIG)
+            publisher, = run.publishers
+            publisher.container_id = "d" * 64
+            publisher.verified = True
+            run.observe("publisher", endpoint, CONFIG)
+        def collect(run):
+            run.save("subscriber.cri", native)
+            run.save("publisher.3.stdout", ("\n".join(_publisher_logs()) + "\n").encode())
+            for role in runtime._expected_roles(scope.endpoints):
+                if role not in {*run.artifacts, "metrics.json", "samples.csv", "measurement.json"}:
+                    run.save(role, b"offline bound fixture\n")
+            return []
+        with (
+            mock.patch.object(runtime, "_scope", return_value=scope),
+            mock.patch.object(runtime._Run, "prepare", prepare),
+            mock.patch.object(runtime._Run, "create_publishers"),
+            mock.patch.object(runtime._Run, "ready"),
+            mock.patch.object(runtime._Run, "execute", side_effect=RuntimeError("original failure") if fail else None),
+            mock.patch.object(runtime._Run, "collect", collect),
+            mock.patch.object(runtime._Run, "cleanup", return_value=[]),
+        ):
+            try:
+                evidence = runtime.run_benchmark(None, None, None, None, (), None, directory)
+            except runtime.BenchmarkFailure as exc:
+                return directory, exc.evidence, observed_runs[0], exc
+        return directory, evidence, observed_runs[0], None
+
+    def test_old_and_new_images_preserve_original_summaries_and_functional_counts(self):
+        expected_counts, expected_metrics = runtime._metrics(_worker_logs(), {3: _publisher_logs()}, 2)
+        for queue in (False, True):
+            with self.subTest(queue=queue):
+                directory, evidence, _run, failure = self.run_fixture(queue=queue)
+                self.assertIsNone(failure)
+                self.assertEqual(evidence.status, "succeeded")
+                self.assertEqual(evidence.counts, expected_counts)
+                for key, value in expected_metrics.items():
+                    self.assertEqual(evidence.metrics[key], value)
+                self.assertEqual("subscriber.queue_wait_avg_ms" in evidence.metrics, queue)
+                metadata = json.loads((directory / evidence.artifacts["measurement.json"]).read_bytes())
+                self.assertEqual(metadata["direct_queue_complete"], queue)
+                self.assertFalse(metadata["study_data_complete"])
+                self.assertEqual(metadata["components"]["subscriber"]["container_id"], "c" * 64)
+                self.assertEqual(metadata["components"]["publisher.3"]["image"]["config_digest"], CONFIG)
+
+    def test_partial_measurements_survive_count_failure_and_original_execution_failure(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                directory, evidence, _run, failure = self.run_fixture(missing_processing=True, fail=fail)
+                self.assertIsNotNone(failure)
+                self.assertEqual(evidence.status, "execution_failed" if fail else "missing_required_data")
+                self.assertIn("original failure" if fail else "processed count", evidence.detail)
+                metadata = json.loads((directory / evidence.artifacts["measurement.json"]).read_bytes())
+                self.assertFalse(metadata["marginal_records_complete"])
+                self.assertTrue((directory / evidence.artifacts["samples.csv"]).is_file())
+
+    def test_moved_bundle_verifies_native_and_measurement_artifact_hashes(self):
+        directory, evidence, _run, failure = self.run_fixture(queue=True)
+        self.assertIsNone(failure)
+        result = bundle_result()
+        result.update({"procedure_id": "image_classification", "observed_images": list(evidence.images),
+                       "placements": list(evidence.placements), "counts": evidence.counts,
+                       "metrics": evidence.metrics, "resolved_inputs": evidence.resolved_inputs})
+        result_bundle.write_result_bundle(directory, result=result,
+            expected_artifact_roles=evidence.expected_artifact_roles, artifact_paths=evidence.artifacts)
+        moved = directory.with_name("moved")
+        directory.rename(moved)
+        loaded = result_bundle.load_result_bundle(moved)
+        self.assertTrue(loaded["acceptance"]["passed"])
+        metadata = json.loads((moved / loaded["artifacts"]["measurement.json"]["path"]).read_bytes())
+        native = metadata["components"]["subscriber"]
+        self.assertEqual(loaded["artifacts"]["subscriber.cri"]["sha256"],
+                         "sha256:" + native["native_sha256"])
+        (moved / loaded["artifacts"]["samples.csv"]["path"]).write_bytes(b"tampered")
+        with self.assertRaisesRegex(ValueError, "samples.csv"):
+            result_bundle.load_result_bundle(moved)
+
+
 class ResultFinalizerTests(unittest.TestCase):
     """Exercise finalization after coordinator teardown and preserve failure evidence."""
 

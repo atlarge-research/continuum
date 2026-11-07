@@ -73,7 +73,7 @@ def on_message(_client, _userdata, msg):
         _userdata: User data passed to callback (unused)
         msg (str): Received message
     """
-    work_queue.put([time.time_ns(), msg.payload])
+    work_queue.put([time.time_ns(), msg.payload, time.monotonic_ns()])
 
 
 def on_publish(_mqttc, _obj, _mid, _reason_code, _properties):
@@ -144,6 +144,7 @@ def do_tflite(queue):
         item = queue.get(block=True)
 
         start_time = time.time_ns()
+        queue_start = time.monotonic_ns()
         t_now = item[0]
         data = item[1]
 
@@ -207,6 +208,7 @@ def do_tflite(queue):
 
         sec_frame = time.time_ns() - start_time
         print("[%s] Processing (ns): %i\n" % (current.name, sec_frame), end="")
+        print("[%s] Queue wait (ns): %i\n" % (current.name, queue_start - item[2]), end="")
 
         # Send result back (currently only timestamp,
         # but adding real feedback is trivial and has no impact)

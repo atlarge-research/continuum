@@ -469,7 +469,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
             self.recipe._admit_builder(file, hashlib.sha256(file.read_bytes()).hexdigest(), output)
 
     def test_shipped_recipe_is_pinned_offline_and_keeps_source_print_protocol(self):
-        """Source API adaptations leave every print call and publisher entry guard intact."""
+        """Preserve historical prints and verify the one post-service queue observation."""
         for role in ("publisher", "subscriber"):
             directory = HELPER.parent / role
             dockerfile = (directory / "Dockerfile").read_text()
@@ -482,9 +482,43 @@ class ClassificationImageInputsTests(unittest.TestCase):
             self.assertNotIn("cp ", wrapper)
             source = directory / "src" / (role + ".py")
             tree = ast.parse(source.read_bytes())
-            prints = [ast.dump(node, include_attributes=False) for node in ast.walk(tree)
-                      if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-                      and node.func.id == "print"]
+            calls = [node for node in ast.walk(tree)
+                     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                     and node.func.id == "print"]
+            if role == "subscriber":
+                def containing(call, text):
+                    return any(isinstance(node, ast.Constant) and isinstance(node.value, str)
+                               and text in node.value for node in ast.walk(call))
+
+                added = [call for call in calls if containing(call, "Queue wait")]
+                self.assertEqual(len(added), 1)
+                queue_print, = added
+                expected = ast.parse(
+                    'print("[%s] Queue wait (ns): %i\\n" % '
+                    '(current.name, queue_start - item[2]), end="")'
+                ).body[0].value
+                self.assertEqual(ast.dump(queue_print), ast.dump(expected))
+                worker = next(node for node in tree.body
+                              if isinstance(node, ast.FunctionDef) and node.name == "do_tflite")
+                loop, = [node for node in worker.body if isinstance(node, ast.While)]
+                service_end, = [node for node in loop.body if isinstance(node, ast.Assign)
+                                and any(isinstance(target, ast.Name) and target.id == "sec_frame"
+                                        for target in node.targets)]
+                self.assertEqual(ast.dump(service_end),
+                                 ast.dump(ast.parse("sec_frame = time.time_ns() - start_time").body[0]))
+                processing, = [node for node in loop.body if isinstance(node, ast.Expr)
+                               and isinstance(node.value, ast.Call)
+                               and containing(node.value, "Processing (ns)")]
+                queue_statement, = [node for node in loop.body if isinstance(node, ast.Expr)
+                                    and node.value is queue_print]
+                send, = [node for node in loop.body if isinstance(node, ast.Expr)
+                         and isinstance(node.value, ast.Call)
+                         and containing(node.value, "Send result to source")]
+                self.assertLess(loop.body.index(service_end), loop.body.index(processing))
+                self.assertLess(loop.body.index(processing), loop.body.index(queue_statement))
+                self.assertLess(loop.body.index(queue_statement), loop.body.index(send))
+                calls = [call for call in calls if call is not queue_print]
+            prints = [ast.dump(node, include_attributes=False) for node in calls]
             goldens = {
                 "publisher": "9d2d03cd38bf137de920c87c0be259fbcb4b0d818904cd22801c3226cdd71f5c",
                 "subscriber": "e2420e6c26e9741754b4210515a63b83d4a0c66b38f8256a95de1960d041995e",
