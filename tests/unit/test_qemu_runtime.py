@@ -133,7 +133,7 @@ class QemuRuntimeTests(unittest.TestCase):
                     patch.object(runtime, "_create_workspace"),
                     patch.object(runtime.qemu, "start"),
                     patch.object(runtime.qemu, "bind_new_domains", return_value=(domains, ())),
-                    patch.object(runtime, "_verify_guest_ssh"),
+                    patch.object(runtime, "_verify_guest_ssh") as ssh,
                     patch.object(runtime.qemu, "destroy_bound_domains") as destroy,
                     patch.object(runtime.qemu, "scrub_unattached_seeds") as scrub,
                 ):
@@ -146,6 +146,35 @@ class QemuRuntimeTests(unittest.TestCase):
                     else:
                         destroy.assert_not_called()
                         scrub.assert_not_called()
+                    self.assertEqual(ssh.call_count, 1 if delete else 2)
+
+    def test_retained_producer_rechecks_exact_domains_after_publication(self):
+        for drift in ("disappeared", "swapped"):
+            with self.subTest(drift=drift):
+                launch = _phase_launch()
+                launch.config["infrastructure"]["delete"] = False
+                domains = _bound_fixture(launch)
+                changed = () if drift == "disappeared" else (
+                    replace(domains[0], uuid=str(UUID(int=999))), *domains[1:],
+                )
+                with (
+                    patch.object(runtime, "inspect", return_value=frozenset()),
+                    patch.object(runtime, "account_guard"),
+                    patch.object(runtime, "_create_workspace"),
+                    patch.object(runtime.qemu, "start"),
+                    patch.object(runtime.qemu, "bind_new_domains", side_effect=[
+                        (domains, ()), (domains, ()), (changed, ()),
+                    ]),
+                    patch.object(runtime, "_verify_guest_ssh"),
+                    patch.object(runtime.qemu, "destroy_bound_domains") as destroy,
+                    patch.object(runtime.qemu, "scrub_unattached_seeds"),
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "bindings changed"):
+                        with runtime.deploy(
+                            launch, base_installer=Mock(), **_deployment_options(launch),
+                        ):
+                            pass  # Successful publication cannot authorize changed identities.
+                destroy.assert_called_once_with(launch.config, launch.owner, domains)
 
     def test_partial_requested_teardown_scrubs_and_preserves_destroy_failure(self):
         """Secondary scrub failure must not replace the exact teardown error."""
@@ -897,6 +926,53 @@ class RetainedAdmissionTests(unittest.TestCase):
             self.assertIn("ssh", self.events)
         self.assertEqual(self.events[-1], "unlock")
         self.destroy.assert_not_called()
+
+    def test_verified_exit_callback_runs_after_final_ssh_only_on_normal_body(self):
+        completed = Mock(side_effect=lambda: self.events.append("complete"))
+        with patch.object(runtime, "_inspect_workspace_root"):
+            with runtime.admit_retained(
+                self.experiment, self.capacities, repo_root=self.repo,
+                reserved_ips=self.reserved, on_verified_exit=completed,
+            ):
+                self.events.append("body")
+        self.assertLess(self.events.index("body"), self.events.index("complete"))
+        self.assertEqual(self.events[-2:], ["complete", "unlock"])
+        self.assertIn("ssh", self.events[self.events.index("body"):])
+        completed.reset_mock()
+        with patch.object(runtime, "_inspect_workspace_root"):
+            with self.assertRaisesRegex(RuntimeError, "phase failed"):
+                with runtime.admit_retained(
+                    self.experiment, self.capacities, repo_root=self.repo,
+                    reserved_ips=self.reserved, on_verified_exit=completed,
+                ):
+                    raise RuntimeError("phase failed")
+        completed.assert_not_called()
+
+    def test_post_body_disk_drift_cannot_complete_attempt(self):
+        completed = Mock()
+        with patch.object(runtime, "_inspect_workspace_root"):
+            with self.assertRaises(RuntimeError):
+                with runtime.admit_retained(
+                    self.experiment, self.capacities, repo_root=self.repo,
+                    reserved_ips=self.reserved, on_verified_exit=completed,
+                ):
+                    self.disk_drift = True
+        completed.assert_not_called()
+
+    def test_explicit_retained_producer_accepts_exact_stock_base_recipes(self):
+        producer = self.resolve(["infrastructure"], prepare=True)
+        recipes = {
+            "k8s-main": runtime.qemu.BaseRecipe(
+                ("playbooks/resource_manager/k8s_base_install.yml",), {},
+            ),
+            "endpoint-runtime": runtime.qemu.BaseRecipe(
+                ("playbooks/resource_manager/endpoint_base_install.yml",), {},
+            ),
+        }
+        with patch.object(runtime, "admit_hosts", return_value=self.capacities):
+            launch = runtime.prepare(producer, repo_root=self.repo, base_recipes=recipes)
+        self.assertEqual(len(launch.guests), len(producer.infrastructure.resources))
+        self.assertFalse(launch.config["infrastructure"]["delete"])
 
     def test_prior_lock_must_describe_the_completed_preparation_leg(self):
         for targets in (["infrastructure"], ["infrastructure", "software"]):

@@ -1,0 +1,117 @@
+"""Private, single-use retained phase attempts; no live host calls."""
+
+from dataclasses import replace
+import unittest
+from unittest.mock import patch
+
+from input.configuration.resolved_lock import prepare_lock
+from input.configuration.runtime_receipt import ReceiptDurabilityError
+from modules.infrastructure.qemu import phase_attempt
+from modules.infrastructure.qemu.deployment_state import advance_state, write_state
+from tests.unit import test_qemu_runtime
+
+
+class PhaseAttemptTests(unittest.TestCase):
+    def setUp(self):
+        fixture = test_qemu_runtime.RetainedAdmissionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.base, self.lock_path = fixture.base, fixture.lock_path
+        self.state, self.experiment = fixture.state, fixture.experiment
+        self.owners, self.allocations = fixture.deployment.owners, fixture.deployment.allocations
+        self.directory = self.base.parent / "evidence"
+        self.directory.mkdir(mode=0o700)
+        self.prepared = prepare_lock(self.experiment)
+
+    def begin(self):
+        return phase_attempt.begin_attempt(
+            self.experiment, self.prepared, self.state, self.directory,
+        )
+
+    def test_preserves_exact_predecessors_and_blocks_replay(self):
+        lock = self.lock_path.read_bytes()
+        state = (self.base / ".continuum/state.json").read_bytes()
+        attempt = self.begin()
+        self.assertEqual((self.directory / "predecessor_lock.json").read_bytes(), lock)
+        self.assertEqual((self.directory / "predecessor_state.json").read_bytes(), state)
+        self.assertEqual(attempt.phase, "software")
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.begin()
+        self.assertEqual(attempt.path.stat().st_mode & 0o777, 0o600)
+
+    def test_rejects_foreign_prepared_and_symlink_receipt(self):
+        with self.assertRaisesRegex(ValueError, "prepared"):
+            phase_attempt.begin_attempt(
+                replace(self.experiment), self.prepared, self.state, self.directory,
+            )
+        target = self.lock_path.with_suffix(".saved")
+        self.lock_path.rename(target)
+        self.lock_path.symlink_to(target)
+        with self.assertRaises((ValueError, OSError)):
+            self.begin()
+        self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
+
+    def test_only_matching_success_can_complete_and_started_is_immutable(self):
+        attempt = self.begin()
+        started = attempt.path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "software"):
+            phase_attempt.complete_attempt(attempt, self.prepared, self.state)
+        self.assertEqual(attempt.path.read_bytes(), started)
+
+    def test_corrupt_existing_marker_fails_closed(self):
+        marker = self.base / ".continuum/phase_attempt.json"
+        marker.write_text("{broken", encoding="utf-8")
+        marker.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.begin()
+
+    def publish_software(self):
+        state = advance_state(
+            self.state, self.experiment, self.prepared, self.owners, self.allocations,
+            "software", self.state.created_at,
+        )
+        write_state(self.experiment, self.prepared, self.owners, self.allocations, state)
+        self.lock_path.write_bytes(self.prepared.serialized)
+        return state
+
+    def test_completion_binds_exact_success_and_never_replaces_started(self):
+        attempt = self.begin()
+        started = attempt.path.read_bytes()
+        state = self.publish_software()
+        completed = phase_attempt.complete_attempt(attempt, self.prepared, state)
+        self.assertTrue(completed.is_file())
+        self.assertEqual(attempt.path.read_bytes(), started)
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.begin()
+
+    def test_completion_sync_uncertainty_always_preserves_started_marker(self):
+        attempt = self.begin()
+        started = attempt.path.read_bytes()
+        state = self.publish_software()
+        publish = phase_attempt.write_private_receipt
+
+        def uncertain(*args):
+            publish(*args)
+            raise ReceiptDurabilityError("completion directory sync uncertain")
+
+        with patch.object(phase_attempt, "write_private_receipt", side_effect=uncertain):
+            with self.assertRaises(ReceiptDurabilityError):
+                phase_attempt.complete_attempt(attempt, self.prepared, state)
+        self.assertEqual(attempt.path.read_bytes(), started)
+        with self.assertRaisesRegex(ValueError, "attempt"):
+            self.begin()
+
+    def test_changed_state_or_started_bytes_cannot_complete(self):
+        attempt = self.begin()
+        state = self.publish_software()
+        with self.assertRaisesRegex(ValueError, "software"):
+            phase_attempt.complete_attempt(
+                attempt, self.prepared, replace(state, guests=tuple(reversed(state.guests))),
+            )
+        attempt.path.write_bytes(b"{}\n")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            phase_attempt.complete_attempt(attempt, self.prepared, state)
+
+
+if __name__ == "__main__":
+    unittest.main()

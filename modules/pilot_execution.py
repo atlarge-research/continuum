@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
-from dataclasses import dataclass, field
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 from ipaddress import IPv4Address
@@ -18,6 +18,7 @@ import tempfile
 from uuid import uuid4
 
 from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
+from infrastructure.machine import Machine
 from infrastructure.orchestration_schema import guest_login_name, tier_from_base_name
 from infrastructure.owned_registry import (
     owned_registry,
@@ -38,6 +39,7 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
+from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
     record_infrastructure,
@@ -180,7 +182,7 @@ def _trusted_ancestors(path: Path) -> None:
             raise ValueError(f"pilot path has an untrusted ancestor: {ancestor}")
 
 
-def load_admission(path: Path) -> PilotAdmission:
+def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     """Read one owner-private JSON receipt without following its final symlink."""
     path = Path(path)
     if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
@@ -237,13 +239,13 @@ def load_admission(path: Path) -> PilotAdmission:
     base, evidence = admission.base_path, admission.evidence_root
     if (
         not base.is_dir() or base.stat().st_uid != admission.uid
-        or base.stat().st_mode & 0o022 or any(base.iterdir())
+        or base.stat().st_mode & 0o022 or (not retained and any(base.iterdir()))
         or not evidence.is_dir() or evidence.stat().st_uid != admission.uid
         or stat.S_IMODE(evidence.stat().st_mode) != 0o700
         or evidence == base or evidence in base.parents or base in evidence.parents
     ):
         raise ValueError(
-            "pilot requires an empty owned QEMU directory and separate private evidence"
+            "pilot requires an admitted owned QEMU directory and separate private evidence"
         )
     _trusted_ancestors(base)
     _trusted_ancestors(evidence)
@@ -286,6 +288,23 @@ def _validate_pilot(experiment, prepared, admission):
 
 
 def _validate_classification_scope(experiment, phase):
+    controllers, workers, endpoints = _validate_stock_topology(experiment)
+    benchmark = experiment.benchmark
+    assigned = set(benchmark.assigned_vm_ids)
+    entry, = phase.actions
+    images = {image.role: set(image.target_vm_ids) for image in phase.images}
+    if (
+        not workers <= assigned <= controllers | workers
+        or benchmark.config["applications_per_worker"] != 1
+        or entry.owner.id != benchmark.id or not isinstance(entry.action, ModuleInvocation)
+        or entry.action.participant_capability != "capability.endpoint_runtime"
+        or set(entry.action.vm_ids) != assigned | endpoints
+        or images != {"subscriber": workers, "publisher": endpoints}
+    ):
+        raise ValueError("pilot classification targets differ from the qualified assignments")
+
+
+def _validate_stock_topology(experiment):
     resources = experiment.infrastructure.resources
     controllers = {
         vm.vm_id for vm in resources if vm.tier == "cloud" and vm.tags.get("role") == "controller"
@@ -302,19 +321,7 @@ def _validate_classification_scope(experiment, phase):
     if assignments != {"kubernetes": controllers | workers, "endpoint_runtime": endpoints}:
         raise ValueError("pilot software must own the exact cloud and endpoint assignments")
 
-    benchmark = experiment.benchmark
-    assigned = set(benchmark.assigned_vm_ids)
-    entry, = phase.actions
-    images = {image.role: set(image.target_vm_ids) for image in phase.images}
-    if (
-        not workers <= assigned <= controllers | workers
-        or benchmark.config["applications_per_worker"] != 1
-        or entry.owner.id != benchmark.id or not isinstance(entry.action, ModuleInvocation)
-        or entry.action.participant_capability != "capability.endpoint_runtime"
-        or set(entry.action.vm_ids) != assigned | endpoints
-        or images != {"subscriber": workers, "publisher": endpoints}
-    ):
-        raise ValueError("pilot classification targets differ from the qualified assignments")
+    return controllers, workers, endpoints
 
 
 def _base_recipes(experiment, admission):
@@ -506,4 +513,262 @@ def run_pilot(
         raise failure from exc
     if failure is not None:
         raise failure
+    return result
+
+
+@dataclass(frozen=True)
+class RetainedLegCompletion:
+    """Historical retained-leg result; no benchmark result or deletion claim."""
+
+    run_id: str
+    directory: Path
+    lock_sha256: str
+    phase_completed: Phase | None
+    guests: str
+    cleanup: str
+    primary_failure: BaseException | None
+    cleanup_failures: tuple[tuple[str, BaseException], ...]
+    uncertain_resources: tuple[str, ...]
+    same_source_revision: str = "operator-precondition"
+
+
+class RetainedLegFailure(RuntimeError):
+    """Preserve primary and independent cleanup evidence for a failed retained leg."""
+
+    def __init__(self, completion):
+        self.completion = completion
+        primary = completion.primary_failure
+        super().__init__(str(primary) if primary is not None else "retained leg cleanup failed")
+
+
+def _raise_retained_failure(progress):
+    if progress.primary is not None:
+        raise progress.primary
+    if progress.cleanup_failures:
+        raise PilotCleanupFailure(tuple(progress.cleanup_failures))
+    if progress.uncertain_resources:
+        raise RuntimeError("retained leg resource entry was uncertain")
+
+
+@contextmanager
+def _producer_deployment(manager, progress):
+    """Deliver producer failures to rollback while retaining independent evidence."""
+    entered = False
+    try:
+        with manager as deployment:
+            entered = True
+            progress.deployment_entered = True
+            try:
+                yield deployment
+            except BaseException as exc:
+                progress.primary = exc
+                raise
+    except BaseException as exc:
+        # RUN rollback is best effort and logs failures. Its return cannot prove
+        # complete teardown, so every failed producer records that uncertainty.
+        progress.uncertain_resources.append("qemu-rollback" if entered else "qemu")
+        if progress.primary is None:
+            progress.primary = exc
+        elif exc is not progress.primary:
+            progress.cleanup_failures.append(("qemu-rollback", exc))
+        raise
+
+
+def _retained_plan(experiment, admission):
+    qemu_runtime._validate_local_scope(experiment)
+    options = experiment.provider.config
+    producer = experiment.run.targets == ("infrastructure",)
+    if (
+        options["delete_on_exit"] or Path(options["base_path"]) != admission.base_path
+        or experiment.benchmark is not None
+        or sorted(module.descriptor.name for module in experiment.software)
+        != sorted(_BASE_PLAYBOOKS)
+        or (producer and (
+            not experiment.run.prepare_for_resume or experiment.run.required_prior_phase is not None
+        ))
+        or (not producer and (
+            experiment.run.targets != ("software",) or experiment.run.prepare_for_resume
+            or experiment.run.required_prior_phase != "infrastructure"
+        ))
+    ):
+        raise ValueError("retained pilot requires exact infrastructure preparation or software resume")
+    _validate_stock_topology(experiment)
+    # Preflight the full software install intent even when this leg only provisions bases.
+    install = replace(experiment, run=replace(
+        experiment.run, targets=("software",), prepare_for_resume=False,
+        required_prior_phase="infrastructure",
+    ))
+    images = prepare_lock(install).plan.image_declarations
+    if len(images) != 9:
+        raise ValueError("retained pilot requires the exact nine stock software image pins")
+    return producer, images
+
+
+def _resume_software(
+    experiment, prepared, admission, deployment, directory, run_id, transport, batch,
+    flannel, attest_sshd, progress, repo_root,
+):
+    declarations = prepared.plan.image_declarations
+    vm_ids = tuple(sorted({vm_id for image in declarations for vm_id in image.target_vm_ids}))
+    bound = {guest.vm_id: guest for guest in deployment.bindings}
+    targets = {vm_id: bound[vm_id] for vm_id in vm_ids}
+    # Loaded sshd policy attestation mutates guests; begin_attempt must precede this call.
+    proofs = attest_sshd(deployment, vm_ids)
+    with ExitStack() as inner:
+        try:
+            registry = _enter_owned(
+                inner, owned_registry(directory, run_id.hex, admission.registry_port),
+                "registry", progress,
+            )
+            staged = stage_pinned_images(
+                batch, registry, transport,
+                max_declared_blob_bytes=admission.max_declared_blob_bytes,
+            )
+            forwards = _enter_owned(
+                inner, registry_forwards(
+                    registry, declarations, staged, targets, ssh_key=deployment.ssh_key,
+                    known_hosts=deployment.known_hosts, ssh_admissions=proofs,
+                ), "forwards", progress,
+            )
+            config = {
+                "base": str(repo_root), "username": deployment.owners[0].login,
+                "infrastructure": {"base_path": str(admission.base_path)},
+            }
+            runner = AnsibleRunner(config, (Machine("local", True),))
+            execute_software(
+                experiment, prepared.plan, deployment.bindings, runner,
+                ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
+                invocation_dir=directory, staged_images=staged, forwards=forwards,
+                flannel_source=flannel,
+            )
+            forwards.assert_live()
+        except BaseException as exc:
+            progress.primary = exc
+    # Resources see normal independent exits. Fail inside retained admission so its
+    # verified-exit callback cannot run when either execution or cleanup failed.
+    _raise_retained_failure(progress)
+
+
+def run_retained_leg(source, admission_path, *, repo_root, attest_sshd):
+    """Execute only infra preparation or its single software continuation.
+
+    Same source revision is an operator precondition. Receipts cannot establish
+    code identity, live availability, retry authority, or benchmark reuse.
+    """
+    experiment = resolve_experiment(source)
+    prepared = prepare_lock(experiment)
+    software = experiment.run.targets == ("software",)
+    admission = load_admission(admission_path, retained=software)
+    producer, declarations = _retained_plan(experiment, admission)
+    scoped_ssh_options(admission.base_path / ".continuum/ssh/known_hosts")
+    flannel = _read_flannel(admission.flannel_manifest)
+    progress = _Progress()
+    run_id, directory = uuid4(), None
+    with ExitStack() as outer:
+        try:
+            transport = _enter_owned(outer, RegctlTransport(admission.regctl), "regctl", progress)
+            batch = preflight_pinned_images(
+                declarations, transport, mode=experiment.run.registry_refresh,
+            )
+            require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
+            preflight_owned_registry(admission.registry_port)
+            launch = None
+            if producer:
+                launch = qemu_runtime.prepare(
+                    experiment, repo_root=repo_root, base_recipes=_base_recipes(experiment, admission),
+                )
+                if launch.addresses != frozenset(admission.reserved_ips):
+                    raise ValueError("planned QEMU addresses differ from the admitted allocation")
+            directory = admission.evidence_root / run_id.hex
+            directory.mkdir(mode=0o700)
+            validate_registry_invocation(directory, run_id.hex, admission.registry_port)
+            write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _validate_host(admission)
+            if producer:
+                with _producer_deployment(
+                    qemu_runtime.deploy(
+                        launch, bridge=admission.bridge, gateway=admission.gateway,
+                        reserved_ips=admission.reserved_ips, libvirt_uid=admission.libvirt_uid,
+                        base_installer=_base_installer(launch, directory),
+                    ), progress,
+                ) as deployment:
+                    state_args = (experiment, prepared, deployment.owners, deployment.allocations)
+                    state = record_infrastructure(
+                        *state_args, str(run_id), deployment.bindings, datetime.now(timezone.utc),
+                    )
+                    write_private_receipt(
+                        admission.base_path / ".continuum/experiment_lock.json",
+                        prepared.serialized, "lock",
+                    )
+                    write_state(*state_args, state)
+                    progress.phase = state.phase_completed
+            else:
+                capacities = qemu_runtime.admit_hosts({}, (Machine("local", True),))
+                attempt, completed_state = None, None
+
+                def finish():
+                    complete_attempt(attempt, prepared, completed_state)
+
+                with qemu_runtime.admit_retained(
+                    experiment, capacities, repo_root=repo_root,
+                    reserved_ips=admission.reserved_ips, on_verified_exit=finish,
+                ) as (state, deployment):
+                    progress.deployment_entered = True
+                    progress.phase = state.phase_completed
+                    attempt = begin_attempt(experiment, prepared, state, directory)
+                    _resume_software(
+                        experiment, prepared, admission, deployment, directory, run_id,
+                        transport, batch, flannel, attest_sshd, progress, repo_root,
+                    )
+                    state_args = (experiment, prepared, deployment.owners, deployment.allocations)
+                    completed_state = advance_state(
+                        state, *state_args, "software", datetime.now(timezone.utc),
+                    )
+                    write_state(*state_args, completed_state)
+                    progress.phase = completed_state.phase_completed
+                    write_private_receipt(
+                        admission.base_path / ".continuum/experiment_lock.json",
+                        prepared.serialized, "lock",
+                    )
+        except BaseException as exc:
+            if progress.primary is None:
+                progress.primary = exc
+    if directory is None:
+        _raise_retained_failure(progress)
+        raise RuntimeError("retained leg did not allocate evidence")
+    cleanup = "verified"
+    if progress.cleanup_failures:
+        cleanup = "failed"
+    elif progress.uncertain_resources or not progress.deployment_entered:
+        cleanup = "unverified"
+    result = RetainedLegCompletion(
+        str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
+        progress.phase, "intentionally-retained" if (
+            progress.deployment_entered and "qemu-rollback" not in progress.uncertain_resources
+        ) else "unverified",
+        cleanup, progress.primary, tuple(progress.cleanup_failures), tuple(progress.uncertain_resources),
+    )
+    try:
+        write_private_receipt(directory / "retained_leg.json", canonical_json({
+            "kind": "ContinuumRetainedLeg", "schema_version": 1,
+            "run_id": result.run_id, "lock_sha256": result.lock_sha256,
+            "phase_completed": result.phase_completed, "guests": result.guests,
+            "temporary_resource_cleanup": result.cleanup,
+            "primary_failure_type": (
+                type(result.primary_failure).__name__ if result.primary_failure is not None else None
+            ),
+            "cleanup_failures": [
+                {"resource": name, "failure_type": type(error).__name__}
+                for name, error in result.cleanup_failures
+            ],
+            "uncertain_resources": result.uncertain_resources,
+            "same_source_revision": result.same_source_revision,
+        }) + b"\n", "retained leg")
+    except BaseException as exc:
+        if result.primary_failure is None:
+            result = replace(result, primary_failure=exc)
+        else:
+            logging.error("Could not publish failed retained-leg evidence")
+    if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
+        raise RetainedLegFailure(result) from result.primary_failure
     return result

@@ -88,17 +88,24 @@ def _validate_local_scope(experiment):
 def _validate_scope(experiment, base_recipes):
     _validate_local_scope(experiment)
     if (
-        experiment.run.prepare_for_resume
-        or experiment.run.required_prior_phase is not None
+        experiment.run.required_prior_phase is not None
     ):
         raise ValueError("QEMU pilot does not support retained resume")
     if not experiment.software:
-        if experiment.run.targets != ("infrastructure",) or experiment.benchmark or base_recipes:
+        if (
+            experiment.run.targets != ("infrastructure",) or experiment.benchmark or base_recipes
+            or experiment.run.prepare_for_resume
+        ):
             raise ValueError("QEMU pilot without selected software requires infrastructure only")
     elif experiment.run.targets not in (
         ("infrastructure", "software"), ("infrastructure", "software", "benchmark"),
     ):
-        raise ValueError("QEMU pilot base recipes require fresh infrastructure and software")
+        if (
+            experiment.run.targets != ("infrastructure",)
+            or not experiment.run.prepare_for_resume or experiment.benchmark is not None
+            or experiment.provider.config["delete_on_exit"]
+        ):
+            raise ValueError("QEMU pilot base recipes require fresh phases or retained preparation")
 
 
 def _select_recipes(experiment, base_recipes):
@@ -523,11 +530,13 @@ def _load_retained_state(experiment, workspace, allocations):
 
 
 @contextmanager
-def admit_retained(experiment, capacities, *, repo_root, reserved_ips):
+def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None):
     """Hold the UID guard through retained identity verification and the caller's body.
 
     The caller must use the same source revision and establish separate authority
-    for phase execution or recovery from a partially attempted phase.
+    for phase execution or recovery from a partially attempted phase. The optional
+    callback runs only after a normal body exit and final exact domain and pinned
+    SSH checks, under the guard; callers must raise body and cleanup failures.
     """
     _validate_local_scope(experiment)
     if experiment.run.required_prior_phase not in ("infrastructure", "software"):
@@ -550,6 +559,11 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips):
         _verify_guest_ssh(launch, timeout_seconds=30)
         qemu.verify_bound_domains(launch.config, launch.owner, domains)
         yield state, _deployment(launch, domains)
+        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        _verify_guest_ssh(launch, timeout_seconds=30)
+        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        if on_verified_exit is not None:
+            on_verified_exit()
 
 
 def _rollback(config, owner, baseline, bound):
@@ -608,6 +622,14 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
             yield deployment
+            if not delete_on_exit:
+                observed, problems = qemu.bind_new_domains(config, owner, baseline)
+                if problems or set(observed) != set(bound):
+                    raise RuntimeError("QEMU domain bindings changed before retained completion")
+                _verify_guest_ssh(launch)
+                observed, problems = qemu.bind_new_domains(config, owner, baseline)
+                if problems or set(observed) != set(bound):
+                    raise RuntimeError("QEMU domain bindings changed during retained final SSH")
         except BaseException:
             _rollback(config, owner, baseline, bound)
             raise

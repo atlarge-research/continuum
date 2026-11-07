@@ -35,6 +35,7 @@ from modules.pilot_execution import (
     load_admission,
     run_pilot,
 )
+from modules import pilot_execution
 from input.configuration.resolved_lock import prepare_lock
 from tests.unit import test_owned_plan
 
@@ -106,6 +107,178 @@ class PilotExecutionTests(unittest.TestCase):
         self.write_admission()
         self.events = []
         self.registry = OwnedRegistry("127.0.0.1:5000", "127.0.0.1:5000", "a" * 64, True, "b" * 32)
+
+    def retained_experiment(self, software=False):
+        return replace(
+            self.experiment, benchmark=None,
+            provider=replace(self.experiment.provider, config={
+                **self.experiment.provider.config, "delete_on_exit": False,
+            }),
+            run=replace(self.experiment.run, targets=("software",) if software else (
+                "infrastructure",
+            ), prepare_for_resume=not software,
+                        required_prior_phase="infrastructure" if software else None),
+        )
+
+    def invoke_retained(self, *, software=False, fail=None):
+        experiment = self.retained_experiment(software)
+        if software:
+            prior = self.retained_experiment()
+            prepared = prepare_lock(prior)
+            directory = self.base / ".continuum"
+            directory.mkdir(mode=0o700)
+            (directory / "experiment_lock.json").write_bytes(prepared.serialized)
+            (directory / "experiment_lock.json").chmod(0o600)
+            self.prior_state = pilot_execution.record_infrastructure(
+                prior, prepared, self.owners, self.deployment.allocations,
+                str(UUID(int=100)), self.deployment.bindings,
+                pilot_execution.datetime.now(pilot_execution.timezone.utc),
+            )
+            write_state(prior, prepared, self.owners, self.deployment.allocations, self.prior_state)
+            self.raw["reserved_ips"] = sorted(g.ip for g in self.deployment.bindings)
+            self.write_admission()
+
+        @contextmanager
+        def deploy(*_args, **_kwargs):
+            self.events.append("deploy")
+            try:
+                yield self.deployment
+            except BaseException:
+                self.events.append("rollback")
+                if fail == "publication and rollback":
+                    raise RuntimeError("rollback failed")
+                raise
+            self.events.append("retain")
+
+        @contextmanager
+        def retained(*_args, on_verified_exit, **_kwargs):
+            self.events.append("admit")
+            yield self.prior_state, self.deployment
+            self.events.append("final identity")
+            if fail == "identity":
+                raise RuntimeError("final identity")
+            on_verified_exit()
+            self.events.append("retained exit")
+
+        @contextmanager
+        def resource(name):
+            self.events.append(name)
+            if fail == name + " enter":
+                raise RuntimeError(name + " enter")
+            yield self.registry if name == "registry" else Mock(spec=["assert_live"])
+            self.events.append("close " + name)
+            if fail in {name + " cleanup", "both"}:
+                raise RuntimeError(name + " cleanup")
+
+        def attest(*_args):
+            self.assertTrue((self.base / ".continuum/phase_attempt.json").exists())
+            self.events.append("sshd")
+            return {}
+
+        def execute(*_args, **_kwargs):
+            self.events.append("software")
+            if fail in {"software", "both"}:
+                raise RuntimeError("software")
+
+        def save(*args):
+            if fail in {"publication", "publication and rollback"}:
+                raise RuntimeError("publication failed")
+            result = write_state(*args)
+            if fail == "state sync" and args[-1].phase_completed == "software":
+                raise ReceiptDurabilityError("state replaced but directory sync failed")
+            return result
+
+        with ExitStack() as stack:
+            prefix = "modules.pilot_execution."
+            for name, effect in {
+                "resolve_experiment": Mock(return_value=experiment),
+                "qemu_runtime.prepare": Mock(return_value=self.launch),
+                "qemu_runtime.deploy": deploy,
+                "qemu_runtime.admit_retained": retained,
+                "qemu_runtime.admit_hosts": Mock(return_value=()),
+                "RegctlTransport": Mock(return_value=ExitStack()),
+                "preflight_pinned_images": Mock(return_value=object()),
+                "require_cold_blob_budget": Mock(), "preflight_owned_registry": Mock(),
+                "owned_registry": lambda *_args: resource("registry"),
+                "registry_forwards": lambda *_args, **_kwargs: resource("forwards"),
+                "stage_pinned_images": Mock(return_value=()),
+                "execute_software": execute,
+                "_read_flannel": Mock(return_value=b"fixture"),
+                "AnsibleRunner": Mock(), "_base_installer": Mock(),
+                "write_state": save,
+            }.items():
+                stack.enter_context(patch(prefix + name, effect))
+            return pilot_execution.run_retained_leg(
+                "fixture.yaml", self.path, repo_root=self.root, attest_sshd=attest,
+            )
+
+    def test_retained_producer_has_only_infrastructure_and_no_synthetic_benchmark(self):
+        result = self.invoke_retained()
+        self.assertEqual(result.phase_completed, "infrastructure")
+        self.assertEqual(result.guests, "intentionally-retained")
+        self.assertEqual(self.events, ["deploy", "retain"])
+        self.assertFalse(hasattr(result, "benchmark"))
+        receipt = json.loads((result.directory / "retained_leg.json").read_bytes())
+        self.assertEqual(receipt["same_source_revision"], "operator-precondition")
+        self.assertNotIn("benchmark", receipt)
+
+    def test_producer_publication_failure_reaches_rollback_and_preserves_primary(self):
+        with self.assertRaisesRegex(RuntimeError, "publication failed") as failure:
+            self.invoke_retained(fail="publication and rollback")
+        self.assertEqual(self.events, ["deploy", "rollback"])
+        completion = failure.exception.completion
+        self.assertEqual(str(completion.primary_failure), "publication failed")
+        self.assertEqual(str(completion.cleanup_failures[0][1]), "rollback failed")
+        self.assertEqual(completion.uncertain_resources, ("qemu-rollback",))
+        self.assertEqual(completion.guests, "unverified")
+        self.assertIsNone(completion.phase_completed)
+
+    def test_retained_software_attempt_completes_after_inner_cleanup_and_final_identity(self):
+        result = self.invoke_retained(software=True)
+        self.assertEqual(result.phase_completed, "software")
+        self.assertEqual(self.events, ["admit", "sshd", "registry", "forwards", "software",
+                                       "close forwards", "close registry", "final identity",
+                                       "retained exit"])
+        self.assertTrue((self.base / ".continuum/phase_attempt_completed.json").exists())
+        self.assertTrue((result.directory / "predecessor_lock.json").is_file())
+
+    def test_retained_software_failure_and_cleanup_cannot_publish_completion(self):
+        with self.assertRaisesRegex(RuntimeError, "software") as failure:
+            self.invoke_retained(software=True, fail="both")
+        self.assertEqual(len(failure.exception.completion.cleanup_failures), 2)
+        self.assertFalse((self.base / ".continuum/phase_attempt_completed.json").exists())
+        self.assertTrue((self.base / ".continuum/phase_attempt.json").exists())
+        self.assertNotIn("final identity", self.events)
+
+    def test_retained_post_body_identity_failure_leaves_started_attempt(self):
+        with self.assertRaisesRegex(RuntimeError, "final identity"):
+            self.invoke_retained(software=True, fail="identity")
+        self.assertFalse((self.base / ".continuum/phase_attempt_completed.json").exists())
+        self.assertTrue((self.base / ".continuum/phase_attempt.json").exists())
+
+    def test_retained_state_sync_uncertainty_keeps_last_confirmed_phase(self):
+        with self.assertRaisesRegex(RuntimeError, "directory sync") as failure:
+            self.invoke_retained(software=True, fail="state sync")
+        self.assertEqual(failure.exception.completion.phase_completed, "infrastructure")
+        self.assertTrue((self.base / ".continuum/phase_attempt.json").exists())
+        self.assertFalse((self.base / ".continuum/phase_attempt_completed.json").exists())
+
+    def test_uncertain_registry_entry_does_not_complete_or_claim_cleanup(self):
+        with self.assertRaisesRegex(RuntimeError, "registry enter") as failure:
+            self.invoke_retained(software=True, fail="registry enter")
+        self.assertEqual(failure.exception.completion.cleanup, "unverified")
+        self.assertEqual(failure.exception.completion.uncertain_resources, ("registry",))
+        self.assertNotIn("final identity", self.events)
+
+    def test_retained_wrong_topology_fails_before_transport_or_evidence(self):
+        self.experiment = replace(self.experiment, infrastructure=replace(
+            self.experiment.infrastructure,
+            resources=self.experiment.infrastructure.resources[:-1],
+        ))
+        with self.assertRaisesRegex(ValueError, "one controller"):
+            self.invoke_retained()
+        self.assertEqual(self.events, [])
+        self.assertEqual(list(self.evidence.iterdir()), [])
 
     def write_admission(self):
         self.path.write_text(json.dumps(self.raw), encoding="utf-8")
