@@ -6,17 +6,20 @@ from __future__ import annotations
 
 import base64
 import binascii
+from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 from ipaddress import IPv4Address
 import json
 import logging
+import math
 import os
 import re
 import shlex
 import sys
 import time
+from types import MappingProxyType
 from xml.etree import ElementTree
 
 import yaml
@@ -218,14 +221,16 @@ def _confirm_base_vms_stopped(config, selected_entries):
             )
 
 
-def _select_base_image_rebuilds(config, machines, timezone=None):
+def _select_base_image_rebuilds(config, machines, timezone=None, *, expected_by_slot=None):
     """Validate owners, invalidate every participant, then clean invalid caches."""
     timezone = _controller_timezone() if timezone is None else timezone
     # Complete controller-side recipe validation before touching any owner marker.
     recipes = [
-        (machine, raw_name, _expected_base_image_metadata(
-            config, machines, raw_name, timezone=timezone
-        ))
+        (
+            machine, raw_name,
+            _expected_base_image_metadata(config, machines, raw_name, timezone=timezone)
+            if expected_by_slot is None else expected_by_slot[raw_name],
+        )
         for machine in machines
         for raw_name in machine.base_names
     ]
@@ -499,7 +504,7 @@ def _resolved_recipe_value(value, context, label):
         raise RuntimeError("Cannot resolve QEMU base recipe %s: %s" % (label, exc)) from exc
 
 
-def _copied_base_recipe_inputs(config, roles):
+def _copied_base_recipe_inputs(config, roles, variables=None):
     """Return required copied files and values actually consumed by these roles."""
     copied = []
     inputs = {}
@@ -518,8 +523,12 @@ def _copied_base_recipe_inputs(config, roles):
         "kubeversion_major": version[:-2],
         "continuum_kubeversion_major": version[:-2],
     }
+    variables = variables or {}
+    context.update(variables)
     if relevant.intersection({"containerd_setup", "docker_setup"}):
-        inputs["registry"] = config.get("registry", "")
+        inputs["registry"] = variables.get(
+            "registry_ip", variables.get("continuum_registry_ip", config.get("registry", "")),
+        )
     for name, path, overrides in roles:
         key = {"containerd_setup": "rm_containerd_setup_config_src",
                "k8s_binary_override": "rm_k8s_binary_override_tarball_path",
@@ -528,7 +537,7 @@ def _copied_base_recipe_inputs(config, roles):
             continue
         defaults_path = os.path.join(path, "defaults", "main.yml")
         defaults = _recipe_yaml(defaults_path) or {}
-        value = overrides.get(key, defaults.get(key))
+        value = variables.get(key, overrides.get(key, defaults.get(key)))
         resolved = _resolved_recipe_value(value, context, key)
         if name == "kubeedge_prereqs":
             inputs["kubeedge_repo_major_minor"] = resolved
@@ -584,18 +593,65 @@ def _controller_timezone():
     return target
 
 
+@dataclass(frozen=True)
+class BaseRecipe:
+    """Ordered playbooks and effective scalar variables for one scoped base slot."""
+
+    playbooks: tuple[str, ...]
+    variables: Mapping[str, str | bool | int | float]
+
+    def __post_init__(self):
+        if (
+            not isinstance(self.playbooks, tuple)
+            or any(not isinstance(path, str) or not path for path in self.playbooks)
+            or len(set(self.playbooks)) != len(self.playbooks)
+        ):
+            raise ValueError("QEMU base recipe playbooks must be an ordered unique tuple")
+        if not isinstance(self.variables, Mapping) or any(
+            not isinstance(key, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key)
+            or not isinstance(value, (str, bool, int, float))
+            or (isinstance(value, float) and not math.isfinite(value))
+            for key, value in self.variables.items()
+        ):
+            raise ValueError("QEMU base recipe variables must be named finite scalars")
+        object.__setattr__(self, "variables", MappingProxyType(dict(self.variables)))
+
+
+def validate_stock_base_recipe(name, recipe):
+    """Reject both explicit and legacy hostname-triggered binary overrides."""
+    if recipe.variables.get("continuum_install_binary_override") or (
+        "playbooks/resource_manager/k8s_base_install.yml" in recipe.playbooks
+        and any(token in name for token in ("kubecontrol", "kube_kata"))
+    ):
+        raise ValueError(f"QEMU stock base recipe {name!r} forbids the binary override")
+
+
+def _canonical_base_recipe(config, raw_base_name):
+    if "qemu_base_recipes" not in config:
+        return None
+    recipe = config["qemu_base_recipes"].get(raw_base_name)
+    if not isinstance(recipe, BaseRecipe):
+        raise ValueError(f"Missing canonical QEMU base recipe for {raw_base_name}")
+    validate_stock_base_recipe(raw_base_name, recipe)
+    return recipe
+
+
 def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None):
     """Return the expected ready-marker payload for one base image."""
-    normalized_name = orchestration_schema.normalized_base_name(raw_base_name)
-    playbooks = _base_install_playbooks_for_base_names(
-        config,
-        machines,
-        [normalized_name],
-    )
+    recipe = _canonical_base_recipe(config, raw_base_name)
+    if recipe is None:
+        normalized_name = orchestration_schema.normalized_base_name(raw_base_name)
+        playbooks = _base_install_playbooks_for_base_names(config, machines, [normalized_name])
+        variables = None
+    else:
+        playbooks = list(recipe.playbooks)
+        variables = dict(recipe.variables)
     recipe_inputs = {
         "timezone": _controller_timezone() if timezone is None else timezone,
         "mahimahi_enabled": _mahimahi_enabled(config),
     }
+    if variables is not None:
+        recipe_inputs["canonical_variables"] = variables
     source_files = []
     if recipe_inputs["mahimahi_enabled"]:
         source = os.path.join(
@@ -605,11 +661,15 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         source_files = _files_under(source, exclude_git=True)
     fingerprint_playbooks = playbooks + ["playbooks/infrastructure/common_base_install.yml"]
     roles = _base_recipe_roles(config, fingerprint_playbooks, raw_base_name)
-    copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles)
+    if variables is None:
+        copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles)
+    else:
+        copied_files, copied_inputs = _copied_base_recipe_inputs(config, roles, variables)
     source_files.extend(copied_files)
     recipe_inputs.update(copied_inputs)
-    recipe_inputs["preloaded_images"] = image_registry.qemu_base_preload_identities(
-        config, machines, raw_base_name
+    recipe_inputs["preloaded_images"] = (
+        image_registry.qemu_base_preload_identities(config, machines, raw_base_name)
+        if recipe is None else []
     )
     return {
         "schema_version": 1,
@@ -673,18 +733,24 @@ def _base_image_cache_invalid_reason(config, machines, raw_base_name, machine=No
     return None
 
 
-def _canonical_base_image_metadata(config, machines, raw_base_name, timezone=None):
+def _canonical_base_image_metadata(config, machines, raw_base_name, timezone=None, *, expected=None):
     """Return deterministic canonical schema-v1 ready metadata bytes."""
-    payload = _expected_base_image_metadata(config, machines, raw_base_name, timezone=timezone)
+    payload = expected
+    if payload is None:
+        payload = _expected_base_image_metadata(config, machines, raw_base_name, timezone=timezone)
     return (json.dumps(payload, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
-def _write_base_image_metadata(config, machines, raw_base_name, machine=None, timezone=None):
+def _write_base_image_metadata(
+    config, machines, raw_base_name, machine=None, timezone=None, *, expected=None,
+):
     """Atomically publish ready metadata on one owning physical host."""
     if machine is None:
         machine = m.Machine("localhost", True)
     encoded_payload = base64.b64encode(
-        _canonical_base_image_metadata(config, machines, raw_base_name, timezone=timezone)
+        _canonical_base_image_metadata(
+            config, machines, raw_base_name, timezone=timezone, expected=expected,
+        )
     ).decode("ascii")
     response = _host_cache_operation(
         machine,
@@ -1386,23 +1452,65 @@ def os_image(config, machines, runner=None):
         logging.info("OS image is already there")
 
 
-def base_image(config, machines, runner=None):
+def _validate_canonical_base_install(config, machines, base_installer):
+    if "qemu_base_recipes" not in config:
+        return
+    names = [name for machine in machines for name in machine.base_names]
+    recipes = config["qemu_base_recipes"]
+    if not isinstance(recipes, Mapping) or len(set(names)) != len(names) or set(recipes) != set(names):
+        raise ValueError("Canonical QEMU base recipes must cover the exact base slots")
+    if config["prefetch_image_requirements"]:
+        raise ValueError("Canonical QEMU base preloads require a separate pinned-image contract")
+    slots = [_canonical_base_recipe(config, name) for name in names]
+    if any(recipe.playbooks for recipe in slots):
+        if not callable(base_installer):
+            raise ValueError("Canonical QEMU base recipes require a scoped base installer")
+
+
+def _install_canonical_base_recipes(config, selected_entries, base_installer):
+    for owner, name, _normalized, _reason in selected_entries:
+        recipe = _canonical_base_recipe(config, name)
+        if recipe.playbooks:
+            ip = owner.base_ips[owner.base_names.index(name)]
+            base_installer(owner, name, ip, recipe)
+
+
+def _verify_canonical_base_snapshot(config, machines, entries, timezone, expected_by_slot):
+    for _, name, _, _ in entries:
+        observed = _expected_base_image_metadata(config, machines, name, timezone=timezone)
+        if observed != expected_by_slot[name]:
+            raise RuntimeError(f"QEMU base recipe changed during preparation of {name}")
+
+
+def base_image(config, machines, runner=None, *, base_installer=None):
     """Check if a base image already exists, and if not create the image
 
     Args:
         config (dict): Parsed configuration
         machines (list(Machine object)): List of machine objects representing physical machines
         runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
+        base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
     """
+    _validate_canonical_base_install(config, machines, base_installer)
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
 
     logging.info("Check if new base image(s) needs to be created")
 
     timezone = _controller_timezone()
-    rebuild_names, selected_entries = _select_base_image_rebuilds(
-        config, machines, timezone=timezone
-    )
+    expected_by_slot = None
+    if "qemu_base_recipes" in config:
+        expected_by_slot = {
+            name: _expected_base_image_metadata(config, machines, name, timezone=timezone)
+            for machine in machines for name in machine.base_names
+        }
+        rebuild_names, selected_entries = _select_base_image_rebuilds(
+            config, machines, timezone=timezone, expected_by_slot=expected_by_slot,
+        )
+    else:
+        rebuild_names, selected_entries = _select_base_image_rebuilds(
+            config, machines, timezone=timezone,
+        )
     if not rebuild_names:
         logging.info("Base image(s) are all already present")
         return
@@ -1452,18 +1560,24 @@ def base_image(config, machines, runner=None):
     infrastructure.add_ssh(config, machines, base=base_ips)
 
     # Install software concurrently (infra_only won't get anything installed)
-    playbooks = _base_install_playbooks_for_base_names(config, machines, rebuild_names)
-
-    if playbooks:
-        logging.info("Install software in the base VMs")
-        runner.run_playbooks(playbooks, inventory="vms")
+    if expected_by_slot is not None:
+        _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
+                                        expected_by_slot)
+        _install_canonical_base_recipes(config, selected_entries, base_installer)
+        common_hosts = ":".join(name for _, name, _, _ in selected_entries)
+    else:
+        playbooks = _base_install_playbooks_for_base_names(config, machines, rebuild_names)
+        if playbooks:
+            logging.info("Install software in the base VMs")
+            runner.run_playbooks(playbooks, inventory="vms")
+        common_hosts = _common_base_install_hosts_for_base_names(rebuild_names)
 
     # Install common infrastructure software (netperf + optional Mahimahi)
     runner.run_playbook(
         "playbooks/infrastructure/common_base_install.yml",
         inventory="vms",
         extra_vars={
-            "continuum_common_base_hosts": _common_base_install_hosts_for_base_names(rebuild_names),
+            "continuum_common_base_hosts": common_hosts,
             "continuum_enable_mahimahi": _mahimahi_enabled(config),
         },
     )
@@ -1527,13 +1641,20 @@ def base_image(config, machines, runner=None):
 
     _confirm_base_vms_stopped(config, selected_entries)
 
+    if expected_by_slot is not None:
+        _verify_canonical_base_snapshot(config, machines, selected_entries, timezone,
+                                        expected_by_slot)
     for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
+        marker_options = (
+            {"expected": expected_by_slot[raw_base_name]} if expected_by_slot is not None else {}
+        )
         _write_base_image_metadata(
             config,
             machines,
             raw_base_name,
             machine=machine,
             timezone=timezone,
+            **marker_options,
         )
 
 
@@ -1564,7 +1685,10 @@ def launch_vms(config, machines):
             job.result()
 
 
-def start_vms(config, machines, runner=None, *, placement_backed=False, fresh_workspace=False):
+def start_vms(
+    config, machines, runner=None, *, placement_backed=False, fresh_workspace=False,
+    base_installer=None,
+):
     """Create and launch QEMU cloud and edge VMs
 
     Args:
@@ -1574,6 +1698,7 @@ def start_vms(config, machines, runner=None, *, placement_backed=False, fresh_wo
         placement_backed: The owner buckets already contain canonical placements.
         fresh_workspace: The caller has already verified a fresh exclusive workspace.
     """
+    _validate_canonical_base_install(config, machines, base_installer)
     logging.info("Start VM creation using QEMU")
 
     if runner is None:
@@ -1589,7 +1714,10 @@ def start_vms(config, machines, runner=None, *, placement_backed=False, fresh_wo
 
     # Check if os and base image need to be created, and if so do create them
     os_image(config, machines, runner=runner)
-    base_image(config, machines, runner=runner)
+    if base_installer is None:
+        base_image(config, machines, runner=runner)
+    else:
+        base_image(config, machines, runner=runner, base_installer=base_installer)
 
     # Create VM overlay images for all tiers in one playbook call
     if placement_backed or any(
@@ -1630,7 +1758,10 @@ def start_vms(config, machines, runner=None, *, placement_backed=False, fresh_wo
     launch_vms(config, machines)
 
 
-def start(config, machines, *, guests=None, bridge_gateway=None, fresh_workspace=False):
+def start(
+    config, machines, *, guests=None, bridge_gateway=None, fresh_workspace=False,
+    base_installer=None,
+):
     """Manage infrastructure provider QEMU
 
     Args:
@@ -1639,7 +1770,9 @@ def start(config, machines, *, guests=None, bridge_gateway=None, fresh_workspace
         guests: Optional canonical identities with their individual VM placements.
         bridge_gateway: The checked bridge name and IPv4 gateway, if already known.
         fresh_workspace: The caller has already verified a fresh exclusive workspace.
+        base_installer: Scoped callback receiving owner, name, IP and the exact BaseRecipe.
     """
+    _validate_canonical_base_install(config, machines, base_installer)
     if guests is not None:
         guests = tuple(guests)
         generate.validate_placements(
@@ -1681,5 +1814,7 @@ def start(config, machines, *, guests=None, bridge_gateway=None, fresh_workspace
     logging.info("Setting up the infrastructure")
     if fresh_workspace:
         inventory_options["fresh_workspace"] = True
+    if base_installer is not None:
+        inventory_options["base_installer"] = base_installer
     start_vms(config, machines, runner=runner, **inventory_options)
     infrastructure.add_ssh(config, machines)

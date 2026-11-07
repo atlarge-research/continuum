@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
@@ -13,12 +14,25 @@ from pathlib import Path
 import pwd
 import re
 import stat
+from types import MappingProxyType
 
 from infrastructure import orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
 from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
+
+
+_PILOT_BASE_INSTALLERS = {
+    "kubernetes": ("cloud", "playbooks/resource_manager/k8s_base_install.yml"),
+    "endpoint_runtime": ("endpoint", "playbooks/resource_manager/endpoint_base_install.yml"),
+}
+_RECIPE_OVERRIDES = {
+    "continuum_kubeversion": str,
+    "continuum_install_binary_override": bool,
+    "continuum_registry_ip": str,
+    "registry_ip": str,
+}
 
 
 @dataclass(frozen=True)
@@ -35,7 +49,7 @@ class LaunchPlan:
         return frozenset([*(guest.ip for guest in self.guests), *self.owner.base_ips])
 
 
-def _validate_scope(experiment):
+def _validate_scope(experiment, base_recipes):
     options = experiment.provider.config
     if (
         experiment.provider.descriptor.name != "qemu"
@@ -50,20 +64,92 @@ def _validate_scope(experiment):
     ):
         raise ValueError("QEMU pilot does not support network emulation or netperf")
     if (
-        experiment.run.targets != ("infrastructure",)
-        or experiment.run.prepare_for_resume
+        experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
-        or experiment.software
-        or experiment.benchmark is not None
     ):
-        raise ValueError(
-            "QEMU pilot requires infrastructure without resume, selected software or benchmark"
-        )
+        raise ValueError("QEMU pilot does not support retained resume")
+    if not experiment.software:
+        if experiment.run.targets != ("infrastructure",) or experiment.benchmark or base_recipes:
+            raise ValueError("QEMU pilot without selected software requires infrastructure only")
+    elif experiment.run.targets not in (
+        ("infrastructure", "software"), ("infrastructure", "software", "benchmark"),
+    ):
+        raise ValueError("QEMU pilot base recipes require fresh infrastructure and software")
 
 
-def plan(experiment, capacities, *, repo_root, username) -> LaunchPlan:
+def _select_recipes(experiment, base_recipes):
+    requests = {} if base_recipes is None else base_recipes
+    if not isinstance(requests, Mapping) or set(requests) != {
+        module.id for module in experiment.software
+    }:
+        raise ValueError("QEMU pilot requires explicit base recipes for all selected software")
+    selected = {}
+    for module in experiment.software:
+        installer = _PILOT_BASE_INSTALLERS.get(module.descriptor.name)
+        if installer is None:
+            raise ValueError(f"QEMU pilot has no reviewed base installer for {module.id!r}")
+        tier, playbook = installer
+        ids = {vm.vm_id for vm in experiment.infrastructure.resources if vm.tier == tier}
+        if not ids or ids != set(module.assigned_vm_ids) or tier in selected:
+            raise ValueError(
+                f"QEMU pilot base recipe for {module.id!r} must own the entire {tier} tier"
+            )
+        recipe = requests[module.id]
+        if not isinstance(recipe, qemu.BaseRecipe) or recipe.playbooks != (playbook,):
+            raise ValueError(f"QEMU pilot base recipe for {module.id!r} must use {playbook}")
+        if any(
+            not isinstance(value, _RECIPE_OVERRIDES.get(key, ()))
+            for key, value in recipe.variables.items()
+        ):
+            raise ValueError(f"QEMU pilot base recipe for {module.id!r} has unsupported variables")
+        if recipe.variables.get("continuum_install_binary_override"):
+            raise ValueError("QEMU pilot stock base recipes forbid the binary override")
+        selected[tier] = recipe
+    return selected
+
+
+def _bind_recipe(config, name, recipe):
+    """Freeze the inventory values which the exact scoped installer must receive."""
+    if not recipe.playbooks:
+        return recipe
+    orchestrator = config["domains"]["software"]["modules"][0]
+    version = orchestrator["config"].get("kube_version", "v1.27.0")
+    variables = {
+        "continuum_repo_root": config["base"],
+        "continuum_resource_manager_type": orchestrator["type"],
+        "continuum_username": config["username"],
+        "username": orchestration_schema.guest_login_name(name),
+        "continuum_kubeversion": version.removeprefix("v"),
+        "continuum_kubeversion_major": version[:-2],
+        "continuum_kubeversionstrp": version.replace(".", ""),
+        "kubeversion": version.removeprefix("v"),
+        "kubeversion_major": version[:-2],
+        "kubeversionstrp": version.replace(".", ""),
+        "continuum_install_binary_override": False,
+        "continuum_registry_ip": "",
+        "registry_ip": "",
+    }
+    # The registry may be supplied through either existing role variable.
+    registry = recipe.variables.get(
+        "registry_ip", recipe.variables.get("continuum_registry_ip", ""),
+    )
+    if recipe.variables.get("continuum_registry_ip", registry) != registry:
+        raise ValueError("QEMU pilot base recipe registry variables disagree")
+    if registry and not re.fullmatch(r"[A-Za-z0-9_.:-]+", registry):
+        raise ValueError("QEMU pilot base recipe registry must be a host and optional port")
+    variables.update(recipe.variables)
+    variables["registry_ip"] = variables["continuum_registry_ip"] = registry
+    if variables["continuum_kubeversion"] != version.removeprefix("v"):
+        raise ValueError("QEMU pilot base recipe Kubernetes version differs from resolved settings")
+    bound = qemu.BaseRecipe(recipe.playbooks, variables)
+    qemu.validate_stock_base_recipe(name, bound)
+    return bound
+
+
+def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
-    _validate_scope(experiment)
+    _validate_scope(experiment, base_recipes)
+    recipes_by_tier = _select_recipes(experiment, base_recipes)
     if tuple(host.owner_id for host in capacities) != ("local",):
         raise ValueError("QEMU pilot requires exactly one admitted local host")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
@@ -74,6 +160,17 @@ def plan(experiment, capacities, *, repo_root, username) -> LaunchPlan:
     if not base.is_absolute() or not repo.is_absolute() or base == repo or base in repo.parents:
         raise ValueError("QEMU pilot requires an absolute dedicated run directory")
     ssh_dir = base / ".continuum" / "ssh"
+    orchestrator = next(
+        (module for module in experiment.software if module.descriptor.name == "kubernetes"), None,
+    )
+    software_context = {"id": "none", "type": "none", "config": {}}
+    if orchestrator is not None:
+        software_context = {
+            "id": orchestrator.id,
+            "type": orchestrator.descriptor.name,
+            "config": {"kube_version": orchestrator.config["kube_version"]},
+        }
+    transport_targets = ["infrastructure", "software"] if recipes_by_tier else ["infrastructure"]
     config = {
         "base": str(repo),
         "home": str(base),
@@ -88,8 +185,11 @@ def plan(experiment, capacities, *, repo_root, username) -> LaunchPlan:
         # The generic infrastructure base has no module-owned software or images.
         "prefetch_image_requirements": [],
         "domains": {
-            "run": {"targets": ["infrastructure"], "prepare_for_resume": False},
-            "software": {"modules": [{"id": "none", "type": "none", "config": {}}]},
+            "run": {
+                "targets": transport_targets,
+                "prepare_for_resume": False,
+            },
+            "software": {"modules": [software_context]},
         },
         "infrastructure": {
             "base_path": str(base),
@@ -107,15 +207,23 @@ def plan(experiment, capacities, *, repo_root, username) -> LaunchPlan:
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)
     guests = qemu.set_placement_ip_names(config, (owner,), rows)
+    empty = qemu.BaseRecipe((), {})
+    slots = {}
+    for name in owner.base_names:
+        tier = orchestration_schema.tier_from_base_name(name)
+        slots[name] = _bind_recipe(config, name, recipes_by_tier.get(tier, empty))
+    config["qemu_base_recipes"] = MappingProxyType(slots)
     return LaunchPlan(config, owner, guests)
 
 
-def prepare(experiment, *, repo_root) -> LaunchPlan:
+def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
     """Check the pilot scope, then probe the local allocation read-only."""
-    _validate_scope(experiment)
+    _validate_scope(experiment, base_recipes)
+    _select_recipes(experiment, base_recipes)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
-    return plan(experiment, capacities, repo_root=repo_root, username=account.pw_name)
+    return plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
+                base_recipes=base_recipes)
 
 
 @contextmanager
@@ -275,6 +383,10 @@ def _check_guest_connectivity(launch):
 
 def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     """Launch the checked local pilot under the account guard and return its bindings."""
+    if any(recipe.playbooks for recipe in launch.config["qemu_base_recipes"].values()):
+        raise ValueError(
+            "QEMU software pilot requires a scoped base installer and pinned guest SSH"
+        )
     checks = {
         "bridge": bridge, "gateway": gateway, "reserved_ips": tuple(reserved_ips),
         "libvirt_uid": libvirt_uid,
