@@ -75,13 +75,14 @@ class OwnedPlanTests(unittest.TestCase):
         self.assertEqual(benchmark.actions[0].action.vm_ids, (2, 3, 4))
         self.assertTrue(all("images" not in phase for phase in plan_snapshot(plan)["phases"]))
 
-    def _pinned_experiment(self):
+    def _pinned_experiment(self, experiment=None):
         kube, vision = pilot_pin_fixture()
-        benchmark = self.experiment.benchmark
+        experiment = self.experiment if experiment is None else experiment
+        k8s, endpoint = experiment.software
+        benchmark = experiment.benchmark
         return replace(
-            self.experiment,
-            software=(replace(self.k8s, config={**self.k8s.config, "image_pins": kube}),
-                      self.endpoint),
+            experiment,
+            software=(replace(k8s, config={**k8s.config, "image_pins": kube}), endpoint),
             benchmark=replace(benchmark, config={**benchmark.config, "image_pins": vision}),
         )
 
@@ -113,6 +114,30 @@ class OwnedPlanTests(unittest.TestCase):
             self.assertEqual(image["platform"], "linux/amd64")
             self.assertTrue(image["expected_config_digest"].startswith("sha256:"))
         self.assertEqual(len(plan.image_declarations), 9)
+
+    def test_original_cluster_selector_can_include_controller_without_subscriber_image(self):
+        """The original cloud-cluster selection still narrows workload images by role."""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "experiment.yaml"
+            source = yaml.safe_load(_CASE.read_bytes())
+            source["benchmark"] = source["benchmark"]["pipeline"][0]
+            source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
+            self.assertEqual(source["benchmark"]["assign_to"]["match"], {"cluster": "cloud-1"})
+            path.write_text(yaml.safe_dump(source), encoding="utf-8")
+            experiment = resolve_experiment(path)
+        self.assertEqual(experiment.benchmark.assigned_vm_ids, (1, 2))
+        pinned = self._pinned_experiment(experiment)
+        plan = build_plan(pinned)
+        self.assertEqual(plan.phases[2].actions[0].action.vm_ids, (1, 2, 3, 4))
+        self.assertEqual(
+            {image.role: image.target_vm_ids for image in plan.phases[2].images},
+            {"publisher": (3, 4), "subscriber": (2,)},
+        )
+
+        # The controller exception must not admit endpoints into the cloud assignment.
+        benchmark = replace(pinned.benchmark, assigned_vm_ids=(2, 3))
+        with self.assertRaisesRegex(ValueError, "assigned .*workers"):
+            build_plan(replace(pinned, benchmark=benchmark))
 
     def test_image_callback_cannot_change_owner_or_widen_action_scope(self):
         """Validate module-emitted identity and VM IDs independently of callback input."""

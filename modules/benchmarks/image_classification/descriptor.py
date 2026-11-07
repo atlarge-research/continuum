@@ -43,15 +43,25 @@ def _plan_images(selection, owner, resources, actions):
     if invocation.participant_capability != _ENDPOINT_CAPABILITY:
         raise ValueError(f"{owner}: pinned publisher requires bound endpoint participants")
     assigned = set(selection.assigned_vm_ids)
+    selected = tuple(vm for vm in resources if vm.vm_id in assigned)
     workers = tuple(
-        vm.vm_id for vm in resources if vm.vm_id in assigned and vm.tags.get("role") == "worker"
+        vm.vm_id for vm in selected if vm.tags.get("role") == "worker"
     )
     endpoints = tuple(
         vm.vm_id for vm in resources if vm.vm_id not in assigned and vm.tier == "endpoint"
     )
-    if not workers or set(workers) != assigned or not endpoints:
+    if (
+        not workers
+        or not endpoints
+        or {vm.vm_id for vm in selected} != assigned
+        or any(
+            vm.tier != "cloud" or vm.tags.get("role") not in ("controller", "worker")
+            for vm in selected
+        )
+    ):
         raise ValueError(
-            f"{owner}: pinned images require assigned workers and endpoint participants"
+            f"{owner}: pinned images require assigned cloud workers, optional controllers, "
+            "and endpoint participants"
         )
     return tuple(
         ImageDeclaration(
