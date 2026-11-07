@@ -1,0 +1,893 @@
+"""Execute the first pinned QEMU Kubernetes image-classification case."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import selectors
+import shlex
+import statistics
+import subprocess
+import tempfile
+import time
+from dataclasses import dataclass, field
+from ipaddress import IPv4Address
+from pathlib import Path
+from uuid import UUID
+
+from application.application import to_datetime
+from application.image_classification.image_classification import (
+    _endpoint_metric_fields,
+    gather_worker_metrics,
+)
+from infrastructure.ansible import scoped_ssh_options
+from infrastructure.orchestration_schema import guest_login_name
+from input.configuration.descriptor_discovery import ModuleKind
+from input.configuration.image_requirements import verified_image_ref
+from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks.result_bundle import load_result_bundle, write_result_bundle
+from modules.software.kubernetes.runtime_assets import check_cri_image
+from resource_manager.owned_plan import ModuleInvocation
+
+
+_READINESS = 300
+_COMMAND = 30
+_CONTAINER = re.compile(r"[0-9a-f]{64}")
+_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+_SUBSCRIBER = "subscriber"
+_ROOT_ARTIFACTS = {"experiment.lock": "experiment_lock.json"}
+
+
+@dataclass(frozen=True)
+class BenchmarkExecution:
+    """Workload evidence and cleanup, before coordinator deployment teardown."""
+
+    procedure_id: str
+    resolved_inputs: dict
+    expected_artifact_roles: tuple[str, ...]
+    artifacts: dict
+    images: tuple[dict, ...]
+    placements: tuple[dict, ...]
+    counts: dict
+    metrics: dict
+    status: str
+    detail: str | None
+    cleanup: str
+    cleanup_detail: str | None
+
+
+class BenchmarkFailure(RuntimeError):
+    """A failed benchmark carrying whatever its owned lifecycle observed."""
+
+    def __init__(self, evidence):
+        super().__init__(evidence.detail or evidence.cleanup_detail or evidence.status)
+        self.evidence = evidence
+
+
+@dataclass(frozen=True)
+class _Scope:
+    owner: str
+    controller: object
+    worker: object
+    endpoints: tuple
+    options: dict
+    images: dict
+
+
+def _scope(experiment, plan, deployment, staged, forwards):
+    benchmark = experiment.benchmark
+    if (
+        benchmark is None or benchmark.descriptor.name != "image_classification"
+        or "benchmark" not in plan.targets or plan.targets != experiment.run.targets
+    ):
+        raise ValueError("Expected the selected image-classification benchmark")
+    phase, = (phase for phase in plan.phases if phase.phase == "benchmark")
+    entry, = phase.actions
+    if (
+        entry.owner.kind != ModuleKind.BENCHMARK or entry.owner.id != benchmark.id
+        or entry.owner_type != benchmark.descriptor.name
+        or not isinstance(entry.action, ModuleInvocation)
+        or entry.action.participant_capability != "capability.endpoint_runtime"
+    ):
+        raise ValueError("Expected one exact owned classification invocation")
+
+    resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
+    guests = {guest.vm_id: guest for guest in deployment.bindings}
+    if len(guests) != len(deployment.bindings) or set(guests) != set(resources):
+        raise ValueError("Expected exact admitted benchmark guest identities")
+    if len({guest.ip for guest in guests.values()}) != len(guests):
+        raise ValueError("Expected unique admitted benchmark guest addresses")
+    kubernetes, = (module for module in experiment.software
+                   if module.descriptor.name == "kubernetes")
+    controller_id, = (vm_id for vm_id in kubernetes.assigned_vm_ids
+                      if resources[vm_id].tags.get("role") == "controller")
+    owner = f"benchmark.stage:{benchmark.id}"
+    declarations = {image.role: image for image in phase.images}
+    if len(phase.images) != 2 or set(declarations) != {"publisher", "subscriber"}:
+        raise ValueError("Expected exactly the pinned subscriber and publisher roles")
+    worker_id, = declarations["subscriber"].target_vm_ids
+    endpoint_ids = declarations["publisher"].target_vm_ids
+    if (
+        len(endpoint_ids) != 2 or controller_id == worker_id
+        or worker_id not in kubernetes.assigned_vm_ids
+        or resources[worker_id].tags.get("role") != "worker"
+        or worker_id not in benchmark.assigned_vm_ids
+        or not set(benchmark.assigned_vm_ids) <= {controller_id, worker_id}
+        or any(resources[vm_id].tier != "endpoint" for vm_id in endpoint_ids)
+        or set(entry.action.vm_ids) != set(benchmark.assigned_vm_ids) | set(endpoint_ids)
+    ):
+        raise ValueError("Expected one exact Kubernetes worker and two endpoint participants")
+    forwarded = {guest.vm_id: guest for guest in forwards.guests}
+    if any(forwarded.get(vm_id) != guests[vm_id] for vm_id in
+           (controller_id, worker_id, *endpoint_ids)):
+        raise ValueError("Verified forwards do not cover the exact admitted benchmark guests")
+    refs = {image.local_name: image.immutable_ref for image in staged}
+    images = {}
+    for role, declaration in declarations.items():
+        matches = [image for image in staged if (owner, role) in image.bindings]
+        ref = verified_image_ref(
+            phase.images, refs, forwards.registry.guest_authority, owner, role,
+        )
+        if len(matches) != 1:
+            raise ValueError(f"Missing or duplicate staged {role} identity")
+        image = matches[0]
+        if (
+            declaration.owner != owner or image.immutable_ref != ref
+            or image.identity.manifest_digest != declaration.source_digest
+            or image.identity.config_digest != declaration.expected_config_digest
+            or image.identity.platform != "linux/amd64"
+        ):
+            raise ValueError(f"Unexpected staged {role} identity")
+        images[role] = (declaration, image)
+    options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
+    if options["applications_per_worker"] != 1:
+        raise ValueError("First classification slice requires one subscriber on the worker")
+    for vm_id in (controller_id, worker_id, *endpoint_ids):
+        guest = guests[vm_id]
+        if str(IPv4Address(guest.ip)) != guest.ip or not _NAME.fullmatch(_hostname(guest)):
+            raise ValueError(f"Invalid admitted benchmark identity for VM {vm_id}")
+    return _Scope(
+        owner, guests[controller_id], guests[worker_id],
+        tuple(guests[vm_id] for vm_id in endpoint_ids), options, images,
+    )
+
+
+def _hostname(guest):
+    return guest.name.replace("_", "")
+
+
+def _job(name, labels, worker, reference, options, endpoint_count):
+    cpu = options["application_worker_cpu"]
+    memory = int(options["application_worker_memory"] * 1000)
+    return {
+        "apiVersion": "batch/v1", "kind": "Job",
+        "metadata": {"name": name, "namespace": "default", "labels": labels},
+        "spec": {
+            "parallelism": 1, "completions": 1, "backoffLimit": 0,
+            "activeDeadlineSeconds": _READINESS + options["duration"] + 180,
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": {
+                    "nodeName": worker, "restartPolicy": "Never",
+                    "containers": [{
+                        "name": _SUBSCRIBER, "image": reference, "imagePullPolicy": "Always",
+                        "resources": {"requests": {"cpu": str(cpu), "memory": f"{memory}Mi"}},
+                        "env": [
+                            {"name": "MQTT_LOCAL_IP", "valueFrom": {
+                                "fieldRef": {"fieldPath": "status.hostIP"},
+                            }},
+                            {"name": "MQTT_LOGS", "value": "True"},
+                            {"name": "CPU_THREADS", "value": str(max(1, int(cpu)))},
+                            {"name": "ENDPOINT_CONNECTED", "value": str(endpoint_count)},
+                        ],
+                    }],
+                },
+            },
+        },
+    }
+
+
+def _uid(value):
+    try:
+        return isinstance(value, str) and str(UUID(value)) == value
+    except (ValueError, AttributeError):
+        return False
+
+
+def _delete_options(uid):
+    return {"apiVersion": "v1", "kind": "DeleteOptions", "propagationPolicy": "Foreground",
+            "preconditions": {"uid": uid}}
+
+
+def _matches_labels(metadata, labels):
+    actual = metadata.get("labels", {})
+    return all(actual.get(key) == value for key, value in labels.items())
+
+
+def _owned_pod(pod, job_uid, labels, worker, reference):
+    metadata = pod["metadata"]
+    refs = metadata.get("ownerReferences", [])
+    spec = pod["spec"]
+    containers = spec["containers"]
+    if (
+        not _matches_labels(metadata, labels) or not _uid(metadata.get("uid"))
+        or not _NAME.fullmatch(metadata.get("name", ""))
+        or not any(ref.get("kind") == "Job" and ref.get("uid") == job_uid
+                   and ref.get("controller") is True for ref in refs)
+        or spec.get("nodeName") != worker or len(containers) != 1
+        or containers[0].get("name") != _SUBSCRIBER or containers[0].get("image") != reference
+    ):
+        raise ValueError("Subscriber Pod does not match the owned Job, placement and image")
+    return pod
+
+
+def _cri_streams(raw):
+    streams = {"stdout": bytearray(), "stderr": bytearray()}
+    pending = {}
+    lines = []
+    if raw and not raw.endswith(b"\n"):
+        raise ValueError("Incomplete CRI log record")
+    for record in raw.split(b"\n")[:-1]:
+        stamp, stream, flag, payload = record.split(b" ", 3)
+        stream = stream.decode("ascii")
+        if stream not in streams or flag not in (b"P", b"F"):
+            raise ValueError("Invalid CRI log stream or record flag")
+        start, fragments = pending.setdefault(stream, (stamp, bytearray()))
+        fragments.extend(payload)
+        if flag == b"F":
+            streams[stream].extend(fragments + b"\n")
+            if stream == "stdout":
+                lines.append((start + b" " + fragments).decode("utf-8"))
+            del pending[stream]
+    if pending:
+        raise ValueError("Incomplete CRI partial log record")
+    return {name: bytes(contents) for name, contents in streams.items()}, lines
+
+
+def _summary(lines, marker, expected):
+    values = [int(match.group(1)) for line in lines if (match := re.search(marker, line))]
+    if values != [expected]:
+        raise ValueError("Missing, ambiguous or incorrect completion summary")
+
+
+def _finite(values):
+    if not values or not all(math.isfinite(value) for value in values.values()):
+        raise ValueError("Missing finite benchmark metrics")
+    return {key: float(value) for key, value in values.items()}
+
+
+def _percentile(values):
+    values = sorted(values)
+    result = values[int(len(values) * 0.05):int(len(values) * 0.90)]
+    if not result:
+        raise ValueError("Missing percentile observations")
+    return result
+
+
+def _publisher_metrics(lines, expected):
+    fields = [field for line in lines for field in _endpoint_metric_fields(line)]
+    samples = {
+        name: [number for metric, unit, number in fields
+               if metric == label and unit == units and number >= 0]
+        for name, label, units in (
+            ("sent", "Sending data", "bytes"), ("received", "Latency", "ns"),
+            ("preparation", "Preparation and preprocessing", "ns"),
+        )
+    }
+    if len(samples["sent"]) != expected or len(samples["received"]) != expected:
+        raise ValueError("Publisher per-image send or return count differs from the plan")
+    preparation_records = sum(line.count("Preparation and preprocessing") for line in lines)
+    if len(samples["preparation"]) != expected or preparation_records != expected:
+        raise ValueError("Publisher per-image preparation measurements differ from the plan")
+    _summary(lines, r"Finished, sent ([0-9]+) images\s*$", expected)
+    _summary(lines, r"All ([0-9]+) images have been received back\s*$", expected)
+    latency = _percentile(samples["received"])
+    return len(samples["preparation"]), _finite({
+        "total_time": (to_datetime(lines[-1]) - to_datetime(lines[0])).total_seconds(),
+        "proc_avg": statistics.mean(_percentile(samples["preparation"])) / 1e6,
+        "data_avg": statistics.mean(samples["sent"]) / 1e3,
+        "latency_avg": statistics.mean(latency) / 1e6,
+        "latency_stdev": statistics.pstdev(latency) / 1e6,
+    })
+
+
+def _metrics(worker, publishers, expected):
+    total = expected * len(publishers)
+    processed = sum(bool(re.search(r"Processing \(ns\):\s*[0-9]+\s*$", line))
+                    for line in worker)
+    if processed != total:
+        raise ValueError("Subscriber per-image processed count differs from the plan")
+    one_way = [int(match.group(1)) for line in worker
+               if (match := re.search(r"\bLatency \(ns\):\s*([+-]?[0-9]+)\s*$", line))]
+    if len(one_way) != total or sum(line.count("Latency") for line in worker) != total:
+        raise ValueError("Subscriber per-image one-way measurements differ from the plan")
+    excluded = sum(sample < 0 for sample in one_way)
+    _summary(worker, r"Finished, processed images: ([0-9]+)\s*$", total)
+    counts = {
+        "subscriber.processed": processed,
+        "subscriber.one_way_valid": len(one_way) - excluded,
+        "subscriber.one_way_clock_skew_excluded": excluded,
+    }
+    row, = gather_worker_metrics(None, None, [["subscriber", worker]], None)
+    metrics = {f"subscriber.{key}": value for key, value in row.items() if key != "worker_id"}
+    for vm_id, lines in sorted(publishers.items()):
+        preparation_samples, values = _publisher_metrics(lines, expected)
+        prefix = f"publisher.{vm_id}"
+        counts.update({
+            f"{prefix}.sent": expected, f"{prefix}.received": expected,
+            f"{prefix}.preparation_samples": preparation_samples,
+        })
+        metrics.update({f"{prefix}.{key}": value for key, value in values.items()})
+    return counts, _finite(metrics)
+
+
+def _capture(argv, payload, timeout):
+    deadline = time.monotonic() + timeout
+    data = [bytearray(), bytearray()]
+    with tempfile.TemporaryFile() as request, selectors.DefaultSelector() as selector:
+        if payload:
+            request.write(payload)
+            request.seek(0)
+        with subprocess.Popen(
+            argv, stdin=request, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={},
+        ) as child:
+            try:
+                selector.register(child.stdout, selectors.EVENT_READ, 0)
+                selector.register(child.stderr, selectors.EVENT_READ, 1)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Scoped benchmark SSH command timed out")
+                    for key, _events in selector.select(remaining):
+                        chunk = os.read(key.fd, 65536)
+                        if not chunk:
+                            selector.unregister(key.fileobj)
+                            continue
+                        stream = data[key.data]
+                        stream.extend(chunk)
+                        if len(stream) > 32 * 1024 * 1024:
+                            raise RuntimeError("Scoped benchmark command output exceeded its limit")
+                code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+    return code, bytes(data[0]), bytes(data[1])
+
+
+@dataclass
+class _Publisher:
+    guest: object
+    name: str
+    image_id: str | None = None
+    container_id: str | None = None
+    attempted: bool = False
+    verified: bool = False
+
+
+@dataclass
+class _Run:
+    directory: Path
+    scope: _Scope
+    deployment: object
+    forwards: object
+    token: str
+    artifacts: dict = field(default_factory=dict)
+    images: list = field(default_factory=list)
+    placements: list = field(default_factory=list)
+    publishers: tuple = ()
+    job_uid: str | None = None
+    job_attempted: bool = False
+    pod: dict | None = None
+    cri_id: str | None = None
+    cri_log_path: str | None = None
+
+    @property
+    def job_name(self):
+        return f"classification-{self.token}"
+
+    @property
+    def labels(self):
+        return {"continuum.io/run": self.token, "continuum.io/benchmark": "image-classification"}
+
+    def save(self, role, data):
+        path = f"benchmark/{role}"
+        with (self.directory / path).open("xb") as stream:
+            stream.write(data)
+        self.artifacts[role] = path
+
+    def command(self, guest, arguments, *, payload=None, timeout=_COMMAND, logs=None):
+        key = str(self.deployment.ssh_key)
+        command = [
+            "/usr/bin/ssh", *scoped_ssh_options(self.deployment.known_hosts), "-T", "-i", key,
+            "--", f"{guest_login_name(guest.name)}@{guest.ip}", shlex.join(arguments),
+        ]
+        try:
+            status, output, error = _capture(command, payload, timeout)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            self.diagnostic(guest, arguments, None, str(exc).encode())
+            raise
+        self.diagnostic(guest, arguments, status, error)
+        if logs is not None:
+            for name, data in (("stdout", output), ("stderr", error)):
+                role = f"{logs}.{name}"
+                if role not in self.artifacts:
+                    self.save(role, data)
+        if status:
+            raise RuntimeError(f"VM {guest.vm_id}: {' '.join(arguments[:3])} exited {status}")
+        return output
+
+    def diagnostic(self, guest, arguments, status, error):
+        path = "benchmark/commands.jsonl"
+        with (self.directory / path).open("ab") as stream:
+            stream.write(canonical_json({
+                "vm_id": guest.vm_id, "command": list(arguments[:3]),
+                "exit_status": status, "stderr_excerpt": error[:4096].decode(errors="replace"),
+            }) + b"\n")
+        self.artifacts["commands.jsonl"] = path
+
+    def kube(self, *arguments, payload=None):
+        return self.command(
+            self.scope.controller, ("kubectl", "--namespace=default", "--request-timeout=10s",
+                                    *arguments), payload=payload,
+        )
+
+    def get_job(self):
+        raw = self.kube("get", "job", self.job_name, "--ignore-not-found", "-o", "json")
+        if not raw.strip():
+            return None
+        job = json.loads(raw)
+        self.check_job(job)
+        return job
+
+    def check_job(self, job):
+        metadata = job["metadata"]
+        expected = self.job["spec"]["template"]["spec"]
+        actual = job["spec"]["template"]["spec"]
+        if (
+            metadata.get("name") != self.job_name or not _uid(metadata.get("uid"))
+            or not _matches_labels(metadata, self.labels)
+            or self.job_uid not in (None, metadata["uid"])
+            or actual.get("nodeName") != expected["nodeName"]
+            or [item.get("image") for item in actual["containers"]]
+            != [item["image"] for item in expected["containers"]]
+        ):
+            raise ValueError("Refusing Job whose exact identity and owned scope could not be proved")
+
+    @property
+    def job(self):
+        return _job(
+            self.job_name, self.labels, _hostname(self.scope.worker),
+            self.scope.images["subscriber"][1].immutable_ref, self.scope.options,
+            len(self.scope.endpoints),
+        )
+
+    def pods(self):
+        selector = ",".join(f"{key}={value}" for key, value in sorted(self.labels.items()))
+        return json.loads(self.kube("get", "pods", "-l", selector, "-o", "json"))["items"]
+
+    def current_pod(self):
+        pods = self.pods()
+        if not pods:
+            return None
+        pod, = pods
+        _owned_pod(
+            pod, self.job_uid, self.labels, _hostname(self.scope.worker),
+            self.scope.images["subscriber"][1].immutable_ref,
+        )
+        if self.pod is not None and self.pod["metadata"]["uid"] != pod["metadata"]["uid"]:
+            raise ValueError("Owned subscriber Pod identity changed")
+        self.pod = pod
+        return pod
+
+    def observe(self, role, guest, image_id):
+        declaration, staged = self.scope.images[role]
+        self.images.append({
+            "role": role, "vm_id": guest.vm_id, "source_ref": declaration.source_ref,
+            "staged_ref": staged.immutable_ref, "manifest_digest": staged.identity.manifest_digest,
+            "config_digest": staged.identity.config_digest, "observed_image_id": image_id,
+        })
+        self.placements.append({
+            "role": role, "vm_id": guest.vm_id, "guest_name": guest.name,
+            "runtime_node": _hostname(guest),
+        })
+
+    def prepare(self):
+        self.forwards.assert_live()
+        nodes = json.loads(self.kube("get", "nodes", "-o", "json"))["items"]
+        for guest in (self.scope.controller, self.scope.worker):
+            node, = (node for node in nodes if node["metadata"]["name"] == _hostname(guest))
+            status = node["status"]
+            addresses = [item["address"] for item in status["addresses"]
+                         if item["type"] == "InternalIP"]
+            if addresses != [guest.ip] or not any(
+                item["type"] == "Ready" and item["status"] == "True"
+                for item in status["conditions"]
+            ):
+                raise ValueError(f"Admitted VM {guest.vm_id} is not the expected Ready node")
+        probe = ("python3", "-c",
+                 "import socket,sys; socket.create_connection((sys.argv[1],1883),4).close()")
+        for endpoint in self.scope.endpoints:
+            self.command(endpoint, (*probe, self.scope.worker.ip))
+            self.command(self.scope.worker, (*probe, endpoint.ip))
+        self.job_attempted = True
+        job = json.loads(self.kube("create", "-f", "-", "-o", "json",
+                                   payload=canonical_json(self.job)))
+        self.check_job(job)
+        self.job_uid = job["metadata"]["uid"]
+        self.save("job.created.json", canonical_json(job))
+
+    def ready(self):
+        deadline = time.monotonic() + _READINESS
+        while time.monotonic() < deadline:
+            self.forwards.assert_live()
+            job = self.get_job()
+            if job is None or job.get("status", {}).get("failed"):
+                raise RuntimeError("Subscriber Job disappeared or failed before readiness")
+            pod = self.current_pod()
+            if pod is not None and pod["status"]["phase"] == "Running":
+                statuses = pod["status"].get("containerStatuses", [])
+                if len(statuses) == 1 and statuses[0].get("ready") is True:
+                    if self.cri_id is None:
+                        self.check_subscriber(statuses[0])
+                    elif statuses[0].get("containerID") != f"containerd://{self.cri_id}":
+                        raise ValueError("Ready subscriber container identity changed")
+                    logs = self.kube("logs", pod["metadata"]["name"], "-c", _SUBSCRIBER)
+                    threads = max(1, int(self.scope.options["application_worker_cpu"]))
+                    if (b"Subscribed to topic" in logs
+                        and len(set(re.findall(rb"\[(ForkPoolWorker-[0-9]+)\] Preparations finished",
+                                               logs))) >= threads):
+                        return
+            time.sleep(1)
+        raise TimeoutError("Subscriber broker subscription or model readiness timed out")
+
+    def check_subscriber(self, status):
+        prefix, _, cid = status.get("containerID", "").partition("://")
+        if (status.get("name") != _SUBSCRIBER or prefix != "containerd"
+            or not _CONTAINER.fullmatch(cid) or status.get("restartCount") != 0):
+            raise ValueError("Expected one exact unrestarted subscriber CRI container")
+        worker = self.scope.worker
+        _, image = self.scope.images["subscriber"]
+        raw = self.command(worker, ("sudo", "-n", "crictl", "inspect", "-o", "json", cid))
+        self.save("subscriber.inspect.json", raw)
+        inspected = json.loads(raw)["status"]
+        meta = self.pod["metadata"]
+        path = f"/var/log/pods/default_{meta['name']}_{meta['uid']}/subscriber/0.log"
+        if (inspected["id"] != cid or inspected["metadata"]["name"] != _SUBSCRIBER
+            or inspected["labels"].get("io.kubernetes.pod.uid") != meta["uid"]
+            or inspected["logPath"] != path
+            or inspected["imageRef"] not in {image.identity.config_digest, image.immutable_ref}):
+            raise ValueError("CRI subscriber identity does not match the owned Pod")
+        self.cri_id, self.cri_log_path = cid, path
+        raw = self.command(
+            worker, ("sudo", "-n", "crictl", "inspecti", "-o", "json", image.immutable_ref),
+        )
+        self.save("subscriber.image.json", raw)
+        result = json.loads(raw)
+        check_cri_image(result, image.immutable_ref, image.identity.config_digest)
+        self.observe("subscriber", worker, result["status"]["id"])
+
+    def docker(self, publisher, *args, **kwargs):
+        return self.command(publisher.guest, ("docker", *args), **kwargs)
+
+    def publisher_labels(self, publisher):
+        return {**self.labels, "continuum.io/vm-id": str(publisher.guest.vm_id)}
+
+    def inspect_publisher(self, publisher):
+        raw = self.docker(publisher, "container", "inspect", publisher.container_id)
+        result, = json.loads(raw)
+        _, image = self.scope.images["publisher"]
+        config = result["Config"]
+        if (result["Id"] != publisher.container_id or result["Name"] != f"/{publisher.name}"
+            or config["Image"] != image.immutable_ref or result["Image"] != publisher.image_id
+            or not _matches_labels({"labels": config["Labels"]}, self.publisher_labels(publisher))):
+            raise ValueError("Refusing publisher whose exact image and ownership differ")
+        publisher.verified = True
+        return result
+
+    def create_publishers(self):
+        _, image = self.scope.images["publisher"]
+        ref = image.immutable_ref
+        options = self.scope.options
+        for publisher in self.publishers:
+            self.forwards.assert_live()
+            self.docker(publisher, "image", "pull", "--platform=linux/amd64", ref, timeout=180)
+            raw = self.docker(publisher, "image", "inspect", ref)
+            result, = json.loads(raw)
+            if (ref not in result["RepoDigests"] or result["Os"] != "linux"
+                or result["Architecture"] != "amd64" or result["Id"] not in
+                    {image.identity.config_digest, image.identity.manifest_digest}):
+                raise ValueError("Publisher local image differs from the immutable staged image")
+            publisher.image_id = result["Id"]
+            self.save(f"publisher.{publisher.guest.vm_id}.image.json", raw)
+            env = {
+                "MQTT_LOCAL_IP": publisher.guest.ip, "MQTT_REMOTE_IP": self.scope.worker.ip,
+                "MQTT_LOGS": "True", "FREQUENCY": options["frequency"], "DURATION": options["duration"],
+            }
+            flags = [f"--env={key}={value}" for key, value in env.items()]
+            labels = [f"--label={key}={value}"
+                      for key, value in self.publisher_labels(publisher).items()]
+            publisher.attempted = True
+            raw = self.docker(
+                publisher, "container", "create", "--pull=never", "--platform=linux/amd64",
+                "--network=host", f"--name={publisher.name}",
+                f"--cpus={options['application_endpoint_cpu']}",
+                f"--memory={int(options['application_endpoint_memory'] * 1000)}m",
+                *labels, *flags, ref,
+            )
+            cid = raw.decode("ascii").strip()
+            if not _CONTAINER.fullmatch(cid):
+                raise ValueError("Missing exact publisher container ID")
+            publisher.container_id = cid
+            self.inspect_publisher(publisher)
+
+    def execute(self):
+        for publisher in self.publishers:
+            self.inspect_publisher(publisher)
+            self.docker(publisher, "container", "start", publisher.container_id)
+            result = self.inspect_publisher(publisher)
+            self.observe("publisher", publisher.guest, result["Image"])
+        deadline = time.monotonic() + self.scope.options["duration"] + 180
+        while time.monotonic() < deadline:
+            self.forwards.assert_live()
+            job = self.get_job()
+            if job is None:
+                raise RuntimeError("Owned subscriber Job disappeared")
+            status = job.get("status", {})
+            if status.get("failed"):
+                raise RuntimeError("Owned subscriber Job failed")
+            states = [self.inspect_publisher(publisher)["State"] for publisher in self.publishers]
+            if any(state["Status"] in {"dead", "exited"} and state["ExitCode"] != 0
+                   for state in states):
+                raise RuntimeError("An owned publisher exited unsuccessfully")
+            if (status.get("succeeded") == 1 and any(
+                item["type"] == "Complete" and item["status"] == "True"
+                for item in status.get("conditions", [])
+            ) and all(state["Status"] == "exited" for state in states)):
+                pod = self.current_pod()
+                item, = pod["status"]["containerStatuses"]
+                if (item["containerID"] != f"containerd://{self.cri_id}"
+                    or item["state"]["terminated"]["exitCode"] != 0):
+                    raise ValueError("Completed Pod did not run the verified subscriber")
+                return
+            time.sleep(1)
+        raise TimeoutError("Owned Job or publisher completion timed out")
+
+    def collect(self):
+        errors = []
+
+        def capture(operation):
+            try:
+                operation()
+            except Exception as exc:  # Independent captures preserve partial workload evidence.
+                errors.append(str(exc))
+
+        if self.job_attempted:
+            def job_evidence():
+                job = self.get_job()
+                if job is not None:
+                    self.job_uid = job["metadata"]["uid"]
+                    self.save("job.final.json", canonical_json(job))
+                    pod = self.current_pod()
+                    if pod is not None:
+                        self.save("pod.json", canonical_json(pod))
+            capture(job_evidence)
+        if self.cri_log_path is not None:
+            def subscriber_logs():
+                raw = self.command(self.scope.worker, ("sudo", "-n", "cat", "--", self.cri_log_path))
+                self.save("subscriber.cri", raw)
+                streams, _ = _cri_streams(raw)
+                for stream, data in streams.items():
+                    self.save(f"subscriber.{stream}", data)
+            capture(subscriber_logs)
+        for publisher in self.publishers:
+            if publisher.container_id is not None:
+                def publisher_logs(publisher=publisher):
+                    prefix = f"publisher.{publisher.guest.vm_id}"
+                    self.save(f"{prefix}.inspect.json",
+                              canonical_json(self.inspect_publisher(publisher)))
+                    self.docker(publisher, "container", "logs", "--timestamps",
+                                publisher.container_id, logs=prefix)
+                capture(publisher_logs)
+        return errors
+
+    def cleanup_publisher(self, publisher):
+        if not publisher.attempted:
+            return
+        identity = publisher.container_id
+        filter_arg = f"id={identity}" if identity else f"name=^/{publisher.name}$"
+        query = ("container", "ls", "--all", "--no-trunc", f"--filter={filter_arg}",
+                 "--format={{.ID}}")
+        ids = self.docker(publisher, *query).decode("ascii").splitlines()
+        if not ids:
+            if not publisher.verified:
+                raise RuntimeError(
+                    f"Publisher {publisher.name} cleanup unverified after unconfirmed create"
+                )
+            return
+        cid, = ids
+        if not _CONTAINER.fullmatch(cid) or identity not in (None, cid):
+            raise ValueError("Ambiguous publisher container cleanup identity")
+        publisher.container_id = cid
+        self.inspect_publisher(publisher)
+        self.docker(publisher, "container", "rm", "-f", cid)
+        if self.docker(publisher, *query).strip():
+            raise RuntimeError("Owned publisher remains after removal")
+
+    def cleanup_job(self):
+        if not self.job_attempted:
+            return
+        job = self.get_job()
+        if job is None and self.job_uid is None:
+            raise RuntimeError(f"Job {self.job_name} cleanup unverified after unconfirmed create")
+        if job is not None:
+            self.job_uid = job["metadata"]["uid"]
+            uri = f"/apis/batch/v1/namespaces/default/jobs/{self.job_name}"
+            self.kube("delete", "--raw", uri, "-f", "-",
+                      payload=canonical_json(_delete_options(self.job_uid)))
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            job = self.get_job()
+            pods = self.pods()
+            if job is None and not pods:
+                return
+            for pod in pods:
+                _owned_pod(pod, self.job_uid, self.labels, _hostname(self.scope.worker),
+                           self.scope.images["subscriber"][1].immutable_ref)
+            time.sleep(1)
+        raise TimeoutError("Owned subscriber Job or Pod remains after foreground removal")
+
+    def cleanup(self):
+        errors = []
+        for operation in (
+            *(lambda publisher=publisher: self.cleanup_publisher(publisher)
+              for publisher in reversed(self.publishers)), self.cleanup_job,
+        ):
+            try:
+                operation()
+            except Exception as exc:  # Attempt every independently owned cleanup.
+                errors.append(str(exc))
+        return errors
+
+
+def _expected_roles(endpoints):
+    common = (
+        "commands.jsonl", "job.created.json", "job.final.json", "pod.json",
+        "subscriber.inspect.json", "subscriber.image.json", "subscriber.cri",
+        "subscriber.stdout", "subscriber.stderr", "metrics.json",
+    )
+    return (*common, *(f"publisher.{guest.vm_id}.{artifact}"
+                       for guest in endpoints
+                       for artifact in ("image.json", "inspect.json", "stdout", "stderr")))
+
+
+def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
+    """Run the exact admitted classification workload and collect its evidence before teardown."""
+    del runner  # The pilot runner decodes output; this procedure captures the raw streams.
+    directory = Path(directory)
+    scope = None
+    run = None
+    expected = _expected_roles(())
+    status = "invalid_input"
+    detail = None
+    cleanup = "not_started"
+    cleanup_detail = None
+    counts, metrics = {}, {}
+    cause = None
+    try:
+        if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
+            raise ValueError("Expected a fresh pilot invocation token")
+        scope = _scope(experiment, plan, deployment, staged, forwards)
+        expected = _expected_roles(scope.endpoints)
+        (directory / "benchmark").mkdir(mode=0o700)
+        run = _Run(directory, scope, deployment, forwards, directory.name)
+        run.publishers = tuple(
+            _Publisher(guest, f"classification-{run.token}-{guest.vm_id}") for guest in scope.endpoints
+        )
+        status = "launch_failed"
+        run.prepare()
+        run.create_publishers()
+        status = "readiness_timeout"
+        run.ready()
+        status = "execution_failed"
+        run.execute()
+        status = "missing_required_data"
+    except BaseException as exc:
+        cause = exc
+        detail = str(exc) or type(exc).__name__
+        if status == "readiness_timeout" and not isinstance(exc, TimeoutError):
+            status = "execution_failed"
+    finally:
+        if run is not None:
+            try:
+                collection_errors = run.collect()
+                if cause is None:
+                    if collection_errors:
+                        raise RuntimeError("; ".join(collection_errors))
+                    raw = (directory / run.artifacts["subscriber.cri"]).read_bytes()
+                    _, worker_lines = _cri_streams(raw)
+                    publisher_lines = {
+                        guest.vm_id: (directory / run.artifacts[f"publisher.{guest.vm_id}.stdout"])
+                        .read_text(encoding="utf-8").splitlines()
+                        for guest in scope.endpoints
+                    }
+                    counts, metrics = _metrics(
+                        worker_lines, publisher_lines,
+                        scope.options["duration"] * scope.options["frequency"],
+                    )
+                    run.save("metrics.json", canonical_json({"counts": counts, "metrics": metrics}))
+                    if set(run.artifacts) != set(expected):
+                        raise ValueError("Missing required classification artifacts")
+                    status = "succeeded"
+            except Exception as exc:
+                if cause is None:
+                    cause = exc
+                    detail = str(exc) or type(exc).__name__
+            finally:
+                errors = run.cleanup()
+                cleanup = "failed" if errors else "succeeded"
+                cleanup_detail = "; ".join(errors) or None
+    evidence = BenchmarkExecution(
+        "image_classification", scope.options if scope else {}, expected,
+        dict(run.artifacts) if run else {}, tuple(run.images) if run else (),
+        tuple(run.placements) if run else (), counts, metrics, status, detail,
+        cleanup, cleanup_detail,
+    )
+    if cause is not None or cleanup != "succeeded":
+        raise BenchmarkFailure(evidence) from cause
+    return evidence
+
+
+def finalize_result(completion):
+    """Publish the portable classification result after coordinator deployment teardown."""
+    primary = completion.primary_failure
+    evidence = completion.benchmark
+    if isinstance(primary, BenchmarkFailure):
+        evidence = primary.evidence
+    if not isinstance(evidence, BenchmarkExecution):
+        evidence = BenchmarkExecution(
+            "image_classification", {}, _expected_roles(()), {}, (), (), {}, {},
+            "execution_failed", str(primary) if primary else "Classification evidence is missing",
+            "not_started", None,
+        )
+    outcome = {"status": evidence.status, "detail": evidence.detail}
+    if primary is not None and not isinstance(primary, BenchmarkFailure):
+        outcome = {"status": "execution_failed", "detail": str(primary)}
+    elif primary is None and completion.phase_completed != "benchmark":
+        outcome = {"status": "execution_failed", "detail": "Benchmark phase did not complete"}
+    teardown = completion.teardown_failure
+    teardown_status = "succeeded" if completion.cleanup == "verified" and not teardown else "failed"
+    teardown_details = [str(teardown)] if teardown else []
+    for attribute in ("cleanup_failures", "uncertain_resources"):
+        items = getattr(completion, attribute, ()) or getattr(teardown, attribute, ())
+        if items:
+            teardown_details.append(f"{attribute}: {items}")
+    if completion.cleanup != "verified" and not teardown_details:
+        teardown_details.append(f"Deployment cleanup {completion.cleanup}")
+    lock_file = completion.directory / _ROOT_ARTIFACTS["experiment.lock"]
+    lock_sha256 = completion.lock_sha256.removeprefix("sha256:")
+    artifacts = dict(evidence.artifacts)
+    if lock_file.is_file() and hashlib.sha256(lock_file.read_bytes()).hexdigest() == lock_sha256:
+        artifacts.update(_ROOT_ARTIFACTS)
+    result = {
+        "run_id": completion.run_id, "procedure_id": evidence.procedure_id,
+        "lock_sha256": f"sha256:{lock_sha256}", "resolved_inputs": evidence.resolved_inputs,
+        "observed_images": list(evidence.images), "placements": list(evidence.placements),
+        "counts": evidence.counts, "metrics": evidence.metrics, "outcome": outcome,
+        "workload_cleanup": {"status": evidence.cleanup, "detail": evidence.cleanup_detail},
+        "deployment_teardown": {"requested": True, "status": teardown_status,
+                                "detail": "; ".join(teardown_details) or None},
+    }
+    path = write_result_bundle(
+        completion.directory, result=result,
+        expected_artifact_roles=(*_ROOT_ARTIFACTS, *evidence.expected_artifact_roles),
+        artifact_paths=artifacts,
+    )
+    logging.info("Classification result saved to %s", path)
+    if (primary is None and teardown is None
+        and not load_result_bundle(path.parent)["acceptance"]["passed"]):
+        raise RuntimeError(f"Classification result failed acceptance at {path}")
+    return path
