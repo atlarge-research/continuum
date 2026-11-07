@@ -23,6 +23,7 @@ _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
 _KUBE_REGISTRY = "playbooks/resource_manager/k8s_registry.yml"
 _READINESS_COMMAND_TIMEOUT = 30
 STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
+STOCK_CONTAINERD_PACKAGE_VERSION = "1.7.27-1"
 
 
 def preflight(experiment, plan, selection, actions):
@@ -72,6 +73,7 @@ def base_recipe(selection, registry_authority):
     ), {
         "registry_ip": registry_authority,
         "continuum_k8s_package_version": STOCK_K8S_PACKAGE_VERSION,
+        "continuum_containerd_package_version": STOCK_CONTAINERD_PACKAGE_VERSION,
         "continuum_install_binary_override": False,
         "continuum_kubeversion": "1.27.0", "continuum_kubeversion_major": "v1.27",
         "continuum_kubeversionstrp": "v1270",

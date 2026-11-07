@@ -2,11 +2,16 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import base64
+import json
 from pathlib import Path
 import shutil
 import tempfile
 import unittest
 from unittest import mock
+
+from jinja2 import Environment, StrictUndefined
+import yaml
 
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from modules.runtime_dispatch import (
@@ -19,6 +24,7 @@ from input.configuration.resolved_experiment import freeze
 from input.configuration.runtime_receipt import write_private_receipt
 from tests.unit import test_scoped_software as scoped_fixture
 from tests.unit import test_ordinary_workload as ordinary_fixture
+from tests.unit import test_qemu_runtime as qemu_fixture
 from resource_manager.owned_plan import build_plan
 
 
@@ -158,6 +164,7 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
                           "playbooks/infrastructure/common_base_install.yml"))
         self.assertEqual(dict(recipes["k8s-main"].variables), {
             "registry_ip": self.fixture.authority, "continuum_k8s_package_version": "1.27.0-2.1",
+            "continuum_containerd_package_version": "1.7.27-1",
             "continuum_install_binary_override": False,
             "continuum_kubeversion": "1.27.0", "continuum_kubeversion_major": "v1.27",
             "continuum_kubeversionstrp": "v1270",
@@ -169,6 +176,64 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         self.assertEqual(dict(recipes["endpoint-runtime"].variables), {})
         self.fixture.runner.run_command.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_containerd_package_template_renders_stock_pin_and_unset_legacy(self):
+        runtimes = self.bindings()
+        owner = next(owner for owner in runtimes if owner.id == "k8s-main")
+        selection = next(module for module in self.experiment.software if module.id == owner.id)
+        recipe = runtimes[owner].base_recipe(selection, self.fixture.authority)
+        tasks = yaml.safe_load((ROOT / "roles/resource_manager/containerd_setup/tasks/main.yml")
+                               .read_text(encoding="utf-8"))
+        task = next(task for task in tasks if task["name"] == "Install containerd package")
+        template = Environment(undefined=StrictUndefined).from_string(
+            task["ansible.builtin.apt"]["name"]
+        )
+        for variables, expected in ((dict(recipe.variables), "containerd.io=1.7.27-1"),
+                                    ({}, "containerd.io")):
+            with self.subTest(variables=variables):
+                self.assertEqual(template.render(variables), expected)
+
+    def test_stock_containerd_pin_changes_the_admitted_base_cache_identity(self):
+        runtimes = self.bindings()
+        owner = next(owner for owner in runtimes if owner.id == "k8s-main")
+        selection = next(module for module in self.experiment.software if module.id == owner.id)
+        stock = runtimes[owner].base_recipe(selection, self.fixture.authority)
+        qemu_runtime = qemu_fixture.runtime
+        recipe = qemu_runtime.qemu.BaseRecipe(stock.playbooks, {
+            **qemu_fixture.cache_identity(), **stock.variables,
+        })
+        experiment = qemu_fixture._with_kubernetes(qemu_fixture._experiment(Path("/allocation")))
+        launch = qemu_runtime.plan(
+            experiment, (qemu_fixture.HostCapacity("local", tuple(range(8))),),
+            repo_root=ROOT, username="operator", base_recipes={"k8s": recipe},
+        )
+        name = launch.owner.base_names[0]
+        before = qemu_runtime.qemu._expected_base_image_metadata(
+            launch.config, (launch.owner,), name, timezone="Etc/UTC",
+        )
+        self.assertEqual(before["base_recipe_inputs"]["canonical_variables"][
+            "continuum_containerd_package_version"], "1.7.27-1")
+        self.assertIn("roles/resource_manager/containerd_setup/tasks/main.yml",
+                      {item["path"] for item in before["base_install_fingerprints"]})
+        changed = dict(launch.config)
+        changed["qemu_base_recipes"] = {
+            **launch.config["qemu_base_recipes"],
+            name: qemu_runtime.qemu.BaseRecipe(recipe.playbooks, {
+                **recipe.variables, "continuum_containerd_package_version": "different-test-pin",
+            }),
+        }
+        after = qemu_runtime.qemu._expected_base_image_metadata(
+            changed, (launch.owner,), name, timezone="Etc/UTC",
+        )
+        stored = {"protocol": 1, "status": "ok", "metadata_b64":
+                  base64.b64encode(json.dumps(before).encode()).decode()}
+        with mock.patch.object(qemu_runtime.qemu, "_host_cache_operation", return_value=stored):
+            self.assertIsNone(qemu_runtime.qemu._base_image_cache_invalid_reason(
+                launch.config, (launch.owner,), name, machine=mock.Mock(), expected=before,
+            ))
+            self.assertEqual(qemu_runtime.qemu._base_image_cache_invalid_reason(
+                changed, (launch.owner,), name, machine=mock.Mock(), expected=after,
+            ), "metadata base_recipe_inputs mismatch")
 
     def test_retained_infrastructure_intent_loads_without_software_execution_authority(self):
         experiment = replace(self.experiment, benchmark=None, run=replace(

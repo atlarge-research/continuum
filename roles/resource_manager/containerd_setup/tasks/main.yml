@@ -20,7 +20,7 @@
 
 - name: Install containerd package
   ansible.builtin.apt:
-    name: containerd.io
+    name: "containerd.io{{ '=' ~ continuum_containerd_package_version if continuum_containerd_package_version is defined else '' }}"
     state: present
     update_cache: true
 
