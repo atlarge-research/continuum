@@ -192,9 +192,120 @@ class ClassificationImageInputsTests(unittest.TestCase):
                 "archive_bytes": self.archives["flower"]["bytes"], "images": images,
                 "license_member": "flower_photos/LICENSE.txt",
                 "license_sha256": hashlib.sha256(license_bytes).hexdigest()},
-            "model_labels": {"sources": sources, "notice_binding": "pending"}}
+            "model_labels": {"sources": sources, "notice_binding": self.notice_fixture(assets)}}
         (assets / "inputs.json").write_text(json.dumps(self.asset_manifest))
         mock.patch.object(self.recipe, "_ASSET_ARCHIVES", self.archives, create=True).start()
+
+    def notice_fixture(self, assets):
+        """Tiny text fixtures exercise finite subscriber notice admission."""
+        names = ("model-labels.NOTICE.txt", "licenses/Apache-2.0.txt",
+                 "licenses/AOSP-MobileNet-README.txt", "licenses/Arm-labels-MIT.txt",
+                 "licenses/Arm-labels.txt.license", "licenses/WordNet-3.0.txt")
+        files = []
+        for name in names:
+            raw = ("synthetic notice " + name + "\n").encode()
+            path = assets / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(raw)
+            files.append({"path": name, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()})
+        return {"kind": "ContinuumModelLabelsNoticeBinding", "schema_version": 1,
+                "publication_authorized": False, "files": files}
+
+    def test_subscriber_notice_bundle_is_verified_packaged_and_receipted(self):
+        try:
+            receipt = self.prepare("subscriber", "notices")
+        except (ValueError, AttributeError) as error:
+            self.fail("Versioned recovered notice binding must prepare: " + str(error))
+        expected = json.loads(receipt.read_bytes())
+        for row in self.asset_manifest["model_labels"]["notice_binding"]["files"]:
+            name = "src/notices/" + row["path"]
+            self.assertEqual((receipt.parent / "context" / name).read_bytes(),
+                             (self.source / "assets" / row["path"]).read_bytes())
+            self.assertEqual(expected["model_labels_notice_binding"]["files"][name],
+                             expected["files"][name])
+        self.assertEqual(len(expected["model_labels_notice_binding"]["files"]), 6)
+        self.assertEqual(expected["model_labels_notice_binding"]["schema_version"], 1)
+        self.assertEqual(expected["distribution"]["model_labels_notices"],
+                         "versioned-source-notices-included")
+        self.assertFalse(expected["distribution"]["publication_authorized"])
+
+    def test_subscriber_invalid_notice_bindings_fail_before_asset_acquisition(self):
+        manifest = self.source / "assets/inputs.json"
+        original = manifest.read_bytes()
+        for fault in ("pending", "version", "unknown", "missing", "missing_binding", "missing_file",
+                      "changed", "symlink", "duplicate", "cap", "total_cap", "bool_size", "publication"):
+            with self.subTest(fault=fault):
+                value = json.loads(original)
+                binding = value["model_labels"]["notice_binding"]
+                row = binding["files"][0]
+                notice = self.source / "assets" / row["path"]
+                raw = notice.read_bytes()
+                if fault == "pending":
+                    value["model_labels"]["notice_binding"] = "pending"
+                elif fault == "version":
+                    binding["schema_version"] = 2
+                elif fault == "unknown":
+                    row["path"] = "../unlisted.txt"
+                elif fault == "missing":
+                    binding["files"].pop()
+                elif fault == "missing_binding":
+                    value["model_labels"].pop("notice_binding")
+                elif fault == "missing_file":
+                    notice.unlink()
+                elif fault == "changed":
+                    notice.write_bytes(b"tampered")
+                elif fault == "symlink":
+                    notice.unlink()
+                    notice.symlink_to(self.source / "assets/flower60.NOTICE.txt")
+                elif fault == "duplicate":
+                    binding["files"].append(row.copy())
+                elif fault == "cap":
+                    row["bytes"] = 65537
+                elif fault == "total_cap":
+                    for item in binding["files"]:
+                        item["bytes"] = 12000
+                elif fault == "bool_size":
+                    row["bytes"] = True
+                else:
+                    binding["publication_authorized"] = True
+                manifest.write_text(json.dumps(value))
+                try:
+                    with mock.patch.object(self.recipe, "_cached_asset") as acquire:
+                        with self.assertRaises(ValueError):
+                            self.prepare("subscriber", "invalid-notice-" + fault)
+                        acquire.assert_not_called()
+                    self.assertFalse((self.workspace / ("invalid-notice-" + fault) /
+                                      "expected.json").exists())
+                finally:
+                    if notice.is_symlink():
+                        notice.unlink()
+                    notice.write_bytes(raw)
+                    manifest.write_bytes(original)
+
+    def test_publisher_retains_flower_notices_without_subscriber_notice_files(self):
+        for row in self.asset_manifest["model_labels"]["notice_binding"]["files"]:
+            (self.source / "assets" / row["path"]).unlink()
+        expected = json.loads(self.prepare("publisher", "flowers-only").read_bytes())
+        self.assertIn("src/flower60.NOTICE.txt", expected["files"])
+        self.assertFalse(any(name.startswith("src/notices/") for name in expected["files"]))
+        self.assertIsNone(expected["model_labels_notice_binding"])
+
+    def test_tracked_notice_manifest_preserves_exact_wordnet_license_and_rights_limits(self):
+        assets = ROOT / "application/image_classification/src/assets"
+        manifest = json.loads((assets / "inputs.json").read_bytes())
+        binding = manifest["model_labels"]["notice_binding"]
+        self.assertLessEqual(sum(row["bytes"] for row in binding["files"]), 65536)
+        for row in binding["files"]:
+            raw = (assets / row["path"]).read_bytes()
+            self.assertEqual((len(raw), hashlib.sha256(raw).hexdigest()),
+                             (row["bytes"], row["sha256"]))
+        wordnet = next(row for row in binding["files"] if row["path"] == "licenses/WordNet-3.0.txt")
+        self.assertEqual(wordnet["sha256"],
+                         "7731175a77952e259390b496fab905e57118b8d19ad3a8383c67eee724ff443f")
+        provenance = manifest["model_labels"]["notice_provenance"]
+        self.assertEqual(provenance["labels"]["LicenseConcluded"], "NOASSERTION")
+        self.assertEqual(provenance["wordnet"]["matched_ordered_expressions"], 1000)
+        self.assertFalse(binding["publication_authorized"])
 
     def test_normal_prepare_uses_verified_flower_cache_instead_of_tracked_sentinels(self):
         receipt = self.prepare()

@@ -761,11 +761,101 @@
         "archive_bytes": 19158152
       }
     ],
-    "notice_binding": "pending root adjudication before distribution",
+    "notice_binding": {
+      "kind": "ContinuumModelLabelsNoticeBinding",
+      "schema_version": 1,
+      "publication_authorized": false,
+      "files": [
+        {
+          "path": "model-labels.NOTICE.txt",
+          "bytes": 2779,
+          "sha256": "2bb52e72899d3e3372b40695d8b71acdc47fe1ad4eed5f39190780f531ed19a1"
+        },
+        {
+          "path": "licenses/Apache-2.0.txt",
+          "bytes": 11344,
+          "sha256": "f7f97a3b2d8e1f24f6871175f3b618a6e1626aceaa6a5d475a036a425bd34fb3"
+        },
+        {
+          "path": "licenses/AOSP-MobileNet-README.txt",
+          "bytes": 3918,
+          "sha256": "a43a32f6deb10a1e29819cff9d79ee376b3f1adadf1c7c937c26b1c3b973ef20"
+        },
+        {
+          "path": "licenses/Arm-labels-MIT.txt",
+          "bytes": 1069,
+          "sha256": "d1a646f4195fba044025e8d5dd0efe1182dab12f6d181e58755e06e17331c25a"
+        },
+        {
+          "path": "licenses/Arm-labels.txt.license",
+          "bytes": 102,
+          "sha256": "1214e691952cc00460fba0f5c1791ecc147d1fd4211b24edb21aefc69f7ab701"
+        },
+        {
+          "path": "licenses/WordNet-3.0.txt",
+          "bytes": 1625,
+          "sha256": "7731175a77952e259390b496fab905e57118b8d19ad3a8383c67eee724ff443f"
+        }
+      ]
+    },
     "exact_bytes_source": {
       "repository": "tensorflow/tensorflow",
       "commit": "d8ce9f9c301d021a69953134185ab728c1c248d3",
       "path": "tensorflow/lite/examples/label_image/README.md"
+    },
+    "notice_provenance": {
+      "model": {
+        "repository": "https://android.googlesource.com/platform/test/mlts/models",
+        "commit": "0ed8463c67f1f92188338e5870efca72441b9efe",
+        "statement_path": "README.txt",
+        "statement_git_blob_sha1": "e8fcfbd6ee0b441494a5d82cce86f5b7a58c16e3",
+        "license_git_blob_sha1": "cae613617fe0ab5e04d6396d0e0d9e44802957a4",
+        "original_member_git_blob_sha1": "a3054e14c6836d345b58f333754d1b3c5625c03e",
+        "distinct_converted_asset_git_blob_sha1": "fa83239bf7106fbf394caa24b301d1b84c240bd4",
+        "scope": "Apache2 statement for distinct converted asset names original archive, without byte-equivalence or blanket original-archive grant"
+      },
+      "labels": {
+        "repository": "https://android.googlesource.com/platform/external/armnn",
+        "commit": "ae14eba9f9b771600afa3f00fef34bfa60cc7c91",
+        "path": "tests/TfLiteMobilenetQuantized-Armnn/labels.txt",
+        "exact_file_git_blob_sha1": "d74ff557dde4fe629a6f7f637fbe061aca964813",
+        "sidecar_git_blob_sha1": "1796fa88be971913011728f2cd598d20b89bef8a",
+        "LicenseInfoInFile": "MIT",
+        "LicenseConcluded": "NOASSERTION"
+      },
+      "wordnet": {
+        "version": "3.0",
+        "corpus_url": "https://wordnetcode.princeton.edu/3.0/WordNet-3.0.tar.gz",
+        "corpus_sha256": "640db279c949a88f61f851dd54ebbb22d003f8b90b85267042ef85a3781d3a52",
+        "license_member": "WordNet-3.0/LICENSE",
+        "license": {
+          "bytes": 1625,
+          "sha256": "7731175a77952e259390b496fab905e57118b8d19ad3a8383c67eee724ff443f"
+        },
+        "matched_ordered_expressions": 1000,
+        "comparison": {
+          "bytes": 311778,
+          "sha256": "5ff03f7080a7c64886de77abf454e56734810ba229b5ea20c898734ead673880"
+        },
+        "independent_technical_review_sha256": "7c5d0a4ebc826d25d50f960d3a8e94c1188f3486e69c0795100f49ee66a5c894",
+        "meaning": "expression-version match, not rights adjudication"
+      },
+      "ordering": {
+        "repository": "https://github.com/tensorflow/models",
+        "commit": "fe1857cd55b9a8e064ed849405276338ae720659",
+        "script": "research/slim/datasets/imagenet.py",
+        "synsets": {
+          "bytes": 10000,
+          "sha256": "70002b0ff5de60a3a17a82dbfcff291931f96225ddf941ad2e182fc39e183d15"
+        },
+        "metadata": {
+          "bytes": 741401,
+          "sha256": "5b8db22d2e2b0ad28b55c9c502eb45e018bc0c907524b8782958cca4805689ea"
+        },
+        "method": "background at index0 then1000 exact metadata expressions in pinned synset order, LF rows"
+      },
+      "original_archives_notice_members": [],
+      "publication": "separate authorization required, residual underlying and transitive rights remain reviewable"
     }
   }
 }

@@ -62,6 +62,10 @@ _ASSET_ARCHIVES = {
 }
 _CATEGORIES = ("daisy", "dandelion", "roses", "sunflowers", "tulips")
 _INPUT_SET = "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1"
+_MODEL_NOTICE_FILES = (
+    "model-labels.NOTICE.txt", "licenses/Apache-2.0.txt", "licenses/AOSP-MobileNet-README.txt",
+    "licenses/Arm-labels-MIT.txt", "licenses/Arm-labels.txt.license", "licenses/WordNet-3.0.txt",
+)
 # The parent owns this exact child and enforces a hard archive deadline, including DNS.
 # This fixed worker has no retry, redirect, ambient proxy or caller-selected origin policy.
 _ASSET_DOWNLOAD = r'''
@@ -671,6 +675,37 @@ def _asset_inputs(role):
         return result
 
 
+def _model_label_notices(binding):
+    """Verify the finite versioned tracked notice bundle before asset acquisition."""
+    if (not isinstance(binding, dict)
+        or set(binding) != {"kind", "schema_version", "publication_authorized", "files"}
+        or binding["kind"] != "ContinuumModelLabelsNoticeBinding"
+        or type(binding["schema_version"]) is not int or binding["schema_version"] != 1
+        or binding["publication_authorized"] is not False
+        or not isinstance(binding["files"], list)
+        or len(binding["files"]) != len(_MODEL_NOTICE_FILES)):
+        raise ValueError("Expected versioned model/label notice binding")
+    records, total = {}, 0
+    for row in binding["files"]:
+        if (not isinstance(row, dict) or set(row) != {"path", "bytes", "sha256"}
+            or not isinstance(row["path"], str) or row["path"] not in _MODEL_NOTICE_FILES
+            or row["path"] in records or type(row["bytes"]) is not int
+            or not 0 < row["bytes"] <= 65536 or not isinstance(row["sha256"], str)
+            or re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is None):
+            raise ValueError("Unexpected finite model/label notice record")
+        records[row["path"]] = row
+        total += row["bytes"]
+    if set(records) != set(_MODEL_NOTICE_FILES) or total > 65536:
+        raise ValueError("Missing or excessive model/label notices")
+    inputs = {}
+    for name in _MODEL_NOTICE_FILES:
+        raw = _regular(_SRC / "assets" / name, 65536)
+        if len(raw) != records[name]["bytes"] or _sha(raw) != records[name]["sha256"]:
+            raise ValueError("Model/label notice size or SHA-256 differs")
+        inputs["src/notices/" + name] = raw
+    return inputs
+
+
 def _selected_asset_inputs(role, cache, cache_fd):
     """Select only the fixed licensed photos or exact model/labels from private cache."""
     raw = _regular(_SRC / "assets/inputs.json", 2 * 1024**2)
@@ -729,8 +764,7 @@ def _selected_asset_inputs(role, cache, cache_fd):
         inputs.update({image["context_path"]: values[image["member"]] for image in images})
         inputs["src/flower60.NOTICE.txt"] = notice
     else:
-        if not manifest["model_labels"]["notice_binding"].startswith("pending"):
-            raise ValueError("Model/label notice binding requires separate adjudication")
+        inputs.update(_model_label_notices(manifest["model_labels"].get("notice_binding")))
         sources = manifest["model_labels"]["sources"]
         if len(sources) != 2 or {r["kind"] for r in sources} != {"model", "labels"}:
             raise ValueError("Expected exact model and label archives")
@@ -785,9 +819,16 @@ def prepare(role, wheelhouse, output):
                 for name in ("docker.sh", "src/requirements.in")
             },
             "files": files,
+            "model_labels_notice_binding": {
+                "schema_version": 1,
+                "files": {name: record for name, record in files.items()
+                          if name.startswith("src/notices/")},
+            } if role == "subscriber" else None,
             "distribution": {"photos": "approved-flower60-attribution-included"
                              if role == "publisher" else "not_applicable",
-                             "model_labels_notices": "pending"},
+                             "model_labels_notices": "versioned-source-notices-included"
+                             if role == "subscriber" else "not_applicable",
+                             "publication_authorized": False},
         })
     except BaseException as exc:
         try:
