@@ -375,6 +375,7 @@ def owned_registry(root: Path, run_token: str, port: int):
         _prove_listener(run)
         yield OwnedRegistry(
             run.authority, run.authority, container_id, local_store_without_redirects=True,
+            listener_nonce=run.nonce,
         )
     except BaseException:
         try:

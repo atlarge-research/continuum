@@ -141,6 +141,9 @@ class OwnedRegistryTests(unittest.TestCase):
             self.assertEqual(binding.loopback, f"127.0.0.1:{PORT}")
             self.assertEqual(binding.guest_authority, binding.loopback)
             config = json.loads((self.root / "registry" / "registry.json").read_text())
+            self.assertEqual(
+                config["http"]["headers"][registry.RUN_HEADER], [binding.listener_nonce],
+            )
             self.assertEqual(config["http"]["addr"], binding.loopback)
             self.assertTrue(config["http"]["relativeurls"])
             self.assertTrue(config["storage"]["redirect"]["disable"])

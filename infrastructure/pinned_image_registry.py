@@ -48,6 +48,7 @@ class OwnedRegistry:
     guest_authority: str
     daemon_id: str
     local_store_without_redirects: bool
+    listener_nonce: str | None = None
 
     def __post_init__(self):
         if (
@@ -58,6 +59,11 @@ class OwnedRegistry:
             raise ValueError("Expected proof of an owned daemon and fixed local registry storage")
         if not isinstance(self.loopback, str) or not isinstance(self.guest_authority, str):
             raise ValueError("Expected matched loopback and guest registry authorities")
+        if self.listener_nonce is not None and (
+            not isinstance(self.listener_nonce, str)
+            or not re.fullmatch(r"[0-9a-f]{32}", self.listener_nonce)
+        ):
+            raise ValueError("Invalid owned registry listener nonce")
         if (
             not self.loopback.startswith("127.0.0.1:")
             or not _is_registry_authority(self.loopback)
