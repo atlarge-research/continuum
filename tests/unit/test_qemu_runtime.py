@@ -2,22 +2,31 @@
 
 from dataclasses import replace
 from contextlib import contextmanager
+import base64
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import pwd
 import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
+from uuid import UUID
 from xml.etree import ElementTree
 
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_experiment import (
     Infrastructure, ModuleSelection, Network, ProviderSelection, ResolvedExperiment,
     Resource, Run, Selector, VmSpec, freeze,
 )
+from input.configuration.resolved_lock import prepare_lock, write_lock
 from modules.benchmarks.image_classification.descriptor import DESCRIPTOR as BENCHMARK
+from modules.infrastructure.qemu import runtime
+from modules.infrastructure.qemu.deployment_state import record_infrastructure, write_state
 from modules.infrastructure.qemu.descriptor import DESCRIPTOR
 from modules.infrastructure.qemu.placement import HostCapacity
-from modules.infrastructure.qemu import runtime
 from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
 
@@ -756,3 +765,225 @@ def _deployment_options(launch):
         "bridge": "br0", "gateway": "192.168.0.1", "reserved_ips": launch.addresses,
         "libvirt_uid": 999,
     }
+
+
+class RetainedAdmissionTests(unittest.TestCase):
+    """Use real typed receipts and simulate only libvirt and guest SSH."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name).resolve()
+        self.base = root / "retained"
+        self.base.mkdir(mode=0o700)
+        self.repo = Path(__file__).resolve().parents[2]
+        self.source = root / "experiment.yaml"
+        case = self.repo / (
+            "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
+        )
+        self.document = yaml.safe_load(case.read_bytes())
+        self.document.pop("benchmark")
+        self.document["use"]["environment"] = "environment.yaml"
+        self.document["infrastructure"]["network"] = {"emulation": False}
+        self.environment_path = root / "environment.yaml"
+        self.environment = {
+            "schema_version": 1, "kind": "ContinuumEnvironment",
+            "provider": {"name": "qemu", "config": {
+                "base_path": str(self.base), "delete_on_exit": False,
+            }},
+        }
+        self.capacities = (HostCapacity("local", (3, 11)),)
+        username = pwd.getpwuid(os.geteuid()).pw_name
+        full = self.resolve(["infrastructure", "software"])
+        launch = runtime.plan(
+            full, self.capacities, repo_root=self.repo, username=username,
+            base_recipes={
+                "k8s-main": runtime.qemu.BaseRecipe(
+                    ("playbooks/resource_manager/k8s_base_install.yml",), {},
+                ),
+                "endpoint-runtime": runtime.qemu.BaseRecipe(
+                    ("playbooks/resource_manager/endpoint_base_install.yml",), {},
+                ),
+            },
+        )
+        qemu = runtime.qemu
+        self.domains = tuple(qemu._bound_domain(
+            launch.config, launch.owner, str(UUID(int=index)), guest.name,
+        ) for index, guest in enumerate(launch.guests, start=1))
+        self.deployment = runtime._deployment(launch, self.domains)
+        self.reserved = {guest.ip for guest in launch.guests}
+        self.lock_path = self.base / ".continuum/experiment_lock.json"
+        prior = self.resolve(["infrastructure"], prepare=True)
+        prepared = write_lock(self.lock_path, prior)
+        self.state = record_infrastructure(
+            prior, prepared, self.deployment.owners, self.deployment.allocations,
+            str(UUID(int=100)), self.deployment.bindings, datetime.now(timezone.utc),
+        )
+        write_state(prior, prepared, self.deployment.owners, self.deployment.allocations,
+                    self.state)
+        self.experiment = self.resolve(["software"])
+        key, trust = self.deployment.ssh_key, self.deployment.known_hosts
+        key.parent.mkdir(mode=0o755)
+        key.write_text("private fixture\n", encoding="ascii")
+        self.pins = "".join(
+            f"{binding.ip} ssh-ed25519 "
+            + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0 " + bytes([index]) * 32)
+            .decode("ascii") + "\n"
+            for index, binding in enumerate(self.deployment.bindings, start=1)
+        )
+        trust.write_text(self.pins, encoding="ascii")
+        key.chmod(0o600)
+        trust.chmod(0o600)
+        self.events = []
+        self.running = self.transient = tuple(domain.uuid for domain in self.domains)
+        self.disk_drift = False
+        self.ssh_error = None
+        self.enterContext(patch.object(qemu, "_system_virsh", self.system_virsh))
+        self.enterContext(patch.object(qemu, "verify_pinned_guest", self.check_ssh))
+        self.enterContext(patch.object(runtime, "account_guard", self.guard))
+        self.destroy = self.enterContext(patch.object(qemu, "destroy_bound_domains"))
+
+    def resolve(self, targets, prepare=False):
+        self.document["run"].update(targets=targets, prepare_for_resume=prepare)
+        self.source.write_text(yaml.safe_dump(self.document), encoding="utf-8")
+        self.environment_path.write_text(yaml.safe_dump(self.environment), encoding="utf-8")
+        return resolve_experiment(self.source)
+
+    @contextmanager
+    def guard(self):
+        self.events.append("lock")
+        try:
+            yield
+        finally:
+            self.events.append("unlock")
+
+    def system_virsh(self, _config, _owner, *args):
+        self.events.append("virsh")
+        if args[0] == "list":
+            self.assertIn("--state-running", args)
+            self.assertIn("--transient", args)
+            return sorted(set(self.running).intersection(self.transient))
+        domain = next(item for item in self.domains if item.uuid == args[-1])
+        overlay, seed = domain.disks
+        if self.disk_drift and "ssh" in self.events:
+            overlay += ".foreign"
+        return [
+            f"<domain><uuid>{domain.uuid}</uuid><name>{domain.name}</name><devices>"
+            f"<disk type='file' device='disk'><source file='{overlay}'/><target dev='vda'/></disk>"
+            f"<disk type='file' device='disk'><source file='{seed}'/><target dev='vdb'/></disk>"
+            "</devices></domain>",
+        ]
+
+    def check_ssh(self, config, _owner, name, ip, **_kwargs):
+        self.events.append("ssh")
+        self.assertTrue(config["ssh_pinned_host_keys"])
+        self.assertIn((name, ip), {(row.name, row.ip) for row in self.deployment.bindings})
+        if self.ssh_error:
+            raise self.ssh_error
+
+    def admit(self):
+        return runtime.admit_retained(
+            self.experiment, self.capacities, repo_root=self.repo, reserved_ips=self.reserved,
+        )
+
+    def test_replays_receipts_and_checks_exact_domains_under_guard(self):
+        with self.admit() as (state, deployment):
+            self.assertEqual(state, self.state)
+            self.assertEqual(deployment, self.deployment)
+            self.assertEqual(self.events[0], "lock")
+            self.assertEqual(self.events[-1], "virsh")
+            self.assertIn("ssh", self.events)
+        self.assertEqual(self.events[-1], "unlock")
+        self.destroy.assert_not_called()
+
+    def test_prior_lock_must_describe_the_completed_preparation_leg(self):
+        for targets in (["infrastructure"], ["infrastructure", "software"]):
+            with self.subTest(targets=targets):
+                prior = self.resolve(targets)
+                self.assertEqual(prepare_lock(prior).resume_fingerprint,
+                                 self.state.resume_fingerprint)
+                write_lock(self.lock_path, prior)
+                with self.assertRaisesRegex(ValueError, "prior lock"):
+                    with self.admit():
+                        self.fail("wrong prior leg admitted")
+        self.assertNotIn("virsh", self.events)
+
+    def test_prior_teardown_intent_rejects_leftover_guests(self):
+        self.environment["provider"]["config"]["delete_on_exit"] = True
+        prior = self.resolve(["infrastructure"], prepare=True)
+        self.assertEqual(prepare_lock(prior).resume_fingerprint, self.state.resume_fingerprint)
+        write_lock(self.lock_path, prior)
+        with self.assertRaisesRegex(ValueError, "prior lock"):
+            with self.admit():
+                self.fail("teardown-requested guests admitted")
+        self.assertNotIn("virsh", self.events)
+
+    def test_incompatible_prior_lock_fails_even_with_matching_typed_state(self):
+        self.document["infrastructure"]["clusters"][0]["resources"]["vms"]["spec"]["cores"] = 4
+        write_lock(self.lock_path, self.resolve(["infrastructure"], prepare=True))
+        with self.assertRaisesRegex(ValueError, "prior lock is incompatible"):
+            with self.admit():
+                self.fail("incompatible prior lock admitted")
+        self.assertNotIn("virsh", self.events)
+
+    def test_extra_base_address_is_not_part_of_retained_workload_reservation(self):
+        self.reserved.add("192.0.2.5")
+        with self.assertRaisesRegex(ValueError, "exact workload addresses"):
+            with self.admit():
+                self.fail("inexact address reservation admitted")
+        self.assertEqual(self.events, [])
+
+    def test_guest_ssh_failure_preserves_receipts_and_domains(self):
+        self.ssh_error = RuntimeError("Cannot verify pinned QEMU guest identity")
+        lock_before = self.lock_path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, "Cannot verify pinned QEMU guest identity"):
+            with self.admit():
+                self.fail("SSH identity failure admitted")
+        self.assertEqual(self.events[-1], "unlock")
+        self.assertEqual(self.lock_path.read_bytes(), lock_before)
+        self.destroy.assert_not_called()
+
+    def test_unchanged_name_cannot_substitute_for_missing_or_persistent_uuid(self):
+        for attr in ("running", "transient"):
+            with self.subTest(inventory=attr), patch.object(
+                self, attr, (str(UUID(int=99)), *getattr(self, attr)[1:]),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "running transient"):
+                    with self.admit():
+                        self.fail("replacement or persistent domain admitted")
+        self.assertNotIn("ssh", self.events)
+        self.destroy.assert_not_called()
+
+    def test_disk_drift_after_pinned_ssh_never_yields_or_tears_down(self):
+        self.disk_drift = True
+        with self.assertRaisesRegex(RuntimeError, "Protected QEMU domain"):
+            with self.admit():
+                self.fail("changed disk identity admitted")
+        self.assertIn("ssh", self.events)
+        self.destroy.assert_not_called()
+
+    def test_pin_file_must_cover_exact_ips_once_with_distinct_keys(self):
+        trust = self.deployment.known_hosts
+        first, second, *others = self.pins.splitlines()
+        duplicated_key = second.split()[0] + " " + " ".join(first.split()[1:])
+        for lines in ([first, first, *others], [first, duplicated_key, *others],
+                      [first, *others], [first, second, *others, "unexpected row"]):
+            with self.subTest(lines=len(lines)):
+                trust.write_text("\n".join(lines) + "\n", encoding="ascii")
+                with self.assertRaisesRegex(RuntimeError, "known_hosts"):
+                    with self.admit():
+                        self.fail("invalid SSH trust admitted")
+        self.assertNotIn("ssh", self.events)
+
+    def test_key_must_be_private_regular_owner_file_with_one_link(self):
+        key = self.deployment.ssh_key
+        key.chmod(0o640)
+        with self.assertRaisesRegex(RuntimeError, "private retained QEMU file"):
+            with self.admit():
+                self.fail("group-readable key admitted")
+        key.chmod(0o600)
+        key.with_name("linked").hardlink_to(key)
+        with self.assertRaisesRegex(RuntimeError, "private retained QEMU file"):
+            with self.admit():
+                self.fail("hard-linked key admitted")
+        self.assertNotIn("ssh", self.events)

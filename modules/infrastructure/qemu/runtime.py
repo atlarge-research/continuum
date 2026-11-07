@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -20,8 +21,9 @@ from types import MappingProxyType
 from infrastructure import orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
+from input.configuration.resolved_lock import load_lock, prepare_lock
 from modules.infrastructure.qemu.deployment_state import (
-    GuestAllocation, GuestBinding, OwnerWorkspace,
+    GuestAllocation, GuestBinding, OwnerWorkspace, load_resume_state, state_file_path,
 )
 from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
@@ -67,7 +69,7 @@ class Deployment:
     known_hosts: Path
 
 
-def _validate_scope(experiment, base_recipes):
+def _validate_local_scope(experiment):
     options = experiment.provider.config
     if (
         experiment.provider.descriptor.name != "qemu"
@@ -81,6 +83,10 @@ def _validate_scope(experiment, base_recipes):
         or experiment.infrastructure.network.wireless_preset.endswith("_mahimahi")
     ):
         raise ValueError("QEMU pilot does not support network emulation or netperf")
+
+
+def _validate_scope(experiment, base_recipes):
+    _validate_local_scope(experiment)
     if (
         experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
@@ -174,6 +180,17 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> L
     """Plan the local pilot without reading or changing workspace or guest state."""
     _validate_scope(experiment, base_recipes)
     recipes_by_tier = _select_recipes(experiment, base_recipes)
+    launch = _plan_guests(experiment, capacities, repo_root, username)
+    empty = qemu.BaseRecipe((), {})
+    slots = {}
+    for name in launch.owner.base_names:
+        tier = orchestration_schema.tier_from_base_name(name)
+        slots[name] = _bind_recipe(launch.config, name, recipes_by_tier.get(tier, empty))
+    launch.config["qemu_base_recipes"] = MappingProxyType(slots)
+    return launch
+
+
+def _plan_guests(experiment, capacities, repo_root, username):
     if tuple(host.owner_id for host in capacities) != ("local",):
         raise ValueError("QEMU pilot requires exactly one admitted local host")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
@@ -194,7 +211,9 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> L
             "type": orchestrator.descriptor.name,
             "config": {"kube_version": orchestrator.config["kube_version"]},
         }
-    transport_targets = ["infrastructure", "software"] if recipes_by_tier else ["infrastructure"]
+    transport_targets = ["infrastructure"]
+    if experiment.software:
+        transport_targets.append("software")
     config = {
         "base": str(repo),
         "home": str(base),
@@ -231,12 +250,6 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> L
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)
     guests = qemu.set_placement_ip_names(config, (owner,), rows)
-    empty = qemu.BaseRecipe((), {})
-    slots = {}
-    for name in owner.base_names:
-        tier = orchestration_schema.tier_from_base_name(name)
-        slots[name] = _bind_recipe(config, name, recipes_by_tier.get(tier, empty))
-    config["qemu_base_recipes"] = MappingProxyType(slots)
     return LaunchPlan(config, owner, guests)
 
 
@@ -275,7 +288,7 @@ def account_guard(home=None):
         os.close(fd)
 
 
-def _inspect_workspace(launch):
+def _inspect_workspace_root(launch):
     base = Path(launch.config["infrastructure"]["base_path"])
     account = pwd.getpwuid(os.geteuid())
     if launch.config["username"] != account.pw_name:
@@ -285,8 +298,6 @@ def _inspect_workspace(launch):
     info = base.stat()
     if info.st_uid != os.geteuid() or info.st_mode & 0o022 or not os.access(base, os.W_OK):
         raise RuntimeError(f"QEMU pilot run directory is not exclusively owned: {base}")
-    if any(base.iterdir()):
-        raise RuntimeError(f"QEMU pilot run directory must be empty: {base}")
     # Trust the operator and root. A trusted sticky directory protects the
     # trusted child from replacement by other users, including on /tmp.
     trusted_uids = {0, os.geteuid()}
@@ -296,7 +307,15 @@ def _inspect_workspace(launch):
             ancestor.st_mode & 0o022 and not ancestor.st_mode & stat.S_ISVTX
         ):
             raise RuntimeError(f"QEMU pilot run directory has an untrusted ancestor: {path}")
-        if not ancestor.st_mode & stat.S_IXOTH:
+
+
+def _inspect_workspace(launch):
+    _inspect_workspace_root(launch)
+    base = Path(launch.config["infrastructure"]["base_path"])
+    if any(base.iterdir()):
+        raise RuntimeError(f"QEMU pilot run directory must be empty: {base}")
+    for path in (base, *base.parents):
+        if not path.stat().st_mode & stat.S_IXOTH:
             raise RuntimeError(f"QEMU traversal must be pre-authorized on {path}")
 
 
@@ -393,16 +412,16 @@ def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     return qemu.inspect_fresh_start(launch.config, launch.owner, required_vcpus=required_vcpus)
 
 
-def _verify_guest_ssh(launch):
+def _verify_guest_ssh(launch, *, timeout_seconds=600):
     """Verify each workload guest with its preseeded host key."""
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + timeout_seconds
     for guest in launch.guests:
         qemu.verify_pinned_guest(
             launch.config, launch.owner, guest.name, guest.ip, deadline=deadline,
         )
 
 
-def _deployment(launch, domains):
+def _deployment_allocation(launch):
     config, owner = launch.config, launch.owner
     workspace = OwnerWorkspace(
         owner.name, config["username"], Path(config["infrastructure"]["base_path"]),
@@ -412,6 +431,12 @@ def _deployment(launch, domains):
                         guest.name, guest.ip)
         for guest in launch.guests
     )
+    return workspace, allocations
+
+
+def _deployment(launch, domains):
+    config = launch.config
+    workspace, allocations = _deployment_allocation(launch)
     by_name = {domain.name: domain for domain in domains}
     if len(domains) != len(allocations) or set(by_name) != {guest.name for guest in allocations}:
         raise RuntimeError("Live QEMU guests differ from the planned workload guests")
@@ -428,6 +453,103 @@ def _deployment(launch, domains):
         (workspace,), allocations, tuple(bindings), domains, Path(config["ssh_key"]),
         Path(config["ssh_known_hosts_file"]),
     )
+
+
+def _require_retained_directory(path):
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise RuntimeError(f"Expected a trusted retained QEMU directory: {path}")
+
+
+def _require_retained_file(path):
+    info = path.lstat()
+    if (
+        not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+        or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise RuntimeError(f"Expected a private retained QEMU file: {path}")
+
+
+def _verify_retained_ssh_files(launch, workload_ips):
+    key = Path(launch.config["ssh_key"])
+    trust = Path(launch.config["ssh_known_hosts_file"])
+    _require_retained_directory(key.parent)
+    _require_retained_file(key)
+    _require_retained_file(trust)
+    pinned_ips, pinned_keys = set(), set()
+    # SSH strings encode their length as a four-byte unsigned integer.
+    ed25519_prefix = b"\0\0\0\x0bssh-ed25519\0\0\0 "
+    try:
+        for row in trust.read_text(encoding="ascii").splitlines():
+            ip, algorithm, encoded = row.split(" ")
+            if algorithm != "ssh-ed25519" or ip not in workload_ips or ip in pinned_ips:
+                raise ValueError("invalid pin host or algorithm")
+            raw = base64.b64decode(encoded, validate=True)
+            if (
+                not raw.startswith(ed25519_prefix) or len(raw) != len(ed25519_prefix) + 32
+                or base64.b64encode(raw).decode("ascii") != encoded
+                or raw in pinned_keys
+            ):
+                raise ValueError("invalid pin")
+            pinned_ips.add(ip)
+            pinned_keys.add(raw)
+        if pinned_ips != workload_ips:
+            raise ValueError("missing pin")
+    except ValueError:
+        raise RuntimeError(f"Invalid retained QEMU known_hosts: {trust}") from None
+
+
+def _load_retained_state(experiment, workspace, allocations):
+    directory = workspace.workspace / ".continuum"
+    _require_retained_directory(directory)
+    prior_path = directory / "experiment_lock.json"
+    _require_retained_file(prior_path)
+    prior, _ = load_lock(prior_path)
+    required = experiment.run.required_prior_phase
+    if (
+        prior.run.targets[-1:] != (required,)
+        or (
+            required == "infrastructure"
+            and (prior.run.targets != ("infrastructure",) or not prior.run.prepare_for_resume)
+        )
+        or prior.provider.config.get("delete_on_exit") is not False
+    ):
+        raise ValueError("QEMU prior lock does not describe an intentionally retained prior leg")
+    prepared = prepare_lock(experiment)
+    if prepare_lock(prior).resume_fingerprint != prepared.resume_fingerprint:
+        raise ValueError("QEMU prior lock is incompatible with the requested resume")
+    _require_retained_file(state_file_path(experiment))
+    return load_resume_state(experiment, prepared, (workspace,), allocations)
+
+
+@contextmanager
+def admit_retained(experiment, capacities, *, repo_root, reserved_ips):
+    """Hold the UID guard through retained identity verification and the caller's body.
+
+    The caller must use the same source revision and establish separate authority
+    for phase execution or recovery from a partially attempted phase.
+    """
+    _validate_local_scope(experiment)
+    if experiment.run.required_prior_phase not in ("infrastructure", "software"):
+        raise ValueError("QEMU retained admission requires a retained resume leg")
+    account = pwd.getpwuid(os.geteuid())
+    launch = _plan_guests(experiment, capacities, repo_root, account.pw_name)
+    workspace, allocations = _deployment_allocation(launch)
+    workload_ips = frozenset(guest.ip for guest in allocations)
+    if workload_ips != frozenset(reserved_ips):
+        raise ValueError("QEMU retained reservation must match the exact workload addresses")
+    launch.config["ssh_pinned_host_keys"] = True
+    with account_guard():
+        _inspect_workspace_root(launch)
+        state = _load_retained_state(experiment, workspace, allocations)
+        _verify_retained_ssh_files(launch, workload_ips)
+        domains = tuple(qemu.BoundDomain(
+            row.owner_id, row.uuid, row.name, (str(row.overlay_path), str(row.cloud_init_path)),
+        ) for row in state.guests)
+        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        _verify_guest_ssh(launch, timeout_seconds=30)
+        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        yield state, _deployment(launch, domains)
 
 
 def _rollback(config, owner, baseline, bound):

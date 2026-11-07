@@ -1100,6 +1100,22 @@ def bind_new_domains(config, owner, before):
     return tuple(bound), tuple(problems)
 
 
+def verify_bound_domains(config, owner, bound):
+    """Verify the recorded local UUIDs and their exact running domain identities."""
+    if not owner.is_local:
+        raise ValueError("QEMU retained verification requires a local owner")
+    live = set(_domain_uuids(config, owner, "--state-running", "--transient"))
+    for expected in bound:
+        if expected.uuid not in live:
+            raise RuntimeError(
+                f"Expected running transient QEMU domain {expected.name} ({expected.uuid})"
+            )
+        if _inspect_local_domain(config, owner, expected.uuid, live) != expected:
+            raise RuntimeError(
+                f"Retained QEMU domain identity changed for {expected.name} ({expected.uuid})"
+            )
+
+
 def destroy_bound_domains(config, owner, bound):
     """Destroy only previously bound UUIDs which still have their exact ownership."""
     if not bound:
