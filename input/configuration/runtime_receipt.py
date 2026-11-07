@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 import math
 import os
@@ -15,7 +16,16 @@ class ReceiptDurabilityError(OSError):
 
 def canonical_json(value) -> bytes:
     """Serialize a JSON value deterministically and reject non-finite numbers."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), allow_nan=False, default=_mapping_default,
+    ).encode()
+
+
+def _mapping_default(value):
+    """Extend standard JSON fallback handling only to generic mappings."""
+    if isinstance(value, Mapping):
+        return dict(value)
+    return json.JSONEncoder().default(value)
 
 
 def _unique_keys(pairs):

@@ -15,6 +15,7 @@ from modules.runtime_dispatch import (
     load_software_runtimes,
 )
 from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_experiment import freeze
 from tests.unit import test_scoped_software as scoped_fixture
 from tests.unit import test_ordinary_workload as ordinary_fixture
 from resource_manager.owned_plan import build_plan
@@ -99,6 +100,35 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             self.execute_with(bad_host)
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
+
+    def test_fully_readonly_prepared_inventories_dispatch_successfully(self):
+        """Every owner may supply recursively frozen inventory mappings."""
+        runtimes = dict(self.bindings())
+        for owner, runtime in tuple(runtimes.items()):
+            def prepare(context, original=runtime.prepare):
+                prepared = original(context)
+                return replace(prepared, inventories=tuple(
+                    freeze(inventory) for inventory in prepared.inventories
+                ))
+
+            runtimes[owner] = replace(runtime, prepare=prepare)
+        with mock.patch("modules.software.phase_execution.load_software_runtimes",
+                        return_value=runtimes):
+            self.fixture.execute()
+        self.assertEqual(len(self.fixture.inventories), 3)
+
+    def test_nested_readonly_transport_variables_reject_before_any_playbook(self):
+        """Read-only nested mappings retain the existing reserved-variable admission rule."""
+        def unsafe(prepared):
+            inventory = deepcopy(prepared.inventories[0])
+            inventory["all"]["vars"] = {
+                "nested": [{"ansible_ssh_common_args": "-o StrictHostKeyChecking=no"}],
+            }
+            return replace(prepared, inventories=(freeze(inventory),))
+
+        with self.assertRaisesRegex(ValueError, "reserved transport"):
+            self.execute_with(unsafe)
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 
     def test_nested_vars_and_duplicate_aliases_reject_before_first_playbook(self):
