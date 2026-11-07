@@ -284,6 +284,14 @@ The agreed target keeps hierarchical YAML and module-owned options. Implement th
 
 Carry distinct cluster IDs and per-VM specs through QEMU scheduling, provisioning and the runtime resource map, including for multiple clusters in the same tier. The current compatibility projection requires one shared VM spec per tier. The Figure 6 Mist case exercises the target with two endpoint groups and separate benchmark participant assignments. Apply and verify the requested network profile on the links between paired endpoints, which the current network emulation omits. Here a cluster is a named group of VMs. [Figure 6 case](reproduction_inventory.md#selected-figure-restoration)
 
+### SCOPE handoff for CFG
+
+The canonical experiment selects one benchmark with `benchmark.id`, `benchmark.type`, `benchmark.assign_to`, optional namespaced `benchmark.tags` and module-owned `benchmark.config`. `run.targets` names `infrastructure`, `software` and `benchmark`, which execute in that order when selected. A fresh run selecting infrastructure and benchmark must also select software, even if the software profile is empty. Omitting infrastructure selects QEMU resume. A software leg requires completed infrastructure, and a benchmark-only leg requires completed software. The direct cutover retires the `benchmark.pipeline` carrier and `application` target. Keep experiment, environment and software as three composed documents, explicit module selection and assignments, and `run.registry_refresh: missing|all` with default `missing`.
+
+Discover infrastructure, software and benchmark descriptors beside their implementations. QEMU is the retained provider. Software descriptors cover the retained orchestrators and add-ons, including `endpoint_runtime` for paired endpoint groups and opt-in `observability` requiring `capability.observability_host`. Preserve software-free execution. FAAS selects the serving backend later. Wasm handlers and MPI Operator are scoped software capabilities. Static link shaping, netperf and replay use the shared guest networking contract. Resolve dependencies among explicitly selected modules, allow at most one orchestrator and one executable benchmark, and keep external workloads as data for an installed benchmark procedure. See the [retained module manifest](rework_kickoff.md#retained-module-manifest) for the full release set.
+
+Preserve distinct cluster IDs, VM specs and canonical selector assignments. Resolve defaults and module options before deriving the owned plan and lock. The lock binds source identities, resolved settings and plan. Actual phase progress belongs to state. Resume v1 is QEMU-only and requires the same revision, base path, topology and software. The operator verifies the revision. RUN owns live host-account exclusion, authenticated guest reachability and teardown.
+
 ## 8. Lockfile
 
 Write resolved lock artifact with:
