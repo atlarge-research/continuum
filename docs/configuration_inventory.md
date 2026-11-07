@@ -4,6 +4,8 @@ This factual review applies the approved policy in `docs/rework_milestone_releas
 
 ## Three-document review
 
+The current BR23 selection uses explicit coordinator-assigned MCS guest/base blocks, Ubuntu 22.04 physical hosts, Knative serverless and licensed flower inputs. Record assignments in the existing allocation/configuration/admission evidence across the shared network and fail detected conflicts. Add precise active OpenFaaS and tracked JPEG/model-weight paths to the exact removal proposal for approval. The source-bound historical inventory and original declarations below retain their recorded identities. [Current plan](rework_kickoff.md#agreed-merge-scope) · [Approval rules](rework_milestone_release_plan.md#2-approved-consolidated-policies)
+
 Retain experiment/environment/software composition. Experiments own topology, run intent and benchmark; environment profiles own provider/host settings; software profiles own module instances and assignments. No inspected runtime evidence requires merging or adding documents.
 
 | Concern | Current behavior and bounded conclusion |

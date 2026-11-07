@@ -1,5 +1,7 @@
 # Continuum Release Certification Matrix
 
+The current BR23 plan selects Ubuntu 22.04 physical hosts, Knative serverless and licensed flower inputs. Final acceptance follows the reviewed node4 upgrade checkpoint and fresh exact-candidate evidence. Physical Ubuntu 24.04 and mixed-host qualification are deferred. The factual rows and OpenFaaS commands below retain their historical source/status attribution. Their replacement workflows require fresh Knative and changed-input qualification under the current plan. [Current scope](rework_kickoff.md#agreed-merge-scope) · [Acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
+
 This matrix records factual row statuses, dates and source-bound evidence. Use the [Continuum rework plan](rework_kickoff.md) for release scope and the [release policy](rework_milestone_release_plan.md) for approval and evidence rules. The legacy inventory remains available for disposition review. [Host commands](smoke_runner_isolation.md)
 
 ## Current selected engineering checkpoint — 2026-11-03

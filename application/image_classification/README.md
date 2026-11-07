@@ -5,11 +5,15 @@ The publisher sends the existing 60 JPEG inputs over MQTT. The subscriber classi
 - **Image generator.** Emulates a security camera that generates a configured number of images per second. It runs on endpoints and can offload processing.
 - **Image processor.** Classifies generated images on the assigned resources.
 
+## Approved asset transition
+
+BR23 uses the approved licensed 60-image flower subset, selected as twelve lexically first JPEGs per category from TensorFlow's five-category archive, SHA-256 `4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c`. Preserve CC-BY-2.0 and per-image attribution. Acquisition recipes, source/version identifiers, checksums, selection manifests and notices belong in Git. JPEGs and model weights belong in an ignored cache and verified image contexts/containers. Integrate acquisition and verification into the existing preparation/build workflow and use lightweight offline fixtures. The implementation transition and new-image qualification remain open. The existing tracked ImageNet/model binaries await exact removal approval. Research results identify changed inputs and the Knative backend where used. [Image release contract](../../docs/runtime_execution_pipeline.md#br23-workload-image-release)
+
 ## Folders
 
 - **Combined.** Docker source for local processing on endpoints, including generation and processing.
-- **Images.** The 60 ImageNet JPEGs used by the generator, cycled as more images are needed.
-- **Model.** TensorFlow MobileNetV1 1.0/224 model and labels.
+- **Images.** Historical tracked ImageNet inputs awaiting approved removal. The active BR23 fixture is the acquired licensed flower subset, cycled as more images are needed.
+- **Model.** Pinned TensorFlow MobileNetV1 1.0/224 acquisition inputs and labels. Model weights move to the verified ignored cache.
 - **Publisher.** Image generator that publishes to the cloud or edge MQTT broker.
 - **Subscriber.** Image processor subscribed to its local cloud or edge MQTT broker.
 
@@ -56,7 +60,7 @@ Keep allocations private and quiescent during invocation. The supported output i
 
 `labels.txt` SHA-256 is `0b3bf061c4308369f2bba235681459528ea80dbb97c8abd697d2d1ff07dfbc98`. It is member `mobilenet_v1_1.0_224/labels.txt` of the frozen archive, SHA-256 `366a2d53008df0d2a82b375e2020bbc57e43bbe19971370e47b7f74ea0aaab91`. Verify both archive and member hashes. [TensorFlow label archive](https://storage.googleapis.com/download.tensorflow.org/models/mobilenet_v1_1.0_224_frozen.tgz)
 
-Binding model/label notices to image distribution remains open because the exact archives omit LICENSE/NOTICE members. Rights approval for the original 60 ImageNet JPEGs also remains open. Fixture use is internal and private. Publication and a substitute dataset each require their respective approval. The qualified CPU candidate probe establishes new-runtime finite outputs for these fixtures and mocked API/framing/source-log compatibility. Historical output equivalence and actual Bookworm/broker qualification remain open. Preserve failed fixture attempts separately from accepted evidence.
+Preserve the recovered model/label source identities with the acquisition recipes and resulting containers. Exact model/label archive notice binding remains open and is required before distribution. The flower substitution is approved and requires its recorded attribution and new image/protocol qualification. Previous CPU candidate probes apply to their historical input bytes. Historical output equivalence and actual Bookworm/broker qualification remain open. Publication requires its separate approval. Preserve failed fixture attempts separately from accepted evidence.
 
 ## Runtime behavior
 

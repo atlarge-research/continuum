@@ -41,18 +41,16 @@ software:
     - id: k8s-main
       type: kubernetes
       assign_to: { match: { cluster: cloud-1 } }
-      config: { kube_version: "v1.29.0" }
+      config: { kube_version: "v1.27.0" }
 
     - id: endpoint-runtime
       type: endpoint_runtime
       assign_to: { match: { cluster: endpoint-1 } }
       config: {}
 
-    - id: openfaas-main
-      type: openfaas
-      assign_to: { match: { cluster: cloud-1 } }
-      config: {}
 ```
+
+Knative Serving is the selected BR23 serverless module to port and qualify with its own compatible pinned Kubernetes cohort and ingress. The general example above illustrates assignment syntax. Historical OpenFaaS adapters and evidence keep their original attribution pending the approved exact removal. [Selected backend](reproduction_inventory.md#knative-serverless-qualification-for-br23)
 
 As an alternative to the Kubernetes orchestrator above, a KubeEdge deployment can declare its complete cloud-and-edge authorization envelope with `any_of`:
 
