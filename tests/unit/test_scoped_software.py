@@ -54,6 +54,18 @@ def python_proof(guest):
 
 
 class ScopedSoftwareTests(unittest.TestCase):
+    def test_unqualified_cri_profile_fails_before_any_guest_or_playbook(self):
+        """The actual provider entry cannot turn caller pass text into guest authority."""
+        from tests.unit.test_kubernetes_cri_profile import profile_fixture
+        option, _manifest, _approved = profile_fixture(self.root)
+        provider = self.experiment.software[0]
+        provider = replace(provider, config={**provider.config, "cri_profile": option})
+        self.experiment = replace(self.experiment, software=(provider, *self.experiment.software[1:]))
+        with self.assertRaisesRegex(ValueError, "approved"):
+            self.execute()
+        self.assertEqual(self.inventories, [])
+        self.runner.run_command.assert_not_called()
+
     def setUp(self):
         fixture = test_owned_plan.OwnedPlanTests()
         fixture.setUp()

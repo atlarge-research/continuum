@@ -17,6 +17,7 @@ from modules.software.kubernetes.runtime_assets import (
     retained_kubernetes_assets,
 )
 from modules.software.phase_execution import retained_query
+from modules.software.kubernetes import cri_profile
 from resource_manager.kubernetes.kubernetes import wait_for_scoped_cluster
 
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
@@ -56,6 +57,8 @@ def preflight(experiment, plan, selection, actions):
         expected_images, key=lambda image: image.role,
     ) or len(actual) != 9:
         raise ValueError("Kubernetes requires every planned stock and Flannel image")
+    if "cri_profile" in selection.config:
+        cri_profile.admit(selection.config["cri_profile"])
 
 
 def base_recipe(selection, registry_authority):
@@ -67,10 +70,7 @@ def base_recipe(selection, registry_authority):
         raise ValueError(
             "stock Kubernetes base recipe requires its pinned version and loopback registry"
         )
-    return BaseRecipe((
-        "playbooks/resource_manager/k8s_base_install.yml",
-        "playbooks/infrastructure/common_base_install.yml",
-    ), {
+    variables = {
         "registry_ip": registry_authority,
         "continuum_k8s_package_version": STOCK_K8S_PACKAGE_VERSION,
         "continuum_containerd_package_version": STOCK_CONTAINERD_PACKAGE_VERSION,
@@ -78,7 +78,14 @@ def base_recipe(selection, registry_authority):
         "continuum_kubeversion": "1.27.0", "continuum_kubeversion_major": "v1.27",
         "continuum_kubeversionstrp": "v1270",
         "kubeversion": "1.27.0", "kubeversion_major": "v1.27", "kubeversionstrp": "v1270",
-    })
+    }
+    if "cri_profile" in selection.config:
+        option = cri_profile.resolve_option(selection.config["cri_profile"])
+        variables["continuum_cri_profile_fingerprint"] = option["sha256"]
+    return BaseRecipe((
+        "playbooks/resource_manager/k8s_base_install.yml",
+        "playbooks/infrastructure/common_base_install.yml",
+    ), variables)
 
 
 def _inventory(context, assets, join_file):
@@ -232,10 +239,14 @@ def prepare(context):
         )
 
     _preflight_kubeadm(query, controller, context.selection.config["kube_version"], assets)
+    if "cri_profile" in context.selection.config:
+        cri_profile.prepare_inventory(context, inventory, assets, query)
 
     def after_action(index):
         context.forwards.assert_live()
         if context.actions[index].action.playbook == _KUBE_REGISTRY:
+            if "cri_profile" in context.selection.config:
+                cri_profile.verify_activation(context, query)
             _check_guest_images(query, context.targets, assets, pull=True)
         else:
             _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts)
@@ -270,16 +281,21 @@ def verify_retained(context, prior_evidence):
                          *arguments[3:])
         return retained_query(context, guest, arguments, timeout=min(timeout, remaining))
 
+    if "cri_profile" in context.selection.config:
+        cri_profile.verify_existing(context, query, assets, prior_evidence)
+
     server = query(controller, ("kubectl", "config", "view", "--minify", "-o",
                                 "jsonpath={.clusters[0].cluster.server}"))
     if server != [f"https://{controller.ip}:6443"]:
         raise ValueError("retained Kubernetes configuration targets a different controller")
-    version = _json(query, controller, ("kubectl", "--request-timeout=10s", "version", "-o", "json"))
+    version = _json(query, controller,
+                    ("kubectl", "--request-timeout=10s", "version", "-o", "json"))
     expected = context.selection.config["kube_version"]
     if any(version[key]["gitVersion"] != expected for key in ("clientVersion", "serverVersion")):
         raise ValueError("retained Kubernetes configured version differs")
     _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts, query=query)
-    nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"))
+    nodes = _json(query, controller,
+                  ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"))
     if any(row["status"]["nodeInfo"]["kubeletVersion"] != expected for row in nodes["items"]):
         raise ValueError("retained Kubernetes kubelet version differs")
     _check_guest_images(query, context.targets, assets)

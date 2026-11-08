@@ -177,6 +177,21 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
         self.fixture.runner.run_command.assert_not_called()
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 
+    def test_optional_cri_fingerprint_does_not_change_stock_recipe_or_pin(self):
+        """The base identity binds only the manifest digest, never artifact or activation inputs."""
+        from modules.software.kubernetes import runtime as provider
+        selection = next(module for module in self.experiment.software
+                         if module.descriptor.name == "kubernetes")
+        stock = provider.base_recipe(selection, self.fixture.authority)
+        option = {"schema_version": 1, "manifest": "/private/profile.json", "sha256": "a" * 64}
+        profiled = provider.base_recipe(replace(selection, config={
+            **selection.config, "cri_profile": option}), self.fixture.authority)
+        self.assertEqual(profiled.playbooks, stock.playbooks)
+        self.assertEqual(dict(profiled.variables), {
+            **stock.variables, "continuum_cri_profile_fingerprint": "a" * 64})
+        self.assertEqual(profiled.variables["continuum_containerd_package_version"], "1.7.27-1")
+        self.assertNotIn("/private/profile.json", profiled.variables.values())
+
     def test_containerd_package_template_renders_stock_pin_and_unset_legacy(self):
         runtimes = self.bindings()
         owner = next(owner for owner in runtimes if owner.id == "k8s-main")
