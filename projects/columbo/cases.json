@@ -15,6 +15,24 @@
     "base_source_commit": "1b4ffff113e941f5197a7161b86e04f85ce40795",
     "build_qualified": false,
     "compiled": false,
+    "application_correction": {
+      "plan_sha256": "2359e26ef38fa53c54ca28f598d211c820eb03c7d9aa7cc09f6fe8ccb7123613",
+      "plan_review_sha256": "03668856a9dbecb4a5cb013eb799b14faea208113073a340b2b66c46bd918cce",
+      "scope": "Canonical three-line import hunk context. All13 target Go file hashes equal the preceding corrected candidate. The os import, two pointer literals, record semantics and timing points are retained.",
+      "stock_GNU_validation": {
+        "status": "Exact13-file private author application only, with no offsets, fuzz or rejects. This supplies no Go compile, test, formatter or runtime qualification.",
+        "proof_sha256": "f09edb3010e074819e38f0e63b41679cc02caf51b6dd12c4abc32301982fe4e3",
+        "stock_tool_sha256": "1bac58617a1b5f7ca842072d00b39d1acabe98cd86ca60c88d133ba961c19d61"
+      },
+      "previous_patch_attempt": {
+        "patch_sha256": "0f031d03cd6485d43e4b09612772cb2af302b350c465a2a46bfc7e08de2bb9f2",
+        "status": "GNU patch rejected the noncanonical job import hunk before Go. Other hunks partially applied. The rejected hunk still contained the required os addition.",
+        "patch_receipt_sha256": "e8323f7dbcb9c2a940e1d96bc830b37ffbfa0ed882b4b79326572d9731143b98",
+        "Go_executed": false,
+        "tests_reached": false,
+        "build_reached": false
+      }
+    },
     "compile_correction": {
       "plan_sha256": "f85d6f2a8eaf2316852772ad281464a53c844b4065f672005fd76ab4cb550e11",
       "plan_review_sha256": "3298f01e8f27596075d5d4042e8018cae964999ef02016b41e8fa930fb11e04f",
@@ -51,7 +69,7 @@
       "revision": 2
     },
     "patch": "instrumentation/r03-correlated-v1.patch",
-    "patch_sha256": "0f031d03cd6485d43e4b09612772cb2af302b350c465a2a46bfc7e08de2bb9f2",
+    "patch_sha256": "142f104fbc21710a7cab6be3411fb66113e52fa730fbb4db112b9558bceeca1c",
     "plan_review_sha256": "77aa7e7548d79dda76e9713b09e6208b355c0af505946d8989ab7c569318a52b",
     "plan_sha256": "efa44794a20dc8340a0ea1ec44d8337fe779f1e4445b7d42f772be529565d24f",
     "protocol": "r03-correlated-v1",

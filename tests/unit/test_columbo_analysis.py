@@ -144,15 +144,21 @@ def rewrite_correlated(root, manifest, proof, records):
 
 
 class ColumboAnalysisTests(unittest.TestCase):
-    def test_corrected_patch_keeps_exact_scope_hunks_and_addressable_ids(self):
-        raw = (ROOT / "projects/columbo/instrumentation/r03-correlated-v1.patch").read_text()
+    def canonical_hunk_sections(self, raw):
+        """Check this artifact's three-line context and real-change hunk contract."""
         sections = {}
         current = None
         old_count = new_count = old_expected = new_expected = 0
         active = False
+        hunk = []
         for line in raw.splitlines() + ["diff --git END"]:
             if line.startswith(("diff --git ", "@@ ")) and active:
                 self.assertEqual((old_count, new_count), (old_expected, new_expected))
+                changes = [i for i, operand in enumerate(hunk) if operand[0] in "+-"]
+                self.assertTrue(changes, "context-only hunk has no source change")
+                self.assertLessEqual(changes[0], 3, "noncanonical leading context")
+                self.assertLessEqual(len(hunk) - changes[-1] - 1, 3,
+                                     "noncanonical trailing context")
                 active = False
             if line.startswith("diff --git a/"):
                 current = line.split()[2][2:]
@@ -164,11 +170,18 @@ class ColumboAnalysisTests(unittest.TestCase):
                 new_expected = int(match[4] or 1)
                 old_count = new_count = 0
                 active = True
+                hunk = []
             elif active:
+                hunk.append(line)
                 old_count += line.startswith((" ", "-"))
                 new_count += line.startswith((" ", "+"))
                 if line.startswith("+"):
                     sections[current].append(line[1:])
+        return sections
+
+    def test_corrected_patch_keeps_exact_scope_hunks_and_addressable_ids(self):
+        raw = (ROOT / "projects/columbo/instrumentation/r03-correlated-v1.patch").read_text()
+        sections = self.canonical_hunk_sections(raw)
         self.assertEqual(len(sections), 13)
         job = "\n".join(sections["pkg/controller/job/job_controller.go"])
         self.assertNotIn('"encoding/json"', job)
@@ -176,6 +189,14 @@ class ColumboAnalysisTests(unittest.TestCase):
         container = "\n".join(sections["pkg/kubelet/kuberuntime/kuberuntime_container.go"])
         self.assertEqual(container.count("(&kubecontainer.ContainerID{"), 2)
         self.assertNotIn("(kubecontainer.ContainerID{", container)
+
+    def test_patch_contract_rejects_context_only_and_asymmetric_hunks(self):
+        header = "diff --git a/file b/file\n--- a/file\n+++ b/file\n"
+        fixtures = ["@@ -1,3 +1,3 @@\n a\n b\n c\n",
+                    "@@ -18,8 +18,9 @@\n a\n b\n c\n d\n e\n+added\n f\n g\n h\n"]
+        for hunk in fixtures:
+            with self.subTest(hunk=hunk), self.assertRaises(AssertionError):
+                self.canonical_hunk_sections(header + hunk)
 
     def test_corrected_patch_catalog_separates_failed_old_cohort(self):
         catalog = json.loads((ROOT / "projects/columbo/cases.json").read_bytes())
@@ -192,6 +213,13 @@ class ColumboAnalysisTests(unittest.TestCase):
         self.assertFalse(prior["nine_component_build_reached"])
         self.assertEqual(prior["passing_packages"],
                          ["pkg/controller", "pkg/scheduler"])
+        application = record["application_correction"]
+        self.assertEqual(application["previous_patch_attempt"]["patch_sha256"],
+                         "0f031d03cd6485d43e4b09612772cb2af302b350c465a2a46bfc7e08de2bb9f2")
+        self.assertFalse(application["previous_patch_attempt"]["Go_executed"])
+        self.assertFalse(application["previous_patch_attempt"]["tests_reached"])
+        self.assertEqual(application["stock_GNU_validation"]["proof_sha256"],
+                         "f09edb3010e074819e38f0e63b41679cc02caf51b6dd12c4abc32301982fe4e3")
 
     def test_correlated_records_bind_actual_result_chain_without_precreate_UID(self):
         with tempfile.TemporaryDirectory() as temporary:

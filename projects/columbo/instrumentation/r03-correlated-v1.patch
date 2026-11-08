@@ -205,9 +205,7 @@ diff --git a/pkg/controller/controller_utils_test.go b/pkg/controller/controller
 diff --git a/pkg/controller/job/job_controller.go b/pkg/controller/job/job_controller.go
 --- a/pkg/controller/job/job_controller.go
 +++ b/pkg/controller/job/job_controller.go
-@@ -18,8 +18,9 @@
- 
- import (
+@@ -20,6 +20,7 @@
  	"context"
  	"fmt"
  	"math"
