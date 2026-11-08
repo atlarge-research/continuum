@@ -1,0 +1,212 @@
+{
+  "batch_size": 64,
+  "dtype": "float32",
+  "epochs": 50,
+  "fixture_rows": 32,
+  "function_tolerance": {
+    "absolute": 1e-06,
+    "relative": 1e-05
+  },
+  "identity": "r06-tomato-v1",
+  "input_shape": [
+    null,
+    1001,
+    1
+  ],
+  "kind": "R06TrainingRecipe",
+  "layers": [
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 32,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 32,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "class": "MaxPooling1D",
+      "data_format": "channels_last",
+      "padding": "valid",
+      "pool_size": [
+        4
+      ],
+      "strides": [
+        4
+      ]
+    },
+    {
+      "class": "Dropout",
+      "rate": 0.5
+    },
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 64,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 64,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "class": "MaxPooling1D",
+      "data_format": "channels_last",
+      "padding": "valid",
+      "pool_size": [
+        4
+      ],
+      "strides": [
+        4
+      ]
+    },
+    {
+      "class": "Dropout",
+      "rate": 0.5
+    },
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 128,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "activation": "relu",
+      "class": "Conv1D",
+      "data_format": "channels_last",
+      "dilation_rate": [
+        1
+      ],
+      "filters": 128,
+      "groups": 1,
+      "kernel_size": [
+        9
+      ],
+      "padding": "same",
+      "strides": [
+        1
+      ],
+      "use_bias": true
+    },
+    {
+      "class": "MaxPooling1D",
+      "data_format": "channels_last",
+      "padding": "valid",
+      "pool_size": [
+        4
+      ],
+      "strides": [
+        4
+      ]
+    },
+    {
+      "class": "Dropout",
+      "rate": 0.5
+    },
+    {
+      "class": "Flatten",
+      "data_format": "channels_last"
+    },
+    {
+      "activation": "relu",
+      "class": "Dense",
+      "units": 128,
+      "use_bias": true
+    },
+    {
+      "class": "Dropout",
+      "rate": 0.5
+    },
+    {
+      "activation": "sigmoid",
+      "class": "Dense",
+      "units": 1,
+      "use_bias": true
+    }
+  ],
+  "loss": "binary_crossentropy",
+  "maximum_metadata_bytes": 1048576,
+  "maximum_model_bytes": 67108864,
+  "model_terms": "New Continuum-trained model. Data CC0 and source CC BY4.0 remain separate from model distribution terms.",
+  "native_gate": "Complete CPU lock/environment, source API and allocation review required before a fresh Root one-fit release.",
+  "optimizer": "Adam",
+  "optimizer_steps": 1000,
+  "output_shape": [
+    null,
+    1
+  ],
+  "schema_version": 1,
+  "seed": 20261107,
+  "threshold": 0.5,
+  "training_class_counts": [
+    875,
+    390
+  ],
+  "training_rows": 1265,
+  "validation_rows": 539
+}
