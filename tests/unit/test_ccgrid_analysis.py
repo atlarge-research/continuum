@@ -44,6 +44,89 @@ class CcgridAnalysisTests(unittest.TestCase):
         """The demand formula does not mistake decimal bytes for binary units."""
         self.assertEqual(self.analysis.payload_mbps(100000, 5), 4)
 
+    def test_local_constraints_report_equality_and_signed_headroom(self):
+        """Normalized demand and capacity retain the exact inclusive boundary."""
+        equal = self.analysis.local_constraints(0.25, 4, 2, 0.5)
+        self.assertEqual(equal, {"processing": {"demand": 1.0, "capacity": 1.0,
+                         "headroom": 0.0, "unit": "normalized cores", "passes": True},
+                         "viable": True})
+        over = self.analysis.local_constraints(0.3125, 4, 2, 0.5)
+        self.assertEqual(over["processing"]["headroom"], -0.25)
+        self.assertFalse(over["processing"]["passes"])
+        self.assertFalse(over["viable"])
+
+    def test_offload_constraints_identify_each_independent_failure(self):
+        """Processing, preparation and explicit bandwidth can fail separately."""
+        values = [0.125, 0.25, 4, 2, 2, 0.5, 1, 1, 8, 8]
+        equal = self.analysis.offload_constraints(*values)
+        names = ("worker_processing", "endpoint_preparation", "bandwidth")
+        self.assertTrue(equal["viable"])
+        for name in names:
+            self.assertEqual(equal[name]["demand"], equal[name]["capacity"])
+            self.assertEqual(equal[name]["headroom"], 0)
+            self.assertTrue(equal[name]["passes"])
+        self.assertEqual(equal["bandwidth"]["unit"], "decimal Mbps")
+        for index, failed in ((0, "worker_processing"), (1, "endpoint_preparation"),
+                              (8, "bandwidth")):
+            changed = list(values)
+            changed[index] *= 1.25
+            with self.subTest(failed=failed):
+                report = self.analysis.offload_constraints(*changed)
+                self.assertEqual([name for name in names if not report[name]["passes"]],
+                                 [failed])
+                self.assertLess(report[failed]["headroom"], 0)
+                self.assertFalse(report["viable"])
+
+    def test_boolean_and_breakdown_match_independent_fixed_cases(self):
+        """Fractional quotas, endpoint counts and simultaneous excess stay distinct."""
+        for values, expected in (((0.125, 4, 2, 0.5), True),
+                                 ((0.25, 8, 2, 0.5), False),
+                                 ((0.125, 8, 4, 0.25), True)):
+            with self.subTest(local=values):
+                self.assertIs(self.analysis.local_viable(*values), expected)
+                self.assertIs(self.analysis.local_constraints(*values)["viable"], expected)
+        for values, expected, failed in (
+                ((0.0625, 0.125, 8, 4, 4, 0.5, 2, 0.5, 4, 8), True, []),
+                ((0.125, 0.25, 8, 4, 4, 0.5, 2, 0.5, 16, 8), False,
+                 ["worker_processing", "endpoint_preparation", "bandwidth"]),
+                ((0.125, 0.125, 8, 2, 4, 0.5, 2, 0.5, 8, 8), True, [])):
+            with self.subTest(offload=values):
+                report = self.analysis.offload_constraints(*values)
+                self.assertIs(self.analysis.offload_viable(*values), expected)
+                self.assertIs(report["viable"], expected)
+                self.assertEqual([name for name in ("worker_processing", "endpoint_preparation",
+                                                   "bandwidth") if not report[name]["passes"]],
+                                 failed)
+
+    def test_constraint_inputs_reject_nonpositive_bool_and_nonfinite_every_position(self):
+        """Shared numeric admission applies to both public diagnostics and booleans."""
+        for diagnostic, boolean, values in (
+                (self.analysis.local_constraints, self.analysis.local_viable, [0.25, 4, 2, 0.5]),
+                (self.analysis.offload_constraints, self.analysis.offload_viable,
+                 [0.125, 0.25, 4, 2, 2, 0.5, 1, 1, 8, 8])):
+            for index in range(len(values)):
+                for bad in (True, False, 0, -1, float("nan"), float("inf")):
+                    changed = list(values)
+                    changed[index] = bad
+                    with self.subTest(function=diagnostic.__name__, index=index, bad=bad):
+                        for function in (diagnostic, boolean):
+                            with self.assertRaises(ValueError):
+                                function(*changed)
+
+    def test_derived_overflow_rejects_instead_of_emitting_infinite_model_proof(self):
+        """Finite inputs may overflow; the legacy inf<=inf result is not a proof."""
+        for function, values in (
+                (self.analysis.local_constraints, [1e308, 1e308, 1e308, 1e308]),
+                (self.analysis.local_viable, [1e308, 1e308, 1e308, 1e308]),
+                (self.analysis.offload_constraints,
+                 [1e308, 0.25, 4, 2, 1e308, 1e308, 1, 1, 8, 8]),
+                (self.analysis.offload_viable,
+                 [1e308, 0.25, 4, 2, 1e308, 1e308, 1, 1, 8, 8])):
+            with self.subTest(function=function.__name__), self.assertRaises(ValueError):
+                function(*values)
+        with self.assertRaises((ValueError, OverflowError)):
+            self.analysis.local_constraints(10**10000, 1, 1, 1)
+
     def test_actual_reader_rejects_non_three_repeat_deployment(self):
         """The repeat rule is enforced by the reader, not just catalog prose."""
         with tempfile.TemporaryDirectory() as temporary:
