@@ -3,6 +3,7 @@ import copy
 import hashlib
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -143,6 +144,55 @@ def rewrite_correlated(root, manifest, proof, records):
 
 
 class ColumboAnalysisTests(unittest.TestCase):
+    def test_corrected_patch_keeps_exact_scope_hunks_and_addressable_ids(self):
+        raw = (ROOT / "projects/columbo/instrumentation/r03-correlated-v1.patch").read_text()
+        sections = {}
+        current = None
+        old_count = new_count = old_expected = new_expected = 0
+        active = False
+        for line in raw.splitlines() + ["diff --git END"]:
+            if line.startswith(("diff --git ", "@@ ")) and active:
+                self.assertEqual((old_count, new_count), (old_expected, new_expected))
+                active = False
+            if line.startswith("diff --git a/"):
+                current = line.split()[2][2:]
+                sections[current] = []
+            elif line.startswith("@@ "):
+                match = re.fullmatch(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@.*", line)
+                self.assertIsNotNone(match)
+                old_expected = int(match[2] or 1)
+                new_expected = int(match[4] or 1)
+                old_count = new_count = 0
+                active = True
+            elif active:
+                old_count += line.startswith((" ", "-"))
+                new_count += line.startswith((" ", "+"))
+                if line.startswith("+"):
+                    sections[current].append(line[1:])
+        self.assertEqual(len(sections), 13)
+        job = "\n".join(sections["pkg/controller/job/job_controller.go"])
+        self.assertNotIn('"encoding/json"', job)
+        self.assertIn("json.Marshal(continuumRecord)", job)
+        container = "\n".join(sections["pkg/kubelet/kuberuntime/kuberuntime_container.go"])
+        self.assertEqual(container.count("(&kubecontainer.ContainerID{"), 2)
+        self.assertNotIn("(kubecontainer.ContainerID{", container)
+
+    def test_corrected_patch_catalog_separates_failed_old_cohort(self):
+        catalog = json.loads((ROOT / "projects/columbo/cases.json").read_bytes())
+        record = catalog["correlated_instrumentation"]
+        patch_bytes = (ROOT / "projects/columbo/instrumentation/r03-correlated-v1.patch").read_bytes()
+        self.assertEqual(record["patch_sha256"], digest(patch_bytes))
+        self.assertFalse(record["compiled"])
+        self.assertFalse(record["Go_tests_executed"])
+        self.assertFalse(record["build_qualified"])
+        prior = record["compile_correction"]["previous_patch_attempt"]
+        self.assertEqual(prior["patch_sha256"],
+                         "9513c4680f1b123b1fda629569653fb6fe121ee73bfbf4d9b37b9965f1abd401")
+        self.assertFalse(prior["all_selected_tests_complete"])
+        self.assertFalse(prior["nine_component_build_reached"])
+        self.assertEqual(prior["passing_packages"],
+                         ["pkg/controller", "pkg/scheduler"])
+
     def test_correlated_records_bind_actual_result_chain_without_precreate_UID(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

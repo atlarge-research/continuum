@@ -15,6 +15,23 @@
     "base_source_commit": "1b4ffff113e941f5197a7161b86e04f85ce40795",
     "build_qualified": false,
     "compiled": false,
+    "compile_correction": {
+      "plan_sha256": "f85d6f2a8eaf2316852772ad281464a53c844b4065f672005fd76ab4cb550e11",
+      "plan_review_sha256": "3298f01e8f27596075d5d4042e8018cae964999ef02016b41e8fa930fb11e04f",
+      "scope": "Reuse the existing util/json.Marshal import and use addressable ContainerID literals at the two result emissions. Record schema, ID semantics and all13 fork paths remain unchanged. This corrected digest has no Go compile, formatter or test execution evidence.",
+      "previous_patch_attempt": {
+        "patch_sha256": "9513c4680f1b123b1fda629569653fb6fe121ee73bfbf4d9b37b9965f1abd401",
+        "status": "Failed selected Go compile/test attempt with two partial package passes, a duplicate json import, two pointer-receiver compile errors and an independent transient-capacity-walk failure.",
+        "passing_packages": [
+          "pkg/controller",
+          "pkg/scheduler"
+        ],
+        "all_selected_tests_complete": false,
+        "nine_component_build_reached": false,
+        "direct_process_result_sha256": "7f1e0997cb2d8abda71eda6cdf485ba5317fa71dc4dcedfc5ef6b17ae8f6209d",
+        "root_admission_sha256": "563575c4a7a40bab15fda9e7a4d55a7e75afc9e939a277a618c6191054875633"
+      }
+    },
     "label": "R03 correlated instrumentation v1, changed research instrumentation",
     "parser_consistency": {
       "correction_plan_sha256": "2d8c6edd43fea548d77be49835f40e1e233c52ff82b4fe3cf8af6dd7b0a4c617",
@@ -34,7 +51,7 @@
       "revision": 2
     },
     "patch": "instrumentation/r03-correlated-v1.patch",
-    "patch_sha256": "9513c4680f1b123b1fda629569653fb6fe121ee73bfbf4d9b37b9965f1abd401",
+    "patch_sha256": "0f031d03cd6485d43e4b09612772cb2af302b350c465a2a46bfc7e08de2bb9f2",
     "plan_review_sha256": "77aa7e7548d79dda76e9713b09e6208b355c0af505946d8989ab7c569318a52b",
     "plan_sha256": "efa44794a20dc8340a0ea1ec44d8337fe779f1e4445b7d42f772be529565d24f",
     "protocol": "r03-correlated-v1",

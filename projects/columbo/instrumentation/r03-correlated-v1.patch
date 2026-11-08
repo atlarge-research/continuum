@@ -205,18 +205,17 @@ diff --git a/pkg/controller/controller_utils_test.go b/pkg/controller/controller
 diff --git a/pkg/controller/job/job_controller.go b/pkg/controller/job/job_controller.go
 --- a/pkg/controller/job/job_controller.go
 +++ b/pkg/controller/job/job_controller.go
-@@ -18,8 +18,10 @@
+@@ -18,8 +18,9 @@
  
  import (
  	"context"
-+	"encoding/json"
  	"fmt"
  	"math"
 +	"os"
  	"reflect"
  	"sort"
  	"sync"
-@@ -1374,7 +1376,14 @@
+@@ -1374,7 +1375,14 @@
  		return 0, metrics.JobSyncActionTracking, nil
  	}
  
@@ -232,7 +231,7 @@ diff --git a/pkg/controller/job/job_controller.go b/pkg/controller/job/job_contr
  
  	if jobSuspended(job) {
  		klog.V(4).InfoS("Deleting all active pods in suspended job", "job", klog.KObj(job), "active", active)
-@@ -1769,3 +1778,16 @@
+@@ -1769,3 +1777,16 @@
  	}
  	return a == b
  }
@@ -373,7 +372,7 @@ diff --git a/pkg/kubelet/kuberuntime/kuberuntime_container.go b/pkg/kubelet/kube
  	container := spec.container
 +	continuumFailure := func(stage, id string, attempt uint32) {
 +		if id != "" {
-+			id = (kubecontainer.ContainerID{Type: m.runtimeName, ID: id}).String()
++			id = (&kubecontainer.ContainerID{Type: m.runtimeName, ID: id}).String()
 +		}
 +		continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "container_start_result", time.Now().UnixNano(), false, stage, id, container.Name, attempt, podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
 +	}
@@ -444,7 +443,7 @@ diff --git a/pkg/kubelet/kuberuntime/kuberuntime_container.go b/pkg/kubelet/kube
  		}
  	}
  
-+	continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "container_start_result", time.Now().UnixNano(), true, "complete", (kubecontainer.ContainerID{Type: m.runtimeName, ID: containerID}).String(), container.Name, containerConfig.GetMetadata().GetAttempt(), podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
++	continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "container_start_result", time.Now().UnixNano(), true, "complete", (&kubecontainer.ContainerID{Type: m.runtimeName, ID: containerID}).String(), container.Name, containerConfig.GetMetadata().GetAttempt(), podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
  	return "", nil
  }
  
