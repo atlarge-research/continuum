@@ -184,6 +184,65 @@ class ColumboArtifactTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 module._pax(raw)
 
+    def test_canonical_long_pax_directory_roundtrips_production_archive(self):
+        module = self.artifacts()
+        name = ("kubernetes/LICENSES/vendor/go.opentelemetry.io/contrib/instrumentation/"
+                "github.com/emicklei/go-restful")
+        self.assertEqual(len((name + "/").encode()), 102)
+        entries = {name: {"kind": "directory", "mode": 0o775}}
+        epoch = 1794147200
+        path = self.root / "long-directory.tar.gz"
+        result = module._archive(path, entries, module.MIB, epoch, module.Budget())
+        module.verify_archive(path, entries, epoch, module.Budget(), result["sha256"])
+
+    def test_long_pax_directory_keeps_strict_names_types_and_raw_headers(self):
+        module = self.artifacts()
+        name = "kubernetes/" + "long-directory/" * 7 + "leaf"
+        row = {"kind": "directory", "mode": 0o775}
+        expected, epoch = {name: row}, 1794147200
+        canonical = module._info(name, row, epoch).tobuf(tarfile.PAX_FORMAT)
+        cases = {}
+        for label, effective in (("double_trailing", name + "//"),
+                                 ("interior_double", name.replace("/", "//", 1) + "/"),
+                                 ("absolute", "/" + name + "/"),
+                                 ("traversal", name + "/../escape/"),
+                                 ("dot", name + "/./"), ("root", "/"), ("empty", "")):
+            info = module._info(name, row, epoch)
+            info.pax_headers = {"path": effective}
+            cases[label] = info.tobuf(tarfile.PAX_FORMAT)
+        for label, attribute, value in (("mode", "mode", 0o755),
+                                        ("epoch", "mtime", epoch + 1),
+                                        ("owner", "uid", 1),
+                                        ("file_type", "type", tarfile.REGTYPE),
+                                        ("link_type", "type", tarfile.SYMTYPE)):
+            info = module._info(name, row, epoch)
+            setattr(info, attribute, value)
+            info.pax_headers = {"path": name + "/"}
+            cases[label] = info.tobuf(tarfile.PAX_FORMAT)
+        for label, fields in (("unknown_pax", {"comment": "foreign"}),
+                              ("linkpath", {"linkpath": "target"})):
+            info = module._info(name, row, epoch)
+            info.pax_headers = fields
+            cases[label] = info.tobuf(tarfile.PAX_FORMAT)
+        cases["duplicate_member"] = canonical * 2
+        pax = tarfile.TarInfo.frombuf(canonical[:512], "utf-8", "strict")
+        payload = canonical[512:512 + pax.size] * 2
+        pax.size = len(payload)
+        cases["duplicate_pax"] = (pax.tobuf(tarfile.USTAR_FORMAT) + payload
+                                  + bytes(-len(payload) % 512) + canonical[-512:])
+        for label, headers in cases.items():
+            path = self.root / (label + ".tar.gz")
+            path.write_bytes(gzip.compress(headers + bytes(1024), mtime=epoch))
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                module.verify_archive(path, expected, epoch, module.Budget())
+        # A canonical directory header cannot satisfy a file or link manifest row.
+        path = self.root / "kind-mismatch.tar.gz"
+        path.write_bytes(gzip.compress(canonical + bytes(1024), mtime=epoch))
+        for wrong in ({"kind": "file", "mode": 0o775, "bytes": 0, "sha256": sha(b"")},
+                      {"kind": "link", "link": "target"}):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                module.verify_archive(path, {name: wrong}, epoch, module.Budget())
+
     def test_failed_read_and_all_resource_reservations_never_reset(self):
         module, candidate, _rows = self.fixture()
         budget = module.Budget(read_cap=1)

@@ -482,6 +482,8 @@ def verify_archive(path, expected, epoch, budget, expected_sha256=None):
                 original += payload + padding + header
                 info = tarfile.TarInfo.frombuf(header, "utf-8", "strict")
             name = fields.get(b"path", info.name)
+            if info.type == tarfile.DIRTYPE and name.endswith("/"):
+                name = name[:-1]
             _name(name)
             require(name not in seen and name in expected, "Duplicate/extra archive member")
             seen.add(name)
