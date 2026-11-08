@@ -1,0 +1,83 @@
+{
+  "case": "r03-call-1",
+  "configuration_pins": {
+    "legacy_configuration": {
+      "bytes": 445,
+      "sha256": "1a734f22934af2f9682acfb67846b7f3c9546dc12b795fb8dad81c79727fbf1c"
+    },
+    "structured_configuration": {
+      "bytes": 825,
+      "sha256": "45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6"
+    }
+  },
+  "holds": [
+    "Recovered Job/Pod markers contain names rather than UIDs and do not establish per-event attribution.",
+    "Anonymous API markers remain auxiliary observations without chronological joining.",
+    "Current Job/Pod/container owner chain, event/attempt association and node/boot/source identity require explicit independent evidence.",
+    "Cross-node clock observations and their uncertainty/window remain required.",
+    "COL-ART artifact/source/build/input qualification and fresh clean-cache normal runtime evidence remain open.",
+    "No wider sweep, scientific figure, statistical calibration or prediction is provided."
+  ],
+  "legacy_configuration": "configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg",
+  "paper": "Columbo: A Reasoning Framework for Kubernetes' Configuration Space, ICPE 2025",
+  "plan_review_sha256": "d56cb3369768a082aba060593fec4cbfb9557d4ca7b747aa77fcb102fbb6e823",
+  "plan_sha256": "2169a5851ea82651bb3efea314d8cf3d8f9504f8e1cc58d32257a37ba1988a3c",
+  "project": "Columbo",
+  "qualification": "Offline parser foundation only. Historical functional evidence does not qualify this source or the recovered instrumentation for current trace attribution.",
+  "recovered_inputs": {
+    "historical_personal_node_archive_sha256": "bbae85b5c1c7a5bc288adcc0289d13b2a8923b000031dfac0e0e65e5b487786d",
+    "instrumented_source_commit": "1b4ffff113e941f5197a7161b86e04f85ce40795",
+    "repackaged_node_sha256": "0f72f196e1475aca08f37eb7381156a695c6ecb571d685bcdd309ea265bbd60c",
+    "repackaged_source_sha256": "b6ecd323b66ba38335cf44d6c8b604fde81563da0a5e4ae99280d5de514e5ca4",
+    "scope": "Source/node content packaging only. Component-image builds, acquisition, strict current execution, clock calibration and separate Kata qualification remain open.",
+    "source_input_sha256": "93f1150fadee760f32d020f2af11c13f612d6c65d55120e535f490f762f0fee9",
+    "toolchain": "Go 1.20.3"
+  },
+  "runtime_ready": false,
+  "schema_version": 1,
+  "shape": {
+    "CPU_pinning": true,
+    "Kubernetes": "1.27.0",
+    "cloud_nodes": 2,
+    "cores_per_VM": 8,
+    "deployment": "call",
+    "empty_workers": 1,
+    "memory_GiB_per_VM": 32,
+    "provider": "qemu",
+    "software": "kubecontrol"
+  },
+  "structured_configuration": "configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml",
+  "suite": "qemu_kubecontrol_empty_trace_parity",
+  "timings": [
+    {
+      "column": "controller_read_workload (s)",
+      "marker": "0028",
+      "meaning": "Job controller manageJob observation before suspended-job handling."
+    },
+    {
+      "column": "controller_unpacked_workload (s)",
+      "marker": "0277",
+      "meaning": "CreatePodsWithGenerateName entry before reference validation and Pod creation. Separate successful creation binding is required."
+    },
+    {
+      "column": "scheduler_read_pod (s)",
+      "marker": "0124",
+      "meaning": "Scheduling-queue entry observation before queue Add succeeds."
+    },
+    {
+      "column": "kubelet_pod_received (s)",
+      "marker": "0500",
+      "meaning": "SyncPod processing entry, not an independent transport-arrival timestamp."
+    },
+    {
+      "column": "kubelet_applied_sandbox (s)",
+      "marker": "0514",
+      "meaning": "Start-containers stage after sandbox handling, not proof of a newly created sandbox or successful start."
+    },
+    {
+      "column": "started_application (s)",
+      "marker": "application",
+      "meaning": "Current container's application print observation, not readiness or workload completion."
+    }
+  ]
+}
