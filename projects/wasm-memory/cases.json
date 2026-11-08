@@ -1,0 +1,346 @@
+{
+  "cases": [
+    {
+      "arm": "crun-wamr",
+      "id": "r12-crun-wamr-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "crun-wamr",
+      "id": "r12-crun-wamr-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "crun-wamr",
+      "id": "r12-crun-wamr-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "crun-wasmtime",
+      "id": "r12-crun-wasmtime-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "crun-wasmtime",
+      "id": "r12-crun-wasmtime-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "crun-wasmtime",
+      "id": "r12-crun-wasmtime-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "crun-wasmer",
+      "id": "r12-crun-wasmer-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "crun-wasmer",
+      "id": "r12-crun-wasmer-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "crun-wasmer",
+      "id": "r12-crun-wasmer-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "crun-wasmedge",
+      "id": "r12-crun-wasmedge-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "crun-wasmedge",
+      "id": "r12-crun-wasmedge-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "crun-wasmedge",
+      "id": "r12-crun-wasmedge-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "shim-wasmtime",
+      "id": "r12-shim-wasmtime-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "shim-wasmtime",
+      "id": "r12-shim-wasmtime-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "shim-wasmtime",
+      "id": "r12-shim-wasmtime-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "shim-wasmer",
+      "id": "r12-shim-wasmer-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "shim-wasmer",
+      "id": "r12-shim-wasmer-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "shim-wasmer",
+      "id": "r12-shim-wasmer-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "shim-wasmedge",
+      "id": "r12-shim-wasmedge-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "shim-wasmedge",
+      "id": "r12-shim-wasmedge-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "shim-wasmedge",
+      "id": "r12-shim-wasmedge-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "crun-python",
+      "id": "r12-crun-python-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "crun-python",
+      "id": "r12-crun-python-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "crun-python",
+      "id": "r12-crun-python-pods400",
+      "pods": 400
+    },
+    {
+      "arm": "runc-python",
+      "id": "r12-runc-python-pods010",
+      "pods": 10
+    },
+    {
+      "arm": "runc-python",
+      "id": "r12-runc-python-pods100",
+      "pods": 100
+    },
+    {
+      "arm": "runc-python",
+      "id": "r12-runc-python-pods400",
+      "pods": 400
+    }
+  ],
+  "figures": "Preserve Figures3\u201310 mappings from inventory. Figures3\u20134 embedded-engine memory,5 shim comparison,6\u20137 Python comparison,8\u20139 submission-to-last-start at10/400,10 both memory sources at all densities. No plotting or aggregation in this packet.",
+  "open_gates": [
+    "Published plot repository exactcommit/data/helper/plot source and aggregation/repetition/figure semantics must be recovered and independently reviewed before statistics or figures. Current old plan records unsuccessful raw helper acquisition. No replacement assumptions.",
+    "WASM-RT input composition/provider CRI handoff, actual native/shim library selection, WAMRwamr_support-versus-wamr2 discrepancy, WasmEdge shim native version, workload original build/license closure remain independent open gates.",
+    "Root-owned cpu_pin support and actual placement proof, current managed guest/interpreter/package qualification and exact stock/control-plane/WASI pull execution precede normal runs. No falsecpu_pin workaround.",
+    "First normal slice precedes expanded live study. Nine ten-Pod pilots prove selected engines and hold behavior, followed by400worker memory/podslots/CNI/cache isolation qualification. Require full27cases and fresh Figures3\u201310 beforemerge or bring blocked cases to release decision."
+  ],
+  "plan_review_sha256": "4c6207c64a2a077b50846ed2b50092c02380cc18788760925e3e98e0f9a4add8",
+  "plan_sha256": "af455d4cbab4cbae9f76c6c2cc884a0a0445450481154fb6a595fa7063d51bc7",
+  "producer_holds": [
+    "Kubernetes legacy producer strips units and converts Gi using1000. Bare values cannot be repaired.",
+    "Both legacy collectors sleep elapsed runtime instead of remaining interval. Preserve observed timestamps.",
+    "Linux free KB label has no sufficient producer scale proof.",
+    "The mem_usage launch template comments out requests. Source settings do not establish kernel limits."
+  ],
+  "project": "wasm-memory",
+  "provenance": {
+    "LFS_recovery": "All nine original LFS requests returned404. Author ZIP members matched the original Git pointer SHA256/size. Recovery establishes input identity only.",
+    "author_zip": {
+      "historical_path": "/mnt/sdb/matthijs/mkozub-2025may.zip",
+      "scope": "Existing recovery receipt only. No archive expansion or artifact execution in this plan.",
+      "sha256": "3376a3c8665ed2a811ed2e1e193b5fb7143df0b057062af834ef1a78dbe1be21"
+    },
+    "companions": {
+      "containerd-shim-wamr-v1": {
+        "archive_member": "containerd-shim-wamr-v1",
+        "bytes": 203136240,
+        "sha256": "d907f734fe218c566cf5b0c7037c89c23f7468b3c162d327936955d84c33eb58"
+      },
+      "crun_exec": {
+        "archive_member": "crun_exec",
+        "bytes": 3473672,
+        "sha256": "f9201099ae46573a30a30a7bf77b7ba1c4a0a97a690631784f805faf9fd871ad"
+      },
+      "iwasm": {
+        "archive_member": "wamr/iwasm",
+        "bytes": 413400,
+        "sha256": "a43ca0658c01da1b6efc3529f13204c420ae6e533658f244cd414105d63e3625"
+      },
+      "libiwasm.so": {
+        "archive_member": "wamr/libiwasm.so",
+        "bytes": 599896,
+        "sha256": "d74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6"
+      }
+    },
+    "legacy_sources": [
+      {
+        "bytes": 446,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "configuration/wasm/pod_10.cfg",
+        "sha256": "ea4a285c86baf570ae600a6c90e3356f46486f0af194ed41bca4b2f22d9b3140"
+      },
+      {
+        "bytes": 448,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "configuration/wasm/pod_100.cfg",
+        "sha256": "c85b2200fe33d5931713deb77c54d5ced379dded127a6ef775c7db289c4ea04f"
+      },
+      {
+        "bytes": 448,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "configuration/wasm/pod_400.cfg",
+        "sha256": "c32b13aad37982e7d79202b98c54479df04bcdaf70d2c22fa87357ae3499df5f"
+      },
+      {
+        "bytes": 4213,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "application/mem_usage/mem_usage.py",
+        "sha256": "7d17b1bf876b40361a462554e382e913bb530d5976c075f9283deb2be031f8f3"
+      },
+      {
+        "bytes": 893,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "application/mem_usage/launch_benchmark_kubecontrol_pod.yml",
+        "sha256": "1fda26f04df955b44443cd5ba60df1bcdfd589f8a38fabe6911fb7cad1e8dc18"
+      },
+      {
+        "bytes": 7606,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "resource_manager/kubecontrol/cloud/resource_usage.py",
+        "sha256": "9504731fc38f56455a95184c84cdb0e587cb68b1152bc08be7ad1e8fb2231264"
+      },
+      {
+        "bytes": 6230,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "resource_manager/kubecontrol/cloud/resource_usage_os.py",
+        "sha256": "c289d60015c304bbdbc07b3a36a64d410fd845164000cf589f2425c735d6e63e"
+      },
+      {
+        "bytes": 8783,
+        "commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+        "path": "scripts/kube_analyzer.py",
+        "sha256": "4e858b328c532281e0549de26c0b3c5c769a9826c90b4c9bf1b91ef7523d1399"
+      }
+    ],
+    "paper": "Memory Efficient WebAssembly Containers, Intel4EC 2025",
+    "paper_url": "https://atlarge-research.com/pdfs/mjansen-wasm-2025.pdf",
+    "plot_commit_and_helpers": "OPEN",
+    "plot_repository": "https://github.com/atlarge-research/2025-wasm-plots",
+    "python_app_sha256": "878171f2fb6410773df05e7ea82372cb8ff800bd6290d0fc504052dd816ec2e5",
+    "qualification": "Recovered artifact identity and separately attributed derivative static builds. Actual engine/library selection, guest ABI/runtime execution, current observations and scientific qualification remain open.",
+    "recovered_nine": {
+      "containerd": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd",
+        "bytes": 53365240,
+        "matches_pinned_LFS": true,
+        "sha256": "1d7e908c844f0bde32a497870405355f7173362b0f4d74e105c24e8b51d88e08"
+      },
+      "containerd-shim": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim",
+        "bytes": 8110080,
+        "matches_pinned_LFS": true,
+        "sha256": "368dc8c0e47c7dd8712842ab1056475e248855aecf8f4aec86c44f78df5622cd"
+      },
+      "containerd-shim-runc-v1": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim-runc-v1",
+        "bytes": 10280960,
+        "matches_pinned_LFS": true,
+        "sha256": "f5011e40fe288ba17a1c879042d561bbeef5271d1753234d06a8f10ba61f4959"
+      },
+      "containerd-shim-runc-v2": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim-runc-v2",
+        "bytes": 10313728,
+        "matches_pinned_LFS": true,
+        "sha256": "2c6a0bb6d090eb3cfb611a0cf93a4f029a643d31025241418ff82ca6db15f7b4"
+      },
+      "containerd-shim-wasmedge-v1": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim-wasmedge-v1",
+        "bytes": 108898368,
+        "matches_pinned_LFS": true,
+        "sha256": "5e488477e058c2fe738176dae24deaf6fe94bf967bca2e75900b0dfc8f59f34f"
+      },
+      "containerd-shim-wasmer-v1": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim-wasmer-v1",
+        "bytes": 26176888,
+        "matches_pinned_LFS": true,
+        "sha256": "c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bba77fb9"
+      },
+      "containerd-shim-wasmtime-v1": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/containerd-shim-wasmtime-v1",
+        "bytes": 22964168,
+        "matches_pinned_LFS": true,
+        "sha256": "8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6"
+      },
+      "kubernetes-node-linux-amd64-v1270.tar.gz": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/kubernetes-node-linux-amd64-v1270.tar.gz",
+        "bytes": 129528410,
+        "matches_pinned_LFS": true,
+        "sha256": "9c81d6fccd74a0738ab2fbc2040ea9e7e380b5189195a4a416ed81473fa68de0"
+      },
+      "runc": {
+        "archive_member": "continuum/resource_manager/kubecontrol/cloud/runc",
+        "bytes": 13684920,
+        "matches_pinned_LFS": true,
+        "sha256": "b29f882d8de2dd1eadb3ddbc58ac26bd1fb53adf69dcda6f3ff5507f477c0915"
+      }
+    },
+    "rights": "Original workload build contexts and full licensing/provenance remain open. Rust1.77.2 payload differs from paper C description. Python image metadata declares3.9.19. No redistribution authority.",
+    "source_build_candidates": {
+      "crun_wamr": "Recovered crun_exec f9201099ae46573a30a30a7bf77b7ba1c4a0a97a690631784f805faf9fd871ad and libiwasm d74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6. Resolve wamr_support versus wamr2 source/feature discrepancy before qualification; do not call recovered bytes a reproduced source build.",
+      "crun_wasmedge014": "wasmedge014-source-build-4PyoxS1I; binarydb430d8c47100120afea7cf787673e9ad1233591e1c857471e90a0b08f65049d; patch0c3665aadcc79a958be8eeae5e19a5de1842bb0d92de950c01236586a9d8fb31",
+      "crun_wasmer435": "wasmer435-env-source-build-PuRQ1RTP; binaryd7ad7c918776eb8d01726c0fb83abbff044350c8a55b565016ec2c43c8fff697; ABI f04aafc91f1372f0698c7a6ba93cb7f925bf62d61b698b7c1101429730aa4536 plus ENV a49e78a6851228aa6633bb8aa7547ba9a336ea41b76b913ba4b866215c65d04f; supersedes Zomm8WgX only in new composition",
+      "crun_wasmtime23": "wasmtime23-source-build-4IMiHFPq; binary74f78585adc09c7dfe0e00fe9280ef94052e931e3c7dcc0dc5d87be9c2cf851a; ABI patch4ed3258eefd216a69daed3c9549476be8daff78440a6f6a2535d02d3b700d2a8",
+      "limits": "Compile/static/fake API evidence only. The earlier crun Wasmtime20 binary12a624075d6798c527fdf40c4cb8ecb37435789ea75984eb1b3dc826dcc188bf is not the native23 paper arm. No engine, library, guest or concurrent-hold qualification follows from these hashes."
+    },
+    "source_commit": "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7",
+    "source_repository": "https://github.com/atlarge-research/continuum",
+    "wasm_payload_sha256": "581e24bded41cbcd91dd7a9cc00214a03efd9c8d17a45adffca40e393234e8f8",
+    "workload_preservation_sha256": "fdfaaac5fb0459a14fc3888e5a51d314c457c1b17ef59a9f5b2d5f2ce1592436",
+    "workloads": {
+      "python": {
+        "config_digest": "sha256:965f6590cfe70f8493822da7a2dbe8dc6633497f1d8edcf50e54ca8844646b70",
+        "leaf_digest": "sha256:fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f",
+        "platform": "linux/amd64",
+        "source_ref": "docker.io/macko99vu/pythonbase@sha256:fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f"
+      },
+      "wasm": {
+        "config_digest": "sha256:ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398",
+        "leaf_digest": "sha256:84bad8b4bd4b606fa9b959e94ab0ecdb6fee17d9d6eba5fc5ff218feb5c05ba0",
+        "platform": "wasi/wasm",
+        "source_ref": "docker.io/macko99vu/wasmrust@sha256:84bad8b4bd4b606fa9b959e94ab0ecdb6fee17d9d6eba5fc5ff218feb5c05ba0"
+      }
+    }
+  },
+  "qualification": {
+    "qualified": false,
+    "runtime_ready": false,
+    "scientific_qualified": false
+  },
+  "schema_version": 1,
+  "shape": {
+    "Kubernetes": "1.27.0",
+    "cloud_nodes": 2,
+    "cloud_quota": "1.0",
+    "containers_per_pod": 1,
+    "controller_nodes": 1,
+    "cores_per_VM": 8,
+    "cpu_pin": true,
+    "deployment": "pod",
+    "historical_application_cpu": "0.015",
+    "historical_application_memory": "0.2",
+    "historical_sleep_seconds": 60,
+    "memory_GiB_per_VM": 100,
+    "provider": "qemu",
+    "worker_nodes": 1
+  },
+  "study": "R12"
+}
