@@ -10,6 +10,37 @@
       "sha256": "45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6"
     }
   },
+  "correlated_instrumentation": {
+    "Go_tests_executed": false,
+    "base_source_commit": "1b4ffff113e941f5197a7161b86e04f85ce40795",
+    "build_qualified": false,
+    "compiled": false,
+    "label": "R03 correlated instrumentation v1, changed research instrumentation",
+    "parser_consistency": {
+      "correction_plan_sha256": "2d8c6edd43fea548d77be49835f40e1e233c52ff82b4fe3cf8af6dd7b0a4c617",
+      "current_CRI_fields_required": [
+        "pod_uid",
+        "container_id",
+        "container_name",
+        "container_attempt",
+        "sandbox_id",
+        "sandbox_attempt",
+        "container_inspect_sha256",
+        "sandbox_inspect_sha256"
+      ],
+      "independent_plan_review_sha256": "75f0b704befb0883d10d5f06dbf448a07ada1542b1aa033118362487688c4bc1",
+      "policy": "Validate explicit supplied currentCRI consistency and complete selected-attempt outcomes. Reference hashes do not authenticate evidence.0514 observes the sandbox after handling/configuration but before container creation; no future container fields.0277 remains precreate with PodUIDnull.",
+      "qualified": false,
+      "revision": 2
+    },
+    "patch": "instrumentation/r03-correlated-v1.patch",
+    "patch_sha256": "9513c4680f1b123b1fda629569653fb6fe121ee73bfbf4d9b37b9965f1abd401",
+    "plan_review_sha256": "77aa7e7548d79dda76e9713b09e6208b355c0af505946d8989ab7c569318a52b",
+    "plan_sha256": "efa44794a20dc8340a0ea1ec44d8337fe779f1e4445b7d42f772be529565d24f",
+    "protocol": "r03-correlated-v1",
+    "runtime_ready": false,
+    "scope": "Offline source patch and parser fixtures only. Historical source/images remain separately attributed. Source-to-build, actual process/container/Node/boot identities, complete raw collection and clock discipline qualification remain open."
+  },
   "holds": [
     "Recovered Job/Pod markers contain names rather than UIDs and do not establish per-event attribution.",
     "Anonymous API markers remain auxiliary observations without chronological joining.",

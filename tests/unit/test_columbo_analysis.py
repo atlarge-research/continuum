@@ -61,7 +61,294 @@ def save_proof(root, manifest, proof):
     manifest["proof"] = {"path": "proof.json", "bytes": len(raw), "sha256": digest(raw)}
 
 
+def correlated_fixture(root):
+    """Synthetic versioned records matching the proposed Go scalar JSON contract."""
+    manifest, proof = fixture(root)
+    manifest.update(instrumentation_protocol="r03-correlated-v1", instrumentation_patch_sha256="b" * 64)
+    proof["instrumentation_patch_sha256"] = manifest["instrumentation_patch_sha256"]
+    proof["current"]["attempt_id"] = "11"
+    proof["creation"]["attempt_id"] = "11"
+    proof["current_cri"] = {"pod_uid": "pod-uid", "container_id": "containerd://fixture",
+                            "container_name": "empty-1", "container_attempt": 0,
+                            "sandbox_id": "sandbox", "sandbox_attempt": 0,
+                            "container_inspect_sha256": "8" * 64,
+                            "sandbox_inspect_sha256": "9" * 64}
+    common = {"schema_version": 1, "namespace": "default", "pod_name": "empty-1-abc",
+              "pod_uid": "pod-uid", "resource_version": "6", "pid": 1}
+    controller = {"schema_version": 1, "component": "controller-manager", "namespace": "default",
+                  "pid": 1, "job_name": "empty-1", "job_uid": "job-uid",
+                  "job_resource_version": "1", "reconcile_id": 7, "create_id": 11}
+    scheduler = {**common, "component": "scheduler", "owner_job_uid": "job-uid",
+                 "queue_event_id": 13}
+    kubelet = {**common, "component": "kubelet", "pid": 101, "sync_id": 17}
+    streams = [
+        ("controller.log", "controller-manager", [
+            {**{k: v for k, v in controller.items() if k != "create_id"},
+             "event": "0028", "wall_ns": 2000000000, "local_event_id": 7,
+             "pod_uid": None, "pod_name": None},
+            {**controller, "event": "0277", "wall_ns": 3000000000, "local_event_id": 11,
+             "phase": "pre_create", "pod_uid": None, "pod_name": None},
+            {**controller, "event": "pod_create_result", "wall_ns": 3200000000,
+             "local_event_id": 11, "success": True, "stage": "created",
+             "pod_uid": "pod-uid", "pod_name": "empty-1-abc", "resource_version": "5",
+             "owner_job_uid": "job-uid", "owner_kind": "Job", "owner_controller": True}]),
+        ("scheduler.log", "scheduler", [
+            {**scheduler, "event": "0124", "wall_ns": 4000000000, "local_event_id": 13},
+            {**scheduler, "event": "queue_add_result", "wall_ns": 4100000000,
+             "local_event_id": 13, "success": True}]),
+        ("kubelet.log", "kubelet", [
+            {**kubelet, "event": "0500", "wall_ns": 5000000000, "local_event_id": 17},
+            {**kubelet, "event": "0514", "wall_ns": 6000000000, "local_event_id": 17,
+             "phase": "start_containers_stage", "sandbox_id": "sandbox", "sandbox_attempt": 0},
+            {**kubelet, "event": "container_start_result", "wall_ns": 6200000000,
+             "local_event_id": 17, "success": True, "stage": "complete",
+             "container_id": "containerd://fixture", "container_name": "empty-1",
+             "container_attempt": 0, "sandbox_id": "sandbox", "sandbox_attempt": 0}]),
+        ("app.log", "application", ["1970-01-01T00:00:07.000000001Z stdout F Start the application"])]
+    manifest["files"], proof["associations"], proof["processes"] = [], [], {}
+    records = {}
+    for name, component, entries in streams:
+        records[name] = entries
+        lines = ["[CONTINUUM-R03-CORRELATED-v1] " + json.dumps(x, sort_keys=True)
+                 if isinstance(x, dict) else x for x in entries]
+        raw = ("\n".join(lines) + "\n").encode()
+        (root / name).write_bytes(raw)
+        pid = 101 if component == "kubelet" else 1
+        manifest["files"].append({"path": name, "bytes": len(raw), "sha256": digest(raw),
+            "component": component, "node_uid": "node", "boot_id": "boot", "clock_id": "clock",
+            "source_sha256": "a" * 64, "process_pid": pid, "process_identity_sha256": "e" * 64})
+        proof["processes"][name] = {"pid": pid, "identity_sha256": "e" * 64}
+        if component == "application":
+            proof["processes"][name]["container_id"] = proof["current"]["container_id"]
+        for line, (text, entry) in enumerate(zip(lines, entries), 1):
+            proof["associations"].append({"file": name, "line": line, "raw_sha256": digest(text.encode()),
+                "event": entry["event"] if isinstance(entry, dict) else "application",
+                **proof["current"], "node_uid": "node", "boot_id": "boot", "source_sha256": "a" * 64})
+    save_proof(root, manifest, proof)
+    return manifest, proof, records
+
+
+def rewrite_correlated(root, manifest, proof, records):
+    for row in manifest["files"]:
+        entries = records[row["path"]]
+        lines = ["[CONTINUUM-R03-CORRELATED-v1] " + json.dumps(x, sort_keys=True)
+                 if isinstance(x, dict) else x for x in entries]
+        raw = ("\n".join(lines) + "\n").encode()
+        (root / row["path"]).write_bytes(raw)
+        row.update(bytes=len(raw), sha256=digest(raw))
+        for association_row in proof["associations"]:
+            if association_row["file"] == row["path"]:
+                association_row["raw_sha256"] = digest(lines[association_row["line"] - 1].encode())
+    save_proof(root, manifest, proof)
+
+
 class ColumboAnalysisTests(unittest.TestCase):
+    def test_correlated_records_bind_actual_result_chain_without_precreate_UID(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, _proof, records = correlated_fixture(root)
+            result = analysis.analyze(manifest, root)
+            self.assertTrue(result["analysis_complete"], result["holds"])
+            self.assertFalse(result["qualified"])
+            self.assertEqual([x["offset_ns"] for x in result["timings"]],
+                             [1000000000, 2000000000, 3000000000, 4000000000, 5000000000, 6000000001])
+            self.assertIsNone(records["controller.log"][1]["pod_uid"])
+            self.assertEqual(result["correlation"]["create_result"]["line"], 3)
+            self.assertEqual(result["correlation"]["container_result"]["line"], 3)
+
+    def test_correlated_failures_and_ambiguous_attempts_cannot_be_repaired(self):
+        for change in ("create-failed", "post-start-failed", "container-id", "create-owner",
+                       "sync-id", "queue-failed", "precreate-UID", "missing-context",
+                       "duplicate-result", "pid", "patch", "missing-protocol",
+                       "missing-wall", "nested-field", "attempt-overflow", "negative-wall",
+                       "boolean-pid", "scheduler-owner", "foreign-app-container"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                manifest, proof, records = correlated_fixture(root)
+                if change == "create-failed":
+                    records["controller.log"][2]["success"] = False
+                elif change == "post-start-failed":
+                    records["kubelet.log"][2].update(success=False, stage="post_start")
+                elif change == "container-id":
+                    records["kubelet.log"][2]["container_id"] = "containerd://foreign"
+                elif change == "create-owner":
+                    records["controller.log"][2]["owner_job_uid"] = "foreign"
+                elif change == "sync-id":
+                    records["kubelet.log"][0]["sync_id"] = 99
+                elif change == "queue-failed":
+                    records["scheduler.log"][1]["success"] = False
+                elif change == "precreate-UID":
+                    records["controller.log"][1]["pod_uid"] = "invented"
+                elif change == "missing-context":
+                    records["controller.log"][1]["reconcile_id"] = 0
+                elif change == "duplicate-result":
+                    records["kubelet.log"].append(copy.deepcopy(records["kubelet.log"][2]))
+                elif change == "pid":
+                    records["controller.log"][0]["pid"] = 999
+                elif change == "patch":
+                    proof["instrumentation_patch_sha256"] = "0" * 64
+                elif change == "missing-wall":
+                    records["controller.log"][0].pop("wall_ns")
+                elif change == "nested-field":
+                    records["controller.log"][0]["job_name"] = {"name": "selected"}
+                elif change == "attempt-overflow":
+                    records["kubelet.log"][2]["container_attempt"] = 4294967296
+                elif change == "negative-wall":
+                    records["controller.log"][0]["wall_ns"] = -1
+                elif change == "boolean-pid":
+                    records["controller.log"][0]["pid"] = True
+                elif change == "scheduler-owner":
+                    records["scheduler.log"][0]["owner_job_uid"] = "foreign"
+                elif change == "foreign-app-container":
+                    proof["processes"]["app.log"]["container_id"] = "foreign"
+                else:
+                    manifest.pop("instrumentation_protocol")
+                rewrite_correlated(root, manifest, proof, records)
+                result = analysis.analyze(manifest, root)
+                self.assertFalse(result["analysis_complete"])
+                self.assertFalse(result["qualified"])
+    def test_correlated_current_cri_fields_are_required_and_exact(self):
+        changes = ["absent-cri", "sandbox-conflict", "container-name", "future-container",
+                   "sandbox-attempt", "terminal-sandbox", "terminal-attempt", "terminal-name",
+                   "terminal-no-sandbox", "stage-no-sandbox", "stage-no-attempt"]
+        for key in ("pod_uid", "container_id", "container_name", "container_attempt",
+                    "sandbox_id", "sandbox_attempt", "container_inspect_sha256",
+                    "sandbox_inspect_sha256"):
+            changes.extend(["missing:" + key, "null:" + key, "wrong:" + key])
+        for change in changes:
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                manifest, proof, records = correlated_fixture(root)
+                stage, terminal = records["kubelet.log"][1:]
+                if ":" in change:
+                    kind, key = change.split(":")
+                    if kind == "missing":
+                        proof["current_cri"].pop(key)
+                    elif kind == "null":
+                        proof["current_cri"][key] = None
+                    else:
+                        proof["current_cri"][key] = (True if key.endswith("attempt") else "foreign")
+                elif change == "absent-cri":
+                    proof.pop("current_cri")
+                elif change == "sandbox-conflict":
+                    stage["sandbox_id"] = "foreign"
+                elif change == "container-name":
+                    terminal["container_name"] = "foreign"
+                elif change == "future-container":
+                    stage["container_id"] = terminal["container_id"]
+                elif change == "sandbox-attempt":
+                    stage["sandbox_attempt"] = 1
+                elif change == "terminal-sandbox":
+                    terminal["sandbox_id"] = "foreign"
+                elif change == "terminal-attempt":
+                    terminal["container_attempt"] = 1
+                elif change == "terminal-name":
+                    terminal.pop("container_name")
+                elif change == "terminal-no-sandbox":
+                    terminal.pop("sandbox_id")
+                elif change == "stage-no-sandbox":
+                    stage.pop("sandbox_id")
+                else:
+                    stage.pop("sandbox_attempt")
+                rewrite_correlated(root, manifest, proof, records)
+                result = analysis.analyze(manifest, root)
+                self.assertFalse(result["analysis_complete"], change)
+                self.assertFalse(result["qualified"])
+                self.assertEqual(len(result["events"]), 9)
+
+    def test_correlated_selected_terminal_conflicts_hold_with_all_raw_operands(self):
+        for change in ("post-start", "pre-create", "duplicate", "foreign-id", "foreign-pod",
+                       "create-failure", "create-duplicate", "create-job", "queue-failure",
+                       "queue-duplicate", "queue-pod", "missing-name", "missing-create",
+                       "missing-queue", "pid-spoof", "same-id-other-name", "same-id-other-sync"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                manifest, proof, records = correlated_fixture(root)
+                name, index = ("controller.log", 2) if change.startswith("create") else (
+                    ("scheduler.log", 1) if change.startswith("queue") else ("kubelet.log", 2))
+                extra = copy.deepcopy(records[name][index])
+                if change in ("post-start", "pid-spoof"):
+                    extra.update(success=False, stage="post_start")
+                    if change == "pid-spoof":
+                        extra["pid"] = 999
+                elif change == "pre-create":
+                    extra.update(success=False, stage="pull_image", container_id=None,
+                                 container_attempt=None)
+                elif change == "foreign-id":
+                    extra.update(success=False, stage="post_start", container_id="runtime://other")
+                elif change == "foreign-pod":
+                    extra.update(success=False, stage="post_start", pod_uid="other")
+                elif change == "same-id-other-name":
+                    extra.update(success=False, stage="post_start", container_name="other")
+                elif change == "same-id-other-sync":
+                    extra.update(success=False, stage="post_start", sync_id=23, local_event_id=23)
+                elif change == "create-failure":
+                    extra.update(success=False, stage="api_create", pod_uid=None, pod_name=None)
+                elif change == "create-job":
+                    extra.update(success=False, stage="api_create", job_uid="other", pod_uid=None)
+                elif change == "queue-failure":
+                    extra["success"] = False
+                elif change == "queue-pod":
+                    extra.update(success=False, pod_uid="other")
+                elif change == "missing-name":
+                    extra.pop("container_name")
+                elif change == "missing-create":
+                    name = "controller.log"
+                    extra = copy.deepcopy(records[name][2])
+                    extra.pop("create_id")
+                elif change == "missing-queue":
+                    name = "scheduler.log"
+                    extra = copy.deepcopy(records[name][1])
+                    extra.pop("queue_event_id")
+                records[name].append(extra)
+                rewrite_correlated(root, manifest, proof, records)
+                result = analysis.analyze(manifest, root)
+                self.assertFalse(result["analysis_complete"], change)
+                self.assertFalse(result["qualified"])
+                self.assertEqual(len(result["events"]), 10)
+                self.assertEqual(result["events"][-1]["raw"],
+                                 "1970-01-01T00:00:07.000000001Z stdout F Start the application")
+                self.assertTrue(any(e["raw"].endswith(json.dumps(extra, sort_keys=True))
+                                    for e in result["events"]))
+
+    def test_correlated_distinct_attempt_failures_remain_auxiliary(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, proof, records = correlated_fixture(root)
+            create = copy.deepcopy(records["controller.log"][2])
+            create.update(create_id=19, local_event_id=19, success=False, stage="api_create",
+                          pod_uid=None, pod_name=None)
+            records["controller.log"].append(create)
+            queue = copy.deepcopy(records["scheduler.log"][1])
+            queue.update(queue_event_id=21, local_event_id=21, success=False)
+            records["scheduler.log"].append(queue)
+            runtime = copy.deepcopy(records["kubelet.log"][2])
+            runtime.update(sync_id=23, local_event_id=23, success=False, stage="pull_image",
+                           container_id=None, container_attempt=None)
+            records["kubelet.log"].append(runtime)
+            other_container = copy.deepcopy(records["kubelet.log"][2])
+            other_container.update(container_name="other-container", container_id="runtime://other")
+            records["kubelet.log"].append(other_container)
+            rewrite_correlated(root, manifest, proof, records)
+            result = analysis.analyze(manifest, root)
+            self.assertTrue(result["analysis_complete"], result["holds"])
+            self.assertEqual(len(result["events"]), 13)
+            self.assertFalse(result["qualified"])
+
+    def test_correlated_new_sandbox_before_stage_is_observed_not_future_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, proof, records = correlated_fixture(root)
+            proof["current_cri"].update(sandbox_id="actual-new-sandbox", sandbox_attempt=1)
+            for body in records["kubelet.log"][1:]:
+                body.update(sandbox_id="actual-new-sandbox", sandbox_attempt=1)
+            rewrite_correlated(root, manifest, proof, records)
+            result = analysis.analyze(manifest, root)
+            self.assertTrue(result["analysis_complete"], result["holds"])
+            self.assertFalse(result["qualified"])
+            self.assertNotIn("container_id", records["kubelet.log"][1])
+            self.assertIsNone(records["controller.log"][1]["pod_uid"])
+
     def test_timestamp_tokens_never_salvage_a_numeric_suffix(self):
         for token in ("-1", "abc123", "1.5", "%!s(int64=-1)", "%!d(int64=123)",
                       "99999999999999999999", "+123"):

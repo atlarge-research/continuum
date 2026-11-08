@@ -1,0 +1,766 @@
+diff --git a/pkg/controller/controller_utils.go b/pkg/controller/controller_utils.go
+--- a/pkg/controller/controller_utils.go
++++ b/pkg/controller/controller_utils.go
+@@ -23,6 +23,7 @@
+ 	"fmt"
+ 	"hash/fnv"
+ 	"math"
++	"os"
+ 	"sync"
+ 	"sync/atomic"
+ 	"time"
+@@ -519,13 +520,25 @@
+ 
+ func (r RealPodControl) CreatePodsWithGenerateName(ctx context.Context, namespace string, template *v1.PodTemplateSpec, controllerObject runtime.Object, controllerRef *metav1.OwnerReference, generateName string) error {
+ 	job, _ := meta.Accessor(controllerObject)
+-	klog.Infof("%s [CONTINUUM] 0277 job=%s", time.Now().UnixNano(), klog.KObj(job))
++	continuumReconcile, _ := ctx.Value(ContinuumReconcileTraceKey{}).(uint64)
++	if job != nil && continuumReconcile != 0 {
++		continuumCreate := atomic.AddUint64(&continuumCreateSequence, 1)
++		ctx = context.WithValue(ctx, continuumCreateTraceKey{}, continuumCreateTrace{
++			reconcileID: continuumReconcile, createID: continuumCreate,
++			namespace: job.GetNamespace(), name: job.GetName(), uid: string(job.GetUID()), version: job.GetResourceVersion(),
++		})
++	}
++	continuumWall := time.Now().UnixNano()
++	klog.Infof("%s [CONTINUUM] 0277 job=%s", continuumWall, klog.KObj(job))
++	continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "0277", continuumWall, nil, false, "pre_create"))
+ 
+ 	if err := validateControllerRef(controllerRef); err != nil {
++		continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "pod_create_result", time.Now().UnixNano(), nil, false, "validate_controller_ref"))
+ 		return err
+ 	}
+ 	pod, err := GetPodFromTemplate(template, controllerObject, controllerRef)
+ 	if err != nil {
++		continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "pod_create_result", time.Now().UnixNano(), nil, false, "template"))
+ 		return err
+ 	}
+ 	if len(generateName) > 0 {
+@@ -566,16 +579,19 @@
+ 
+ func (r RealPodControl) createPods(ctx context.Context, namespace string, pod *v1.Pod, object runtime.Object) error {
+ 	if len(labels.Set(pod.Labels)) == 0 {
++		continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "pod_create_result", time.Now().UnixNano(), nil, false, "labels"))
+ 		return fmt.Errorf("unable to create pods, no labels")
+ 	}
+ 	newPod, err := r.KubeClient.CoreV1().Pods(namespace).Create(ctx, pod, metav1.CreateOptions{})
+ 	if err != nil {
++		continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "pod_create_result", time.Now().UnixNano(), nil, false, "api_create"))
+ 		// only send an event if the namespace isn't terminating
+ 		if !apierrors.HasStatusCause(err, v1.NamespaceTerminatingCause) {
+ 			r.Recorder.Eventf(object, v1.EventTypeWarning, FailedCreatePodReason, "Error creating: %v", err)
+ 		}
+ 		return err
+ 	}
++	continuumEmitPodCreateRecord(continuumPodCreateRecord(ctx, "pod_create_result", time.Now().UnixNano(), newPod, true, "created"))
+ 	accessor, err := meta.Accessor(object)
+ 	if err != nil {
+ 		klog.Errorf("parentObject does not have ObjectMeta, %v", err)
+@@ -1218,3 +1234,53 @@
+ 		return nil
+ 	})
+ }
++
++// ContinuumReconcileTraceKey carries only derivative R03 instrumentation identity.
++// It changes no controller interface, API object, cancellation or deadline.
++type ContinuumReconcileTraceKey struct{}
++type continuumCreateTraceKey struct{}
++type continuumCreateTrace struct {
++	reconcileID, createID         uint64
++	namespace, name, uid, version string
++}
++
++var continuumCreateSequence uint64
++
++func continuumPodCreateRecord(ctx context.Context, event string, wallNS int64, pod *v1.Pod, success bool, stage string) map[string]interface{} {
++	state, ok := ctx.Value(continuumCreateTraceKey{}).(continuumCreateTrace)
++	if !ok || state.reconcileID == 0 || state.createID == 0 {
++		return nil
++	}
++	record := map[string]interface{}{
++		"schema_version": 1, "event": event, "wall_ns": wallNS,
++		"component": "controller-manager", "pid": os.Getpid(), "local_event_id": state.createID,
++		"namespace": state.namespace, "job_name": state.name, "job_uid": state.uid,
++		"job_resource_version": state.version, "reconcile_id": state.reconcileID, "create_id": state.createID,
++		"pod_uid": nil, "pod_name": nil,
++	}
++	if event == "0277" {
++		record["phase"] = "pre_create"
++	} else {
++		record["success"], record["stage"] = success, stage
++		if pod != nil {
++			record["namespace"], record["pod_name"], record["pod_uid"] = pod.Namespace, pod.Name, string(pod.UID)
++			record["resource_version"] = pod.ResourceVersion
++			if owner := metav1.GetControllerOf(pod); owner != nil {
++				record["owner_job_uid"], record["owner_kind"], record["owner_controller"] = string(owner.UID), owner.Kind, owner.Controller != nil && *owner.Controller
++			}
++		}
++	}
++	return record
++}
++
++func continuumEmitPodCreateRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R03-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R03-CORRELATED-v1] %s", raw)
++}
+diff --git a/pkg/controller/controller_utils_test.go b/pkg/controller/controller_utils_test.go
+--- a/pkg/controller/controller_utils_test.go
++++ b/pkg/controller/controller_utils_test.go
+@@ -17,13 +17,19 @@
+ package controller
+ 
+ import (
++	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
++	batchv1 "k8s.io/api/batch/v1"
++	coretesting "k8s.io/client-go/testing"
++	"k8s.io/klog/v2"
+ 	"math"
+ 	"math/rand"
+ 	"net/http/httptest"
+ 	"sort"
++	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+@@ -1041,3 +1047,68 @@
+ 			test.name, test.requestCount, test.nodeHandler.RequestCount)
+ 	}
+ }
++
++func TestContinuumR03ActualPodCreateSuccessFailureBinding(t *testing.T) {
++	for _, fail := range []bool{false, true} {
++		state := klog.CaptureState()
++		defer state.Restore()
++		var logs bytes.Buffer
++		klog.ClearLogger()
++		klog.LogToStderr(false)
++		klog.SetOutput(&logs)
++		client := fake.NewSimpleClientset()
++		originalError := errors.New("selected create failed")
++		client.PrependReactor("create", "pods", func(action coretesting.Action) (bool, runtime.Object, error) {
++			if fail {
++				return true, nil, originalError
++			}
++			pod := action.(coretesting.CreateAction).GetObject().(*v1.Pod).DeepCopy()
++			if pod.UID != "" {
++				t.Fatal("client invented a Pod UID before server creation")
++			}
++			pod.UID, pod.Name, pod.Namespace, pod.ResourceVersion = "server-pod", "selected-pod", "default", "2"
++			return true, pod, nil
++		})
++		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "job-uid", ResourceVersion: "1"}, Spec: batchv1.JobSpec{Template: v1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "selected"}}}}}
++		control := RealPodControl{KubeClient: client, Recorder: record.NewFakeRecorder(10)}
++		ctx := context.WithValue(context.Background(), ContinuumReconcileTraceKey{}, uint64(7))
++		err := control.CreatePodsWithGenerateName(ctx, "default", &job.Spec.Template, job, metav1.NewControllerRef(job, schema.GroupVersion{Group: "batch", Version: "v1"}.WithKind("Job")), "selected-")
++		klog.Flush()
++		state.Restore()
++		if (fail && err != originalError) || (!fail && err != nil) {
++			t.Fatalf("business result changed: %v", err)
++		}
++		var records []map[string]interface{}
++		for _, line := range strings.Split(logs.String(), "\n") {
++			parts := strings.SplitN(line, "[CONTINUUM-R03-CORRELATED-v1] ", 2)
++			if len(parts) != 2 {
++				continue
++			}
++			var record map[string]interface{}
++			decoder := json.NewDecoder(strings.NewReader(parts[1]))
++			decoder.UseNumber()
++			if err := decoder.Decode(&record); err != nil {
++				t.Fatal(err)
++			}
++			records = append(records, record)
++		}
++		if len(records) != 2 || records[0]["event"] != "0277" || records[0]["pod_uid"] != nil {
++			t.Fatalf("pre-create record: %v", records)
++		}
++		if records[0]["create_id"] != records[1]["create_id"] || records[1]["reconcile_id"] != json.Number("7") {
++			t.Fatal("attempt correlation lost")
++		}
++		if records[1]["success"] != !fail {
++			t.Fatal("wrong terminal create result")
++		}
++		if fail && records[1]["pod_uid"] != nil {
++			t.Fatal("failed create invented Pod UID")
++		}
++		if !fail && (records[1]["pod_uid"] != "server-pod" || records[1]["owner_job_uid"] != "job-uid" || records[1]["owner_controller"] != true) {
++			t.Fatal("server UID/owner binding missing")
++		}
++		if continuumPodCreateRecord(context.Background(), "0277", 1, nil, false, "pre_create") != nil {
++			t.Fatal("missing context invented correlation")
++		}
++	}
++}
+diff --git a/pkg/controller/job/job_controller.go b/pkg/controller/job/job_controller.go
+--- a/pkg/controller/job/job_controller.go
++++ b/pkg/controller/job/job_controller.go
+@@ -18,8 +18,10 @@
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"fmt"
+ 	"math"
++	"os"
+ 	"reflect"
+ 	"sort"
+ 	"sync"
+@@ -1374,7 +1376,14 @@
+ 		return 0, metrics.JobSyncActionTracking, nil
+ 	}
+ 
+-	klog.Infof("%s [CONTINUUM] 0028 job=%s", time.Now().UnixNano(), klog.KObj(job))
++	continuumWall := time.Now().UnixNano()
++	ctx, continuumRecord := continuumReconcileContext(ctx, job, continuumWall)
++	klog.Infof("%s [CONTINUUM] 0028 job=%s", continuumWall, klog.KObj(job))
++	if continuumRaw, continuumErr := json.Marshal(continuumRecord); continuumErr == nil {
++		klog.Infof("[CONTINUUM-R03-CORRELATED-v1] %s", continuumRaw)
++	} else {
++		klog.ErrorS(continuumErr, "[CONTINUUM-R03-CORRELATED-v1] serialization failure")
++	}
+ 
+ 	if jobSuspended(job) {
+ 		klog.V(4).InfoS("Deleting all active pods in suspended job", "job", klog.KObj(job), "active", active)
+@@ -1769,3 +1778,16 @@
+ 	}
+ 	return a == b
+ }
++
++var continuumReconcileSequence uint64
++
++func continuumReconcileContext(ctx context.Context, job *batch.Job, wallNS int64) (context.Context, map[string]interface{}) {
++	id := atomic.AddUint64(&continuumReconcileSequence, 1)
++	ctx = context.WithValue(ctx, controller.ContinuumReconcileTraceKey{}, id)
++	return ctx, map[string]interface{}{
++		"schema_version": 1, "event": "0028", "wall_ns": wallNS,
++		"component": "controller-manager", "pid": os.Getpid(), "local_event_id": id,
++		"namespace": job.Namespace, "job_name": job.Name, "job_uid": string(job.UID),
++		"job_resource_version": job.ResourceVersion, "reconcile_id": id, "pod_uid": nil, "pod_name": nil,
++	}
++}
+diff --git a/pkg/controller/job/job_controller_test.go b/pkg/controller/job/job_controller_test.go
+--- a/pkg/controller/job/job_controller_test.go
++++ b/pkg/controller/job/job_controller_test.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"sort"
+@@ -4559,3 +4560,24 @@
+ 	pb.DeletionTimestamp = &metav1.Time{}
+ 	return pb
+ }
++
++func TestContinuumR03ReconcileContextCancellationAndIdentity(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	job := &batch.Job{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "actual-job", ResourceVersion: "1"}}
++	first, record := continuumReconcileContext(ctx, job, 123)
++	_, second := continuumReconcileContext(ctx, job, 124)
++	if first.Err() != context.Canceled || first.Value(controller.ContinuumReconcileTraceKey{}) != record["reconcile_id"] {
++		t.Fatal("context/cancellation changed")
++	}
++	if record["reconcile_id"] == second["reconcile_id"] || record["job_uid"] != "actual-job" || record["pod_uid"] != nil {
++		t.Fatal("reconcile identity invented or reused")
++	}
++	raw, err := json.Marshal(record)
++	if err != nil || !json.Valid(raw) {
++		t.Fatal("actual Go record serialization failed")
++	}
++	if len(job.Annotations) != 0 || job.UID != "actual-job" {
++		t.Fatal("instrumentation changed API object")
++	}
++}
+diff --git a/pkg/kubelet/kubelet.go b/pkg/kubelet/kubelet.go
+--- a/pkg/kubelet/kubelet.go
++++ b/pkg/kubelet/kubelet.go
+@@ -19,6 +19,7 @@
+ import (
+ 	"context"
+ 	"crypto/tls"
++	"encoding/json"
+ 	"fmt"
+ 	"math"
+ 	"net"
+@@ -1669,7 +1670,14 @@
+ 		otelSpan.End()
+ 	}()
+ 
+-	klog.Infof("%s [CONTINUUM] 0500 Kubelet starts processing pod pod=%s", time.Now().UnixNano(), klog.KObj(pod))
++	continuumWall := time.Now().UnixNano()
++	ctx, continuumRecord := continuumSyncContext(ctx, pod, continuumWall)
++	klog.Infof("%s [CONTINUUM] 0500 Kubelet starts processing pod pod=%s", continuumWall, klog.KObj(pod))
++	if continuumRaw, continuumErr := json.Marshal(continuumRecord); continuumErr == nil {
++		klog.Infof("[CONTINUUM-R03-CORRELATED-v1] %s", continuumRaw)
++	} else {
++		klog.ErrorS(continuumErr, "[CONTINUUM-R03-CORRELATED-v1] serialization failure")
++	}
+ 
+ 	// Latency measurements for the main workflow are relative to the
+ 	// first time the pod was seen by kubelet.
+@@ -2940,3 +2948,15 @@
+ func (kl *Kubelet) UnprepareDynamicResources(pod *v1.Pod) error {
+ 	return kl.containerManager.UnprepareDynamicResources(pod)
+ }
++
++var continuumSyncSequence uint64
++
++func continuumSyncContext(ctx context.Context, pod *v1.Pod, wallNS int64) (context.Context, map[string]interface{}) {
++	id := atomic.AddUint64(&continuumSyncSequence, 1)
++	ctx = context.WithValue(ctx, kubetypes.ContinuumSyncTraceKey{}, id)
++	return ctx, map[string]interface{}{
++		"schema_version": 1, "event": "0500", "wall_ns": wallNS,
++		"component": "kubelet", "pid": os.Getpid(), "local_event_id": id, "sync_id": id,
++		"namespace": pod.Namespace, "pod_name": pod.Name, "pod_uid": string(pod.UID), "resource_version": pod.ResourceVersion,
++	}
++}
+diff --git a/pkg/kubelet/kubelet_test.go b/pkg/kubelet/kubelet_test.go
+--- a/pkg/kubelet/kubelet_test.go
++++ b/pkg/kubelet/kubelet_test.go
+@@ -19,6 +19,7 @@
+ import (
+ 	"context"
+ 	"crypto/tls"
++	"encoding/json"
+ 	"fmt"
+ 	"net"
+ 	"os"
+@@ -3021,3 +3022,24 @@
+ 	assert.Nil(t, testMainKubelet.configMapManager, "configmap manager should be nil if kubelet is in standalone mode")
+ 	assert.Nil(t, testMainKubelet.secretManager, "secret manager should be nil if kubelet is in standalone mode")
+ }
++
++func TestContinuumR03SyncContextPreservesParent(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "pod-uid", ResourceVersion: "2"}}
++	first, record := continuumSyncContext(ctx, pod, 123)
++	_, second := continuumSyncContext(ctx, pod, 124)
++	if first.Err() != context.Canceled || first.Value(kubetypes.ContinuumSyncTraceKey{}) != record["sync_id"] {
++		t.Fatal("context/cancellation changed")
++	}
++	if record["sync_id"] == second["sync_id"] || record["pod_uid"] != "pod-uid" {
++		t.Fatal("sync identity lost/reused")
++	}
++	raw, err := json.Marshal(record)
++	if err != nil || !json.Valid(raw) {
++		t.Fatal("actual Go record serialization failed")
++	}
++	if len(pod.Annotations) != 0 {
++		t.Fatal("instrumentation changed API object")
++	}
++}
+diff --git a/pkg/kubelet/kuberuntime/kuberuntime_container.go b/pkg/kubelet/kuberuntime/kuberuntime_container.go
+--- a/pkg/kubelet/kuberuntime/kuberuntime_container.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_container.go
+@@ -175,6 +175,12 @@
+ // * run the post start lifecycle hooks (if applicable)
+ func (m *kubeGenericRuntimeManager) startContainer(ctx context.Context, podSandboxID string, podSandboxConfig *runtimeapi.PodSandboxConfig, spec *startSpec, pod *v1.Pod, podStatus *kubecontainer.PodStatus, pullSecrets []v1.Secret, podIP string, podIPs []string) (string, error) {
+ 	container := spec.container
++	continuumFailure := func(stage, id string, attempt uint32) {
++		if id != "" {
++			id = (kubecontainer.ContainerID{Type: m.runtimeName, ID: id}).String()
++		}
++		continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "container_start_result", time.Now().UnixNano(), false, stage, id, container.Name, attempt, podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
++	}
+ 
+ 	// Step 1: pull the image.
+ 	klog.Infof("%s [CONTINUUM] 0515 Pull image pod=%s container=%s", time.Now().UnixNano(), klog.KObj(pod), container.Name)
+@@ -182,6 +188,7 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, "", v1.EventTypeWarning, events.FailedToCreateContainer, "Error: %v", s.Message())
++		continuumFailure("pull_image", "", 0)
+ 		return msg, err
+ 	}
+ 
+@@ -215,6 +222,7 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, "", v1.EventTypeWarning, events.FailedToCreateContainer, "Error: %v", s.Message())
++		continuumFailure("generate_config", "", 0)
+ 		return s.Message(), ErrCreateContainerConfig
+ 	}
+ 
+@@ -225,6 +233,7 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, "", v1.EventTypeWarning, events.FailedToCreateContainer, "Error: %v", s.Message())
++		continuumFailure("generate_config", "", 0)
+ 		return s.Message(), ErrCreateContainerConfig
+ 	}
+ 
+@@ -232,6 +241,7 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, "", v1.EventTypeWarning, events.FailedToCreateContainer, "Internal PreCreateContainer hook failed: %v", s.Message())
++		continuumFailure("pre_create", "", 0)
+ 		return s.Message(), ErrPreCreateHook
+ 	}
+ 
+@@ -239,12 +249,14 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, containerID, v1.EventTypeWarning, events.FailedToCreateContainer, "Error: %v", s.Message())
++		continuumFailure("create_container", containerID, containerConfig.GetMetadata().GetAttempt())
+ 		return s.Message(), ErrCreateContainer
+ 	}
+ 	err = m.internalLifecycle.PreStartContainer(pod, container, containerID)
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, containerID, v1.EventTypeWarning, events.FailedToStartContainer, "Internal PreStartContainer hook failed: %v", s.Message())
++		continuumFailure("pre_start", containerID, containerConfig.GetMetadata().GetAttempt())
+ 		return s.Message(), ErrPreStartHook
+ 	}
+ 	m.recordContainerEvent(pod, container, containerID, v1.EventTypeNormal, events.CreatedContainer, fmt.Sprintf("Created container %s", container.Name))
+@@ -255,6 +267,7 @@
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+ 		m.recordContainerEvent(pod, container, containerID, v1.EventTypeWarning, events.FailedToStartContainer, "Error: %v", s.Message())
++		continuumFailure("start_container", containerID, containerConfig.GetMetadata().GetAttempt())
+ 		return s.Message(), kubecontainer.ErrRunContainer
+ 	}
+ 	m.recordContainerEvent(pod, container, containerID, v1.EventTypeNormal, events.StartedContainer, fmt.Sprintf("Started container %s", container.Name))
+@@ -295,10 +308,12 @@
+ 				klog.ErrorS(err, "Failed to kill container", "pod", klog.KObj(pod),
+ 					"podUID", pod.UID, "containerName", container.Name, "containerID", kubeContainerID.String())
+ 			}
++			continuumFailure("post_start", containerID, containerConfig.GetMetadata().GetAttempt())
+ 			return msg, ErrPostStartHook
+ 		}
+ 	}
+ 
++	continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "container_start_result", time.Now().UnixNano(), true, "complete", (kubecontainer.ContainerID{Type: m.runtimeName, ID: containerID}).String(), container.Name, containerConfig.GetMetadata().GetAttempt(), podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
+ 	return "", nil
+ }
+ 
+diff --git a/pkg/kubelet/kuberuntime/kuberuntime_container_test.go b/pkg/kubelet/kuberuntime/kuberuntime_container_test.go
+--- a/pkg/kubelet/kuberuntime/kuberuntime_container_test.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_container_test.go
+@@ -17,7 +17,10 @@
+ package kuberuntime
+ 
+ import (
++	"bytes"
+ 	"context"
++	"k8s.io/klog/v2"
++	continuumtypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
+@@ -464,7 +467,13 @@
+ 
+ 	// Post Start script
+ 	t.Run("PostStart-CmdExe", func(t *testing.T) {
+-		ctx := context.Background()
++		ctx := context.WithValue(context.Background(), continuumtypes.ContinuumSyncTraceKey{}, uint64(17))
++		traceState := klog.CaptureState()
++		defer traceState.Restore()
++		var traceLogs bytes.Buffer
++		klog.ClearLogger()
++		klog.LogToStderr(false)
++		klog.SetOutput(&traceLogs)
+ 		// Fake all the things you need before trying to create a container
+ 		fakeSandBox, _ := makeAndSetFakePod(t, m, fakeRuntime, testPod)
+ 		fakeSandBoxConfig, _ := m.generatePodSandboxConfig(testPod, 0)
+@@ -492,6 +501,15 @@
+ 		if fakeRunner.Cmd[0] != cmdPostStart.PostStart.Exec.Command[0] {
+ 			t.Errorf("CMD PostStart hook was not invoked")
+ 		}
++		klog.Flush()
++		traceRecords := continuumRuntimeTestRecords(t, traceLogs.String())
++		if len(traceRecords) != 1 || traceRecords[0]["event"] != "container_start_result" || traceRecords[0]["success"] != true || traceRecords[0]["stage"] != "complete" {
++			t.Fatalf("actual start result missing: %v", traceRecords)
++		}
++		if traceRecords[0]["pod_uid"] != string(testPod.UID) || !strings.HasPrefix(traceRecords[0]["container_id"].(string), m.runtimeName+"://") {
++			t.Fatal("actual Pod/CRI binding missing")
++		}
++
+ 	})
+ }
+ 
+@@ -839,3 +857,12 @@
+ 	// Verify container is updated
+ 	assert.Contains(t, fakeRuntime.Called, "UpdateContainerResources")
+ }
++
++func TestContinuumR03ContainerResultNeverInventsUncreatedID(t *testing.T) {
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "pod-uid"}}
++	ctx := context.WithValue(context.Background(), continuumtypes.ContinuumSyncTraceKey{}, uint64(17))
++	record := continuumRuntimeRecord(ctx, pod, "container_start_result", 1, false, "create_container", "", "selected", 0, "sandbox", 0)
++	if record["container_id"] != nil || record["container_attempt"] != nil || record["success"] != false {
++		t.Fatal("failed create invented container identity")
++	}
++}
+diff --git a/pkg/kubelet/kuberuntime/kuberuntime_manager.go b/pkg/kubelet/kuberuntime/kuberuntime_manager.go
+--- a/pkg/kubelet/kuberuntime/kuberuntime_manager.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_manager.go
+@@ -18,6 +18,7 @@
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"os"
+@@ -1181,7 +1182,9 @@
+ 	// currently: "container", "init container" or "ephemeral container"
+ 	// metricLabel is the label used to describe this type of container in monitoring metrics.
+ 	// currently: "container", "init_container" or "ephemeral_container"
+-	klog.Infof("%s [CONTINUUM] 0514 Start containers pod=%s", time.Now().UnixNano(), klog.KObj(pod))
++	continuumWall := time.Now().UnixNano()
++	klog.Infof("%s [CONTINUUM] 0514 Start containers pod=%s", continuumWall, klog.KObj(pod))
++	continuumEmitRuntimeRecord(continuumRuntimeRecord(ctx, pod, "0514", continuumWall, false, "start_containers_stage", "", "", 0, podSandboxID, podContainerChanges.Attempt))
+ 	start := func(ctx context.Context, typeName, metricLabel string, spec *startSpec) error {
+ 		startContainerResult := kubecontainer.NewSyncResult(kubecontainer.StartContainer, spec.container.Name)
+ 		result.AddSyncResult(startContainerResult)
+@@ -1485,3 +1488,38 @@
+ func (m *kubeGenericRuntimeManager) ListPodSandboxMetrics(ctx context.Context) ([]*runtimeapi.PodSandboxMetrics, error) {
+ 	return m.runtimeService.ListPodSandboxMetrics(ctx)
+ }
++
++func continuumRuntimeRecord(ctx context.Context, pod *v1.Pod, event string, wallNS int64, success bool, stage, containerID, containerName string, containerAttempt uint32, sandboxID string, sandboxAttempt uint32) map[string]interface{} {
++	id, ok := ctx.Value(types.ContinuumSyncTraceKey{}).(uint64)
++	if !ok || id == 0 || pod == nil {
++		return nil
++	}
++	record := map[string]interface{}{
++		"schema_version": 1, "event": event, "wall_ns": wallNS,
++		"component": "kubelet", "pid": os.Getpid(), "local_event_id": id, "sync_id": id,
++		"namespace": pod.Namespace, "pod_name": pod.Name, "pod_uid": string(pod.UID), "resource_version": pod.ResourceVersion,
++		"sandbox_id": sandboxID, "sandbox_attempt": sandboxAttempt,
++	}
++	if event == "0514" {
++		record["phase"] = "start_containers_stage"
++	} else {
++		record["success"], record["stage"] = success, stage
++		record["container_id"], record["container_name"], record["container_attempt"] = nil, containerName, nil
++		if containerID != "" {
++			record["container_id"], record["container_attempt"] = containerID, containerAttempt
++		}
++	}
++	return record
++}
++
++func continuumEmitRuntimeRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R03-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R03-CORRELATED-v1] %s", raw)
++}
+diff --git a/pkg/kubelet/kuberuntime/kuberuntime_manager_test.go b/pkg/kubelet/kuberuntime/kuberuntime_manager_test.go
+--- a/pkg/kubelet/kuberuntime/kuberuntime_manager_test.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_manager_test.go
+@@ -18,10 +18,13 @@
+ 
+ import (
+ 	"context"
++	"encoding/json"
+ 	"fmt"
++	continuumtypes "k8s.io/kubernetes/pkg/kubelet/types"
+ 	"path/filepath"
+ 	"reflect"
+ 	"sort"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -2108,3 +2111,41 @@
+ 		}
+ 	}
+ }
++
++func continuumRuntimeTestRecords(t *testing.T, text string) []map[string]interface{} {
++	t.Helper()
++	var records []map[string]interface{}
++	for _, line := range strings.Split(text, "\n") {
++		parts := strings.SplitN(line, "[CONTINUUM-R03-CORRELATED-v1] ", 2)
++		if len(parts) != 2 {
++			continue
++		}
++		var record map[string]interface{}
++		decoder := json.NewDecoder(strings.NewReader(parts[1]))
++		decoder.UseNumber()
++		if err := decoder.Decode(&record); err != nil {
++			t.Fatal(err)
++		}
++		records = append(records, record)
++	}
++	return records
++}
++
++func TestContinuumR03RuntimeStageIsNotStartSuccess(t *testing.T) {
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "pod-uid", ResourceVersion: "2"}}
++	ctx := context.WithValue(context.Background(), continuumtypes.ContinuumSyncTraceKey{}, uint64(17))
++	stage := continuumRuntimeRecord(ctx, pod, "0514", 123, false, "start_containers_stage", "", "", 0, "sandbox", 0)
++	if stage["phase"] != "start_containers_stage" || stage["sync_id"] != uint64(17) {
++		t.Fatal("stage/sync missing")
++	}
++	if _, ok := stage["success"]; ok {
++		t.Fatal("stage claimed container success")
++	}
++	failure := continuumRuntimeRecord(ctx, pod, "container_start_result", 124, false, "post_start", "containerd://actual", "selected", 0, "sandbox", 0)
++	if failure["success"] != false || failure["stage"] != "post_start" || failure["container_id"] != "containerd://actual" {
++		t.Fatal("post-start failure lost")
++	}
++	if continuumRuntimeRecord(context.Background(), pod, "0514", 123, false, "", "", "", 0, "", 0) != nil {
++		t.Fatal("missing context invented sync")
++	}
++}
+diff --git a/pkg/kubelet/types/constants.go b/pkg/kubelet/types/constants.go
+--- a/pkg/kubelet/types/constants.go
++++ b/pkg/kubelet/types/constants.go
+@@ -48,3 +48,6 @@
+ 	// spec can be pulled and containers launched after this condition is true.
+ 	PodHasNetwork = "PodHasNetwork"
+ )
++
++// ContinuumSyncTraceKey scopes derivative R03 sync identity to the existing context.
++type ContinuumSyncTraceKey struct{}
+diff --git a/pkg/scheduler/eventhandlers.go b/pkg/scheduler/eventhandlers.go
+--- a/pkg/scheduler/eventhandlers.go
++++ b/pkg/scheduler/eventhandlers.go
+@@ -17,9 +17,13 @@
+ package scheduler
+ 
+ import (
++	"encoding/json"
+ 	"fmt"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"os"
+ 	"reflect"
+ 	"strings"
++	"sync/atomic"
+ 	"time"
+ 
+ 	v1 "k8s.io/api/core/v1"
+@@ -116,11 +120,16 @@
+ 
+ func (sched *Scheduler) addPodToSchedulingQueue(obj interface{}) {
+ 	pod := obj.(*v1.Pod)
+-	klog.Infof("%s [CONTINUUM] 0124 Add pod to scheduling queue pod=%s", time.Now().UnixNano(), klog.KObj(pod))
++	continuumWall := time.Now().UnixNano()
++	continuumID := atomic.AddUint64(&continuumQueueSequence, 1)
++	klog.Infof("%s [CONTINUUM] 0124 Add pod to scheduling queue pod=%s", continuumWall, klog.KObj(pod))
++	continuumEmitQueueRecord(continuumQueueRecord(pod, "0124", continuumWall, continuumID, false))
+ 	klog.V(3).InfoS("Add event for unscheduled pod", "pod", klog.KObj(pod))
+-	if err := sched.SchedulingQueue.Add(pod); err != nil {
+-		utilruntime.HandleError(fmt.Errorf("unable to queue %T: %v", obj, err))
+-	}
++	continuumQueueErr := sched.SchedulingQueue.Add(pod)
++	if continuumQueueErr != nil {
++		utilruntime.HandleError(fmt.Errorf("unable to queue %T: %v", obj, continuumQueueErr))
++	}
++	continuumEmitQueueRecord(continuumQueueRecord(pod, "queue_add_result", time.Now().UnixNano(), continuumID, continuumQueueErr == nil))
+ }
+ 
+ func (sched *Scheduler) updatePodInSchedulingQueue(oldObj, newObj interface{}) {
+@@ -543,3 +552,35 @@
+ 	Reason               string
+ 	InsufficientResource *noderesources.InsufficientResource
+ }
++
++var continuumQueueSequence uint64
++
++func continuumQueueRecord(pod *v1.Pod, event string, wallNS int64, id uint64, success bool) map[string]interface{} {
++	if id == 0 {
++		return nil
++	}
++	record := map[string]interface{}{
++		"schema_version": 1, "event": event, "wall_ns": wallNS,
++		"component": "scheduler", "pid": os.Getpid(), "local_event_id": id, "queue_event_id": id,
++		"namespace": pod.Namespace, "pod_name": pod.Name, "pod_uid": string(pod.UID), "resource_version": pod.ResourceVersion,
++	}
++	if owner := metav1.GetControllerOf(pod); owner != nil {
++		record["owner_job_uid"] = string(owner.UID)
++	}
++	if event == "queue_add_result" {
++		record["success"] = success
++	}
++	return record
++}
++
++func continuumEmitQueueRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R03-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R03-CORRELATED-v1] %s", raw)
++}
+diff --git a/pkg/scheduler/eventhandlers_test.go b/pkg/scheduler/eventhandlers_test.go
+--- a/pkg/scheduler/eventhandlers_test.go
++++ b/pkg/scheduler/eventhandlers_test.go
+@@ -17,8 +17,12 @@
+ package scheduler
+ 
+ import (
++	"bytes"
+ 	"context"
++	"encoding/json"
++	"k8s.io/klog/v2"
+ 	"reflect"
++	"strings"
+ 	"testing"
+ 	"time"
+ 
+@@ -517,3 +521,37 @@
+ 		})
+ 	}
+ }
++
++func TestContinuumR03ActualQueueIdentityAndResult(t *testing.T) {
++	state := klog.CaptureState()
++	defer state.Restore()
++	var logs bytes.Buffer
++	klog.ClearLogger()
++	klog.LogToStderr(false)
++	klog.SetOutput(&logs)
++	controller := true
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "selected", UID: "pod-uid", ResourceVersion: "2", OwnerReferences: []metav1.OwnerReference{{Kind: "Job", UID: "job-uid", Controller: &controller}}}}
++	sched := &Scheduler{SchedulingQueue: queue.NewTestQueue(context.Background(), nil)}
++	sched.addPodToSchedulingQueue(pod)
++	klog.Flush()
++	var records []map[string]interface{}
++	for _, line := range strings.Split(logs.String(), "\n") {
++		parts := strings.SplitN(line, "[CONTINUUM-R03-CORRELATED-v1] ", 2)
++		if len(parts) != 2 {
++			continue
++		}
++		var record map[string]interface{}
++		decoder := json.NewDecoder(strings.NewReader(parts[1]))
++		decoder.UseNumber()
++		if err := decoder.Decode(&record); err != nil {
++			t.Fatal(err)
++		}
++		records = append(records, record)
++	}
++	if len(records) != 2 || records[0]["event"] != "0124" || records[1]["event"] != "queue_add_result" || records[1]["success"] != true {
++		t.Fatalf("queue result missing: %v", records)
++	}
++	if records[0]["queue_event_id"] != records[1]["queue_event_id"] || records[0]["pod_uid"] != "pod-uid" || records[0]["owner_job_uid"] != "job-uid" {
++		t.Fatal("queue identity lost")
++	}
++}
