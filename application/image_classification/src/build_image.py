@@ -990,7 +990,8 @@ def verify_oci_archive(path):
         runnable, attestations, seen = [], [], set()
 
         def visit(index, depth=0):
-            if (depth > 3 or index.get("schemaVersion") != 2 or index.get("mediaType") != _INDEX
+            if (depth > 3 or index.get("schemaVersion") != 2
+                or ("mediaType" in index and index["mediaType"] != _INDEX)
                 or not isinstance(index.get("manifests"), list)):
                 raise ValueError("Invalid OCI index")
             for descriptor in index["manifests"]:

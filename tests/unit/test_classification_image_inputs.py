@@ -35,7 +35,11 @@ def digest(data):
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def oci_archive(path, *, wrong_diff=False, corrupt_layer=False, attestation=False):
+def oci_archive(path, *, wrong_diff=False, corrupt_layer=False, attestation=False,
+                omit_index_media_type=False, nested=False, omit_nested_media_type=False,
+                index_media_type="application/vnd.oci.image.index.v1+json",
+                nested_media_type="application/vnd.oci.image.index.v1+json",
+                omit_descriptor_media_type=False):
     """Write an actual small OCI tar layout without executing any image content."""
     raw = b"fixture root filesystem bytes\n" * 20
     layer = gzip.compress(raw, mtime=0)
@@ -74,10 +78,20 @@ def oci_archive(path, *, wrong_diff=False, corrupt_layer=False, attestation=Fals
             "annotations": {"vnd.docker.reference.type": "attestation-manifest",
                             "vnd.docker.reference.digest": digest(leaf)},
         })
-    index = json.dumps({
-        "schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json",
-        "manifests": manifests,
-    }).encode()
+    if nested:
+        document = {"schemaVersion": 2, "manifests": manifests}
+        if not omit_nested_media_type:
+            document["mediaType"] = nested_media_type
+        raw_index = json.dumps(document).encode()
+        blobs[digest(raw_index)] = raw_index
+        descriptor = {"digest": digest(raw_index), "size": len(raw_index)}
+        if not omit_descriptor_media_type:
+            descriptor["mediaType"] = "application/vnd.oci.image.index.v1+json"
+        manifests = [descriptor]
+    document = {"schemaVersion": 2, "manifests": manifests}
+    if not omit_index_media_type:
+        document["mediaType"] = index_media_type
+    index = json.dumps(document).encode()
     with tarfile.open(path, "w") as archive:
         contents = {"oci-layout": b'{"imageLayoutVersion":"1.0.0"}', "index.json": index}
         contents.update({f"blobs/sha256/{key[7:]}": value for key, value in blobs.items()})
@@ -1480,6 +1494,46 @@ class ClassificationImageInputsTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "budget"):
                 self.recipe.verify_oci_archive(archive)
 
+    def test_oci_index_media_type_can_be_absent_only_in_known_index_contexts(self):
+        """The layout envelope and an explicitly typed nested index allow omission."""
+        archive = self.workspace / "optional-index.tar"
+        leaf, config, diff_id = oci_archive(archive, attestation=True)
+        baseline = self.recipe.verify_oci_archive(archive)
+        for options in ({"omit_index_media_type": True},
+                        {"nested": True, "omit_nested_media_type": True},
+                        {"nested": True, "omit_index_media_type": True,
+                         "omit_nested_media_type": True}):
+            with self.subTest(options=options):
+                oci_archive(archive, attestation=True, **options)
+                result = self.recipe.verify_oci_archive(archive)
+                self.assertEqual(result["manifest_digest"], leaf)
+                self.assertEqual(result["config_digest"], config)
+                self.assertEqual(result["layers"][0]["verified_diff_id"], diff_id)
+                self.assertEqual({key: value for key, value in result.items()
+                                  if key != "index_digest"},
+                                 {key: value for key, value in baseline.items()
+                                  if key != "index_digest"})
+
+    def test_oci_explicit_invalid_index_types_and_missing_descriptor_type_reject(self):
+        """Explicit values remain mandatory exact MIME strings at either level."""
+        archive = self.workspace / "invalid-index.tar"
+        for value in (None, "", 0, False, [], {},
+                      "application/vnd.oci.image.manifest.v1+json"):
+            for options in ({"index_media_type": value},
+                            {"nested": True, "nested_media_type": value}):
+                with self.subTest(options=options):
+                    oci_archive(archive, **options)
+                    with self.assertRaises(ValueError):
+                        self.recipe.verify_oci_archive(archive)
+        oci_archive(archive, nested=True, omit_descriptor_media_type=True,
+                    omit_nested_media_type=True)
+        with self.assertRaises(KeyError):
+            self.recipe.verify_oci_archive(archive)
+        for options in ({"wrong_diff": True}, {"corrupt_layer": True}):
+            oci_archive(archive, nested=True, omit_index_media_type=True,
+                        omit_nested_media_type=True, **options)
+            with self.assertRaises(ValueError):
+                self.recipe.verify_oci_archive(archive)
     def test_build_invocation_is_fixed_and_failure_keeps_logs_and_partial_output(self):
         """Only a supplied admitted client/socket may receive the fixed OCI build request."""
         prepared = self.prepare()
