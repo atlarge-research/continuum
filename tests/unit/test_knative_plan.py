@@ -74,12 +74,12 @@ class KnativePlanTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     validate_binding(self.experiment, self.selection)
 
-    def test_images_use_control_plane_and_separate_queue_workers(self):
+    def test_images_use_control_plane_and_queue_covers_prewarm_provider(self):
         """All image obligations retain exact owner, config and placement identities."""
         images = image_declarations(self.selection, "software.module:serving", self.resources, ())
         self.assertEqual(len(images), 7)
         for image in images:
-            self.assertEqual(image.target_vm_ids, (2,) if image.role == "queue-proxy" else (1,))
+            self.assertEqual(image.target_vm_ids, (1, 2) if image.role == "queue-proxy" else (1,))
             self.assertEqual(image.owner, "software.module:serving")
             self.assertEqual(image.platform, "linux/amd64")
             self.assertEqual(image.expected_config_digest, "sha256:" + "a" * 64)

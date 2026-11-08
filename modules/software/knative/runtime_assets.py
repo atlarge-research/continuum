@@ -55,12 +55,12 @@ def reviewed_image_pins():
 
 
 def image_declarations(selection, owner, resources, _actions):
-    """Declare intended pulls; prewarm descendant scheduling still needs runtime admission."""
+    """Cover prewarm pulls on every provider node; actual descendants need live proof."""
     controllers, workers = resource_groups(selection, resources)
     pins = _pins(selection.config.get("image_pins"))
     return tuple(ImageDeclaration(
         owner, role, pins[role]["source_ref"], "knative-" + role,
-        workers if role == "queue-proxy" else controllers,
+        tuple(sorted(controllers + workers)) if role == "queue-proxy" else controllers,
         "linux/amd64", pins[role]["config_digest"],
     ) for role in sorted(ROLES))
 

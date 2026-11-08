@@ -107,6 +107,7 @@ class KnativeAssetsTests(unittest.TestCase):
         queue = next(doc for doc in documents if doc["kind"] == "Image")
         config = next(doc for doc in documents if doc["metadata"]["name"] == "config-deployment")
         self.assertEqual(queue["spec"]["image"], self.refs["queue-proxy"])
+        self.assertEqual(set(queue["spec"]), {"image"})
         self.assertEqual(config["data"]["queue-sidecar-image"], self.refs["queue-proxy"])
 
     def test_fixed_http_route_and_duplicate_inventory(self):
@@ -273,7 +274,7 @@ class ReviewedKnativeMetadataTests(unittest.TestCase):
         for image in declarations:
             self.assertEqual(image.source_ref, pins[image.role]["source_ref"])
             self.assertEqual(image.expected_config_digest, pins[image.role]["config_digest"])
-            self.assertEqual(image.target_vm_ids, (2,) if image.role == "queue-proxy" else (1,))
+            self.assertEqual(image.target_vm_ids, (1, 2) if image.role == "queue-proxy" else (1,))
         with self.assertRaisesRegex(ValueError, "offline-only"):
             DESCRIPTOR.plan_actions(selection, resources)
         with self.assertRaises(ValueError):
