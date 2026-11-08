@@ -49,6 +49,11 @@ def _pins(value):
                               Path("knative"), "image_pins", set(ROLES))
 
 
+def reviewed_image_pins():
+    """Return recorded metadata pins for explicit offline use, without runtime qualification."""
+    return _pins(SOURCE["image_metadata"]["pins"])
+
+
 def image_declarations(selection, owner, resources, _actions):
     """Declare intended pulls; prewarm descendant scheduling still needs runtime admission."""
     controllers, workers = resource_groups(selection, resources)

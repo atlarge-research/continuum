@@ -2,6 +2,9 @@
 
 from copy import deepcopy
 import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -206,6 +209,93 @@ class KnativeAssetsTests(unittest.TestCase):
         rendered = self.documents()
         for original in extra:
             self.assertIn(original, rendered)
+
+
+class ReviewedKnativeMetadataTests(unittest.TestCase):
+    """Replay accepted metadata through offline interfaces without claiming staging."""
+
+    def test_exact_reviewed_table_and_detached_results(self):
+        """Detect changed identities and callers mutating the recipe's shared state."""
+        pins = assets.reviewed_image_pins()
+        encoded = (json.dumps(pins, indent=2, sort_keys=True) + "\n").encode()
+        self.assertEqual(hashlib.sha256(encoded).hexdigest(),
+                         "4925a6a5730a9504d36a59ebd2bcb18f7cd3980977f4c94099d7c75ab2a79eec")
+        pins["envoy"]["config_digest"] = "sha256:" + "0" * 64
+        self.assertNotEqual(pins, assets.reviewed_image_pins())
+
+    def test_original_source_slots_and_historical_envoy_observation(self):
+        """Keep index selectors and the historical tag interval distinct from leaves."""
+        metadata = assets.SOURCE["image_metadata"]
+        pins, sources = assets.reviewed_image_pins(), metadata["sources"]
+        self.assertEqual(set(sources), set(assets.ROLES))
+        self.assertEqual(sum(len(row["slots"]) for row in sources.values()), 8)
+        self.assertEqual(len(sources["queue-proxy"]["slots"]), 2)
+        for role, row in sources.items():
+            self.assertEqual(row["platform"], "linux/amd64")
+            self.assertEqual({key: row[key] for key in ("source_ref", "config_digest")},
+                             pins[role])
+            if role != "envoy":
+                self.assertEqual(row["selector"].partition("@")[2], row["observed_top_digest"])
+        envoy = sources["envoy"]
+        self.assertEqual(envoy["selector"], "docker.io/envoyproxy/envoy:v1.37-latest")
+        self.assertEqual(envoy["observed_top_digest"],
+                         "sha256:7765ad61185fca9c9a770c9e2cad640d085d708ae9c22f3741345e88331472a4")
+        self.assertEqual(envoy["observation_started_UTC"], "2026-11-08T02:25:26.807398+00:00")
+        self.assertEqual(envoy["observation_finished_UTC"], "2026-11-08T02:25:27.238260+00:00")
+
+    def test_stored_bad_roles_and_mutable_reference_fail(self):
+        """The recorded recipe uses the existing complete immutable-pin validator."""
+        for change in ("missing", "extra", "mutable"):
+            source = deepcopy(assets.SOURCE)
+            pins = source["image_metadata"]["pins"]
+            if change == "missing":
+                pins.pop("envoy")
+            elif change == "extra":
+                pins["unexpected"] = deepcopy(pins["envoy"])
+            else:
+                pins["envoy"]["source_ref"] = "docker.io/envoyproxy/envoy:v1.37-latest"
+            with self.subTest(change=change), patch.object(assets, "SOURCE", source):
+                with self.assertRaises(ValueError):
+                    assets.reviewed_image_pins()
+
+    def test_explicit_pins_declare_exact_configs_and_keep_normal_plan_blocked(self):
+        """Recorded metadata cannot enable normal runtime planning or implicit defaults."""
+        from modules.software.knative.descriptor import DESCRIPTOR  # pylint: disable=import-outside-toplevel
+        pins = assets.reviewed_image_pins()
+        options = DESCRIPTOR.resolve_options({"image_pins": pins}, Path("test.yaml"), "knative")
+        selection = SimpleNamespace(assigned_vm_ids=(1, 2), config=options)
+        resources = (SimpleNamespace(vm_id=1, tier="cloud", tags={"role": "controller"}),
+                     SimpleNamespace(vm_id=2, tier="cloud", tags={"role": "worker"}))
+        declarations = assets.image_declarations(
+            selection, "software.module:serving", resources, (),
+        )
+        self.assertEqual(len(declarations), 7)
+        for image in declarations:
+            self.assertEqual(image.source_ref, pins[image.role]["source_ref"])
+            self.assertEqual(image.expected_config_digest, pins[image.role]["config_digest"])
+            self.assertEqual(image.target_vm_ids, (2,) if image.role == "queue-proxy" else (1,))
+        with self.assertRaisesRegex(ValueError, "offline-only"):
+            DESCRIPTOR.plan_actions(selection, resources)
+        with self.assertRaises(ValueError):
+            DESCRIPTOR.resolve_options({}, Path("test.yaml"), "knative")
+
+    def test_reviewed_leaf_references_render_both_queue_slots_deterministically(self):
+        """Synthetic local references test transforms and prove no real image staging."""
+        pins = assets.reviewed_image_pins()
+        files, ledger, _synthetic_pins, _refs, placement = fixture()
+        refs = {role: "127.0.0.1:5000/" + role + "@" + pin["source_ref"].partition("@")[2]
+                for role, pin in pins.items()}
+        with patch.object(assets, "SOURCE", ledger):
+            rendered = assets.render_manifests(files, refs, placement, pins)
+            self.assertEqual(rendered, assets.render_manifests(files, refs, placement, pins))
+            documents = [yaml.safe_load(raw) for raw in rendered[0].values()]
+            image_values = [image for doc in documents for image in assets._image_fields(doc)]  # pylint: disable=protected-access
+            self.assertEqual(len(image_values), 8)
+            self.assertEqual(image_values.count(refs["queue-proxy"]), 2)
+            self.assertEqual(set(image_values), set(refs.values()))
+            refs["envoy"] = "127.0.0.1:5000/envoy@sha256:" + "0" * 64
+            with self.assertRaises(ValueError):
+                assets.render_manifests(files, refs, placement, pins)
 
 
 if __name__ == "__main__":
