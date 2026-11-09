@@ -42,7 +42,7 @@ The first integration slice is QEMU → Kubernetes → image classification. One
 
 ### Lean first-slice sequence
 
-**Execution HOLD. The user authorized this plan edit only. Implementation, MCS preflights, workloads, builds, cleanup and staging await further user instruction. This plan does not invoke standing execution authority.**
+**Execution authorized November 9, 2026. The user lifted the plan-only hold and instructed execution of this lean sequence, with a concrete results-or-blockers report after 4–6 focused hours. Existing allocation, evidence and approval gates remain in force.**
 
 The immediate goal is one normal stock-Kubernetes run with the licensed flower inputs and independently reviewed portable results. Finish the corrected collector's pending data review without inventing a CLEAR verdict, fresh trust acceptance or successful outcome. Preserve all unfinished study work for the later packet sequence.
 
