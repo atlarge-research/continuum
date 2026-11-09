@@ -35,6 +35,8 @@ The core owns validation, composition, selector/scope resolution, module contrac
 
 Runtime claims require VM-backed or cloud-backed evidence (or host-backed evidence where the particular gate permits it). Static/parser checks cannot certify runtime. Intermediate rework milestones may certify bounded module sets but are not final main replacement releases.
 
+Development validation must be proportional to the next real operation. The kickoff's corrected first-slice procedure uses the normal tools, existing build/CLI interfaces, one relevant safety preflight and actual build/run outputs. It supersedes agent-created prerequisites requiring complete P1/readmission/support acceptance chains, per-read permission grants or audit-report resealing before a development build. Retain those historical records truthfully; neither a discarded temporary gate nor a passing helper test supplies runtime evidence. Preserve normal host/guest authorization, ownership, trust, isolation, source/input identity, actual resource limits and required product admission/state/lock checks. Review coherent changes and their actual results without constructing a parallel certification system. This changes temporary execution machinery, not the image qualification protocol, selected scope, approval rules or exact frozen-candidate acceptance below.
+
 ## 4. Factual certification labels
 
 | Label | Meaning |
