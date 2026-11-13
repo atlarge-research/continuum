@@ -42,7 +42,7 @@ The first integration slice is QEMU → Kubernetes → image classification. One
 
 ### Lean first-slice sequence
 
-**Paused November 9, 2026. The user authorized this planning correction only. Do not resume experiments, helpers, audit work or container builds until the user explicitly resumes execution.**
+**Execution resumed by the user November 13, 2026.** The first normal publisherA solve was cancelled after 34.224 seconds by a footprint guard that could not traverse a mapped-UID directory from outside the builder's user namespace. Base extraction ran, but no Dockerfile RUN or valid OCI export completed. Preserve the failed attempt and its charges. Correct and review the guard against retained files without another solve. The selected no-retry protocol remains unchanged; a request to replace the failed attempt with a fresh four-build sequence is pending explicit user approval. Continue independent authorized work while that gate is open. See the [dated handoff](rework_release_handoff.md#resumed-first-slice--november-13-2026).
 
 The immediate goal remains one normal QEMU → stock Kubernetes → licensed-flower classification run with inspectable results. The previous approach spent hours constructing and repairing temporary launchers, permission JSONs, whole-guest captures and evidence-sealing chains without building an image. That was an implementation mistake. This sequence supersedes its prebuild collector/support/release prerequisites and the earlier 10–20-hour forecast; it does not claim that the retained outputs passed unfinished reviews.
 
