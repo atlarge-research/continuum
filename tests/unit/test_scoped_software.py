@@ -22,10 +22,13 @@ from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu import python_bootstrap
 from modules.software.phase_execution import execute_software, retained_query
+from modules.software.kubernetes import runtime as kubernetes_runtime
 from modules.software.kubernetes.runtime_assets import (
     FLANNEL_CONTAINERS,
     FLANNEL_PINS,
     KUBE_IMAGE_SLOTS,
+    KubernetesAssets,
+    RuntimeImage,
     check_containerd_config,
     check_cri_image,
     check_kubeadm_aliases,
@@ -36,6 +39,99 @@ from modules.software.kubernetes.runtime_assets import (
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
 from tests.unit import test_owned_plan
+
+
+_KUBEADM_ETCD_FALLBACK = (
+    "W1114 18:52:54.337059 1642821 images.go:80] could not find officially supported "
+    "version of etcd for Kubernetes v1.27.0, falling back to the nearest etcd version (3.5.7-0)"
+)
+
+
+class KubeadmImageWarningTests(unittest.TestCase):
+    """Keep the single pinned image-list warning exception bound to verified assets."""
+
+    def setUp(self):
+        self.authority = "127.0.0.1:5000"
+        suffixes = (
+            "kube-apiserver:v1.27.0", "kube-controller-manager:v1.27.0",
+            "kube-scheduler:v1.27.0", "etcd:3.5.7-0", "kube-proxy:v1.27.0",
+            "coredns/coredns:v1.10.1", "pause:3.9",
+        )
+        self.aliases = [f"{self.authority}/{suffix}" for suffix in suffixes]
+        self.assets = KubernetesAssets(self.authority, tuple(
+            RuntimeImage(slot[0], alias, "sha256:" + "a" * 64, "sha256:" + "b" * 64, (1,))
+            for slot, alias in zip(KUBE_IMAGE_SLOTS, self.aliases)
+        ), "fixture")
+        self.arguments = (
+            "kubeadm", "config", "images", "list", "--kubernetes-version", "v1.27.0",
+            "--image-repository", self.authority,
+        )
+
+    def query(self, errors, *, arguments=None, output=None, assets=None):
+        """Run the real query boundary with controlled transport output."""
+        runner = Mock(spec=AnsibleRunner)
+        runner.run_command.return_value = (self.aliases if output is None else output, errors)
+        return kubernetes_runtime._query(  # pylint: disable=protected-access
+            runner, SimpleNamespace(vm_id=1, name="cloud1_runner", ip="192.0.2.1"),
+            Path("/key"), Path("/known_hosts"),
+            self.arguments if arguments is None else arguments,
+            assets=self.assets if assets is None else assets,
+        )
+
+    def test_warning_rejects_other_stderr_and_failure_markers(self):
+        """A warning never excuses unknown stderr, timeout or nonzero command failure."""
+        for errors in (
+            [_KUBEADM_ETCD_FALLBACK.replace("v1.27.0", "v1.26.0")],
+            [_KUBEADM_ETCD_FALLBACK.replace("3.5.7-0", "3.5.6-0")],
+            [_KUBEADM_ETCD_FALLBACK.replace("images.go:80", "images.go:81")],
+            ["unexpected warning"],
+            [_KUBEADM_ETCD_FALLBACK, "unexpected warning"],
+            [_KUBEADM_ETCD_FALLBACK, "Command exited with non-zero return code 1: kubeadm"],
+            [_KUBEADM_ETCD_FALLBACK, "Command timed out after 30.000s: kubeadm"],
+            [_KUBEADM_ETCD_FALLBACK, _KUBEADM_ETCD_FALLBACK],
+        ):
+            with self.subTest(errors=errors), self.assertRaises(ValueError):
+                self.query(errors)
+
+    def test_warning_is_limited_to_exact_pinned_image_list_command(self):
+        """Version reads, mutations and changed image-list arguments stay strict."""
+        for arguments in (
+            ("kubeadm", "version", "-o", "short"),
+            ("kubeadm", "init"),
+            (*self.arguments, "--v=5"),
+            (*self.arguments[:5], "v1.28.0", *self.arguments[6:]),
+            (*self.arguments[:-1], "127.0.0.1:9999"),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                self.query([_KUBEADM_ETCD_FALLBACK], arguments=arguments)
+
+    def test_warning_cannot_hide_missing_duplicate_or_changed_image_aliases(self):
+        """Every accepted warning still requires exactly the seven verified stdout aliases."""
+        for output in (
+            self.aliases[:-1], self.aliases + [self.aliases[0]],
+            [*self.aliases[:-1], "registry.k8s.io/pause:3.9"],
+        ):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.query([_KUBEADM_ETCD_FALLBACK], output=output)
+
+    def test_fallback_version_must_match_the_verified_etcd_asset(self):
+        """The warning cannot select an etcd image different from the verified declaration."""
+        assets = replace(self.assets, images=tuple(
+            replace(image, alias=image.alias.replace("3.5.7-0", "3.5.6-0"))
+            for image in self.assets.images
+        ))
+        with self.assertRaises(ValueError):
+            self.query([_KUBEADM_ETCD_FALLBACK], assets=assets)
+
+    def test_warning_requires_verified_assets(self):
+        """The default query boundary cannot accept warning text without verified assets."""
+        runner = Mock(spec=AnsibleRunner)
+        runner.run_command.return_value = (self.aliases, [_KUBEADM_ETCD_FALLBACK])
+        with self.assertRaises(ValueError):
+            kubernetes_runtime._query(  # pylint: disable=protected-access
+                runner, SimpleNamespace(vm_id=1, name="cloud1_runner", ip="192.0.2.1"),
+                Path("/key"), Path("/known_hosts"), self.arguments,
+            )
 
 
 def python_proof(guest):
@@ -288,6 +384,18 @@ class ScopedSoftwareTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.execute()
                 self.runner.run_scoped_playbook.assert_not_called()
+
+    def test_pinned_kubeadm_etcd_fallback_warning_keeps_verified_image_admission(self):
+        """Stock kubeadm emits its known etcd fallback warning on a successful image list."""
+        def warned(argv, **kwargs):
+            output, errors = self.command(argv, **kwargs)
+            if "images" in argv:
+                return output, [_KUBEADM_ETCD_FALLBACK]
+            return output, errors
+
+        self.runner.run_command.side_effect = warned
+        self.execute()
+        self.assertEqual(self.runner.run_scoped_playbook.call_count, 3)
 
     def test_wrong_live_pod_image_or_pause_sandbox_prevents_endpoint_dispatch(self):
         for bad_sandbox in (True, False):

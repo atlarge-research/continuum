@@ -139,11 +139,32 @@ def _guest_command(guest, ssh_key, known_hosts, arguments):
     ]
 
 
-def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30):
+def _kubeadm_image_warning(arguments, errors, assets):
+    if assets is None or tuple(arguments) != (
+        "kubeadm", "config", "images", "list", "--kubernetes-version", "v1.27.0",
+        "--image-repository", assets.authority,
+    ) or len(errors) != 1:
+        return False
+    etcd_version = assets.image("etcd").alias.rpartition(":")[2]
+    message = (
+        "could not find officially supported version of etcd for Kubernetes v1.27.0, "
+        f"falling back to the nearest etcd version ({etcd_version})"
+    )
+    return re.fullmatch(
+        r"W[0-9]{4} [0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6} +[0-9]+ images\.go:80\] "
+        + re.escape(message), errors[0],
+    ) is not None
+
+
+def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30, assets=None):
     command = _guest_command(guest, ssh_key, known_hosts, arguments)
     output, errors = runner.run_command(command, check=False, timeout_seconds=timeout)
     if errors:
-        raise ValueError(f"VM {guest.vm_id}: verified Kubernetes command failed: {arguments[0]}")
+        if not _kubeadm_image_warning(arguments, errors, assets):
+            raise ValueError(
+                f"VM {guest.vm_id}: verified Kubernetes command failed: {arguments[0]}"
+            )
+        check_kubeadm_aliases(output, assets.kubeadm_aliases)
     return output
 
 
@@ -236,6 +257,7 @@ def prepare(context):
             raise ValueError("Kubernetes command is outside its admitted guest scope")
         return _query(
             context.runner, guest, context.ssh_key, context.known_hosts, arguments, timeout=timeout,
+            assets=assets,
         )
 
     _preflight_kubeadm(query, controller, context.selection.config["kube_version"], assets)
