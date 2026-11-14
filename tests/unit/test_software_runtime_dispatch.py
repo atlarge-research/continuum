@@ -297,6 +297,21 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
             self.execute_with(bad_host)
         self.fixture.runner.run_scoped_playbook.assert_not_called()
 
+    def test_endpoint_role_users_resolve_to_each_admitted_ssh_login(self):
+        """Both endpoint roles configure each guest's actual login rather than ubuntu."""
+        self.fixture.execute()
+        inventory = self.fixture.inventories[-1][1]["all"]
+        hosts = inventory["children"]["endpoints"]["hosts"]
+        renderer = Environment(undefined=StrictUndefined)
+        for alias, username in (("vm_3", "endpoint3_runner"), ("vm_4", "endpoint4_runner")):
+            self.assertEqual(hosts[alias]["ansible_user"], username)
+            for role_variable in ("rm_docker_setup_username", "rm_endpoint_runtime_username"):
+                with self.subTest(alias=alias, role_variable=role_variable):
+                    resolved = renderer.from_string(inventory["vars"][role_variable]).render(
+                        **hosts[alias],
+                    )
+                    self.assertEqual(resolved, username)
+
     def test_fully_readonly_prepared_inventories_dispatch_successfully(self):
         """Every owner may supply recursively frozen inventory mappings."""
         runtimes = dict(self.bindings())

@@ -52,7 +52,10 @@ def prepare(context):
             "ansible_host": guest.ip, "ansible_user": guest_login_name(guest.name),
             "ansible_ssh_private_key_file": str(context.ssh_key),
         }
-    inventory = {"all": {"children": {"endpoints": {"hosts": hosts}}, "vars": {}}}
+    inventory = {"all": {"children": {"endpoints": {"hosts": hosts}}, "vars": {
+        "rm_docker_setup_username": "{{ ansible_user }}",
+        "rm_endpoint_runtime_username": "{{ ansible_user }}",
+    }}}
 
     def after_action(_index):
         return None
