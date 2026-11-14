@@ -951,6 +951,80 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
 
         infrastructure_ansible.check_output((["PLAY RECAP"], stderr_lines))
 
+    def test_check_output_accepts_ansible_core_221_deprecation_blocks(self):
+        """Successful Core 2.21 output can mix warnings, deprecations and source frames."""
+        stderr_lines = [
+            "[WARNING]: Deprecation warnings can be disabled by setting "
+            "`deprecation_warnings=False` in ansible.cfg.",
+            "[DEPRECATION WARNING]: ansible.builtin.apt_key has been deprecated. "
+            "Use deb822_repository instead. This feature will be removed from "
+            "ansible-core version 2.25.",
+            "Origin: /mnt/sdc/matthijs/.continuum-br23-firstslice-20261114/source/roles/"
+            "resource_manager/containerd_setup/tasks/main.yml:9:3",
+            "",
+            "7",
+            "8 - name: Install Docker apt signing key",
+            "9   ansible.builtin.apt_key:",
+            "    ^ column 3",
+            "",
+            "[WARNING]: Could not match supplied host pattern, ignoring: base_edge",
+            "[DEPRECATION WARNING]: Importing 'to_native' from 'ansible.module_utils._text' "
+            "is deprecated. This feature will be removed from ansible-core version 2.24.",
+            "[DEPRECATION WARNING]: INJECT_FACTS_AS_VARS default to `True` is deprecated, "
+            "top-level facts will not be auto injected after the change. "
+            "This feature will be removed from ansible-core version 2.24.",
+            "Origin: /mnt/sdc/matthijs/.continuum-br23-firstslice-20261114/source/roles/"
+            "resource_manager/k8s_prereqs/tasks/main.yml:52:9",
+            "",
+            "50 - name: Disable swap when enabled",
+            "51   ansible.builtin.command: swapoff -a",
+            "52   when: ansible_swaptotal_mb > 0",
+            "           ^ column 9",
+            "",
+            'Use `ansible_facts["fact_name"]` (no `ansible_` prefix) instead.',
+            "",
+            "[WARNING]: Module remote_tmp /root/.continuum-ansible-matthijs/tmp did not "
+            "exist and was created with a mode of 0700, this may cause issues when running "
+            "as another user. To avoid this, create the remote_tmp dir with the correct "
+            "permissions manually",
+        ]
+
+        infrastructure_ansible.check_output(
+            (["PLAY RECAP", "base_cloud: ok=25 changed=18 unreachable=0 failed=0"], stderr_lines)
+        )
+
+    def test_check_output_rejects_failures_after_deprecation_warning(self):
+        """A deprecation block must not swallow a subsequent command failure."""
+        warning_lines = [
+            "[DEPRECATION WARNING]: ansible.builtin.apt_key has been deprecated.",
+            "This feature will be removed from ansible-core version 2.25.",
+        ]
+        failure_lines = [
+            "[ERROR]: Task failed: module failure",
+            "ERROR! the playbook could not be found",
+            "fatal: [node]: FAILED! => msg=boom",
+            "Traceback (most recent call last):",
+            "Command exited with non-zero return code 2: ansible-playbook example.yml",
+        ]
+        for failure_line in failure_lines:
+            with self.subTest(failure_line=failure_line):
+                with self.assertRaises(SystemExit) as raised, self.assertLogs(level="ERROR"):
+                    infrastructure_ansible.check_output(
+                        (["PLAY RECAP"], warning_lines + [failure_line])
+                    )
+                self.assertEqual(raised.exception.code, 1)
+
+    def test_check_output_rejects_stdout_failure_with_deprecation_warning(self):
+        """Warning-only stderr must not hide a failed playbook reported on stdout."""
+        with self.assertRaises(SystemExit) as raised, self.assertLogs(level="ERROR"):
+            infrastructure_ansible.check_output(
+                (
+                    ["fatal: [node]: FAILED! => msg=boom"],
+                    ["[DEPRECATION WARNING]: ansible.builtin.apt_key has been deprecated."],
+                )
+            )
+        self.assertEqual(raised.exception.code, 1)
+
     def test_check_output_logs_stdout_context_for_synthetic_nonzero_failure(self):
         stdout_lines = [
             "PLAY [Example]",

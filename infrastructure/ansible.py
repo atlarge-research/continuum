@@ -741,7 +741,7 @@ def check_output(out):
             stripped = line.strip()
             if not stripped:
                 continue
-            if stripped.startswith("[WARNING]"):
+            if stripped.startswith(("[WARNING]", "[DEPRECATION WARNING]")):
                 in_warning = True
                 continue
             if in_warning:
