@@ -161,8 +161,11 @@ def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30, assets
     output, errors = runner.run_command(command, check=False, timeout_seconds=timeout)
     if errors:
         if not _kubeadm_image_warning(arguments, errors, assets):
+            guest_command = " ".join(arguments[:4])[:160]
+            stderr = "\n".join(errors[-20:])[-4096:]
             raise ValueError(
-                f"VM {guest.vm_id}: verified Kubernetes command failed: {arguments[0]}"
+                f"VM {guest.vm_id}: verified Kubernetes command failed: {guest_command}"
+                f"\nstderr:\n{stderr}"
             )
         check_kubeadm_aliases(output, assets.kubeadm_aliases)
     return output

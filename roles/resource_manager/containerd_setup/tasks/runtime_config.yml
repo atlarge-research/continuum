@@ -1,4 +1,12 @@
 ---
+- name: Configure crictl endpoints
+  ansible.builtin.copy:
+    dest: /etc/crictl.yaml
+    mode: "0644"
+    content: |
+      runtime-endpoint: unix:///run/containerd/containerd.sock
+      image-endpoint: unix:///run/containerd/containerd.sock
+
 - name: Ensure containerd config directory exists
   ansible.builtin.file:
     path: /etc/containerd

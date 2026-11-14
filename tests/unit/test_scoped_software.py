@@ -133,6 +133,37 @@ class KubeadmImageWarningTests(unittest.TestCase):
                 Path("/key"), Path("/known_hosts"), self.arguments,
             )
 
+    def test_query_failure_reports_guest_command_and_actual_stderr(self):
+        """Read-only CRI failures preserve actionable diagnostics instead of only sudo."""
+        errors = [
+            'time="2026-11-14T19:27:27+01:00" level=warning msg="runtime connect using default '
+            "endpoints: [unix:///var/run/dockershim.sock unix:///run/containerd/containerd.sock "
+            "unix:///run/crio/crio.sock unix:///var/run/cri-dockerd.sock]. As the default "
+            'settings are now deprecated, you should set the endpoint instead."',
+            "validate service connection: dial unix /var/run/dockershim.sock: no such file",
+        ]
+        with self.assertRaises(ValueError) as raised:
+            self.query(errors, arguments=("sudo", "-n", "crictl", "info"), output=["{}"])
+        diagnostic = str(raised.exception)
+        self.assertIn("VM 1: verified Kubernetes command failed: sudo -n crictl info", diagnostic)
+        self.assertIn("stderr:\n" + "\n".join(errors), diagnostic)
+
+    def test_query_failure_bounds_stderr_but_retains_final_failure_marker(self):
+        """Large stderr cannot hide the terminating timeout or nonzero process marker."""
+        for marker in (
+            "Command exited with non-zero return code 1: crictl info",
+            "Command timed out after 30.000s: crictl info",
+        ):
+            with self.subTest(marker=marker), self.assertRaises(ValueError) as raised:
+                self.query(
+                    ["omitted early diagnostic", *("x" * 1000 for _ in range(30)), marker],
+                    arguments=("sudo", "-n", "crictl", "info"),
+                )
+            diagnostic = str(raised.exception)
+            self.assertIn(marker, diagnostic)
+            self.assertNotIn("omitted early diagnostic", diagnostic)
+            self.assertLess(len(diagnostic), 4300)
+
 
 def python_proof(guest):
     """Build a trusted-caller receipt fixture without bootstrapping any guest."""
