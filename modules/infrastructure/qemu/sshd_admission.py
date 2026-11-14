@@ -48,7 +48,21 @@ def command(*args):
 def unit_properties(unit, properties):
     output = command(SYSTEMCTL, "show", "--no-pager", "--all",
                      *("--property=" + key for key in properties), unit)
-    rows = dict(line.split("=", 1) for line in output.decode().splitlines())
+    exec_lists = {"ExecCondition", "ExecStartPre", "ExecStart", "ExecStartPost", "ExecReload"}
+    rows = {}
+    for line in output.decode().splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in properties:
+            raise ValueError("unexpected systemd unit property")
+        if key in rows:
+            if key not in exec_lists:
+                raise ValueError("duplicate systemd unit property")
+            rows[key] += " " + value
+        else:
+            rows[key] = value
+    for key in ("ExecCondition", "ExecStartPost"):
+        if key in properties:
+            rows.setdefault(key, "")
     if set(rows) != set(properties):
         raise ValueError("incomplete systemd unit properties")
     return rows
@@ -124,7 +138,7 @@ def live_process(pid):
 def validate_listeners(output, pid, address, port):
     matches = False
     for line in output.splitlines():
-        fields = line.split(None, 5)
+        fields = line.strip().split(None, 5)
         if len(fields) != 6 or fields[0] != "LISTEN":
             raise ValueError("unexpected ssh listener record")
         endpoint, process = fields[3], fields[5]

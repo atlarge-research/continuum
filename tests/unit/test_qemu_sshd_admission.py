@@ -13,6 +13,123 @@ from modules.infrastructure.qemu.deployment_state import GuestAllocation, GuestB
 from modules.infrastructure.qemu.runtime import Deployment
 
 
+_FOCAL_EXEC_STATUS = (
+    " ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; "
+    "pid=0 ; code=(null) ; status=0/0 }"
+)
+# Captured from systemd 245; unset optional Exec properties are omitted even with --all.
+_FOCAL_UNIT_SHOW = "\n".join((
+    "MainPID=753",
+    "ExecStartPre={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -t" + _FOCAL_EXEC_STATUS,
+    "ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS" + _FOCAL_EXEC_STATUS,
+    "ExecReload={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -t" + _FOCAL_EXEC_STATUS,
+    "ExecReload={ path=/bin/kill ; argv[]=/bin/kill -HUP $MAINPID" + _FOCAL_EXEC_STATUS,
+    "Environment=",
+    "EnvironmentFiles=/etc/default/ssh (ignore_errors=yes)",
+    "RootDirectory=",
+    "RootImage=",
+    "TriggeredBy=",
+    "LoadState=loaded",
+    "ActiveState=active",
+    "SubState=running",
+    "FragmentPath=/lib/systemd/system/ssh.service",
+    "DropInPaths=",
+    "NeedDaemonReload=no",
+    "",
+))
+_FOCAL_LISTENERS = (
+    'LISTEN  0       128      0.0.0.0:22   0.0.0.0:*  users:(("sshd",pid=753,fd=3))  \n'
+    'LISTEN  0       128         [::]:22      [::]:*  users:(("sshd",pid=753,fd=4))  \n'
+)
+
+
+class QemuSshdGuestParserTests(unittest.TestCase):
+    """Exercise stock Focal serialization without relaxing daemon policy checks."""
+
+    def setUp(self):
+        self.namespace = {"__name__": "fixture"}
+        # Exercise the embedded guest program without connecting to a guest.
+        exec(sshd_admission._PROBE, self.namespace)  # pylint: disable=exec-used,protected-access
+
+    def service(self, output):
+        """Parse supplied systemctl output through the real guest probe."""
+        self.namespace["command"] = lambda *_args: output.encode()
+        return self.namespace["unit_properties"]("ssh.service", self.namespace["PROPERTIES"])
+
+    def test_focal_repeated_reload_and_omitted_optional_commands(self):
+        """Actual systemd 245 records preserve both ordered reload commands."""
+        service = self.service(_FOCAL_UNIT_SHOW)
+        self.assertEqual(service["ExecCondition"], "")
+        self.assertEqual(service["ExecStartPost"], "")
+        self.assertEqual(self.namespace["validate_service"](service, "inactive"), 753)
+
+    def test_focal_listener_trailing_whitespace(self):
+        """Actual ss rows with trailing blanks retain exact process ownership."""
+        self.namespace["validate_listeners"](_FOCAL_LISTENERS, 753, "192.168.100.2", 22)
+
+    def test_combined_reload_and_explicit_empty_optional_properties(self):
+        """The modern single-line command list remains an accepted stock unit."""
+        output = _FOCAL_UNIT_SHOW.replace(
+            _FOCAL_EXEC_STATUS + "\nExecReload={ path=/bin/kill",
+            _FOCAL_EXEC_STATUS + " { path=/bin/kill",
+        )
+        output += "ExecCondition=\nExecStartPost=\n"
+        output = output.replace("/lib/systemd/", "/usr/lib/systemd/")
+        output = output.replace("/bin/kill", "/usr/bin/kill")
+        self.assertEqual(self.namespace["validate_service"](self.service(output), "inactive"), 753)
+
+    def test_unit_properties_reject_missing_required_or_invalid_records(self):
+        """Only the two optional command properties may be absent."""
+        rows = _FOCAL_UNIT_SHOW.strip().splitlines()
+        required = set(self.namespace["PROPERTIES"]) - {"ExecCondition", "ExecStartPost"}
+        invalid = [
+            "\n".join(row for row in rows if not row.startswith(key + "="))
+            for key in sorted(required)
+        ]
+        invalid.extend("\n".join(rows + [row]) for row in (
+            "MainPID=753", "Environment=", "Unrequested=", "malformed", "=value",
+        ))
+        for output in invalid:
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.service(output)
+
+    def test_optional_properties_are_only_defaulted_when_requested(self):
+        """A socket-only query must retain its exact requested property set."""
+        self.namespace["command"] = lambda *_args: b"ActiveState=inactive\n"
+        self.assertEqual(
+            self.namespace["unit_properties"]("ssh.socket", ("ActiveState",)),
+            {"ActiveState": "inactive"},
+        )
+
+    def test_focal_serialization_preserves_override_and_command_rejection(self):
+        """Repeated records must not erase extra, reordered or overridden commands."""
+        rows = _FOCAL_UNIT_SHOW.strip().splitlines()
+        reloads = [row for row in rows if row.startswith("ExecReload=")]
+        invalid = [
+            "\n".join([row for row in rows if not row.startswith("ExecReload=")] + reloads[::-1]),
+        ]
+        invalid.extend("\n".join(rows + [row]) for row in (
+            reloads[0],
+            "ExecStartPre={ path=/bin/true ; argv[]=/bin/true ; }",
+            "ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D ; }",
+            "ExecCondition={ path=/bin/true ; argv[]=/bin/true ; }",
+            "ExecStartPost={ path=/bin/true ; argv[]=/bin/true ; }",
+        ))
+        invalid.append(_FOCAL_UNIT_SHOW.replace("DropInPaths=", "DropInPaths=/tmp/override"))
+        for output in invalid:
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.namespace["validate_service"](self.service(output), "inactive")
+
+    def test_focal_listeners_reject_wrong_pid_or_multiple_owners(self):
+        """Whitespace tolerance must not loosen the exact ownership expression."""
+        for output in (
+            _FOCAL_LISTENERS.replace("pid=753", "pid=754"),
+            _FOCAL_LISTENERS.replace('fd=3))', 'fd=3),("sshd",pid=754,fd=5))'),
+        ):
+            with self.subTest(output=output), self.assertRaises(ValueError):
+                self.namespace["validate_listeners"](output, 753, "192.168.100.2", 22)
+
+
 def _deployment():
     workspace = Path("/allocation")
     base = workspace / ".continuum"
