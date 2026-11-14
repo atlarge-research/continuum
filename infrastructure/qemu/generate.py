@@ -445,7 +445,7 @@ def _write_guest(config, name, ip, limits, bridge, gateway, ssh_key, using_kata,
     with open(_tmp_path(config, f"domain_{name}.xml"), "w", encoding="utf-8") as stream:
         stream.write(DOMAIN % (
             xml_name, limits.memory_kib,
-            "    <cpu mode='host-passthrough'/>" if using_kata else "",
+            "    <cpu mode='host-passthrough'/>" if using_kata else "    <cpu mode='host-model'/>",
             limits.cores, limits.period, limits.quota, pins, escape(bridge, entities),
             base_path, xml_name, read, write, read, write, base_path, xml_name,
         ))

@@ -20,6 +20,46 @@ from modules.infrastructure.qemu.placement import Placement
 class QemuGeneratorTests(unittest.TestCase):
     """Validate rendered domain resources and cloud-init identity."""
 
+    def test_generated_cpu_mode_for_workload_and_base_domains(self):
+        """Ordinary guests expose a host model; Kata retains nested CPU passthrough."""
+        cases = (
+            ("none", {}, "host-model"),
+            ("kube_kata", {"runtime": "kata-qemu"}, "host-passthrough"),
+            ("kube_kata", {"runtime": "runc"}, "host-model"),
+        )
+        for orchestrator, options, expected_mode in cases:
+            with self.subTest(orchestrator=orchestrator, options=options):
+                with tempfile.TemporaryDirectory() as directory:
+                    root = Path(directory)
+                    ssh_key = root / "id_rsa"
+                    ssh_key.with_suffix(".pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
+                    config = {
+                        "tmp_dir": str(root),
+                        "ssh_key": str(ssh_key),
+                        "domains": {"software": {"modules": [
+                            {"id": "main", "type": orchestrator, "config": options},
+                        ]}},
+                        "infrastructure": {"base_path": str(root)},
+                    }
+                    spec = VmSpec(1, 1.0, 1.0, 0.0, 0.0)
+                    guest = qemu.Guest(
+                        Placement(Resource(1, "cloud", "cloud", 0, spec, freeze({})), "local", ()),
+                        "cloud1_operator", "192.0.2.2",
+                    )
+                    machine = Machine("local", True)
+                    machine.base_names = ["base0_operator"]
+                    machine.base_ips = ["192.0.2.3"]
+                    generate.start(
+                        config, [machine], guests=(guest,),
+                        bridge_gateway=("virbr0", "192.0.2.1"),
+                    )
+                    for name in (guest.name, "base0_operator"):
+                        with self.subTest(domain=name):
+                            domain = ElementTree.parse(root / f"domain_{name}.xml")
+                            cpus = domain.findall("cpu")
+                            self.assertEqual(len(cpus), 1)
+                            self.assertEqual(cpus[0].attrib, {"mode": expected_mode})
+
     def test_host_keys_pin_distinct_addresses_and_private_sources_are_ephemeral(self):
         """A base and workload get separate pins before either can start."""
         with tempfile.TemporaryDirectory() as directory:

@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import selectors
+import shutil
 import subprocess
 import tempfile
 import time
@@ -18,10 +19,12 @@ from input.configuration.image_requirements import (
     ImageDeclaration,
     _is_registry_authority,
     external_tls_authority,
+    local_oci_archive_path,
     validate_image_declarations,
 )
 
 from . import oci_image_identity as oci
+from .local_oci_source import freeze_archive
 
 
 REGCTL_SHA256 = "8e0e62a497fcdb8048d18aa927a139613176ba0531f412bc541044e28f9856bd"
@@ -150,6 +153,7 @@ class RegctlTransport:
     def __init__(self, binary: Path):
         self._source_binary = Path(binary)
         self._directory = None
+        self._local_archives = {}
 
     def __enter__(self):
         if self._directory is not None:
@@ -178,6 +182,26 @@ class RegctlTransport:
     def __exit__(self, _exc_type, _exc_value, _traceback):
         self._directory.cleanup()
         self._directory = None
+        self._local_archives.clear()
+
+    def _local_source(self, source):
+        path = local_oci_archive_path(source)
+        if path is None:
+            return None
+        if self._directory is None:
+            raise RuntimeError("Regctl transport is not open")
+        if path not in self._local_archives:
+            destination = Path(self._directory.name) / f"archive-{len(self._local_archives)}"
+            try:
+                self._local_archives[path] = freeze_archive(Path(path), destination)
+            except BaseException:
+                # A failed admission must never leave a reusable partial snapshot.
+                shutil.rmtree(destination, ignore_errors=True)
+                raise
+        layout, verified = self._local_archives[path]
+        if source.partition("@")[2] != verified["manifest_digest"]:
+            raise ValueError("Local OCI archive runnable leaf differs from its source pin")
+        return layout
 
     def _run(self, arguments, timeout=_READ_TIMEOUT, limit=_MAX_METADATA):
         if self._directory is None:
@@ -189,7 +213,10 @@ class RegctlTransport:
         )
 
     def source_manifest(self, source):
-        """Read raw manifest bytes from the TLS-verified source."""
+        """Read raw manifest bytes from a verified external or frozen local source."""
+        layout = self._local_source(source)
+        if layout is not None:
+            return (layout / "blobs" / "sha256" / source.partition("@sha256:")[2]).read_bytes()
         return self._run([
             "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "manifest", "get", "--format", "raw-body", source,
@@ -197,6 +224,14 @@ class RegctlTransport:
 
     def source_config(self, source, digest):
         """Read an exact source config blob by digest."""
+        layout = self._local_source(source)
+        if layout is not None:
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+                raise ValueError("Invalid local OCI config digest")
+            blob = layout / "blobs" / "sha256" / digest[7:]
+            if blob.stat().st_size > _MAX_METADATA:
+                raise ValueError("Local OCI config exceeds the metadata limit")
+            return blob.read_bytes()
         return self._run([
             "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "blob", "get", "--format", "raw-body", source.partition("@")[0], digest,
@@ -204,6 +239,14 @@ class RegctlTransport:
 
     def copy(self, source, registry, alias):
         """Copy a pinned leaf and repair missing blobs without an insecure source fallback."""
+        layout = self._local_source(source)
+        if layout is not None:
+            self._run([
+                "--host", f"reg={registry.loopback},tls=disabled",
+                "image", "copy", "--force-recursive",
+                f"ocidir://{layout}@{source.partition('@')[2]}", f"{registry.loopback}/{alias}",
+            ], timeout=_COPY_TIMEOUT, limit=65536)
+            return
         self._run([
             "--host", f"reg={external_tls_authority(source)},tls=enabled",
             "--host", f"reg={registry.loopback},tls=disabled",

@@ -25,6 +25,8 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from infrastructure import oci_image_archive
+
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "application/image_classification/src/build_image.py"
@@ -1490,7 +1492,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.recipe.verify_oci_archive(archive)
         oci_archive(archive)
-        with mock.patch.object(self.recipe, "_MAX_UNCOMPRESSED", 32):
+        with mock.patch.object(oci_image_archive, "_MAX_UNCOMPRESSED", 32):
             with self.assertRaisesRegex(ValueError, "budget"):
                 self.recipe.verify_oci_archive(archive)
 

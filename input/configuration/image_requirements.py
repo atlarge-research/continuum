@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from ipaddress import AddressValueError, IPv4Address
+from pathlib import PurePosixPath
 from typing import Callable, Iterable, Mapping
 
 from . import config_access, module_registry
@@ -206,10 +207,28 @@ def _require_external_authority(authority: str) -> None:
             raise ValueError("Pinned image source cannot use a loopback or unspecified authority")
 
 
+def local_oci_archive_path(value: str) -> str | None:
+    """Return the canonical absolute archive spelling for a pinned local source."""
+    if not isinstance(value, str) or not value.startswith("oci-archive:"):
+        return None
+    path, separator, digest = value[len("oci-archive:"):].partition("@")
+    parsed = PurePosixPath(path)
+    canonical = (path.startswith("/") and not path.startswith("//")
+                 and str(parsed) == path and ".." not in parsed.parts)
+    if (not separator or not is_valid_sha256_digest(digest)
+        or not canonical or any(ord(c) < 32 for c in path)):
+        raise ValueError("Expected a canonical absolute OCI archive path and SHA-256 leaf pin")
+    return path
+
+
 def _validate_image_name(value: str, *, local: bool) -> str | None:
     """Check the supported repository/tag grammar and return the digest, if present."""
     if not isinstance(value, str) or not value:
         raise ValueError("Expected a nonempty image reference")
+    if local_oci_archive_path(value) is not None:
+        if local:
+            raise ValueError("Local OCI archives are source references only")
+        return value.partition("@")[2]
     reference, digest_separator, digest = value.partition("@")
     if digest_separator and (local or not is_valid_sha256_digest(digest)):
         raise ValueError(f"Invalid image digest reference: {value!r}")
@@ -237,6 +256,8 @@ def _validate_image_name(value: str, *, local: bool) -> str | None:
 
 def external_tls_authority(source_ref: str) -> str:
     """Return the TLS registry authority for a validated immutable source reference."""
+    if local_oci_archive_path(source_ref) is not None:
+        raise ValueError("Local OCI archives have no external TLS authority")
     if _validate_image_name(source_ref, local=False) is None:
         raise ValueError("External TLS image source requires a pinned digest")
     first, separator, _ = source_ref.partition("/")
@@ -262,6 +283,8 @@ class ImageDeclaration:
         ):
             raise ValueError("Invalid image declaration owner or role")
         source_digest = _validate_image_name(self.source_ref, local=False)
+        if local_oci_archive_path(self.source_ref) is not None and self.platform != "linux/amd64":
+            raise ValueError("Local OCI archives require linux/amd64")
         _validate_image_name(self.local_name, local=True)
         if self.local_name.endswith(":latest"):
             object.__setattr__(self, "local_name", self.local_name.rsplit(":", 1)[0])
