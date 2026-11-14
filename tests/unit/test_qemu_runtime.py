@@ -63,6 +63,24 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_fresh_static_4g_plan_is_explicit_and_retained_shaping_is_rejected(self):
+        experiment = _experiment(Path("/private/link-allocation"))
+        experiment = replace(experiment, infrastructure=replace(
+            experiment.infrastructure, network=Network(True, "4g", freeze({})),
+        ))
+        launch = runtime.plan(
+            experiment, (HostCapacity("local", tuple(range(8))),),
+            repo_root=Path(__file__).resolve().parents[2], username="operator",
+            base_recipes={},
+        )
+        self.assertEqual(len(launch.links), 2)
+        retained = replace(experiment, run=replace(
+            experiment.run, required_prior_phase="infrastructure",
+        ))
+        with self.assertRaisesRegex(ValueError, "retained.*network"):
+            with runtime.admit_retained(retained, (), repo_root="/tmp", reserved_ips=()):
+                self.fail("shaped retained admission must fail before host inspection")
+
     def test_cri_profile_fingerprint_uses_existing_base_contract_without_activation(self):
         """Existing QEMU source admission accepts scalar identity without reading profile bytes."""
         from modules.software.kubernetes.runtime import base_recipe
@@ -630,6 +648,41 @@ class QemuRuntimeTests(unittest.TestCase):
         admit.assert_not_called()
 
     """Check pure planning and the boundary around host effects."""
+
+    def test_network_execution_is_guarded_before_phase_and_failure_rolls_back(self):
+        """Network setup receives verified bindings and cannot fail into software execution."""
+        for fails in (False, True):
+            with self.subTest(fails=fails):
+                launch = _phase_launch()
+                launch.config["qemu_netperf"] = True
+                domains = _bound_fixture(launch)
+                evidence = Path("/allocation/.continuum/network_validation.json")
+                with (
+                    patch.object(runtime, "inspect", return_value=frozenset()),
+                    patch.object(runtime, "account_guard"),
+                    patch.object(runtime, "_create_workspace"),
+                    patch.object(runtime.qemu, "start"),
+                    patch.object(runtime.qemu, "bind_new_domains", return_value=(domains, ())),
+                    patch.object(runtime, "_verify_guest_ssh") as verify,
+                    patch.object(runtime, "apply_directed_links", return_value=evidence,
+                                 side_effect=RuntimeError("network failed") if fails else None)
+                    as apply,
+                    patch.object(runtime.qemu, "destroy_bound_domains") as destroy,
+                    patch.object(runtime.qemu, "scrub_unattached_seeds"),
+                ):
+                    def execute():
+                        with runtime.deploy(launch, base_installer=Mock(),
+                                            **_deployment_options(launch)) as deployment:
+                            self.assertFalse(fails)
+                            self.assertEqual(deployment.network_validation_path, evidence)
+                    if fails:
+                        with self.assertRaisesRegex(RuntimeError, "network failed"):
+                            execute()
+                    else:
+                        execute()
+                    verify.assert_called_once_with(launch)
+                    self.assertEqual(apply.call_args.args[1].bindings[0].uuid, domains[0].uuid)
+                    destroy.assert_called_once_with(launch.config, launch.owner, domains)
 
     def test_deploy_keeps_guard_across_phase_and_exact_failure_teardown(self):
         """Use the original verified identities when the phase body fails."""

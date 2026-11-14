@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 from ipaddress import IPv4Address, IPv4Interface
 import json
@@ -19,10 +19,12 @@ import time
 from types import MappingProxyType
 
 from infrastructure import ansible, orchestration_schema
+from infrastructure.directed_links import DirectedLink, EndpointPair, plan_static_links
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
 from input.configuration.resolved_lock import load_lock, prepare_lock
 from input.configuration.validation_utils import is_int
+from modules.infrastructure.qemu.directed_links import apply as apply_directed_links
 from modules.infrastructure.qemu.deployment_state import (
     GuestAllocation, GuestBinding, OwnerWorkspace, load_resume_state, state_file_path,
 )
@@ -41,6 +43,7 @@ class LaunchPlan:
     config: dict
     owner: Machine
     guests: tuple[qemu.Guest, ...]
+    links: tuple[DirectedLink, ...] = ()
 
     @property
     def addresses(self) -> frozenset[str]:
@@ -58,6 +61,7 @@ class Deployment:
     domains: tuple[qemu.BoundDomain, ...]
     ssh_key: Path
     known_hosts: Path
+    network_validation_path: Path | None = None
 
 
 def _validate_local_scope(experiment):
@@ -68,12 +72,11 @@ def _validate_local_scope(experiment):
         or options["cpu_pin"]
     ):
         raise ValueError("QEMU pilot requires a local unpinned QEMU provider")
-    if (
-        options["netperf"]
-        or experiment.infrastructure.network.emulation
-        or experiment.infrastructure.network.wireless_preset.endswith("_mahimahi")
-    ):
-        raise ValueError("QEMU pilot does not support network emulation or netperf")
+    network = experiment.infrastructure.network
+    if network.wireless_preset.endswith("_mahimahi"):
+        raise ValueError("QEMU canonical runtime does not support Mahimahi replay")
+    if network.emulation and network.wireless_preset not in {"4g", "5g"}:
+        raise ValueError("QEMU canonical runtime requires a static 4g or 5g link preset")
 
 
 def _validate_scope(experiment, base_recipes):
@@ -215,10 +218,12 @@ def _common_recipe():
     return qemu.BaseRecipe((_COMMON_BASE,), cache_identity())
 
 
-def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
+def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
+         endpoint_pairs: tuple[EndpointPair, ...] = ()) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
     recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
-    launch = _plan_guests(experiment, capacities, repo_root, username)
+    launch = _plan_guests(experiment, capacities, repo_root, username,
+                          endpoint_pairs=endpoint_pairs)
     common = _common_recipe()
     slots = {}
     for name in launch.owner.base_names:
@@ -228,7 +233,7 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> L
     return launch
 
 
-def _plan_guests(experiment, capacities, repo_root, username):
+def _plan_guests(experiment, capacities, repo_root, username, *, endpoint_pairs=()):
     if tuple(host.owner_id for host in capacities) != ("local",):
         raise ValueError("QEMU pilot requires exactly one admitted local host")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
@@ -257,6 +262,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
         "mode": "cloud",
         # The generic infrastructure base has no module-owned software or images.
         "prefetch_image_requirements": [],
+        "qemu_netperf": options["netperf"],
         "domains": {
             "run": {
                 "targets": transport_targets,
@@ -280,16 +286,25 @@ def _plan_guests(experiment, capacities, repo_root, username):
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)
     guests = qemu.set_placement_ip_names(config, (owner,), rows)
-    return LaunchPlan(config, owner, guests)
+    allocations = tuple(GuestAllocation(
+        guest.placement.resource.vm_id, guest.placement.owner_id, guest.name, guest.ip,
+    ) for guest in guests)
+    links = plan_static_links(experiment.infrastructure.network,
+                              experiment.infrastructure.resources, allocations,
+                              endpoint_pairs=endpoint_pairs)
+    if options["netperf"] and not links:
+        raise ValueError("QEMU netperf requires at least one planned directed guest link")
+    return LaunchPlan(config, owner, guests, links)
 
 
-def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
+def prepare(experiment, *, repo_root, base_recipes=None,
+            endpoint_pairs: tuple[EndpointPair, ...] = ()) -> LaunchPlan:
     """Check the pilot scope, then probe the local allocation read-only."""
     validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
     launch = plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
-                  base_recipes=base_recipes)
+                  base_recipes=base_recipes, endpoint_pairs=endpoint_pairs)
     launch.config["physical_python_proofs"] = ansible.admit_physical_python(
         launch.config, (launch.owner,),
     )
@@ -566,6 +581,8 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
     SSH checks, under the guard; callers must raise body and cleanup failures.
     """
     _validate_local_scope(experiment)
+    if experiment.infrastructure.network.emulation or experiment.provider.config["netperf"]:
+        raise ValueError("QEMU retained admission does not support network shaping or netperf")
     if experiment.run.required_prior_phase not in ("infrastructure", "software"):
         raise ValueError("QEMU retained admission requires a retained resume leg")
     account = pwd.getpwuid(os.geteuid())
@@ -674,6 +691,9 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
             observed, problems = qemu.bind_new_domains(config, owner, baseline)
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
+            if config["qemu_netperf"] or any(link.profile is not None for link in launch.links):
+                evidence = apply_directed_links(launch, deployment)
+                deployment = replace(deployment, network_validation_path=evidence)
             yield deployment
             if not delete_on_exit:
                 observed, problems = qemu.bind_new_domains(config, owner, baseline)
