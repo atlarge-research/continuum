@@ -285,8 +285,8 @@ class ScopedSoftwareTests(unittest.TestCase):
                 {"id": f"{index + 1:064x}", "metadata": pod["metadata"], "state": "SANDBOX_READY"}
                 for index, pod in enumerate(self.pods()) if pod["spec"]["nodeName"] == hostname
             ]}
-        elif "ctr" in args:
-            result = {"Image": pause}
+        elif "inspectp" in args:
+            result = {"status": {"id": args[-1]}, "info": {"image": self.images["pause"][0]}}
         else:
             raise AssertionError(f"unexpected guest command: {args}")
         return [json.dumps(result)], []
@@ -367,7 +367,7 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.assertEqual(
             kube[1]["all"]["vars"]["rm_k8s_control_plane_image_repository"], self.authority
         )
-        self.assertIn("ctr", self.runner.run_command.call_args.args[0])
+        self.assertIn("inspecti", self.runner.run_command.call_args.args[0])
         self.assertIn("-F", self.runner.run_command.call_args.args[0])
 
     def test_bad_later_action_is_rejected_before_first_ansible_call(self):
@@ -428,13 +428,63 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.execute()
         self.assertEqual(self.runner.run_scoped_playbook.call_count, 3)
 
+    def test_native_cri_sandbox_inspection_verifies_tagged_and_immutable_pause_images(self):
+        """CRI inspection follows the actual pause reference to its verified image identity."""
+        for actual_ref in self.images["pause"][:2]:
+            def inspected(argv, actual_ref=actual_ref, **kwargs):
+                if "ctr" in argv:
+                    return [], ["DEPRECATION: containerd registry mirrors/configs"]
+                if "inspectp" in argv:
+                    return [json.dumps({"status": {"id": argv[-1]},
+                                        "info": {"image": actual_ref}})], []
+                return self.command(argv, **kwargs)
+
+            self.runner.run_scoped_playbook.reset_mock()
+            self.runner.run_command.side_effect = inspected
+            with self.subTest(actual_ref=actual_ref):
+                with patch("modules.software.kubernetes.runtime.time.sleep"):
+                    self.execute()
+                self.assertEqual(self.runner.run_scoped_playbook.call_count, 3)
+
+    def test_cri_sandbox_identity_and_resolved_pause_image_are_both_required(self):
+        """A correct pause tag cannot hide a different sandbox, manifest or image config."""
+        for fault in ("sandbox", "reference", "manifest", "config"):
+            inspected = []
+
+            def rejected(argv, fault=fault, inspected=inspected, **kwargs):
+                output, errors = self.command(argv, **kwargs)
+                if "inspectp" in argv:
+                    inspected.append(argv[-1])
+                    payload = json.loads(output[0])
+                    if fault == "sandbox":
+                        payload["status"]["id"] = "f" * 64
+                    if fault == "reference":
+                        payload["info"]["image"] = "registry.k8s.io/pause:3.9"
+                    return [json.dumps(payload)], errors
+                if inspected and "inspecti" in argv:
+                    payload = json.loads(output[0])
+                    if fault == "manifest":
+                        payload["status"]["repoDigests"] = []
+                    if fault == "config":
+                        payload["status"]["id"] = "sha256:" + "f" * 64
+                    return [json.dumps(payload)], errors
+                return output, errors
+
+            self.runner.run_scoped_playbook.reset_mock()
+            self.runner.run_command.side_effect = rejected
+            with self.subTest(fault=fault), patch("modules.software.kubernetes.runtime.time.sleep"):
+                with self.assertRaisesRegex(ValueError, "sandbox|CRI image"):
+                    self.execute()
+                self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
+
     def test_wrong_live_pod_image_or_pause_sandbox_prevents_endpoint_dispatch(self):
         for bad_sandbox in (True, False):
             self.runner.run_scoped_playbook.reset_mock()
 
             def rejected(argv, **kwargs):
-                if bad_sandbox and "ctr" in argv:
-                    return ['{"Image":"registry.k8s.io/pause:3.9"}'], []
+                if bad_sandbox and "inspectp" in argv:
+                    return [json.dumps({"status": {"id": argv[-1]},
+                                        "info": {"image": "registry.k8s.io/pause:3.9"}})], []
                 if not bad_sandbox and "kubectl" in argv and "pods" in argv:
                     pods = self.pods()
                     pods[0]["status"]["containerStatuses"][0]["imageID"] = "unexpected"
@@ -806,6 +856,18 @@ class KubernetesRuntimeAssetTests(unittest.TestCase):
         check_cri_image({"status": {"id": config, "repoDigests": [reference]}}, reference, config)
         with self.assertRaisesRegex(ValueError, "CRI image"):
             check_cri_image({"status": {"id": config, "repoDigests": []}}, reference, config)
-        check_pause_container({"Image": reference}, reference)
-        with self.assertRaisesRegex(ValueError, "sandbox"):
-            check_pause_container({"Image": "registry.k8s.io/pause:3.9"}, reference)
+        sandbox_id = "a" * 64
+        alias = "127.0.0.1:5000/pause:3.9"
+        for actual in (reference, alias):
+            self.assertEqual(check_pause_container(
+                {"status": {"id": sandbox_id}, "info": {"image": actual}},
+                sandbox_id, reference, alias,
+            ), actual)
+        for payload in (
+            {"status": {"id": "b" * 64}, "info": {"image": alias}},
+            {"status": {"id": sandbox_id}, "info": {"image": "registry.k8s.io/pause:3.9"}},
+            {"status": {"id": sandbox_id}, "info": {}},
+            None,
+        ):
+            with self.subTest(payload=payload), self.assertRaisesRegex(ValueError, "sandbox"):
+                check_pause_container(payload, sandbox_id, reference, alias)

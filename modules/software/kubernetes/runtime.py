@@ -225,6 +225,7 @@ def _check_guest_images(query, targets, assets, *, pull=False):
 
 def _check_installed_pods(query, controller, names, targets, assets, *, attempts=5):
     controller_name = controller.name.replace("_", "")
+    pause = assets.image("pause")
     for attempt in range(attempts):
         try:
             pods = _json(query, controller, (
@@ -236,9 +237,15 @@ def _check_installed_pods(query, controller, names, targets, assets, *, attempts
                 expected = sandboxes[guest.name.replace("_", "")]
                 for sandbox in ready_sandbox_ids(listing, expected):
                     actual = _json(query, guest, (
-                        "sudo", "-n", "ctr", "-n", "k8s.io", "containers", "info", sandbox,
+                        "sudo", "-n", "crictl", "inspectp", "-o", "json", sandbox,
                     ))
-                    check_pause_container(actual, assets.image("pause").immutable_ref)
+                    reference = check_pause_container(
+                        actual, sandbox, pause.immutable_ref, pause.alias,
+                    )
+                    image = _json(query, guest, (
+                        "sudo", "-n", "crictl", "inspecti", "-o", "json", reference,
+                    ))
+                    check_cri_image(image, pause.immutable_ref, pause.config_digest)
             return
         except ValueError:
             if attempt + 1 == attempts:
@@ -301,9 +308,6 @@ def verify_retained(context, prior_evidence):
         elif arguments[:3] == ("sudo", "-n", "crictl"):
             arguments = (*arguments[:3], f"--runtime-endpoint={endpoint}",
                          f"--image-endpoint={endpoint}", *arguments[3:])
-        elif arguments[:3] == ("sudo", "-n", "ctr"):
-            arguments = (*arguments[:3], "--address=/run/containerd/containerd.sock",
-                         *arguments[3:])
         return retained_query(context, guest, arguments, timeout=min(timeout, remaining))
 
     if "cri_profile" in context.selection.config:

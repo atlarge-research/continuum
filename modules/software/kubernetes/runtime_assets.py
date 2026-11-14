@@ -269,10 +269,15 @@ def check_cri_image(payload, reference, config_digest):
     raise ValueError(f"CRI image differs from the verified identity for {reference}")
 
 
-def check_pause_container(payload, reference):
-    """Check the actual containerd sandbox container independently of Kubernetes Pod status."""
-    if not isinstance(payload, dict) or payload.get("Image") != reference:
-        raise ValueError("runtime sandbox does not use the pinned pause image")
+def check_pause_container(payload, sandbox_id, reference, alias):
+    """Bind CRI sandbox metadata to its selected ID and an admitted pause reference."""
+    try:
+        actual = payload["info"]["image"]
+        if payload["status"]["id"] == sandbox_id and actual in (reference, alias):
+            return actual
+    except (KeyError, TypeError):
+        pass
+    raise ValueError("runtime sandbox does not use the selected ID and pinned pause image")
 
 
 def _check_container_status(pod, section, expected, assets, *, flannel=False):

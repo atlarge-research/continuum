@@ -255,11 +255,12 @@ class PilotExecutionTests(unittest.TestCase):
             elif "crictl" in args and "info" in args:
                 value = json.dumps({"config": {"sandboxImage": images["pause"][1], "registry": {
                     "mirrors": {"127.0.0.1:5000": {"endpoint": ["http://127.0.0.1:5000"]}}}}})
+            elif "inspectp" in args:
+                value = json.dumps({"status": {"id": args[-1]},
+                                    "info": {"image": images["pause"][0]}})
             elif "crictl" in args:
                 value = json.dumps({"items": [{"id": f"{index+1:064x}", "metadata": p["metadata"], "state": "SANDBOX_READY"}
                     for index, p in enumerate(pods()) if p["spec"]["nodeName"] == guest.name.replace("_", "")]})
-            elif "ctr" in args:
-                value = json.dumps({"Image": images["pause"][1]})
             else:
                 value = json.dumps({"items": pods()})
             path = context.evidence_root / f"query-{len(list(context.evidence_root.iterdir()))}.json"
