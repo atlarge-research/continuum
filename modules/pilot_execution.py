@@ -300,8 +300,7 @@ def _validate_pilot(experiment, prepared, admission):
         or experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
         or experiment.provider.descriptor.name != "qemu"
-        or options["cpu_pin"] or options["external_physical_machines"] or options["netperf"]
-        or experiment.infrastructure.network.emulation
+        or options["cpu_pin"] or options["external_physical_machines"]
         or ("benchmark" in experiment.run.targets and not options["delete_on_exit"])
         or Path(options["base_path"]) != admission.base_path
     ):
@@ -465,11 +464,36 @@ def _base_installer(launch, invocation_dir, bundle, progress):
     return install
 
 
+def _snapshot_fresh_network(experiment, admission, deployment, directory):
+    """Preserve the provider's exact owned link evidence before runtime teardown."""
+    required = experiment.provider.config["netperf"] or experiment.infrastructure.network.emulation
+    source = deployment.network_validation_path
+    if source is None:
+        if required:
+            raise ValueError("fresh network validation evidence is required")
+        return
+    expected = admission.base_path / ".continuum/network_validation.json"
+    if not required or Path(source) != expected:
+        raise ValueError("fresh network evidence differs from the admitted runtime path")
+    raw = _private_bytes(expected)
+    payload = json.loads(raw)
+    if (not isinstance(payload, dict) or payload.get("schema_version") != 1
+        or payload.get("status") != "complete"):
+        raise ValueError("fresh network validation did not complete")
+    write_private_receipt(directory / "network_validation.json", raw, "network validation snapshot")
+
+
+def _fresh_network_artifacts(experiment):
+    required = experiment.provider.config["netperf"] or experiment.infrastructure.network.emulation
+    return (("infrastructure.network_validation", "network_validation.json"),) if required else ()
+
+
 def _run_phases(
     experiment, prepared, admission, launch, deployment, directory, run_id, transport,
     batch, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack, progress,
     python_installations, *, snapshot=False,
 ):
+    _snapshot_fresh_network(experiment, admission, deployment, directory)
     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
     state = record_infrastructure(
         *state_args, str(run_id), deployment.bindings, datetime.now(timezone.utc)
@@ -647,6 +671,7 @@ def run_pilot(
         str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
         progress.phase, progress.benchmark, cleanup, progress.primary,
         tuple(progress.cleanup_failures), tuple(progress.uncertain_resources),
+        retained_artifacts=_fresh_network_artifacts(experiment),
     )
     failure = progress.primary if progress.primary is not None else record.teardown_failure
     try:
@@ -806,6 +831,12 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
             "deployment_teardown": {"requested": delete, "status": result.deployment_teardown},
             "deployment_state": state,
         }
+        if _fresh_network_artifacts(experiment):
+            raw = _private_bytes(directory / "network_validation.json")
+            receipt["network_validation"] = {
+                "path": "network_validation.json", "size": len(raw),
+                "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+            }
         write_private_receipt(directory / "phase_leg.json", canonical_json(receipt) + b"\n",
                               "phase leg")
     except BaseException as exc:

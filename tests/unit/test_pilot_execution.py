@@ -557,13 +557,15 @@ class PilotExecutionTests(unittest.TestCase):
                     events, _root, _state, _directory = case.continuation
                     self.assertEqual(events.count("destroy"), 1)
 
-    def fresh_case(self, *, software=False, delete=True):
+    def fresh_case(self, *, software=False, delete=True, network=False):
         """Resolve actual positional YAML without a benchmark or legacy configuration."""
         from input.configuration.resolve_experiment import resolve_experiment
         repo = Path(__file__).resolve().parents[2]
         environment = yaml.safe_load((repo / 'configs/profiles/environment/local-qemu.yaml')
                                      .read_bytes())
-        environment['provider']['config'].update(base_path=str(self.base), delete_on_exit=delete)
+        environment['provider']['config'].update(
+            base_path=str(self.base), delete_on_exit=delete, netperf=network,
+        )
         environment_path = self.root / 'environment.yaml'
         environment_path.write_text(yaml.safe_dump(environment))
         profile = self.root / 'software.yaml'
@@ -577,7 +579,8 @@ class PilotExecutionTests(unittest.TestCase):
             'infrastructure': {'clusters': [{'id': tier + '-1', 'tier': tier,
                 'resources': {'vms': {'count': 1, 'spec': {'cores': 2, 'memory_gb': 2,
                                                          'cpu_quota': 1.0}}}}
-                for tier in ('cloud', 'edge', 'endpoint')]}}))
+                for tier in ('cloud', 'edge', 'endpoint')],
+                'network': {'emulation': network, 'wireless_preset': '4g', 'overrides': {}}}}))
         self.experiment = resolve_experiment(source)
         self.launch = qemu_runtime.plan(self.experiment, (HostCapacity('local', tuple(range(8))),),
                                        repo_root=repo, username='runner', base_recipes=self.recipes())
@@ -662,6 +665,80 @@ class PilotExecutionTests(unittest.TestCase):
                          (self.base / '.continuum/state.json').read_bytes())
         self.runtime_load.assert_not_called()
         self.effects['prepare_lock'].assert_called_once_with(self.selected_prepared.experiment)
+
+    def test_fresh_network_evidence_survives_runtime_removal_and_result_move(self):
+        source = self.fresh_case(network=True)
+        self.network_capture_data = b'{"schema_version":1,"status":"complete","probes":[]}\n'
+        result = self.invoke(installed_runtime=True, source=source)
+        receipt = json.loads((result.directory / 'phase_leg.json').read_bytes())
+        artifact = receipt['network_validation']
+        self.assertEqual(artifact['sha256'],
+                         'sha256:' + hashlib.sha256(self.network_capture_data).hexdigest())
+        self.assertEqual(artifact['size'], len(self.network_capture_data))
+        self.deployment.network_validation_path.unlink()
+        moved = self.root / 'moved-network-result'
+        shutil.copytree(result.directory, moved)
+        self.assertEqual((moved / artifact['path']).read_bytes(), self.network_capture_data)
+
+    def test_fresh_missing_network_capture_reaches_owned_rollback(self):
+        source = self.fresh_case(network=True)
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
+            self.invoke(installed_runtime=True, source=source)
+        self.assertIn('network', str(raised.exception.completion.primary_failure))
+        self.assertIn('rollback', self.events)
+        self.assertNotIn('software', self.events)
+
+    def test_benchmark_completion_requires_copied_network_artifact(self):
+        self.experiment = replace(self.experiment, provider=replace(
+            self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
+        ))
+        self.network_capture_data = b'{"schema_version":1,"status":"complete","probes":[]}\n'
+        self.invoke(installed_runtime=True)
+        self.assertEqual(self.record.retained_artifacts,
+                         (('infrastructure.network_validation', 'network_validation.json'),))
+        self.assertEqual((self.record.directory / 'network_validation.json').read_bytes(),
+                         self.network_capture_data)
+
+    def test_required_network_copy_cannot_disappear_after_successful_capture(self):
+        source = self.fresh_case(network=True)
+        self.network_capture_data = b'{"schema_version":1,"status":"complete"}\n'
+        self.remove_network_snapshot = True
+        with self.assertRaises(pilot_execution.PhaseLegFailure):
+            self.invoke(installed_runtime=True, source=source)
+
+    def test_benchmark_keeps_required_role_when_copied_network_file_disappears(self):
+        self.experiment = replace(self.experiment, provider=replace(
+            self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
+        ))
+        self.network_capture_data = b'{"schema_version":1,"status":"complete"}\n'
+        self.remove_network_snapshot = True
+        self.invoke(installed_runtime=True)
+        self.assertEqual(self.record.retained_artifacts,
+                         (('infrastructure.network_validation', 'network_validation.json'),))
+        self.assertFalse((self.record.directory / 'network_validation.json').exists())
+
+    def test_fresh_network_capture_rejects_other_paths_and_failed_reports(self):
+        admission = load_admission(self.path)
+        self.experiment = replace(self.experiment, provider=replace(
+            self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
+        ))
+        other = self.root / 'foreign-network.json'
+        other.write_bytes(b'{"schema_version":1,"status":"complete"}')
+        other.chmod(0o600)
+        deployment = replace(self.deployment, network_validation_path=other)
+        with self.assertRaisesRegex(ValueError, 'network'):
+            pilot_execution._snapshot_fresh_network(
+                self.experiment, admission, deployment, self.evidence,
+            )
+        expected = self.base / '.continuum/network_validation.json'
+        expected.parent.mkdir(mode=0o700)
+        expected.write_bytes(b'{"schema_version":1,"status":"failed"}')
+        expected.chmod(0o600)
+        with self.assertRaisesRegex(ValueError, 'network'):
+            pilot_execution._snapshot_fresh_network(
+                self.experiment, admission,
+                replace(deployment, network_validation_path=expected), self.evidence,
+            )
 
     def test_fresh_phase_error_reaches_rollback_and_preserves_exact_primary(self):
         source = self.fresh_case(software=True, delete=False)
@@ -1446,6 +1523,11 @@ class PilotExecutionTests(unittest.TestCase):
                 raise RuntimeError("launch")
             self.events.append("deploy")
             try:
+                if hasattr(self, 'network_capture_data'):
+                    capture = self.base / '.continuum/network_validation.json'
+                    capture.parent.mkdir(mode=0o700, exist_ok=True)
+                    write_private_receipt(capture, self.network_capture_data, 'network fixture')
+                    self.deployment = replace(self.deployment, network_validation_path=capture)
                 yield self.deployment
             except BaseException as error:
                 self.rollback_primary = error
@@ -1454,6 +1536,9 @@ class PilotExecutionTests(unittest.TestCase):
                     raise RuntimeError('rollback') from error
                 raise
             self.events.append("teardown")
+            if getattr(self, 'remove_network_snapshot', False):
+                for snapshot in self.evidence.glob('*/network_validation.json'):
+                    snapshot.unlink()
             if fail in {"teardown", "both", "cleanup"}:
                 raise RuntimeError("teardown")
 
