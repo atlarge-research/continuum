@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from application.image_classification.src import knative_protocol as http_protocol
+from input.configuration.resolved_lock import load_lock
 from modules.benchmarks.execution import owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
 from modules.benchmarks.image_classification import resources
@@ -28,6 +29,8 @@ POLICY = "equal-weight component means; equal-weight run means; population std d
 METRICS = {"service_ms": "service", "queue_ms": "queue_wait",
            "rtt_ms": "source_stamp_reply", "one_way_ms": "one_way",
            "preparation_ms": "preparation", "payload_bytes": "payload"}
+HTTP_METRICS = {'http_round_trip_ms', 'service_ms', 'endpoint_achieved_hz_mean',
+                'controller_group_achieved_hz'}
 
 
 def _unique(pairs):
@@ -448,16 +451,113 @@ def producer_binding(root, references, observed_images):
             "producers": inputs}
 
 
+def _http_case_settings(directory, result, case):
+    """Replay exact configured study inputs; native effective policy remains a held gate."""
+    path = _contained(directory, result['artifacts']['experiment.lock']['path'])
+    if 'sha256:' + digest(path.read_bytes()) != result['lock_sha256']:
+        raise ValueError('HTTP case lock SHA-256 differs')
+    experiment, plan = load_lock(path)
+    run, provider = experiment.run, experiment.provider
+    if (run.targets != ('infrastructure', 'software', 'benchmark')
+        or run.prepare_for_resume or run.required_prior_phase is not None):
+        raise ValueError('HTTP case requires a fresh complete deleted QEMU deployment')
+    if (provider.descriptor.name != 'qemu'
+        or provider.config.get('guest_release') != '22.04'
+        or provider.config.get('netperf') is not True
+        or provider.config.get('delete_on_exit') is not True):
+        raise ValueError('HTTP case requires a fresh complete deleted QEMU deployment')
+    network = experiment.infrastructure.network
+    if (not network.emulation or network.wireless_preset != '4g'
+        or network.overrides or network.endpoint_pairs):
+        raise ValueError('HTTP case selected network differs')
+    scope = http_contract.planned_scope(experiment, plan)
+    target = case['target']
+    expected = {scope.controller_id: (target['controller_vcpus'],
+                                     target['controller_memory_gib'], 1)}
+    if len(scope.worker_ids) != 1 or len(scope.endpoint_ids) != target['publishers']:
+        raise ValueError('HTTP case selected topology differs')
+    expected.update({vm_id: (target['worker_vcpus'], target['worker_memory_gib'], 1)
+                     for vm_id in scope.worker_ids})
+    expected.update({vm_id: (target['endpoint_vcpus'], target['endpoint_memory_gib'],
+                             target['endpoint_vm_cpu_quota']) for vm_id in scope.endpoint_ids})
+    actual = {vm.vm_id: (vm.spec.cores, vm.spec.memory_gb, vm.spec.cpu_quota)
+              for vm in experiment.infrastructure.resources}
+    if actual != expected:
+        raise ValueError('HTTP case selected VM budget differs')
+    options = experiment.benchmark.config
+    required = {'count': 150, 'frequency_hz': 5, 'threads': 1, 'min_scale': 1, 'max_scale': 5,
+                'application_worker_cpu': target['function_cpu'],
+                'application_worker_memory': target['function_memory_gib'],
+                'application_endpoint_cpu': target['publisher_cpu'],
+                'application_endpoint_memory': target['publisher_memory_gib']}
+    if any(options.get(key) != value for key, value in required.items()):
+        raise ValueError('HTTP case selected request, scaling or allocation settings differ')
+    numeric = {key: value for key, value in options.items() if key != 'image_pins'}
+    if any(type(result['resolved_inputs'].get(key)) not in (int, float)
+           or result['resolved_inputs'][key] != value for key, value in numeric.items()):
+        raise ValueError('HTTP result settings differ from the replayed study lock')
+    phase, = (row for row in plan.phases if row.phase == 'benchmark')
+    declarations = {image.role: image for image in phase.images}
+    for role, ids in (('function', set(scope.worker_ids)), ('publisher', set(scope.endpoint_ids))):
+        for field in ('observed_images', 'placements'):
+            if {row['vm_id'] for row in result[field] if row['role'] == role} != ids:
+                raise ValueError('HTTP result workload VM roles differ from its lock')
+        declaration = declarations[role]
+        for image in (row for row in result['observed_images'] if row['role'] == role):
+            if (image['source_ref'] != declaration.source_ref
+                or image['manifest_digest'] != declaration.source_manifest_digest
+                or image['config_digest'] != declaration.expected_config_digest
+                or image['vm_id'] not in declaration.target_vm_ids):
+                raise ValueError('HTTP workload image differs from its replayed lock declaration')
+
+
+def _http_observations(metadata, metrics, inputs):
+    """Trim raw local intervals per endpoint; never pool endpoint and controller windows."""
+    if set(metrics) - HTTP_METRICS:
+        raise ValueError('Unknown HTTP metric family')
+    publishers = metadata['publishers']
+    series, windows, values = {}, {}, {}
+    for vm_id, measured in publishers.items():
+        series[vm_id] = {}
+        for metric, field in (('http_round_trip_ms', 'round_trip_ns'),
+                              ('service_ms', 'service_duration_ns')):
+            summary = summarize(measured[field])
+            # Keep full precision until after rank trimming; these are raw nanoseconds.
+            series[vm_id][metric] = {**summary, 'mean': summary['mean'] / 1e6,
+                                    'std_ddof0': summary['std_ddof0'] / 1e6}
+        windows[vm_id] = {key: measured[key] for key in ('elapsed_ns', 'achieved_rate_hz')}
+    for metric in metrics:
+        if metric == 'endpoint_achieved_hz_mean':
+            values[metric] = statistics.mean(row['achieved_rate_hz']
+                                             for row in publishers.values())
+        elif metric == 'controller_group_achieved_hz':
+            values[metric] = sum(row['matched'] for row in publishers.values()) * 1e9 / (
+                metadata['controller_elapsed_ns'])
+        else:
+            values[metric] = statistics.mean(row[metric]['mean'] for row in series.values())
+    windows['controller_group'] = {'elapsed_ns': metadata['controller_elapsed_ns'],
+        'semantics': 'before first start through last observed completion; includes RPCs'}
+    return {'metrics': values, 'unavailable': {}, 'series': series, 'input_identity': inputs,
+            'recorder_windows': windows, 'limitations': [
+                'Sequential controller-issued starts; endpoint and controller windows differ.',
+                'One fresh deployment; between-run uncertainty unavailable.',
+                'Numerical completeness does not qualify effective resources, links or backend.']}
+
+
 def _run(root, selection, protocol, metrics, case):
-    if case.get('backend') == 'knative':
-        raise ValueError(
-            'Knative HTTP Figure 7 analysis is pending; MQTT results cannot qualify it')
+    if case.get('backend') == 'knative' and set(metrics) - HTTP_METRICS:
+        raise ValueError('Unknown HTTP metric family')
     # Every independent field must agree with source and native observation counts.
     # pylint: disable=too-many-boolean-expressions
     directory = _contained(root, selection["directory"])
     if digest((directory / "result.json").read_bytes()) != selection["result_sha256"]:
         raise ValueError("Selected result SHA-256 differs")
-    result, metadata, rows = read_measurements(directory)
+    http = case.get('backend') == 'knative'
+    rows = ()
+    if http:
+        result, metadata = read_knative_measurements(directory)
+    else:
+        result, metadata, rows = read_measurements(directory)
     if result["run_id"] != selection["run_id"]:
         raise ValueError("Selected run identity differs")
     evidence = pinned_json(root, selection["evidence"])
@@ -469,6 +569,12 @@ def _run(root, selection, protocol, metrics, case):
     for key in ("resolved_inputs", "placements", "observed_images"):
         if result[key] != protocol[key]:
             raise ValueError(f"Selected protocol differs: {key}")
+    if http:
+        if protocol['selected_protocol'] != case['selected_protocol']:
+            raise ValueError('Selected HTTP study protocol differs')
+        _http_case_settings(directory, result, case)
+        inputs = producer_binding(root, selection['producers'], result['observed_images'])
+        return _http_observations(metadata, metrics, inputs)
     expected = metadata["expected_component_counts"]
     if expected != protocol["expected_component_counts"]:
         raise ValueError("Count protocol differs")
@@ -535,6 +641,8 @@ def analyze(selection, root, *, case_catalog=None):
     for identity, case in known.items():
         record = {"case": identity, "figure": case["figure"], "status": "missing",
                   "reasons": ["case_not_selected"], "metrics": {}}
+        family = 'http' if case.get('backend') == 'knative' else 'mqtt'
+        record['measurement_family'] = family
         report["cases"].append(record)
         if identity not in selection["cases"]:
             continue
@@ -550,6 +658,8 @@ def analyze(selection, root, *, case_catalog=None):
                 or protocol["decisions"] != case["required_decisions"]):
                 raise ValueError("Case/source/explicit override policy differs")
             repetitions = chosen["repetitions"]
+            if case.get('backend') == 'knative' and repetitions != 1:
+                raise ValueError('HTTP study selects one fresh deployment per cell')
             if case.get("published_runs", repetitions) != repetitions:
                 raise ValueError("Published repetition count differs")
             runs = chosen["runs"]
@@ -559,8 +669,9 @@ def analyze(selection, root, *, case_catalog=None):
                 raise ValueError("Duplicate run identity across cases")
             seen.update(ids)
             metrics = chosen["metrics"]
-            if (not metrics or len(set(metrics)) != len(metrics)
-                or set(metrics) - (set(METRICS) | {"load_percent"})):
+            allowed = HTTP_METRICS if case.get('backend') == 'knative' else (
+                set(METRICS) | {'load_percent'})
+            if (not metrics or len(set(metrics)) != len(metrics) or set(metrics) - allowed):
                 raise ValueError("Unknown, missing or duplicate selected metrics")
             values = [(run["run_id"], _run(root, run, protocol, metrics, case)) for run in runs]
             record["selected_runs"] = [{key: run[key] for key in
@@ -570,12 +681,13 @@ def analyze(selection, root, *, case_catalog=None):
             record["native_series"] = {run_id: value["series"] for run_id, value in values}
             record["recorder_windows"] = {run_id: value["recorder_windows"]
                                           for run_id, value in values}
+            record['limitations'] = {run_id: value['limitations'] for run_id, value in values}
             record["input_identities"] = {run_id: value["input_identity"] for run_id, value in values}
             identities = {json.dumps(value["input_identity"], sort_keys=True, separators=(",", ":"))
                           for _run_id, value in values}
             for _run_id, value in values:
                 key = json.dumps(value["input_identity"], sort_keys=True, separators=(",", ":"))
-                cohorts[key] = value["input_identity"]
+                cohorts.setdefault(family, {})[key] = value["input_identity"]
             if len(identities) != 1:
                 raise ValueError("incompatible_workload_input_cohort: repetitions differ")
             record["input_identity"] = values[0][1]["input_identity"]
@@ -588,6 +700,10 @@ def analyze(selection, root, *, case_catalog=None):
                 metric: aggregate_runs([(run_id, value["metrics"][metric])
                                         for run_id, value in values], repetitions)
                 for metric in metrics if metric not in record["unavailable_metrics"]}
+            if case.get('backend') == 'knative':
+                record['between_run_variance'] = case['selected_protocol']['between_run_variance']
+                for value in record['metrics'].values():
+                    value['std_ddof0'] = None
             record["observations_complete"] = not record["unavailable_metrics"]
             if record["unavailable_metrics"]:
                 record["reasons"].append("selected_metrics_incomplete")
@@ -600,19 +716,25 @@ def analyze(selection, root, *, case_catalog=None):
                 record["status"] = "complete"
         except (ValueError, KeyError, TypeError, OSError) as exc:
             record["reasons"].append(str(exc))
-    incompatible = len(cohorts) > 1 or any(
-        "incompatible_workload_input_cohort" in reason
-        for record in report["cases"] for reason in record["reasons"]
-    )
-    if incompatible:
-        # Resolve every selected comparison before the report can leave the reader.
-        for record in report["cases"]:
-            if record["case"] in selection["cases"]:
-                record.update(status="incomplete", metrics={}, observations_complete=False)
-                record["reasons"].append("incompatible_workload_input_cohort")
-        report["input_cohort"] = {"status": "incompatible", "identities": list(cohorts.values())}
-    else:
-        report["input_cohort"] = next(iter(cohorts.values()), None)
+    report['input_cohorts'] = {}
+    for family in {row['measurement_family'] for row in report['cases']
+                   if row['case'] in selection['cases']}:
+        group = cohorts.get(family, {})
+        records = [row for row in report['cases'] if row['measurement_family'] == family
+                   and row['case'] in selection['cases']]
+        incompatible = len(group) > 1 or any(
+            'incompatible_workload_input_cohort' in reason
+            for row in records for reason in row['reasons'])
+        if incompatible:
+            for record in records:
+                record.update(status='incomplete', metrics={}, observations_complete=False)
+                record['reasons'].append('incompatible_workload_input_cohort')
+            cohort = {'status': 'incompatible', 'identities': list(group.values())}
+        else:
+            cohort = next(iter(group.values()), None)
+        report['input_cohorts'][family] = cohort
+    report['input_cohort'] = (next(iter(report['input_cohorts'].values()))
+                              if len(report['input_cohorts']) == 1 else None)
     return report
 
 

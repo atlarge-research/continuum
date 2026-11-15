@@ -11,9 +11,15 @@ import tempfile
 import unittest
 from unittest import mock
 
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import _intent, prepare_lock
+
 from modules.benchmarks import result_bundle
 from modules.benchmarks.image_classification import measurements
 from tests.unit.test_benchmark_result_bundle import _result
+from tests.unit.test_knative_classification_contract import prepared_case
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -573,7 +579,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
     def test_knative_catalog_never_sends_http_results_into_mqtt_reader(self):
         case = next(case for case in self.analysis.catalog()['cases'] if case['figure'] == 7)
         with mock.patch.object(self.analysis, 'read_measurements') as mqtt:
-            with self.assertRaisesRegex(ValueError, 'Knative HTTP.*pending'):
+            with self.assertRaisesRegex(ValueError, 'HTTP metric family'):
                 self.analysis._run(Path('/nonexistent'), {}, {}, ['rtt_ms'], case)
         mqtt.assert_not_called()
 
@@ -824,3 +830,174 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertEqual(len(json.loads(output.read_bytes())["cases"]), 80)
             with self.assertRaises(FileExistsError):
                 self.analysis.main([str(selection), str(output)])
+
+    def test_http_case_replays_exact_closed_scientific_settings(self):
+        """A valid lock can still describe a development case with the wrong VM budget."""
+        case = next(row for row in self.analysis.catalog()['cases']
+                    if row['case'] == 'r01-f07-knative-ep1-cpu2')
+        settings = json.loads(prepared_case().serialized)['payload']['settings']
+        experiment, environment, software = _intent(settings)
+        for document, kind in ((experiment, 'Experiment'), (environment, 'Environment'),
+                               (software, 'Software')):
+            document.update(schema_version=1, kind='Continuum' + kind)
+        experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+        experiment['infrastructure']['clusters'] = [
+            {'id': name, 'tier': tier, 'resources': {'vms': {'count': 1, 'spec': {
+                'cores': cpu, 'memory_gb': memory, 'cpu_quota': quota}}}}
+            for name, tier, cpu, memory, quota in (
+                ('controller', 'cloud', 2, 4, 1), ('worker', 'cloud', 2, 2, 1),
+                ('publisher', 'endpoint', 1, 1, .5))]
+        experiment['infrastructure']['network']['emulation'] = True
+        environment['provider']['config'].update(netperf=True, delete_on_exit=True)
+        experiment['benchmark']['config']['max_scale'] = 5
+        observed_pins = copy.deepcopy(experiment['benchmark']['config']['image_pins'])
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name, value in (('experiment', experiment), ('environment', environment),
+                                ('software', software)):
+                (root / (name + '.yaml')).write_text(yaml.safe_dump(value))
+            def check(*, reporting=False):
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                (root / 'experiment_lock.json').write_bytes(prepared.serialized)
+                result = {'resolved_inputs': dict(prepared.experiment.benchmark.config),
+                    'observed_images': [{'role': role, 'vm_id': vm_id,
+                        'source_ref': observed_pins[role]['source_ref'],
+                        'manifest_digest': observed_pins[role]['source_ref'].split('@')[1],
+                        'config_digest': observed_pins[role]['config_digest']}
+                        for role, vm_id in (('function', 3), ('publisher', 2))],
+                    'placements': [{'role': 'function', 'vm_id': 3},
+                                   {'role': 'publisher', 'vm_id': 2}],
+                    'lock_sha256': 'sha256:' + hashlib.sha256(
+                    prepared.serialized).hexdigest(), 'artifacts': {'experiment.lock': {
+                        'path': 'experiment_lock.json'}}}
+                self.analysis._http_case_settings(root, result, case)
+                if reporting:
+                    result['run_id'] = 'run-http'
+                    result['resolved_inputs'] = json.loads(prepared.serialized)[
+                        'payload']['settings']['benchmark']['config']
+                    raw = json.dumps(result).encode()
+                    (root / 'result.json').write_bytes(raw)
+                    protocol = {key: result[key] for key in (
+                        'resolved_inputs', 'placements', 'observed_images')}
+                    protocol['selected_protocol'] = case['selected_protocol']
+                    evidence = {key: result[key] for key in ('run_id', 'lock_sha256')}
+                    evidence.update(result_sha256=self.analysis.digest(raw), protocol=protocol)
+                    evidence_raw = json.dumps(evidence).encode()
+                    (root / 'evidence.json').write_bytes(evidence_raw)
+                    selected = {'directory': root.name, 'result_sha256': self.analysis.digest(raw),
+                        'run_id': result['run_id'], 'producers': {}, 'evidence': {
+                            'path': root.name + '/evidence.json',
+                            'sha256': self.analysis.digest(evidence_raw)}}
+                    measured = {'publishers': {'2': {'round_trip_ns': [2_000_000] * 150,
+                        'service_duration_ns': [1_000_000] * 150, 'matched': 150,
+                        'elapsed_ns': 30_000_000_000, 'achieved_rate_hz': 5}},
+                        'controller_elapsed_ns': 31_000_000_000}
+                    with mock.patch.object(self.analysis, 'read_knative_measurements',
+                                           return_value=(result, measured)) as native, \
+                         mock.patch.object(self.analysis, 'producer_binding', return_value={}), \
+                         mock.patch.object(self.analysis, 'read_measurements') as mqtt:
+                        observed = self.analysis._run(root.parent, selected, protocol,
+                                                      ['http_round_trip_ms'], case)
+                    native.assert_called_once()
+                    mqtt.assert_not_called()
+                    self.assertEqual(observed['metrics']['http_round_trip_ms'], 2)
+            check(reporting=True)
+            spec = experiment['infrastructure']['clusters'][1]['resources']['vms']['spec']
+            for field, wrong in (('cores', 4), ('memory_gb', 4), ('cpu_quota', .5)):
+                original = spec[field]
+                spec[field] = wrong
+                (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'budget'):
+                    check()
+                spec[field] = original
+            config = experiment['benchmark']['config']
+            for key, wrong in (('count', 149), ('frequency_hz', 4), ('threads', 2),
+                               ('max_scale', 1), ('application_worker_cpu', 2)):
+                original = config[key]
+                config[key] = wrong
+                (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                with self.subTest(option=key), self.assertRaisesRegex(ValueError, 'settings'):
+                    check()
+                config[key] = original
+            (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            for key, wrong in (('netperf', False), ('delete_on_exit', False)):
+                environment['provider']['config'][key] = wrong
+                (root / 'environment.yaml').write_text(yaml.safe_dump(environment))
+                with self.subTest(provider=key), self.assertRaisesRegex(ValueError, 'fresh'):
+                    check()
+                environment['provider']['config'][key] = True
+            (root / 'environment.yaml').write_text(yaml.safe_dump(environment))
+            pin = config['image_pins']['function']
+            for field, wrong in (('source_ref', 'docker.io/example/function@sha256:' + 'e' * 64),
+                                 ('config_digest', 'sha256:' + 'f' * 64)):
+                original = pin[field]
+                pin[field] = wrong
+                (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                with self.subTest(pin=field), self.assertRaisesRegex(ValueError, 'image'):
+                    check()
+                pin[field] = original
+            experiment['infrastructure']['network']['emulation'] = False
+            (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            with self.assertRaisesRegex(ValueError, 'network'):
+                check()
+
+    def test_http_intervals_trim_before_conversion_and_keep_rate_windows_separate(self):
+        """Known unequal endpoint samples expose pooling, rounding and rate mistakes."""
+        measured = {'publishers': {
+            '2': {'round_trip_ns': [i * 1000000 + 7 for i in range(20)],
+                  'service_duration_ns': [i * 100000 + 3 for i in range(20)],
+                  'elapsed_ns': 10_000_000_000, 'achieved_rate_hz': 2, 'matched': 20},
+            '3': {'round_trip_ns': [i * 2000000 + 9 for i in range(20)],
+                  'service_duration_ns': [i * 200000 + 5 for i in range(20)],
+                  'elapsed_ns': 20_000_000_000, 'achieved_rate_hz': 1, 'matched': 20}},
+            'controller_elapsed_ns': 40_000_000_000}
+        result = self.analysis._http_observations(measured, self.analysis.HTTP_METRICS, {})
+        self.assertAlmostEqual(result['metrics']['http_round_trip_ms'], 13.500008)
+        self.assertAlmostEqual(result['metrics']['service_ms'], 1.350004)
+        self.assertEqual(result['metrics']['endpoint_achieved_hz_mean'], 1.5)
+        self.assertEqual(result['metrics']['controller_group_achieved_hz'], 1)
+        self.assertEqual(result['series']['2']['service_ms']['retained_count'], 17)
+        self.assertEqual(result['recorder_windows']['3']['elapsed_ns'], 20_000_000_000)
+        with self.assertRaisesRegex(ValueError, 'metric family'):
+            self.analysis._http_observations(measured, ['rtt_ms'], {})
+
+    def test_http_report_keeps_family_cohorts_and_single_deployment_limits(self):
+        """The reporting seam cannot promote numerical HTTP data to whole-case evidence."""
+        catalog = self.analysis.catalog()
+        cases = [next(row for row in catalog['cases'] if row['case'] == identity)
+                 for identity in ('r01-f05-cloud-ep1', 'r01-f07-knative-ep1-cpu2')]
+        selection = {'schema_version': 1, 'cases': {}}
+        for index, case in enumerate(cases):
+            protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
+                        'decisions': case['required_decisions']}
+            selection['cases'][case['case']] = {'protocol': protocol, 'protocol_sha256':
+                self.analysis.digest(json.dumps(protocol, sort_keys=True,
+                                                separators=(',', ':')).encode()),
+                'repetitions': 1, 'metrics': ['service_ms'], 'runs': [{
+                    'run_id': f'run-{index}', 'directory': 'bundle', 'result_sha256': 'a' * 64,
+                    'evidence': {'path': 'proof', 'sha256': 'b' * 64}}]}
+        def observed(_root, _run, _protocol, _metrics, case):
+            family = case.get('backend', 'mqtt')
+            return {'metrics': {'service_ms': 1}, 'unavailable': {}, 'series': {},
+                    'recorder_windows': {}, 'limitations': ['point observations only'],
+                    'input_identity': {'family': family}}
+        with mock.patch.object(self.analysis, '_run', side_effect=observed):
+            report = self.analysis.analyze(selection, Path('/unused'),
+                                          case_catalog={**catalog, 'cases': cases})
+        self.assertEqual(set(report['input_cohorts']), {'http', 'mqtt'})
+        self.assertIsNone(report['input_cohort'])
+        http = report['cases'][1]
+        self.assertTrue(http['observations_complete'])
+        self.assertEqual(http['status'], 'incomplete')
+        self.assertIn('whole_case_backend_and_effective_policy_qualification_held', http['reasons'])
+        self.assertIsNone(http['metrics']['service_ms']['std_ddof0'])
+        self.assertIn('unavailable', http['between_run_variance'])
+        self.assertEqual(report['cases'][0]['metrics']['service_ms']['std_ddof0'], 0)
+        for field, wrong in (('repetitions', 2), ('metrics', ['rtt_ms'])):
+            chosen = copy.deepcopy(selection)
+            chosen['cases'][cases[1]['case']][field] = wrong
+            with mock.patch.object(self.analysis, '_run', side_effect=observed) as read:
+                invalid = self.analysis.analyze(chosen, Path('/unused'),
+                                               case_catalog={**catalog, 'cases': cases})
+            self.assertEqual(read.call_count, 1)  # Only the MQTT comparison reaches its reader.
+            self.assertFalse(invalid['cases'][1]['metrics'])
