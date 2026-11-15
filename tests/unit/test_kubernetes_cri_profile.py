@@ -580,7 +580,8 @@ class CRIProfileTests(unittest.TestCase):
                     (runtime, "retained_kubernetes_assets", lambda *_args: assets),
                     (runtime, "retained_query", query),
                     (runtime, "_readiness", lambda *_args, **_kw: None),
-                    (runtime, "_check_guest_images", lambda *_args: None),
+                    (runtime, "_check_guest_images",
+                     lambda *_args, modern=False: self.assertFalse(modern)),
                     (runtime, "_check_installed_pods", lambda *_args, **_kw: None),
                 ):
                     stack.enter_context(patch.object(module, name, value))

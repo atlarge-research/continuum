@@ -725,6 +725,27 @@ class RetainedQueryTests(unittest.TestCase):
         self.assertEqual((self.context.evidence_root / "query-0.stdout").read_bytes(), b"prefix\n")
         self.assertEqual((self.context.evidence_root / "query-0.stderr").read_bytes(), b"diagnostic\n")
 
+    def test_finite_pull_budget_captures_actual_success(self):
+        """A slow native image pull may use 120 seconds without losing its actual status."""
+        self.assertEqual(self.query("print('pulled')", timeout=120), ["pulled"])
+        self.assertEqual(self.receipt()["returncode"], 0)
+
+    def test_finite_pull_budget_preserves_actual_failure(self):
+        """The extended budget preserves native failure streams before raising."""
+        with self.assertRaisesRegex(ValueError, "query failed"):
+            self.query("import sys; print('pull failed',file=sys.stderr); sys.exit(23)", timeout=120)
+        self.assertEqual(self.receipt()["returncode"], 23)
+        self.assertEqual((self.context.evidence_root / "query-0.stderr").read_bytes(), b"pull failed\n")
+
+    def test_invalid_pull_budgets_fail_before_transport(self):
+        """The larger selected pull budget remains finite and strictly bounded."""
+        for budget in (0, -1, 121):
+            with self.subTest(budget=budget), \
+                    patch("modules.software.phase_execution.subprocess.Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    retained_query(self.context, self.guest, ("fixed",), timeout=budget)
+                popen.assert_not_called()
+
     def test_cap_keeps_bounded_raw_prefix_and_owned_child_status(self):
         with self.assertRaisesRegex(ValueError, "output exceeded"):
             self.query("import os; os.write(1,b'x'*(3*1024*1024))")

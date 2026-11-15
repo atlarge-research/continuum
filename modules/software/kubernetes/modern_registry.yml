@@ -1,0 +1,9 @@
+---
+- name: Configure the explicit modern Kubernetes registry
+  hosts: cloudcontroller:clouds
+  become: true
+  tasks:
+    - name: Render and restart the installed modern containerd runtime
+      ansible.builtin.include_role:
+        name: modern_containerd
+        tasks_from: runtime_config.yml

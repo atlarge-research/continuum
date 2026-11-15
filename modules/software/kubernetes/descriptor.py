@@ -11,6 +11,7 @@ from modules.software.kubernetes.runtime_assets import (
     FLANNEL_MANIFEST_SHA256,
     FLANNEL_PINS,
     KUBE_IMAGE_SLOTS,
+    image_slots,
 )
 from modules.software.kubernetes.cri_profile import resolve_option
 from resource_manager import orchestrator_options
@@ -20,7 +21,7 @@ from resource_manager.owned_plan import PlaybookAction
 # Slot, stock repository path, kubeadm alias tag override, controller-only.
 def _resolve_options(options, path, key):
     settings = (
-        orchestrator_options.kubernetes_common_options(orchestrator_options.KUBE_VERSIONS_CURRENT)
+        orchestrator_options.kubernetes_common_options(("v1.27.0", "v1.35.0"))
         + orchestrator_options.kube_deployment_options()
     )
     allowed = {setting[0] for setting in settings} | {
@@ -33,6 +34,8 @@ def _resolve_options(options, path, key):
         if not isinstance(value, value_type) or not validate(value):
             validation_utils.fail(path, f"{key}.{name}", f"invalid Kubernetes option {value!r}")
         resolved[name] = value
+    if resolved["kube_version"] == "v1.35.0" and "image_pins" not in options:
+        validation_utils.fail(path, f"{key}.image_pins", "modern Kubernetes requires explicit pins")
     if "image_pins" in options:
         pins = resolve_image_pins(
             options["image_pins"], path, f"{key}.image_pins",
@@ -81,7 +84,9 @@ def _plan_actions(selection, _resources):
         return cluster
     return (
         PlaybookAction(
-            "playbooks/resource_manager/k8s_registry.yml", selection.assigned_vm_ids,
+            ("modules/software/kubernetes/modern_registry.yml"
+             if selection.config["kube_version"] == "v1.35.0"
+             else "playbooks/resource_manager/k8s_registry.yml"), selection.assigned_vm_ids,
             {"flannel_manifest_sha256": selection.config["flannel_manifest_sha256"]},
         ),
         *cluster,
@@ -103,7 +108,7 @@ def _plan_images(selection, owner, resources, _actions):
             controllers if controller_only else nodes, "linux/amd64",
             pins[role]["config_digest"],
         )
-        for role, _repository, tag, controller_only in KUBE_IMAGE_SLOTS
+        for role, _repository, tag, controller_only in image_slots(version)
     ) + tuple(
         ImageDeclaration(
             owner, role, f"{tag.rsplit(':', 1)[0]}@{leaf}", role,

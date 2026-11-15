@@ -1,0 +1,28 @@
+---
+- name: Ensure Docker package keyring directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: '0755'
+
+- name: Install Docker apt signing key
+  ansible.builtin.apt_key:
+    url: https://download.docker.com/linux/ubuntu/gpg
+    keyring: /etc/apt/keyrings/docker.gpg
+
+- name: Configure signed Jammy Docker apt repository
+  ansible.builtin.apt_repository:
+    repo: >-
+      deb [signed-by=/etc/apt/keyrings/docker.gpg]
+      https://download.docker.com/linux/ubuntu jammy stable
+    state: present
+    filename: docker
+
+- name: Install the selected modern containerd package
+  ansible.builtin.apt:
+    name: containerd.io=2.3.6-1~ubuntu.22.04~jammy
+    state: present
+    update_cache: true
+
+- name: Configure the modern containerd runtime
+  ansible.builtin.import_tasks: runtime_config.yml

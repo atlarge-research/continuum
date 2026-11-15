@@ -34,10 +34,10 @@ from modules.runtime_dispatch import (
 
 
 def retained_query(context, guest, arguments, *, timeout=30):
-    """Capture one module-owned read query with finite raw streams and exact SSH scope."""
+    """Capture one module-owned query with finite raw streams and exact SSH scope."""
     if not any(guest == binding for _resource, binding in context.targets):
         raise ValueError("retained query is outside the exact software assignment")
-    if not 0 < timeout <= 30 or not arguments or any(
+    if not 0 < timeout <= 120 or not arguments or any(
         not isinstance(arg, str) or "\0" in arg for arg in arguments
     ):
         raise ValueError("invalid retained query budget or argv")

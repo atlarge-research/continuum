@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import re
+import tomllib  # pylint: disable=import-error  # Maintained launcher Python is 3.12.
 
 import yaml
 
@@ -34,6 +35,22 @@ KUBE_IMAGE_SLOTS = (
     ("coredns", "coredns/coredns", "v1.10.1", False),
     ("pause", "pause", "3.9", False),
 )
+MODERN_KUBE_IMAGE_SLOTS = tuple(
+    (role, repository, {"etcd": "3.6.6-0", "coredns": "v1.13.1", "pause": "3.10.1"}.get(role),
+     control)
+    for role, repository, _tag, control in KUBE_IMAGE_SLOTS
+)
+
+
+def image_slots(version):
+    """Select one finite stock cohort without changing legacy module defaults."""
+    if version == "v1.27.0":
+        return KUBE_IMAGE_SLOTS
+    if version == "v1.35.0":
+        return MODERN_KUBE_IMAGE_SLOTS
+    raise ValueError("unsupported stock Kubernetes cohort")
+
+
 FLANNEL_CONTAINERS = {
     "containers": {"kube-flannel": "flannel"},
     "initContainers": {"install-cni": "flannel", "install-cni-plugin": "flannel-cni-plugin"},
@@ -145,7 +162,7 @@ def _expected_images(module, targets, declarations):
             f"{role}:{tag or module.config['kube_version']}", controllers if control else nodes,
             pins[role]["source_ref"], pins[role]["config_digest"],
         )
-        for role, _source, tag, control in KUBE_IMAGE_SLOTS
+        for role, _source, tag, control in image_slots(module.config["kube_version"])
     }
     expected.update({
         role: (role, nodes, f"{tag.rsplit(':', 1)[0]}@{leaf}", config)
@@ -255,6 +272,67 @@ def check_containerd_config(payload, authority, pause):
     except (KeyError, TypeError, AttributeError):
         pass
     raise ValueError("effective containerd config lacks the exact loopback mirror and pinned pause")
+
+
+def check_modern_containerd_info(payload, *, network_ready):
+    """Check live containerd 2.3 CRI runtime fields, separately from image configuration."""
+    try:
+        rows = payload["status"]["conditions"]
+        conditions = {row["type"]: row["status"] for row in rows}
+        containerd = payload["config"]["containerd"]
+        runtime = containerd["runtimes"]["runc"]
+        if all((
+            len(conditions) == len(rows), conditions.get("RuntimeReady") is True,
+            not network_ready or conditions.get("NetworkReady") is True,
+            containerd["defaultRuntimeName"] == "runc",
+            runtime["runtimeType"] == "io.containerd.runc.v2",
+            runtime["options"]["SystemdCgroup"] is True,
+        )):
+            return
+    except (KeyError, TypeError, AttributeError):
+        pass
+    raise ValueError("modern containerd CRI runtime configuration or readiness differs")
+
+
+def check_modern_cri_version(output):
+    """Require the version returned by the actual selected CRI server."""
+    try:
+        fields = dict(line.split(":", 1) for line in output)
+        fields = {key.strip(): value.strip() for key, value in fields.items()}
+        if len(output) == 4 and fields == {
+            "Version": "0.1.0", "RuntimeName": "containerd",
+            "RuntimeVersion": "v2.3.6", "RuntimeApiVersion": "v1",
+        }:
+            return
+    except (ValueError, TypeError, AttributeError):
+        pass
+    raise ValueError("modern CRI server version differs from the selected containerd cohort")
+
+
+def check_modern_containerd_files(source, dump, hosts, authority, pause):
+    """Check configured intent and binary-normalized config; live CRI proof remains separate."""
+    try:
+        for raw in (source, dump):
+            parsed = tomllib.loads(raw)
+            images = parsed["plugins"]["io.containerd.cri.v1.images"]
+            runtime = parsed["plugins"]["io.containerd.cri.v1.runtime"]["containerd"]
+            if not all((
+                parsed["version"] == 3, not parsed.get("disabled_plugins"),
+                images["pinned_images"]["sandbox"] == pause,
+                images["registry"]["config_path"] == "/etc/containerd/continuum-certs.d",
+                runtime["default_runtime_name"] == "runc",
+                runtime["runtimes"]["runc"]["runtime_type"] == "io.containerd.runc.v2",
+                runtime["runtimes"]["runc"]["options"]["SystemdCgroup"] is True,
+            )):
+                raise ValueError("modern containerd configured intent differs")
+        endpoint = "http://" + authority
+        if tomllib.loads(hosts) != {
+            "server": endpoint,
+            "host": {endpoint: {"capabilities": ["pull", "resolve"]}},
+        }:
+            raise ValueError("modern containerd owned registry hosts differ")
+    except (KeyError, TypeError, AttributeError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError("modern containerd configuration evidence is incomplete") from exc
 
 
 def check_cri_image(payload, reference, config_digest):

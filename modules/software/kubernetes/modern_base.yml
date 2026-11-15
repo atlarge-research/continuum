@@ -1,0 +1,32 @@
+---
+- name: Prepare explicit Jammy Kubernetes 1.35 base images
+  hosts: base_cloud:base_edge
+  become: true
+  pre_tasks:
+    - name: Require the selected Jammy guest baseline
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == 'Ubuntu'
+          - ansible_distribution_version == '22.04'
+
+    - name: Read guest cgroup filesystem
+      ansible.builtin.command:
+        argv: [stat, -fc, '%T', /sys/fs/cgroup]
+      register: continuum_modern_cgroup
+      changed_when: false
+
+    - name: Require cgroup v2 before package installation
+      ansible.builtin.assert:
+        that: continuum_modern_cgroup.stdout == 'cgroup2fs'
+  roles:
+    - role: k8s_prereqs
+    - role: modern_containerd
+    - role: mosquitto
+  tasks:
+    - name: Install exact selected CRI and CNI client packages
+      ansible.builtin.apt:
+        name:
+          - cri-tools=1.35.0-1.1
+          - kubernetes-cni=1.8.0-1.1
+        state: present
+        allow_downgrade: true
