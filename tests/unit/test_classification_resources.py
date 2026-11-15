@@ -21,6 +21,17 @@ def cri_record(allocation):
 
 
 class ClassificationResourcesTests(unittest.TestCase):
+    def test_paired_docker_bounds_preserve_existing_cri_allocations(self):
+        """The new backend cannot silently constrain the accepted Kubernetes encoding."""
+        ordinary = options()
+        self.assertEqual(resources.allocations(ordinary), resources.paired_allocations(ordinary))
+        for key, value in (("application_worker_cpu", 100000),
+                           ("application_worker_memory", 0.001)):
+            changed = {**ordinary, key: value}
+            resources.allocations(changed)
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Docker"):
+                resources.paired_allocations(changed)
+
     def test_five_f6_levels_use_exact_gib_and_millicpu(self):
         for value in (0.5, 1, 2, 4, 8):
             allocation = resources.allocations(options(value, value))

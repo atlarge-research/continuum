@@ -1,0 +1,407 @@
+"""Offline admission and native lifecycle evidence for one direct endpoint pair."""
+
+from dataclasses import replace
+from contextlib import ExitStack
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import shutil
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.benchmarks.image_classification import runtime, resources
+from modules.benchmarks.image_classification import paired_runtime as paired
+from modules.benchmarks.execution import BenchmarkFailure
+from modules.benchmarks.result_bundle import load_result_bundle
+from resource_manager.owned_plan import build_plan
+from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.test_scoped_image_classification import _worker_logs, _publisher_logs
+
+
+def prepared_pair():
+    """Resolve the public three-document shape without host-specific inputs."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        environment = {
+            "schema_version": 1, "kind": "ContinuumEnvironment",
+            "provider": {"name": "qemu", "config": {
+                "base_path": "/tmp/continuum-paired-test", "cpu_pin": False,
+                "delete_on_exit": True, "external_physical_machines": [], "netperf": True,
+                "ip": {"prefix": "192.168", "middle": 190, "middle_base": 191},
+            }},
+        }
+        software = {
+            "schema_version": 1, "kind": "ContinuumSoftware",
+            "software": {"modules": [{
+                "id": "endpoints", "type": "endpoint_runtime",
+                "assign_to": {"match": {"tier": "endpoint"}}, "config": {},
+            }]},
+        }
+        experiment = {
+            "schema_version": 1, "kind": "ContinuumExperiment",
+            "use": {"environment": "environment.yaml", "software": "software.yaml"},
+            "run": {"targets": ["infrastructure", "software", "benchmark"],
+                    "registry_refresh": "missing"},
+            "infrastructure": {
+                "clusters": [
+                    {"id": name, "tier": "endpoint", "resources": {"vms": {
+                        "count": 1, "spec": {"cores": cores, "memory_gb": memory,
+                                             "cpu_quota": 1.0},
+                    }}} for name, cores, memory in (("sender", 1, 1), ("worker", 2, 4))
+                ],
+                "network": {"emulation": True, "wireless_preset": "4g", "overrides": {},
+                            "endpoint_pairs": [{
+                                "first_vm_id": 1, "second_vm_id": 2,
+                                "forward": {"delay_ms": 7.5, "jitter_ms": 0, "rate_mbps": 7.5},
+                                "reverse": {"delay_ms": 12, "jitter_ms": 1, "rate_mbps": 5},
+                            }]},
+            },
+            "benchmark": {
+                "id": "classify", "type": "image_classification",
+                "assign_to": {"match": {"cluster": "worker"}},
+                "config": {"frequency": 5, "duration": 12, "applications_per_worker": 1,
+                           "application_worker_cpu": 0.5, "application_worker_memory": 1.0,
+                           "application_endpoint_cpu": 0.5, "application_endpoint_memory": 0.5,
+                           "image_pins": pilot_pin_fixture()[1]},
+            },
+        }
+        for name, value in (("environment", environment), ("software", software),
+                            ("experiment", experiment)):
+            (root / f"{name}.yaml").write_text(yaml.safe_dump(value), encoding="utf-8")
+        return prepare_lock(resolve_experiment(root / "experiment.yaml"))
+
+
+class PairedAdmissionTests(unittest.TestCase):
+    """Exercise resolved intent and admission before any guest effects."""
+
+    def test_public_pair_plan_routes_exact_images_and_capability(self):
+        """Target each OCI role to its explicitly assigned endpoint."""
+        prepared = prepared_pair()
+        phase = prepared.plan.phases[-1]
+        self.assertEqual({image.role: image.target_vm_ids for image in phase.images},
+                         {"publisher": (1,), "subscriber": (2,)})
+        self.assertEqual(phase.actions[0].action.vm_ids, (1, 2))
+        self.assertEqual(prepared.plan.phases[1].images, ())
+        self.assertIsNone(runtime.preflight(prepared))
+
+    def test_unsupported_shape_is_rejected_by_pure_runtime_preflight(self):
+        """Missing pair, ambiguous worker and incomplete software are inadmissible."""
+        prepared = prepared_pair()
+        experiment = prepared.experiment
+        variants = (
+            replace(experiment, infrastructure=replace(
+                experiment.infrastructure,
+                network=replace(experiment.infrastructure.network, endpoint_pairs=()),
+            )),
+            replace(experiment, benchmark=replace(experiment.benchmark, assigned_vm_ids=(1, 2))),
+            replace(experiment, software=(replace(experiment.software[0], assigned_vm_ids=(1,)),)),
+        )
+        for changed in variants:
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                runtime.preflight(replace(prepared, experiment=changed))
+
+    def test_docker_subscriber_encoding_is_checked_before_effects(self):
+        """A CRI-valid large CPU request cannot reach Docker deployment."""
+        prepared = prepared_pair()
+        options = dict(prepared.experiment.benchmark.config)
+        # Valid for the existing CRI encoding, unsafe for Docker's NanoCpus arithmetic.
+        options["application_worker_cpu"] = 100000
+        resources.allocations(options)
+        with self.assertRaisesRegex(ValueError, "Docker"):
+            runtime.preflight(replace(prepared, experiment=replace(
+                prepared.experiment,
+                benchmark=replace(prepared.experiment.benchmark, config=options),
+            )))
+
+    def test_descriptor_plan_for_larger_endpoint_shape_is_rejected_before_deployment(self):
+        """A valid image declaration plan does not silently authorize another worker."""
+        prepared = prepared_pair()
+        experiment = prepared.experiment
+        extra = replace(experiment.infrastructure.resources[1], vm_id=3, index_in_cluster=1)
+        changed = replace(
+            experiment,
+            infrastructure=replace(experiment.infrastructure,
+                                   resources=(*experiment.infrastructure.resources, extra)),
+            benchmark=replace(experiment.benchmark, assigned_vm_ids=(2, 3)),
+            software=(replace(experiment.software[0], assigned_vm_ids=(1, 2, 3)),),
+        )
+        plan = build_plan(changed)
+        self.assertEqual(plan.phases[-1].images[1].target_vm_ids, (2, 3))
+        with self.assertRaisesRegex(ValueError, "exactly two endpoints"):
+            runtime.preflight(SimpleNamespace(experiment=changed, plan=plan))
+
+
+def deployment_inputs(prepared):
+    """Bind finite fake guests and staged images to the exact resolved declarations."""
+    guests = tuple(SimpleNamespace(vm_id=vm.vm_id, name=f"endpoint{vm.vm_id}",
+                                   ip=f"192.0.2.{vm.vm_id}", uuid=f"uuid-{vm.vm_id}")
+                   for vm in prepared.experiment.infrastructure.resources)
+    declaration = prepared.plan.phases[-1].images
+    authority = "127.0.0.1:15300"
+    staged = tuple(SimpleNamespace(
+        local_name=image.local_name, bindings=((image.owner, image.role),),
+        immutable_ref=(f"{authority}/{image.local_name.partition(':')[0]}"
+                       f"@{image.source_digest}"),
+        identity=SimpleNamespace(manifest_digest=image.source_digest,
+                                 config_digest=image.expected_config_digest,
+                                 platform="linux/amd64"),
+    ) for image in declaration)
+    forwards = SimpleNamespace(guests=guests, registry=SimpleNamespace(guest_authority=authority),
+                               assert_live=mock.Mock())
+    deployment = SimpleNamespace(bindings=guests, ssh_key=Path("/tmp/key"),
+                                  known_hosts=Path("/tmp/pinned-hosts"))
+    return deployment, staged, forwards
+
+
+class DockerTranscript:
+    """A native command transcript with real executor ownership/policy/collection checks."""
+    # One dispatcher intentionally represents native operations rather than a framework.
+    # pylint: disable=too-few-public-methods
+
+    def __init__(self, staged, *, failure=None, count=2):
+        self.images = {image.bindings[0][1]: image for image in staged}
+        self.records = {}
+        self.started = set()
+        self.commands = []
+        self.failure = failure
+        self.count = count
+
+    def capture(self, argv, _payload, _timeout):
+        """Respond with native Docker records while retaining exact operation ordering."""
+        # pylint: disable=too-many-return-statements
+        self_test = unittest.TestCase()
+        self_test.assertIn("StrictHostKeyChecking=yes", argv)
+        self_test.assertIn('UserKnownHostsFile="/tmp/pinned-hosts"', argv)
+        args = shlex.split(argv[-1])
+        vm = int(argv[-2].split("@")[1].rsplit(".", 1)[1])
+        self.commands.append((vm, args))
+        if args[0] == "python3":
+            return 0, b"", b""
+        operation = args[1:3]
+        role = "publisher" if vm == 1 else "subscriber"
+        if self.failure == f"{role}.{' '.join(operation)}":
+            return 1, b"", b"native failure\n"
+        image = self.images[role]
+        if args[1] == "version":
+            return 0, b'{"Server":{"Version":"20.10.24"}}', b""
+        if operation == ["image", "pull"]:
+            return 0, b"pulled\n", b""
+        if operation == ["image", "inspect"]:
+            record = {"RepoDigests": [image.immutable_ref], "Os": "linux",
+                      "Architecture": "amd64", "Id": image.identity.config_digest,
+                      "Config": {}}
+            return 0, json.dumps([record]).encode(), b""
+        if operation == ["container", "ls"]:
+            return 0, ((self.records[vm]["Id"] + "\n").encode() if vm in self.records else b""), b""
+        if operation == ["container", "create"]:
+            flags = dict(arg[2:].split("=", 1) for arg in args[3:] if arg.startswith("--")
+                         and not arg.startswith(("--env=", "--label=")))
+            record = {
+                "Id": str(vm) * 64, "Name": "/" + flags["name"],
+                "Config": {"Image": image.immutable_ref, "Tty": False,
+                           "Labels": dict(arg[8:].split("=", 1) for arg in args
+                                          if arg.startswith("--label=")),
+                           "Env": [arg[6:] for arg in args if arg.startswith("--env=")]},
+                "Image": image.identity.config_digest, "RestartCount": 0, "Mounts": [],
+                "HostConfig": {"Memory": int(flags["memory"]),
+                               "NanoCpus": int(float(flags["cpus"]) * 10**9),
+                               "CpuQuota": 0, "CpuPeriod": 0,
+                               "NetworkMode": "host", "RestartPolicy": {"Name": "no"},
+                               "Privileged": False, "Binds": None},
+                "State": {"Status": "created", "ExitCode": 0, "OOMKilled": False,
+                          "Error": "", "StartedAt": "0001-01-01T00:00:00Z"},
+            }
+            self.records[vm] = record
+            return 0, (record["Id"] + "\n").encode(), b""
+        if operation == ["container", "start"]:
+            self.started.add(vm)
+            self.records[vm]["State"].update(Status="running", StartedAt="2026-11-07T00:00:00Z")
+            return 0, b"started\n", b""
+        if operation == ["container", "inspect"]:
+            record = self.records[vm]
+            if len(self.started) == 2:
+                record["State"]["Status"] = "exited"
+                if self.failure == "exit" and vm == 1:
+                    record["State"]["ExitCode"] = 2
+                if self.failure == "oom" and vm == 2:
+                    record["State"]["OOMKilled"] = True
+                if self.failure == "restart" and vm == 2:
+                    record["RestartCount"] = 1
+                if self.failure == "policy" and vm == 2:
+                    record["HostConfig"]["Memory"] += 1
+                if self.failure == "foreign" and vm == 2:
+                    record["Config"]["Labels"]["continuum.io/run"] = "foreign"
+            return 0, json.dumps([record]).encode(), b""
+        if operation == ["container", "logs"]:
+            logs = _worker_logs() if vm == 2 else _publisher_logs()
+            if self.count == 60:
+                logs = []
+                for index in range(60):
+                    stamp = f"2026-11-07T00:00:00.{index:06d}Z"
+                    if vm == 2:
+                        logs.extend((f"{stamp} [ForkPoolWorker-1] Read image and apply ML",
+                                     f"{stamp} [ForkPoolWorker-1] Get item",
+                                     f"{stamp} [ForkPoolWorker-1] Latency (ns): 1000",
+                                     f"{stamp} [ForkPoolWorker-1] Processing (ns): 2000"))
+                    else:
+                        logs.extend((f"{stamp} Sending data (bytes): 100",
+                                     f"{stamp} Preparation and preprocessing (ns): 1000",
+                                     f"{stamp} Latency (ns): 1500"))
+                if vm == 2:
+                    logs.append(f"{stamp} Finished, processed images: 60")
+                else:
+                    logs.extend((f"{stamp} Finished, sent 60 images",
+                                 f"{stamp} All 60 images have been received back"))
+            if vm == 2 and self.failure != "readiness":
+                logs = ["2026-11-07T00:00:00Z Subscribed to topic",
+                        "2026-11-07T00:00:00Z [ForkPoolWorker-1] Preparations finished", *logs]
+            if self.failure == "counts" and vm == 2:
+                logs = [line for line in logs if "Processing (ns): 2000" not in line]
+            return 0, ("\n".join(logs) + "\n").encode(), b""
+        if operation == ["container", "rm"]:
+            del self.records[vm]
+            return 0, b"removed\n", b""
+        raise AssertionError(args)
+
+
+class PairedLifecycleTests(unittest.TestCase):
+    """Exercise lifecycle and portable results against native command responses."""
+
+    def run_case(self, failure=None, count=2):
+        """Run the actual executor with one admitted fake transport and private output."""
+        prepared = prepared_pair()
+        options = dict(prepared.experiment.benchmark.config)
+        options.update(frequency=5 if count == 60 else 2, duration=12 if count == 60 else 1)
+        experiment = replace(prepared.experiment,
+                             benchmark=replace(prepared.experiment.benchmark, config=options))
+        deployment, staged, forwards = deployment_inputs(prepared)
+        # Keep evidence until unittest cleanup, including after assertions fail.
+        temporary = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name) / ("a" * 32)
+        directory.mkdir(mode=0o700)
+        transcript = DockerTranscript(staged, failure=failure, count=count)
+        clock = iter(range(0, 10000, 100)) if failure == "readiness" else None
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(paired, "capture",
+                                                   side_effect=transcript.capture))
+            stack.enter_context(mock.patch.object(paired.time, "sleep"))
+            if clock:
+                stack.enter_context(mock.patch.object(paired.time, "monotonic", side_effect=clock))
+            try:
+                evidence = runtime.run_benchmark(experiment, prepared.plan, deployment, None,
+                                                 staged, forwards, directory)
+            except BenchmarkFailure as exc:
+                evidence = exc.evidence
+        return directory, evidence, transcript, prepared
+
+    def test_native_pair_readiness_counts_resources_and_cleanup(self):
+        """Successful Docker evidence is complete and ordered after subscriber readiness."""
+        directory, evidence, transcript, _prepared = self.run_case()
+        self.assertEqual(evidence.status, "succeeded", evidence.detail)
+        self.assertEqual(evidence.cleanup, "succeeded")
+        self.assertEqual(evidence.counts["subscriber.processed"], 2)
+        self.assertEqual(evidence.counts["publisher.1.received"], 2)
+        self.assertEqual({(row["role"], row["vm_id"]) for row in evidence.placements},
+                         {("subscriber", 2), ("publisher", 1)})
+        self.assertEqual(transcript.records, {})
+        starts = [(vm, args) for vm, args in transcript.commands
+                  if args[1:3] == ["container", "start"]]
+        self.assertEqual([vm for vm, _ in starts], [2, 1])
+        publisher_start = transcript.commands.index(starts[1])
+        self.assertTrue(any(vm == 2 and args[1:3] == ["container", "logs"]
+                            for vm, args in transcript.commands[:publisher_start]))
+        self.assertFalse(any("kubectl" in args or "crictl" in args
+                             for _, args in transcript.commands))
+        self.assertEqual(set(evidence.artifacts), set(paired.expected_roles(1)))
+        metadata = json.loads((directory / evidence.artifacts["measurement.json"]).read_bytes())
+        self.assertEqual(metadata["components"]["subscriber"]["native_format"], "docker")
+
+    def test_native_failures_preserve_evidence_and_attempt_both_cleanup(self):
+        """Independent workload and collection failures still reach both cleanups."""
+        for failure in ("subscriber.image pull", "publisher.container create",
+                        "publisher.container start", "readiness", "exit", "oom", "restart",
+                        "policy", "counts", "subscriber.container logs"):
+            with self.subTest(failure=failure):
+                _directory, evidence, transcript, _prepared = self.run_case(failure)
+                self.assertNotEqual(evidence.status, "succeeded")
+                self.assertIn("commands.jsonl", evidence.artifacts)
+                self.assertIn("measurement.json", evidence.artifacts)
+                self.assertEqual(transcript.records, {})
+                if failure == "readiness":
+                    self.assertEqual(evidence.status, "readiness_timeout")
+
+    def test_full_sixty_record_pair_matches_configured_completion_counts(self):
+        """The first physical case's configured 60 records require all actual series."""
+        _directory, evidence, transcript, _prepared = self.run_case(count=60)
+        self.assertEqual(evidence.status, "succeeded", evidence.detail)
+        for key in ("subscriber.processed", "publisher.1.sent", "publisher.1.received",
+                    "publisher.1.preparation_samples", "subscriber.one_way_valid"):
+            self.assertEqual(evidence.counts[key], 60)
+        self.assertEqual(transcript.records, {})
+
+    def test_pair_forward_admission_rejects_wrong_and_missing_guests(self):
+        """Exact native identities cannot be replaced by a partial or foreign forwarding set."""
+        prepared = prepared_pair()
+        deployment, staged, forwards = deployment_inputs(prepared)
+        owner, _worker, _publisher, declarations, _options = paired.planned_scope(
+            prepared.experiment, prepared.plan,
+        )
+        for guests in (forwards.guests[:1], (*forwards.guests, forwards.guests[0]),
+                       (SimpleNamespace(vm_id=1, ip="192.0.2.99"), forwards.guests[1])):
+            with self.subTest(guests=guests), self.assertRaises(ValueError):
+                runtime._bound_images(  # pylint: disable=protected-access
+                                      prepared.experiment, prepared.plan, deployment, staged,
+                                      SimpleNamespace(guests=guests, registry=forwards.registry),
+                                      owner, declarations)
+
+    def test_foreign_identity_blocks_removal_but_other_owned_container_is_cleaned(self):
+        """An ownership mismatch blocks deletion of that identity only."""
+        _directory, evidence, transcript, _prepared = self.run_case("foreign")
+        self.assertEqual(evidence.cleanup, "failed")
+        self.assertEqual(set(transcript.records), {2})
+        removals = [vm for vm, args in transcript.commands if args[1:3] == ["container", "rm"]]
+        self.assertEqual(removals, [1])
+
+    def test_prebenchmark_failure_finalizer_selects_backend_from_authenticated_lock(self):
+        """Missing workload evidence still reports the actual selected Docker obligations."""
+        directory, _evidence, _transcript, prepared = self.run_case()
+        (directory / "experiment_lock.json").write_bytes(prepared.serialized)
+        completion = SimpleNamespace(
+            run_id="pair-before-benchmark", directory=directory,
+            lock_sha256=hashlib.sha256(prepared.serialized).hexdigest(),
+            phase_completed="software", benchmark=None, cleanup="verified",
+            primary_failure=RuntimeError("before benchmark"), teardown_failure=None,
+        )
+        result = load_result_bundle(runtime.finalize_result(completion).parent)
+        self.assertIn("publisher.1.created.json", result["expected_artifact_roles"])
+        self.assertNotIn("job.created.json", result["expected_artifact_roles"])
+        self.assertFalse(result["acceptance"]["passed"])
+
+    def test_relocated_result_keeps_native_required_artifacts(self):
+        """A moved bundle verifies offline and rejects a missing required native observation."""
+        directory, evidence, _transcript, prepared = self.run_case()
+        lock = prepared.serialized
+        (directory / "experiment_lock.json").write_bytes(lock)
+        completion = SimpleNamespace(
+            run_id="pair-1", directory=directory, lock_sha256=hashlib.sha256(lock).hexdigest(),
+            phase_completed="benchmark", benchmark=evidence, cleanup="verified",
+            primary_failure=None, teardown_failure=None,
+        )
+        runtime.finalize_result(completion)
+        moved = directory.parent / "moved"
+        shutil.copytree(directory, moved)
+        result = load_result_bundle(moved)
+        self.assertTrue(result["acceptance"]["passed"])
+        self.assertIn("subscriber.created.json", result["expected_artifact_roles"])
+        self.assertNotIn("subscriber.cri", result["expected_artifact_roles"])
+        (moved / evidence.artifacts["subscriber.inspect.json"]).unlink()
+        with self.assertRaises(ValueError):
+            load_result_bundle(moved)

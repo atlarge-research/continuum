@@ -52,6 +52,9 @@ def _plan_images(selection, owner, resources, actions):
     workers = tuple(
         vm.vm_id for vm in selected if vm.tags.get("role") == "worker"
     )
+    paired = bool(selected) and all(vm.tier == "endpoint" for vm in selected)
+    if paired:
+        workers = tuple(vm.vm_id for vm in selected)
     endpoints = tuple(
         vm.vm_id for vm in resources if vm.vm_id not in assigned and vm.tier == "endpoint"
     )
@@ -60,7 +63,8 @@ def _plan_images(selection, owner, resources, actions):
         or not endpoints
         or {vm.vm_id for vm in selected} != assigned
         or any(
-            vm.tier != "cloud" or vm.tags.get("role") not in ("controller", "worker")
+            not paired and (vm.tier != "cloud"
+                            or vm.tags.get("role") not in ("controller", "worker"))
             for vm in selected
         )
     ):

@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import yaml
@@ -49,6 +50,20 @@ def pilot_pin_fixture():
 
 
 class OwnedPlanTests(unittest.TestCase):
+    def test_endpoint_pair_uses_public_assignment_without_role_tag(self):
+        """The subscriber target comes from the exact assigned endpoint, not cloud roles."""
+        experiment = self._pinned_experiment()
+        endpoints = tuple(vm for vm in experiment.infrastructure.resources if vm.tier == "endpoint")
+        worker, publisher = endpoints
+        selection = replace(experiment.benchmark, assigned_vm_ids=(worker.vm_id,))
+        self.assertTrue(all("role" not in vm.tags for vm in endpoints))
+        actions = tuple(SimpleNamespace(action=action)
+                        for action in selection.descriptor.plan_actions(selection, endpoints))
+        images = selection.descriptor.plan_images(selection, "benchmark.stage:classify-images",
+                                                   endpoints, actions)
+        self.assertEqual([(image.role, image.target_vm_ids) for image in images],
+                         [("publisher", (publisher.vm_id,)), ("subscriber", (worker.vm_id,))])
+
     def setUp(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "experiment.yaml"

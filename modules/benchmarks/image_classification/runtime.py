@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import re
 import shlex
@@ -138,13 +139,38 @@ def _planned_scope(experiment, plan):
 
 def preflight(prepared):
     """Check classification scope, capabilities and pins before any runtime effects."""
+    if _endpoint_intent(prepared.experiment):
+        # Load the optional sibling only at the dispatch boundary to avoid a module cycle.
+        from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
+        paired_runtime.planned_scope(prepared.experiment, prepared.plan)
+        return None
     _planned_scope(prepared.experiment, prepared.plan)
+    return None
 
 
 def _scope(experiment, plan, deployment, staged, forwards):
     owner, controller_id, worker_id, endpoint_ids, declarations, options = _planned_scope(
         experiment, plan,
     )
+    guests, images = _bound_images(experiment, plan, deployment, staged, forwards,
+                                  owner, declarations)
+    return _Scope(
+        owner, guests[controller_id], guests[worker_id],
+        tuple(guests[vm_id] for vm_id in endpoint_ids), options, images,
+    )
+
+
+def _endpoint_intent(experiment):
+    """Route any endpoint assignment to the finite paired admission, including invalid mixes."""
+    if experiment is None or experiment.benchmark is None:
+        return False
+    assigned = set(experiment.benchmark.assigned_vm_ids) if experiment.benchmark else set()
+    return any(vm.vm_id in assigned and vm.tier == "endpoint"
+               for vm in experiment.infrastructure.resources)
+
+
+def _bound_images(experiment, plan, deployment, staged, forwards, owner, declarations):
+    """Bind exact admitted guests, forwarded consumers and verified staged images."""
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
     guests = {guest.vm_id: guest for guest in deployment.bindings}
     if len(guests) != len(deployment.bindings) or set(guests) != set(resources):
@@ -190,14 +216,11 @@ def _scope(experiment, plan, deployment, staged, forwards):
         ):
             raise ValueError(f"Unexpected staged {role} identity")
         images[role] = (declaration, image)
-    for vm_id in (controller_id, worker_id, *endpoint_ids):
+    for vm_id in resources:
         guest = guests[vm_id]
         if str(IPv4Address(guest.ip)) != guest.ip or not _NAME.fullmatch(_hostname(guest)):
             raise ValueError(f"Invalid admitted benchmark identity for VM {vm_id}")
-    return _Scope(
-        owner, guests[controller_id], guests[worker_id],
-        tuple(guests[vm_id] for vm_id in endpoint_ids), options, images,
-    )
+    return guests, images
 
 
 def _hostname(guest):
@@ -918,6 +941,11 @@ def _expected_roles(endpoints):
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Run the exact admitted classification workload and collect its evidence before teardown."""
+    if _endpoint_intent(experiment):
+        from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
+        return paired_runtime.run_benchmark(
+            experiment, plan, deployment, runner, staged, forwards, directory,
+        )
     del runner  # The pilot runner decodes output; this procedure captures the raw streams.
     directory = Path(directory)
     scope = None
@@ -999,9 +1027,25 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
 
 def finalize_result(completion):
     """Publish the portable classification result after coordinator deployment teardown."""
+    expected = _expected_roles(())
+    # Failures before workload execution still describe the selected backend. Read only
+    # the same immutable lock bytes that the shared publisher subsequently authenticates.
+    path = completion.directory / "experiment_lock.json"
+    if path.is_file():
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() == completion.lock_sha256.removeprefix("sha256:"):
+            settings = json.loads(raw).get("payload", {}).get("settings", {})
+            assigned = set(settings.get("benchmark", {}).get("resolved_vm_ids", ()))
+            if any(vm["vm_id"] in assigned and vm["tier"] == "endpoint"
+                   for vm in settings.get("infrastructure", {}).get("resources", ())):
+                from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
+                publishers = [vm["vm_id"] for vm in settings["infrastructure"]["resources"]
+                              if vm["vm_id"] not in assigned and vm["tier"] == "endpoint"]
+                expected = paired_runtime.expected_roles(publishers[0] if len(publishers) == 1
+                                                        else None)
     return publish_completion(
         completion, procedure_id="image_classification",
-        expected_artifact_roles=_expected_roles(()),
+        expected_artifact_roles=expected,
         missing_detail="Classification evidence is missing", label="Classification",
     )
 

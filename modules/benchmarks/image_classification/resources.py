@@ -80,6 +80,17 @@ def requested_record(options):
     }
 
 
+def paired_allocations(options):
+    """Admit the subscriber's Docker encoding without changing existing CRI allocations."""
+    result = allocations(options)
+    subscriber = result["subscriber"]
+    if subscriber["cpu_nanocpus"] > _MAX // 100000:
+        raise ValueError("application_worker_cpu: exceeds safe Docker CPU encoding range")
+    if subscriber["memory_bytes"] < 6 * 2**20:
+        raise ValueError("application_worker_memory: Docker requires at least 6 MiB")
+    return result
+
+
 def _quantity(value):
     if not isinstance(value, str) or len(value) > 128:
         raise ValueError("resources: expected a bounded Kubernetes quantity string")
