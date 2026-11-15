@@ -264,6 +264,8 @@ Retired provider or Mist-only paths and deferred projects stay outside the publi
 
 ## 7. Phase 4: Artifact Capture, Resume, And Teardown
 
+The shaped software-to-benchmark path authenticates the fresh seed's successful phase receipt, network hash/size and unchanged workspace snapshot before verifying current routes and TC observations under the retained guest identity guard. It never reapplies TC. It requires every policy-bearing observation to match, separating only HTB's nonnegative integer `options.direct_packets_stat` runtime counter and retaining both counter values and all raw observations. This field is printed from the kernel's direct-packet count, which increments during packet enqueue. [iproute2 source](https://kernel.googlesource.com/pub/scm/network/iproute2/iproute2/+/refs/tags/v6.14.0/tc/q_htb.c) · [Linux 5.15 source](https://github.com/torvalds/linux/blob/v5.15/net/sched/sch_htb.c). Equality remains with authenticated prior observations; `effective_tc_comparison: not_performed` preserves the separate formal policy-comparison gate. Requested current netperf uses the existing finite test-owned server leases. Failed checks preserve a new private receipt without overwriting the seed. Current network evidence must remain present and unchanged before phase completion and must appear in the portable bundle. This implementation does not establish native retained acceptance or continuous network equivalence.
+
 This is a cross-cutting runtime concern rather than a separately requested `run.targets` phase, but it is part of the pipeline.
 
 ### Owned behaviors

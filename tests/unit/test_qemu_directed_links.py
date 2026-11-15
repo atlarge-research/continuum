@@ -3,6 +3,7 @@
 # pylint: disable=protected-access
 
 import json
+from functools import partial
 import os
 from pathlib import Path
 import select
@@ -20,6 +21,185 @@ from tests.unit.test_directed_links import _fixture, _network
 
 class QemuDirectedLinksTests(unittest.TestCase):
     """Check effective guest scope, preflight ordering and owned process cleanup."""
+
+    def test_retained_network_observes_unchanged_policy_without_reapplying_it(self):
+        """A same-plan retained check preserves its baseline and performs no tc mutation."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            self.transport(launch)
+            prior = runtime.apply(launch, deployment)
+            raw = prior.read_bytes()
+            launch.owner.process.reset_mock()
+            output = root / "retained-network.json"
+            verified = runtime.verify_retained(launch, deployment, raw, output)
+            report = json.loads(verified.read_bytes())
+            self.assertEqual(prior.read_bytes(), raw)
+            self.assertEqual(report["status"], "complete")
+            self.assertEqual(report["effective_tc_comparison"], "not_performed")
+            self.assertEqual(report["retained_tc_comparison"], "identical_prior_observations")
+            self.assertTrue(launch.owner.process.called)
+            self.assertFalse(any(call.args[1][0] == "sudo"
+                                 for call in launch.owner.process.call_args_list))
+
+    def test_retained_changed_route_or_tc_keeps_failed_receipt_and_never_repairs(self):
+        """Mismatch fails before probes; the original baseline bytes are immutable."""
+        for changed in ("route", "tc"):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                launch, deployment = self.launch(root)
+                self.transport(launch)
+                prior = runtime.apply(launch, deployment)
+                raw = prior.read_bytes()
+                self.transport(launch, wrong_route=changed == "route",
+                               foreign_qdisc=changed == "tc")
+                launch.owner.process.reset_mock()
+                output = root / "failed-network.json"
+                with patch.object(runtime, "_Netserver") as server, self.assertRaises(ValueError):
+                    runtime.verify_retained(launch, deployment, raw, output)
+                server.assert_not_called()
+                self.assertEqual(json.loads(output.read_bytes())["status"], "failed")
+                self.assertEqual(prior.read_bytes(), raw)
+                self.assertFalse(any(call.args[1][0] == "sudo"
+                                     for call in launch.owner.process.call_args_list))
+
+    def test_retained_gateway_change_with_same_source_and_interface_is_rejected(self):
+        """A route may still use ens2 while its selected next hop has changed."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            self.transport(launch)
+            raw = runtime.apply(launch, deployment).read_bytes()
+            transport = launch.owner.process.side_effect
+
+            def changed(config, argv, **kwargs):
+                result = transport(config, argv, **kwargs)
+                if argv[:4] == ["ip", "-j", "route", "get"]:
+                    rows = json.loads(result[0][0][0])
+                    rows[0]["gateway"] = "10.9.9.1"
+                    return [([json.dumps(rows)], [])]
+                return result
+
+            launch.owner.process.side_effect = changed
+            output = root / "changed-route.json"
+            with patch.object(runtime, "_Netserver") as server, self.assertRaises(ValueError):
+                runtime.verify_retained(launch, deployment, raw, output)
+            server.assert_not_called()
+            self.assertEqual(json.loads(output.read_bytes())["status"], "failed")
+
+    def test_retained_malformed_or_other_guest_baseline_precedes_guest_commands(self):
+        """Authentication by the caller does not relax exact local plan and guest binding."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            self.transport(launch)
+            prior = runtime.apply(launch, deployment)
+            altered = json.loads(prior.read_bytes())
+            altered["allocations"][0]["ip"] = "10.9.9.9"
+            duplicate = json.loads(prior.read_bytes())
+            route = next(row for row in duplicate["commands"] if row["argv"][0] == "ip")
+            duplicate["commands"].append(route)
+            missing = json.loads(prior.read_bytes())
+            first = next(index for index, row in enumerate(missing["commands"])
+                         if row["argv"][0] == "ip")
+            missing["commands"].pop(first)
+            baselines = (b"{}\n", *(runtime.canonical_json(value) + b"\n"
+                                     for value in (altered, duplicate, missing)))
+            for ordinal, raw in enumerate(baselines):
+                launch.owner.process.reset_mock()
+                with self.subTest(ordinal=ordinal), self.assertRaises(ValueError):
+                    runtime.verify_retained(launch, deployment, raw,
+                                            root / f"failed-{ordinal}.json")
+                launch.owner.process.assert_not_called()
+
+    def test_retained_output_cannot_overwrite_or_alias_the_prior_report(self):
+        """No retained verification may replace the workspace's immutable seed snapshot."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            self.transport(launch)
+            prior = runtime.apply(launch, deployment)
+            raw = prior.read_bytes()
+            alias = root / "alias.json"
+            alias.symlink_to(prior)
+            for output in (prior, alias):
+                with self.subTest(output=output), self.assertRaises((ValueError, FileExistsError)):
+                    runtime.verify_retained(launch, deployment, raw, output)
+            self.assertEqual(prior.read_bytes(), raw)
+
+    def test_retained_ignores_only_htb_packet_counter_and_preserves_both_values(self):
+        """Runtime counters can advance; r2q, queue length, parents and rates cannot change."""
+        for change, allowed in (({"direct_packets_stat": 999}, True),
+                                ({"direct_packets_stat": True}, False),
+                                ({"direct_packets_stat": -1}, False), ("missing", False),
+                                ({"direct_qlen": 999}, False), ({"r2q": 11}, False)):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                launch, deployment = self.launch(root)
+                self.transport(launch)
+                prior = json.loads(runtime.apply(launch, deployment).read_bytes())
+                rows = [{"kind": "htb", "root": True, "handle": "1:", "refcnt": 2,
+                         "options": {"r2q": 10, "direct_qlen": 1000, "direct_packets_stat": 7}}]
+                for observed in prior["effective_tc"].values():
+                    observed["qdisc"] = {"format": "json", "raw": json.dumps(rows),
+                                         "data": json.loads(json.dumps(rows))}
+                transport = launch.owner.process.side_effect
+
+                def current(config, argv, *, selected_change, expected_rows,
+                            original_transport, **kwargs):
+                    if argv[:3] == ["tc", "-j", "qdisc"]:
+                        actual = json.loads(json.dumps(expected_rows))
+                        if selected_change == "missing":
+                            actual[0]["options"].pop("direct_packets_stat")
+                        else:
+                            actual[0]["options"].update(selected_change)
+                        return [([json.dumps(actual)], [])]
+                    return original_transport(config, argv, **kwargs)
+
+                launch.owner.process.side_effect = partial(
+                    current, selected_change=change, expected_rows=rows,
+                    original_transport=transport)
+                output = root / "retained-network.json"
+                if allowed:
+                    runtime.verify_retained(launch, deployment,
+                                            runtime.canonical_json(prior) + b"\n", output)
+                    report = json.loads(output.read_bytes())
+                    self.assertTrue(report["ignored_tc_counters"])
+                    self.assertTrue(all(row["prior"] == 7 and row["current"] == 999
+                                        for row in report["ignored_tc_counters"]))
+                    self.assertEqual(report["effective_tc"]["1"]["qdisc"]["data"][0]
+                                     ["options"]["direct_packets_stat"], 999)
+                else:
+                    with self.assertRaises(ValueError):
+                        runtime.verify_retained(launch, deployment,
+                                                runtime.canonical_json(prior) + b"\n", output)
+
+    def test_retained_probe_failure_stops_every_owned_netserver_and_keeps_policy(self):
+        """Requested fresh probes reuse owned leases; failure never calls tc repair."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            self.transport(launch)
+            prior = runtime.apply(launch, deployment)
+            raw = prior.read_bytes()
+            # Exercise the probe executor independently of same-config coordinator admission.
+            launch.config["qemu_netperf"] = True
+            transport = launch.owner.process.side_effect
+
+            def failure(config, argv, **kwargs):
+                if argv[0] == "netperf":
+                    return [([], ["probe failed"])]
+                return transport(config, argv, **kwargs)
+
+            launch.owner.process.side_effect = failure
+            output = root / "failed-probes.json"
+            with patch.object(runtime, "_Netserver") as server, \
+                 self.assertRaisesRegex(RuntimeError, "probe failed"):
+                runtime.verify_retained(launch, deployment, raw, output)
+            self.assertEqual(server.call_count, 2)
+            self.assertEqual(server.return_value.close.call_count, 2)
+            self.assertEqual(prior.read_bytes(), raw)
+            self.assertEqual(json.loads(output.read_bytes())["status"], "failed")
 
     def launch(self, root, tiers=("cloud", "endpoint"), pairs=()):
         """Build an exact ordinary or paired endpoint link allocation."""

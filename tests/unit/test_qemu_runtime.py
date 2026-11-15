@@ -96,12 +96,13 @@ class QemuRuntimeTests(unittest.TestCase):
             base_recipes={},
         )
         self.assertEqual(len(launch.links), 2)
-        retained = replace(experiment, run=replace(
-            experiment.run, required_prior_phase="infrastructure",
-        ))
-        with self.assertRaisesRegex(ValueError, "retained.*network"):
-            with runtime.admit_retained(retained, (), repo_root="/tmp", reserved_ips=()):
-                self.fail("shaped retained admission must fail before host inspection")
+        for prior, targets in (("infrastructure", ("software",)), ("software", ("software",))):
+            retained = replace(experiment, run=replace(
+                experiment.run, required_prior_phase=prior, targets=targets,
+            ))
+            with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "retained.*network"):
+                with runtime.admit_retained(retained, (), repo_root="/tmp", reserved_ips=()):
+                    self.fail("unsupported shaped admission must fail before host inspection")
 
     def test_cri_profile_fingerprint_uses_existing_base_contract_without_activation(self):
         """Existing QEMU source admission accepts scalar identity without reading profile bytes."""

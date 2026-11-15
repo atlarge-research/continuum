@@ -584,9 +584,13 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
     for phase execution or recovery from a partially attempted phase. The optional
     callback runs only after a normal body exit and final exact domain and pinned
     SSH checks, under the guard; callers must raise body and cleanup failures.
+    Shaped software-to-benchmark callers must authenticate and verify retained
+    network observations inside this identity guard before any phase effects.
     """
     _validate_local_scope(experiment)
-    if experiment.infrastructure.network.emulation or experiment.provider.config["netperf"]:
+    network = experiment.infrastructure.network.emulation or experiment.provider.config["netperf"]
+    if network and (experiment.run.required_prior_phase != "software"
+                    or experiment.run.targets != ("benchmark",)):
         raise ValueError("QEMU retained admission does not support network shaping or netperf")
     if experiment.run.required_prior_phase not in ("infrastructure", "software"):
         raise ValueError("QEMU retained admission requires a retained resume leg")

@@ -34,6 +34,8 @@ The shared endpoint recipe selects Mosquitto `2.0.11-1ubuntu1.2` for Ubuntu 22.0
 
 ## File Model
 
+Canonical software-to-benchmark continuation can verify an already shaped QEMU deployment. Keep the same source, runtime root, topology, software, network and image contract. The fresh seed admission reserves guest and base addresses; the retained admission lists only the exact workload guest addresses. Before any resumed phase effects, the coordinator authenticates the successful seed's network snapshot by hash and size against its unchanged workspace copy, then verifies current routes and TC observations without applying or repairing policy. Requested netperf uses fresh explicitly owned leases and cleanup. The new `retained_network_validation.json` and the authenticated predecessor snapshot are required portable evidence. Infrastructure-to-software shaping remains unsupported. Native shaped continuation qualification remains open.
+
 An experiment references one environment profile and one software profile:
 
 ```yaml

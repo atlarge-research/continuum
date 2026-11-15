@@ -40,6 +40,9 @@ from input.configuration.runtime_receipt import canonical_json, write_private_re
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
 from modules.infrastructure.qemu import python_bootstrap
+from modules.infrastructure.qemu.directed_links import (
+    verify_retained as verify_retained_links,
+)
 from modules.infrastructure.qemu.phase_attempt import begin_attempt, complete_attempt, _private_bytes
 from modules.infrastructure.qemu.deployment_state import (
     advance_state,
@@ -1158,8 +1161,11 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                 continue
             copies = {"software_leg.json": raw}
             if filename == "phase_leg.json":
+                network_required = bool(_fresh_network_artifacts(experiment))
+                network_fields = {"network_validation"} if network_required else set()
                 if (set(receipt) != set(expected) | {
                         "kind", "requested_targets", "deployment_teardown", "deployment_state"}
+                        | network_fields
                     or receipt["kind"] != "ContinuumPhaseLeg"
                     or receipt["requested_targets"] != ["infrastructure", "software"]
                     or receipt["deployment_teardown"] != {"requested": False, "status": "not_requested"}
@@ -1174,7 +1180,19 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                 }):
                     raise ValueError("fresh software predecessor snapshot differs")
                 copies["software_state.json"] = snapshot
+                if network_required:
+                    network_raw, network = _retained_document(source / "network_validation.json")
+                    if (not is_int(network.get("schema_version"))
+                        or network["schema_version"] != 1 or network.get("status") != "complete"
+                        or receipt["network_validation"] != {
+                            "path": "network_validation.json", "size": len(network_raw),
+                            "sha256": sha(network_raw)}
+                        or network_raw != _private_bytes(root / "network_validation.json")):
+                        raise ValueError("fresh software network predecessor differs")
+                    copies["software_network_validation.json"] = network_raw
             else:
+                if _fresh_network_artifacts(experiment):
+                    raise ValueError("shaped benchmark continuation requires a fresh software seed")
                 _retained_plan(prior, prior_prepared, admission)
                 if (set(receipt) != set(expected) | {"kind", "same_source_revision"}
                     or receipt["kind"] != "ContinuumRetainedLeg"
@@ -1225,13 +1243,27 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                                     f"127.0.0.1:{admission.registry_port}")
 
 
-def _retained_artifacts(directory):
+def _retained_network_bytes(admission, directory):
+    """Recheck the authenticated copied seed against its unchanged workspace baseline."""
+    raw = _private_bytes(directory / "retained/software_network_validation.json")
+    if raw != _private_bytes(admission.base_path / ".continuum/network_validation.json"):
+        raise ValueError("retained network predecessor changed")
+    return raw
+
+
+def _retained_artifacts(directory, *, network_required=False):
     paths = [directory / name for name in ("predecessor_lock.json", "predecessor_state.json")]
     paths.extend(directory.glob("python-vm-*.json"))
     for name in ("retained", "software"):
         paths.extend(path for path in (directory / name).rglob("*") if path.is_file())
-    return tuple(("retained." + path.relative_to(directory).as_posix().replace("/", "."),
-                  path.relative_to(directory).as_posix()) for path in sorted(paths) if path.is_file())
+    required = (("retained.network_validation", "retained_network_validation.json"),
+                ("retained.retained.software_network_validation.json",
+                 "retained/software_network_validation.json")) if network_required else ()
+    required_paths = {path for _role, path in required}
+    return (*required, *(("retained." + path.relative_to(directory).as_posix().replace("/", "."),
+                        path.relative_to(directory).as_posix())
+                       for path in sorted(paths) if path.is_file()
+                       and path.relative_to(directory).as_posix() not in required_paths))
 
 
 def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
@@ -1240,6 +1272,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
     from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
     from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
 
+    network_required = bool(_fresh_network_artifacts(experiment))
     runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
     runtimes = retained_runtimes(experiment, prepared.plan, repo_root=repo_root)
     if run_benchmark is None:
@@ -1309,6 +1342,16 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                 try:
                     prior = _admit_prior_software(experiment, prepared, state, admission,
                                                   directory, software_images)
+                    network_baseline = None
+                    network_capture = None
+                    if network_required:
+                        network_baseline = _retained_network_bytes(admission, directory)
+                        launch = qemu_runtime._plan_guests(
+                            experiment, capacities, repo_root, deployment.owners[0].login)
+                        verify_retained_links(launch, deployment, network_baseline,
+                                              directory / "retained_network_validation.json")
+                        network_capture = _private_bytes(
+                            directory / "retained_network_validation.json")
                     _workload_python(bundle, deployment, directory, progress, verify_only=True)
                     config = {"base": str(repo_root), "username": deployment.owners[0].login,
                               "infrastructure": {"base_path": str(admission.base_path)},
@@ -1324,6 +1367,9 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                     prior_lock_path = admission.base_path / ".continuum/experiment_lock.json"
                     if _private_bytes(prior_lock_path) != prior.prior.serialized:
                         raise ValueError("software predecessor lock changed during verification")
+                    if (network_baseline is not None
+                        and network_baseline != _retained_network_bytes(admission, directory)):
+                        raise ValueError("network predecessor changed during verification")
                     attempt = begin_attempt(experiment, prepared, state, directory)
                     write_private_receipt(directory / "retained/benchmark_attempt.json",
                                           attempt.serialized, "benchmark attempt snapshot")
@@ -1345,6 +1391,12 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                     progress.benchmark = result
                     if result.status != "succeeded" or result.cleanup != "succeeded":
                         raise ValueError("benchmark did not complete with verified workload cleanup")
+                    if (network_capture is not None and network_capture != _private_bytes(
+                            directory / "retained_network_validation.json")):
+                        raise ValueError("required retained network evidence changed")
+                    if (network_baseline is not None
+                        and network_baseline != _retained_network_bytes(admission, directory)):
+                        raise ValueError("required predecessor network evidence changed")
                     completed_state = advance_state(state, experiment, prepared, deployment.owners,
                         deployment.allocations, "benchmark", datetime.now(timezone.utc))
                     write_state(experiment, prepared, deployment.owners, deployment.allocations,
@@ -1385,7 +1437,8 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
         record = PilotCompletion(str(run_id), directory,
             "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(), progress.phase,
             progress.benchmark, cleanup, progress.primary, tuple(progress.cleanup_failures),
-            tuple(progress.uncertain_resources), delete, teardown_status, _retained_artifacts(directory))
+            tuple(progress.uncertain_resources), delete, teardown_status,
+            _retained_artifacts(directory, network_required=network_required))
         path = finalize_result(record)
     except BaseException as exc:
         if failure is not None:

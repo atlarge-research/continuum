@@ -62,7 +62,7 @@ class SuccessfulBenchmark:
 
 class PilotExecutionTests(unittest.TestCase):
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
-                               cli=False, produce_entries=False):
+                               cli=False, produce_entries=False, network=False):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
         import base64
         import pwd
@@ -73,6 +73,12 @@ class PilotExecutionTests(unittest.TestCase):
         from tests.unit.test_scoped_software import pod, node
         if ordinary:
             self.ordinary_endpoint("example.org/finite@sha256:" + "4" * 64)
+        if network:
+            self.experiment = replace(self.experiment,
+                provider=replace(self.experiment.provider,
+                                 config={**self.experiment.provider.config, "netperf": True}),
+                infrastructure=replace(self.experiment.infrastructure, network=replace(
+                    self.experiment.infrastructure.network, emulation=True)))
         settings = json.loads(prepare_lock(self.experiment).serialized)["payload"]["settings"]
         document, environment, software = _intent(settings)
         inputs = self.root / "inputs"
@@ -144,6 +150,17 @@ class PilotExecutionTests(unittest.TestCase):
                        deployment_teardown={"requested": False, "status": "not_requested"},
                        deployment_state={"path": "deployment_state.json", "size": len(raw),
                                          "sha256": "sha256:" + hashlib.sha256(raw).hexdigest()})
+            if network:
+                baseline = canonical_json({"schema_version": 1, "status": "complete",
+                                           "synthetic_network_fixture": True}) + b"\n"
+                write_private_receipt(directory / "network_validation.json", baseline, "network")
+                write_private_receipt(root / "network_validation.json", baseline, "network")
+                leg["network_validation"] = {"path": "network_validation.json",
+                    "size": len(baseline), "sha256": "sha256:" + hashlib.sha256(baseline).hexdigest()}
+                if fail == "network hash":
+                    leg["network_validation"]["sha256"] = "sha256:" + "0" * 64
+                if fail == "network workspace":
+                    write_private_receipt(root / "network_validation.json", b"{}\n", "drift")
             filename = "phase_leg.json"
         else:
             phase_attempt.complete_attempt(attempt, prepared, state)
@@ -288,6 +305,10 @@ class PilotExecutionTests(unittest.TestCase):
                 raise self.expected_primary
             artifact = invocation / "fixture.stdout"
             artifact.write_bytes(b"synthetic functional evidence, not a physical result")
+            if fail == "network result missing":
+                (invocation / "retained_network_validation.json").unlink()
+            if fail == "network predecessor missing":
+                (invocation / "retained/software_network_validation.json").unlink()
             image = staged[0]
             declaration, = (d for d in plan.image_declarations if (d.owner, d.role) == image.bindings[0])
             guest = next(g for g in deployment.bindings if g.vm_id == declaration.target_vm_ids[0])
@@ -324,6 +345,14 @@ class PilotExecutionTests(unittest.TestCase):
             if fail == "state sync" and args[-1].phase_completed == "benchmark":
                 raise ReceiptDurabilityError("state replaced; sync uncertain")
             return result
+        def network_verify(_launch, actual, raw, output):
+            events.append("network")
+            self.assertEqual(actual.bindings, deployment.bindings)
+            self.assertEqual(raw, baseline)
+            self.assertFalse((root / "benchmark_attempt.json").exists())
+            write_private_receipt(output, canonical_json({"schema_version": 1,
+                "status": "complete", "synthetic_network_fixture": True}) + b"\n", "network")
+            return output
         self.continuation = (events, root, original_state, directory)
         with ExitStack() as stack:
             for target, effect in {
@@ -346,6 +375,7 @@ class PilotExecutionTests(unittest.TestCase):
                 "subprocess.Popen": Mock(side_effect=AssertionError("no real process sink")),
                 "modules.infrastructure.qemu.sshd_admission.attest_sshd": attest,
                 "modules.pilot_execution.write_state": publish,
+                "modules.pilot_execution.verify_retained_links": network_verify,
             }.items():
                 stack.enter_context(patch(target, effect))
             from modules.software.kubernetes import runtime_assets
@@ -421,6 +451,54 @@ class PilotExecutionTests(unittest.TestCase):
         self.continuation = (events, root, original_state, directory)
         self.assertEqual(len(plan_experiment), 1)
         return result
+
+    def test_shaped_benchmark_authenticates_seed_then_verifies_network_before_guest_effects(self):
+        """Real coordination retains current and prior network proofs in the portable bundle."""
+        from modules.benchmarks.result_bundle import load_result_bundle
+        path = self.benchmark_continuation(network=True)
+        result = load_result_bundle(path.parent)
+        self.assertTrue(result["acceptance"]["passed"])
+        self.assertIn("retained.network_validation", result["artifacts"])
+        events, root, _, _ = self.continuation
+        self.assertLess(events.index("network"), events.index("query"))
+        self.assertLess(events.index("network"), events.index("sshd"))
+        self.assertTrue((root / "benchmark_attempt_completed.json").exists())
+
+    def test_shaped_benchmark_rejects_unbound_seed_bytes_before_probes_or_phase_attempt(self):
+        """A corrupt hash or workspace substitution cannot authorize any guest workload."""
+        for failure in ("network hash", "network workspace"):
+            fixture = PilotExecutionTests()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            with self.subTest(failure=failure), self.assertRaises(ValueError):
+                fixture.benchmark_continuation(network=True, fail=failure)
+            events, root, original, _ = fixture.continuation
+            self.assertNotIn("network", events)
+            self.assertNotIn("sshd", events)
+            self.assertNotIn("benchmark", events)
+            self.assertNotIn("destroy", events)
+            self.assertEqual((root / "state.json").read_bytes(), original)
+            self.assertFalse((root / "benchmark_attempt.json").exists())
+
+    def test_missing_retained_network_proof_cannot_complete_the_phase(self):
+        """Successful workload counts cannot hide deletion of required current network evidence."""
+        from modules.benchmarks.result_bundle import load_result_bundle
+        for failure, role in (("network result missing", "retained.network_validation"),
+                              ("network predecessor missing",
+                               "retained.retained.software_network_validation.json")):
+            fixture = PilotExecutionTests()
+            fixture.setUp()
+            self.addCleanup(fixture.doCleanups)
+            with self.subTest(failure=failure), self.assertRaises((ValueError, OSError, RuntimeError)):
+                fixture.benchmark_continuation(network=True, fail=failure)
+            events, root, original, _ = fixture.continuation
+            self.assertIn("benchmark", events)
+            self.assertEqual((root / "state.json").read_bytes(), original)
+            self.assertFalse((root / "benchmark_attempt_completed.json").exists())
+            result, = fixture.evidence.glob("*/result.json")
+            document = load_result_bundle(result.parent)
+            self.assertFalse(document["acceptance"]["passed"])
+            self.assertIn("artifact:" + role, document["acceptance"]["missing_evidence"])
 
     def test_retained_benchmark_normal_entry_both_procedures_producers_and_delete(self):
         from modules.benchmarks.result_bundle import load_result_bundle
