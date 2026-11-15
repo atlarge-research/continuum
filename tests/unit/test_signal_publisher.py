@@ -18,6 +18,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from applications.signal_classification.src import knative_function, protocol
+from modules.benchmarks.knative_signal_classification import measurements
 
 
 class SignalPublisherTests(unittest.TestCase):
@@ -76,11 +77,19 @@ class SignalPublisherTests(unittest.TestCase):
         """Reference agreement is 100% even when prediction accuracy on these labels is 50%."""
         scorer = Mock()
         scorer.classify.side_effect = lambda request: protocol.prediction(request.identity, .75, 0)
-        summary = self.run_client(self.server(scorer))
+        route = self.server(scorer)
+        summary = self.run_client(route)
         self.assertEqual(summary["matched"], 32)
         self.assertEqual(summary["reference_agreement"], 32)
         self.assertEqual(summary["dataset_label_correct"], 16)
         self.assertEqual(summary["invocation_dataset_label_accuracy"], .5)
+        measured = measurements.extract(self.output.getvalue().encode(),
+            references=measurements.load_references(self.reference, self.digest),
+            run_id="a" * 32, publisher_id="endpoint2_matthijs", count=32, frequency_hz=1000,
+            route=route,
+            host_header="signal.continuum.test")
+        self.assertEqual(measured["reference_agreement"], 32)
+        self.assertEqual(measured["dataset_label_correct"], 16)
         rows = self.records()
         self.assertEqual(len(rows), 66)
         self.assertEqual((rows[0]["kind"], rows[-1]["kind"]), ("start", "summary"))
