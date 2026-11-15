@@ -379,17 +379,41 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertFalse(record["metrics"])
             self.assertIn("incompatible_workload_input_cohort", record["reasons"])
 
-    def test_exact_catalog_and_no_serverless(self):
+    def test_exact_catalog_includes_selected_knative_grid(self):
         """Every catalog source matches actual retained bytes."""
         catalog = self.analysis.catalog()
-        self.assertEqual(len(catalog["cases"]), 68)
+        self.assertEqual(len(catalog["cases"]), 80)
         self.assertEqual({f: sum(c["figure"] == f for c in catalog["cases"])
-                          for f in (4, 5, 6)}, {4: 4, 5: 9, 6: 55})
+                          for f in (4, 5, 6, 7)}, {4: 4, 5: 9, 6: 55, 7: 12})
         for case in catalog["cases"]:
             source = ROOT / case["source"]
             self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
                              case["current_source_SHA256"])
             self.assertFalse(case["runtime_ready"])
+
+        cells = [case for case in catalog['cases'] if case['figure'] == 7]
+        self.assertEqual({case['case'] for case in cells}, {
+            f'r01-f07-knative-ep{endpoints}-cpu{cpu}'
+            for endpoints in (1, 2, 4, 8) for cpu in (2, 4, 8)})
+        for case in cells:
+            target, declarations = case['target'], case['source_declarations']
+            self.assertEqual(target['worker_memory_gib'], target['worker_vcpus'])
+            self.assertEqual(target['historical_vm_memory_gib'], target['worker_vcpus'] + 2)
+            self.assertEqual(declarations['execution_model']['model'], 'openfaas')
+            self.assertEqual(case['backend'], 'knative')
+            self.assertEqual(case['selected_protocol']['fresh_deployments_per_cell'], 1)
+            self.assertEqual(case['selected_protocol']['requests_per_endpoint'], 150)
+            self.assertEqual(case['selected_protocol']['max_in_flight_per_endpoint'], 1)
+            self.assertEqual(case['selected_protocol']['offered_hz_per_endpoint'], 5)
+            self.assertEqual(target['function_cpu'], 1)
+            self.assertEqual(target['function_memory_gib'], 1)
+
+    def test_knative_catalog_never_sends_http_results_into_mqtt_reader(self):
+        case = next(case for case in self.analysis.catalog()['cases'] if case['figure'] == 7)
+        with mock.patch.object(self.analysis, 'read_measurements') as mqtt:
+            with self.assertRaisesRegex(ValueError, 'Knative HTTP.*pending'):
+                self.analysis._run(Path('/nonexistent'), {}, {}, ['rtt_ms'], case)
+        mqtt.assert_not_called()
 
     def test_equal_samples_are_not_deduplicated_and_trim_is_marginal(self):
         """Duplicate numbers are observations; tiny or invalid series are unavailable."""
@@ -522,7 +546,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
     def test_empty_selection_accounts_every_case_and_refuses_figures(self):
         """Unknown cases fail; known missing cases remain explicitly counted."""
         report = self.analysis.analyze({"schema_version": 1, "cases": {}}, Path("."))
-        self.assertEqual(len(report["cases"]), 68)
+        self.assertEqual(len(report["cases"]), 80)
         self.assertTrue(all(c["status"] == "missing" for c in report["cases"]))
         self.assertFalse(hasattr(self.analysis, "plot"))
         with self.assertRaisesRegex(ValueError, "Unknown"):
@@ -635,6 +659,6 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             selection.write_text('{"schema_version":1,"cases":{}}', encoding="utf-8")
             output = root / "report.json"
             self.assertEqual(self.analysis.main([str(selection), str(output)]), 2)
-            self.assertEqual(len(json.loads(output.read_bytes())["cases"]), 68)
+            self.assertEqual(len(json.loads(output.read_bytes())["cases"]), 80)
             with self.assertRaises(FileExistsError):
                 self.analysis.main([str(selection), str(output)])

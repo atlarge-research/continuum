@@ -303,6 +303,9 @@ def producer_binding(root, references, observed_images):
 
 
 def _run(root, selection, protocol, metrics, case):
+    if case.get('backend') == 'knative':
+        raise ValueError(
+            'Knative HTTP Figure 7 analysis is pending; MQTT results cannot qualify it')
     # Every independent field must agree with source and native observation counts.
     # pylint: disable=too-many-boolean-expressions
     directory = _contained(root, selection["directory"])

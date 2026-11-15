@@ -3394,6 +3394,967 @@
       "held_gates": [
         "Whole paper case backend/resource/link qualification not supplied by current first slice."
       ]
+    },
+    {
+      "case": "r01-f07-knative-ep1-cpu2",
+      "source": "configuration/experiment_serverless/openfaas_endpoint1_cpu2.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "c3b8febc80c6f5c086497d7ec57672bdd6fbff483bf6ec7954b5ffcc2dedb5b7",
+      "source_bytes": 462,
+      "runtime_ready": false,
+      "historical_source_SHA256": "c3b8febc80c6f5c086497d7ec57672bdd6fbff483bf6ec7954b5ffcc2dedb5b7",
+      "target": {
+        "workers": 1,
+        "publishers": 1,
+        "frequency_hz": 5,
+        "worker_vcpus": 2,
+        "worker_memory_gib": 2,
+        "historical_vm_memory_gib": 4,
+        "controller_vcpus": 2,
+        "controller_memory_gib": 4,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "2",
+          "cloud_memory": "4",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "1",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "docker_pull": "True",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep2-cpu2",
+      "source": "configuration/experiment_serverless/openfaas_endpoint2_cpu2.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "d169d934b66a89fcbc558e0677484f5429c148e362c932b9b7f802add38f2a8d",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "d169d934b66a89fcbc558e0677484f5429c148e362c932b9b7f802add38f2a8d",
+      "target": {
+        "workers": 1,
+        "publishers": 2,
+        "frequency_hz": 5,
+        "worker_vcpus": 2,
+        "worker_memory_gib": 2,
+        "historical_vm_memory_gib": 4,
+        "controller_vcpus": 2,
+        "controller_memory_gib": 4,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "2",
+          "cloud_memory": "4",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "2",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep4-cpu2",
+      "source": "configuration/experiment_serverless/openfaas_endpoint4_cpu2.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "bbfc1d838c4e84b3833498387ab4345ea232608400a730f7e102628a8ea3f25b",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "bbfc1d838c4e84b3833498387ab4345ea232608400a730f7e102628a8ea3f25b",
+      "target": {
+        "workers": 1,
+        "publishers": 4,
+        "frequency_hz": 5,
+        "worker_vcpus": 2,
+        "worker_memory_gib": 2,
+        "historical_vm_memory_gib": 4,
+        "controller_vcpus": 2,
+        "controller_memory_gib": 4,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "2",
+          "cloud_memory": "4",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "4",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep8-cpu2",
+      "source": "configuration/experiment_serverless/openfaas_endpoint8_cpu2.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "9b0ff39d50709e98916e4e4b5e7577cb60f55a81d471c5a0e2d6fa462c38461e",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "9b0ff39d50709e98916e4e4b5e7577cb60f55a81d471c5a0e2d6fa462c38461e",
+      "target": {
+        "workers": 1,
+        "publishers": 8,
+        "frequency_hz": 5,
+        "worker_vcpus": 2,
+        "worker_memory_gib": 2,
+        "historical_vm_memory_gib": 4,
+        "controller_vcpus": 2,
+        "controller_memory_gib": 4,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "2",
+          "cloud_memory": "4",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "8",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep1-cpu4",
+      "source": "configuration/experiment_serverless/openfaas_endpoint1_cpu4.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "9199a1164c54f658bae3f7a70e70c5fb668e645b990be84f93369e41f8e8c7eb",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "9199a1164c54f658bae3f7a70e70c5fb668e645b990be84f93369e41f8e8c7eb",
+      "target": {
+        "workers": 1,
+        "publishers": 1,
+        "frequency_hz": 5,
+        "worker_vcpus": 4,
+        "worker_memory_gib": 4,
+        "historical_vm_memory_gib": 6,
+        "controller_vcpus": 4,
+        "controller_memory_gib": 6,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "4",
+          "cloud_memory": "6",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "1",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep2-cpu4",
+      "source": "configuration/experiment_serverless/openfaas_endpoint2_cpu4.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "ae41bf4edf0606914cac4de86e59737ed6c8b6ee39165fc104c1381f50d39e61",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "ae41bf4edf0606914cac4de86e59737ed6c8b6ee39165fc104c1381f50d39e61",
+      "target": {
+        "workers": 1,
+        "publishers": 2,
+        "frequency_hz": 5,
+        "worker_vcpus": 4,
+        "worker_memory_gib": 4,
+        "historical_vm_memory_gib": 6,
+        "controller_vcpus": 4,
+        "controller_memory_gib": 6,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "4",
+          "cloud_memory": "6",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "2",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep4-cpu4",
+      "source": "configuration/experiment_serverless/openfaas_endpoint4_cpu4.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "dbacab5b4c1b18a180d5e1840d68b17edfe0266e852061e9fd07a84a92a61a56",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "dbacab5b4c1b18a180d5e1840d68b17edfe0266e852061e9fd07a84a92a61a56",
+      "target": {
+        "workers": 1,
+        "publishers": 4,
+        "frequency_hz": 5,
+        "worker_vcpus": 4,
+        "worker_memory_gib": 4,
+        "historical_vm_memory_gib": 6,
+        "controller_vcpus": 4,
+        "controller_memory_gib": 6,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "4",
+          "cloud_memory": "6",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "4",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep8-cpu4",
+      "source": "configuration/experiment_serverless/openfaas_endpoint8_cpu4.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "3bb4b6a948c5035b2121c777d04a29926fd3bcb667b1f7358570cf0f022af8e6",
+      "source_bytes": 442,
+      "runtime_ready": false,
+      "historical_source_SHA256": "3bb4b6a948c5035b2121c777d04a29926fd3bcb667b1f7358570cf0f022af8e6",
+      "target": {
+        "workers": 1,
+        "publishers": 8,
+        "frequency_hz": 5,
+        "worker_vcpus": 4,
+        "worker_memory_gib": 4,
+        "historical_vm_memory_gib": 6,
+        "controller_vcpus": 4,
+        "controller_memory_gib": 6,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "4",
+          "cloud_memory": "6",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "8",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep1-cpu8",
+      "source": "configuration/experiment_serverless/openfaas_endpoint1_cpu8.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "2c9c3dd6ba6213848cac3b312cebcfdcdabc57e67dccef3be27b4368691839bb",
+      "source_bytes": 443,
+      "runtime_ready": false,
+      "historical_source_SHA256": "2c9c3dd6ba6213848cac3b312cebcfdcdabc57e67dccef3be27b4368691839bb",
+      "target": {
+        "workers": 1,
+        "publishers": 1,
+        "frequency_hz": 5,
+        "worker_vcpus": 8,
+        "worker_memory_gib": 8,
+        "historical_vm_memory_gib": 10,
+        "controller_vcpus": 8,
+        "controller_memory_gib": 10,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "8",
+          "cloud_memory": "10",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "1",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep2-cpu8",
+      "source": "configuration/experiment_serverless/openfaas_endpoint2_cpu8.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "7b467fda9d30ab52ea6eee509c4551926278e74a6b7696a39d66dfc48240d099",
+      "source_bytes": 443,
+      "runtime_ready": false,
+      "historical_source_SHA256": "7b467fda9d30ab52ea6eee509c4551926278e74a6b7696a39d66dfc48240d099",
+      "target": {
+        "workers": 1,
+        "publishers": 2,
+        "frequency_hz": 5,
+        "worker_vcpus": 8,
+        "worker_memory_gib": 8,
+        "historical_vm_memory_gib": 10,
+        "controller_vcpus": 8,
+        "controller_memory_gib": 10,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "8",
+          "cloud_memory": "10",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "2",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep4-cpu8",
+      "source": "configuration/experiment_serverless/openfaas_endpoint4_cpu8.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "1f4504a3a2d8af07b78c017eb30636f820dc011335455b2e51f89e5b8b75de0c",
+      "source_bytes": 443,
+      "runtime_ready": false,
+      "historical_source_SHA256": "1f4504a3a2d8af07b78c017eb30636f820dc011335455b2e51f89e5b8b75de0c",
+      "target": {
+        "workers": 1,
+        "publishers": 4,
+        "frequency_hz": 5,
+        "worker_vcpus": 8,
+        "worker_memory_gib": 8,
+        "historical_vm_memory_gib": 10,
+        "controller_vcpus": 8,
+        "controller_memory_gib": 10,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "8",
+          "cloud_memory": "10",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "4",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
+    },
+    {
+      "case": "r01-f07-knative-ep8-cpu8",
+      "source": "configuration/experiment_serverless/openfaas_endpoint8_cpu8.cfg",
+      "study": "FAST",
+      "figure": 7,
+      "backend": "knative",
+      "current_source_SHA256": "06d94fe5c7089af4182528233db70db499105f005739635e8e7e6a5f87a3e0fe",
+      "source_bytes": 443,
+      "runtime_ready": false,
+      "historical_source_SHA256": "06d94fe5c7089af4182528233db70db499105f005739635e8e7e6a5f87a3e0fe",
+      "target": {
+        "workers": 1,
+        "publishers": 8,
+        "frequency_hz": 5,
+        "worker_vcpus": 8,
+        "worker_memory_gib": 8,
+        "historical_vm_memory_gib": 10,
+        "controller_vcpus": 8,
+        "controller_memory_gib": 10,
+        "endpoint_vcpus": 1,
+        "endpoint_memory_gib": 1,
+        "endpoint_vm_cpu_quota": 0.5,
+        "function_cpu": 1,
+        "function_memory_gib": 1,
+        "publisher_cpu": 0.5,
+        "publisher_memory_gib": 0.5
+      },
+      "source_declarations": {
+        "infrastructure": {
+          "provider": "qemu",
+          "cloud_nodes": "2",
+          "cloud_cores": "8",
+          "cloud_memory": "10",
+          "cloud_quota": "1.0",
+          "endpoint_nodes": "8",
+          "endpoint_cores": "1",
+          "endpoint_memory": "1",
+          "endpoint_quota": "0.5",
+          "network_emulation": "True",
+          "wireless_network_preset": "4g",
+          "delete": "True"
+        },
+        "benchmark": {
+          "resource_manager": "kubernetes",
+          "application": "image_classification",
+          "frequency": "5",
+          "application_worker_cpu": "1.0",
+          "application_worker_memory": "1.0"
+        },
+        "execution_model": {
+          "model": "openfaas"
+        }
+      },
+      "selected_protocol": {
+        "fresh_deployments_per_cell": 1,
+        "requests_per_endpoint": 150,
+        "offered_hz_per_endpoint": 5,
+        "max_in_flight_per_endpoint": 1,
+        "min_scale": 1,
+        "max_scale": 5,
+        "input_set": "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1",
+        "interpreter_lifecycle": "create and allocate per invocation from startup-verified bytes",
+        "between_run_variance": "unavailable: one fresh deployment per cell",
+        "historical_repetition_method": "not established; retained driver enumerates one run per cell"
+      },
+      "required_decisions": [
+        "Knative replaces historical OpenFaaS; licensed flower60 replaces historical ImageNet inputs.",
+        "Select worker memory at 1 GiB per vCPU; archived VM memory is separately retained.",
+        "Retain archived controller and endpoint VM sizing; record function and queue allocations separately.",
+        "Use one fresh complete deployment per cell, 150 requests per endpoint at offered 5 Hz, one in flight.",
+        "Corrected function creates and allocates an interpreter per invocation; no historical numerical equivalence.",
+        "Configured max_scale=5 is a ceiling; retain Ready, pending and terminating observations without assuming capacity.",
+        "Endpoint-local HTTP round trips, service intervals and endpoint/controller completion windows remain separate.",
+        "Bind images and fixture to qualified producer receipts; qualify each whole case before scientific figures."
+      ],
+      "held_gates": [
+        "Native HTTP project analysis and scientific figure path are pending; MQTT parsing cannot qualify this case.",
+        "Whole-case effective resources, directed links, serving backend, image provenance and deployment cleanup require run-bound qualification."
+      ]
     }
   ]
 }
