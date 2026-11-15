@@ -5137,6 +5137,26 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
         worker = Machine("owner@worker.example", False)
         self.assertEqual(infrastructure_ansible._physical_interpreter(worker), "/usr/bin/python3")
 
+    def test_remote_physical_probe_preserves_literal_source_at_ssh_shell_boundary(self):
+        """Exercise the real Machine SSH argv, below the earlier process mock boundary."""
+        worker = Machine('owner@worker.example', False)
+        observed = copy.deepcopy(self.observation)
+        observed['identity'].update(user='owner', executable='/usr/bin/python3', version=[3, 10, 12])
+        with mock.patch.object(machine_module, '_run_bounded_command',
+                               return_value=[([json.dumps(observed)], [])]) as dispatch:
+            result = infrastructure_ansible._physical_observe(
+                self.config, worker, '/usr/bin/python3', infrastructure_ansible._PHYSICAL_ORIGIN)
+        argv, shell, _executable, _environment, timeout = dispatch.call_args.args
+        target = argv.index(worker.name)
+        # OpenSSH concatenates these operands into the command interpreted by the remote shell.
+        actual = shlex.split(' '.join(argv[target + 1:]))
+        self.assertEqual(actual, ['/usr/bin/python3', '-I', '-B', '-c',
+                                  infrastructure_ansible._PHYSICAL_PROBE, 'TLS',
+                                  infrastructure_ansible._PHYSICAL_ORIGIN])
+        self.assertFalse(shell)
+        self.assertEqual(timeout, 40)
+        self.assertEqual(result['identity']['version'], [3, 10, 12])
+
     def test_remote_codec_uses_actual_target_version_range(self):
         worker = Machine("owner@worker.example", False)
         for version in ([3, 9, 1], [3, 10, 14], [3, 12, 3], [3, 14, 0],

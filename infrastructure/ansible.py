@@ -266,8 +266,7 @@ def _physical_pairs(pairs):
 def _physical_observe(config, machine, interpreter, origin, *, identity_only=False):
     command = [interpreter, "-I", "-B", "-c", _PHYSICAL_PROBE,
                "identity" if identity_only else "TLS", origin]
-    result = machine.process(config, command, ssh=machine.name, ssh_key=False,
-                             timeout_seconds=40)
+    result = machine.process_on_owner(config, command, timeout_seconds=40)
     if len(result) != 1:
         raise ValueError("physical probe returned an unexpected result count")
     output, errors = result[0]
