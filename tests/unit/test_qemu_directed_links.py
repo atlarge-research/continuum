@@ -7,6 +7,7 @@ from functools import partial
 import os
 from pathlib import Path
 import select
+import shlex
 import socket
 import subprocess
 import tempfile
@@ -15,6 +16,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from infrastructure.directed_links import EndpointPair, LinkProfile, plan_static_links
+from infrastructure import machine as machine_module
 from modules.infrastructure.qemu import directed_links as runtime
 from tests.unit.test_directed_links import _fixture, _network
 from tests.unit.test_tc_policy import native_fixture
@@ -22,6 +24,30 @@ from tests.unit.test_tc_policy import native_fixture
 
 class QemuDirectedLinksTests(unittest.TestCase):
     """Check effective guest scope, preflight ordering and owned process cleanup."""
+
+    def test_guest_transport_preserves_literal_observer_operands(self):
+        """OpenSSH's remote shell receives the complete Python source as one operand."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = self.launch(root)
+            launch.owner = machine_module.Machine('local', True)
+            launch.config.update(ssh_key=str(root / 'key'), ssh_pinned_host_keys=True,
+                                 ssh_known_hosts_file=str(root / 'known_hosts'))
+            report = {'commands': []}
+            command = runtime._command(launch, deployment, report)
+            for argv in (['python3', '-I', '-c', runtime._TC_SOURCE, 'ens2'],
+                         ['ip', '-j', 'route', 'get', '192.0.2.3'],
+                         ['sudo', '-n', 'tc', 'qdisc', 'show', 'dev', 'ens2']):
+                with self.subTest(program=argv[0]), patch.object(
+                        machine_module, '_run_bounded_command', return_value=[(['{}'], [])]
+                ) as execute:
+                    command(1, argv)
+                    final = execute.call_args.args[0]
+                    destination = final.index('--') + 1
+                    self.assertEqual(shlex.split(' '.join(final[destination + 1:])), argv)
+                    self.assertEqual(execute.call_args.args[-1], 30)
+                    self.assertIn('StrictHostKeyChecking=yes', final)
+                    self.assertEqual(report['commands'][-1]['argv'], argv)
 
     def test_retained_network_observes_unchanged_policy_without_reapplying_it(self):
         """A same-plan retained check preserves its baseline and performs no tc mutation."""

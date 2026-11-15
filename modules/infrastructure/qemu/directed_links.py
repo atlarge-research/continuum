@@ -203,7 +203,8 @@ def _command(launch, deployment, report):
         record = {"vm_id": vm_id, "argv": argv, "stdout": [], "stderr": []}
         report["commands"].append(record)
         output, errors = launch.owner.process(
-            launch.config, argv, ssh=f"{guest_login_name(guest.name)}@{guest.ip}",
+            launch.config, [shlex.quote(argument) for argument in argv],
+            ssh=f"{guest_login_name(guest.name)}@{guest.ip}",
             timeout_seconds=timeout,
         )[0]
         record.update(stdout=output, stderr=errors)
