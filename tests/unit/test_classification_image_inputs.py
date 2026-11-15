@@ -125,7 +125,7 @@ class ClassificationImageInputsTests(unittest.TestCase):
         wheel = b"hashed fixture wheel bytes"
         (self.wheels / "fixture-1-py3-none-any.whl").write_bytes(wheel)
         lock = "fixture==1 --hash=sha256:" + hashlib.sha256(wheel).hexdigest() + "\n"
-        for role in ("publisher", "subscriber"):
+        for role in ("publisher", "subscriber", "combined"):
             directory = self.source / role
             (directory / "src").mkdir(parents=True)
             (directory / "Dockerfile").write_text("FROM " + self.recipe._BASE_REF + "\n")
@@ -940,6 +940,48 @@ class ClassificationImageInputsTests(unittest.TestCase):
     def prepare(self, role="publisher", name="prepared"):
         """Enter the shared prepare API with a fresh output allocation."""
         return self.recipe.prepare(role, self.wheels, self.workspace / name)
+
+    def test_combined_preparation_contains_both_verified_asset_and_notice_families(self):
+        receipt = self.prepare('combined', 'combined')
+        expected = json.loads(receipt.read_bytes())
+        context = receipt.parent / 'context'
+        self.assertEqual(expected['role'], 'combined')
+        self.assertEqual(expected['input_set'], self.asset_manifest['input_set'])
+        photos = {row['context_path'] for row in self.asset_manifest['photos']['images']}
+        self.assertEqual({name for name in expected['files'] if name.startswith('src/images/')},
+                         photos)
+        for name, data in self.model.items():
+            self.assertEqual((context / 'src' / name).read_bytes(), data)
+        self.assertEqual((context / 'src/flower60.NOTICE.txt').read_bytes(),
+                         (self.source / 'assets/flower60.NOTICE.txt').read_bytes())
+        self.assertEqual(len(expected['model_labels_notice_binding']['files']), 6)
+        self.assertEqual(expected['distribution'], {
+            'photos': 'approved-flower60-attribution-included',
+            'model_labels_notices': 'versioned-source-notices-included',
+            'publication_authorized': False})
+        self.assertEqual((context / 'src/combined.py').read_bytes(),
+                         (self.source / 'combined/src/combined.py').read_bytes())
+        self.assertEqual(expected['files']['wheels/fixture-1-py3-none-any.whl']['sha256'],
+                         hashlib.sha256((self.wheels / 'fixture-1-py3-none-any.whl')
+                                        .read_bytes()).hexdigest())
+
+    def test_combined_preparation_rejects_mismatched_union_identities_or_overlapping_bytes(self):
+        original = self.recipe._selected_asset_inputs
+        for fault in ('input-set', 'manifest', 'overlap'):
+            def selected(role, cache, descriptor, **kwargs):
+                files, input_set, manifest = original(role, cache, descriptor, **kwargs)
+                if role == 'subscriber':
+                    if fault == 'input-set':
+                        input_set += '-changed'
+                    elif fault == 'manifest':
+                        manifest = '0' * 64
+                    else:
+                        files['src/classification-inputs.json'] += b'changed'
+                return files, input_set, manifest
+            with self.subTest(fault=fault), mock.patch.object(
+                    self.recipe, '_selected_asset_inputs', side_effect=selected):
+                with self.assertRaisesRegex(ValueError, 'Combined asset'):
+                    self.prepare('combined', 'combined-invalid-' + fault)
 
     def archive_bytes(self, entries, *, tail=None):
         """Make tiny literal headers, including intentionally unsupported records."""

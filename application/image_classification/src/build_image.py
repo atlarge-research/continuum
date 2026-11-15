@@ -137,7 +137,7 @@ finally:
     signal.setitimer(signal.ITIMER_REAL,0)
 '''
 _MAX_FILE = 128 * 1024**2
-_ROLES = ("publisher", "subscriber", "function", "http_publisher")
+_ROLES = ("publisher", "subscriber", "function", "http_publisher", "combined")
 
 
 def _http_sources(role):
@@ -700,15 +700,26 @@ def _model_label_notices(binding):
     return inputs
 
 
-def _selected_asset_inputs(role, cache, cache_fd):
+def _selected_asset_inputs(role, cache, cache_fd, *, deadline=None):
     """Select only the fixed licensed photos or exact model/labels from private cache."""
+    if deadline is None:
+        deadline = time.monotonic() + 1800
+    if role == "combined":
+        photos, input_set, manifest = _selected_asset_inputs(
+            "publisher", cache, cache_fd, deadline=deadline)
+        model, model_set, model_manifest = _selected_asset_inputs(
+            "subscriber", cache, cache_fd, deadline=deadline)
+        if input_set != model_set or manifest != model_manifest:
+            raise ValueError("Combined asset input-set or manifest identities differ")
+        if any(photos[name] != model[name] for name in photos.keys() & model.keys()):
+            raise ValueError("Combined asset overlapping bytes differ")
+        return {**photos, **model}, input_set, manifest
     raw = _regular(_SRC / "assets/inputs.json", 2 * 1024**2)
     manifest = json.loads(raw, object_pairs_hook=_unique)
     if (manifest.get("kind") != "ContinuumClassificationAssetInputs"
         or type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1
         or manifest.get("input_set") != _INPUT_SET):
         raise ValueError("Unexpected fixed classification asset manifest")
-    deadline = time.monotonic() + 1800
     inputs = {"src/classification-inputs.json": raw}
     if role == "publisher":
         photos, record = manifest["photos"], _ASSET_ARCHIVES["flower"]
@@ -801,7 +812,8 @@ def prepare(role, wheelhouse, output):
                 inputs["src/" + name] = _regular(_SRC / role / "src" / name)
             recipe_inputs = {name: _sha(_regular(_SRC / role / name))
                              for name in ("docker.sh", "src/requirements.in")}
-        asset_role = "publisher" if role in ("publisher", "http_publisher") else "subscriber"
+        asset_role = ("combined" if role == "combined" else "publisher"
+                      if role in ("publisher", "http_publisher") else "subscriber")
         assets, input_set, manifest_sha256 = _asset_inputs(asset_role)
         inputs.update(assets)
         if role != "http_publisher":
@@ -825,11 +837,11 @@ def prepare(role, wheelhouse, output):
                 "schema_version": 1,
                 "files": {name: record for name, record in files.items()
                           if name.startswith("src/notices/")},
-            } if asset_role == "subscriber" else None,
+            } if asset_role in ("subscriber", "combined") else None,
             "distribution": {"photos": "approved-flower60-attribution-included"
-                             if asset_role == "publisher" else "not_applicable",
+                             if asset_role in ("publisher", "combined") else "not_applicable",
                              "model_labels_notices": "versioned-source-notices-included"
-                             if asset_role == "subscriber" else "not_applicable",
+                             if asset_role in ("subscriber", "combined") else "not_applicable",
                              "publication_authorized": False},
         })
     except BaseException as exc:
