@@ -20,6 +20,7 @@ from modules.benchmarks.execution import (
     BenchmarkExecution, BenchmarkFailure, CaptureFailure, capture, publish_completion,
 )
 from modules.benchmarks.image_classification import resources
+from modules.benchmarks import kernel_resources
 from modules.benchmarks.knative_image_classification import contract, measurements, observations
 from modules.benchmarks.knative_image_classification.publishers import Publisher
 from modules.benchmarks.knative_signal_classification import measurements as signal_measurements
@@ -32,7 +33,8 @@ from modules.software.kubernetes.runtime_assets import check_cri_image, check_pa
 _CID = re.compile(r"[0-9a-f]{64}")
 _ARTIFACTS = ("commands.jsonl", "resources.requested.json", "service.requested.json",
               "namespace.created.json", "service.created.json", "service.final.json",
-              "workload.final.json", "replicas.json", "publishers.json", "measurements.json")
+              "workload.final.json", "replicas.json", "publishers.json", "measurements.json",
+              "kernel_resources.json")
 
 
 def _pod_identity(pod):
@@ -371,9 +373,20 @@ class _Run:
 
     def collect(self):
         """Retain all participants even when one has failed or remains uncertain."""
+        native = [row for rows in self.native_pods.values() for row in rows]
+        publishers = [{"vm_id": publisher.guest.vm_id, "samples": publisher.kernel_samples}
+                      for publisher in self.publishers]
+        complete = (bool(native)
+            and all(len(row.get("kernel_resources", ())) == 2 for row in native)
+            and all(any(sample["status"] == "observed" for sample in row["samples"])
+                    for row in publishers))
+        self.save("kernel_resources.json", {"status": "complete" if complete else "incomplete",
+            "pods": native, "publishers": publishers,
+            "limits": "point observations in the guest kernel; shared ancestors do not establish "
+                      "exclusive capacity; no continuous usage, peak or physical-host cap claim"})
         self.save("replicas.json", {"observations": self.replica_timeline,
-            "native_pods": [receipt for rows in self.native_pods.values() for receipt in rows],
-            "limits": "sampled API and configured CRI resources; no continuous kernel proof"})
+            "native_pods": native,
+            "limits": "sampled API, native policy and kernel points; no continuous kernel proof"})
         errors = []
         for publisher in self.publishers:
             errors.extend(f"publisher-{publisher.guest.vm_id}: " + error
@@ -433,6 +446,7 @@ class _Run:
         """Bind one ready Pod's function, queue and pause on its actual worker."""
         worker = self.workers[proof["node"]]
         first_query = len(tuple((self.directory / "benchmark").glob("query-*.json")))
+        kernel = []
         for observed in proof["containers"]:
             role = observed["role"]
             image = self.images[role][1]
@@ -441,6 +455,17 @@ class _Run:
             verify_container(actual, observed, image.identity.config_digest)
             if role == "function":
                 resources.cri_policy(actual, resources.allocations(self.options)["subscriber"])
+            allocation = (resources.allocations(self.options)["subscriber"] if role == "function"
+                          else {"cpu_millicores": 1000, "memory_bytes": 256 * 2**20})
+            request = {"pid": actual["info"]["pid"], "container_id": observed["container_id"],
+                       "runtime": "cri", "pod_uid": proof["pod_uid"]}
+            sample = self.sample_kernel(worker, request, allocation)
+            rechecked = json.loads(self.command(worker,
+                ("sudo", "-n", "crictl", "inspect", "-o", "json", observed["container_id"])))
+            verify_container(rechecked, observed, image.identity.config_digest)
+            if rechecked["info"]["pid"] != request["pid"]:
+                raise ValueError("Native process changed around kernel collection")
+            kernel.append({"role": role, **sample})
             actual_image = json.loads(self.command(worker,
                 ("sudo", "-n", "crictl", "inspecti", "-o", "json", image.immutable_ref)))
             check_cri_image(actual_image, image.immutable_ref, image.identity.config_digest)
@@ -467,8 +492,20 @@ class _Run:
         check_cri_image(actual_image, pause.immutable_ref, pause.identity.config_digest)
         self.observe("pause", worker, actual_image["status"]["id"])
         last_query = len(tuple((self.directory / "benchmark").glob("query-*.json")))
-        return {"pod": proof, "vm_id": worker.vm_id,
+        return {"pod": proof, "vm_id": worker.vm_id, "kernel_resources": kernel,
                 "queries": [f"query-{index}" for index in range(first_query, last_query)]}
+
+    def sample_kernel(self, guest, request, allocation):
+        """Keep the raw native query before validating actual guest-kernel policy and counters."""
+        index = len(tuple((self.directory / "benchmark").glob("query-*.json")))
+        try:
+            raw = json.loads(self.command(guest, kernel_resources.arguments(request)))
+        except RuntimeError as error:
+            raise ValueError("Kernel collector read failed without disappearance proof") from error
+        proof = kernel_resources.verify(raw, request, allocation)
+        if proof["status"] != "matches" or proof["usage"]["memory_events"]["oom_kill"]:
+            raise ValueError("Native kernel policy is restricted or reports OOM kills")
+        return {"request": request, "proof": proof, "query": f"query-{index}"}
 
     def cleanup(self):
         """Attempt each independent removal only after rechecking its exact owned identity."""

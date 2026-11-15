@@ -12,6 +12,7 @@ from unittest.mock import Mock, patch
 
 from modules.benchmarks.knative_image_classification.publishers import Publisher
 from modules.benchmarks.knative_image_classification import contract, runtime
+from modules.benchmarks.kernel_resources import ProcessDisappeared
 from tests.unit.test_knative_classification_contract import prepared_case
 
 
@@ -77,6 +78,7 @@ class KnativePublisherTests(unittest.TestCase):
                                 identity=SimpleNamespace(manifest_digest="sha256:" + "a" * 64,
                                                          config_digest="sha256:" + "b" * 64))
         run = SimpleNamespace(token="c" * 32, host="function.continuum.test",
+                              procedure=contract.PROCEDURE,
                               route="http://192.0.2.1:31080/classify",
                               options={"count": 150, "frequency_hz": 5,
                                        "application_endpoint_cpu": .5,
@@ -87,6 +89,84 @@ class KnativePublisherTests(unittest.TestCase):
                               save=Mock(), observe=Mock(), forwards=Mock())
         publisher = Publisher(run, SimpleNamespace(vm_id=vm_id, name=f"endpoint{vm_id}"))
         return publisher, run
+
+    def test_kernel_sample_binds_running_docker_pid_and_keeps_short_exit_unobserved(self):
+        """A terminal publisher cannot receive a fabricated kernel-resource pass."""
+        running = {"Running": True, "Status": "running", "Pid": 123,
+                   "ExitCode": 0, "OOMKilled": False}
+        exited = {**running, "Running": False, "Status": "exited", "Pid": 0}
+        for before, after, fault, expected in (
+                (running, running, None, "observed"),
+                (exited, None, None, "unobserved"),
+                (running, exited, None, "unobserved"),
+                (running, exited, ProcessDisappeared("native process disappeared"), "unobserved"),
+                (running, running, RuntimeError("native read failed"), "raise"),
+                (running, exited, ValueError("policy differs"), "raise"),
+                (running, {**running, "Pid": 124}, None, "raise")):
+            with self.subTest(before=before, after=after, fault=fault):
+                publisher, run = self.make_publisher()
+                publisher.container_id = "d" * 64
+                run.sample_kernel = Mock(return_value={"proof": {"status": "matches"}},
+                                          side_effect=fault)
+                replies = [{"State": before}] + ([{"State": after}] if after else [])
+                with patch.object(Publisher, "inspect", side_effect=replies):
+                    if expected == "raise":
+                        with self.assertRaises((RuntimeError, ValueError)):
+                            publisher.sample_kernel()
+                    else:
+                        publisher.sample_kernel()
+                        self.assertEqual(publisher.kernel_samples[0]["status"], expected)
+                if before["Running"]:
+                    request = run.sample_kernel.call_args.args[1]
+                    self.assertEqual(request, {"pid": 123, "container_id": "d" * 64,
+                                               "runtime": "docker", "pod_uid": None})
+                else:
+                    run.sample_kernel.assert_not_called()
+
+    def test_collector_validation_survives_transport_and_cannot_be_hidden_by_exit(self):
+        """Actual collector failures cross the normal raw command boundary with their category."""
+        from tests.unit.test_kernel_resources import KernelResourcesTests  # pylint: disable=import-outside-toplevel
+        for fault in ("validation", "disappearance", "transport"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                fixture = KernelResourcesTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                directory = Path(temporary) / ("a" * 32)
+                (directory / "benchmark").mkdir(parents=True)
+                prepared = prepared_case()
+                guest = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3")
+                deployment = SimpleNamespace(known_hosts=Path("/tmp/test-known-hosts"),
+                                               ssh_key=Path("/tmp/test-key"))
+                run = runtime._Run(directory, prepared.experiment, prepared.plan, deployment,
+                    None, SimpleNamespace(endpoint_ids=(3,)), {3: guest}, {})
+                publisher = run.publishers[0]
+                publisher.container_id = "d" * 64
+                request = {"pid": 123, "container_id": publisher.container_id,
+                           "runtime": "docker", "pod_uid": None}
+                if fault == "disappearance":
+                    (fixture.proc / "123/stat").unlink()
+                # Validation case uses the real collector's wrong native cgroup identity error.
+                raw = runtime.kernel_resources.invoke(request, proc_root=fixture.proc,
+                                                       cgroup_root=fixture.cgroups)
+                running = {"Running": True, "Status": "running", "Pid": 123,
+                           "ExitCode": 0, "OOMKilled": False}
+                exited = {**running, "Running": False, "Status": "exited", "Pid": 0}
+                response = ((1, b"", b"collector transport failed") if fault == "transport" else
+                            (0, json.dumps(raw).encode(), b""))
+                with patch.object(Publisher, "inspect", side_effect=[{"State": running},
+                        {"State": exited}]) as inspect, \
+                     patch.object(runtime, "capture", return_value=response):
+                    if fault == "disappearance":
+                        publisher.sample_kernel()
+                        self.assertEqual(publisher.kernel_samples[0]["status"], "unobserved")
+                        self.assertEqual(inspect.call_count, 2)
+                    else:
+                        with self.assertRaises(ValueError):
+                            publisher.sample_kernel()
+                        self.assertEqual(inspect.call_count, 1)
+                        self.assertEqual(publisher.kernel_samples, [])
+                self.assertEqual((directory / "benchmark/query-0.stdout").read_bytes(), response[1])
+                self.assertEqual((directory / "benchmark/query-0.stderr").read_bytes(), response[2])
 
     def test_failed_inspection_keeps_actual_partial_streams(self):
         """A damaged container observation cannot erase its independently available logs."""

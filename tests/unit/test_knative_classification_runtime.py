@@ -80,7 +80,7 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
         """Real container/image/pause validators reject a foreign peer's native identity."""
         # The capture callback runs synchronously inside each subtest, never after its loop.
         # pylint: disable=cell-var-from-loop
-        for wrong in (False, True, "missing-sandbox"):
+        for wrong in (False, True, "missing-sandbox", "changed-pid"):
             with self.subTest(wrong=wrong), tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary) / ("a" * 32)
                 (directory / "benchmark").mkdir(parents=True)
@@ -98,6 +98,7 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
                 run.deployment = SimpleNamespace(known_hosts=Path("/tmp/unused-known-hosts"),
                                                  ssh_key=Path("/tmp/unused-test-key"))
                 targets = []
+                inspections = {}
 
                 def capture(argv, _payload, _timeout):
                     args = shlex.split(argv[-1])
@@ -108,6 +109,11 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
                         pod, observed = bindings[args[-1]]
                         self.assertEqual(node, pod["node"])
                         role = observed["role"]
+                        cid = observed["container_id"]
+                        inspections[cid] = inspections.get(cid, 0) + 1
+                        pid = 100 + int(cid[-4:], 16)
+                        if wrong == "changed-pid" and inspections[cid] == 2:
+                            pid += 1
                         payload = {"status": {"id": observed["container_id"],
                             "state": "CONTAINER_RUNNING",
                             "imageRef": observed["container"]["image"],
@@ -117,7 +123,8 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
                                 "io.kubernetes.pod.name": pod["pod"],
                                 "io.kubernetes.pod.namespace": run.namespace,
                                 "io.kubernetes.container.name": observed["container"]["name"]}},
-                            "info": {"runtimeType": "io.containerd.runc.v2", "runtimeSpec": {
+                            "info": {"pid": pid, "runtimeType": "io.containerd.runc.v2",
+                                "runtimeSpec": {
                                 "linux": {"resources": {"cpu": {"quota": 100000, "period": 100000},
                                     "memory": {"limit": 2**30 if role == "function"
                                                else 256*2**20}}}}}}
@@ -137,28 +144,64 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
                         payload = {"status": {"id": "f" * 64}, "info": {"image": "pause-ref"}}
                     return 0, json.dumps(payload).encode(), b""
 
-                with patch.object(runtime, "capture", side_effect=capture):
+                with patch.object(runtime, "capture", side_effect=capture), \
+                     patch.object(runtime._Run, "sample_kernel", return_value={
+                         "query": "explicit-fake-kernel-query", "proof": {"status": "matches"}}):
                     if wrong == "missing-sandbox":
                         with self.assertRaises(runtime._PodReadRace) as caught:
                             run.bind_ready_pods(proof)
                         self.assertEqual(caught.exception.identity,
                                          runtime._pod_identity(proof["pods"][0]))
                         self.assertIn("disappeared", str(caught.exception))
+                    elif wrong == "changed-pid":
+                        with self.assertRaisesRegex(ValueError, "process changed"):
+                            run.bind_ready_pods(proof)
                     elif wrong:
                         with self.assertRaisesRegex(ValueError, "native container identity"):
                             run.bind_ready_pods(proof)
                     else:
                         run.bind_ready_pods(proof)
-                        self.assertEqual(targets, ["worker"] * 7 + ["other-worker"] * 7)
+                        self.assertEqual(targets, ["worker"] * 9 + ["other-worker"] * 9)
                         self.assertEqual(len(run.native_pods), 2)
                         self.assertEqual({vm_id for _role, vm_id in run.placements}, {1, 2})
-                        self.assertTrue(all(len(rows[0]["queries"]) == 7
+                        self.assertTrue(all(len(rows[0]["queries"]) == 9
                                             for rows in run.native_pods.values()))
                         run.bind_ready_pods(proof)
-                        self.assertEqual(len(targets), 14)
+                        self.assertEqual(len(targets), 18)
                         run.bind_ready_pods(proof, force=True)
-                        self.assertEqual(len(targets), 28)
+                        self.assertEqual(len(targets), 36)
                         self.assertTrue(all(len(rows) == 2 for rows in run.native_pods.values()))
+
+    def test_kernel_query_keeps_native_request_and_rejects_restricted_policy_or_oom(self):
+        """The shared transport uses the fixed collector, then independently verifies raw bytes."""
+        from tests.unit.test_kernel_resources import KernelResourcesTests  # pylint: disable=import-outside-toplevel
+        fixture = KernelResourcesTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        original = fixture.collect()
+        run = self.make_run(Path("/tmp") / ("a" * 32))
+        for fault in (None, "ancestor", "oom"):
+            with self.subTest(fault=fault):
+                raw = deepcopy(original)
+                if fault == "ancestor":
+                    for when in ("before", "after"):
+                        raw[when]["limits"][1]["cpu_max"] = "50000 100000"
+                if fault == "oom":
+                    raw["usage"]["memory_events"] = "oom_kill 1\n"
+                with patch.object(runtime._Run, "command",
+                                  return_value=json.dumps(raw).encode()) as command:
+                    if fault:
+                        with self.assertRaisesRegex(ValueError, "restricted or reports OOM"):
+                            run.sample_kernel(run.publishers[0].guest, fixture.request,
+                                              fixture.allocation)
+                    else:
+                        sample = run.sample_kernel(run.publishers[0].guest, fixture.request,
+                                                   fixture.allocation)
+                        self.assertEqual(sample["proof"]["status"], "matches")
+                        arguments = command.call_args.args[1]
+                        self.assertEqual(arguments[:6],
+                                         ("sudo", "-n", "/usr/bin/python3", "-I", "-B", "-c"))
+                        self.assertEqual(json.loads(arguments[-1]), fixture.request)
 
     def test_native_read_race_has_only_one_refresh_and_never_hides_policy_failure(self):
         """Changed replica reads can be rebound once, without renewing the absolute deadline."""

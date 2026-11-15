@@ -1,10 +1,11 @@
 """One endpoint's finite publisher, evidence and independent cleanup authority."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 import re
 from typing import TYPE_CHECKING
 
+from modules.benchmarks.kernel_resources import ProcessDisappeared
 from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification import resources
 from modules.benchmarks.knative_image_classification import contract
@@ -24,6 +25,7 @@ class Publisher:
     image_id: str | None = None
     create_attempted: bool = False
     directory_created: bool = False
+    kernel_samples: list = field(default_factory=list)
 
     def artifact(self, suffix):
         """Name raw evidence by the exact planned endpoint VM ID."""
@@ -106,6 +108,38 @@ class Publisher:
         """Start only the exact newly created container, under the group's deadline."""
         self.inspect()
         self.docker("start", self.container_id)
+        self.sample_kernel()
+
+    def sample_kernel(self):
+        """Observe a running finite publisher or retain an explicit unobserved terminal window."""
+        state = self.inspect()["State"]
+        if not state["Running"]:
+            self.kernel_samples.append({"status": "unobserved", "state": state,
+                "reason": "publisher was no longer running at the first kernel observation"})
+            return
+        request = {"pid": state["Pid"], "container_id": self.container_id,
+                   "runtime": "docker", "pod_uid": None}
+        try:
+            sample = self.run.sample_kernel(self.guest, request,
+                resources.allocations(self.run.options)["publisher"])
+        except ProcessDisappeared as error:
+            after = self.inspect()["State"]
+            if (after["Running"] or after["Status"] != "exited"
+                or after["ExitCode"] != 0 or after["OOMKilled"]):
+                raise
+            self.kernel_samples.append({"status": "unobserved", "request": request,
+                "state": after, "reason": "kernel read failed and publisher is now exited",
+                "error": str(error)})
+            return
+        after = self.inspect()["State"]
+        if after["Running"] and after["Pid"] == request["pid"]:
+            self.kernel_samples.append({"status": "observed", **sample})
+        elif (not after["Running"] and after["Status"] == "exited"
+              and after["ExitCode"] == 0 and not after["OOMKilled"]):
+            self.kernel_samples.append({"status": "unobserved", "state": after, **sample,
+                "reason": "publisher exited before the closing Docker process binding"})
+        else:
+            raise ValueError("Publisher process changed around kernel collection")
 
     def inspect(self):
         """Bind Docker ownership, image, networking and configured resources."""
