@@ -4882,6 +4882,38 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
         self.assertNotIn("ANSIBLE_COLLECTIONS_PATH", environment)
         self.assertNotIn("ANSIBLE_CALLBACK_PLUGINS", environment)
 
+    def test_physical_inventory_uses_operator_trust_and_guest_inventory_keeps_pins(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            'ANSIBLE_SSH_ARGS': '-o StrictHostKeyChecking=no -o UserKnownHostsFile=/ambient',
+        }):
+            config = {'base': directory, 'infrastructure': {'base_path': directory},
+                      'ssh_pinned_host_keys': True, 'ssh_known_hosts_file': '/private/guest-pins'}
+            runner = infrastructure_ansible.AnsibleRunner(config, (self.machine,))
+            for inventory in ('machine', 'machines', 'physical', 'vms'):
+                for batch in (False, True):
+                    with self.subTest(inventory=inventory, batch=batch), mock.patch.object(
+                        self.machine, 'process', return_value=[[[], []]],
+                    ) as process:
+                        options = {'inventory': inventory,
+                                   'env': {'ANSIBLE_SSH_ARGS': '-o StrictHostKeyChecking=no'}}
+                        if batch:
+                            runner.run_playbooks(['fixture.yml'], **options)
+                        else:
+                            runner.run_playbook('fixture.yml', **options)
+                        environment = process.call_args.kwargs['env']
+                        arguments = shlex.split(environment['ANSIBLE_SSH_ARGS'])
+                        self.assertIn('StrictHostKeyChecking=yes', arguments)
+                        self.assertIn('ControlMaster=no', arguments)
+                        self.assertIn('ControlPath=none', arguments)
+                        self.assertEqual(environment['ANSIBLE_HOST_KEY_CHECKING'], 'True')
+                        if inventory == 'vms':
+                            self.assertIn('UserKnownHostsFile="/private/guest-pins"', arguments)
+                            self.assertIn('HostKeyAlgorithms=ssh-ed25519', arguments)
+                        else:
+                            self.assertFalse(any(option.startswith(('UserKnownHostsFile=',
+                                'GlobalKnownHostsFile=', 'HostKeyAlgorithms='))
+                                for option in arguments))
+
     def test_physical_callback_requires_exact_typed_bound_proof(self):
         import hashlib
         output = "native stdout"

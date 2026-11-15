@@ -376,7 +376,7 @@ def _physical_native(config, machine, interpreter, origin):
             "ANSIBLE_BECOME": "False",
             "ANSIBLE_REMOTE_TMP": str(root / "remote") if machine.is_local
             else "~/.continuum-physical-python/tmp",
-        }, scoped=True)
+        }, scoped=True, physical=True)
         command = runner._build_command(  # pylint: disable=protected-access
             str(root / "probe.json"), inventory="machine",
         )
@@ -555,7 +555,8 @@ class AnsibleRunner:
             tuple[list[str], list[str]]: stdout and stderr lines.
         """
         command = self._build_command(playbook_path, inventory=inventory, extra_vars=extra_vars)
-        result = self._executor.process(self.config, command, env=self._env(env))[0]
+        environment = self._env(env, physical=inventory in ('machine', 'machines', 'physical'))
+        result = self._executor.process(self.config, command, env=environment)[0]
         if check:
             check_output(result)
         return result
@@ -573,7 +574,8 @@ class AnsibleRunner:
             list[tuple[list[str], list[str]]]: Result per command.
         """
         commands = [self._build_command(playbook, inventory=inventory) for playbook in playbooks]
-        results = self._executor.process(self.config, commands, env=self._env(env))
+        environment = self._env(env, physical=inventory in ('machine', 'machines', 'physical'))
+        results = self._executor.process(self.config, commands, env=environment)
         if check:
             for command, (output, error) in zip(commands, results):
                 logging.debug("Check output for command [%s]", " ".join(command))
@@ -706,8 +708,8 @@ class AnsibleRunner:
                 raise ValueError("scoped physical callback requires a recorded core identity") from exc
         return True
 
-    def _env(self, env=None, *, scoped=False):
-        if type(scoped) is not bool:
+    def _env(self, env=None, *, scoped=False, physical=False):
+        if type(scoped) is not bool or type(physical) is not bool:
             raise ValueError("scoped execution marker must be internal boolean")
         controlled = scoped or self.config.get("ssh_pinned_host_keys") or self._physical_scope()
         merged = os.environ.copy()
@@ -722,9 +724,17 @@ class AnsibleRunner:
                       if not key.startswith(("ANSIBLE_COLLECTIONS_", "ANSIBLE_CALLBACK_PLUGINS"))}
         if self.config.get("ssh_pinned_host_keys"):
             merged["ANSIBLE_HOST_KEY_CHECKING"] = "True"
-            merged["ANSIBLE_SSH_ARGS"] = shlex.join(
-                scoped_ssh_options(self.config["ssh_known_hosts_file"]),
-            )
+            if physical:
+                # Worker trust belongs to the operator's verified physical hosts.
+                merged['ANSIBLE_SSH_ARGS'] = shlex.join((
+                    '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+                    '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
+                    '-o', 'ConnectTimeout=10',
+                ))
+            else:
+                merged["ANSIBLE_SSH_ARGS"] = shlex.join(
+                    scoped_ssh_options(self.config["ssh_known_hosts_file"]),
+                )
         if controlled:
             self._scoped_callback(merged)
         return merged
