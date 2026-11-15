@@ -1,6 +1,7 @@
 """Admit the first finite Knative image slice before any runtime effect."""
 
 from dataclasses import replace
+import hashlib
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from unittest.mock import Mock, patch
 # pylint: disable=protected-access
 
 from modules.benchmarks.knative_image_classification import runtime
+from modules.benchmarks.result_bundle import load_result_bundle
 from tests.unit.test_knative_classification_contract import prepared_case
 
 
@@ -106,3 +108,27 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
             run.forwards.assert_live.assert_not_called()
             self.assertEqual((directory / "benchmark/query-0.stdout").read_bytes(), b"partial")
             self.assertEqual((directory / "benchmark/query-0.stderr").read_bytes(), b"error")
+
+    def test_failed_runtime_finalizes_real_resolved_options_into_portable_bundle(self):
+        """Immutable resolved configuration must remain serializable on the failure path."""
+        prepared = prepared_case()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / ("a" * 32)
+            directory.mkdir(mode=0o700)
+            (directory / "experiment_lock.json").write_bytes(prepared.serialized)
+            with patch.object(runtime, "_scope", side_effect=ValueError("pre-effect failure")), \
+                 self.assertRaises(runtime.BenchmarkFailure) as caught:
+                runtime.run_benchmark(prepared.experiment, prepared.plan, None,
+                                      None, (), None, directory)
+            completion = SimpleNamespace(directory=directory, run_id="run",
+                lock_sha256=hashlib.sha256(prepared.serialized).hexdigest(),
+                phase_completed="software", benchmark=None, primary_failure=caught.exception,
+                teardown_failure=None, cleanup="verified")
+            runtime.finalize_result(completion)
+            receipt = load_result_bundle(directory)
+            self.assertFalse(receipt["acceptance"]["passed"])
+            self.assertEqual(receipt["outcome"]["status"], "invalid_input")
+            self.assertEqual(receipt["resolved_inputs"]["backend"], "knative")
+            self.assertEqual(receipt["resolved_inputs"]["asset_manifest_sha256"],
+                             runtime.protocol.MANIFEST_SHA256)
+            self.assertEqual(receipt["resolved_inputs"]["count"], 150)

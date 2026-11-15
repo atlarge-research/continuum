@@ -507,7 +507,10 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 errors = run.cleanup()
                 cleanup = "failed" if errors else "succeeded"
                 cleanup_detail = "; ".join(errors) or None
-    evidence = BenchmarkExecution(contract.PROCEDURE, experiment.benchmark.config, _ARTIFACTS,
+    inputs = {key: value for key, value in experiment.benchmark.config.items()
+              if key != "image_pins"}
+    inputs.update(backend="knative", asset_manifest_sha256=protocol.MANIFEST_SHA256)
+    evidence = BenchmarkExecution(contract.PROCEDURE, inputs, _ARTIFACTS,
         dict(run.artifacts) if run else {}, tuple(run.observed.values()) if run else (),
         tuple(run.placements.values()) if run else (), counts, metrics, status, detail,
         cleanup, cleanup_detail)
