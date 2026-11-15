@@ -1944,13 +1944,34 @@ def validate_canonical_base_install(config, machines, base_installer):
 
 def _install_canonical_base_recipes(config, selected_entries, base_installer, *,
                                     before=None, bound=()):
+    pending = []
     for owner, name, _normalized, _reason in selected_entries:
         recipe = _canonical_base_recipe(config, name)
         if recipe.playbooks:
-            if before is not None:
-                _verify_base_bindings(config, owner, before, bound)
-            ip = owner.base_ips[owner.base_names.index(name)]
-            base_installer(owner, name, ip, recipe)
+            pending.append((owner, name, recipe))
+
+    def install(owner, name, recipe):
+        if before is not None:
+            _verify_base_bindings(config, owner, before, bound)
+        ip = owner.base_ips[owner.base_names.index(name)]
+        base_installer(owner, name, ip, recipe)
+
+    if len(pending) <= 1:
+        for entry in pending:
+            install(*entry)
+        return
+    failures = []
+    with ThreadPoolExecutor(max_workers=min(4, len(pending))) as executor:
+        futures = [executor.submit(install, *entry) for entry in pending]
+        for future in futures:
+            try:
+                future.result()
+            except BaseException as error:
+                failures.append(error)
+    if failures:
+        for error in failures[1:]:
+            failures[0].add_note(f"Additional base installer failure: {error!r}")
+        raise failures[0]
 
 
 def _verify_canonical_base_snapshot(config, machines, entries, timezone, expected_by_slot):
