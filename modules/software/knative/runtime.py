@@ -2,16 +2,19 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from functools import partial
 import hashlib
 import json
 from ipaddress import IPv4Address
+import os
 import re
+import stat
 import time
 from uuid import UUID, uuid4
 
 import yaml
 
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from infrastructure.qemu.qemu import BaseRecipe
 from infrastructure.orchestration_schema import guest_login_name
@@ -20,7 +23,9 @@ from input.configuration.image_requirements import ImageDeclaration, verified_im
 from input.configuration.resolved_experiment import ModuleIdentity
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from modules.infrastructure.qemu.deployment_state import GuestBinding
-from modules.runtime_dispatch import PreparedSoftware, SoftwareContext, SoftwareRuntime
+from modules.runtime_dispatch import (
+    PreparedSoftware, RetainedSoftwareEvidence, SoftwareContext, SoftwareRuntime,
+)
 from modules.software.phase_execution import retained_query
 from modules.software.knative.descriptor import validate_binding
 from modules.software.knative import runtime_assets as assets
@@ -225,77 +230,93 @@ def _record(context, name, value):
     write_private_receipt(path, raw, "Knative module evidence")
 
 
-def _json_query(context, guest, arguments):
-    return json.loads("\n".join(retained_query(context, guest, arguments)))
+def _prewarm_images(context, installation):
+    """Pull fresh installation inputs only; retained verification never calls this."""
+    context.forwards.assert_live()
+    _verify_provider(installation, partial(retained_query, context))
+    for _role, reference, _config, targets in installation.images:
+        for guest in installation.guests:
+            if guest.vm_id in targets:
+                context.forwards.assert_live()
+                retained_query(context, guest, ("sudo", "-n", "crictl", "pull", reference),
+                               timeout=120)
 
 
-def _kubectl(context, controller, *arguments):
-    return _json_query(context, controller,
-                       ("kubectl", "--request-timeout=10s", *arguments, "-o", "json"))
-
-
-def _verify_platform(context, installation, documents):
-    """Observe actual fresh platform resources; do not claim a serving Revision exists."""
+def _verify_provider(installation, query):
+    """Check actual provider version and assigned node identities before image effects."""
     controller, = (guest for guest in installation.guests
                    if guest.vm_id in installation.controller_vm_ids)
-    version = _kubectl(context, controller, "version")
+    version = json.loads("\n".join(query(controller,
+        ("kubectl", "--request-timeout=10s", "version", "-o", "json"))))
     if any(version[side]["gitVersion"] != "v1.35.0"
            for side in ("clientVersion", "serverVersion")):
         raise ValueError("Knative installed provider version differs")
-    observations.verify_nodes(_kubectl(context, controller, "get", "nodes"), installation.guests)
+    nodes = json.loads("\n".join(query(controller,
+        ("kubectl", "--request-timeout=10s", "get", "nodes", "-o", "json"))))
+    observations.verify_nodes(nodes, installation.guests)
+
+
+def _verify_platform(context, installation, documents, *, retained=False, query=None):
+    """Observe platform resources; retained verification never pulls or repairs them."""
+    controller, = (guest for guest in installation.guests
+                   if guest.vm_id in installation.controller_vm_ids)
+    if query is None:
+        query = partial(retained_query, context)
+
+    def json_query(guest, arguments):
+        return json.loads("\n".join(query(guest, arguments)))
+
+    def kubectl(*arguments):
+        return json_query(controller,
+                          ("kubectl", "--request-timeout=10s", *arguments, "-o", "json"))
+
+    _verify_provider(installation, query)
     for _role, reference, config_digest, targets in installation.images:
         for guest in installation.guests:
             if guest.vm_id not in targets:
                 continue
-            context.forwards.assert_live()
-            retained_query(context, guest, ("sudo", "-n", "crictl", "pull", reference), timeout=120)
-            actual = _json_query(context, guest,
-                                 ("sudo", "-n", "crictl", "inspecti", "-o", "json", reference))
+            actual = json_query(guest,
+                                ("sudo", "-n", "crictl", "inspecti", "-o", "json", reference))
             check_cri_image(actual, reference, config_digest)
     deadline = time.monotonic() + 600
     while True:
-        context.forwards.assert_live()
         snapshot = {kind: [] for kind in
                     ("deployments", "replicasets", "pods", "services", "endpointslices")}
         for namespace in ("knative-serving", "kourier-system"):
             for kind in snapshot:
-                snapshot[kind].extend(_kubectl(context, controller, "get", kind,
-                                               "-n", namespace)["items"])
+                snapshot[kind].extend(kubectl("get", kind, "-n", namespace)["items"])
         try:
             proof = observations.verify_workloads(documents, snapshot,
                                                   controller.name.replace("_", ""))
             break
         except observations.ReadinessPending:
-            if time.monotonic() >= deadline:
+            if retained or time.monotonic() >= deadline:
                 raise
             time.sleep(5)
     refs = {reference: config for _role, reference, config, _targets in installation.images}
     for container in proof["containers"]:
-        actual = _json_query(context, controller,
-                             ("sudo", "-n", "crictl", "inspect", "-o", "json",
-                              container["container_id"]))
+        actual = json_query(controller, ("sudo", "-n", "crictl", "inspect", "-o", "json",
+                                          container["container_id"]))
         observations.verify_container(actual, container, refs[container["container"]["image"]])
     queue_ref, = (reference for role, reference, _config, _targets in installation.images
                   if role == "queue-proxy")
-    queue = _kubectl(context, controller, "get", "images.caching.internal.knative.dev",
-                     "queue-proxy", "-n", "knative-serving")
-    config = _kubectl(context, controller, "get", "configmap", "config-deployment",
-                      "-n", "knative-serving")
-    network = _kubectl(context, controller, "get", "configmap", "config-network",
-                       "-n", "knative-serving")
-    features = _kubectl(context, controller, "get", "configmap", "config-features",
-                        "-n", "knative-serving")
+    queue = kubectl("get", "images.caching.internal.knative.dev", "queue-proxy",
+                    "-n", "knative-serving")
+    config = kubectl("get", "configmap", "config-deployment", "-n", "knative-serving")
+    network = kubectl("get", "configmap", "config-network", "-n", "knative-serving")
+    features = kubectl("get", "configmap", "config-features", "-n", "knative-serving")
     if (queue["spec"]["image"] != queue_ref
         or config["data"]["queue-sidecar-image"] != queue_ref
         or network["data"]["ingress-class"] != "kourier.ingress.networking.knative.dev"
         or features["data"].get("kubernetes.podspec-affinity") != "enabled"):
         raise ValueError("Knative queue or ingress configuration differs")
-    observations.verify_nodes(_kubectl(context, controller, "get", "nodes"), installation.guests)
+    observations.verify_nodes(kubectl("get", "nodes"), installation.guests)
     _record(context, "platform-verification.json", {
         "deployments": proof["deployments"], "containers": proof["containers"],
         "queue_image_uid": queue["metadata"]["uid"],
-        "queue_image_prepared_on": list(context.selection.assigned_vm_ids),
-        "serving_revision_verified": False, "retained_continuation_verified": False,
+        "queue_image_prepared_on": [] if retained else list(context.selection.assigned_vm_ids),
+        "queue_image_verified_on": list(context.selection.assigned_vm_ids),
+        "serving_revision_verified": False, "retained_continuation_verified": retained,
         "resource_claim": "native configured limits; no kernel enforcement or usage claim",
     })
 
@@ -366,10 +387,115 @@ def prepare(context):
         if index != 0:
             raise ValueError("Knative has exactly one installation action")
         context.forwards.assert_live()
+        _prewarm_images(context, installation)
         _verify_platform(context, installation, documents)
 
     return PreparedSoftware((inventory,), after_action)
 
 
-# Retained continuation remains unavailable until it has its own native qualification.
-RUNTIME = SoftwareRuntime("knative", preflight, base_recipe, prepare)
+def _retained_installation(context, prior):
+    """Bind installed identities to the predecessor without creating transport authority."""
+    if (not isinstance(prior, RetainedSoftwareEvidence)
+        or not isinstance(prior.images, PreparedImageBatch)
+        or context.forwards is not None or context.staged_images):
+        raise ValueError("Knative retained verification requires unstaged predecessor metadata")
+    authority = prior.registry_authority
+    match = re.fullmatch(r"127\.0\.0\.1:([0-9]{1,5})", authority)
+    if match is None or not 1024 <= int(match[1]) <= 65535:
+        raise ValueError("Knative retained registry authority differs")
+    selection, controllers, workers = _selection(context, prior.prior.experiment)
+    if validate_binding(prior.prior.experiment, selection).config.get("kube_version") != "v1.35.0":
+        raise ValueError("Knative retained provider version differs")
+    guests = context.assigned_guests
+    previous = {guest.vm_id: guest for guest in prior.state.guests}
+    if (tuple(guest.vm_id for guest in guests) != selection.assigned_vm_ids
+        or any(previous.get(guest.vm_id) != guest for guest in guests)
+        or len(previous) != len(prior.state.guests)):
+        raise ValueError("Knative retained guests differ from their predecessor")
+    phase, = (item for item in prior.prior.plan.phases if item.phase == "software")
+    if prior.images.declarations != phase.images:
+        raise ValueError("Knative retained image metadata differs from the predecessor plan")
+    expected = assets.group_image_declarations(selection, "software.module:" + selection.id,
+                                                controllers, workers)
+    for declarations in (context.images, phase.images):
+        selected = tuple(row for row in declarations
+                         if row.owner == "software.module:" + selection.id)
+        if sorted(selected, key=lambda image: image.role) != list(expected):
+            raise ValueError("Knative retained image obligations differ")
+    images = []
+    for declaration in expected:
+        identity = prior.images.sources.get((declaration.source_ref, declaration.platform,
+                                              declaration.expected_config_digest))
+        if (identity is None or identity.platform != "linux/amd64"
+            or identity.manifest_digest != declaration.source_manifest_digest
+            or identity.config_digest != declaration.expected_config_digest):
+            raise ValueError("Knative retained image identity differs")
+        reference = (authority + "/" + declaration.local_name.partition(":")[0]
+                     + "@" + identity.manifest_digest)
+        images.append((declaration.role, reference, identity.config_digest,
+                       declaration.target_vm_ids))
+    index, = (index for index, module in enumerate(prior.prior.experiment.software)
+              if module.id == selection.id)
+    source_root = prior.directory / "software" / f"module-{index}" / "sources"
+    sources = {}
+    for name, expected_source in assets.SOURCE["files"].items():
+        descriptor = os.open(source_root / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size != expected_source["bytes"]):
+                raise ValueError("Knative retained source is not its private pinned member")
+            raw = stream.read(expected_source["bytes"] + 1)
+        if (len(raw) != expected_source["bytes"]
+            or hashlib.sha256(raw).hexdigest() != expected_source["sha256"]):
+            raise ValueError("Knative retained source identity differs")
+        sources[name] = raw
+    placement = {"controllers": tuple(guest.name.replace("_", "") for guest in guests
+                                      if guest.vm_id in controllers),
+                 "workers": tuple(guest.name.replace("_", "") for guest in guests
+                                  if guest.vm_id in workers)}
+    placement["platform_nodes"] = placement["controllers"]
+    rendered, inventory = assets.render_manifests(sources, {row[0]: row[1] for row in images},
+                                                 placement, selection.config["image_pins"])
+    installation = KnativeInstallation(tuple(sorted(rendered.items())), inventory,
+        tuple((name, len(raw), hashlib.sha256(raw).hexdigest())
+              for name, raw in sorted(sources.items())),
+        tuple(images), guests, controllers, workers, (authority,))
+    return installation
+
+
+def verify_retained(context, prior_evidence):
+    """Verify existing installed Knative through bounded read-only native observations."""
+    deadline = time.monotonic() + 180
+
+    def query(guest, arguments, *, timeout=30):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Retained Knative verification deadline exhausted")
+        readonly = ((arguments[:2] == ("kubectl", "--request-timeout=10s")
+                     and arguments[2] in {"get", "version"})
+                    or (arguments[:3] == ("sudo", "-n", "crictl")
+                        and arguments[3] in {"inspect", "inspecti"}))
+        if not readonly:
+            raise ValueError("Retained Knative operation is not read-only")
+        if arguments[0] == "kubectl":
+            kubeconfig = f"/home/{guest_login_name(guest.name)}/.kube/config"
+            arguments = ("kubectl", "--kubeconfig=" + kubeconfig, *arguments[1:])
+        else:
+            endpoint = "unix:///run/containerd/containerd.sock"
+            arguments = (*arguments[:3], "--runtime-endpoint=" + endpoint,
+                         "--image-endpoint=" + endpoint, *arguments[3:])
+        return retained_query(context, guest, arguments, timeout=min(timeout, remaining))
+
+    installation = _retained_installation(context, prior_evidence)
+    _record(context, "retained-source.json", {
+        "predecessor_receipt_sha256": prior_evidence.receipt_sha256,
+        "sources": installation.sources, "images": installation.images,
+        "registry_authority": prior_evidence.registry_authority,
+    })
+    documents = {name: yaml.safe_load(raw) for name, raw in installation.manifests}
+    _verify_platform(context, installation, documents, retained=True, query=query)
+
+
+# Registration permits development qualification; native retained acceptance is separate.
+RUNTIME = SoftwareRuntime("knative", preflight, base_recipe, prepare, verify_retained)

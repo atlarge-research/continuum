@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import importlib
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -15,7 +16,7 @@ from uuid import UUID
 import yaml
 
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.image_requirements import ImageDeclaration
@@ -23,15 +24,21 @@ from input.configuration.resolved_experiment import (
     CapabilityBinding, ModuleIdentity, ModuleSelection, Selector,
 )
 from modules.infrastructure.qemu.deployment_state import GuestBinding
-from modules.runtime_dispatch import SoftwareContext
+from modules.runtime_dispatch import RetainedSoftwareEvidence, SoftwareContext
 from modules.software.knative import runtime_assets as assets
 from modules.software.knative.descriptor import DESCRIPTOR
 from resource_manager.owned_plan import OwnedAction, PlaybookAction
 from tests.unit.test_knative_assets import fixture
 
+# Exercise private binding and observation seams without real guest effects.
+# pylint: disable=protected-access
+
 
 class KnativePreparationTests(unittest.TestCase):
     """Prepare exact source/image/placement evidence without any runtime effects."""
+
+    # Keep the fresh/retained contracts on their shared small owner-context fixture.
+    # pylint: disable=too-many-public-methods
 
     def setUp(self):
         self.files, ledger, pins, _refs, _placement = fixture()
@@ -114,7 +121,7 @@ class KnativePreparationTests(unittest.TestCase):
         self.forward_child.assert_live.assert_called()
         runtime = importlib.import_module("modules.software.knative.runtime")
         self.assertEqual(runtime.RUNTIME.module_type, "knative")
-        self.assertIsNone(runtime.RUNTIME.verify_retained)
+        self.assertTrue(callable(runtime.RUNTIME.verify_retained))
         action, = DESCRIPTOR.plan_actions(self.selection, self.resources)
         self.assertEqual(action.vm_ids, (1,))
         self.assertEqual(action.playbook, "modules/software/knative/install.yml")
@@ -286,6 +293,183 @@ class KnativePreparationTests(unittest.TestCase):
         shared = replace(first, bindings=first.bindings + (("software.module:cluster", "shared"),))
         self.assertEqual(self.prepare(), self.prepare(replace(
             self.context, staged_images=(shared,) + self.staged[1:])))
+
+    def retained_fixture(self, root):
+        """Use typed unstaged metadata and the predecessor's preserved pinned source."""
+        sources = root / "prior/software/module-1/sources"
+        sources.mkdir(parents=True)
+        for name, raw in self.files.items():
+            path = sources / name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        evidence = root / "current"
+        evidence.mkdir(mode=0o700)
+        context = replace(self.context, staged_images=(), forwards=None,
+                          assigned_guests=self.guests[:2], evidence_root=evidence)
+        batch = PreparedImageBatch(self.declarations, "missing", {
+            (declaration.source_ref, declaration.platform, declaration.expected_config_digest):
+            self.stage(declaration).identity for declaration in self.declarations})
+        prior = RetainedSoftwareEvidence(SimpleNamespace(experiment=self.experiment,
+            plan=SimpleNamespace(phases=(SimpleNamespace(
+                phase="software", images=self.declarations),))),
+            SimpleNamespace(guests=self.guests[:2]), root / "prior", "a" * 64, batch,
+            self.registry.loopback)
+        return context, prior
+
+    def test_retained_binding_reuses_pinned_sources_and_prior_image_authority(self):
+        """No live registry or staged identity is fabricated for existing installations."""
+        from modules.software.knative import runtime  # pylint: disable=import-outside-toplevel
+        with tempfile.TemporaryDirectory() as temporary:
+            context, prior = self.retained_fixture(Path(temporary))
+            actual = runtime._retained_installation(context, prior)
+            expected = self.prepare()
+            self.assertEqual(actual.manifests, expected.manifests)
+            self.assertEqual(actual.images, expected.images)
+            self.assertEqual(actual.guests, expected.guests)
+            self.assertEqual(actual.registry_identity, (prior.registry_authority,))
+
+    def test_fresh_prewarm_rejects_changed_provider_before_image_pulls(self):
+        """Separating fresh pulls preserves the provider check before the first mutation."""
+        from modules.software.knative import runtime  # pylint: disable=import-outside-toplevel
+        version = {key: {"gitVersion": "v1.27.0"}
+                   for key in ("clientVersion", "serverVersion")}
+        with mock.patch.object(runtime, "retained_query", return_value=[json.dumps(version)]) \
+             as query, self.assertRaisesRegex(ValueError, "provider version differs"):
+            runtime._prewarm_images(self.context, self.prepare())
+        self.assertEqual(query.call_count, 1)
+        self.assertNotIn("pull", query.call_args.args[2])
+
+    def test_retained_binding_rejects_changed_metadata_guests_authority_and_sources(self):
+        """Reject changed existing inputs before any guest command."""
+        from modules.software.knative import runtime  # pylint: disable=import-outside-toplevel
+        for mutation in ("metadata", "guest", "authority", "source", "permissions", "symlink"):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                context, prior = self.retained_fixture(Path(temporary))
+                source = prior.directory / "software/module-1/sources/fixture.yaml"
+                if mutation == "metadata":
+                    prior = replace(prior, images=replace(prior.images, sources={}))
+                elif mutation == "guest":
+                    context = replace(context, assigned_guests=(
+                        self.guests[0], replace(self.guests[1], uuid=str(UUID(int=99)))))
+                elif mutation == "authority":
+                    prior = replace(prior, registry_authority="192.0.2.99:5000")
+                elif mutation == "source":
+                    source.write_bytes(b"x" * source.stat().st_size)
+                elif mutation == "permissions":
+                    source.chmod(0o644)
+                else:
+                    target = source.with_suffix(".original")
+                    source.rename(target)
+                    source.symlink_to(target)
+                with mock.patch.object(runtime, "retained_query") as query, \
+                     self.assertRaises((ValueError, OSError)):
+                    runtime.verify_retained(context, prior)
+                query.assert_not_called()
+
+    def test_retained_callback_blocks_mutating_queries_and_enforces_absolute_deadline(self):
+        """The adapter cannot pull/apply even if shared verification regresses."""
+        from modules.software.knative import runtime  # pylint: disable=import-outside-toplevel
+        with tempfile.TemporaryDirectory() as temporary:
+            context, prior = self.retained_fixture(Path(temporary))
+
+            def verifier(_context, installation, _documents, *, retained, query):
+                self.assertTrue(retained)
+                guest = installation.guests[0]
+                for arguments in (("kubectl", "--request-timeout=10s", "apply", "-f", "input"),
+                                  ("sudo", "-n", "crictl", "pull", "image")):
+                    with self.assertRaisesRegex(ValueError, "not read-only"):
+                        query(guest, arguments)
+                query(guest, ("kubectl", "--request-timeout=10s", "version", "-o", "json"))
+
+            with mock.patch.object(runtime, "_verify_platform", side_effect=verifier), \
+                 mock.patch.object(runtime, "retained_query", return_value=["{}"]) as native:
+                runtime.verify_retained(context, prior)
+            self.assertEqual(native.call_count, 1)
+            self.assertLessEqual(native.call_args.kwargs["timeout"], 180)
+            self.assertIn("--kubeconfig=/home/cloud_1runner/.kube/config",
+                          native.call_args.args[2])
+        with tempfile.TemporaryDirectory() as temporary:
+            context, prior = self.retained_fixture(Path(temporary))
+            with mock.patch.object(runtime, "_verify_platform", side_effect=verifier), \
+                 mock.patch.object(runtime.time, "monotonic", side_effect=(0, 181)), \
+                 mock.patch.object(runtime, "retained_query") as native, \
+                 self.assertRaises(TimeoutError):
+                runtime.verify_retained(context, prior)
+            native.assert_not_called()
+
+    def test_shared_retained_observer_checks_native_images_ingress_and_features_without_pulls(self):
+        """Exercise the shared read path with a complete native controller/route fixture."""
+        from modules.software.knative import runtime  # pylint: disable=import-outside-toplevel
+        from tests.unit.test_knative_observations import fixture as native_fixture  # pylint: disable=import-outside-toplevel
+        documents, snapshot = native_fixture()
+        controller = self.guests[0].name.replace("_", "")
+        snapshot["pods"][0]["spec"]["nodeName"] = controller
+        container = snapshot["pods"][0]["spec"]["containers"][0]
+        gateway_ref, config = container["image"], "sha256:" + "a" * 64
+        queue_ref = "127.0.0.1:5000/queue@sha256:" + "c" * 64
+        installation = runtime.KnativeInstallation((), (), (), (
+            ("envoy", gateway_ref, config, (1,)), ("queue-proxy", queue_ref, config, (1, 2))),
+            self.guests[:2], (1,), (2,), ())
+        for fault in (None, "ingress", "features", "container"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                context = replace(self.context, forwards=None, staged_images=(),
+                                  evidence_root=Path(temporary))
+                calls = []
+
+                def query(guest, args, problem=fault, record=calls.append, **_kwargs):
+                    record((guest.vm_id, args))
+                    if args[0] == "kubectl":
+                        if args[2] == "version":
+                            result = {key: {"gitVersion": "v1.35.0"}
+                                      for key in ("clientVersion", "serverVersion")}
+                        elif args[3] == "nodes":
+                            result = {"items": [{"metadata": {"name": g.name.replace("_", "")},
+                                "status": {"addresses": [{"type": "InternalIP", "address": g.ip}],
+                                    "nodeInfo": {"systemUUID": g.uuid, "kubeletVersion": "v1.35.0",
+                                                 "containerRuntimeVersion": "containerd://2.3.6"},
+                                    "conditions": [{"type": "Ready", "status": "True"}]}}
+                                for g in self.guests[:2]]}
+                        elif args[3] in snapshot:
+                            namespace = args[args.index("-n") + 1]
+                            result = {"items": [row for row in snapshot[args[3]]
+                                                if row["metadata"]["namespace"] == namespace]}
+                        elif args[3] == "images.caching.internal.knative.dev":
+                            result = {"metadata": {"uid": "queue-uid"},
+                                      "spec": {"image": queue_ref}}
+                        elif args[3] == "configmap":
+                            values = {"config-deployment": {"queue-sidecar-image": queue_ref},
+                                "config-network": {"ingress-class": "wrong" if problem == "ingress"
+                                    else "kourier.ingress.networking.knative.dev"},
+                                "config-features": {"kubernetes.podspec-affinity":
+                                    "disabled" if problem == "features" else "enabled"}}
+                            result = {"data": values[args[4]]}
+                        else:
+                            raise AssertionError("Unexpected Kubernetes operation: " + str(args))
+                    elif args[:4] == ("sudo", "-n", "crictl", "inspecti"):
+                        result = {"status": {"id": config, "repoDigests": [args[-1]]}}
+                    elif args[:4] == ("sudo", "-n", "crictl", "inspect"):
+                        result = {"status": {"id": "b" * 64, "state": "CONTAINER_RUNNING",
+                            "imageRef": gateway_ref, "imageId": "foreign" if problem == "container"
+                            else config, "labels": {"io.kubernetes.pod.uid": "pod-uid",
+                                "io.kubernetes.pod.name": "gateway-pod",
+                                "io.kubernetes.pod.namespace": "kourier-system",
+                                "io.kubernetes.container.name": "gateway"}},
+                            "info": {"runtimeSpec": {"linux": {"resources": {
+                                "cpu": {"period": 100000, "quota": 100000},
+                                "memory": {"limit": 128 * 2**20}}}}}}
+                    else:
+                        raise AssertionError("Unexpected native operation: " + str(args))
+                    return [json.dumps(result)]
+
+                if fault:
+                    with self.assertRaises(ValueError):
+                        runtime._verify_platform(context, installation, documents,
+                                                 retained=True, query=query)
+                else:
+                    runtime._verify_platform(context, installation, documents,
+                                             retained=True, query=query)
+                self.assertTrue(calls)
+                self.assertFalse(any("pull" in args or "apply" in args for _vm_id, args in calls))
 
 
 if __name__ == "__main__":
