@@ -144,6 +144,41 @@
           delegate_to: localhost
           become: false
 
+        - name: Wait for the Knative admission webhook
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --request-timeout=30s
+              - wait
+              - --for=condition=Available
+              - deployment/webhook
+              - --namespace=knative-serving
+              - --timeout=5m
+          register: continuum_knative_webhook_wait
+          changed_when: false
+
+        - name: Preserve native webhook readiness output
+          ansible.builtin.copy:
+            dest: '{{ continuum_knative_evidence }}/webhook-wait.json'
+            content: '{{ continuum_knative_webhook_wait | to_json }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+
+        - name: Apply Certificates after their admission webhook is ready
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=30s, apply, -f, '{{ continuum_knative_remote }}/certificates']
+          register: continuum_knative_apply_certificates
+          changed_when: true
+
+        - name: Preserve native Certificate application output
+          ansible.builtin.copy:
+            dest: '{{ continuum_knative_evidence }}/apply-certificates.json'
+            content: '{{ continuum_knative_apply_certificates | to_json }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+
       rescue:
         - name: Preserve the original installation failure
           ansible.builtin.copy:

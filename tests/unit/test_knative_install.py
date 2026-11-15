@@ -25,22 +25,28 @@ class KnativeInstallCollisionTests(unittest.TestCase):
     """Use real Ansible loops/assertions/rescue with inert local kubectl responses."""
 
     @staticmethod
-    def _forbid_guest_filesystem(tasks):
+    def _forbid_guest_filesystem(tasks, replacement=None):
         """Make a misplaced guest-destination operation fail without touching /run."""
         for task in tasks:
             for section in ("block", "rescue", "always"):
-                KnativeInstallCollisionTests._forbid_guest_filesystem(task.get(section, ()))
+                KnativeInstallCollisionTests._forbid_guest_filesystem(
+                    task.get(section, ()), replacement)
             for module in ("stat", "file", "copy"):
                 key = "ansible.builtin." + module
                 arguments = task.get(key, {})
                 destination = arguments.get("path", arguments.get("dest", ""))
                 if destination.startswith("{{ continuum_knative_remote }}"):
+                    if replacement is not None:
+                        field = "path" if "path" in arguments else "dest"
+                        arguments[field] = str(replacement) + destination.removeprefix(
+                            "{{ continuum_knative_remote }}")
+                        continue
                     task.pop(key)
                     task["ansible.builtin.command"] = {
                         "argv": ["kubectl", "forbidden-filesystem", task["name"]],
                     }
 
-    def _run_collision(self, scenario, expected_task):
+    def _run_collision(self, scenario, expected_task=None):
         self.assertNotEqual(os.geteuid(), 0, "These local execution tests require a normal user")
         with tempfile.TemporaryDirectory(prefix="continuum-knative-collision-") as temporary:
             root = Path(temporary)
@@ -48,6 +54,11 @@ class KnativeInstallCollisionTests(unittest.TestCase):
             binaries.mkdir()
             evidence.mkdir(mode=0o700)
             calls = root / "calls.jsonl"
+            startup = scenario.startswith("startup")
+            for directory in ("crds", "manifests", "certificates"):
+                prepared = root / "prepared" / directory
+                prepared.mkdir(parents=True)
+                (prepared / "fixture.yaml").write_text("kind: List\nitems: []\n")
             kubectl = binaries / "kubectl"
             kubectl.write_text("#!" + sys.executable + r'''
 import json
@@ -79,6 +90,14 @@ elif (args[:2] == ["--request-timeout=10s", "get"]
     if (os.environ["KNATIVE_TEST_SCENARIO"] == "cluster"
         and args[2] == os.environ["KNATIVE_TEST_CLUSTER_TARGET"]):
         print(args[2])
+elif args[:2] == ["--request-timeout=30s", "apply"]:
+    print("fixture objects applied")
+elif args[:2] == ["--request-timeout=30s", "wait"]:
+    if ("deployment/webhook" in args
+        and os.environ["KNATIVE_TEST_SCENARIO"] == "startup-failed"):
+        print("fixture webhook unavailable", file=sys.stderr)
+        raise SystemExit(1)
+    print("fixture condition met")
 else:
     print("Forbidden local test operation: " + repr(args), file=sys.stderr)
     raise SystemExit(91)
@@ -94,7 +113,7 @@ else:
             play, = yaml.safe_load(
                 (_ROOT / "modules/software/knative/install.yml").read_bytes()
             )
-            self._forbid_guest_filesystem(play["tasks"])
+            self._forbid_guest_filesystem(play["tasks"], root / "guest" if startup else None)
             play.update({
                 "hosts": "localhost", "connection": "local", "gather_facts": False,
                 "become": False,
@@ -105,9 +124,10 @@ else:
                     "continuum_knative_prepared": str(root / "prepared"),
                     "continuum_knative_evidence": str(evidence),
                     "continuum_knative_namespaces": ["knative-serving", "kourier-system"],
-                    "continuum_knative_cluster_guards": guards,
-                    "continuum_knative_crds": [name for _group, kind, _namespace, name
-                                                in inventory if kind == "CustomResourceDefinition"],
+                    "continuum_knative_cluster_guards": [collision] if startup else guards,
+                    "continuum_knative_crds": ["fixture"] if startup else [
+                        name for _group, kind, _namespace, name in inventory
+                        if kind == "CustomResourceDefinition"],
                     "continuum_knative_expected_nodes": {
                         "controller": "192.0.2.1", "worker": "192.0.2.2",
                     },
@@ -139,13 +159,33 @@ else:
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                 timeout=60, check=False,
             )
-            self.assertNotEqual(result.returncode, 0, result.stdout)
             proof = evidence / "installation-failure.json"
+            trace = [json.loads(line) for line in calls.read_text().splitlines()]
+            if startup:
+                waits = [index for index, args in enumerate(trace) if "deployment/webhook" in args]
+                certificates = [index for index, args in enumerate(trace)
+                                if "apply" in args and args[-1].endswith("/certificates")]
+                platform = [index for index, args in enumerate(trace)
+                            if "apply" in args and args[-1].endswith("/manifests")]
+                self.assertEqual(len(waits), 1, trace)
+                self.assertEqual(len(platform), 1, trace)
+                self.assertLess(platform[0], waits[0], trace)
+                self.assertFalse((root / "guest").exists(), result.stdout)
+                if scenario == "startup-ready":
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertEqual(len(certificates), 1, trace)
+                    self.assertLess(waits[0], certificates[0], trace)
+                    self.assertTrue((evidence / "apply-certificates.json").is_file())
+                    self.assertFalse(proof.exists())
+                    return
+                self.assertEqual(certificates, [], trace)
+            self.assertNotEqual(result.returncode, 0, result.stdout)
             self.assertTrue(proof.is_file(), result.stdout)
             failure = json.loads(proof.read_bytes())
             self.assertEqual(failure["task"], expected_task, result.stdout)
             self.assertTrue(failure["result"]["failed"], failure)
-            trace = [json.loads(line) for line in calls.read_text().splitlines()]
+            if startup:
+                return
             self.assertFalse(any("apply" in argv for argv in trace), trace)
             self.assertFalse(any("forbidden-filesystem" in argv for argv in trace), trace)
             self.assertFalse(remote.exists())
@@ -167,3 +207,11 @@ else:
         self._run_collision(
             "cluster", "Refuse existing cluster-scoped write targets without adoption",
         )
+
+    def test_webhook_readiness_precedes_certificate_application(self):
+        """Run the actual install tasks with all filesystem effects inside the temporary case."""
+        self._run_collision("startup-ready")
+
+    def test_failed_webhook_wait_prevents_certificate_application(self):
+        """Keep the native failure and remove only temporary staging after a failed wait."""
+        self._run_collision("startup-failed", "Wait for the Knative admission webhook")

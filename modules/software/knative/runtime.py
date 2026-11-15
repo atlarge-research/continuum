@@ -303,13 +303,14 @@ def prepare(context):
     installation = prepare_installation(context, source_files=sources)
     tree = context.scratch / "prepared"
     tree.mkdir(mode=0o700)
-    for directory in ("crds", "manifests"):
+    for directory in ("crds", "manifests", "certificates"):
         (tree / directory).mkdir(mode=0o700)
     documents = {}
     for name, raw in installation.manifests:
         document = yaml.safe_load(raw)
         documents[name] = document
-        directory = "crds" if document["kind"] == "CustomResourceDefinition" else "manifests"
+        directory = {"CustomResourceDefinition": "crds", "Certificate": "certificates"}.get(
+            document["kind"], "manifests")
         write_private_receipt(tree / directory / name, raw, "prepared Knative manifest")
         _record(context, f"rendered/{directory}/{name}", raw)
     for name, raw in sources.items():

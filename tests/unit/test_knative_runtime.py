@@ -1,6 +1,8 @@
 """Offline preparation uses real owner-context cardinality and synthetic source bytes."""
 
 from dataclasses import FrozenInstanceError, replace
+from copy import deepcopy
+import hashlib
 import importlib
 import importlib.util
 from pathlib import Path
@@ -163,7 +165,18 @@ class KnativePreparationTests(unittest.TestCase):
             (root / "evidence").mkdir(mode=0o700)
             context = replace(self.context, assigned_guests=self.guests[:2],
                               scratch=root / "scratch", evidence_root=root / "evidence")
-            with mock.patch.object(assets, "fetch_sources", return_value=self.files), \
+            files = dict(self.files)
+            files["fixture.yaml"] += (
+                b"---\napiVersion: networking.internal.knative.dev/v1alpha1\n"
+                b"kind: Certificate\nmetadata:\n  name: routing-serving-certs\n"
+                b"  namespace: knative-serving\nspec:\n  secretName: routing-serving-certs\n")
+            ledger = deepcopy(assets.SOURCE)
+            ledger["files"]["fixture.yaml"].update({"bytes": len(files["fixture.yaml"]),
+                "sha256": hashlib.sha256(files["fixture.yaml"]).hexdigest()})
+            ledger["objects"].append(["networking.internal.knative.dev", "Certificate",
+                                      "knative-serving", "routing-serving-certs"])
+            with mock.patch.object(assets, "SOURCE", ledger), \
+                    mock.patch.object(assets, "fetch_sources", return_value=files), \
                     mock.patch.object(runtime, "retained_query",
                                       side_effect=AssertionError("provider not installed yet")):
                 prepared = runtime.prepare(context)
@@ -178,6 +191,12 @@ class KnativePreparationTests(unittest.TestCase):
             self.assertTrue((context.evidence_root / "sources/fixture.yaml").is_file())
             self.assertTrue(list((context.scratch / "prepared/crds").glob("*.yaml")))
             self.assertTrue(list((context.scratch / "prepared/manifests").glob("*.yaml")))
+            certificates = list((context.scratch / "prepared/certificates").glob("*.yaml"))
+            self.assertEqual(len(certificates), 1)
+            self.assertEqual(yaml.safe_load(certificates[0].read_bytes())["kind"], "Certificate")
+            bootstrap = (context.scratch / "prepared/manifests").glob("*.yaml")
+            self.assertTrue(all(yaml.safe_load(path.read_bytes())["kind"] != "Certificate"
+                                for path in bootstrap))
 
     def test_noncanonical_selection_provider_and_resource_claims_reject(self):
         """Reject changed selected ownership or incomplete provider assignments."""
