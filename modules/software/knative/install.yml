@@ -1,0 +1,166 @@
+---
+- name: Install the exact prepared Knative platform on its bound controller
+  hosts: cloudcontroller
+  become: true
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  tasks:
+    - name: Install only into an absent owned Knative namespace and object set
+      block:
+        - name: Validate the private prepared installation handoff
+          ansible.builtin.assert:
+            that:
+              - continuum_knative_remote is match('^/run/continuum-knative-[0-9a-f]{32}$')
+              - continuum_knative_expected_nodes | length >= 2
+              - continuum_knative_namespaces | sort == ['knative-serving', 'kourier-system']
+              - continuum_knative_crds | length > 0
+
+        - name: Read the installed Kubernetes version
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=10s, version, -o, json]
+          register: continuum_knative_version
+          changed_when: false
+
+        - name: Require the qualified provider version
+          ansible.builtin.assert:
+            that:
+              - (continuum_knative_version.stdout | from_json).clientVersion.gitVersion == 'v1.35.0'
+              - (continuum_knative_version.stdout | from_json).serverVersion.gitVersion == 'v1.35.0'
+
+        - name: Read the exact provider node identities
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=10s, get, nodes, -o, json]
+          register: continuum_knative_nodes
+          changed_when: false
+
+        - name: Require the bound provider node set
+          ansible.builtin.assert:
+            that:
+              - >-
+                (continuum_knative_nodes.stdout | from_json)['items'] |
+                map(attribute='metadata.name') | list | sort ==
+                continuum_knative_expected_nodes.keys() | list | sort
+
+        - name: Require each bound guest address UUID and readiness
+          ansible.builtin.assert:
+            that:
+              - >-
+                item.status.addresses | selectattr('type', 'equalto', 'InternalIP') |
+                map(attribute='address') | list == [continuum_knative_expected_nodes[item.metadata.name]]
+              - item.status.nodeInfo.systemUUID == continuum_knative_expected_uuids[item.metadata.name]
+              - >-
+                item.status.conditions | selectattr('type', 'equalto', 'Ready') |
+                selectattr('status', 'equalto', 'True') | list | length == 1
+          loop: "{{ (continuum_knative_nodes.stdout | from_json)['items'] }}"
+          loop_control:
+            label: '{{ item.metadata.name }}'
+
+        - name: Inspect both namespace collision guards before any apply
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=10s, get, namespace, '{{ item }}', --ignore-not-found, -o, name]
+          loop: '{{ continuum_knative_namespaces }}'
+          register: continuum_knative_namespace_guards
+          changed_when: false
+
+        - name: Refuse existing Knative namespaces without adoption
+          ansible.builtin.assert:
+            that: item.stdout | trim | length == 0
+          loop: '{{ continuum_knative_namespace_guards.results }}'
+          loop_control:
+            label: '{{ item.item }}'
+
+        - name: Inspect every cluster-scoped collision guard before any apply
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=10s, get, '{{ item }}', --ignore-not-found, -o, name]
+          loop: '{{ continuum_knative_cluster_guards }}'
+          register: continuum_knative_object_guards
+          changed_when: false
+
+        - name: Refuse existing cluster-scoped write targets without adoption
+          ansible.builtin.assert:
+            that: item.stdout | trim | length == 0
+          loop: '{{ continuum_knative_object_guards.results }}'
+          loop_control:
+            label: '{{ item.item }}'
+
+        - name: Inspect the invocation's private guest destination
+          ansible.builtin.stat:
+            path: '{{ continuum_knative_remote }}'
+            follow: false
+          register: continuum_knative_destination
+
+        - name: Refuse a reused guest destination
+          ansible.builtin.assert:
+            that: not continuum_knative_destination.stat.exists
+
+        - name: Create the invocation's private guest destination
+          ansible.builtin.file:
+            path: '{{ continuum_knative_remote }}'
+            state: directory
+            mode: '0700'
+
+        - name: Record ownership of this newly created destination
+          ansible.builtin.set_fact:
+            continuum_knative_created_destination: true
+
+        - name: Copy the exact prepared manifests
+          ansible.builtin.copy:
+            src: '{{ continuum_knative_prepared }}/'
+            dest: '{{ continuum_knative_remote }}/'
+            mode: '0600'
+            directory_mode: '0700'
+
+        - name: Apply the exact prepared CRDs
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=30s, apply, --server-side, -f, '{{ continuum_knative_remote }}/crds']
+          register: continuum_knative_apply_crds
+          changed_when: true
+
+        - name: Preserve native CRD application output
+          ansible.builtin.copy:
+            dest: '{{ continuum_knative_evidence }}/apply-crds.json'
+            content: '{{ continuum_knative_apply_crds | to_json }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+
+        - name: Wait for the exact prepared CRDs
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=30s, wait, --for=condition=Established, 'crd/{{ item }}', --timeout=5m]
+          loop: '{{ continuum_knative_crds }}'
+          changed_when: false
+
+        - name: Apply the exact prepared platform objects
+          ansible.builtin.command:
+            argv: [kubectl, --request-timeout=30s, apply, -f, '{{ continuum_knative_remote }}/manifests']
+          register: continuum_knative_apply_platform
+          changed_when: true
+
+        - name: Preserve native platform application output
+          ansible.builtin.copy:
+            dest: '{{ continuum_knative_evidence }}/apply-platform.json'
+            content: '{{ continuum_knative_apply_platform | to_json }}'
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+
+      rescue:
+        - name: Preserve the original installation failure
+          ansible.builtin.copy:
+            dest: '{{ continuum_knative_evidence }}/installation-failure.json'
+            content: "{{ {'task': ansible_failed_task.name, 'result': ansible_failed_result} | to_json }}"
+            mode: '0600'
+          delegate_to: localhost
+          become: false
+          failed_when: false
+
+        - name: Report the original installation failure
+          ansible.builtin.fail:
+            msg: '{{ ansible_failed_task.name }}: {{ ansible_failed_result }}'
+
+      always:
+        - name: Remove only the invocation's newly created guest destination
+          ansible.builtin.file:
+            path: '{{ continuum_knative_remote }}'
+            state: absent
+          when: continuum_knative_created_destination | default(false) | bool

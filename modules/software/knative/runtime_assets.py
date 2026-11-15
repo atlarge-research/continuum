@@ -101,6 +101,17 @@ def reviewed_image_pins():
 def image_declarations(selection, owner, resources, _actions):
     """Cover prewarm pulls on every provider node; actual descendants need live proof."""
     controllers, workers = resource_groups(selection, resources)
+    return group_image_declarations(selection, owner, controllers, workers)
+
+
+def group_image_declarations(selection, owner, controllers, workers):
+    """Share the finite image obligations with runtime's admitted guest partition."""
+    ids = controllers + workers
+    if (len(controllers) != 1 or not workers or len(set(ids)) != len(ids)
+        or set(ids) != set(selection.assigned_vm_ids)
+        or any(not isinstance(vm_id, int) or isinstance(vm_id, bool) or vm_id < 1
+               for vm_id in ids)):
+        raise ValueError("Knative image groups differ from the complete selected assignment")
     pins = _pins(selection.config.get("image_pins"))
     return tuple(ImageDeclaration(
         owner, role, pins[role]["source_ref"], "knative-" + role,

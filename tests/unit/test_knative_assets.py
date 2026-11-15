@@ -306,8 +306,8 @@ class ReviewedKnativeMetadataTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     assets.reviewed_image_pins()
 
-    def test_explicit_pins_declare_exact_configs_and_keep_normal_plan_blocked(self):
-        """Recorded metadata cannot enable normal runtime planning or implicit defaults."""
+    def test_explicit_pins_declare_exact_configs_without_implicit_defaults(self):
+        """Recorded metadata preserves finite image and controller action obligations."""
         from modules.software.knative.descriptor import DESCRIPTOR  # pylint: disable=import-outside-toplevel
         pins = assets.reviewed_image_pins()
         options = DESCRIPTOR.resolve_options({"image_pins": pins}, Path("test.yaml"), "knative")
@@ -322,8 +322,8 @@ class ReviewedKnativeMetadataTests(unittest.TestCase):
             self.assertEqual(image.source_ref, pins[image.role]["source_ref"])
             self.assertEqual(image.expected_config_digest, pins[image.role]["config_digest"])
             self.assertEqual(image.target_vm_ids, (1, 2) if image.role == "queue-proxy" else (1,))
-        with self.assertRaisesRegex(ValueError, "offline-only"):
-            DESCRIPTOR.plan_actions(selection, resources)
+        action, = DESCRIPTOR.plan_actions(selection, resources)
+        self.assertEqual(action.vm_ids, (1,))
         with self.assertRaises(ValueError):
             DESCRIPTOR.resolve_options({}, Path("test.yaml"), "knative")
 

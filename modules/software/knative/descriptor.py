@@ -1,4 +1,4 @@
-"""Describe the selected Knative source contract while runtime qualification is pending."""
+"""Describe the finite Knative platform bound to its selected Kubernetes provider."""
 
 import re
 
@@ -8,6 +8,7 @@ from input.configuration.descriptor_discovery import (
 )
 from input.configuration.resolved_experiment import ModuleIdentity
 from modules.software.knative.runtime_assets import ROLES, image_declarations, resource_groups
+from resource_manager.owned_plan import PlaybookAction
 
 _CAPABILITY = "orchestrator.kubernetes"
 
@@ -56,15 +57,13 @@ def validate_binding(experiment, selection):
     return provider
 
 
-def _blocked_plan(_selection, _resources):
-    raise ValueError(
-        "Knative is offline-only until a qualified runtime, playbook and Kubernetes/guest cohort "
-        "are integrated"
-    )
+def _plan_actions(selection, resources):
+    controllers, _workers = resource_groups(selection, resources)
+    return (PlaybookAction("modules/software/knative/install.yml", controllers),)
 
 
 DESCRIPTOR = ModuleDescriptor(
     ModuleKind.SOFTWARE, "knative", software_role="addon",
     requires=(CapabilityRequirement(_CAPABILITY),), resolve_options=_resolve_options,
-    plan_actions=_blocked_plan, plan_images=image_declarations,
+    plan_actions=_plan_actions, plan_images=image_declarations,
 )

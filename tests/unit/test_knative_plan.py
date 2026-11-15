@@ -1,4 +1,4 @@
-"""Check Knative's explicit provider and offline-only planning boundary."""
+"""Check Knative's explicit provider and controller-only planning boundary."""
 
 from dataclasses import replace
 from pathlib import Path
@@ -43,11 +43,12 @@ class KnativePlanTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 DESCRIPTOR.resolve_options(value, Path("x.yaml"), "knative")
 
-    def test_exact_binding_accepts_synthetic_minimum_but_blocks_execution(self):
-        """A necessary version gate cannot accidentally enable live planning."""
+    def test_exact_binding_plans_only_the_controller_installation(self):
+        """Provider binding and action placement remain independently constrained."""
         self.assertIs(validate_binding(self.experiment, self.selection), self.provider)
-        with self.assertRaisesRegex(ValueError, "offline-only"):
-            DESCRIPTOR.plan_actions(self.selection, self.resources)
+        action, = DESCRIPTOR.plan_actions(self.selection, self.resources)
+        self.assertEqual(action.vm_ids, (1,))
+        self.assertEqual(action.playbook, "modules/software/knative/install.yml")
 
     def test_wrong_provider_and_current_cohort_fail(self):
         """Reject provider substitution, legacy versions and duplicate installations."""

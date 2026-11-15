@@ -1,29 +1,70 @@
-"""Prepare immutable Knative installation inputs offline for a later runtime adapter.
-
-Normal dispatch remains blocked. This module performs no installation, acquisition,
-readiness query or Guest operation and deliberately exports no SoftwareRuntime.
-"""
+"""Own pinned Knative installation inputs and native fresh-platform verification."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
 import hashlib
+import json
 from ipaddress import IPv4Address
 import re
-from uuid import UUID
+import time
+from uuid import UUID, uuid4
+
+import yaml
 
 from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
+from infrastructure.qemu.qemu import BaseRecipe
+from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.image_requirements import ImageDeclaration, verified_image_ref
 from input.configuration.resolved_experiment import ModuleIdentity
+from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from modules.infrastructure.qemu.deployment_state import GuestBinding
-from modules.runtime_dispatch import SoftwareContext
+from modules.runtime_dispatch import PreparedSoftware, SoftwareContext, SoftwareRuntime
+from modules.software.phase_execution import retained_query
 from modules.software.knative.descriptor import validate_binding
 from modules.software.knative import runtime_assets as assets
+from modules.software.knative import observations
+from modules.software.kubernetes.runtime_assets import check_cri_image
 from resource_manager.owned_plan import OwnedAction, PlaybookAction
 
 _PLAYBOOK = "modules/software/knative/install.yml"
 _NODE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+def _action(selection, controllers, actions):
+    owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
+    if len(actions) != 1:
+        raise ValueError("Knative preparation requires one controller-only owned action")
+    entry, = actions
+    if (not isinstance(entry, OwnedAction) or entry.owner != owner
+        or entry.owner_type != "knative" or not isinstance(entry.action, PlaybookAction)):
+        raise ValueError("Knative preparation requires its exact controller-only action")
+    if (entry.action.playbook != _PLAYBOOK or entry.action.vm_ids != controllers
+        or entry.action.extra_vars):
+        raise ValueError("Knative preparation requires its exact controller-only action")
+
+
+def preflight(experiment, plan, selection, actions):
+    """Admit the qualified finite provider and exact installation/image obligations."""
+    provider = validate_binding(experiment, selection)
+    if provider.config.get("kube_version") != "v1.35.0":
+        raise ValueError("Knative runtime requires the selected Kubernetes 1.35 cohort")
+    resources = tuple(vm for vm in experiment.infrastructure.resources
+                      if vm.vm_id in selection.assigned_vm_ids)
+    controllers, _workers = assets.resource_groups(selection, resources)
+    _action(selection, controllers, actions)
+    phase, = (phase for phase in plan.phases if phase.phase == "software")
+    owner = "software.module:" + selection.id
+    expected = assets.image_declarations(selection, owner, resources, actions)
+    actual = tuple(image for image in phase.images if image.owner == owner)
+    if sorted(actual, key=lambda image: image.role) != list(expected):
+        raise ValueError("Knative requires its complete exact seven planned images")
+
+
+def base_recipe(_selection, _authority):
+    """The add-on installs no base packages; core supplies the guest interpreter identity."""
+    return BaseRecipe((), {})
 
 
 @dataclass(frozen=True)
@@ -41,30 +82,39 @@ class KnativeInstallation:
 
 
 def _selection(context, experiment):
-    candidates = tuple(module for module in experiment.software
-                       if module.id == context.selection.id)
-    if (len(candidates) != 1 or candidates[0] != context.selection
-        or context.selection.descriptor.name != "knative"
+    if (context.selection.descriptor.name != "knative"
         or context.selection.descriptor.kind != ModuleKind.SOFTWARE):
         raise ValueError("Knative preparation requires the canonical selected owner")
-    selection, = candidates
-    validate_binding(experiment, selection)
-    resources = tuple(vm for vm in experiment.infrastructure.resources
-                      if vm.vm_id in selection.assigned_vm_ids)
-    controllers, workers = assets.resource_groups(selection, resources)
-    owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
-    if len(context.actions) != 1:
-        raise ValueError("Knative preparation requires one controller-only owned action")
-    entry, = context.actions
-    if (not isinstance(entry, OwnedAction) or entry.owner != owner
-        or entry.owner_type != "knative" or not isinstance(entry.action, PlaybookAction)
-        or entry.action.playbook != _PLAYBOOK or entry.action.vm_ids != controllers
-        or entry.action.extra_vars):
-        raise ValueError("Knative preparation requires its exact controller-only action")
-    return selection, resources, controllers, workers
+    selection = context.selection
+    if experiment is None:
+        assigned = context.assigned_guests
+        if (not assigned or any(not isinstance(guest, GuestBinding) for guest in assigned)
+            or tuple(guest.vm_id for guest in assigned) != selection.assigned_vm_ids
+            or len(context.targets) != 1):
+            raise ValueError("Knative runtime preparation requires exact assigned guest bindings")
+        if (context.targets[0][0].tier != "cloud"
+            or context.targets[0][0].tags.get("role") != "controller"
+            or context.targets[0][0].vm_id != context.targets[0][1].vm_id):
+            raise ValueError("Knative runtime preparation requires exact assigned guest bindings")
+        controllers = (context.targets[0][0].vm_id,)
+        workers = tuple(vm_id for vm_id in selection.assigned_vm_ids if vm_id not in controllers)
+    else:
+        candidates = tuple(module for module in experiment.software if module.id == selection.id)
+        if candidates != (selection,):
+            raise ValueError("Knative preparation requires the canonical selected owner")
+        validate_binding(experiment, selection)
+        resources = tuple(vm for vm in experiment.infrastructure.resources
+                          if vm.vm_id in selection.assigned_vm_ids)
+        controllers, workers = assets.resource_groups(selection, resources)
+        if tuple(resource for resource, _guest in context.targets) != tuple(
+            resource for resource in resources if resource.vm_id in controllers
+        ):
+            raise ValueError("Knative action resources differ from the exact provider controller")
+    _action(selection, controllers, context.actions)
+    return selection, controllers, workers
 
 
-def _guests(context, resources, controllers):
+def _guests(context, ids, controllers):
     forwards = context.forwards
     if not isinstance(forwards, RegistryForwards):
         raise ValueError("Knative requires typed active registry forwards")
@@ -75,19 +125,21 @@ def _guests(context, resources, controllers):
     if any(not isinstance(guest, GuestBinding) for guest in forwards.guests):
         raise ValueError("Knative requires typed admitted forwarded guests")
     forwarded = {guest.vm_id: guest for guest in forwards.guests}
-    ids = tuple(sorted(vm.vm_id for vm in resources))
     if len(forwarded) != len(forwards.guests) or not set(ids) <= set(forwarded):
         raise ValueError("Knative forwards do not cover the complete selected provider")
-    expected = tuple((vm, forwarded[vm.vm_id]) for vm in resources if vm.vm_id in controllers)
-    if context.targets != expected:
+    expected = tuple(forwarded[vm_id] for vm_id in controllers)
+    if tuple(guest for _resource, guest in context.targets) != expected:
         raise ValueError("Knative controller action differs from its admitted forward binding")
     guests = tuple(forwarded[vm_id] for vm_id in ids)
+    if context.assigned_guests and context.assigned_guests != guests:
+        raise ValueError("Knative assigned guests differ from their actual forward bindings")
     names, addresses, uuids = set(), set(), set()
     for guest in guests:
         name = guest.name.replace("_", "")
         if (_NODE.fullmatch(name) is None or str(IPv4Address(guest.ip)) != guest.ip
-            or str(UUID(guest.uuid)) != guest.uuid or name in names
-            or guest.ip in addresses or guest.uuid in uuids):
+            or str(UUID(guest.uuid)) != guest.uuid):
+            raise ValueError("Knative guest names, addresses or UUIDs are ambiguous")
+        if name in names or guest.ip in addresses or guest.uuid in uuids:
             raise ValueError("Knative guest names, addresses or UUIDs are ambiguous")
         names.add(name)
         addresses.add(guest.ip)
@@ -96,12 +148,12 @@ def _guests(context, resources, controllers):
     return guests, registry
 
 
-def _images(context, selection, resources, registry):
+def _images(context, selection, controllers, workers, registry):
     owner = "software.module:" + selection.id
     if any(not isinstance(image, ImageDeclaration) for image in context.images):
         raise ValueError("Invalid phase image declaration")
     selected = tuple(image for image in context.images if image.owner == owner)
-    expected = assets.image_declarations(selection, owner, resources, context.actions)
+    expected = assets.group_image_declarations(selection, owner, controllers, workers)
     if (len(selected) != len(expected)
         or sorted(selected, key=lambda image: image.role) != list(expected)):
         raise ValueError("Knative requires its exact seven declared image obligations")
@@ -114,9 +166,9 @@ def _images(context, selection, resources, registry):
         if not claims and image.local_name not in aliases:
             continue
         declaration = aliases.get(image.local_name)
-        if (declaration is None or claims != (declaration.role,)
-            or image.local_name in staged
-            or image.identity.platform != declaration.platform
+        if declaration is None or claims != (declaration.role,) or image.local_name in staged:
+            raise ValueError("Unverified or impersonated Knative staged image binding")
+        if (image.identity.platform != declaration.platform
             or image.identity.manifest_digest != declaration.source_manifest_digest
             or image.identity.config_digest != declaration.expected_config_digest):
             raise ValueError("Unverified or impersonated Knative staged image binding")
@@ -131,10 +183,11 @@ def _images(context, selection, resources, registry):
     return images
 
 
-def prepare_installation(context, *, experiment, source_files):
+def prepare_installation(context, *, source_files, experiment=None):
     """Bind exact source bytes to admitted owner, provider, guests and staged images.
 
-    The caller supplies the same resolved experiment and verified source members.
+    The caller supplies verified source members and either the resolved experiment
+    for offline preparation or the core's exact full assigned guest bindings.
     Current action targets contain only the controller. Phase image inputs and the
     live forwarding set may also contain legitimate other owners and participants.
     """
@@ -143,9 +196,9 @@ def prepare_installation(context, *, experiment, source_files):
     if not isinstance(source_files, Mapping) or set(source_files) != set(assets.SOURCE["files"]):
         raise ValueError("Knative requires its exact source member set")
     source_files = {name: source_files[name] for name in sorted(assets.SOURCE["files"])}
-    selection, resources, controllers, workers = _selection(context, experiment)
-    guests, registry = _guests(context, resources, controllers)
-    images = _images(context, selection, resources, registry)
+    selection, controllers, workers = _selection(context, experiment)
+    guests, registry = _guests(context, selection.assigned_vm_ids, controllers)
+    images = _images(context, selection, controllers, workers, registry)
     placement = {
         "controllers": tuple(guest.name.replace("_", "") for guest in guests
                              if guest.vm_id in controllers),
@@ -163,3 +216,156 @@ def prepare_installation(context, *, experiment, source_files):
     return KnativeInstallation(tuple(sorted(rendered.items())), inventory, sources, images,
         guests, controllers, workers, (registry.loopback, registry.guest_authority,
                                       registry.daemon_id, registry.listener_nonce))
+
+
+def _record(context, name, value):
+    path = context.evidence_root / name
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw = value if isinstance(value, bytes) else canonical_json(value) + b"\n"
+    write_private_receipt(path, raw, "Knative module evidence")
+
+
+def _json_query(context, guest, arguments):
+    return json.loads("\n".join(retained_query(context, guest, arguments)))
+
+
+def _kubectl(context, controller, *arguments):
+    return _json_query(context, controller,
+                       ("kubectl", "--request-timeout=10s", *arguments, "-o", "json"))
+
+
+def _verify_platform(context, installation, documents):
+    """Observe actual fresh platform resources; do not claim a serving Revision exists."""
+    controller, = (guest for guest in installation.guests
+                   if guest.vm_id in installation.controller_vm_ids)
+    version = _kubectl(context, controller, "version")
+    if any(version[side]["gitVersion"] != "v1.35.0"
+           for side in ("clientVersion", "serverVersion")):
+        raise ValueError("Knative installed provider version differs")
+    observations.verify_nodes(_kubectl(context, controller, "get", "nodes"), installation.guests)
+    for _role, reference, config_digest, targets in installation.images:
+        for guest in installation.guests:
+            if guest.vm_id not in targets:
+                continue
+            context.forwards.assert_live()
+            retained_query(context, guest, ("sudo", "-n", "crictl", "pull", reference), timeout=120)
+            actual = _json_query(context, guest,
+                                 ("sudo", "-n", "crictl", "inspecti", "-o", "json", reference))
+            check_cri_image(actual, reference, config_digest)
+    deadline = time.monotonic() + 600
+    while True:
+        context.forwards.assert_live()
+        snapshot = {kind: [] for kind in
+                    ("deployments", "replicasets", "pods", "services", "endpointslices")}
+        for namespace in ("knative-serving", "kourier-system"):
+            for kind in snapshot:
+                snapshot[kind].extend(_kubectl(context, controller, "get", kind,
+                                               "-n", namespace)["items"])
+        try:
+            proof = observations.verify_workloads(documents, snapshot,
+                                                  controller.name.replace("_", ""))
+            break
+        except observations.ReadinessPending:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(5)
+    refs = {reference: config for _role, reference, config, _targets in installation.images}
+    for container in proof["containers"]:
+        actual = _json_query(context, controller,
+                             ("sudo", "-n", "crictl", "inspect", "-o", "json",
+                              container["container_id"]))
+        observations.verify_container(actual, container, refs[container["container"]["image"]])
+    queue_ref, = (reference for role, reference, _config, _targets in installation.images
+                  if role == "queue-proxy")
+    queue = _kubectl(context, controller, "get", "images.caching.internal.knative.dev",
+                     "queue-proxy", "-n", "knative-serving")
+    config = _kubectl(context, controller, "get", "configmap", "config-deployment",
+                      "-n", "knative-serving")
+    network = _kubectl(context, controller, "get", "configmap", "config-network",
+                       "-n", "knative-serving")
+    if (queue["spec"]["image"] != queue_ref
+        or config["data"]["queue-sidecar-image"] != queue_ref
+        or network["data"]["ingress-class"] != "kourier.ingress.networking.knative.dev"):
+        raise ValueError("Knative queue or ingress configuration differs")
+    observations.verify_nodes(_kubectl(context, controller, "get", "nodes"), installation.guests)
+    _record(context, "platform-verification.json", {
+        "deployments": proof["deployments"], "containers": proof["containers"],
+        "queue_image_uid": queue["metadata"]["uid"],
+        "queue_image_prepared_on": list(context.selection.assigned_vm_ids),
+        "serving_revision_verified": False, "retained_continuation_verified": False,
+        "resource_claim": "native configured limits; no kernel enforcement or usage claim",
+    })
+
+
+def prepare(context):
+    """Prepare immutable local manifests; provider installation precedes all guest queries."""
+    sources = assets.fetch_sources()
+    installation = prepare_installation(context, source_files=sources)
+    tree = context.scratch / "prepared"
+    tree.mkdir(mode=0o700)
+    for directory in ("crds", "manifests"):
+        (tree / directory).mkdir(mode=0o700)
+    documents = {}
+    for name, raw in installation.manifests:
+        document = yaml.safe_load(raw)
+        documents[name] = document
+        directory = "crds" if document["kind"] == "CustomResourceDefinition" else "manifests"
+        write_private_receipt(tree / directory / name, raw, "prepared Knative manifest")
+        _record(context, f"rendered/{directory}/{name}", raw)
+    for name, raw in sources.items():
+        _record(context, "sources/" + name, raw)
+    _record(context, "source.json", {
+        "serving_commit": assets.SOURCE.get("serving_commit"),
+        "kourier_commit": assets.SOURCE.get("kourier_commit"),
+        "sources": [{"name": name, "bytes": size, "sha256": digest,
+                     "url": assets.SOURCE["files"][name].get("url")}
+                    for name, size, digest in installation.sources],
+        "rendered": [{"name": name, "bytes": len(raw),
+                      "sha256": hashlib.sha256(raw).hexdigest()}
+                     for name, raw in installation.manifests],
+        "images": installation.images, "inventory": installation.inventory,
+        "guests": [{"vm_id": guest.vm_id, "name": guest.name, "ip": guest.ip,
+                    "uuid": guest.uuid} for guest in installation.guests],
+    })
+    controller, = (guest for guest in installation.guests
+                    if guest.vm_id in installation.controller_vm_ids)
+    namespaces = sorted({namespace for _group, _kind, namespace, _name in installation.inventory
+                         if namespace} | {name for _group, kind, _namespace, name
+                                          in installation.inventory if kind == "Namespace"})
+    guards = [kind.lower() + ("." + group if group else "") + "/" + name
+              for group, kind, namespace, name in installation.inventory
+              if not namespace and kind != "Namespace"]
+    variables = {
+        "continuum_knative_prepared": str(tree),
+        "continuum_knative_remote": "/run/continuum-knative-" + uuid4().hex,
+        "continuum_knative_evidence": str(context.evidence_root),
+        "continuum_knative_namespaces": namespaces,
+        "continuum_knative_cluster_guards": guards,
+        "continuum_knative_expected_nodes": {
+            guest.name.replace("_", ""): guest.ip for guest in installation.guests
+        },
+        "continuum_knative_expected_uuids": {
+            guest.name.replace("_", ""): guest.uuid for guest in installation.guests
+        },
+        "continuum_knative_crds": [name for _group, kind, _namespace, name
+                                   in installation.inventory
+                                   if kind == "CustomResourceDefinition"],
+    }
+    inventory = {"all": {"vars": variables, "children": {"cloudcontroller": {"hosts": {
+        f"vm_{controller.vm_id}": {
+            "ansible_host": controller.ip, "ansible_user": guest_login_name(controller.name),
+            "ansible_ssh_private_key_file": str(context.ssh_key),
+        },
+    }}}}}
+
+    def after_action(index):
+        if index != 0:
+            raise ValueError("Knative has exactly one installation action")
+        context.forwards.assert_live()
+        _verify_platform(context, installation, documents)
+
+    return PreparedSoftware((inventory,), after_action)
+
+
+# Retained continuation remains unavailable until it has its own native qualification.
+RUNTIME = SoftwareRuntime("knative", preflight, base_recipe, prepare)
