@@ -9,10 +9,13 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+import yaml
+
 from modules.benchmarks import result_bundle
 from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import _intent, prepare_lock
+from input.configuration.resolve_experiment import resolve_experiment
 from tests.unit import test_owned_plan as plan_fixture
 from tests.unit.test_classification_resources import options as resource_options, cri_record
 from tests.unit.test_benchmark_result_bundle import _result as bundle_result
@@ -54,6 +57,64 @@ def _publisher_logs():
 
 class WorkloadEvidenceTests(unittest.TestCase):
     """Exercise the exact metrics and ownership checks used during execution."""
+
+    def test_single_worker_scaling_uses_exact_resolved_participants_and_native_requirements(self):
+        """Changing endpoint count must propagate through the real YAML/plan boundary."""
+        fixture = plan_fixture.OwnedPlanTests()
+        fixture.setUp()
+        settings = json.loads(prepare_lock(fixture._pinned_experiment()).serialized)[
+            'payload']['settings']
+        experiment, environment, software = _intent(settings)
+        for document, kind in ((experiment, 'Experiment'), (environment, 'Environment'),
+                               (software, 'Software')):
+            document.update(schema_version=1, kind='Continuum' + kind)
+        experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+        endpoint = next(row for row in experiment['infrastructure']['clusters']
+                        if row['tier'] == 'endpoint')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for count in (1, 2, 4, 8, 9):
+                endpoint['resources']['vms']['count'] = count
+                for name, value in (('experiment', experiment), ('environment', environment),
+                                    ('software', software)):
+                    (root / (name + '.yaml')).write_text(yaml.safe_dump(value))
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                if count == 9:
+                    with self.assertRaisesRegex(ValueError, 'eight endpoints'):
+                        runtime.preflight(prepared)
+                    continue
+                with self.subTest(endpoints=count):
+                    runtime.preflight(prepared)
+                    _owner, _controller, worker, ids, _images, options = runtime._planned_scope(
+                        prepared.experiment, prepared.plan)
+                    expected = tuple(vm.vm_id for vm in prepared.experiment.infrastructure.resources
+                                     if vm.tier == 'endpoint')
+                    self.assertEqual(ids, expected)
+                    job = runtime._job('classification', {}, str(worker), REF, options, count)
+                    container, = job['spec']['template']['spec']['containers']
+                    self.assertIn({'name': 'ENDPOINT_CONNECTED', 'value': str(count)},
+                                  container['env'])
+                    guests = tuple(SimpleNamespace(vm_id=vm_id) for vm_id in ids)
+                    required = runtime._expected_roles(guests)
+                    self.assertEqual(len(required), 17 + 7 * count)
+                    for vm_id in ids:
+                        self.assertIn(f'publisher.{vm_id}.inspect.json', required)
+                        self.assertIn(f'publisher.{vm_id}.stdout', required)
+                    lines = _worker_logs()[:-1] * count + [
+                        f'2026-11-07T00:00:00.000009Z Finished, processed images: {2 * count}']
+                    counts, _metrics = runtime._metrics(
+                        lines, {vm_id: _publisher_logs() for vm_id in ids}, 2)
+                    self.assertEqual(counts['subscriber.processed'], 2 * count)
+                    self.assertTrue(all(counts[f'publisher.{vm_id}.received'] == 2 for vm_id in ids))
+                    if count > 1:
+                        phase = prepared.plan.phases[-1]
+                        changed = replace(phase, images=tuple(
+                            replace(image, target_vm_ids=ids[:-1])
+                            if image.role == 'publisher' else image for image in phase.images))
+                        changed_plan = replace(prepared.plan, phases=(
+                            *prepared.plan.phases[:-1], changed))
+                        with self.assertRaisesRegex(ValueError, 'all endpoint participants'):
+                            runtime.preflight(replace(prepared, plan=changed_plan))
 
     def test_retained_forwarding_covers_consumers_and_full_software_superset(self):
         from tests.unit.test_scoped_software import ScopedSoftwareTests
@@ -124,6 +185,10 @@ class WorkloadEvidenceTests(unittest.TestCase):
                       if vm.tags.get("role") == "worker")
         extra = replace(worker, vm_id=99, index_in_cluster=2)
         variants = (
+            replace(experiment, infrastructure=replace(
+                experiment.infrastructure, resources=tuple(
+                    replace(vm, tier='edge') if vm.vm_id == worker.vm_id else vm
+                    for vm in experiment.infrastructure.resources))),
             replace(experiment, infrastructure=replace(
                 experiment.infrastructure,
                 resources=(*experiment.infrastructure.resources, extra),

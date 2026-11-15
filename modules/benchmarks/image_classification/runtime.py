@@ -76,10 +76,10 @@ def _planned_scope(experiment, plan):
     workers = {vm.vm_id for vm in resources.values()
                if vm.tier == "cloud" and vm.tags.get("role") == "worker"}
     endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
-    if (len(experiment.infrastructure.resources) != 4
-        or tuple(map(len, (controllers, workers, endpoints))) != (1, 1, 2)):
+    if (len(experiment.infrastructure.resources) != 2 + len(endpoints)
+        or len(controllers) != 1 or len(workers) != 1 or not 1 <= len(endpoints) <= 8):
         raise ValueError("First classification slice requires one controller, one worker "
-                         "and two endpoints")
+                         "and one through eight endpoints")
     assignments = {module.descriptor.name: set(module.assigned_vm_ids)
                    for module in experiment.software}
     if (len(experiment.software) != 2
@@ -99,7 +99,7 @@ def _planned_scope(experiment, plan):
     worker_id, = declarations["subscriber"].target_vm_ids
     endpoint_ids = declarations["publisher"].target_vm_ids
     if (
-        len(endpoint_ids) != 2 or controller_id == worker_id
+        endpoint_ids != tuple(sorted(endpoints)) or controller_id == worker_id
         or worker_id not in kubernetes.assigned_vm_ids
         or resources[worker_id].tags.get("role") != "worker"
         or worker_id not in benchmark.assigned_vm_ids
@@ -107,7 +107,7 @@ def _planned_scope(experiment, plan):
         or any(resources[vm_id].tier != "endpoint" for vm_id in endpoint_ids)
         or set(entry.action.vm_ids) != set(benchmark.assigned_vm_ids) | set(endpoint_ids)
     ):
-        raise ValueError("Expected one exact Kubernetes worker and two endpoint participants")
+        raise ValueError("Expected one exact Kubernetes worker and all endpoint participants")
     pins = benchmark.config["image_pins"]
     for role, declaration in declarations.items():
         if (
