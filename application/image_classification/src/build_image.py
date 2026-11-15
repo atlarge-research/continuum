@@ -1,4 +1,4 @@
-"""Prepare and observe private publisher/subscriber OCI builds with an admitted existing builder."""
+"""Prepare finite MQTT and HTTP classification images with an admitted existing builder."""
 
 # Standalone entry point loads the existing repository identity/receipt helpers below.
 # Exact integer checks intentionally reject booleans; admission checks stay together.
@@ -137,6 +137,18 @@ finally:
     signal.setitimer(signal.ITIMER_REAL,0)
 '''
 _MAX_FILE = 128 * 1024**2
+_ROLES = ("publisher", "subscriber", "function", "http_publisher")
+
+
+def _http_sources(role):
+    """Map the two fixed HTTP packages to existing protocol and component sources."""
+    component = "knative_function.py" if role == "function" else "knative_publisher.py"
+    prefix = "src/application/image_classification/src/"
+    sources = {prefix + name: _SRC / name for name in ("knative_protocol.py", component)}
+    sources["src/notices/Continuum-MIT.txt"] = _REPO / "LICENSE"
+    if role == "function":
+        sources["src/requirements.txt"] = _SRC / "subscriber/src/requirements.txt"
+    return sources
 
 
 def _sha(data):
@@ -176,6 +188,8 @@ def _source_git(role):
         str(_SRC / "assets"), str(_REPO / "infrastructure/oci_image_build.py"),
         str(_REPO / "infrastructure/oci_image_archive.py"),
     ]
+    if role in ("function", "http_publisher"):
+        relevant.extend(str(path) for path in _http_sources(role).values())
 
     def git(*args):
         return subprocess.check_output(
@@ -768,7 +782,7 @@ def prepare(role, wheelhouse, output):
     """Snapshot exactly one role's internal candidate inputs into a fresh private allocation."""
     directory = _fresh(output)
     try:
-        if role not in ("publisher", "subscriber"):
+        if role not in _ROLES:
             raise ValueError("Unsupported classification role")
         source = _source_git(role)
         epoch = source["epoch"]
@@ -776,14 +790,25 @@ def prepare(role, wheelhouse, output):
         context.mkdir(mode=0o700)
         inputs = {"Dockerfile": _regular(_SRC / role / "Dockerfile")}
         _fixed_from(inputs["Dockerfile"])
-        for name in (role + ".py", "requirements.txt"):
-            inputs["src/" + name] = _regular(_SRC / role / "src" / name)
-        assets, input_set, manifest_sha256 = _asset_inputs(role)
+        http = role in ("function", "http_publisher")
+        if http:
+            sources = _http_sources(role)
+            inputs.update({name: _regular(path) for name, path in sources.items()})
+            recipe_inputs = {str(path.relative_to(_REPO)): _sha(inputs[name])
+                             for name, path in sources.items()}
+        else:
+            for name in (role + ".py", "requirements.txt"):
+                inputs["src/" + name] = _regular(_SRC / role / "src" / name)
+            recipe_inputs = {name: _sha(_regular(_SRC / role / name))
+                             for name in ("docker.sh", "src/requirements.in")}
+        asset_role = "publisher" if role in ("publisher", "http_publisher") else "subscriber"
+        assets, input_set, manifest_sha256 = _asset_inputs(asset_role)
         inputs.update(assets)
-        inputs.update({
-            "wheels/" + name: data
-            for name, data in _wheel_inputs(wheelhouse, inputs["src/requirements.txt"])
-        })
+        if role != "http_publisher":
+            inputs.update({
+                "wheels/" + name: data
+                for name, data in _wheel_inputs(wheelhouse, inputs["src/requirements.txt"])
+            })
         files = {name: _copy(data, context / name, epoch) for name, data in sorted(inputs.items())}
         for folder in sorted((path for path in context.rglob("*") if path.is_dir()), reverse=True):
             folder.chmod(0o755)
@@ -794,20 +819,17 @@ def prepare(role, wheelhouse, output):
             "base": {"reference": _BASE_REF, "config_digest": _BASE_CONFIG},
             "driver_sha256": _sha(_regular(Path(__file__).resolve())),
             "input_set": input_set, "asset_manifest_sha256": manifest_sha256,
-            "recipe_inputs": {
-                name: _sha(_regular(_SRC / role / name))
-                for name in ("docker.sh", "src/requirements.in")
-            },
+            "recipe_inputs": recipe_inputs,
             "files": files,
             "model_labels_notice_binding": {
                 "schema_version": 1,
                 "files": {name: record for name, record in files.items()
                           if name.startswith("src/notices/")},
-            } if role == "subscriber" else None,
+            } if asset_role == "subscriber" else None,
             "distribution": {"photos": "approved-flower60-attribution-included"
-                             if role == "publisher" else "not_applicable",
+                             if asset_role == "publisher" else "not_applicable",
                              "model_labels_notices": "versioned-source-notices-included"
-                             if role == "subscriber" else "not_applicable",
+                             if asset_role == "subscriber" else "not_applicable",
                              "publication_authorized": False},
         })
     except BaseException as exc:
@@ -863,7 +885,7 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
         expected = json.loads(raw, object_pairs_hook=_unique)
         if (expected["kind"] != "ContinuumClassificationBuildInputs"
             or expected["schema_version"] != 1
-            or expected["role"] != role or role not in ("publisher", "subscriber")
+            or expected["role"] != role or role not in _ROLES
             or expected["platform"] != "linux/amd64"
             or expected["base"] != {"reference": _BASE_REF, "config_digest": _BASE_CONFIG}):
             raise ValueError("Prepared role/platform/base differs")
@@ -923,7 +945,7 @@ def build(role, prepared, expected_sha, admission, admission_sha, output, timeou
 def main(argv=None):
     """Expose only fixed-role prepare and admitted local-build commands."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("role", choices=("publisher", "subscriber"))
+    parser.add_argument("role", choices=_ROLES)
     commands = parser.add_subparsers(dest="command", required=True)
     prepare_args = commands.add_parser("prepare")
     prepare_args.add_argument("--wheelhouse", required=True, type=Path)
