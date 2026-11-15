@@ -131,6 +131,57 @@ class QemuDirectedLinksTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["commands"][-1]["stderr"], ["tc failure"])
 
+    def test_focal_native_class_and_filter_text_is_retained_without_inferring_equality(self):
+        """Focal tc returns class text even with -j; raw observations remain inspectable."""
+        class_text = (
+            "class htb 1:1 root leaf 10: prio 0 rate 7210Kbit ceil 7210Kbit "
+            "burst 1598b cburst 1598b"
+        )
+        filter_text = "filter parent 1: protocol ip pref 1 u32 chain 0"
+        with tempfile.TemporaryDirectory() as temporary:
+            launch, deployment = self.launch(Path(temporary))
+            self.transport(launch)
+            transport = launch.owner.process.side_effect
+
+            def native(config, argv, **kwargs):
+                if argv[0] == "tc" and "class" in argv:
+                    return [([class_text], [])]
+                if argv[0] == "tc" and "filter" in argv:
+                    return [([filter_text], [])]
+                return transport(config, argv, **kwargs)
+
+            launch.owner.process.side_effect = native
+            report = json.loads(runtime.apply(launch, deployment).read_text())
+        self.assertEqual(report["status"], "complete")
+        self.assertEqual(report["effective_tc_comparison"], "not_performed")
+        for observed in report["effective_tc"].values():
+            self.assertEqual(observed["class"], {"format": "text", "raw": class_text})
+            self.assertEqual(observed["filter"], {"format": "text", "raw": filter_text})
+            self.assertEqual(observed["qdisc"]["format"], "json")
+            self.assertEqual(observed["qdisc"]["data"], [{"kind": "fq_codel", "root": True}])
+            self.assertEqual(json.loads(observed["qdisc"]["raw"]), observed["qdisc"]["data"])
+
+    def test_route_and_stock_qdisc_text_still_fail_before_mutation(self):
+        """Compatibility for readback cannot relax the route or stock-qdisc safety gate."""
+        for target in ("route", "qdisc"):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temporary:
+                launch, deployment = self.launch(Path(temporary))
+                self.transport(launch)
+                transport = launch.owner.process.side_effect
+
+                def text(config, argv, *, _target=target, _transport=transport, **kwargs):
+                    if _target in argv:
+                        return [(["plain native text"], [])]
+                    return _transport(config, argv, **kwargs)
+
+                launch.owner.process.side_effect = text
+                with self.assertRaises(json.JSONDecodeError):
+                    runtime.apply(launch, deployment)
+                path = Path(temporary) / ".continuum/network_validation.json"
+                report = json.loads(path.read_text())
+                self.assertEqual(report["status"], "failed")
+                self.assertFalse(any(row["argv"][0] == "sudo" for row in report["commands"]))
+
     def test_probe_failure_closes_only_servers_started_for_exact_pair(self):
         """A partial probe failure closes each admitted netserver."""
         with tempfile.TemporaryDirectory() as temporary:

@@ -188,7 +188,8 @@ def apply(launch, deployment):
         "allocations": [asdict(guest) for guest in deployment.allocations],
         "bindings": [asdict(guest) for guest in deployment.bindings],
         "links": [asdict(link) for link in launch.links], "interfaces": {},
-        "commands": [], "effective_tc": {}, "probes": [], "measurements": [],
+        "commands": [], "effective_tc": {}, "effective_tc_comparison": "not_performed",
+        "probes": [], "measurements": [],
     }
 
     def command(vm_id, argv, timeout=30):
@@ -234,11 +235,18 @@ def apply(launch, deployment):
             for argv in rows:
                 command(vm_id, list(argv))
         for vm_id in commands:
-            report["effective_tc"][vm_id] = {
-                kind: json.loads(command(vm_id, [
-                    "tc", "-j", kind, "show", "dev", interfaces[vm_id],
-                ])) for kind in ("qdisc", "class", "filter")
-            }
+            observed = report["effective_tc"][vm_id] = {}
+            for kind in ("qdisc", "class", "filter"):
+                # Focal tc supports qdisc JSON but emits plain class/filter text
+                # even with -j. Preserve those native observations without
+                # claiming that command success verifies the configured plan.
+                json_flags = ["-j"] if kind == "qdisc" else []
+                output = command(vm_id, [
+                    "tc", *json_flags, kind, "show", "dev", interfaces[vm_id],
+                ])
+                observed[kind] = {"format": "json" if json_flags else "text", "raw": output}
+                if json_flags:
+                    observed[kind]["data"] = json.loads(output)
         if launch.config["qemu_netperf"]:
             _measure(launch, deployment, report, command)
         report["status"] = "complete"
