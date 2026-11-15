@@ -343,7 +343,6 @@ def _validate_pilot(experiment, prepared, admission):
         or experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
         or experiment.provider.descriptor.name != "qemu"
-        or options["cpu_pin"]
         or ("benchmark" in experiment.run.targets and not options["delete_on_exit"])
         or Path(options["base_path"]) != admission.base_path
     ):

@@ -31,7 +31,7 @@ from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.guest_images import guest_image
-from modules.infrastructure.qemu import host_transport
+from modules.infrastructure.qemu import cpu_affinity, host_transport
 from modules.infrastructure.qemu.host_workspace import account_guard
 
 
@@ -88,12 +88,8 @@ class Deployment:
 
 
 def _validate_local_scope(experiment):
-    options = experiment.provider.config
-    if (
-        experiment.provider.descriptor.name != "qemu"
-        or options["cpu_pin"]
-    ):
-        raise ValueError("QEMU pilot requires an unpinned QEMU provider")
+    if experiment.provider.descriptor.name != "qemu":
+        raise ValueError("QEMU pilot requires a QEMU provider")
     network = experiment.infrastructure.network
     if network.wireless_preset.endswith("_mahimahi"):
         raise ValueError("QEMU canonical runtime does not support Mahimahi replay")
@@ -300,7 +296,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
         "infrastructure": {
             "base_path": str(base),
             "provider": "qemu",
-            "cpu_pin": False,
+            "cpu_pin": options["cpu_pin"],
             "delete": options["delete_on_exit"],
             "prefixIP": options["ip"]["prefix"],
             "middleIP": options["ip"]["middle"],
@@ -313,7 +309,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
     placement = options.get('placement')
     owner_by_vm = (None if placement is None else
                    {int(key): owner for key, owner in placement.items()})
-    rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=False,
+    rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=options['cpu_pin'],
                            owner_by_vm=owner_by_vm)
     if not rows:
         raise ValueError("QEMU pilot requires at least one guest")
@@ -764,6 +760,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
             row.owner_id, row.uuid, row.name, (str(row.overlay_path), str(row.cloud_init_path)),
         ) for row in state.guests)
         _verify_owners(launch, domains)
+        cpu_affinity.observe(launch, domains)
         _verify_guest_ssh(launch, timeout_seconds=30)
         _verify_owners(launch, domains)
         verified, failure, teardown_called = False, None, False
@@ -782,6 +779,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
             _verify_guest_ssh(launch, timeout_seconds=30)
             _verify_owners(launch, domains)
             check_guards()
+            cpu_affinity.observe(launch, domains)
             if on_verified_exit is not None:
                 on_verified_exit()
             verified = True
@@ -865,6 +863,7 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
                               "; ".join(problems))
                 raise RuntimeError("QEMU domain verification failed: " + "; ".join(problems))
             deployment = _deployment(launch, bound)
+            cpu_affinity.observe(launch, bound)
             _verify_guest_ssh(launch)
             observed, problems = _bind_owners(launch, baselines)
             if problems or set(observed) != set(bound):
@@ -875,6 +874,7 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
             check_guards()
             yield deployment
             check_guards()
+            cpu_affinity.observe(launch, bound)
             if not delete_on_exit:
                 observed, problems = _bind_owners(launch, baselines)
                 if problems or set(observed) != set(bound):

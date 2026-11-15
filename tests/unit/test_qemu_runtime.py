@@ -772,11 +772,10 @@ class QemuRuntimeTests(unittest.TestCase):
     def test_public_request_rejection_never_probes_hosts(self):
         experiment = _with_kubernetes(_experiment(Path("/allocation")))
         recipe = _recipe(("playbooks/resource_manager/k8s_base_install.yml",), {})
-        invalid = replace(experiment, provider=replace(experiment.provider, config=freeze({
-            **experiment.provider.config, "cpu_pin": True,
-        })))
+        invalid = replace(experiment, provider=replace(
+            experiment.provider, descriptor=replace(DESCRIPTOR, name="unsupported")))
         with patch.object(runtime, "admit_hosts") as admit:
-            with self.assertRaisesRegex(ValueError, "unpinned"):
+            with self.assertRaisesRegex(ValueError, "QEMU provider"):
                 runtime.validate_request(invalid, base_recipes={"k8s": recipe})
             with self.assertRaisesRegex(ValueError, "must use"):
                 runtime.validate_request(experiment, base_recipes={
@@ -1477,7 +1476,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 })
 
     def test_unqualified_requests_fail_before_host_admission(self):
-        """The staged runtime only accepts local, unpinned infrastructure."""
+        """Unsupported phase/module/provider requests fail before host effects."""
         experiment = _experiment(Path("/allocation"))
         variants = (
             replace(experiment, software=(
@@ -1491,9 +1490,7 @@ class QemuRuntimeTests(unittest.TestCase):
             replace(experiment, run=replace(experiment.run,
                                             targets=("infrastructure", "software"))),
             replace(experiment, provider=replace(
-                experiment.provider, config=freeze(dict(experiment.provider.config) | {
-                    "cpu_pin": True,
-                })
+                experiment.provider, descriptor=replace(DESCRIPTOR, name="unsupported")
             )),
         )
         with patch.object(runtime, "admit_hosts") as admit:
