@@ -11,6 +11,7 @@ import pathlib
 import shlex
 import sys
 import tempfile
+import subprocess
 import unittest
 from unittest import mock
 
@@ -6869,7 +6870,8 @@ class InfrastructureWorkspacePermissionTests(unittest.TestCase):
 
         mkdir_call, create_call, chmod_call = machine.process.call_args_list
         self.assertEqual(
-            mkdir_call.args[1], [["mkdir", "-p", "/tmp/continuum-smoke/.continuum/ssh"]]
+            mkdir_call.args[1], [["mkdir", "-m", "700", "-p",
+                                 "/tmp/continuum-smoke/.continuum/ssh"]]
         )
         self.assertEqual(
             create_call.args[1],
@@ -6913,8 +6915,33 @@ class InfrastructureWorkspacePermissionTests(unittest.TestCase):
         create_call = machine.process.call_args_list[0]
         self.assertEqual(
             create_call.args[1],
-            [["mkdir", "-p", "/tmp/continuum-smoke/.continuum/ssh"]],
+            [["mkdir", "-m", "700", "-p", "/tmp/continuum-smoke/.continuum/ssh"]],
         )
+
+    def test_fresh_key_directory_is_private_before_generation_under_group_umask(self):
+        """The real command path creates retained-trust-compatible directories under umask 002."""
+        with tempfile.TemporaryDirectory() as directory:
+            key = pathlib.Path(directory) / "ssh" / "id_rsa_continuum"
+            config = {"ssh_key": str(key)}
+            machine = mock.Mock()
+            machine.is_local = True
+
+            def process(_config, batch):
+                for argv in batch:
+                    if argv[0] == "ssh-keygen":
+                        self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+                    completed = subprocess.run(argv, capture_output=True, text=True, check=True)
+                    yield completed.stdout.splitlines(), completed.stderr.splitlines()
+
+            machine.process.side_effect = process
+            previous = os.umask(0o002)
+            try:
+                infrastructure_module.create_keypair(config, [machine])
+            finally:
+                os.umask(previous)
+            self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(key.with_suffix(".pub").stat().st_mode & 0o777, 0o600)
 
     def test_create_tmp_dir_uses_base_path_workspace(self):
         with tempfile.TemporaryDirectory() as tempdir:

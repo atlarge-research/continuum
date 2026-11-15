@@ -204,7 +204,7 @@ def create_keypair(config, machines):
     key = config["ssh_key"]
     key_dir = os.path.dirname(key)
     keypair = [key, f"{key}.pub"]
-    batches = [[["mkdir", "-p", key_dir]]]
+    batches = [[["mkdir", "-m", "700", "-p", key_dir]]]
     if not os.path.isfile(key):
         batches.append([["ssh-keygen", "-t", "rsa", "-b", "4096", "-f", key, "-N", "", "-q"]])
     batches.append([["chmod", "600", path] for path in keypair])
