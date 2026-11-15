@@ -35,7 +35,8 @@
   register: netperf_installed
 
 - name: Configure Netperf
-  ansible.builtin.command: ./configure --enable-spin
+  # Netperf 2.7 relies on tentative globals; GCC 10+ defaults to -fno-common.
+  ansible.builtin.command: ./configure --enable-spin CFLAGS=-fcommon
   args:
     chdir: "{{ netperf_build_dir }}"
   changed_when: true
