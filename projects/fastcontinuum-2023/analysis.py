@@ -8,10 +8,19 @@ import hashlib
 import io
 import json
 import math
+from ipaddress import IPv4Address
 from pathlib import Path
+import re
 import statistics
+from urllib.parse import urlsplit
+from uuid import UUID
 
+from application.image_classification.src import knative_protocol as http_protocol
+from modules.benchmarks.execution import owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
+from modules.benchmarks.image_classification import resources
+from modules.benchmarks.knative_image_classification import contract as http_contract
+from modules.benchmarks.knative_image_classification import measurements as http_measurements
 from modules.benchmarks.result_bundle import load_result_bundle
 
 
@@ -133,6 +142,120 @@ def read_measurements(directory):
     if regenerated != metadata or samples != artifact("samples.csv"):
         raise ValueError("Parsed measurements differ from exact native re-extraction")
     return result, metadata, list(csv.DictReader(io.StringIO(samples.decode("utf-8"))))
+
+
+def _read_http_publisher(participant, *, result, fixture, images, placements, host, artifact):
+    """Bind one raw stream to its exact native publisher, command and configured limits."""
+    vm_id, cid = participant['vm_id'], participant['container_id']
+    if (type(vm_id) is not int or not isinstance(cid, str)
+        or re.fullmatch(r'[0-9a-f]{64}', cid) is None):
+        raise ValueError('Invalid native HTTP participant identity')
+    image, placement = images[vm_id], placements[vm_id]
+    publisher = placement['guest_name']
+    if participant['publisher_id'] != publisher:
+        raise ValueError('HTTP participant differs from its placement')
+    options, token = result['resolved_inputs'], UUID(result['run_id']).hex
+    created = read_json(artifact(f'publisher-{vm_id}.created.json'))
+    final = read_json(artifact(f'publisher-{vm_id}.final.json'))
+    command = created['Config']['Cmd']
+    if not isinstance(command, list) or len(command) != 12:
+        raise ValueError('Native HTTP command has unexpected operands')
+    route = command[1]
+    url = urlsplit(route)
+    # Preserve every explicit ingress operand; no route or port fallback.
+    # pylint: disable-next=too-many-boolean-expressions
+    if (url.scheme != 'http' or str(IPv4Address(url.hostname)) != url.hostname
+        or url.netloc != f'{url.hostname}:31080' or url.path != '/classify'
+        or url.query or url.fragment):
+        raise ValueError('Native HTTP route differs from the selected ingress form')
+    expected = ['--route', route, '--host-header', host, '--run-id', token,
+                '--publisher-id', publisher, '--count', str(options['count']),
+                '--frequency-hz', str(options['frequency_hz'])]
+    allocation = resources.allocations(options)['publisher']
+    for record in (created, final):
+        if (not owned_docker_container_matches(record, cid, f'knative-publisher-{token}-{vm_id}',
+                http_contract.labels(token), image['staged_ref'], image['observed_image_id'])
+            or record['Config']['Cmd'] != expected
+            or record['HostConfig']['NetworkMode'] != 'host'):
+            raise ValueError('Native HTTP container identity or command differs')
+        resources.docker_policy(record, allocation)
+    state = final['State']
+    # pylint: disable-next=too-many-boolean-expressions
+    if (state['Running'] is not False or state['Status'] != 'exited'
+        or type(state['ExitCode']) is not int or state['ExitCode'] != 0
+        or state['OOMKilled'] is not False or artifact(f'publisher-{vm_id}.stderr')):
+        raise ValueError('HTTP publisher lacks successful terminal state and empty stderr')
+    measured = http_measurements.extract(artifact(f'publisher-{vm_id}.stdout'), fixture=fixture,
+        run_id=token, publisher_id=publisher, count=options['count'],
+        frequency_hz=options['frequency_hz'], route=route, host_header=host)
+    return measured, route
+
+
+def read_knative_measurements(directory):
+    """Recompute native HTTP numerical observations; confer no whole-case qualification."""
+    directory = Path(directory)
+    result = load_result_bundle(directory)
+    if (not result['acceptance']['passed'] or result['procedure_id'] != http_contract.PROCEDURE
+        or result['deployment_teardown']['status'] != 'succeeded'):
+        raise ValueError('Expected a complete, deleted Knative image result')
+    fixture = http_protocol.load_fixture(
+        Path(__file__).resolve().parents[2]
+        / 'application/image_classification/src/assets/inputs.json')
+    options = result['resolved_inputs']
+    frequency = _number(options.get('frequency_hz'), positive=True)
+    if (options.get('backend') != 'knative'
+        or options.get('asset_manifest_sha256') != fixture.manifest_sha256
+        or not .1 <= frequency <= 1000
+        or type(options.get('count')) is not int or not 1 <= options['count'] <= 10000):
+        raise ValueError('HTTP procedure, fixture or finite count differs')
+
+    def artifact(role):
+        if role not in result['artifacts'] or result['artifacts'][role]['size'] > 32 * 1024**2:
+            raise ValueError(f'Missing or oversized HTTP artifact: {role}')
+        return (directory / result['artifacts'][role]['path']).read_bytes()
+
+    images = {image['vm_id']: image for image in result['observed_images']
+              if image['role'] == 'publisher'}
+    placements = {row['vm_id']: row for row in result['placements'] if row['role'] == 'publisher'}
+    group = read_json(artifact('publishers.json'))
+    participants = group['participants']
+    ids = [row['vm_id'] for row in participants]
+    # Every source of publisher identity must cover the same exact group.
+    # pylint: disable-next=too-many-boolean-expressions
+    if (not images or set(images) != set(placements) or len(set(ids)) != len(ids)
+        or any(type(vm_id) is not int for vm_id in ids) or set(ids) != set(images)
+        or len({row['guest_name'] for row in placements.values()}) != len(images)
+        or len({row['container_id'] for row in participants}) != len(images)):
+        raise ValueError('HTTP publisher image, placement and participant coverage differs')
+    window = 'before first start through last observed completion; includes RPCs'
+    if (group['controller_window'] != window
+        or group['start_policy'] != 'all prepared, then sequential controller-issued starts'):
+        raise ValueError('HTTP controller interval semantics differ')
+    service = read_json(artifact('service.final.json'))
+    token = UUID(result['run_id']).hex
+    metadata = service['metadata']
+    if (metadata['name'] != http_contract.SERVICE or metadata['namespace'] != 'continuum-' + token
+        or any(metadata['labels'].get(key) != value
+               for key, value in http_contract.labels(token).items())):
+        raise ValueError('HTTP Service ownership differs from the invocation')
+    host = http_contract.route_host(service['status']['url'])
+    parsed = {row['vm_id']: _read_http_publisher(row, result=result, fixture=fixture,
+        images=images, placements=placements, host=host, artifact=artifact) for row in participants}
+    if len({route for _measurement, route in parsed.values()}) != 1:
+        raise ValueError('HTTP publishers selected different ingress routes')
+    measured = {key: value[0] for key, value in parsed.items()}
+    elapsed = group['controller_elapsed_ns']
+    counts, metrics = http_measurements.combine(measured, endpoint_ids=tuple(sorted(images)),
+                                                count=options['count'],
+                                                controller_elapsed_ns=elapsed)
+    observed = {'publishers': {str(key): value for key, value in measured.items()},
+                'controller_elapsed_ns': elapsed}
+    stored = read_json(artifact('measurements.json'))
+    if (json.dumps(stored, sort_keys=True) != json.dumps(observed, sort_keys=True)
+        or result['counts'] != counts
+        or result['metrics'] != metrics):
+        raise ValueError('Stored HTTP measurements, counts or metrics differ from native streams')
+    return result, observed
 
 
 def metric_values(metadata, rows, metric, *, clock_evidence=None):

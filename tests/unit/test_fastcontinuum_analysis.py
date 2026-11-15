@@ -75,6 +75,64 @@ def fixture(directory, *, run_id="pilot-01"):
     return run, metadata
 
 
+def http_fixture(directory, change=None):
+    """Use lightweight protocol records and the real portable writer, with no image assets."""
+    from modules.benchmarks.knative_image_classification import contract, measurements as http
+    from tests.unit.test_knative_classification_measurements import records
+    from tests.unit.test_knative_protocol import fixture as input_fixture
+    token, publisher, cid = '1' * 32, 'endpoint1', 'd' * 64
+    directory.mkdir(mode=0o700)
+    rows = records()
+    for row in rows:
+        row['run_id'] = token
+    source = input_fixture()
+    route, host = rows[0]['route'], rows[0]['host_header']
+    raw = '\n'.join(json.dumps(row) for row in rows).encode()
+    measured = http.extract(raw, fixture=source, run_id=token, publisher_id=publisher,
+                            count=2, frequency_hz=5, route=route, host_header=host)
+    counts, metrics = http.combine({3: measured}, endpoint_ids=(3,), count=2,
+                                   controller_elapsed_ns=1000000000)
+    run = _result()
+    run.update(run_id=token, procedure_id=contract.PROCEDURE, counts=counts, metrics=metrics,
+               resolved_inputs={'backend': 'knative', 'asset_manifest_sha256': source.manifest_sha256,
+                                'count': 2, 'frequency_hz': 5, 'application_worker_cpu': 1,
+                                'application_worker_memory': 1, 'application_endpoint_cpu': 0.5,
+                                'application_endpoint_memory': 0.5})
+    run['placements'][0].update(guest_name=publisher, runtime_node=publisher)
+    image = run['observed_images'][0]
+    command = ['--route', route, '--host-header', host, '--run-id', token,
+               '--publisher-id', publisher, '--count', '2', '--frequency-hz', '5']
+    container = {'Id': cid, 'Name': f'/knative-publisher-{token}-3',
+                 'Image': image['observed_image_id'],
+                 'Config': {'Image': image['staged_ref'], 'Cmd': command,
+                            'Labels': contract.labels(token)},
+                 'HostConfig': {'NetworkMode': 'host', 'NanoCpus': 500000000,
+                                'CpuQuota': 0, 'CpuPeriod': 0, 'Memory': 536870912},
+                 'State': {'Running': False, 'Status': 'exited', 'ExitCode': 0, 'OOMKilled': False}}
+    documents = {'measurements.json': {'publishers': {'3': measured},
+                                      'controller_elapsed_ns': 1000000000},
+                 'publishers.json': {'controller_elapsed_ns': 1000000000,
+                    'controller_window': 'before first start through last observed completion; includes RPCs',
+                    'start_policy': 'all prepared, then sequential controller-issued starts',
+                    'participants': [{'vm_id': 3, 'publisher_id': publisher, 'container_id': cid}]},
+                 'service.final.json': {'metadata': {'name': 'image-classification',
+                    'namespace': 'continuum-' + token, 'labels': contract.labels(token)},
+                    'status': {'url': 'http://' + host}},
+                 'publisher-3.created.json': copy.deepcopy(container),
+                 'publisher-3.final.json': copy.deepcopy(container)}
+    streams = {'publisher-3.stdout': raw, 'publisher-3.stderr': b''}
+    if change is not None:
+        change(run, documents, streams)
+    artifacts = {}
+    for role, value in {**{key: json.dumps(value).encode() for key, value in documents.items()},
+                        **streams}.items():
+        (directory / role).write_bytes(value)
+        artifacts[role] = role
+    result_bundle.write_result_bundle(directory, result=run, expected_artifact_roles=tuple(artifacts),
+                                      artifact_paths=artifacts)
+    return source
+
+
 def selection_fixture(root, analysis, *, flower=False, run_id="pilot-01",
                       case_id="r01-f05-cloud-ep1"):
     """Synthetic pinned inputs exercise admission; no actual producer/backend claim."""
@@ -186,6 +244,47 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
 
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")
+
+    def test_http_reader_reextracts_native_intervals_without_image_assets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'run'
+            source = http_fixture(root)
+            with mock.patch.object(self.analysis.http_protocol, 'load_fixture', return_value=source):
+                result, measured = self.analysis.read_knative_measurements(root)
+            self.assertEqual(result['counts']['matched'], 2)
+            self.assertEqual(measured['publishers']['3']['round_trip_ns'], [1000, 1000])
+            self.assertEqual(measured['publishers']['3']['service_duration_ns'], [5, 5])
+            self.assertEqual(measured['controller_elapsed_ns'], 1000000000)
+
+    def test_http_reader_rejects_wrong_native_bindings_and_stored_summaries(self):
+        changes = (
+            lambda run, docs, streams: run.update(procedure_id='classify-images'),
+            lambda run, docs, streams: run['deployment_teardown'].update(status='failed'),
+            lambda run, docs, streams: docs['publishers.json']['participants'][0].update(vm_id=4),
+            lambda run, docs, streams: docs['publisher-3.final.json'].update(Id='e' * 64),
+            lambda run, docs, streams: docs['publisher-3.final.json']['State'].update(ExitCode=1),
+            lambda run, docs, streams: docs['publisher-3.created.json']['Config'].update(Cmd=[]),
+            lambda run, docs, streams: docs['publisher-3.final.json']['HostConfig'].update(Memory=1),
+            lambda run, docs, streams: docs['service.final.json']['status'].update(url='http://other.test'),
+            lambda run, docs, streams: docs['measurements.json']['publishers']['3'].update(matched=1),
+            lambda run, docs, streams: docs['publishers.json'].update(controller_elapsed_ns=2),
+            lambda run, docs, streams: streams.update({'publisher-3.stderr': b'failed'}),
+            lambda run, docs, streams: streams.update({'publisher-3.stdout': b'{}\n'}),
+            lambda run, docs, streams: run['metrics'].update(round_trip_ns_mean=999),
+            lambda run, docs, streams: run['observed_images'][0].update(role='function'),
+            lambda run, docs, streams: docs['service.final.json']['metadata'].update(namespace='wrong'),
+            lambda run, docs, streams: run['resolved_inputs'].update(frequency_hz=True),
+            lambda run, docs, streams: streams.pop('publisher-3.stdout'),
+            lambda run, docs, streams: docs.pop('publisher-3.created.json'),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, change in enumerate(changes):
+                with self.subTest(index=index):
+                    root = Path(temporary) / str(index)
+                    source = http_fixture(root, change)
+                    with mock.patch.object(self.analysis.http_protocol, 'load_fixture',
+                                           return_value=source), self.assertRaises(ValueError):
+                        self.analysis.read_knative_measurements(root)
 
     def test_actual_fast_main_admits_changed_flower_inputs_from_moved_raw_receipts(self):
         with tempfile.TemporaryDirectory() as temporary:
