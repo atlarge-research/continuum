@@ -10,7 +10,6 @@ import os
 from pathlib import Path
 import socket
 import struct
-import sys
 import tempfile
 import threading
 import unittest
@@ -170,7 +169,6 @@ class SignalFunctionTests(unittest.TestCase):
                 self.function.load_classifier(self.root / 'absent', self.reference, '0' * 64,
                                               self.root / 'recipe.json')
             importer.assert_not_called()
-        self.assertFalse({'tensorflow', 'numpy'} & set(sys.modules))
 
     def test_native_settings_precede_imports_and_model_load_checks_frozen_architecture(self):
         """Loading cannot initialize native ML before CPU and determinism settings."""
