@@ -1,0 +1,6 @@
+FROM docker.io/library/python@sha256:0f086103b026048cc50cb5da25ec435c023c5241a83fc44daea593377abc61c4
+
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+WORKDIR /publisher
+COPY src/ /publisher/
+ENTRYPOINT ["python3", "-s", "-B", "knative_publisher.py", "--references", "/publisher/completion.json", "--references-sha256", "94a5c7b0c46fc103e8f72870ecacf38b59bf5c6112da424c2ad09b7d56c52555", "--tensors", "/publisher/fixture.f32le"]

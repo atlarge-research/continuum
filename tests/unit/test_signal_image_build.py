@@ -8,6 +8,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import struct
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -40,6 +41,7 @@ class SignalImageBuildTests(unittest.TestCase):
         self.model = self.root / 'model.keras'
         self.model.write_bytes(b'fixture model bytes, not executable')
         self.references = self.root / 'completion.json'
+        self.tensor_path = self.root / 'fixture.f32le'
         rows = [{'sample_id': f'tomato:{index + 1}:1', 'dataset_label': int(index >= 16),
                  'tensor_sha256': hashlib.sha256(str(index).encode()).hexdigest()}
                 for index in range(32)]
@@ -234,6 +236,82 @@ class SignalImageBuildTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 0)
         prepare.assert_not_called()
         invoke.assert_not_called()
+
+    def publisher_inputs(self, name="publisher-prepared"):
+        """Bind synthetic 32-tensor inputs to a separate recipe without model or wheel reads."""
+        self.assertTrue(hasattr(recipe, "prepare_publisher"), "Publisher image preparation missing")
+        tensors = [struct.pack("<1001f", *([index / 32] * 1001)) for index in range(32)]
+        self.tensor_path.write_bytes(b"".join(tensors))
+        reference = json.loads(self.references.read_bytes())
+        for row, tensor in zip(reference["fixture"], tensors):
+            row.update(tensor_sha256=hashlib.sha256(tensor).hexdigest(),
+                       probability=.75, predicted_label=1)
+        self.references.write_text(json.dumps(reference))
+        for source in ("knative_publisher.py", "Dockerfile.publisher"):
+            shutil.copyfile(REAL_SOURCE / source, self.source / source)
+        docker = self.source / "Dockerfile.publisher"
+        docker.write_text(docker.read_text().replace(
+            "94a5c7b0c46fc103e8f72870ecacf38b59bf5c6112da424c2ad09b7d56c52555",
+            record(self.references)["sha256"]))
+        manifest = copy.deepcopy(self.manifest)
+        for key in ("model", "cpu_lock"):
+            del manifest[key]
+        manifest.update(role="publisher", tensors=record(self.tensor_path),
+                        references=record(self.references), sources={source: record(
+                            self.source / source) for source in
+                            ("Dockerfile.publisher", "protocol.py", "knative_publisher.py")})
+        (self.source / "publisher_inputs.json").write_text(json.dumps(manifest))
+        return recipe.prepare_publisher(self.references, self.tensor_path, self.root / name)
+
+    def test_publisher_context_is_separate_and_needs_no_model_or_wheels(self):
+        """The old function manifest stays fixed and the publisher contains verified tensors."""
+        original = (self.source / "image_inputs.json").read_bytes()
+        self.model.unlink()
+        shutil.rmtree(self.wheels)
+        result = self.publisher_inputs()
+        expected = json.loads(result.read_bytes())
+        self.assertEqual(expected["role"], "publisher")
+        self.assertEqual(set(expected["files"]), {
+            "Dockerfile", "src/protocol.py", "src/knative_publisher.py", "src/completion.json",
+            "src/fixture.f32le", "src/publisher_inputs.json", "src/notices/R06-NOTICE.md",
+            "src/notices/Continuum-MIT.txt"})
+        self.assertEqual((self.source / "image_inputs.json").read_bytes(), original)
+        self.assertFalse(expected["distribution"]["publication_authorized"])
+
+    def test_publisher_build_role_uses_publisher_recipe_and_rejects_changed_prepared_role(self):
+        """Prepared role and exact asset manifest must agree before admitting the builder."""
+        expected = self.publisher_inputs()
+
+        def exported(_argv, directory, _timeout):
+            (directory / "buildkit-metadata.json").write_text("{}")
+            oci_archive(directory / "image.oci.tar")
+
+        with patch.object(recipe, "_admit_builder", return_value={"client": "x", "address": "y"}), \
+             patch.object(recipe, "_invoke", side_effect=exported):
+            observed = recipe.build(expected.parent, record(expected)["sha256"],
+                self.root / "admission", "c" * 64, self.root / "publisher-build")
+        self.assertEqual(json.loads(observed.read_bytes())["role"], "publisher")
+        raw = json.loads(expected.read_bytes())
+        for role in ("function", "other"):
+            raw["role"] = role
+            expected.write_text(json.dumps(raw))
+            with self.subTest(role=role), patch.object(recipe, "_admit_builder") as binding, \
+                 self.assertRaises(recipe.BuildFailure):
+                recipe.build(expected.parent, record(expected)["sha256"],
+                    self.root / "admission", "c" * 64, self.root / ("bad-" + role))
+            binding.assert_not_called()
+
+    def test_publisher_corrupt_tensor_is_rejected_before_a_build(self):
+        """A changed fixture remains rejected even when its whole-file metadata is rebound."""
+        self.publisher_inputs()
+        self.tensor_path.write_bytes(b"x" * (32 * 4004))
+        manifest = json.loads((self.source / "publisher_inputs.json").read_bytes())
+        manifest["tensors"] = record(self.tensor_path)
+        (self.source / "publisher_inputs.json").write_text(json.dumps(manifest))
+        with self.assertRaises(ValueError):
+            recipe.prepare_publisher(self.references, self.tensor_path, self.root / "bad-tensors")
+        failure = json.loads((self.root / "bad-tensors/failure.json").read_bytes())
+        self.assertEqual(failure["stage"], "prepare-publisher")
 
 
 if __name__ == '__main__':

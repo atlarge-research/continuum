@@ -66,15 +66,20 @@ def _publish(path, value):
     return path
 
 
-def _manifest():
-    raw = _regular(_SRC / 'image_inputs.json', 1024**2)
+def _manifest(role='function'):
+    _require(role in ('function', 'publisher'), 'Unknown signal image role')
+    filename = 'image_inputs.json' if role == 'function' else 'publisher_inputs.json'
+    raw = _regular(_SRC / filename, 1024**2)
     value = json.loads(raw, object_pairs_hook=_unique)
     _require(value['kind'] == 'ContinuumSignalImageInputs' and value['schema_version'] == 1
+             and value.get('role', 'function') == role
              and value['platform'] == 'linux/amd64' and value['input_set'] == 'r06-tomato-v1'
              and value['base'] == {'reference': _BASE_REF, 'config_digest': _BASE_CONFIG,
                                     'python': '3.12.16'}, 'Unexpected signal recipe/base')
-    _require(set(value['sources']) == {'Dockerfile', 'protocol.py', 'knative_function.py',
-                                      'requirements.txt'}, 'Unexpected source selection')
+    sources = ({'Dockerfile', 'protocol.py', 'knative_function.py', 'requirements.txt'}
+               if role == 'function' else
+               {'Dockerfile.publisher', 'protocol.py', 'knative_publisher.py'})
+    _require(set(value['sources']) == sources, 'Unexpected source selection')
     _require(value['training_recipe']['sha256'] == protocol.RECIPE_SHA256,
              'Training recipe differs')
     _require(value['distribution']['publication_authorized'] is False,
@@ -166,6 +171,24 @@ def _dockerfile(raw, reference_sha):
              and reference_sha in text, 'Unexpected pinned signal Dockerfile')
 
 
+def _prepared_inputs(directory, inputs, source, manifest, manifest_raw, *, role):
+    """Normalize either small, explicit signal context through the same receipt format."""
+    context = directory / 'context'
+    context.mkdir(mode=0o700)
+    files = {name: _copy(data, context / name, source['epoch'])
+             for name, data in sorted(inputs.items())}
+    for folder in sorted((p for p in context.rglob('*') if p.is_dir()), reverse=True):
+        folder.chmod(0o755)
+        os.utime(folder, (source['epoch'], source['epoch']))
+    return _publish(directory / 'expected.json', {
+        'kind': 'R06SignalBuildInputs', 'schema_version': 1, 'platform': 'linux/amd64',
+        'role': role, 'producer_git': source, 'consumer_git': None,
+        'base': manifest['base'], 'input_set': manifest['input_set'],
+        'asset_manifest_sha256': _sha(manifest_raw),
+        'driver_sha256': _sha(_regular(Path(__file__).resolve())),
+        'files': files, 'distribution': manifest['distribution']})
+
+
 def prepare(model, references, lock, wheelhouse, output):
     """Prepare only already acquired, exact inputs; no network or native ML executes."""
     directory = _fresh(output)
@@ -193,24 +216,46 @@ def prepare(model, references, lock, wheelhouse, output):
         inputs.update({'wheels/' + name: data for name, data in wheels.items()})
         inputs['src/cpu-lock.json'] = lock_raw
         inputs['src/image_inputs.json'] = manifest_raw
-        context = directory / 'context'
-        context.mkdir(mode=0o700)
-        files = {name: _copy(data, context / name, source['epoch'])
-                 for name, data in sorted(inputs.items())}
-        for folder in sorted((p for p in context.rglob('*') if p.is_dir()), reverse=True):
-            folder.chmod(0o755)
-            os.utime(folder, (source['epoch'], source['epoch']))
-        return _publish(directory / 'expected.json', {
-            'kind': 'R06SignalBuildInputs', 'schema_version': 1, 'platform': 'linux/amd64',
-            'role': 'function', 'producer_git': source, 'consumer_git': None,
-            'base': manifest['base'], 'input_set': manifest['input_set'],
-            'asset_manifest_sha256': _sha(manifest_raw),
-            'driver_sha256': _sha(_regular(Path(__file__).resolve())),
-            'files': files, 'distribution': manifest['distribution']})
+        return _prepared_inputs(directory, inputs, source, manifest, manifest_raw, role='function')
     except BaseException as error:
         try:
             path = _publish(directory / 'failure.json', {
                 'stage': 'prepare', 'failure_type': type(error).__name__, 'detail': str(error)})
+            error.add_note(f'Preparation receipt: {path}')
+        except BaseException as secondary:
+            error.add_note(f'Preparation receipt failed: {secondary}')
+        raise
+
+
+def prepare_publisher(references, tensors, output):
+    """Prepare only the frozen 32-tensor client and notices; no native ML or downloads."""
+    directory = _fresh(output)
+    try:
+        manifest, manifest_raw = _manifest('publisher')
+        source = _source_git()
+        inputs = {'Dockerfile': _checked(_SRC / 'Dockerfile.publisher',
+                                         manifest['sources']['Dockerfile.publisher'])}
+        _dockerfile(inputs['Dockerfile'], manifest['references']['sha256'])
+        for name in ('protocol.py', 'knative_publisher.py'):
+            inputs['src/' + name] = _checked(_SRC / name, manifest['sources'][name])
+        inputs['src/completion.json'] = _checked(references, manifest['references'], 1024**2)
+        raw = _checked(tensors, manifest['tensors'], 32 * protocol.TENSOR_BYTES)
+        fixture = protocol.load_fixture(references, manifest['references']['sha256'])
+        _require(len(raw) == len(fixture.samples) * protocol.TENSOR_BYTES,
+                 'Complete ordered tensor fixture required')
+        for index, sample in enumerate(fixture.samples):
+            start = index * protocol.TENSOR_BYTES
+            _require(_sha(raw[start:start + protocol.TENSOR_BYTES]) == sample.tensor_sha256,
+                     'Fixture tensor hash or order differs')
+        inputs['src/fixture.f32le'] = raw
+        inputs['src/publisher_inputs.json'] = manifest_raw
+        for notice in manifest['notices']:
+            inputs[notice['context']] = _checked(_repo_file(notice['source']), notice, 65536)
+        return _prepared_inputs(directory, inputs, source, manifest, manifest_raw, role='publisher')
+    except BaseException as error:
+        try:
+            path = _publish(directory / 'failure.json', {'stage': 'prepare-publisher',
+                'failure_type': type(error).__name__, 'detail': str(error)})
             error.add_note(f'Preparation receipt: {path}')
         except BaseException as secondary:
             error.add_note(f'Preparation receipt failed: {secondary}')
@@ -241,14 +286,17 @@ def build(prepared, expected_sha, admission, admission_sha, output, timeout=1800
         raw = _regular(prepared / 'expected.json', 2 * 1024**2)
         _require(_sha(raw) == expected_sha, 'Expected receipt SHA differs')
         expected = json.loads(raw, object_pairs_hook=_unique)
-        manifest, manifest_raw = _manifest()
+        role = expected['role']
+        manifest, manifest_raw = _manifest(role)
+        observation['role'] = role
         _require(expected['kind'] == 'R06SignalBuildInputs' and expected['schema_version'] == 1
-                 and expected['role'] == 'function' and expected['platform'] == 'linux/amd64'
+                 and expected['platform'] == 'linux/amd64'
                  and expected['base'] == manifest['base']
                  and expected['asset_manifest_sha256'] == _sha(manifest_raw),
                  'Prepared signal identity differs')
         context = _snapshot(prepared, expected, directory, max_file_bytes=_MAX_INPUT)
-        _require(_sha(_regular(context / 'src/image_inputs.json', 1024**2)) == _sha(manifest_raw),
+        manifest_name = 'image_inputs.json' if role == 'function' else 'publisher_inputs.json'
+        _require(_sha(_regular(context / 'src' / manifest_name, 1024**2)) == _sha(manifest_raw),
                  'Prepared manifest differs')
         _dockerfile(_regular(context / 'Dockerfile'), manifest['references']['sha256'])
         write_private_receipt(directory / 'expected.json', raw, 'signal build inputs')
@@ -298,6 +346,9 @@ def main(argv=None):
     inputs = commands.add_parser('prepare')
     for name in ('model', 'references', 'lock', 'wheelhouse', 'output'):
         inputs.add_argument('--' + name, required=True, type=Path)
+    publisher = commands.add_parser('prepare-publisher')
+    for name in ('references', 'tensors', 'output'):
+        publisher.add_argument('--' + name, required=True, type=Path)
     execution = commands.add_parser('build')
     for name in ('prepared', 'builder-admission', 'output'):
         execution.add_argument('--' + name, required=True, type=Path)
@@ -308,6 +359,8 @@ def main(argv=None):
     try:
         if args.command == 'prepare':
             path = prepare(args.model, args.references, args.lock, args.wheelhouse, args.output)
+        elif args.command == 'prepare-publisher':
+            path = prepare_publisher(args.references, args.tensors, args.output)
         else:
             path = build(args.prepared, args.expected_sha256, args.builder_admission,
                          args.builder_admission_sha256, args.output, args.timeout_seconds)

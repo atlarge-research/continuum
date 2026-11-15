@@ -1,0 +1,70 @@
+{
+  "base": {
+    "config_digest": "sha256:313cf8f190a1abab00472c1f0c950c10486c22114bcd8aef2a8198fb587a6d18",
+    "python": "3.12.16",
+    "reference": "docker.io/library/python@sha256:0f086103b026048cc50cb5da25ec435c023c5241a83fc44daea593377abc61c4"
+  },
+  "distribution": {
+    "companion_training_source": "CC-BY-4.0 attribution retained; training source not included",
+    "dataset": "CC0-1.0",
+    "model_terms": "Unresolved; private qualification only, no distribution license inferred",
+    "publication_authorized": false,
+    "serving_code": "MIT; copyright notice included",
+    "wheel_and_base_notices": "Retain distribution-supplied notices through the normal offline installation and pinned base"
+  },
+  "input_set": "r06-tomato-v1",
+  "kind": "ContinuumSignalImageInputs",
+  "notices": [
+    {
+      "bytes": 3933,
+      "context": "src/notices/R06-NOTICE.md",
+      "sha256": "5fd31ea2f1d1fa651fe8f8c93cd3d7986b3bb3060ffa38566cba8e8a20f24c94",
+      "source": "projects/edgeless-signal/NOTICE.md"
+    },
+    {
+      "bytes": 1072,
+      "context": "src/notices/Continuum-MIT.txt",
+      "sha256": "2c6a2897e8e589e24dda0a437458028af95cf6f13ccb3aa8f6bbb31d8cf5d03e",
+      "source": "LICENSE"
+    }
+  ],
+  "platform": "linux/amd64",
+  "provenance": {
+    "archive_sha256": "5134d53a9d5e8d225bfa1c31d13d0c7f9da09b4c9edb9749168aa9a2ef0a1b63",
+    "fixture_manifest_sha256": "1b87e0603f7f8276baeb9d0044db92781f230ccef4824845341802d353f1388a",
+    "preprocessing": "PCM16 /32768 -> little-endian float32,1001x1; no fitted normalization",
+    "seed": 20261107,
+    "selection": "Accepted onefit2 monitoring-repair artifact; no accuracy selection",
+    "split_manifest_sha256": "2577cf374d50efd4c1602071f6ea24960c5aebe814c80182cb4c2e52e0344b92",
+    "training_source_sha256": "276e96a9757254516c19c5f1cd4f5845d1204c891b74c221b30e0ab014deef17"
+  },
+  "references": {
+    "bytes": 14022,
+    "sha256": "94a5c7b0c46fc103e8f72870ecacf38b59bf5c6112da424c2ad09b7d56c52555"
+  },
+  "role": "publisher",
+  "schema_version": 1,
+  "sources": {
+    "Dockerfile.publisher": {
+      "bytes": 430,
+      "sha256": "8a5c4a11c277352d61b6db8fc3c37b5f8da7b0ffd17817a7e75a0acc60e31a57"
+    },
+    "knative_publisher.py": {
+      "bytes": 12030,
+      "sha256": "e31b508985a0edf26f63ef22548cd0279d574fc5aeb66106027a3d333b178183"
+    },
+    "protocol.py": {
+      "bytes": 9818,
+      "sha256": "14503fe7a8517521714b808785460ba556063b50bdddb4e7dbc3767d24e7b975"
+    }
+  },
+  "tensors": {
+    "bytes": 128128,
+    "sha256": "d04ae32d5267a214904abef8ee5d6e1d5c37a0f5541cc38861e75ebe7f89cc2c"
+  },
+  "training_recipe": {
+    "bytes": 3879,
+    "sha256": "bd68b1d0ccb8b7541c1d7336bce54a1e4c98686acf1ea7eb938722e7ae68070f",
+    "source": "projects/edgeless-signal/training_recipe.json"
+  }
+}
