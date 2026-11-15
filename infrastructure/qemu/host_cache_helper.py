@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import pwd
 import stat
 import subprocess
 import sys
@@ -58,7 +59,8 @@ def _report_failure(operation, path, error):
             except (OSError, subprocess.SubprocessError) as diagnostic_error:
                 details.append("ACL %r unavailable: %s" % (target, diagnostic_error))
         details.append("An operator must inspect this exact cache slot and parent ownership, "
-                       "permissions, sticky bit and ACLs; no automatic privilege or repair is used.")
+                       "permissions, sticky bit and ACLs; no automatic privilege or repair "
+                       "is used.")
         print("\n".join(details), file=sys.stderr)
     except Exception:  # Diagnostics must not hide the original operation failure.
         pass
@@ -113,12 +115,18 @@ def check(image_path, metadata_path):
     }
 
 
-def fingerprint(path):
-    """Hash an exact regular nonsymlink OS image without loading it into memory."""
+def _fingerprint(path, *, cached=False):
+    """Hash a stable source, allowing libvirt ownership only after receipt checks."""
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(descriptor, "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid():
+        allowed_owner = before.st_uid == os.geteuid()
+        if cached and not allowed_owner and before.st_uid != 0:
+            try:
+                allowed_owner = before.st_uid == pwd.getpwnam("libvirt-qemu").pw_uid
+            except KeyError:
+                pass
+        if not stat.S_ISREG(before.st_mode) or not allowed_owner:
             raise ValueError("OS image must be an owned regular file")
         digest = hashlib.sha256()
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -129,6 +137,11 @@ def fingerprint(path):
         ):
             raise ValueError("OS image changed during fingerprinting")
     return {"status": "ok", "sha256": digest.hexdigest()}
+
+
+def fingerprint(path):
+    """Hash a fresh regular nonsymlink image owned by the invoking user."""
+    return _fingerprint(path)
 
 
 def source_check(image_path, metadata_path):
@@ -151,7 +164,8 @@ def source_check(image_path, metadata_path):
         raw = stream.read(65537)
     if len(raw) > 65536:
         raise ValueError("OS image source receipt exceeds its bound")
-    return {**fingerprint(image_path), "metadata_b64": base64.b64encode(raw).decode("ascii")}
+    return {**_fingerprint(image_path, cached=True),
+            "metadata_b64": base64.b64encode(raw).decode("ascii")}
 
 
 def remove_paths(paths):

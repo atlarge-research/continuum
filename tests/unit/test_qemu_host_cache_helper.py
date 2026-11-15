@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import pathlib
+import types
 import tempfile
 import unittest
 from unittest import mock
@@ -15,6 +16,79 @@ from infrastructure.qemu import qemu as qemu_module
 
 
 class QemuHostCacheHelperTests(unittest.TestCase):
+    def test_cached_source_allows_only_receipted_local_libvirt_owner(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            image = pathlib.Path(tempdir) / "image"
+            receipt = pathlib.Path(tempdir) / "source.json"
+            image.write_bytes(b"verified converted source")
+            receipt.write_bytes(b"exact creator receipt")
+            receipt.chmod(0o600)
+            real_fstat = host_cache_helper.os.fstat
+            image_inode = image.stat().st_ino
+
+            def owned_by(uid):
+                def observed(descriptor):
+                    info = real_fstat(descriptor)
+                    if info.st_ino != image_inode:
+                        return info
+                    fields = {name: getattr(info, name) for name in dir(info)
+                              if name.startswith("st_")}
+                    fields["st_uid"] = uid
+                    return types.SimpleNamespace(**fields)
+                return observed
+
+            service = types.SimpleNamespace(pw_uid=64055)
+            with mock.patch.object(host_cache_helper.pwd, "getpwnam", return_value=service):
+                with mock.patch.object(host_cache_helper.os, "fstat", side_effect=owned_by(64055)):
+                    result = host_cache_helper.source_check(image, receipt)
+                    self.assertEqual(result["sha256"], hashlib.sha256(image.read_bytes()).hexdigest())
+                    self.assertEqual(base64.b64decode(result["metadata_b64"]), receipt.read_bytes())
+                    with self.assertRaisesRegex(ValueError, "owned regular"):
+                        host_cache_helper.fingerprint(image)
+                for uid in (0, 64056):
+                    with self.subTest(uid=uid), mock.patch.object(
+                        host_cache_helper.os, "fstat", side_effect=owned_by(uid)
+                    ), self.assertRaisesRegex(ValueError, "owned regular"):
+                        host_cache_helper.source_check(image, receipt)
+                receipt.chmod(0o666)
+                with mock.patch.object(host_cache_helper.os, "fstat", side_effect=owned_by(64055)):
+                    with self.assertRaisesRegex(ValueError, "unsafe OS image source receipt"):
+                        host_cache_helper.source_check(image, receipt)
+
+    def test_missing_libvirt_account_preserves_user_cache_and_rejects_foreign_owner(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            image = pathlib.Path(tempdir) / "image"
+            receipt = pathlib.Path(tempdir) / "source.json"
+            image.write_bytes(b"source")
+            receipt.write_bytes(b"receipt")
+            receipt.chmod(0o600)
+            with mock.patch.object(host_cache_helper.pwd, "getpwnam", side_effect=KeyError):
+                self.assertEqual(host_cache_helper.source_check(image, receipt)["status"], "ok")
+                real_fstat = host_cache_helper.os.fstat
+                image_inode = image.stat().st_ino
+
+                def observed(descriptor):
+                    info = real_fstat(descriptor)
+                    if info.st_ino != image_inode:
+                        return info
+                    return types.SimpleNamespace(st_mode=info.st_mode, st_uid=64055)
+
+                with mock.patch.object(host_cache_helper.os, "fstat", side_effect=observed):
+                    with self.assertRaisesRegex(ValueError, "owned regular"):
+                        host_cache_helper.source_check(image, receipt)
+
+    def test_cached_source_caller_rejects_receipt_digest_mismatch(self):
+        image = types.SimpleNamespace(qcow2_name="image.qcow2", identity=lambda: {"source": "pin"})
+        receipt = {"kind": "ContinuumQemuOsImage", "schema_version": 1, "status": "ready",
+                   "source": image.identity(), "qcow2_sha256": "a" * 64}
+        response = {"status": "ok", "sha256": "b" * 64,
+                    "metadata_b64": base64.b64encode(
+                        qemu_module.canonical_json(receipt) + b"\n").decode("ascii")}
+        with mock.patch.object(qemu_module, "_host_cache_operation", return_value=response):
+            with self.assertRaisesRegex(ValueError, "cache identity differs"):
+                qemu_module._pinned_os_image(
+                    {"infrastructure": {"base_path": "/unused"}}, [object()], image, None)
+
     def test_source_cache_fingerprint_refuses_symlinks_and_incomplete_slots(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = pathlib.Path(tempdir)
