@@ -159,6 +159,8 @@ Supported network override keys:
 - Numeric: `cloud_latency_avg`, `cloud_latency_var`, `cloud_throughput`, `edge_latency_avg`, `edge_latency_var`, `edge_throughput`, `cloud_edge_latency_avg`, `cloud_edge_latency_var`, `cloud_edge_throughput`, `cloud_endpoint_latency_avg`, `cloud_endpoint_latency_var`, `cloud_endpoint_throughput`, `edge_endpoint_latency_avg`, `edge_endpoint_latency_var`, `edge_endpoint_throughput`
 - String: `cloud_location`, `edge_location`
 
+The canonical QEMU path preserves route, traffic-control and requested Netperf observations in its existing network-validation receipt. Shaped links compare the complete selected HTB class, netem and IPv4 destination-rule sets against the rendered plan. Exact kernel bandwidth and delay values come from bounded read-only rtnetlink queries, with the admitted iproute2 5.5/5.15 timing conversion and guest `/proc/net/psched` recorded; for example, a requested 7.5-ms legacy delay becomes 7,499,968 kernel nanoseconds. `passed_selected_policy_fields` verifies these observed fields, not continuous enforcement or achieved throughput. Distribution-table identity remains unobserved; the command requesting the normal distribution and its execution are retained separately. HTB burst/quantum and direct-queue defaults are recorded as native observations rather than explicit configured allocations. Retained deployments additionally compare current route and TC observations with their authenticated predecessor, excluding only the validated HTB direct-packet counter. Failures preserve partial observations and never trigger policy repair.
+
 ## Environment Profile Schema
 
 `ContinuumEnvironment` currently defines `provider`.

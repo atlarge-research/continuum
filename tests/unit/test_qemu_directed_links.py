@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 from infrastructure.directed_links import EndpointPair, LinkProfile, plan_static_links
 from modules.infrastructure.qemu import directed_links as runtime
 from tests.unit.test_directed_links import _fixture, _network
+from tests.unit.test_tc_policy import native_fixture
 
 
 class QemuDirectedLinksTests(unittest.TestCase):
@@ -36,8 +37,9 @@ class QemuDirectedLinksTests(unittest.TestCase):
             report = json.loads(verified.read_bytes())
             self.assertEqual(prior.read_bytes(), raw)
             self.assertEqual(report["status"], "complete")
-            self.assertEqual(report["effective_tc_comparison"], "not_performed")
-            self.assertEqual(report["retained_tc_comparison"], "identical_prior_observations")
+            self.assertEqual(report["effective_tc_comparison"], "passed_selected_policy_fields")
+            self.assertEqual(report["retained_tc_comparison"],
+                             "prior_observations_except_htb_packet_counter")
             self.assertTrue(launch.owner.process.called)
             self.assertFalse(any(call.args[1][0] == "sudo"
                                  for call in launch.owner.process.call_args_list))
@@ -138,8 +140,7 @@ class QemuDirectedLinksTests(unittest.TestCase):
                 launch, deployment = self.launch(root)
                 self.transport(launch)
                 prior = json.loads(runtime.apply(launch, deployment).read_bytes())
-                rows = [{"kind": "htb", "root": True, "handle": "1:", "refcnt": 2,
-                         "options": {"r2q": 10, "direct_qlen": 1000, "direct_packets_stat": 7}}]
+                rows = json.loads(json.dumps(prior['effective_tc']['1']['qdisc']['data']))
                 for observed in prior["effective_tc"].values():
                     observed["qdisc"] = {"format": "json", "raw": json.dumps(rows),
                                          "data": json.loads(json.dumps(rows))}
@@ -215,6 +216,10 @@ class QemuDirectedLinksTests(unittest.TestCase):
 
     def transport(self, launch, *, wrong_route=False, foreign_qdisc=False, fail_tc=False):
         """Replace the guest SSH boundary with deterministic ip/tc outcomes."""
+        shaped = set()
+        commands = runtime.render_tc(launch.links, {link.source.vm_id: 'ens2'
+                                                   for link in launch.links})
+
         def process(_config, argv, *, ssh, timeout_seconds):
             self.assertGreater(timeout_seconds, 0)
             guest = next(link.source for link in launch.links if link.source.ip in ssh)
@@ -223,8 +228,15 @@ class QemuDirectedLinksTests(unittest.TestCase):
                 output = [{"dev": "ens2", "prefsrc": source}]
             elif argv[:4] == ["tc", "-j", "qdisc", "show"]:
                 output = [{"kind": "htb" if foreign_qdisc else "fq_codel", "root": True}]
+                if guest.vm_id in shaped:
+                    output = native_fixture(commands[guest.vm_id])[2]
             elif argv[0] == "sudo":
+                shaped.add(guest.vm_id)
                 return [([], ["tc failure"] if fail_tc else [])]
+            elif argv[:3] == ['python3', '-I', '-c']:
+                output = native_fixture(commands[guest.vm_id])[0]
+            elif argv[:3] == ['tc', 'filter', 'show']:
+                return [([native_fixture(commands[guest.vm_id])[1]], [])]
             else:
                 output = []
             return [([json.dumps(output)], [])]
@@ -311,13 +323,39 @@ class QemuDirectedLinksTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["commands"][-1]["stderr"], ["tc failure"])
 
-    def test_focal_native_class_and_filter_text_is_retained_without_inferring_equality(self):
-        """Focal tc returns class text even with -j; raw observations remain inspectable."""
+    def test_kernel_policy_failure_preserves_raw_observation_before_probes(self):
+        """A wrong native rate cannot receive a comparison pass or start measurement."""
+        with tempfile.TemporaryDirectory() as temporary:
+            launch, deployment = self.launch(Path(temporary))
+            launch.config['qemu_netperf'] = True
+            self.transport(launch)
+            transport = launch.owner.process.side_effect
+
+            def wrong(config, argv, **kwargs):
+                result = transport(config, argv, **kwargs)
+                if argv[:3] == ['python3', '-I', '-c']:
+                    observed = json.loads(result[0][0][0])
+                    observed['class'] = []
+                    return [([json.dumps(observed)], [])]
+                return result
+
+            launch.owner.process.side_effect = wrong
+            with patch.object(runtime, '_Netserver') as server, self.assertRaises(ValueError):
+                runtime.apply(launch, deployment)
+            server.assert_not_called()
+            report = json.loads((Path(temporary) / '.continuum/network_validation.json').read_bytes())
+            self.assertEqual(report['status'], 'failed')
+            self.assertEqual(report['effective_tc_comparison'], 'not_performed')
+            self.assertEqual(report['native_tc']['1']['data']['class'], [])
+            self.assertEqual(json.loads(report['native_tc']['1']['raw']),
+                             report['native_tc']['1']['data'])
+
+    def test_focal_class_text_is_retained_with_exact_binary_policy_comparison(self):
+        """Lossy class text remains inspectable; exact fields come from the kernel dump."""
         class_text = (
             "class htb 1:1 root leaf 10: prio 0 rate 7210Kbit ceil 7210Kbit "
             "burst 1598b cburst 1598b"
         )
-        filter_text = "filter parent 1: protocol ip pref 1 u32 chain 0"
         with tempfile.TemporaryDirectory() as temporary:
             launch, deployment = self.launch(Path(temporary))
             self.transport(launch)
@@ -326,19 +364,18 @@ class QemuDirectedLinksTests(unittest.TestCase):
             def native(config, argv, **kwargs):
                 if argv[0] == "tc" and "class" in argv:
                     return [([class_text], [])]
-                if argv[0] == "tc" and "filter" in argv:
-                    return [([filter_text], [])]
                 return transport(config, argv, **kwargs)
 
             launch.owner.process.side_effect = native
             report = json.loads(runtime.apply(launch, deployment).read_text())
         self.assertEqual(report["status"], "complete")
-        self.assertEqual(report["effective_tc_comparison"], "not_performed")
+        self.assertEqual(report["effective_tc_comparison"], "passed_selected_policy_fields")
         for observed in report["effective_tc"].values():
             self.assertEqual(observed["class"], {"format": "text", "raw": class_text})
-            self.assertEqual(observed["filter"], {"format": "text", "raw": filter_text})
+            self.assertEqual(observed["filter"]["format"], "text")
+            self.assertIn("match ", observed["filter"]["raw"])
             self.assertEqual(observed["qdisc"]["format"], "json")
-            self.assertEqual(observed["qdisc"]["data"], [{"kind": "fq_codel", "root": True}])
+            self.assertEqual(observed["qdisc"]["data"][0]["kind"], "htb")
             self.assertEqual(json.loads(observed["qdisc"]["raw"]), observed["qdisc"]["data"])
 
     def test_route_and_stock_qdisc_text_still_fail_before_mutation(self):

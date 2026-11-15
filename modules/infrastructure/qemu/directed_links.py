@@ -19,6 +19,10 @@ from infrastructure.directed_links import (
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
+from modules.infrastructure.qemu import tc_policy
+
+
+_TC_SOURCE = Path(__file__).with_name('tc_observation.py').read_text(encoding='utf-8')
 
 
 # The SSH stdin is a lease, with an independent finite guest-side backstop. The
@@ -241,6 +245,26 @@ def _capture_tc(commands, interfaces, report, command):
                 if (not isinstance(observed[kind]["data"], list)
                     or not observed[kind]["data"]):
                     raise ValueError("Missing native qdisc observation")
+        raw = command(vm_id, ['python3', '-I', '-c', _TC_SOURCE, interfaces[vm_id]])
+        native = {'raw': raw}
+        report.setdefault('native_tc', {})[str(vm_id)] = native
+        native['data'] = json.loads(raw, object_pairs_hook=_unique_pairs)
+        comparison = tc_policy.compare(commands[vm_id], interfaces[vm_id], native['data'],
+                                       observed['filter']['raw'])
+        try:
+            json_identities = [(row['kind'], tc_policy.parse_handle(row['handle']),
+                                0xffffffff if row.get('root') is True else
+                                tc_policy.parse_handle(row['parent']))
+                               for row in observed['qdisc']['data']]
+        except (KeyError, TypeError, AttributeError) as error:
+            raise ValueError('Malformed native JSON qdisc identity') from error
+        kernel_identities = [(row['kind'], row['handle'], row['parent'])
+                             for row in comparison['qdiscs']]
+        if sorted(json_identities) != sorted(kernel_identities):
+            raise ValueError('Native TC JSON/kernel qdisc identities differ')
+        report.setdefault('effective_tc_fields', {})[str(vm_id)] = comparison
+    report['effective_tc_comparison'] = (
+        'passed_selected_policy_fields' if commands else 'not_applicable_no_shaped_links')
 
 
 def _publish_report(path, report, failure):
