@@ -19,7 +19,7 @@ import time
 from types import MappingProxyType
 
 from infrastructure import ansible, orchestration_schema
-from infrastructure.directed_links import DirectedLink, EndpointPair, plan_static_links
+from infrastructure.directed_links import DirectedLink, plan_static_links
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
 from input.configuration.resolved_lock import load_lock, prepare_lock
@@ -218,12 +218,10 @@ def _common_recipe():
     return qemu.BaseRecipe((_COMMON_BASE,), cache_identity())
 
 
-def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
-         endpoint_pairs: tuple[EndpointPair, ...] = ()) -> LaunchPlan:
+def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
     recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
-    launch = _plan_guests(experiment, capacities, repo_root, username,
-                          endpoint_pairs=endpoint_pairs)
+    launch = _plan_guests(experiment, capacities, repo_root, username)
     common = _common_recipe()
     slots = {}
     for name in launch.owner.base_names:
@@ -233,7 +231,7 @@ def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
     return launch
 
 
-def _plan_guests(experiment, capacities, repo_root, username, *, endpoint_pairs=()):
+def _plan_guests(experiment, capacities, repo_root, username):
     if tuple(host.owner_id for host in capacities) != ("local",):
         raise ValueError("QEMU pilot requires exactly one admitted local host")
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
@@ -291,20 +289,19 @@ def _plan_guests(experiment, capacities, repo_root, username, *, endpoint_pairs=
     ) for guest in guests)
     links = plan_static_links(experiment.infrastructure.network,
                               experiment.infrastructure.resources, allocations,
-                              endpoint_pairs=endpoint_pairs)
+                              endpoint_pairs=experiment.infrastructure.network.endpoint_pairs)
     if options["netperf"] and not links:
         raise ValueError("QEMU netperf requires at least one planned directed guest link")
     return LaunchPlan(config, owner, guests, links)
 
 
-def prepare(experiment, *, repo_root, base_recipes=None,
-            endpoint_pairs: tuple[EndpointPair, ...] = ()) -> LaunchPlan:
+def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
     """Check the pilot scope, then probe the local allocation read-only."""
     validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     account = pwd.getpwuid(os.geteuid())
     capacities = admit_hosts({}, (Machine("local", True),))
     launch = plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
-                  base_recipes=base_recipes, endpoint_pairs=endpoint_pairs)
+                  base_recipes=base_recipes)
     launch.config["physical_python_proofs"] = ansible.admit_physical_python(
         launch.config, (launch.owner,),
     )

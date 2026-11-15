@@ -20,7 +20,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_experiment import (
-    Infrastructure, ModuleSelection, Network, ProviderSelection, ResolvedExperiment,
+    EndpointPair, Infrastructure, LinkProfile, ModuleSelection, Network, ProviderSelection, ResolvedExperiment,
     Resource, Run, Selector, SourceIdentity, VmSpec, freeze,
 )
 from input.configuration.resolved_lock import prepare_lock, write_lock
@@ -63,6 +63,28 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_public_endpoint_pairs_reach_plan_and_prepare_without_an_override(self):
+        experiment = _experiment(Path('/private/paired-link-allocation'))
+        first, second = experiment.infrastructure.resources
+        forward = LinkProfile(7.5, 0, 7.5)
+        reverse = LinkProfile(12, 1, 5)
+        experiment = replace(experiment, infrastructure=replace(
+            experiment.infrastructure,
+            resources=(replace(first, tier='endpoint', tags=freeze({})),
+                       replace(second, tier='endpoint')),
+            network=Network(True, '4g', freeze({}), (EndpointPair(1, 2, forward, reverse),)),
+        ))
+        capacity = (HostCapacity('local', tuple(range(8))),)
+        repository = Path(__file__).resolve().parents[2]
+        planned = runtime.plan(experiment, capacity, repo_root=repository, username='operator')
+        with patch.object(runtime, 'admit_hosts', return_value=capacity):
+            prepared = runtime.prepare(experiment, repo_root=repository)
+        for launch in (planned, prepared):
+            self.assertEqual(
+                [(link.source.vm_id, link.target.vm_id, link.profile) for link in launch.links],
+                [(1, 2, forward), (2, 1, reverse)],
+            )
+
     def test_fresh_static_4g_plan_is_explicit_and_retained_shaping_is_rejected(self):
         experiment = _experiment(Path("/private/link-allocation"))
         experiment = replace(experiment, infrastructure=replace(

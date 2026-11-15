@@ -5,11 +5,50 @@ from __future__ import annotations
 from pathlib import Path
 
 from . import legacy_projection, validation_utils
+from .resolved_experiment import EndpointPair, LinkProfile
 
 _fail = validation_utils.fail
 _fail_unknown_keys = validation_utils.fail_unknown_keys
 _is_int = validation_utils.is_int
 _is_float_representable_number = validation_utils.is_float_representable_number
+
+
+def _validate_link_profile(value, path: Path, prefix: str) -> LinkProfile:
+    """Normalize one complete directional profile and retain source diagnostics."""
+    if not isinstance(value, dict):
+        _fail(path, prefix, "must be a mapping")
+    fields = {"delay_ms", "jitter_ms", "rate_mbps"}
+    _fail_unknown_keys(path, prefix, value, fields)
+    for key in sorted(fields):
+        if key not in value or not _is_float_representable_number(value[key]):
+            _fail(path, f"{prefix}.{key}", "must be finite number representable as float")
+    try:
+        return LinkProfile(**{key: float(value[key]) for key in fields})
+    except ValueError as exc:
+        raise ValueError(f"{path}: {prefix}: {exc}") from exc
+
+
+def _validate_endpoint_pairs(value, path: Path, prefix: str) -> tuple[EndpointPair, ...]:
+    """Validate explicit one-to-one pairs before binding to planned resources."""
+    if not isinstance(value, list):
+        _fail(path, prefix, "must be a list")
+    pairs, used = [], set()
+    for index, row in enumerate(value):
+        key = f"{prefix}[{index}]"
+        if not isinstance(row, dict):
+            _fail(path, key, "must be a mapping")
+        _fail_unknown_keys(path, key, row, {"first_vm_id", "second_vm_id", "forward", "reverse"})
+        for name in ("first_vm_id", "second_vm_id"):
+            if not _is_int(row.get(name)) or row[name] < 1:
+                _fail(path, f"{key}.{name}", "must be integer >= 1")
+        first, second = row["first_vm_id"], row["second_vm_id"]
+        if first == second or first in used or second in used:
+            _fail(path, key, "endpoint pairs must be one-to-one and contain distinct VM IDs")
+        forward = _validate_link_profile(row.get("forward"), path, f"{key}.forward")
+        reverse = _validate_link_profile(row.get("reverse"), path, f"{key}.reverse")
+        pairs.append(EndpointPair(first, second, forward, reverse))
+        used.update((first, second))
+    return tuple(pairs)
 
 
 def validate_network(
@@ -19,10 +58,15 @@ def validate_network(
     network_override_keys: set[str],
     network_override_numeric_keys: tuple[str, ...],
     network_override_string_keys: tuple[str, ...],
+    *,
+    allow_endpoint_pairs: bool = False,
 ) -> dict:
     if not isinstance(network, dict):
         _fail(path, prefix, "must be a mapping")
-    _fail_unknown_keys(path, prefix, network, {"emulation", "wireless_preset", "overrides"})
+    allowed = {"emulation", "wireless_preset", "overrides"}
+    if allow_endpoint_pairs:
+        allowed.add("endpoint_pairs")
+    _fail_unknown_keys(path, prefix, network, allowed)
 
     emulation = network.get("emulation", False)
     if not isinstance(emulation, bool):
@@ -51,11 +95,16 @@ def validate_network(
             _fail(path, key_path, "must be a non-empty string")
         normalized_overrides[key] = value
 
-    return {
+    normalized = {
         "emulation": emulation,
         "wireless_preset": wireless_preset.strip(),
         "overrides": normalized_overrides,
     }
+    if allow_endpoint_pairs:
+        normalized["endpoint_pairs"] = _validate_endpoint_pairs(
+            network.get("endpoint_pairs", []), path, f"{prefix}.endpoint_pairs"
+        )
+    return normalized
 
 
 def validate_vm_spec(

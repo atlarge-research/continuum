@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from infrastructure import network
-from input.configuration.resolved_experiment import Network, Resource
+from input.configuration.resolved_experiment import EndpointPair, LinkProfile, Network, Resource
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu.deployment_state import GuestAllocation
 
@@ -34,46 +34,6 @@ _STREAM_BANNER = re.compile(r"\bTCP\s+STREAM\s+TEST\b", re.IGNORECASE)
 _STREAM_HEADING = re.compile(r"\bThroughput[ \t]*$", re.IGNORECASE | re.MULTILINE)
 
 Metric = Literal["rtt", "throughput"]
-
-
-def _finite_number(value):
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return False
-    try:
-        return math.isfinite(value)
-    except OverflowError:
-        return False
-
-
-@dataclass(frozen=True)
-class LinkProfile:
-    """One direction's configured delay, jitter and rate."""
-
-    delay_ms: float
-    jitter_ms: float
-    rate_mbps: float
-
-    def __post_init__(self):
-        values = (self.delay_ms, self.jitter_ms, self.rate_mbps)
-        if not all(_finite_number(value) for value in values):
-            raise ValueError("static link profile values must be finite numbers")
-        for duration in (self.delay_ms, self.jitter_ms):
-            if duration != 0 and not 1 <= duration * 1_000_000 < 2**63:
-                raise ValueError("static link delay and jitter must fit netem nanoseconds")
-        if self.delay_ms == 0 and self.jitter_ms != 0:
-            raise ValueError("static link jitter requires a positive delay")
-        if not 1 <= self.rate_mbps * 125_000 < 2**64:
-            raise ValueError("static link rate must fit a positive tc rate in bytes per second")
-
-
-@dataclass(frozen=True)
-class EndpointPair:
-    """One exact endpoint pair and its separately configured directions."""
-
-    first_vm_id: int
-    second_vm_id: int
-    forward: LinkProfile
-    reverse: LinkProfile
 
 
 @dataclass(frozen=True)

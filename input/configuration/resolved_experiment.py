@@ -74,12 +74,53 @@ class Resource:
 
 
 @dataclass(frozen=True)
+class LinkProfile:
+    """One direction's configured delay, jitter and rate."""
+
+    delay_ms: float
+    jitter_ms: float
+    rate_mbps: float
+
+    def __post_init__(self):
+        values = (self.delay_ms, self.jitter_ms, self.rate_mbps)
+        if not all(_finite_number(value) for value in values):
+            raise ValueError("static link profile values must be finite numbers")
+        for duration in (self.delay_ms, self.jitter_ms):
+            if duration != 0 and not 1 <= duration * 1_000_000 < 2**63:
+                raise ValueError("static link delay and jitter must fit netem nanoseconds")
+        if self.delay_ms == 0 and self.jitter_ms != 0:
+            raise ValueError("static link jitter requires a positive delay")
+        if not 1 <= self.rate_mbps * 125_000 < 2**64:
+            raise ValueError("static link rate must fit a positive tc rate in bytes per second")
+
+
+def _finite_number(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+@dataclass(frozen=True)
+class EndpointPair:
+    """One exact endpoint pair and its separately configured directions."""
+
+    first_vm_id: int
+    second_vm_id: int
+    forward: LinkProfile
+    reverse: LinkProfile
+
+
+@dataclass(frozen=True)
 class Network:
     """Guest network settings carried into planning."""
 
     emulation: bool
     wireless_preset: str
     overrides: Mapping[str, str | float]
+    endpoint_pairs: tuple[EndpointPair, ...] = ()
 
 
 @dataclass(frozen=True)

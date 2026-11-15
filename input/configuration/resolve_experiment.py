@@ -127,7 +127,20 @@ def _resolve_infrastructure(value, path: Path) -> Infrastructure:
         set(_NETWORK_NUMERIC_KEYS + _NETWORK_STRING_KEYS),
         _NETWORK_NUMERIC_KEYS,
         _NETWORK_STRING_KEYS,
+        allow_endpoint_pairs=True,
     )
+    by_id = {vm.vm_id: vm for vm in resources}
+    for index, pair in enumerate(network["endpoint_pairs"]):
+        for name in ("first_vm_id", "second_vm_id"):
+            vm_id = getattr(pair, name)
+            if vm_id not in by_id or by_id[vm_id].tier != "endpoint":
+                _fail(
+                    path, f"infrastructure.network.endpoint_pairs[{index}].{name}",
+                    "must identify an assigned endpoint VM",
+                )
+    network["endpoint_pairs"] = tuple(sorted(
+        network["endpoint_pairs"], key=lambda pair: (pair.first_vm_id, pair.second_vm_id)
+    ))
     network["overrides"] = freeze(network["overrides"])
     return Infrastructure(ordered, tuple(resources), Network(**network))
 

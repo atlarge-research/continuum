@@ -155,6 +155,10 @@ def _settings(experiment: ResolvedExperiment) -> dict:
             for binding in experiment.capability_bindings
         ],
     }
+    if infrastructure.network.endpoint_pairs:
+        settings["infrastructure"]["network"]["endpoint_pairs"] = [
+            asdict(pair) for pair in infrastructure.network.endpoint_pairs
+        ]
     if experiment.benchmark is not None:
         benchmark = _selection(experiment.benchmark, resources)
         benchmark["tags"] = dict(experiment.benchmark.tags)
