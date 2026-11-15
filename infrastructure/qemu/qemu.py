@@ -1440,6 +1440,32 @@ def _bound_domain(config, owner, uuid, name):
     return BoundDomain(owner.name, uuid, name, (disks["vda"], disks["vdb"]))
 
 
+def _owner_realpaths(config, owner, paths):
+    """Resolve disk namespaces on their owning host, never on a different machine."""
+    if owner.is_local:
+        return tuple(os.path.realpath(path) for path in paths)
+    paths = tuple(paths)
+    if not paths:
+        return ()
+    if any(not isinstance(path, str) or not path.startswith('/') or '\0' in path
+           for path in paths):
+        raise RuntimeError(f'Invalid disk path on {owner.name}')
+    output = _single_process_result(owner.process_on_owner(
+        config, ['/usr/bin/realpath', '-m', '--', *paths], timeout_seconds=30),
+        'owner disk resolution')
+    if len(output) != len(paths) or any(not path.startswith('/') for path in output):
+        raise RuntimeError(f'Invalid disk resolution on {owner.name}')
+    return tuple(output)
+
+
+def _unlink_owner_seed(config, owner, path):
+    if owner.is_local:
+        _unlink_seed(path)
+    else:
+        _single_process_result(owner.process_on_owner(
+            config, ['rm', '-f', '--', path], timeout_seconds=30), 'owner seed removal')
+
+
 def _inspect_local_domain(config, owner, uuid, transient):
     domain = _domain_xml(config, owner, uuid)
     name = domain.findtext("name")
@@ -1451,10 +1477,22 @@ def _inspect_local_domain(config, owner, uuid, transient):
         return None
     bound = _bound_domain(config, owner, uuid, name)
     expected = dict(zip(("vda", "vdb"), bound.disks))
+    actual = _domain_file_disks(domain)
+    matching = actual == expected
+    if not owner.is_local:
+        admitted = config.get('qemu_owner_roots', {}).get(owner.name)
+        if admitted is None:
+            raise RuntimeError(f'Missing admitted owner root for {owner.name}')
+        real_expected = _owner_realpaths(config, owner, bound.disks)
+        required = tuple(os.path.join(admitted, '.continuum', 'images', os.path.basename(path))
+                         for path in bound.disks)
+        matching = (set(actual) == set(expected) and real_expected == required
+                    and _owner_realpaths(config, owner, tuple(actual[key] for key in expected))
+                    == real_expected)
     if (
         uuid not in transient
-        or _domain_file_disks(domain) != expected
-        or any(os.path.realpath(path) != path for path in bound.disks)
+        or not matching
+        or owner.is_local and any(os.path.realpath(path) != path for path in bound.disks)
     ):
         raise RuntimeError(f"Protected QEMU domain {name} ({uuid}) on {owner.name}")
     return bound
@@ -1462,8 +1500,6 @@ def _inspect_local_domain(config, owner, uuid, transient):
 
 def bind_new_domains(config, owner, before):
     """Bind each new local domain independently and report any protected conflicts."""
-    if not owner.is_local:
-        raise ValueError("QEMU pilot can only bind local domains")
     new = set(_domain_uuids(config, owner)) - before
     transient = set(_domain_uuids(config, owner, "--transient"))
     bound, problems = [], []
@@ -1480,8 +1516,6 @@ def bind_new_domains(config, owner, before):
 
 def verify_bound_domains(config, owner, bound):
     """Verify the recorded local UUIDs and their exact running domain identities."""
-    if not owner.is_local:
-        raise ValueError("QEMU retained verification requires a local owner")
     live = set(_domain_uuids(config, owner, "--state-running", "--transient"))
     for expected in bound:
         if expected.uuid not in live:
@@ -1498,8 +1532,6 @@ def destroy_bound_domains(config, owner, bound):
     """Destroy only previously bound UUIDs which still have their exact ownership."""
     if not bound:
         return
-    if not owner.is_local:
-        raise ValueError("QEMU pilot can only destroy local domains")
     live = set(_domain_uuids(config, owner))
     transient = set(_domain_uuids(config, owner, "--transient"))
     failures = []
@@ -1986,12 +2018,14 @@ def _unlink_seed(path):
         pass
 
 
-def _remove_seed_yaml(config, names):
+def _remove_seed_yaml(config, names, owner=None):
     workspace = os.path.join(config["infrastructure"]["base_path"], ".continuum")
     for name in names:
         filename = f"user_data_{name}.yml"
         for directory in (workspace, config["tmp_dir"]):
             _unlink_seed(os.path.join(directory, filename))
+        if owner is not None and not owner.is_local:
+            _unlink_owner_seed(config, owner, os.path.join(workspace, filename))
 
 
 def _retire_seed_trust(config, retired):
@@ -2021,14 +2055,14 @@ def _retire_base_seeds(config, entries):
     retired = set()
     for owner, name, _, _ in entries:
         retired.add(owner.base_ips[owner.base_names.index(name)])
-        _unlink_seed(_base_image_paths(config, name)["cloud_init"])
+        _unlink_owner_seed(config, owner, _base_image_paths(config, name)["cloud_init"])
     _retire_seed_trust(config, retired)
 
 
 def scrub_unattached_seeds(config, owner):
     """Scrub only the run's exact seed artifacts with a stable no-attachment proof."""
-    if not owner.is_local or not config.get("ssh_pinned_host_keys"):
-        raise ValueError("Seed scrub requires a pinned local QEMU workspace")
+    if not config.get("ssh_pinned_host_keys"):
+        raise ValueError("Seed scrub requires a pinned QEMU workspace")
     uuids = set(_domain_uuids(config, owner))
     transient = set(_domain_uuids(config, owner, "--transient"))
     names, disk_sources = set(), set()
@@ -2038,18 +2072,24 @@ def scrub_unattached_seeds(config, owner):
             domains.append(_domain_xml(config, owner, uuid, "--inactive"))
         for domain in domains:
             names.add(domain.findtext("name"))
-            disk_sources.update(
-                os.path.realpath(path) for path in _disk_paths(config, owner, domain, startup=True)
-            )
+            disk_sources.update(_owner_realpaths(
+                config, owner, _disk_paths(config, owner, domain, startup=True)))
     if not transient <= uuids or set(_domain_uuids(config, owner)) != uuids:
         raise RuntimeError("QEMU inventory changed before seed cleanup")
     retired = set()
     for bucket in (*_GUEST_BUCKETS, "base"):
         for name, ip in zip(getattr(owner, f"{bucket}_names"), getattr(owner, f"{bucket}_ips")):
             path = _base_image_paths(config, name)["cloud_init"]
-            if name not in names and os.path.realpath(path) not in disk_sources:
-                _remove_seed_yaml(config, (name,))
-                _unlink_seed(path)
+            real_path, = _owner_realpaths(config, owner, (path,))
+            if not owner.is_local:
+                admitted = config.get('qemu_owner_roots', {}).get(owner.name)
+                expected = os.path.join(admitted or '', '.continuum', 'images',
+                                        os.path.basename(path))
+                if admitted is None or real_path != expected:
+                    raise RuntimeError(f'Untrusted seed path on {owner.name}: {path}')
+            if name not in names and real_path not in disk_sources:
+                _remove_seed_yaml(config, (name,), owner)
+                _unlink_owner_seed(config, owner, path)
                 retired.add(ip)
     _retire_seed_trust(config, retired)
 
@@ -2071,10 +2111,18 @@ def base_image(config, machines, runner=None, *, base_installer=None):
     """
     validate_canonical_base_install(config, machines, base_installer)
     pinned = config.get("ssh_pinned_host_keys", False)
-    if pinned and (len(machines) != 1 or not machines[0].is_local):
-        raise ValueError("Pinned QEMU base preparation requires one local owner")
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
+    if pinned and len(machines) > 1:
+        for owner in machines:
+            _prepare_base_images(config, (owner,), runner, base_installer=base_installer)
+        return
+    _prepare_base_images(config, machines, runner, base_installer=base_installer)
+
+
+def _prepare_base_images(config, machines, runner, *, base_installer):
+    """Prepare an admitted owner subset with the original coordinator's runner."""
+    pinned = config.get('ssh_pinned_host_keys', False)
 
     logging.info("Check if new base image(s) needs to be created")
 
@@ -2096,7 +2144,7 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         owner = machines[0]
         selected_names = {name for _, name, _, _ in selected_entries}
         cached = set(owner.base_names) - selected_names
-        _remove_seed_yaml(config, cached)
+        _remove_seed_yaml(config, cached, owner)
         _retire_seed_trust(config, {
             ip for name, ip in zip(owner.base_names, owner.base_ips) if name in cached
         })
@@ -2120,7 +2168,9 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         env=_machine_playbook_env(),
     )
     if pinned:
-        _remove_seed_yaml(config, [name for _, name, _, _ in selected_entries])
+        for owner in machines:
+            _remove_seed_yaml(config, [name for selected, name, _, _ in selected_entries
+                                      if selected is owner], owner)
 
     base_ips = []
     for machine, raw_base_name, _normalized_name, _invalid_reason in selected_entries:
@@ -2384,11 +2434,9 @@ def start_vms(
         logging.info("qemu_create_vms playbook output:\n%s", "".join(output))
 
     if config.get("ssh_pinned_host_keys"):
-        _remove_seed_yaml(config, [
-            name for owner in machines
-            for name in (owner.cloud_controller_names + owner.cloud_names + owner.edge_names
-                         + owner.endpoint_names)
-        ])
+        for owner in machines:
+            _remove_seed_yaml(config, owner.cloud_controller_names + owner.cloud_names
+                              + owner.edge_names + owner.endpoint_names, owner)
     launch_vms(config, machines)
 
 

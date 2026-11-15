@@ -85,6 +85,7 @@ class PilotAdmission:
     flannel_manifest: Path | None
     guest_python_bundle: Path
     guest_python_manifest: Path
+    physical_hosts: tuple[qemu_runtime.OwnerAdmission, ...] = ()
 
 
 class PilotCleanupFailure(RuntimeError):
@@ -195,6 +196,41 @@ def _trusted_ancestors(path: Path) -> None:
             raise ValueError(f"pilot path has an untrusted ancestor: {ancestor}")
 
 
+def _physical_hosts(payload):
+    if payload['schema_version'] == 1:
+        if 'physical_hosts' in payload:
+            raise ValueError('physical_hosts requires admission schema version 2')
+        return ()
+    rows = payload.get('physical_hosts')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('admission v2 requires explicit physical_hosts')
+    hosts = []
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {
+            'owner_id', 'uid', 'machine_id', 'real_root', 'libvirt_uid',
+        }:
+            raise ValueError('unexpected physical host admission fields')
+        root = row['real_root']
+        if (not isinstance(root, str) or '\0' in root or not Path(root).is_absolute()
+            or str(Path(root)) != root or '..' in Path(root).parts):
+            raise ValueError('physical host real_root requires an absolute lexical path')
+        # This is a foreign path. Only the actual owning host may resolve it.
+        hosts.append(qemu_runtime.OwnerAdmission(**{**row, 'real_root': Path(root)}))
+    qemu_runtime.validate_owner_admissions(tuple(hosts), tuple(row.owner_id for row in hosts))
+    return tuple(hosts)
+
+
+def _owner_options(admission):
+    return {'owner_admissions': admission.physical_hosts} if admission.physical_hosts else {}
+
+
+def _admitted_capacities(experiment, admission):
+    expected = experiment.provider.config['external_physical_machines']
+    qemu_runtime.validate_owner_admissions(admission.physical_hosts, expected)
+    return qemu_runtime.admit_hosts({}, (
+        Machine('local', True), *(Machine(name, False) for name in expected)))
+
+
 def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     """Read one owner-private JSON receipt without following its final symlink."""
     path = Path(path)
@@ -225,11 +261,13 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     if (
         not isinstance(payload, dict)
         or not required | {"kind", "schema_version"} <= set(payload)
-        or not set(payload) <= required | {"kind", "schema_version", "flannel_manifest"}
+        or not set(payload) <= required | {"kind", "schema_version", "flannel_manifest",
+                                           "physical_hosts"}
         or payload["kind"] != "ContinuumPilotAdmission"
-        or not is_int(payload["schema_version"]) or payload["schema_version"] != 1
+        or not is_int(payload["schema_version"]) or payload["schema_version"] not in (1, 2)
     ):
         raise ValueError("unexpected pilot admission schema or fields")
+    physical_hosts = _physical_hosts(payload)
     if (
         any(not is_int(payload[key]) or payload[key] <= 0 for key in number_keys)
         or not 1024 <= payload["registry_port"] <= 65535
@@ -254,7 +292,7 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     admission = PilotAdmission(
         **paths, **{key: payload[key] for key in number_keys},
         machine_id=payload["machine_id"], bridge=payload["bridge"], gateway=gateway,
-        reserved_ips=addresses,
+        reserved_ips=addresses, physical_hosts=physical_hosts,
     )
     _validate_host(admission)
     base, evidence = admission.base_path, admission.evidence_root
@@ -298,16 +336,18 @@ def _software_flannel(experiment, admission):
 
 def _validate_pilot(experiment, prepared, admission):
     options = experiment.provider.config
+    qemu_runtime.validate_owner_admissions(admission.physical_hosts,
+                                          options['external_physical_machines'])
     if (
         experiment.run.targets not in (("infrastructure",), ("infrastructure", "software"), _PHASES)
         or experiment.run.prepare_for_resume
         or experiment.run.required_prior_phase is not None
         or experiment.provider.descriptor.name != "qemu"
-        or options["cpu_pin"] or options["external_physical_machines"]
+        or options["cpu_pin"]
         or ("benchmark" in experiment.run.targets and not options["delete_on_exit"])
         or Path(options["base_path"]) != admission.base_path
     ):
-        raise ValueError("pilot requires admitted fresh local QEMU with teardown")
+        raise ValueError("pilot requires admitted fresh QEMU with teardown")
     if experiment.run.targets == ("infrastructure",) and experiment.software:
         raise ValueError("fresh infrastructure-only with selected software requires retained preparation")
     if prepared.experiment is not experiment or prepared.plan.targets != experiment.run.targets:
@@ -417,7 +457,7 @@ def _base_installer(launch, invocation_dir, bundle, progress):
     """Bind the callback to the launch's exact authenticated base slots and recipes."""
     def install(owner, name, ip, recipe):
         if (
-            owner is not launch.owner or name not in owner.base_names
+            owner not in launch.owners or name not in owner.base_names
             or owner.base_ips[owner.base_names.index(name)] != ip
             or launch.config["qemu_base_recipes"].get(name) is not recipe
             or any(key.startswith("ansible_") for key in recipe.variables)
@@ -426,7 +466,7 @@ def _base_installer(launch, invocation_dir, bundle, progress):
         tier = tier_from_base_name(name)
         group = _BASE_GROUPS.get(tier)
         generic = (
-            tier is None and name == f"base0_{launch.config['username']}"
+            tier is None and name == f"base{launch.owners.index(owner)}_{launch.config['username']}"
             and owner.base_names == [name]
             and launch.config.get('canonical_orchestrator') is None
             and launch.config['domains']['run']['targets'] == ['infrastructure']
@@ -465,7 +505,7 @@ def _base_installer(launch, invocation_dir, bundle, progress):
         with tempfile.TemporaryDirectory(prefix="base-install-", dir=invocation_dir) as scratch:
             path = Path(scratch) / "inventory.json"
             write_private_receipt(path, canonical_json(inventory) + b"\n", "base inventory")
-            runner = AnsibleRunner(launch.config, (owner,))
+            runner = AnsibleRunner(launch.config, launch.owners)
             for playbook in recipe.playbooks:
                 runner.run_scoped_playbook(
                     playbook, path, ("vm_1",), launch.config["ssh_known_hosts_file"]
@@ -498,11 +538,30 @@ def _fresh_network_artifacts(experiment):
     return (("infrastructure.network_validation", "network_validation.json"),) if required else ()
 
 
+def _check_deployment(deployment):
+    if deployment.guard_check is not None:
+        deployment.guard_check()
+
+
+def _snapshot_guest_trust(deployment, directory):
+    """Retain public guest pins before normal teardown retires the live trust file."""
+    _check_deployment(deployment)
+    write_private_receipt(directory / 'guest_known_hosts', _private_bytes(deployment.known_hosts),
+                          'public guest SSH trust snapshot')
+
+
+def _trust_artifacts(directory, *, required=False):
+    return (('infrastructure.guest_known_hosts', 'guest_known_hosts'),) if (
+        required or (directory / 'guest_known_hosts').exists()) else ()
+
+
 def _run_phases(
     experiment, prepared, admission, launch, deployment, directory, run_id, transport,
     batch, flannel, attest_sshd, run_benchmark, benchmark_success_type, stack, progress,
     python_installations, *, snapshot=False,
 ):
+    _check_deployment(deployment)
+    _snapshot_guest_trust(deployment, directory)
     _snapshot_fresh_network(experiment, admission, deployment, directory)
     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
     state = record_infrastructure(
@@ -539,7 +598,8 @@ def _run_phases(
             ),
             "forwards", progress,
         )
-    runner = AnsibleRunner(launch.config, (launch.owner,))
+    runner = AnsibleRunner(launch.config, launch.owners)
+    _check_deployment(deployment)
     execute_software(
         experiment, prepared.plan, deployment.bindings, runner,
         ssh_key=deployment.ssh_key, known_hosts=deployment.known_hosts,
@@ -547,17 +607,20 @@ def _run_phases(
         flannel_source=flannel,
         python_installations=_software_python(experiment, prepared, python_installations),
     )
+    _check_deployment(deployment)
     state = advance_state(state, *state_args, "software", datetime.now(timezone.utc))
     _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
     if forwards is not None:
         forwards.assert_live()
     if "benchmark" not in prepared.plan.targets:
         return
+    _check_deployment(deployment)
     result = run_benchmark(
         experiment, prepared.plan, deployment, runner, staged, forwards, directory
     )
     if type(result) is not benchmark_success_type:
         raise ValueError("benchmark did not return the admitted success result type")
+    _check_deployment(deployment)
     progress.benchmark = result
     state = advance_state(state, *state_args, "benchmark", datetime.now(timezone.utc))
     _save_phase_state(state_args, state, directory, progress, snapshot=snapshot)
@@ -634,7 +697,7 @@ def run_pilot(
             )
             preflight_owned_registry(admission.registry_port)
             launch = qemu_runtime.prepare(
-                experiment, repo_root=repo_root, base_recipes=recipes,
+                experiment, repo_root=repo_root, base_recipes=recipes, **_owner_options(admission),
             )
             if launch.addresses != frozenset(admission.reserved_ips):
                 raise ValueError("planned QEMU addresses differ from the admitted allocation")
@@ -681,7 +744,8 @@ def run_pilot(
         str(run_id), directory, "sha256:" + hashlib.sha256(prepared.serialized).hexdigest(),
         progress.phase, progress.benchmark, cleanup, progress.primary,
         tuple(progress.cleanup_failures), tuple(progress.uncertain_resources),
-        retained_artifacts=_fresh_network_artifacts(experiment),
+        retained_artifacts=(*_fresh_network_artifacts(experiment),
+                            *_trust_artifacts(directory, required=progress.phase is not None)),
     )
     failure = progress.primary if progress.primary is not None else record.teardown_failure
     try:
@@ -772,7 +836,8 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
                 require_cold_blob_budget(batch,
                                          max_declared_blob_bytes=admission.max_declared_blob_bytes)
                 preflight_owned_registry(admission.registry_port)
-            launch = qemu_runtime.prepare(experiment, repo_root=repo_root, base_recipes=recipes)
+            launch = qemu_runtime.prepare(experiment, repo_root=repo_root, base_recipes=recipes,
+                                          **_owner_options(admission))
             if launch.addresses != frozenset(admission.reserved_ips):
                 raise ValueError("planned QEMU addresses differ from the admitted allocation")
             candidate = admission.evidence_root / run_id.hex
@@ -955,6 +1020,7 @@ def _resume_software(
             config = {
                 "base": str(repo_root), "username": deployment.owners[0].login,
                 "infrastructure": {"base_path": str(admission.base_path)},
+                '_qemu_guard_check': deployment.guard_check,
             }
             runner = AnsibleRunner(config, (Machine("local", True),))
             execute_software(
@@ -1012,6 +1078,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
             if producer:
                 launch = qemu_runtime.prepare(
                     experiment, repo_root=repo_root, base_recipes=recipes,
+                    **_owner_options(admission),
                 )
                 if launch.addresses != frozenset(admission.reserved_ips):
                     raise ValueError("planned QEMU addresses differ from the admitted allocation")
@@ -1028,6 +1095,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                         base_installer=_base_installer(launch, directory, bundle, progress),
                     ), progress,
                 ) as deployment:
+                    _snapshot_guest_trust(deployment, directory)
                     _workload_python(bundle, deployment, directory, progress)
                     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
                     state = record_infrastructure(
@@ -1037,10 +1105,11 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                         admission.base_path / ".continuum/experiment_lock.json",
                         prepared.serialized, "lock",
                     )
+                    _check_deployment(deployment)
                     write_state(*state_args, state)
                     progress.phase = state.phase_completed
             else:
-                capacities = qemu_runtime.admit_hosts({}, (Machine("local", True),))
+                capacities = _admitted_capacities(experiment, admission)
                 attempt, completed_state = None, None
 
                 def finish():
@@ -1049,7 +1118,9 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                 with qemu_runtime.admit_retained(
                     experiment, capacities, repo_root=repo_root,
                     reserved_ips=admission.reserved_ips, on_verified_exit=finish,
+                    **_owner_options(admission),
                 ) as (state, deployment):
+                    _snapshot_guest_trust(deployment, directory)
                     progress.deployment_entered = True
                     progress.phase = state.phase_completed
                     python_installations = _workload_python(
@@ -1062,6 +1133,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                         python_installations,
                     )
                     state_args = (experiment, prepared, deployment.owners, deployment.allocations)
+                    _check_deployment(deployment)
                     completed_state = advance_state(
                         state, *state_args, "software", datetime.now(timezone.utc),
                     )
@@ -1260,7 +1332,8 @@ def _retained_artifacts(directory, *, network_required=False):
                 ("retained.retained.software_network_validation.json",
                  "retained/software_network_validation.json")) if network_required else ()
     required_paths = {path for _role, path in required}
-    return (*required, *(("retained." + path.relative_to(directory).as_posix().replace("/", "."),
+    return (*_trust_artifacts(directory, required=True), *required,
+            *(("retained." + path.relative_to(directory).as_posix().replace("/", "."),
                         path.relative_to(directory).as_posix())
                        for path in sorted(paths) if path.is_file()
                        and path.relative_to(directory).as_posix() not in required_paths))
@@ -1334,11 +1407,13 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
             validate_registry_invocation(directory, run_id.hex, admission.registry_port)
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
             _validate_host(admission)
-            capacities = qemu_runtime.admit_hosts({}, (Machine("local", True),))
+            capacities = _admitted_capacities(experiment, admission)
             with qemu_runtime.admit_retained(
                 experiment, capacities, repo_root=repo_root, reserved_ips=admission.reserved_ips,
                 on_guarded_exit=guarded_exit,
+                **_owner_options(admission),
             ) as (state, deployment):
+                _snapshot_guest_trust(deployment, directory)
                 progress.deployment_entered, progress.phase = True, state.phase_completed
                 try:
                     prior = _admit_prior_software(experiment, prepared, state, admission,
@@ -1358,6 +1433,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                               "infrastructure": {"base_path": str(admission.base_path)},
                               "ssh_pinned_host_keys": True,
                               "ssh_known_hosts_file": str(deployment.known_hosts)}
+                    config['_qemu_guard_check'] = deployment.guard_check
                     runner = AnsibleRunner(config, (Machine("local", True),))
                     verify_retained_software(
                         experiment, prepared.plan, deployment.bindings, runner,
@@ -1389,6 +1465,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                                            staged, forwards, directory)
                     if type(result) is not benchmark_success_type:
                         raise ValueError("benchmark did not return the admitted success result type")
+                    _check_deployment(deployment)
                     progress.benchmark = result
                     if result.status != "succeeded" or result.cleanup != "succeeded":
                         raise ValueError("benchmark did not complete with verified workload cleanup")

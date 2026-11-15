@@ -48,6 +48,12 @@ def _sftp_path(path):
     return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
 
+def physical_ssh_arguments(config, target, argv):
+    """Use the existing verified physical-host policy for a foreground connection."""
+    return ['/usr/bin/ssh', *_ssh_connection_options(config), *_VERIFIED_WORKER_OPTIONS,
+            '--', target, shlex.join(argv)]
+
+
 def _shlex_join(argv):
     """Fallback for shlex.join() on Python <3.8
 
@@ -475,6 +481,11 @@ BASE_NAMES                  %s""" % (
         Returns:
             list([output_lines, error_lines]) one per command
         """
+        operation_guard = self.__dict__.get('_continuum_operation_guard')
+        if operation_guard is None:
+            operation_guard = config.get('_qemu_guard_check')
+        if operation_guard is not None:
+            operation_guard()
         executable = "/bin/bash" if shell else None
 
         if timeout_seconds is not None:

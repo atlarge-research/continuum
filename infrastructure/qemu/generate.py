@@ -185,8 +185,6 @@ def _render_user_data(hostname, guest_user, ssh_key, ip, gateway, *, host_key=No
 
 def prepare_host_keys(config, machines, guests):
     """Seed distinct identities and publish public keys before connecting to guests."""
-    if any(not owner.is_local for owner in machines):
-        raise ValueError("Pinned QEMU guest keys require a local deployment")
     targets = [(guest.name, guest.ip) for guest in guests]
     targets.extend(
         (name, ip) for owner in machines for name, ip in zip(owner.base_names, owner.base_ips)

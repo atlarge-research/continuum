@@ -804,9 +804,19 @@ class PilotExecutionTests(unittest.TestCase):
         self.network_capture_data = b'{"schema_version":1,"status":"complete","probes":[]}\n'
         self.invoke(installed_runtime=True)
         self.assertEqual(self.record.retained_artifacts,
-                         (('infrastructure.network_validation', 'network_validation.json'),))
+                         (('infrastructure.network_validation', 'network_validation.json'),
+                          ('infrastructure.guest_known_hosts', 'guest_known_hosts')))
         self.assertEqual((self.record.directory / 'network_validation.json').read_bytes(),
                          self.network_capture_data)
+        self.assertEqual((self.record.directory / 'guest_known_hosts').read_bytes(),
+                         b'public fixture pins\n')
+        self.assertFalse(self.deployment.known_hosts.exists())
+
+    def test_required_public_trust_role_survives_a_missing_snapshot(self):
+        absent = self.evidence / 'absent'
+        self.assertEqual(pilot_execution._trust_artifacts(absent), ())
+        self.assertEqual(pilot_execution._trust_artifacts(absent, required=True),
+                         (('infrastructure.guest_known_hosts', 'guest_known_hosts'),))
 
     def test_required_network_copy_cannot_disappear_after_successful_capture(self):
         source = self.fresh_case(network=True)
@@ -823,7 +833,8 @@ class PilotExecutionTests(unittest.TestCase):
         self.remove_network_snapshot = True
         self.invoke(installed_runtime=True)
         self.assertEqual(self.record.retained_artifacts,
-                         (('infrastructure.network_validation', 'network_validation.json'),))
+                         (('infrastructure.network_validation', 'network_validation.json'),
+                          ('infrastructure.guest_known_hosts', 'guest_known_hosts')))
         self.assertFalse((self.record.directory / 'network_validation.json').exists())
 
     def test_fresh_network_capture_rejects_other_paths_and_failed_reports(self):
@@ -1218,6 +1229,8 @@ class PilotExecutionTests(unittest.TestCase):
         @contextmanager
         def deploy(*_args, **_kwargs):
             self.events.append("deploy")
+            if not self.deployment.known_hosts.exists():
+                write_private_receipt(self.deployment.known_hosts, b'public fixture pins\n', 'pins')
             try:
                 yield self.deployment
             except BaseException:
@@ -1230,6 +1243,8 @@ class PilotExecutionTests(unittest.TestCase):
         @contextmanager
         def retained(*_args, on_verified_exit, **_kwargs):
             self.events.append("admit")
+            if not self.deployment.known_hosts.exists():
+                write_private_receipt(self.deployment.known_hosts, b'public fixture pins\n', 'pins')
             yield self.prior_state, self.deployment
             self.events.append("final identity")
             if fail == "identity":
@@ -1477,6 +1492,26 @@ class PilotExecutionTests(unittest.TestCase):
         self.path.write_text(json.dumps(self.raw), encoding="utf-8")
         self.path.chmod(0o600)
 
+    def test_v2_admits_foreign_roots_lexically_and_v1_rejects_extra_authority(self):
+        row = {'owner_id': 'matthijs@worker', 'uid': 1004, 'machine_id': 'b' * 32,
+               'real_root': '/not-present-on-controller/worker-root', 'libvirt_uid': 64055}
+        self.raw.update(schema_version=2, physical_hosts=[row])
+        self.write_admission()
+        admission = load_admission(self.path)
+        self.assertEqual(admission.physical_hosts, (qemu_runtime.OwnerAdmission(
+            row['owner_id'], 1004, 'b' * 32, Path(row['real_root']), 64055),))
+        for changed in ({'uid': True}, {'owner_id': []}, {'real_root': '/tmp/../other'},
+                        {'machine_id': 'wrong'}, {'libvirt_uid': 1004}):
+            with self.subTest(changed=changed):
+                self.raw['physical_hosts'] = [{**row, **changed}]
+                self.write_admission()
+                with self.assertRaises(ValueError):
+                    load_admission(self.path)
+        self.raw.update(schema_version=1, physical_hosts=[row])
+        self.write_admission()
+        with self.assertRaisesRegex(ValueError, 'schema version 2'):
+            load_admission(self.path)
+
     def test_admission_rejects_symlink_foreign_machine_and_public_mode(self):
         alias = self.root / "alias"
         alias.symlink_to(self.path)
@@ -1584,7 +1619,7 @@ class PilotExecutionTests(unittest.TestCase):
             ("playbooks/resource_manager/k8s_base_install.yml",
              "playbooks/infrastructure/common_base_install.yml"), {"registry_ip": ""}
         )
-        launch = Mock(owner=owner, config={
+        launch = Mock(owner=owner, owners=(owner,), config={
             "qemu_base_recipes": {name: recipe},
             "ssh_key": "/private/key", "ssh_known_hosts_file": "/private/known_hosts",
         })
@@ -1631,6 +1666,8 @@ class PilotExecutionTests(unittest.TestCase):
             if fail == "launch":
                 raise RuntimeError("launch")
             self.events.append("deploy")
+            if not self.deployment.known_hosts.exists():
+                write_private_receipt(self.deployment.known_hosts, b'public fixture pins\n', 'pins')
             try:
                 if hasattr(self, 'network_capture_data'):
                     capture = self.base / '.continuum/network_validation.json'
@@ -1644,6 +1681,10 @@ class PilotExecutionTests(unittest.TestCase):
                 if fail == 'both' or getattr(self, 'fail_rollback', False):
                     raise RuntimeError('rollback') from error
                 raise
+            finally:
+                if (self.deployment.known_hosts.exists()
+                    and self.deployment.known_hosts.read_bytes() == b'public fixture pins\n'):
+                    self.deployment.known_hosts.unlink()
             self.events.append("teardown")
             if getattr(self, 'remove_network_snapshot', False):
                 for snapshot in self.evidence.glob('*/network_validation.json'):
@@ -1811,6 +1852,22 @@ class PilotExecutionTests(unittest.TestCase):
                 repo_root=Path(__file__).resolve().parents[2],
                 attest_sshd=verify, **callbacks,
             )
+
+    def test_normal_fresh_entry_passes_exact_remote_admission_into_runtime(self):
+        row = {'owner_id': 'runner@worker', 'uid': 1004, 'machine_id': 'b' * 32,
+               'real_root': '/worker-only/run', 'libvirt_uid': 64055}
+        self.raw.update(schema_version=2, physical_hosts=[row])
+        self.write_admission()
+        self.experiment = replace(self.experiment, provider=replace(self.experiment.provider,
+            config={**self.experiment.provider.config,
+                    'external_physical_machines': ['runner@worker']}))
+        self.invoke()
+        self.assertEqual(self.effects['qemu_runtime.prepare'].call_args.kwargs[
+            'owner_admissions'], (qemu_runtime.OwnerAdmission(
+                row['owner_id'], row['uid'], row['machine_id'], Path(row['real_root']),
+                row['libvirt_uid']),))
+        self.assertIn('deploy', self.events)
+        self.assertIn('teardown', self.events)
 
     def test_installed_runtime_callbacks_execute_and_finalize_after_cleanup(self):
         result = self.invoke(installed_runtime=True)

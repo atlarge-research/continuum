@@ -26,6 +26,30 @@ def _domain(uuid, name, root=IMAGES):
 
 
 class QemuCleanupTests(unittest.TestCase):
+    def test_remote_binding_resolves_alias_on_owner_and_rejects_redirected_disks(self):
+        config = {'username': 'alice', 'infrastructure': {'base_path': '/logical/run'},
+                  'qemu_owner_roots': {'alice@worker': '/actual/run'}}
+        owner = Machine('alice@worker', False)
+        owner.cloud_names = ['cloud0_alice']
+        domain = ElementTree.fromstring(_domain(OWN, 'cloud0_alice',
+                                               '/logical/run/.continuum/images'))
+
+        def resolved(_config, argv, **kwargs):
+            self.assertEqual(kwargs['timeout_seconds'], 30)
+            self.assertEqual(argv[:3], ['/usr/bin/realpath', '-m', '--'])
+            return [[[path.replace('/logical/', '/actual/') for path in argv[3:]], []]]
+
+        with (mock.patch.object(qemu, '_domain_xml', return_value=domain),
+              mock.patch.object(owner, 'process_on_owner', side_effect=resolved),
+              mock.patch.object(qemu.os.path, 'realpath', side_effect=AssertionError(
+                  'foreign paths must not be resolved locally'))):
+            bound = qemu._inspect_local_domain(config, owner, OWN, {OWN})
+            self.assertEqual(bound.owner_id, owner.name)
+            self.assertTrue(all(path.startswith('/logical/') for path in bound.disks))
+            config['qemu_owner_roots'][owner.name] = '/wrong/run'
+            with self.assertRaisesRegex(RuntimeError, 'Protected'):
+                qemu._inspect_local_domain(config, owner, OWN, {OWN})
+
     def setUp(self):
         self.config = {"username": "alice", "infrastructure": {"base_path": ROOT}}
         self.owner = Machine("alice@worker.local", False)

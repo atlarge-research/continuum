@@ -84,10 +84,98 @@ class QemuRuntimeTests(unittest.TestCase):
         experiment = replace(experiment, provider=replace(experiment.provider,
                                                           config=freeze(options)))
         with patch.object(runtime, 'admit_hosts') as admit, self.assertRaisesRegex(
-            ValueError, 'local unpinned'
+            ValueError, 'remote host admission'
         ):
             runtime.prepare(experiment, repo_root=Path(__file__).resolve().parents[2])
         admit.assert_not_called()
+
+    def test_two_owner_plan_keeps_unique_base_slots_and_global_addresses(self):
+        """One coordinator plans explicit remote ownership without remote filesystem reads."""
+        experiment = _experiment(Path('/private/multi-owner'))
+        options = dict(experiment.provider.config)
+        options.update(external_physical_machines=['alice@worker'],
+                       placement={'1': 'local', '2': 'alice@worker'})
+        experiment = replace(experiment, provider=replace(experiment.provider,
+                                                          config=freeze(options)))
+        launch = runtime.plan(experiment, (HostCapacity('local', (0, 1, 2, 3)),
+                                           HostCapacity('alice@worker', (8, 10, 12, 14))),
+                              repo_root=Path(__file__).resolve().parents[2], username='alice')
+        self.assertEqual([owner.name for owner in launch.owners], ['local', 'alice@worker'])
+        self.assertEqual([guest.placement.owner_id for guest in launch.guests],
+                         ['local', 'alice@worker'])
+        self.assertEqual([owner.base_names for owner in launch.owners],
+                         [['base0_alice'], ['base1_alice']])
+        self.assertEqual(set(launch.config['qemu_base_recipes']), {'base0_alice', 'base1_alice'})
+        self.assertEqual(launch.addresses, {'192.168.100.2', '192.168.100.3',
+                                            '192.168.90.2', '192.168.90.3'})
+
+    def test_two_owner_lifecycle_checks_each_inventory_and_tears_down_each_binding(self):
+        experiment = _experiment(Path('/private/multi-owner'))
+        options = {**experiment.provider.config, 'external_physical_machines': ['alice@worker'],
+                   'placement': {'1': 'local', '2': 'alice@worker'}}
+        experiment = replace(experiment, provider=replace(experiment.provider,
+                                                          config=freeze(options)))
+        admission = runtime.OwnerAdmission('alice@worker', 1004, 'b' * 32,
+                                            Path('/actual/worker-root'), 64055)
+        launch = runtime.plan(experiment, (HostCapacity('local', (0, 1, 2, 3)),
+                                           HostCapacity('alice@worker', (8, 10, 12, 14))),
+                              repo_root=Path(__file__).resolve().parents[2], username='alice',
+                              owner_admissions=(admission,))
+        domains = tuple(runtime.qemu.BoundDomain(
+            guest.placement.owner_id, str(UUID(int=index + 1)), guest.name,
+            tuple(str(Path('/private/multi-owner/.continuum/images') / filename)
+                  for filename in (guest.name + '.qcow2', 'user_data_' + guest.name + '.img')),
+        ) for index, guest in enumerate(launch.guests))
+
+        def bind(_config, owner, _baseline):
+            return tuple(domain for domain in domains if domain.owner_id == owner.name), ()
+
+        lease = Mock()
+        lease.__enter__ = Mock(return_value=lease)
+        lease.__exit__ = Mock(return_value=False)
+        with (patch.object(runtime, 'inspect', return_value=frozenset()),
+              patch.object(runtime, '_inspect_network') as network,
+              patch.object(runtime.qemu, 'inspect_fresh_start', return_value=frozenset()),
+              patch.object(runtime, 'account_guard'),
+              patch.object(runtime.host_transport, 'OwnerLease', return_value=lease),
+              patch.object(runtime.host_transport, 'query') as query,
+              patch.object(runtime, '_create_workspace'),
+              patch.object(runtime.qemu, 'start') as start,
+              patch.object(runtime.qemu, 'bind_new_domains', side_effect=bind),
+              patch.object(runtime, '_verify_guest_ssh'),
+              patch.object(runtime.qemu, 'destroy_bound_domains') as destroy,
+              patch.object(runtime.qemu, 'scrub_unattached_seeds') as scrub):
+            with runtime.deploy(launch, base_installer=Mock(), **_deployment_options(launch)) as live:
+                self.assertEqual(tuple(row.owner_id for row in live.owners),
+                                 ('local', 'alice@worker'))
+                self.assertEqual(tuple(row.owner_id for row in live.bindings),
+                                 ('local', 'alice@worker'))
+                live.guard_check()
+            self.assertEqual(start.call_args.args[1], launch.owners)
+            self.assertEqual([item.args[1] for item in destroy.call_args_list], list(launch.owners))
+            self.assertEqual([item.args[2] for item in destroy.call_args_list],
+                             [(domains[0],), (domains[1],)])
+            self.assertEqual(scrub.call_count, 2)
+            self.assertEqual([item.args[2] for item in query.call_args_list],
+                             ['inspect', 'inspect', 'create'])
+            self.assertEqual(network.call_args.args[0].owner.name, 'alice@worker')
+            self.assertEqual(frozenset(network.call_args.args[3]),
+                             {'192.168.100.3', '192.168.90.3'})
+        self.assertNotIn('_qemu_guard_check', launch.config)
+
+    def test_teardown_attempts_other_owner_after_first_owner_is_inaccessible(self):
+        launch = _phase_launch()
+        other = runtime.Machine('operator@worker', False)
+        launch = replace(launch, workers=(other,))
+        failure = RuntimeError('first owner connection lost')
+        with (patch.object(runtime.qemu, 'destroy_bound_domains',
+                           side_effect=[failure, None]) as destroy,
+              patch.object(runtime.qemu, 'scrub_unattached_seeds') as scrub):
+            with self.assertRaises(RuntimeError) as raised:
+                runtime._teardown_owners(launch, ())
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(destroy.call_count, 2)
+        self.assertEqual(scrub.call_count, 2)
 
     def test_public_endpoint_pairs_reach_plan_and_prepare_without_an_override(self):
         experiment = _experiment(Path('/private/paired-link-allocation'))
@@ -688,7 +776,7 @@ class QemuRuntimeTests(unittest.TestCase):
             **experiment.provider.config, "cpu_pin": True,
         })))
         with patch.object(runtime, "admit_hosts") as admit:
-            with self.assertRaisesRegex(ValueError, "local unpinned"):
+            with self.assertRaisesRegex(ValueError, "unpinned"):
                 runtime.validate_request(invalid, base_recipes={"k8s": recipe})
             with self.assertRaisesRegex(ValueError, "must use"):
                 runtime.validate_request(experiment, base_recipes={
@@ -1480,6 +1568,21 @@ class QemuRuntimeTests(unittest.TestCase):
                 guard.assert_called_once()
                 start.assert_not_called()
                 self.assertFalse(base.exists())
+
+    def test_shared_network_check_rejects_a_collision_for_another_owners_guest(self):
+        launch = runtime.plan(_experiment(Path('/allocation')),
+                              (HostCapacity('local', (3, 11)),),
+                              repo_root=Path(__file__).resolve().parents[2], username='operator')
+        remote_guest = '192.168.100.200'
+        observations = (
+            [{'linkinfo': {'info_kind': 'bridge'}, 'flags': ['UP']}],
+            [{'ifname': 'br0', 'addr_info': [{'local': '192.168.0.1', 'prefixlen': 16}]}],
+            [{'dst': remote_guest, 'lladdr': '00:11:22:33:44:55'}],
+        )
+        with patch.object(runtime, '_ip_json', side_effect=observations):
+            with self.assertRaisesRegex(RuntimeError, 'existing link-layer neighbor'):
+                runtime._inspect_network(launch, 'br0', '192.168.0.1', launch.addresses,
+                                         all_addresses=launch.addresses | {remote_guest})
 
     def test_preflight_rejects_occupied_address_and_same_account_reclaim(self):
         """A collision in either namespace stops the read-only admission."""

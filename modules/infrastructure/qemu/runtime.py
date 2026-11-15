@@ -1,12 +1,11 @@
-"""Staged local QEMU infrastructure runtime for canonical experiments."""
+"""Staged owner-bound QEMU infrastructure runtime for canonical experiments."""
 
 from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
-from contextlib import contextmanager
-from dataclasses import dataclass, replace
-import fcntl
+from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass, field, replace
 from ipaddress import IPv4Address, IPv4Interface
 import json
 import logging
@@ -32,9 +31,22 @@ from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.guest_images import guest_image
+from modules.infrastructure.qemu import host_transport
+from modules.infrastructure.qemu.host_workspace import account_guard
 
 
 _COMMON_BASE = "playbooks/infrastructure/common_base_install.yml"
+
+
+@dataclass(frozen=True)
+class OwnerAdmission:
+    """Host-specific authority accompanying an explicitly configured remote owner."""
+
+    owner_id: str
+    uid: int
+    machine_id: str
+    real_root: Path
+    libvirt_uid: int
 
 
 @dataclass(frozen=True)
@@ -45,11 +57,19 @@ class LaunchPlan:
     owner: Machine
     guests: tuple[qemu.Guest, ...]
     links: tuple[DirectedLink, ...] = ()
+    workers: tuple[Machine, ...] = ()
+    owner_admissions: tuple[OwnerAdmission, ...] = ()
+
+    @property
+    def owners(self):
+        """The single coordinator followed by the configured active physical owners."""
+        return (self.owner, *self.workers)
 
     @property
     def addresses(self) -> frozenset[str]:
         """The exact guest and base addresses that must be reserved."""
-        return frozenset([*(guest.ip for guest in self.guests), *self.owner.base_ips])
+        return frozenset([*(guest.ip for guest in self.guests),
+                          *(ip for owner in self.owners for ip in owner.base_ips)])
 
 
 @dataclass(frozen=True)
@@ -64,16 +84,16 @@ class Deployment:
     known_hosts: Path
     network_validation_path: Path | None = None
     guest_release: str = "20.04"
+    guard_check: object = field(default=None, compare=False, repr=False)
 
 
 def _validate_local_scope(experiment):
     options = experiment.provider.config
     if (
         experiment.provider.descriptor.name != "qemu"
-        or options["external_physical_machines"]
         or options["cpu_pin"]
     ):
-        raise ValueError("QEMU pilot requires a local unpinned QEMU provider")
+        raise ValueError("QEMU pilot requires an unpinned QEMU provider")
     network = experiment.infrastructure.network
     if network.wireless_preset.endswith("_mahimahi"):
         raise ValueError("QEMU canonical runtime does not support Mahimahi replay")
@@ -223,22 +243,26 @@ def _common_recipe(guest_release="20.04"):
     return qemu.BaseRecipe((_COMMON_BASE,), cache_identity(guest_release))
 
 
-def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
-    """Plan the local pilot without reading or changing workspace or guest state."""
+def plan(experiment, capacities, *, repo_root, username, base_recipes=None,
+         owner_admissions=()) -> LaunchPlan:
+    """Plan explicit owners without reading or changing workspace or guest state."""
     recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
-    launch = _plan_guests(experiment, capacities, repo_root, username)
+    launch = replace(_plan_guests(experiment, capacities, repo_root, username),
+                     owner_admissions=tuple(owner_admissions))
     common = _common_recipe(experiment.provider.config.get("guest_release", "20.04"))
     slots = {}
-    for name in launch.owner.base_names:
-        tier = orchestration_schema.tier_from_base_name(name)
-        slots[name] = _bind_recipe(launch.config, name, recipes_by_tier.get(tier, common))
+    for owner in launch.owners:
+        for name in owner.base_names:
+            tier = orchestration_schema.tier_from_base_name(name)
+            slots[name] = _bind_recipe(launch.config, name, recipes_by_tier.get(tier, common))
     launch.config["qemu_base_recipes"] = MappingProxyType(slots)
     return launch
 
 
 def _plan_guests(experiment, capacities, repo_root, username):
-    if tuple(host.owner_id for host in capacities) != ("local",):
-        raise ValueError("QEMU pilot requires exactly one admitted local host")
+    expected = ('local', *experiment.provider.config['external_physical_machines'])
+    if tuple(host.owner_id for host in capacities) != expected:
+        raise ValueError('QEMU requires the exact configured admitted owner order')
     if not re.fullmatch(r"[a-z_][a-z0-9_-]*", username):
         raise ValueError("QEMU pilot requires a valid local account name")
     options = experiment.provider.config
@@ -294,7 +318,10 @@ def _plan_guests(experiment, capacities, repo_root, username):
     if not rows:
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)
-    guests = qemu.set_placement_ip_names(config, (owner,), rows)
+    workers = tuple(Machine(name, False) for name in options['external_physical_machines'])
+    if any(worker.user != username for worker in workers):
+        raise ValueError('QEMU physical owners must use the coordinator login')
+    guests = qemu.set_placement_ip_names(config, (owner, *workers), rows)
     allocations = tuple(GuestAllocation(
         guest.placement.resource.vm_id, guest.placement.owner_id, guest.name, guest.ip,
     ) for guest in guests)
@@ -303,45 +330,156 @@ def _plan_guests(experiment, capacities, repo_root, username):
                               endpoint_pairs=experiment.infrastructure.network.endpoint_pairs)
     if options["netperf"] and not links:
         raise ValueError("QEMU netperf requires at least one planned directed guest link")
-    return LaunchPlan(config, owner, guests, links)
+    return LaunchPlan(config, owner, guests, links, workers)
 
 
-def prepare(experiment, *, repo_root, base_recipes=None) -> LaunchPlan:
-    """Check the pilot scope, then probe the local allocation read-only."""
+def validate_owner_admissions(owner_admissions, expected):
+    """Reject malformed or incomplete host authority before opening physical transports."""
+    if (len(owner_admissions) != len(expected)
+        or any(not isinstance(row, OwnerAdmission) or not isinstance(row.owner_id, str)
+               or not is_int(row.uid) or row.uid <= 0
+               or not is_int(row.libvirt_uid) or row.libvirt_uid <= 0 or row.uid == row.libvirt_uid
+               or not isinstance(row.machine_id, str)
+               or not re.fullmatch(r'[0-9a-f]{32}', row.machine_id)
+               or not isinstance(row.real_root, Path) or not row.real_root.is_absolute()
+               or '..' in row.real_root.parts for row in owner_admissions)
+        or len({row.owner_id for row in owner_admissions}) != len(owner_admissions)
+        or {row.owner_id for row in owner_admissions} != set(expected)):
+        raise ValueError('QEMU requires exact remote host admission before host probes')
+
+
+def prepare(experiment, *, repo_root, base_recipes=None, owner_admissions=()) -> LaunchPlan:
+    """Check the pilot scope, then probe the admitted allocation read-only."""
     validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
+    expected = experiment.provider.config['external_physical_machines']
+    validate_owner_admissions(owner_admissions, expected)
     account = pwd.getpwuid(os.geteuid())
-    capacities = admit_hosts({}, (Machine("local", True),))
+    machines = (Machine('local', True), *(Machine(name, False) for name in expected))
+    capacities = admit_hosts({}, machines)
     launch = plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
-                  base_recipes=base_recipes)
+                  base_recipes=base_recipes, owner_admissions=owner_admissions)
     launch.config["physical_python_proofs"] = ansible.admit_physical_python(
-        launch.config, (launch.owner,),
+        launch.config, launch.owners,
     )
     return launch
 
 
+def _owner_launch(launch, owner):
+    return replace(launch, owner=owner, workers=(), guests=tuple(
+        guest for guest in launch.guests if guest.placement.owner_id == owner.name))
+
+
+def _owner_request(launch, owner):
+    admission, = (row for row in launch.owner_admissions if row.owner_id == owner.name)
+    return {'uid': admission.uid, 'machine_id': admission.machine_id,
+            'login': launch.config['username'],
+            'root': launch.config['infrastructure']['base_path'],
+            'real_root': str(admission.real_root), 'libvirt_uid': admission.libvirt_uid}
+
+
+def _record_owner_roots(launch):
+    roots = {'local': launch.config['infrastructure']['base_path']}
+    for owner in launch.workers:
+        request = _owner_request(launch, owner)
+        roots[owner.name] = request['real_root']
+    launch.config['qemu_owner_roots'] = roots
+
+
 @contextmanager
-def account_guard(home=None):
-    """Exclude concurrent canonical runs for the effective UID across run roots."""
-    if home is None:
-        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    path = home / ".continuum-qemu-account.lock"
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        info = os.fstat(fd)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
-            or info.st_nlink != 1
-            or info.st_mode & 0o077
-        ):
-            raise RuntimeError(f"Invalid QEMU account guard file {path}")
+def _owner_guards(launch):
+    """Hold every account lock and reject subsequent operations after SSH lock loss."""
+    with ExitStack() as stack:
+        stack.enter_context(account_guard())
+        leases = {owner.name: stack.enter_context(host_transport.OwnerLease(
+            owner, launch.config, _owner_request(launch, owner))) for owner in launch.workers}
+
+        def check():
+            for lease in leases.values():
+                lease.check()
+
+        previous = {}
+        for owner in launch.owners:
+            previous[owner.name] = owner.__dict__.get('_continuum_operation_guard')
+            # Cleanup on a reachable owner remains possible if another owner is lost.
+            owner._continuum_operation_guard = check  # pylint: disable=protected-access
+            owner._continuum_cleanup_guard = (  # pylint: disable=protected-access
+                leases[owner.name].check if owner.name in leases else lambda: None)
+        launch.config['_qemu_guard_check'] = check
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("This account already has an active QEMU run") from exc
-        yield
-    finally:
-        os.close(fd)
+            yield check
+        finally:
+            launch.config.pop('_qemu_guard_check', None)
+            for owner in launch.owners:
+                owner.__dict__.pop('_continuum_cleanup_guard', None)
+                if previous[owner.name] is None:
+                    owner.__dict__.pop('_continuum_operation_guard', None)
+                else:
+                    owner._continuum_operation_guard = previous[owner.name]  # pylint: disable=protected-access
+
+
+def _inspect_owners(launch, checks):
+    if launch.addresses != frozenset(checks['reserved_ips']):
+        raise RuntimeError('QEMU reservation differs from all planned owner addresses')
+    baselines = {}
+    for owner in launch.owners:
+        selected = _owner_launch(launch, owner)
+        options = {**checks, 'reserved_ips': tuple(selected.addresses),
+                   'all_addresses': launch.addresses}
+        if owner.is_local:
+            baselines[owner.name] = inspect(selected, **options)
+        else:
+            request = _owner_request(launch, owner)
+            host_transport.query(owner, launch.config, 'inspect', request)
+            _inspect_network(selected, options['bridge'], options['gateway'],
+                             options['reserved_ips'], all_addresses=launch.addresses)
+            required = max((guest.placement.resource.spec.cores for guest in selected.guests),
+                           default=1)
+            baselines[owner.name] = qemu.inspect_fresh_start(
+                launch.config, owner, required_vcpus=required)
+    return baselines
+
+
+def _bind_owners(launch, baselines):
+    domains, problems = [], []
+    for owner in launch.owners:
+        bound, errors = qemu.bind_new_domains(launch.config, owner, baselines[owner.name])
+        domains.extend(bound)
+        problems.extend(errors)
+    return tuple(domains), tuple(problems)
+
+
+def _verify_owners(launch, domains):
+    for owner in launch.owners:
+        qemu.verify_bound_domains(launch.config, owner, tuple(
+            domain for domain in domains if domain.owner_id == owner.name))
+
+
+def _teardown_owners(launch, domains):
+    failures = []
+    for owner in launch.owners:
+        previous = owner.__dict__.get('_continuum_operation_guard')
+        owner._continuum_operation_guard = owner.__dict__.get(  # pylint: disable=protected-access
+            '_continuum_cleanup_guard', lambda: None)
+        try:
+            try:
+                qemu.destroy_bound_domains(launch.config, owner, tuple(
+                    domain for domain in domains if domain.owner_id == owner.name))
+            except BaseException as error:
+                failures.append((owner.name + ' domains', error))
+            try:
+                qemu.scrub_unattached_seeds(launch.config, owner)
+            except BaseException as error:
+                logging.error('QEMU seed cleanup failed on %s: %s', owner.name, error)
+                failures.append((owner.name + ' seeds', error))
+        finally:
+            owner._continuum_operation_guard = previous  # pylint: disable=protected-access
+    if failures:
+        primary = failures[0][1]
+        for resource, error in failures[1:]:
+            primary.add_note(f'QEMU teardown uncertain for {resource}: {error!r}')
+        raise primary
+
+
 
 
 def _inspect_workspace_root(launch):
@@ -407,7 +545,7 @@ def _ip_json(launch, *args):
         raise RuntimeError(f"Invalid ip inspection output for {' '.join(args)}") from exc
 
 
-def _inspect_network(launch, bridge, gateway, reserved_ips):
+def _inspect_network(launch, bridge, gateway, reserved_ips, *, all_addresses=None):
     if launch.addresses != frozenset(reserved_ips):
         raise RuntimeError(
             "QEMU pilot reservation must match the concrete guest and base addresses"
@@ -423,7 +561,10 @@ def _inspect_network(launch, bridge, gateway, reserved_ips):
         raise RuntimeError(f"QEMU pilot requires an up bridge: {bridge}")
 
     gateway = IPv4Address(gateway)
-    addresses = {IPv4Address(value) for value in launch.addresses}
+    inspected_addresses = launch.addresses if all_addresses is None else frozenset(all_addresses)
+    if not launch.addresses <= inspected_addresses:
+        raise RuntimeError('QEMU shared network inspection omits owner addresses')
+    addresses = {IPv4Address(value) for value in inspected_addresses}
     interfaces = _ip_json(launch, "-4", "addr", "show")
     local_ips = set()
     bridge_interfaces = []
@@ -451,11 +592,11 @@ def _inspect_network(launch, bridge, gateway, reserved_ips):
         if not any(route.get("gateway") == str(gateway) for route in routes):
             raise RuntimeError(f"QEMU pilot cannot verify gateway {gateway} on {bridge}")
     neighbors = _ip_json(launch, "-4", "neigh", "show", "dev", bridge)
-    if any(row.get("dst") in launch.addresses and row.get("lladdr") for row in neighbors):
+    if any(row.get("dst") in inspected_addresses and row.get("lladdr") for row in neighbors):
         raise RuntimeError(f"QEMU pilot address has an existing link-layer neighbor on {bridge}")
 
 
-def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
+def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid, all_addresses=None):
     """Verify the explicit allocation and system libvirt without changing either."""
     if (
         not isinstance(libvirt_uid, int) or isinstance(libvirt_uid, bool)
@@ -463,8 +604,9 @@ def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid):
     ):
         raise ValueError("QEMU pilot requires a distinct, non-root libvirt service UID")
     _inspect_workspace(launch)
-    _inspect_network(launch, bridge, gateway, reserved_ips)
-    required_vcpus = max(guest.placement.resource.spec.cores for guest in launch.guests)
+    _inspect_network(launch, bridge, gateway, reserved_ips, all_addresses=all_addresses)
+    required_vcpus = max((guest.placement.resource.spec.cores for guest in launch.guests),
+                        default=1)
     return qemu.inspect_fresh_start(launch.config, launch.owner, required_vcpus=required_vcpus)
 
 
@@ -478,37 +620,40 @@ def _verify_guest_ssh(launch, *, timeout_seconds=600):
 
 
 def _deployment_allocation(launch):
-    config, owner = launch.config, launch.owner
-    workspace = OwnerWorkspace(
+    config = launch.config
+    workspaces = tuple(OwnerWorkspace(
         owner.name, config["username"], Path(config["infrastructure"]["base_path"]),
-    )
+    ) for owner in launch.owners)
     allocations = tuple(
         GuestAllocation(guest.placement.resource.vm_id, guest.placement.owner_id,
                         guest.name, guest.ip)
         for guest in launch.guests
     )
-    return workspace, allocations
+    return workspaces, allocations
 
 
 def _deployment(launch, domains):
     config = launch.config
-    workspace, allocations = _deployment_allocation(launch)
+    workspaces, allocations = _deployment_allocation(launch)
+    by_owner = {workspace.owner_id: workspace for workspace in workspaces}
     by_name = {domain.name: domain for domain in domains}
     if len(domains) != len(allocations) or set(by_name) != {guest.name for guest in allocations}:
         raise RuntimeError("Live QEMU guests differ from the planned workload guests")
     bindings = []
     for guest in allocations:
         domain = by_name[guest.name]
-        if domain.owner_id != workspace.owner_id or domain.owner_id != guest.owner_id:
+        if domain.owner_id not in by_owner or domain.owner_id != guest.owner_id:
             raise RuntimeError(f"Live QEMU owner differs for VM {guest.vm_id}")
         bindings.append(GuestBinding(
-            guest.vm_id, guest.owner_id, workspace.login, guest.name, domain.uuid, guest.ip,
+            guest.vm_id, guest.owner_id, by_owner[domain.owner_id].login,
+            guest.name, domain.uuid, guest.ip,
             Path(domain.disks[0]), Path(domain.disks[1]),
         ))
     return Deployment(
-        (workspace,), allocations, tuple(bindings), domains, Path(config["ssh_key"]),
+        workspaces, allocations, tuple(bindings), domains, Path(config["ssh_key"]),
         Path(config["ssh_known_hosts_file"]),
         guest_release=config["infrastructure"].get("guest_release", "20.04"),
+        guard_check=config.get('_qemu_guard_check'),
     )
 
 
@@ -556,8 +701,8 @@ def _verify_retained_ssh_files(launch, workload_ips):
         raise RuntimeError(f"Invalid retained QEMU known_hosts: {trust}") from None
 
 
-def _load_retained_state(experiment, workspace, allocations):
-    directory = workspace.workspace / ".continuum"
+def _load_retained_state(experiment, workspaces, allocations):
+    directory = workspaces[0].workspace / ".continuum"
     _require_retained_directory(directory)
     prior_path = directory / "experiment_lock.json"
     _require_retained_file(prior_path)
@@ -576,12 +721,12 @@ def _load_retained_state(experiment, workspace, allocations):
     if prepare_lock(prior).resume_fingerprint != prepared.resume_fingerprint:
         raise ValueError("QEMU prior lock is incompatible with the requested resume")
     _require_retained_file(state_file_path(experiment))
-    return load_resume_state(experiment, prepared, (workspace,), allocations)
+    return load_resume_state(experiment, prepared, workspaces, allocations)
 
 
 @contextmanager
 def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None,
-                   on_guarded_exit=None):
+                   on_guarded_exit=None, owner_admissions=()):
     """Hold the UID guard through retained identity verification and the caller's body.
 
     The caller must use the same source revision and establish separate authority
@@ -592,6 +737,8 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
     network observations inside this identity guard before any phase effects.
     """
     _validate_local_scope(experiment)
+    validate_owner_admissions(owner_admissions,
+                              experiment.provider.config['external_physical_machines'])
     network = experiment.infrastructure.network.emulation or experiment.provider.config["netperf"]
     if network and (experiment.run.required_prior_phase != "software"
                     or experiment.run.targets != ("benchmark",)):
@@ -599,22 +746,26 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
     if experiment.run.required_prior_phase not in ("infrastructure", "software"):
         raise ValueError("QEMU retained admission requires a retained resume leg")
     account = pwd.getpwuid(os.geteuid())
-    launch = _plan_guests(experiment, capacities, repo_root, account.pw_name)
-    workspace, allocations = _deployment_allocation(launch)
+    launch = replace(_plan_guests(experiment, capacities, repo_root, account.pw_name),
+                     owner_admissions=tuple(owner_admissions))
+    _record_owner_roots(launch)
+    workspaces, allocations = _deployment_allocation(launch)
     workload_ips = frozenset(guest.ip for guest in allocations)
     if workload_ips != frozenset(reserved_ips):
         raise ValueError("QEMU retained reservation must match the exact workload addresses")
     launch.config["ssh_pinned_host_keys"] = True
-    with account_guard():
+    with _owner_guards(launch) as check_guards:
         _inspect_workspace_root(launch)
-        state = _load_retained_state(experiment, workspace, allocations)
+        for owner in launch.workers:
+            host_transport.query(owner, launch.config, 'retained', _owner_request(launch, owner))
+        state = _load_retained_state(experiment, workspaces, allocations)
         _verify_retained_ssh_files(launch, workload_ips)
         domains = tuple(qemu.BoundDomain(
             row.owner_id, row.uuid, row.name, (str(row.overlay_path), str(row.cloud_init_path)),
         ) for row in state.guests)
-        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        _verify_owners(launch, domains)
         _verify_guest_ssh(launch, timeout_seconds=30)
-        qemu.verify_bound_domains(launch.config, launch.owner, domains)
+        _verify_owners(launch, domains)
         verified, failure, teardown_called = False, None, False
 
         def teardown():
@@ -622,14 +773,15 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
             if teardown_called:
                 raise RuntimeError("retained teardown can run only once")
             teardown_called = True
-            qemu.destroy_bound_domains(launch.config, launch.owner, domains)
-            qemu.scrub_unattached_seeds(launch.config, launch.owner)
+            _teardown_owners(launch, domains)
 
         try:
             yield state, _deployment(launch, domains)
-            qemu.verify_bound_domains(launch.config, launch.owner, domains)
+            check_guards()
+            _verify_owners(launch, domains)
             _verify_guest_ssh(launch, timeout_seconds=30)
-            qemu.verify_bound_domains(launch.config, launch.owner, domains)
+            _verify_owners(launch, domains)
+            check_guards()
             if on_verified_exit is not None:
                 on_verified_exit()
             verified = True
@@ -647,6 +799,9 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
 
 
 def _rollback(config, owner, baseline, bound):
+    previous = owner.__dict__.get('_continuum_operation_guard')
+    owner._continuum_operation_guard = owner.__dict__.get(  # pylint: disable=protected-access
+        '_continuum_cleanup_guard', lambda: None)
     try:
         if bound is None:
             bound, problems = qemu.bind_new_domains(config, owner, baseline)
@@ -656,7 +811,11 @@ def _rollback(config, owner, baseline, bound):
         qemu.destroy_bound_domains(config, owner, bound)
     except (Exception, SystemExit, KeyboardInterrupt) as cleanup_error:
         logging.error("QEMU launch rollback failed: %s", cleanup_error)
-    _scrub_seeds_after_error(config, owner)
+    finally:
+        try:
+            _scrub_seeds_after_error(config, owner)
+        finally:
+            owner._continuum_operation_guard = previous  # pylint: disable=protected-access
 
 
 def _scrub_seeds_after_error(config, owner):
@@ -669,63 +828,69 @@ def _scrub_seeds_after_error(config, owner):
 @contextmanager
 def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer=None):
     """Hold the account guard through verified provisioning, phases and teardown."""
-    config, owner = launch.config, launch.owner
+    config = launch.config
     if "qemu_base_recipes" not in config:
         raise ValueError("QEMU deployment requires explicit canonical base recipes")
-    qemu.validate_canonical_base_install(config, (owner,), base_installer)
+    qemu.validate_canonical_base_install(config, launch.owners, base_installer)
+    _record_owner_roots(launch)
     delete_on_exit = config["infrastructure"]["delete"]
     checks = {
         "bridge": bridge, "gateway": gateway, "reserved_ips": tuple(reserved_ips),
         "libvirt_uid": libvirt_uid,
     }
-    baseline = inspect(launch, **checks)
-    with account_guard():
-        if inspect(launch, **checks) != baseline:
+    baselines = _inspect_owners(launch, checks)
+    with _owner_guards(launch) as check_guards:
+        if _inspect_owners(launch, checks) != baselines:
             raise RuntimeError("System libvirt inventory changed before QEMU launch")
         config["physical_python_proofs"] = ansible.admit_physical_python(
-            config, (owner,), proofs=config.get("physical_python_proofs"),
+            config, launch.owners, proofs=config.get("physical_python_proofs"),
         )
         _create_workspace(launch, libvirt_uid)
+        for owner in launch.workers:
+            check_guards()
+            host_transport.query(owner, config, 'create', _owner_request(launch, owner))
         config["ssh_pinned_host_keys"] = True
         bound = None
         try:
             installer_options = (
                 {"base_installer": base_installer} if base_installer is not None else {}
             )
-            qemu.start(config, (owner,), guests=launch.guests,
+            check_guards()
+            qemu.start(config, launch.owners, guests=launch.guests,
                        bridge_gateway=(bridge, gateway), fresh_workspace=True, **installer_options)
-            bound, problems = qemu.bind_new_domains(config, owner, baseline)
+            check_guards()
+            bound, problems = _bind_owners(launch, baselines)
             if problems:
                 logging.error("QEMU launch rollback skipped protected domains: %s",
                               "; ".join(problems))
                 raise RuntimeError("QEMU domain verification failed: " + "; ".join(problems))
             deployment = _deployment(launch, bound)
             _verify_guest_ssh(launch)
-            observed, problems = qemu.bind_new_domains(config, owner, baseline)
+            observed, problems = _bind_owners(launch, baselines)
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
             if config["qemu_netperf"] or any(link.profile is not None for link in launch.links):
                 evidence = apply_directed_links(launch, deployment)
                 deployment = replace(deployment, network_validation_path=evidence)
+            check_guards()
             yield deployment
+            check_guards()
             if not delete_on_exit:
-                observed, problems = qemu.bind_new_domains(config, owner, baseline)
+                observed, problems = _bind_owners(launch, baselines)
                 if problems or set(observed) != set(bound):
                     raise RuntimeError("QEMU domain bindings changed before retained completion")
                 _verify_guest_ssh(launch)
-                observed, problems = qemu.bind_new_domains(config, owner, baseline)
+                observed, problems = _bind_owners(launch, baselines)
                 if problems or set(observed) != set(bound):
                     raise RuntimeError("QEMU domain bindings changed during retained final SSH")
         except BaseException:
-            _rollback(config, owner, baseline, bound)
+            for owner in launch.owners:
+                owned = None if bound is None else tuple(
+                    domain for domain in (bound or ()) if domain.owner_id == owner.name)
+                _rollback(config, owner, baselines[owner.name], owned)
             raise
         if delete_on_exit:
-            try:
-                qemu.destroy_bound_domains(config, owner, bound)
-            except BaseException:
-                _scrub_seeds_after_error(config, owner)
-                raise
-            qemu.scrub_unattached_seeds(config, owner)
+            _teardown_owners(launch, bound)
 
 
 def run(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer=None):
