@@ -27,13 +27,13 @@ def ready(obj):
 
 
 def verify(snapshot, *, namespace, service_uid, workers, references, options,
-           require_ready=True):
+           require_ready=True, procedure=contract.PROCEDURE):
     """Validate every replica while keeping desired, ready and terminating counts distinct."""
     # Keep each native ancestor visible rather than inferring ownership from a selector.
     # pylint: disable=too-many-locals,too-many-boolean-expressions
     service = snapshot["service"]
     if (service["metadata"].get("uid") != service_uid
-        or service["metadata"].get("name") != contract.SERVICE
+        or service["metadata"].get("name") != contract.service_name(procedure)
         or service["metadata"].get("namespace") != namespace):
         raise ValueError("Knative Service identity differs")
     chain = [service]
@@ -52,7 +52,7 @@ def verify(snapshot, *, namespace, service_uid, workers, references, options,
         chain.append(obj)
     configuration, revision, deployment, replica_set = chain[1], chain[2], chain[3], chain[4]
     expected = contract.service_manifest(namespace, namespace.removeprefix("continuum-"),
-                                         workers, references["function"], options)
+        workers, references["function"], options, procedure=procedure)
     desired = expected["spec"]["template"]["spec"]
     annotations = expected["spec"]["template"]["metadata"]["annotations"]
     for observed in (service.get("spec", {}).get("template", {}).get("metadata", {}).get(
@@ -137,7 +137,8 @@ def _pod(pod, workers, references, options, desired):
     if len(spec["containers"]) != 2 or set(containers) != {"user-container", "queue-proxy"}:
         raise ValueError("Knative function must have only its function and queue proxy")
     function = containers["user-container"]
-    if function.get("command") or function.get("args") != ["--threads", str(options["threads"])]:
+    if (function.get("command") != desired["containers"][0].get("command")
+        or function.get("args") != desired["containers"][0].get("args")):
         raise ValueError("Knative function arguments differ")
     resources.check_pod_resources(
         function["resources"], resources.allocations(options)["subscriber"])

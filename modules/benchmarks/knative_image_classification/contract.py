@@ -14,6 +14,7 @@ from modules.benchmarks.image_classification.resources import allocations
 from resource_manager.owned_plan import ModuleInvocation
 
 PROCEDURE = "knative_image_classification"
+SIGNAL_PROCEDURE = "knative_signal_classification"
 CAPABILITY = "serverless.knative"
 ENDPOINT_CAPABILITY = "capability.endpoint_runtime"
 SERVICE = "image-classification"
@@ -98,10 +99,11 @@ def _provider(experiment, consumer, capability, assignment):
     return provider
 
 
-def planned_scope(experiment, plan):
+def planned_scope(experiment, plan, *, procedure=PROCEDURE):
     """Validate owned actions, both provider bindings and image obligations before effects."""
+    service_name(procedure)
     selection = experiment.benchmark
-    if (selection is None or selection.descriptor.name != PROCEDURE
+    if (selection is None or selection.descriptor.name != procedure
         or plan.targets != experiment.run.targets or "benchmark" not in plan.targets):
         raise ValueError("Expected the selected Knative image classification benchmark")
     controller, workers, endpoints = groups(selection, experiment.infrastructure.resources)
@@ -110,7 +112,7 @@ def planned_scope(experiment, plan):
     expected_action = ModuleInvocation(tuple(sorted((controller, *workers, *endpoints))),
                                        ENDPOINT_CAPABILITY)
     if (len(phase.actions) != 1 or phase.actions[0].owner != owner
-        or phase.actions[0].owner_type != PROCEDURE or phase.actions[0].action != expected_action):
+        or phase.actions[0].owner_type != procedure or phase.actions[0].action != expected_action):
         raise ValueError("Knative classification action differs from its exact assignment")
     expected = selection.descriptor.plan_images(selection, "benchmark.stage:" + selection.id,
                                                experiment.infrastructure.resources, phase.actions)
@@ -134,16 +136,25 @@ def planned_scope(experiment, plan):
     return PlannedScope(controller, workers, endpoints, images[0], images[1])
 
 
-def labels(token):
+def service_name(procedure):
+    """Admit only the two installed finite classification workloads."""
+    names = {PROCEDURE: SERVICE, SIGNAL_PROCEDURE: "signal-classification"}
+    if procedure not in names:
+        raise ValueError("Unsupported Knative classification procedure")
+    return names[procedure]
+
+
+def labels(token, procedure=PROCEDURE):
     """Keep all created objects and publishers bound to one exact invocation."""
     if re.fullmatch(r"[0-9a-f]{32}", token) is None:
         raise ValueError("Invalid Knative classification invocation token")
-    return {"continuum.io/run": token, "continuum.io/benchmark": PROCEDURE}
+    service_name(procedure)
+    return {"continuum.io/run": token, "continuum.io/benchmark": procedure}
 
 
-def service_manifest(namespace, token, worker_names, reference, options):
+def service_manifest(namespace, token, worker_names, reference, options, *, procedure=PROCEDURE):
     """Preserve fixed image entrypoint assets and place inference only on admitted workers."""
-    ownership = labels(token)
+    ownership = labels(token, procedure)
     if (namespace != "continuum-" + token or not worker_names
         or len(set(worker_names)) != len(worker_names)
         or any(_HOST.fullmatch(name) is None or "." in name for name in worker_names)):
@@ -163,14 +174,15 @@ def service_manifest(namespace, token, worker_names, reference, options):
         for resource, value in QUEUE_RESOURCES[category].items():
             annotations[f"queue.sidecar.serving.knative.dev/{resource}-resource-{kind}"] = value
     return {"apiVersion": "serving.knative.dev/v1", "kind": "Service",
-        "metadata": {"name": SERVICE, "namespace": namespace, "labels": ownership},
+        "metadata": {"name": service_name(procedure), "namespace": namespace, "labels": ownership},
         "spec": {"template": {"metadata": {"labels": ownership, "annotations": annotations},
             "spec": {"containerConcurrency": 1, "timeoutSeconds": 30,
                 "affinity": {"nodeAffinity": {"requiredDuringSchedulingIgnoredDuringExecution": {
                     "nodeSelectorTerms": [{"matchExpressions": [{"key": "kubernetes.io/hostname",
                         "operator": "In", "values": list(worker_names)}]}]}}},
                 "containers": [{"name": "user-container", "image": reference,
-                    "args": ["--threads", str(options["threads"])],
+                    **({"args": ["--threads", str(options["threads"])]}
+                       if procedure == PROCEDURE else {}),
                     "ports": [{"name": "http1", "containerPort": 8080}],
                     "readinessProbe": {"httpGet": {"path": "/healthz", "port": 8080}},
                     "resources": {"requests": dict(resources), "limits": dict(resources)}}]}}}}

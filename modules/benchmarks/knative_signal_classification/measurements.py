@@ -16,12 +16,14 @@ class References:
 
     fixture: protocol.Fixture
     rows: tuple
+    payload: bytes
 
 
 def load_references(path, sha256):
     """Verify explicit external bytes and every offline score/class before extracting runs."""
     fixture = protocol.load_fixture(path, sha256)
-    document = protocol.decode_json(protocol.verified_file(path, sha256, 1024**2), 1024**2)
+    payload = protocol.verified_file(path, sha256, 1024**2)
+    document = protocol.decode_json(payload, 1024**2)
     rows = tuple(document["fixture"])
     for row in rows:
         probability = row.get("probability")
@@ -29,7 +31,7 @@ def load_references(path, sha256):
             and 0 <= probability <= 1 and type(row.get("predicted_label")) is int
             and row["predicted_label"] == int(probability >= .5),
             "Invalid offline reference score or class")
-    return References(fixture, rows)
+    return References(fixture, rows, payload)
 
 
 def _same(row, expected):

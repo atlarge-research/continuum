@@ -22,6 +22,7 @@ from modules.benchmarks.execution import (
 from modules.benchmarks.image_classification import resources
 from modules.benchmarks.knative_image_classification import contract, measurements, observations
 from modules.benchmarks.knative_image_classification.publishers import Publisher
+from modules.benchmarks.knative_signal_classification import measurements as signal_measurements
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -62,8 +63,8 @@ def _uid(value):
     return value
 
 
-def _scope(experiment, plan, deployment, staged, forwards):
-    planned = contract.planned_scope(experiment, plan)
+def _scope(experiment, plan, deployment, staged, forwards, *, procedure=contract.PROCEDURE):
+    planned = contract.planned_scope(experiment, plan, procedure=procedure)
     guests = {guest.vm_id: guest for guest in deployment.bindings}
     ids = {vm.vm_id for vm in experiment.infrastructure.resources}
     if (len(guests) != len(deployment.bindings) or set(guests) != ids
@@ -143,7 +144,9 @@ class _Run:
     @property
     def expected_artifacts(self):
         """Bind required evidence to every planned endpoint before any runtime effect."""
-        return (*_ARTIFACTS, *(role for publisher in self.publishers
+        return (*_ARTIFACTS,
+                *(("references.json",) if self.procedure == contract.SIGNAL_PROCEDURE else ()),
+                *(role for publisher in self.publishers
                               for role in publisher.required_artifacts))
 
     @property
@@ -160,6 +163,16 @@ class _Run:
     def options(self):
         """Return the already resolved finite workload configuration."""
         return self.experiment.benchmark.config
+
+    @property
+    def procedure(self):
+        """Return the exact installed procedure admitted before runtime effects."""
+        return self.experiment.benchmark.descriptor.name
+
+    @property
+    def service(self):
+        """Keep service names consistent with the selected finite workload."""
+        return contract.service_name(self.procedure)
 
     @property
     def controller(self):
@@ -240,7 +253,7 @@ class _Run:
         metadata = obj["metadata"]
         if (metadata.get("name") != name or _uid(metadata.get("uid")) != uid
             or any(metadata.get("labels", {}).get(key) != value
-                   for key, value in contract.labels(self.token).items())):
+                   for key, value in contract.labels(self.token, self.procedure).items())):
             raise ValueError("Refusing changed Knative workload identity or ownership")
 
     def observe(self, role, guest, image_id):
@@ -261,7 +274,7 @@ class _Run:
         if existing.strip():
             raise ValueError("Refusing existing Knative benchmark namespace")
         namespace = {"apiVersion": "v1", "kind": "Namespace", "metadata": {
-            "name": self.namespace, "labels": contract.labels(self.token)}}
+            "name": self.namespace, "labels": contract.labels(self.token, self.procedure)}}
         self.namespace_create_attempted = True
         created = json.loads(self.kube("create", "-f", "-", "-o", "json",
                                        payload=canonical_json(namespace)))
@@ -270,18 +283,18 @@ class _Run:
         self.save("namespace.created.json", created)
         manifest = contract.service_manifest(self.namespace, self.token,
             tuple(self.guests[vm_id].name.replace("_", "") for vm_id in self.planned.worker_ids),
-            self.images["function"][1].immutable_ref, self.options)
+            self.images["function"][1].immutable_ref, self.options, procedure=self.procedure)
         self.save("service.requested.json", manifest)
         created = json.loads(self.kube("create", "-f", "-", "-o", "json",
                                        payload=canonical_json(manifest)))
         self.service_uid = _uid(created["metadata"]["uid"])
-        self.owned(created, contract.SERVICE, self.service_uid)
+        self.owned(created, self.service, self.service_uid)
         self.save("service.created.json", created)
 
     def snapshot(self, *, require_ready=True):
         """Read and validate the ready service and its complete controller ancestry."""
-        service = self.get("services.serving.knative.dev", contract.SERVICE)
-        self.owned(service, contract.SERVICE, self.service_uid)
+        service = self.get("services.serving.knative.dev", self.service)
+        self.owned(service, self.service, self.service_uid)
         snapshot = {"service": service}
         for key in ("configurations", "revisions", "deployments", "replicasets", "pods"):
             resource = (key + ".serving.knative.dev"
@@ -290,6 +303,7 @@ class _Run:
         proof = observations.verify(
             snapshot, namespace=self.namespace, service_uid=self.service_uid,
             workers=tuple(self.workers), options=self.options, require_ready=require_ready,
+            procedure=self.procedure,
             references={role: self.images[role][1].immutable_ref
                         for role in ("function", "queue-proxy")})
         self.replica_timeline.append({"controller_monotonic_ns": time.monotonic_ns(),
@@ -475,7 +489,8 @@ class _Run:
         return errors
 
 
-def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
+def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory, *,
+                  procedure=contract.PROCEDURE, signal_references=None):
     """Run the admitted first slice and retain failure evidence before independent cleanup."""
     # The shared runtime adapter supplies these seven independently admitted inputs.
     # pylint: disable=too-many-positional-arguments
@@ -487,12 +502,20 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     try:
         if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
             raise ValueError("Expected a fresh invocation token")
-        planned, guests, images = _scope(experiment, plan, deployment, staged, forwards)
+        contract.service_name(procedure)
+        if (procedure == contract.SIGNAL_PROCEDURE) != (signal_references is not None):
+            raise ValueError("Expected only the selected workload's admitted reference inputs")
+        planned, guests, images = _scope(experiment, plan, deployment, staged, forwards,
+                                         procedure=procedure)
         (directory / "benchmark").mkdir(mode=0o700)
         run = _Run(directory, experiment, plan, deployment, forwards, planned, guests, images)
+        if signal_references is not None:
+            run.save("references.json", signal_references.payload)
         requested = resources.requested_record(run.options)
         requested["unit_policy"]["source"] = (
-            "docs/reproduction_inventory.md: R01 Figure 7 and the selected Knative case")
+            "docs/reproduction_inventory.md: " + (
+                "R06 tomato signal pilot" if procedure == contract.SIGNAL_PROCEDURE else
+                "R01 Figure 7 and the selected Knative case"))
         run.save("resources.requested.json", requested)
         status = "launch_failed"
         run.launch()
@@ -513,16 +536,21 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 if cause is None:
                     if collection_errors:
                         raise ValueError("; ".join(collection_errors))
-                    fixture = protocol.load_fixture(Path(__file__).resolve().parents[3]
-                        / "application/image_classification/src/assets/inputs.json")
+                    if procedure == contract.SIGNAL_PROCEDURE:
+                        extractor, expected = signal_measurements, {"references": signal_references}
+                    else:
+                        extractor = measurements
+                        expected = {"fixture": protocol.load_fixture(
+                            Path(__file__).resolve().parents[3]
+                            / "application/image_classification/src/assets/inputs.json")}
                     measured = {}
                     for publisher in run.publishers:
-                        measured[publisher.guest.vm_id] = measurements.extract(
+                        measured[publisher.guest.vm_id] = extractor.extract(
                             (directory / run.artifacts[publisher.artifact("stdout")]).read_bytes(),
-                            fixture=fixture, run_id=run.token, publisher_id=publisher.guest.name,
+                            **expected, run_id=run.token, publisher_id=publisher.guest.name,
                             count=run.options["count"], frequency_hz=run.options["frequency_hz"],
                             route=run.route, host_header=run.host)
-                    counts, metrics = measurements.combine(measured,
+                    counts, metrics = extractor.combine(measured,
                         endpoint_ids=run.planned.endpoint_ids, count=run.options["count"],
                         controller_elapsed_ns=run.publisher_elapsed_ns)
                     run.save("measurements.json", {"publishers": {str(key): value
@@ -540,9 +568,16 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup_detail = "; ".join(errors) or None
     inputs = {key: value for key, value in experiment.benchmark.config.items()
               if key != "image_pins"}
-    inputs.update(backend="knative", asset_manifest_sha256=protocol.MANIFEST_SHA256)
+    inputs.update(backend="knative")
+    if signal_references is not None:
+        inputs.update(input_set="r06-tomato-v1",
+            reference_sha256=signal_references.fixture.reference_sha256,
+            model_sha256=signal_references.fixture.model_sha256,
+            recipe_sha256=signal_measurements.protocol.RECIPE_SHA256)
+    else:
+        inputs.update(asset_manifest_sha256=protocol.MANIFEST_SHA256)
     expected = run.expected_artifacts if run else _ARTIFACTS
-    evidence = BenchmarkExecution(contract.PROCEDURE, inputs, expected,
+    evidence = BenchmarkExecution(procedure, inputs, expected,
         dict(run.artifacts) if run else {}, tuple(run.observed.values()) if run else (),
         tuple(run.placements.values()) if run else (), counts, metrics, status, detail,
         cleanup, cleanup_detail)
@@ -551,11 +586,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     return evidence
 
 
-def finalize_result(completion):
+def finalize_result(completion, *, procedure=contract.PROCEDURE):
     """Publish the same portable result contract after deployment teardown."""
-    return publish_completion(completion, procedure_id=contract.PROCEDURE,
+    return publish_completion(completion, procedure_id=procedure,
         expected_artifact_roles=_ARTIFACTS, missing_detail="Knative workload evidence is missing",
-        label="Knative image classification")
+        label="Knative " + contract.service_name(procedure))
 
 
 RUNTIME = BenchmarkRuntime(contract.PROCEDURE, preflight, run_benchmark, finalize_result)

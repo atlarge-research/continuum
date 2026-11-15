@@ -87,7 +87,7 @@ class Publisher:
                      "--cpus", str(allocation["cpu_millicores"] / 1000),
                      "--memory", str(allocation["memory_bytes"]), "--read-only",
                      "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m"]
-        for key, value in contract.labels(self.run.token).items():
+        for key, value in contract.labels(self.run.token, self.run.procedure).items():
             arguments.extend(("--label", key + "=" + value))
         arguments.extend((image.immutable_ref, "--route", self.run.route,
             "--host-header", self.run.host, "--run-id", self.run.token,
@@ -111,7 +111,8 @@ class Publisher:
         """Bind Docker ownership, image, networking and configured resources."""
         record, = json.loads(self.docker("inspect", self.container_id))
         if not owned_docker_container_matches(record, self.container_id, self.name,
-                contract.labels(self.run.token), self.run.images["publisher"][1].immutable_ref,
+                contract.labels(self.run.token, self.run.procedure),
+                self.run.images["publisher"][1].immutable_ref,
                 self.image_id):
             raise ValueError("Refusing changed Knative publisher container identity")
         if record["HostConfig"].get("NetworkMode") != "host":
