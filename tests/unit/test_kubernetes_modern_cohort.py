@@ -184,7 +184,7 @@ class ModernContainerdEvidenceTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 runtime_assets.check_modern_cri_version(invalid)
 
-    def test_rendered_v3_configuration_binds_pause_and_only_the_owned_registry(self):
+    def test_rendered_v4_configuration_binds_pause_and_only_the_owned_registry(self):
         """Render the actual templates and reject drift in configured intent."""
         root = Path(__file__).resolve().parents[2]
         templates = root / "roles/resource_manager/modern_containerd/templates"
@@ -194,8 +194,11 @@ class ModernContainerdEvidenceTests(unittest.TestCase):
                      "rm_modern_containerd_pause_image": pause}
         config = Template((templates / "config.toml.j2").read_text()).render(**variables)
         hosts = Template((templates / "hosts.toml.j2").read_text()).render(**variables)
+        self.assertTrue(config.startswith("version = 4\n"))
         runtime_assets.check_modern_containerd_files(config, config, hosts, authority, pause)
         for args in (
+            (config.replace("version = 4", "version = 3"), config, hosts),
+            (config, config.replace("version = 4", "version = 3"), hosts),
             (config.replace(pause, "registry.k8s.io/pause:3.10.2"), config, hosts),
             (config, config.replace("SystemdCgroup = true", "SystemdCgroup = false"), hosts),
             (config, config, hosts.replace(authority, "127.0.0.1:5000")),

@@ -317,7 +317,7 @@ def check_modern_containerd_files(source, dump, hosts, authority, pause):
             images = parsed["plugins"]["io.containerd.cri.v1.images"]
             runtime = parsed["plugins"]["io.containerd.cri.v1.runtime"]["containerd"]
             if not all((
-                parsed["version"] == 3, not parsed.get("disabled_plugins"),
+                parsed["version"] == 4, not parsed.get("disabled_plugins"),
                 images["pinned_images"]["sandbox"] == pause,
                 images["registry"]["config_path"] == "/etc/containerd/continuum-certs.d",
                 runtime["default_runtime_name"] == "runc",
