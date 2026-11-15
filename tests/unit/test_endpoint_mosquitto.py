@@ -35,6 +35,7 @@ class EndpointMosquittoTests(unittest.TestCase):
                  tempfile.TemporaryDirectory(prefix="continuum-mosquitto-test-") as temporary:
                 root = Path(temporary)
                 calls, installed = root / "calls.json", root / "installed"
+                listener, service = root / "continuum.conf", root / "service-state"
                 fake_cache = root / "apt-cache"
                 fake_cache.write_text("#!" + sys.executable + "\n"
                     "import json,sys\nfrom pathlib import Path\n"
@@ -47,12 +48,19 @@ class EndpointMosquittoTests(unittest.TestCase):
                 selected = []
                 for task in tasks:
                     if "ansible.builtin.systemd" in task:
-                        continue
-                    if "ansible.builtin.apt" in task:
+                        operation = task.pop("ansible.builtin.systemd")
+                        task["ansible.builtin.copy"] = {
+                            "dest": str(service), "content": operation["state"], "mode": "0600"}
+                    elif "ansible.builtin.apt" in task:
                         operation = task.pop("ansible.builtin.apt")
                         task["ansible.builtin.copy"] = {
                             "dest": str(installed if "name" in operation else root / "cache"),
                             "content": "inert package operation", "mode": "0600"}
+                    elif "ansible.builtin.copy" in task:
+                        operation = task["ansible.builtin.copy"]
+                        self.assertEqual(operation["dest"], "/etc/mosquitto/conf.d/continuum.conf")
+                        operation.update(dest=str(listener), owner=str(os.geteuid()),
+                                         group=str(os.getegid()))
                     if "ansible.builtin.command" in task:
                         task["ansible.builtin.command"]["argv"][0] = str(fake_cache)
                     selected.append(task)
@@ -75,6 +83,18 @@ class EndpointMosquittoTests(unittest.TestCase):
                                  (result.stdout + result.stderr).decode(errors="replace"))
                 self.assertEqual(json.loads(calls.read_text()), ["show", "mosquitto=" + expected])
                 self.assertEqual(installed.exists(), available)
+                self.assertEqual(listener.exists(), available)
+                self.assertEqual(service.exists(), available)
+                if available:
+                    self.assertEqual([line for line in listener.read_text().splitlines()
+                                      if line and not line.startswith("#")],
+                                     ["listener 1883 0.0.0.0", "allow_anonymous true"])
+                    self.assertEqual(service.read_text(), "restarted")
+                    repeated = subprocess.run(argv, env=env, capture_output=True,
+                                              timeout=60, check=False)
+                    self.assertEqual(repeated.returncode, 0,
+                                     (repeated.stdout + repeated.stderr).decode(errors="replace"))
+                    self.assertEqual(service.read_text(), "started")
 
     def test_retained_pin_comes_from_authenticated_prior_guest_release(self):
         """A Jammy guest never passes by presenting the otherwise valid Focal broker pin."""
