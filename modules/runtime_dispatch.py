@@ -56,7 +56,7 @@ class BenchmarkRuntime:
 
 @dataclass(frozen=True)
 class SoftwareContext:
-    """One owner's exact actions, admitted guests and private local preparation scope."""
+    """One owner's action targets, full assigned read bindings and private preparation scope."""
 
     selection: ModuleSelection
     actions: tuple[OwnedAction, ...]
@@ -70,6 +70,7 @@ class SoftwareContext:
     forwards: RegistryForwards | None
     flannel_source: bytes | None
     evidence_root: Path
+    assigned_guests: tuple[GuestBinding, ...] = ()
 
 
 @dataclass(frozen=True)

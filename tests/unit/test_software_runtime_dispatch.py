@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -17,6 +18,7 @@ from input.configuration.descriptor_discovery import ModuleKind, discover_module
 from modules.runtime_dispatch import (
     PreparedSoftware,
     SoftwareRuntime,
+    RetainedSoftwareEvidence,
     load_software_runtimes,
 )
 from input.configuration.resolved_lock import prepare_lock
@@ -89,10 +91,43 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
             self.fixture.execute()
         self.assertEqual(len({context.evidence_root for context in contexts}), 2)
         for context in contexts:
+            expected = tuple(guest for vm_id in context.selection.assigned_vm_ids
+                             for guest in self.fixture.guests if guest.vm_id == vm_id)
+            self.assertEqual(context.assigned_guests, expected)
             self.assertFalse(context.scratch.exists())
             self.assertEqual(context.evidence_root.stat().st_mode & 0o777, 0o700)
             self.assertEqual(context.evidence_root.parent.stat().st_mode & 0o777, 0o700)
             self.assertEqual((context.evidence_root / "proof.json").read_bytes(), b"{}\n")
+
+    def test_retained_context_preserves_only_its_full_selected_guest_bindings(self):
+        """No fresh forwards or broader deployment set is needed for assigned read proof."""
+        from modules.software import phase_execution
+        contexts = []
+
+        def verify(context, _prior):
+            contexts.append(context)
+
+        runtimes = {owner: replace(runtime, verify_retained=verify)
+                    for owner, runtime in self.bindings().items()}
+        destination = self.fixture.root / "retained"
+        destination.mkdir(mode=0o700)
+        prior = RetainedSoftwareEvidence(
+            None, SimpleNamespace(guests=self.fixture.guests), self.fixture.root,
+            "a" * 64, None, self.fixture.authority,
+        )
+        phase_execution.verify_retained_software(
+            self.experiment, self.plan, self.fixture.guests, self.fixture.runner,
+            ssh_key=self.fixture.key, known_hosts=self.fixture.known_hosts,
+            invocation_dir=destination, prior_evidence=prior, runtimes=runtimes,
+        )
+        self.assertEqual(len(contexts), 2)
+        for context in contexts:
+            expected = tuple(guest for vm_id in context.selection.assigned_vm_ids
+                             for guest in self.fixture.guests if guest.vm_id == vm_id)
+            self.assertEqual(context.assigned_guests, expected)
+            self.assertIsNone(context.forwards)
+        self.fixture.runner.run_command.assert_not_called()
+        self.fixture.runner.run_scoped_playbook.assert_not_called()
 
     def test_existing_evidence_root_rejects_before_module_preparation(self):
         for symlink in (False, True):

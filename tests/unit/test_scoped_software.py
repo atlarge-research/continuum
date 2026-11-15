@@ -685,13 +685,14 @@ class RetainedQueryTests(unittest.TestCase):
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         self.guest = fixture.guests[0]
+        self.worker = fixture.guests[1]
         self.context = SimpleNamespace(
             targets=((fixture.experiment.infrastructure.resources[0], self.guest),),
             known_hosts=fixture.known_hosts, ssh_key=fixture.key, evidence_root=fixture.root,
         )
         self.popen = subprocess.Popen
 
-    def query(self, program, *, timeout=2):
+    def query(self, program, *, timeout=2, guest=None):
         captured = []
 
         def local_child(argv, **kwargs):
@@ -700,10 +701,12 @@ class RetainedQueryTests(unittest.TestCase):
             return self.popen([sys.executable, "-I", "-B", "-c", program], **kwargs)
 
         with patch("modules.software.phase_execution.subprocess.Popen", side_effect=local_child):
-            result = retained_query(self.context, self.guest, ("fixed-read", "a b"), timeout=timeout)
+            result = retained_query(self.context, guest or self.guest,
+                                    ("fixed-read", "a b"), timeout=timeout)
         self.assertEqual(captured[0][0], "/usr/bin/ssh")
         self.assertEqual(captured[0][-1], "fixed-read 'a b'")
         self.assertIn("StrictHostKeyChecking=yes", captured[0])
+        self.assertTrue(captured[0][-2].endswith("@" + (guest or self.guest).ip))
         return result
 
     def receipt(self):
@@ -717,6 +720,24 @@ class RetainedQueryTests(unittest.TestCase):
         self.assertEqual(self.query("print('bounded result')"), ["bounded result"])
         self.assertFalse(self.receipt()["partial"])
         self.assertEqual(self.receipt()["returncode"], 0)
+
+    def test_assigned_worker_read_does_not_expand_controller_action_targets(self):
+        """An add-on can authenticate its worker evidence through actual core bindings."""
+        original = self.context.targets
+        self.context.assigned_guests = (self.guest, self.worker)
+        self.assertEqual(self.query("print('worker evidence')", guest=self.worker),
+                         ["worker evidence"])
+        self.assertEqual(self.context.targets, original)
+
+    def test_assigned_read_scope_rejects_changed_binding_and_foreign_vm(self):
+        """A matching ID alone cannot authorize another address or undeclared guest."""
+        self.context.assigned_guests = (self.guest, self.worker)
+        for guest in (replace(self.worker, ip="192.0.2.99"), replace(self.worker, vm_id=99)):
+            with self.subTest(guest=guest), \
+                    patch("modules.software.phase_execution.subprocess.Popen") as popen:
+                with self.assertRaisesRegex(ValueError, "assignment"):
+                    retained_query(self.context, guest, ("fixed-read",))
+                popen.assert_not_called()
 
     def test_nonzero_and_stderr_are_preserved_before_rejection(self):
         with self.assertRaisesRegex(ValueError, "query failed"):

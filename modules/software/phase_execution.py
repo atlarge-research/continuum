@@ -35,7 +35,10 @@ from modules.runtime_dispatch import (
 
 def retained_query(context, guest, arguments, *, timeout=30):
     """Capture one module-owned query with finite raw streams and exact SSH scope."""
-    if not any(guest == binding for _resource, binding in context.targets):
+    assigned = getattr(context, "assigned_guests", ()) or tuple(
+        binding for _resource, binding in context.targets
+    )
+    if guest not in assigned:
         raise ValueError("retained query is outside the exact software assignment")
     if not 0 < timeout <= 120 or not arguments or any(
         not isinstance(arg, str) or "\0" in arg for arg in arguments
@@ -144,6 +147,7 @@ def verify_retained_software(experiment, plan, guests, runner, *, ssh_key, known
                 selection, groups[owner], tuple((resources[i], bindings[i]) for i in ids),
                 runner, Path(ssh_key), Path(known_hosts), module_scratch, phase.images,
                 (), None, flannel_source, evidence,
+                tuple(bindings[vm_id] for vm_id in selection.assigned_vm_ids),
             )
             if runtimes[owner].verify_retained(context, prior_evidence) is not None:
                 raise ValueError(f"{selection.id}: retained verification must return None")
@@ -320,6 +324,7 @@ def execute_software(
                 module, actions, tuple((resources[vm_id], bindings[vm_id]) for vm_id in vm_ids),
                 runner, Path(ssh_key), Path(known_hosts), module_scratch, phase.images,
                 tuple(staged_images), forwards, flannel_source, module_evidence,
+                tuple(bindings[vm_id] for vm_id in module.assigned_vm_ids),
             )
             prepared[owner] = runtime.prepare(context)
         # Every module's read-only preparation and every inventory admission precedes playbooks.
