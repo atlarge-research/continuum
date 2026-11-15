@@ -2023,15 +2023,18 @@ class PilotExecutionTests(unittest.TestCase):
                         assigned_vm_ids=original.benchmark.assigned_vm_ids + (5,),
                     )
                 else:
-                    modified = resources[:-1]
-                    modules = kube, replace(endpoint, assigned_vm_ids=endpoint.assigned_vm_ids[:-1])
+                    extra = tuple(replace(resources[-1], vm_id=vm_id, index_in_cluster=vm_id - 2)
+                                  for vm_id in range(5, 12))
+                    modified = (*resources, *extra)
+                    modules = kube, replace(endpoint, assigned_vm_ids=(
+                        *endpoint.assigned_vm_ids, *(vm.vm_id for vm in extra)))
                     benchmark = original.benchmark
                 self.experiment = replace(
                     original,
                     infrastructure=replace(original.infrastructure, resources=modified),
                     software=modules, benchmark=benchmark,
                 )
-                with self.assertRaisesRegex(ValueError, "one controller.*one worker.*two endpoints"):
+                with self.assertRaisesRegex(ValueError, "one controller.*one worker.*eight endpoints"):
                     self.invoke()
                 self.assertEqual(self.events, [])
                 self.assertEqual(list(self.evidence.iterdir()), [])
