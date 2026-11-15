@@ -34,6 +34,7 @@
 - name: Download Ubuntu source image
   ansible.builtin.get_url:
     url: "{{ qemu_os_image_source_url }}"
+    checksum: "{{ 'sha256:' ~ qemu_os_image_source_sha256 if qemu_os_image_source_sha256 else omit }}"
     dest: "{{ base_path }}/.continuum/images/{{ qemu_os_image_download_name }}"
     mode: "0644"
 

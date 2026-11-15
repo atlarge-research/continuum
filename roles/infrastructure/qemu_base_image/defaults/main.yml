@@ -5,3 +5,5 @@ image_name: ""
 base_path: ""
 # VM username suffix used in cloud-init file names.
 username: ""
+# The adapter supplies the release-qualified backing filename for newer guests.
+qemu_base_source_name: "ubuntu2004.qcow2"

@@ -45,13 +45,13 @@
 
 - name: Check Ubuntu qcow2 source image exists
   ansible.builtin.stat:
-    path: "{{ base_path }}/.continuum/images/ubuntu2004.qcow2"
+    path: "{{ base_path }}/.continuum/images/{{ qemu_base_source_name }}"
   register: qemu_base_source_stat
 
 - name: Fail when Ubuntu source image is missing
   ansible.builtin.fail:
     msg: >-
-      Required source image is missing: {{ base_path }}/.continuum/images/ubuntu2004.qcow2.
+      Required source image is missing: {{ base_path }}/.continuum/images/{{ qemu_base_source_name }}.
       Run the qemu_os_image role first.
   when: not qemu_base_source_stat.stat.exists
 
@@ -61,7 +61,7 @@
     - name: Create base qcow2 image
       ansible.builtin.command: >
         qemu-img create -f qcow2 -F qcow2
-        -b {{ base_path }}/.continuum/images/ubuntu2004.qcow2
+        -b {{ base_path }}/.continuum/images/{{ qemu_base_source_name }}
         {{ base_path }}/.continuum/images/{{ image_name }}.qcow2
       args:
         creates: "{{ base_path }}/.continuum/images/{{ image_name }}.qcow2"

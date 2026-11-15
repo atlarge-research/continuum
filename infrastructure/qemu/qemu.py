@@ -32,6 +32,7 @@ from infrastructure import network, orchestration_schema
 from input.configuration import config_access
 from input.configuration.runtime_receipt import canonical_json
 from modules.infrastructure.qemu.placement import Placement
+from modules.infrastructure.qemu.guest_images import guest_image
 from resource_manager import plans as rm_plans
 
 from . import generate, host_cache_helper
@@ -970,7 +971,7 @@ def validate_base_recipe_variables(variables):
         "groups", "group_names", "hostvars", "playbook_dir", "role_path", "role_name", "omit",
     }
     from modules.infrastructure.qemu.python_bootstrap import cache_identity
-    identity = cache_identity()
+    identity = cache_identity(variables.get("continuum_guest_python_guest_release", "20.04"))
     if any(key in reserved or key.startswith("ansible_") or (
         key.startswith("continuum_guest_python_") and key not in identity
     ) for key in variables):
@@ -1021,6 +1022,9 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         "timezone": _controller_timezone() if timezone is None else timezone,
         "mahimahi_enabled": _mahimahi_enabled(config),
     }
+    image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
+    if image.release != "20.04":
+        recipe_inputs["guest_image"] = image.identity()
     if variables is not None:
         recipe_inputs["canonical_variables"] = variables
     if config.get("ssh_pinned_host_keys"):
@@ -1805,6 +1809,10 @@ def os_image(config, machines, runner=None):
         runner (AnsibleRunner, optional): Shared runner instance for playbook execution.
     """
     logging.info("Check if a new OS image needs to be created")
+    image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
+    if image.release != "20.04":
+        _pinned_os_image(config, machines, image, runner)
+        return
     need_image = False
     for machine in machines:
         image_path = os.path.join(
@@ -1842,6 +1850,47 @@ def os_image(config, machines, runner=None):
         )
     else:
         logging.info("OS image is already there")
+
+
+def _pinned_os_image(config, machines, image, runner):
+    """Prepare or verify one finite source without adopting incomplete converted bytes."""
+    path = os.path.join(config["infrastructure"]["base_path"], ".continuum/images",
+                        image.qcow2_name)
+    marker = path + ".source.json"
+    pending = []
+    for machine in machines:
+        result = _host_cache_operation(machine, config, "source-check", [path, marker], (
+            {"protocol", "status"}, {"protocol", "status", "metadata_b64", "sha256"},
+        ))
+        if result["status"] == "absent":
+            pending.append(machine)
+            continue
+        expected = {"kind": "ContinuumQemuOsImage", "schema_version": 1, "status": "ready",
+                    "source": image.identity(), "qcow2_sha256": result["sha256"]}
+        if (result["status"] != "ok" or base64.b64decode(result["metadata_b64"], validate=True)
+            != canonical_json(expected) + b"\n"):
+            raise ValueError("QEMU OS image source cache identity differs; preserve its evidence")
+    if not pending:
+        return
+    # Existing entries must not be downloaded, relabeled or altered by this call.
+    if len(pending) != len(machines):
+        raise ValueError("QEMU pinned OS source preparation requires consistent fresh owner slots")
+    if runner is None:
+        runner = ansible.AnsibleRunner(config, machines)
+    runner.run_playbook("playbooks/infrastructure/qemu_prepare_os.yml", inventory="machine",
+                        extra_vars=image.role_variables(), env=_machine_playbook_env())
+    for machine in pending:
+        actual = _host_cache_operation(machine, config, "fingerprint", [path], (
+            {"protocol", "status", "sha256"},
+        ))
+        if actual["status"] != "ok" or not re.fullmatch(r"[0-9a-f]{64}", actual["sha256"]):
+            raise ValueError("QEMU OS image fingerprint is invalid")
+        payload = {"kind": "ContinuumQemuOsImage", "schema_version": 1, "status": "ready",
+                   "source": image.identity(), "qcow2_sha256": actual["sha256"]}
+        encoded = base64.b64encode(canonical_json(payload) + b"\n").decode("ascii")
+        _host_cache_operation(machine, config, "publish", [marker, encoded], (
+            {"protocol", "status"},
+        ))
 
 
 def validate_canonical_base_install(config, machines, base_installer):
@@ -2063,7 +2112,10 @@ def base_image(config, machines, runner=None, *, base_installer=None):
         extra_vars={
             "continuum_base_images_by_host": orchestration_schema.base_images_by_host(
                 machines, rebuild_names
-            )
+            ),
+            **({"qemu_base_source_name": guest_image(
+                config["infrastructure"].get("guest_release", "20.04")).qcow2_name}
+               if config["infrastructure"].get("guest_release", "20.04") != "20.04" else {}),
         },
         env=_machine_playbook_env(),
     )

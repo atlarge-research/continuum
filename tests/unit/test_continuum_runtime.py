@@ -5051,6 +5051,34 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
         self.assertFalse(observe.call_args_list[0].kwargs["identity_only"])
         self.assertTrue(all(call.kwargs["identity_only"] for call in observe.call_args_list[1:]))
 
+    def test_jammy_selects_exact_origin_and_cannot_reuse_a_focal_tls_proof(self):
+        import hashlib
+        from modules.infrastructure.qemu.guest_images import guest_image
+
+        source = guest_image("22.04").source_url
+        self.config["infrastructure"] = {"guest_release": "22.04"}
+        observation = copy.deepcopy(self.observation)
+        observation["origin"].update(source=source, final=source)
+        native = "native stdout"
+        with (
+            mock.patch.object(infrastructure_ansible, "_physical_core_identity", return_value="core"),
+            mock.patch.object(infrastructure_ansible, "_physical_observe",
+                              return_value=observation) as observe,
+            mock.patch.object(infrastructure_ansible, "_physical_native",
+                              return_value=(hashlib.sha256(native.encode()).hexdigest(), native)),
+        ):
+            infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+            self.assertTrue(all(call.args[3] == source for call in observe.call_args_list))
+            old = infrastructure_ansible.PhysicalPythonProof(
+                (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
+                "core", json.dumps(self.observation), hashlib.sha256(native.encode()).hexdigest(),
+                native,
+            )
+            with self.assertRaisesRegex(ValueError, "changed or expired"):
+                infrastructure_ansible.admit_physical_python(
+                    self.config, (self.machine,), proofs={"local": old},
+                )
+
     def test_expired_changed_and_incomplete_proofs_reject(self):
         import hashlib
 

@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import pathlib
@@ -14,6 +15,23 @@ from infrastructure.qemu import qemu as qemu_module
 
 
 class QemuHostCacheHelperTests(unittest.TestCase):
+    def test_source_cache_fingerprint_refuses_symlinks_and_incomplete_slots(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = pathlib.Path(tempdir)
+            image, metadata = root / "image", root / "source.json"
+            self.assertEqual(host_cache_helper.source_check(image, metadata), {"status": "absent"})
+            image.write_bytes(b"converted bytes")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                host_cache_helper.source_check(image, metadata)
+            metadata.write_bytes(b"source receipt")
+            metadata.chmod(0o600)
+            observed = host_cache_helper.source_check(image, metadata)
+            self.assertEqual(observed["sha256"], hashlib.sha256(b"converted bytes").hexdigest())
+            image.unlink()
+            image.symlink_to(metadata)
+            with self.assertRaises(OSError):
+                host_cache_helper.source_check(image, metadata)
+
     def test_controller_loads_exact_helper_source_and_shared_protocol(self):
         helper_source = pathlib.Path(host_cache_helper.__file__).read_text(encoding="utf-8")
 

@@ -7,10 +7,14 @@ from input.configuration import provider_schema_validation, validation_utils
 from input.configuration.descriptor_discovery import ModuleDescriptor, ModuleKind
 from input.configuration.runtime_option_contract import CORE_PROVIDER_CONFIG_KEYS
 from resource_manager.owned_plan import ModuleInvocation
+from modules.infrastructure.qemu.guest_images import guest_image
 
 
 def _resolve_options(options, path, key):
-    validation_utils.fail_unknown_keys(path, key, options, CORE_PROVIDER_CONFIG_KEYS)
+    validation_utils.fail_unknown_keys(path, key, options,
+                                       CORE_PROVIDER_CONFIG_KEYS | {"guest_release"})
+    if "guest_release" in options:
+        guest_image(options["guest_release"])
     provider = {"name": "qemu", "config": options}
     provider_schema_validation.validate_provider(provider, path, key.removesuffix(".config"))
     try:

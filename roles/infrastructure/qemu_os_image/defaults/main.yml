@@ -3,6 +3,8 @@
 base_path: ""
 # Ubuntu release image URL used for the QEMU base image.
 qemu_os_image_source_url: "https://cloud-images.ubuntu.com/releases/focal/release/ubuntu-20.04-server-cloudimg-amd64.img"
+# Explicit finite guest cohorts supply their content pin through the QEMU adapter.
+qemu_os_image_source_sha256: ""
 # Name of the intermediate downloaded image.
 qemu_os_image_download_name: "ubuntu2004.img"
 # Name of the converted qcow2 image used by base image generation.

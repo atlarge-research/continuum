@@ -27,6 +27,7 @@ from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.pinned_image_registry import _capture
 from infrastructure.registry_forwarding import _ssh
 from input.configuration.validation_utils import is_int
+from modules.infrastructure.qemu.guest_images import guest_image
 
 _ARTIFACT_SHA256 = "b1bf05407a008b767d52014b4a17b4da2cba1c7339e2e086ca57c525de470976"
 _MANIFEST_SHA256 = "b47a8a4cc95eab881a7c3008813f24f160679a732673d5ec804a1593e215868e"
@@ -57,8 +58,10 @@ class PythonTarget:
     name: str
     ip: str
     login: str
+    guest_release: str = "20.04"
 
     def __post_init__(self):
+        guest_image(self.guest_release)
         if (
             not isinstance(self.name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,62}", self.name)
             or self.login != guest_login_name(self.name)
@@ -98,14 +101,19 @@ class PythonInstallation:
     libpython_kind: str
 
 
-def cache_identity():
+def cache_identity(guest_release="20.04"):
     """Return fixed bootstrap inputs for canonical base recipe metadata."""
-    return MappingProxyType({
+    image = guest_image(guest_release)
+    identity = {
         "continuum_guest_python_artifact_sha256": _ARTIFACT_SHA256,
         "continuum_guest_python_manifest_sha256": _MANIFEST_SHA256,
         "continuum_guest_python_wrapper_sha256": hashlib.sha256(_ANSIBLE_WRAPPER).hexdigest(),
         "continuum_guest_python_wrapper_mode": 0o700,
-    })
+    }
+    if image.release != "20.04":
+        identity.update(continuum_guest_python_guest_release=image.release,
+                        continuum_guest_python_system_version="3.10")
+    return MappingProxyType(identity)
 
 
 def validate_installation(proof, target: PythonTarget):
@@ -382,6 +390,8 @@ def read_private(path, limit):
 
 def identity(request, connection):
     target = request["target"]
+    guest_release = target.get("guest_release", "20.04")
+    system_python = {"20.04": (3, 8), "22.04": (3, 10)}.get(guest_release)
     account = pwd.getpwuid(os.geteuid())
     local = connection.split()
     release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
@@ -392,9 +402,10 @@ def identity(request, connection):
             or len(local) != 4 or local[2:] != [target["ip"], "22"]
             or str(ipaddress.IPv4Address(local[0])) != local[0]
             or release.get("ID", "").strip('"') != "ubuntu"
-            or release.get("VERSION_ID", "").strip('"') != "20.04"
-            or platform.machine() != "x86_64" or sys.version_info[:2] != (3, 8)):
-        raise ValueError("unexpected authenticated Focal guest target")
+            or release.get("VERSION_ID", "").strip('"') != guest_release
+            or platform.machine() != "x86_64" or sys.version_info[:2] != system_python):
+        cohort = "Focal" if guest_release == "20.04" else "Jammy"
+        raise ValueError("unexpected authenticated " + cohort + " guest target")
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     if str(UUID(boot)) != boot:
         raise ValueError("invalid guest boot identity")
@@ -468,12 +479,15 @@ def runtime(prefix, program):
     return json.loads(result.stdout)
 
 def marker(request, uid, prefix):
-    return {"kind": "ContinuumGuestPython", "schema_version": 1,
+    result = {"kind": "ContinuumGuestPython", "schema_version": 1,
             "target": request["target"], "uid": uid, "prefix": str(prefix),
             "artifact_sha256": request["artifact_sha256"],
             "manifest_sha256": request["manifest_sha256"],
             "ansible_interpreter": str(prefix / "ansible-python"),
             "wrapper_sha256": request["wrapper_sha256"], "wrapper_mode": 0o700}
+    if request["target"].get("guest_release", "20.04") == "22.04":
+        result["system_python"] = [3, 10]
+    return result
 
 def verify(request, connection, prefix, boot, uid, ready=True):
     directory(prefix, private=True)
@@ -490,12 +504,16 @@ def verify(request, connection, prefix, boot, uid, ready=True):
     rehash(prefix, members, request, ready)
     if identity(request, connection)[:2] != (boot, uid):
         raise ValueError("guest target or boot changed during Python verification")
-    return {"boot_id": boot, "guest_uid": uid, "prefix": str(prefix),
+    result = {"boot_id": boot, "guest_uid": uid, "prefix": str(prefix),
             "interpreter": str(prefix / "python/bin/python3.12"),
             "ansible_interpreter": str(prefix / "ansible-python"),
             "wrapper_sha256": request["wrapper_sha256"], "wrapper_mode": 0o700,
             "artifact_sha256": request["artifact_sha256"],
             "manifest_sha256": request["manifest_sha256"], "runtime": observation}
+    if "guest_release" in request["target"]:
+        result["guest_release"] = request["target"]["guest_release"]
+        result["system_python"] = [3, 10]
+    return result
 
 def extract(raw, members, payload):
     os.mkdir(str(payload), 0o700)
@@ -619,6 +637,8 @@ def _remote(bundle, target, ssh, mode, *, nonce=None, boot_id=None):
         "wrapper": _ANSIBLE_WRAPPER.decode("ascii"),
         "wrapper_sha256": hashlib.sha256(_ANSIBLE_WRAPPER).hexdigest(),
     }
+    if target.guest_release != "20.04":
+        request["target"]["guest_release"] = target.guest_release
     if nonce is not None:
         request.update(nonce=nonce, boot_id=boot_id)
     command = shlex.join([
@@ -651,10 +671,13 @@ def _installation(bundle, target, result):
         raise ValueError("invalid guest Python installation response")
     row = result["ready"]
     prefix, _incoming = _locator(bundle, target)
+    release_fields = {"guest_release", "system_python"} if target.guest_release != "20.04" else set()
     if (
         set(row) != {"boot_id", "guest_uid", "prefix", "interpreter", "artifact_sha256",
                      "manifest_sha256", "runtime", "ansible_interpreter", "wrapper_sha256",
-                     "wrapper_mode"}
+                     "wrapper_mode"} | release_fields
+        or (release_fields and row["guest_release"] != target.guest_release)
+        or (release_fields and row["system_python"] != [3, 10])
         or type(row["guest_uid"]) is not int or row["guest_uid"] <= 0
         or row["prefix"] != prefix or row["interpreter"] != prefix + "/python/bin/python3.12"
         or row["artifact_sha256"] != bundle.artifact_sha256

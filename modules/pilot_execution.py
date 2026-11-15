@@ -346,10 +346,12 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
         raise ValueError("software module must return a typed QEMU base recipe")
     for recipe in recipes.values():
         validate_base_recipe_variables(recipe.variables)
-    identity = python_bootstrap.cache_identity()
+    identity = python_bootstrap.cache_identity(
+        experiment.provider.config.get("guest_release", "20.04"))
     if any(
         set(recipe.variables).intersection(identity)
-        or any(key.startswith("ansible_") for key in recipe.variables)
+        or any(key.startswith(("ansible_", "continuum_guest_python_"))
+               for key in recipe.variables)
         for recipe in recipes.values()
     ):
         raise ValueError("software module supplied reserved guest Python recipe identity")
@@ -394,6 +396,7 @@ def _workload_python(bundle, deployment, directory, progress, *, verify_only=Fal
         binding.vm_id: _python_installation(
             bundle, python_bootstrap.PythonTarget(
                 binding.name, binding.ip, guest_login_name(binding.name),
+                deployment.guest_release,
             ), directory, progress, ssh_key=deployment.ssh_key,
             known_hosts=deployment.known_hosts, binding=binding, verify_only=verify_only,
         ) for binding in deployment.bindings
@@ -430,12 +433,16 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             and recipe.playbooks == ('playbooks/infrastructure/common_base_install.yml',)
             and all(type(recipe.variables.get(key)) is type(value)
                     and recipe.variables[key] == value
-                    for key, value in python_bootstrap.cache_identity().items())
+                    for key, value in python_bootstrap.cache_identity(
+                        launch.config.get("infrastructure", {}).get("guest_release", "20.04")).items())
         )
         if ((group is None and not generic) or not recipe.playbooks
             or recipe.playbooks[-1] != "playbooks/infrastructure/common_base_install.yml"):
             raise ValueError("base installer requires its admitted tier and common recipe")
-        target = python_bootstrap.PythonTarget(name, ip, guest_login_name(name))
+        target = python_bootstrap.PythonTarget(
+            name, ip, guest_login_name(name),
+            launch.config.get("infrastructure", {}).get("guest_release", "20.04"),
+        )
         # QEMU checks this exact held base slot immediately before this callback.
         proof = _python_installation(
             bundle, target, invocation_dir, progress,

@@ -109,6 +109,53 @@ class PythonBootstrapTests(unittest.TestCase):
             with self.subTest(args=args), self.assertRaises(ValueError):
                 bootstrap.PythonTarget(*args)
 
+    def test_jammy_proof_and_marker_cannot_adopt_an_unbound_focal_installation(self):
+        bundle = self.prepare()
+        target = replace(self.target, guest_release="22.04")
+        focal = self.ready(bundle)
+        with self.assertRaises(ValueError):
+            bootstrap._installation(bundle, target, focal)
+        jammy = self.ready(bundle)
+        jammy["ready"].update(guest_release="22.04", system_python=[3, 10])
+        proof = bootstrap._installation(bundle, target, jammy)
+        self.assertEqual(bootstrap.validate_installation(proof, target), proof.ansible_interpreter)
+        with self.assertRaises(ValueError):
+            bootstrap.validate_installation(proof, self.target)
+        jammy["ready"]["system_python"] = [3, 8]
+        with self.assertRaises(ValueError):
+            bootstrap._installation(bundle, target, jammy)
+        self.assertEqual(bootstrap.cache_identity("22.04")[
+            "continuum_guest_python_system_version"], "3.10")
+
+    def test_initial_guest_identity_checks_the_selected_os_and_system_python_pair(self):
+        namespace = {"__name__": "identity_fixture"}
+        exec(bootstrap._GUEST_PROGRAM, namespace)  # pylint: disable=exec-used
+        for selected, actual, version, accepted in (
+            ("20.04", "20.04", (3, 8), True), ("22.04", "22.04", (3, 10), True),
+            ("20.04", "22.04", (3, 10), False), ("22.04", "20.04", (3, 8), False),
+            ("22.04", "22.04", (3, 8), False),
+        ):
+            target = {"name": self.target.name, "login": self.target.login, "ip": self.target.ip}
+            if selected != "20.04":
+                target["guest_release"] = selected
+            namespace["sys"] = SimpleNamespace(version_info=version)
+            with (
+                self.subTest(selected=selected, actual=actual, version=version),
+                patch.object(namespace["pwd"], "getpwuid", return_value=SimpleNamespace(
+                    pw_name=self.target.login, pw_dir="/home/" + self.target.login)),
+                patch.object(namespace["socket"], "gethostname", return_value="cloud1operator"),
+                patch.object(namespace["platform"], "machine", return_value="x86_64"),
+                patch.object(Path, "read_text", side_effect=[
+                    f"ID=ubuntu\nVERSION_ID={actual}\n", str(UUID(int=1))]),
+            ):
+                request = {"target": target}
+                if accepted:
+                    self.assertEqual(namespace["identity"](
+                        request, "192.168.100.1 3210 192.168.100.3 22")[0], str(UUID(int=1)))
+                else:
+                    with self.assertRaises(ValueError):
+                        namespace["identity"](request, "192.168.100.1 3210 192.168.100.3 22")
+
     def ready(self, bundle, boot=None):
         prefix, _incoming = bootstrap._locator(bundle, self.target)
         members = json.loads(bundle.manifest_bytes)

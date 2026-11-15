@@ -288,7 +288,8 @@ def execute_software(
         vm_id: validate_installation(
             python_installations[vm_id],
             PythonTarget(bindings[vm_id].name, bindings[vm_id].ip,
-                         guest_login_name(bindings[vm_id].name)),
+                         guest_login_name(bindings[vm_id].name),
+                         experiment.provider.config.get("guest_release", "20.04")),
         ) for vm_id in sorted(selected)
     }
     runtimes = load_software_runtimes(

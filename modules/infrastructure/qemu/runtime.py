@@ -31,6 +31,7 @@ from modules.infrastructure.qemu.deployment_state import (
 from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
+from modules.infrastructure.qemu.guest_images import guest_image
 
 
 _COMMON_BASE = "playbooks/infrastructure/common_base_install.yml"
@@ -62,6 +63,7 @@ class Deployment:
     ssh_key: Path
     known_hosts: Path
     network_validation_path: Path | None = None
+    guest_release: str = "20.04"
 
 
 def _validate_local_scope(experiment):
@@ -112,7 +114,7 @@ def _select_recipes(experiment, base_recipes):
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
     for module in experiment.software:
         recipe = requests[module.id]
-        identity = cache_identity()
+        identity = cache_identity(experiment.provider.config.get("guest_release", "20.04"))
         if not isinstance(recipe, qemu.BaseRecipe):
             raise ValueError(f"QEMU pilot requires a typed base recipe for {module.id!r}")
         supplied = set(recipe.variables).intersection(identity)
@@ -121,6 +123,8 @@ def _select_recipes(experiment, base_recipes):
                 type(recipe.variables[key]) is not type(value) or recipe.variables[key] != value
                 for key, value in identity.items()
             )
+            or any(key.startswith("continuum_guest_python_") and key not in identity
+                   for key in recipe.variables)
         ):
             raise ValueError("QEMU base recipe requires the exact core guest Python identity")
         if module.descriptor.software_role == "addon" and not recipe.playbooks:
@@ -176,7 +180,7 @@ def _bind_recipe(config, name, recipe):
     if registry and not re.fullmatch(r"[A-Za-z0-9_.:-]+", registry):
         raise ValueError("QEMU pilot base recipe registry must be a host and optional port")
     variables.update(recipe.variables)
-    variables.update(cache_identity())
+    variables.update(cache_identity(config["infrastructure"].get("guest_release", "20.04")))
     variables["registry_ip"] = variables["continuum_registry_ip"] = registry
     bound = qemu.BaseRecipe(recipe.playbooks, variables)
     return bound
@@ -210,19 +214,20 @@ def validate_request(experiment, *, base_recipes=None, repo_root=None):
         qemu.validate_base_recipe_sources(config, recipe)
     # Uncontributed slots still run core common setup, with the managed interpreter.
     if {vm.tier for vm in experiment.infrastructure.resources} - set(recipes):
-        qemu.validate_base_recipe_sources(config, _common_recipe())
+        qemu.validate_base_recipe_sources(config, _common_recipe(
+            experiment.provider.config.get("guest_release", "20.04")))
     return recipes
 
 
-def _common_recipe():
-    return qemu.BaseRecipe((_COMMON_BASE,), cache_identity())
+def _common_recipe(guest_release="20.04"):
+    return qemu.BaseRecipe((_COMMON_BASE,), cache_identity(guest_release))
 
 
 def plan(experiment, capacities, *, repo_root, username, base_recipes=None) -> LaunchPlan:
     """Plan the local pilot without reading or changing workspace or guest state."""
     recipes_by_tier = validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     launch = _plan_guests(experiment, capacities, repo_root, username)
-    common = _common_recipe()
+    common = _common_recipe(experiment.provider.config.get("guest_release", "20.04"))
     slots = {}
     for name in launch.owner.base_names:
         tier = orchestration_schema.tier_from_base_name(name)
@@ -279,6 +284,8 @@ def _plan_guests(experiment, capacities, repo_root, username):
             "wireless_network_preset": experiment.infrastructure.network.wireless_preset,
         },
     }
+    if "guest_release" in options:
+        config["infrastructure"]["guest_release"] = guest_image(options["guest_release"]).release
     rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=False)
     if not rows:
         raise ValueError("QEMU pilot requires at least one guest")
@@ -497,6 +504,7 @@ def _deployment(launch, domains):
     return Deployment(
         (workspace,), allocations, tuple(bindings), domains, Path(config["ssh_key"]),
         Path(config["ssh_known_hosts_file"]),
+        guest_release=config["infrastructure"].get("guest_release", "20.04"),
     )
 
 

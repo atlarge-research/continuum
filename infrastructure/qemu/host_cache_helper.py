@@ -1,6 +1,7 @@
 """Standalone host-side operations for QEMU base-image cache integrity."""
 
 import base64
+import hashlib
 import json
 import os
 import stat
@@ -112,6 +113,47 @@ def check(image_path, metadata_path):
     }
 
 
+def fingerprint(path):
+    """Hash an exact regular nonsymlink OS image without loading it into memory."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid():
+            raise ValueError("OS image must be an owned regular file")
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        after = os.fstat(stream.fileno())
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_size, after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise ValueError("OS image changed during fingerprinting")
+    return {"status": "ok", "sha256": digest.hexdigest()}
+
+
+def source_check(image_path, metadata_path):
+    """Distinguish a fresh source slot from incomplete or independently changed bytes."""
+    if not os.path.lexists(image_path) and not os.path.lexists(metadata_path):
+        resize_marker = os.path.join(os.path.dirname(image_path),
+                                     "." + os.path.basename(image_path) + "_resized")
+        download = os.path.splitext(image_path)[0] + ".img"
+        if os.path.lexists(resize_marker) or os.path.lexists(download):
+            raise ValueError("incomplete OS image source preparation; preserve its artifacts")
+        return {"status": "absent"}
+    if not os.path.lexists(image_path) or not os.path.lexists(metadata_path):
+        raise ValueError("incomplete OS image source cache; preserve it for diagnosis")
+    descriptor = os.open(metadata_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(descriptor, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_size > 65536 or info.st_mode & 0o022):
+            raise ValueError("unsafe OS image source receipt")
+        raw = stream.read(65537)
+    if len(raw) > 65536:
+        raise ValueError("OS image source receipt exceeds its bound")
+    return {**fingerprint(image_path), "metadata_b64": base64.b64encode(raw).decode("ascii")}
+
+
 def remove_paths(paths):
     """Durably remove exact paths in caller-provided order."""
     for path in paths:
@@ -156,6 +198,10 @@ def main(argv):
     operation = argv[1] if len(argv) > 1 else ""
     if operation == "check" and len(argv) == 4:
         _emit(check(argv[2], argv[3]))
+    elif operation == "source-check" and len(argv) == 4:
+        _emit(source_check(argv[2], argv[3]))
+    elif operation == "fingerprint" and len(argv) == 3:
+        _emit(fingerprint(argv[2]))
     elif operation == "cleanup" and len(argv) == 5:
         remove_paths(argv[2:])
         _emit({"status": "ok"})

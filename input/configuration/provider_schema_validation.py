@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .runtime_option_contract import PROVIDER_IP_CONFIG_KEYS
 from . import validation_utils
+from modules.infrastructure.qemu.guest_images import guest_image
 
 _fail = validation_utils.fail
 _fail_unknown_keys = validation_utils.fail_unknown_keys
@@ -27,6 +28,11 @@ def validate_provider(provider: dict, path: Path, prefix: str):
     provider_cfg = provider.get("config", {})
     if not isinstance(provider_cfg, dict):
         _fail(path, "%s.config" % (prefix), "must be a mapping")
+
+    if "guest_release" in provider_cfg:
+        if name != "qemu":
+            _fail(path, f"{prefix}.config.guest_release", "is only supported by QEMU")
+        guest_image(provider_cfg["guest_release"])
 
     if "base_path" not in provider_cfg:
         provider_cfg["base_path"] = os.getenv("HOME", "~")

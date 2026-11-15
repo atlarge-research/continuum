@@ -21,6 +21,7 @@ from uuid import UUID
 
 from infrastructure import orchestration_schema
 from input.configuration import config_access
+from modules.infrastructure.qemu.guest_images import guest_image
 
 
 _PHYSICAL_ORIGIN = (
@@ -409,6 +410,9 @@ def admit_physical_python(config, machines, *, proofs=None):
     origin = yaml.safe_load(defaults.read_text())["qemu_os_image_source_url"]
     if origin != _PHYSICAL_ORIGIN:
         raise ValueError("physical TLS proof requires the approved configured image origin")
+    selected = guest_image(config.get("infrastructure", {}).get("guest_release", "20.04"))
+    if selected.release != "20.04":
+        origin = selected.source_url
     core = _physical_core_identity()
     admitted = {}
     if proofs is not None and set(proofs) != {machine.name for machine in machines}:
@@ -432,6 +436,7 @@ def admit_physical_python(config, machines, *, proofs=None):
                 expiry = min(previous["time"] + 300,
                              *(item["not_after"] for item in previous["TLS"]))
                 if (old.target != target or old.interpreter != interpreter or old.core != core
+                    or previous["origin"]["source"] != origin
                     or observed["identity"] != previous["identity"]
                     or not previous["time"] <= now <= expiry
                     or not previous["monotonic"] <= observed["monotonic"] <= previous["monotonic"] + 300):
