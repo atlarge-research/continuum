@@ -64,6 +64,31 @@ class ResolvedLockTests(unittest.TestCase):
         document["payload_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
         self.lock_path.write_text(json.dumps(document), encoding="utf-8")
 
+    def test_explicit_qemu_placement_survives_lock_replay_and_binds_resume_identity(self):
+        """Changing an admitted owner cannot silently resume a different deployment."""
+        config = self.environment['provider']['config']
+        config['external_physical_machines'] = ['matthijs@node3']
+        ids = [str(vm.vm_id) for vm in self.resolve().infrastructure.resources]
+        config['placement'] = dict.fromkeys(ids, 'local')
+        first = write_lock(self.lock_path, self.resolve())
+        replay, _ = load_lock(self.lock_path)
+        self.assertEqual(dict(replay.provider.config['placement']), config['placement'])
+        config['placement'][ids[-1]] = 'matthijs@node3'
+        second = prepare_lock(self.resolve())
+        self.assertNotEqual(first.resume_fingerprint, second.resume_fingerprint)
+
+    def test_explicit_qemu_placement_rejects_invalid_config_or_incomplete_plan(self):
+        """Descriptor validation and planning reject malformed or partial ownership."""
+        config = self.environment['provider']['config']
+        for mapping in ({'01': 'local'}, {'0': 'local'}, {1: 'local'}, {'1': 'unknown'},
+                        {'1': True}, [], {}):
+            config['placement'] = mapping
+            with self.subTest(mapping=mapping), self.assertRaises(ValueError):
+                prepare_lock(self.resolve())
+        config['placement'] = {'1': 'local'}
+        with self.assertRaisesRegex(ValueError, 'placement.*every VM'):
+            prepare_lock(self.resolve())
+
     def test_replay_preserves_defaults_scope_plan_and_source_receipts_offline(self):
         original = self.resolve()
         expected_sources = [

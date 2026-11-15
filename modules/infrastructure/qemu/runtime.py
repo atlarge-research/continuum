@@ -286,7 +286,11 @@ def _plan_guests(experiment, capacities, repo_root, username):
     }
     if "guest_release" in options:
         config["infrastructure"]["guest_release"] = guest_image(options["guest_release"]).release
-    rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=False)
+    placement = options.get('placement')
+    owner_by_vm = (None if placement is None else
+                   {int(key): owner for key, owner in placement.items()})
+    rows = place_resources(experiment.infrastructure.resources, capacities, cpu_pin=False,
+                           owner_by_vm=owner_by_vm)
     if not rows:
         raise ValueError("QEMU pilot requires at least one guest")
     owner = Machine("local", True)

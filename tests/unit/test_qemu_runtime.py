@@ -63,6 +63,32 @@ def _experiment(base_path):
 
 
 class QemuRuntimeTests(unittest.TestCase):
+    def test_explicit_local_placement_reaches_runtime_and_partial_mapping_fails(self):
+        """Local planning consumes exact ownership without enabling remote execution."""
+        experiment = _experiment(Path('/private/explicit-placement'))
+        options = dict(experiment.provider.config)
+        options['placement'] = {'1': 'local', '2': 'local'}
+        experiment = replace(experiment, provider=replace(experiment.provider,
+                                                          config=freeze(options)))
+        launch = runtime.plan(experiment, (HostCapacity('local', (0, 1, 2, 3)),),
+                              repo_root=Path(__file__).resolve().parents[2], username='alice')
+        self.assertEqual([guest.placement.owner_id for guest in launch.guests], ['local', 'local'])
+        options['placement'] = {'1': 'local'}
+        experiment = replace(experiment, provider=replace(experiment.provider,
+                                                          config=freeze(options)))
+        with self.assertRaisesRegex(ValueError, 'placement.*every VM'):
+            runtime.plan(experiment, (HostCapacity('local', (0, 1, 2, 3)),),
+                         repo_root=Path(__file__).resolve().parents[2], username='alice')
+        options['external_physical_machines'] = ['matthijs@node3']
+        options['placement'] = {'1': 'local', '2': 'matthijs@node3'}
+        experiment = replace(experiment, provider=replace(experiment.provider,
+                                                          config=freeze(options)))
+        with patch.object(runtime, 'admit_hosts') as admit, self.assertRaisesRegex(
+            ValueError, 'local unpinned'
+        ):
+            runtime.prepare(experiment, repo_root=Path(__file__).resolve().parents[2])
+        admit.assert_not_called()
+
     def test_public_endpoint_pairs_reach_plan_and_prepare_without_an_override(self):
         experiment = _experiment(Path('/private/paired-link-allocation'))
         first, second = experiment.infrastructure.resources

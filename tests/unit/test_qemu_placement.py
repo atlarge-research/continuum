@@ -22,6 +22,36 @@ _SECOND = HostCapacity("second", (24, 8, 2, 16))
 class QemuPlacementTests(unittest.TestCase):
     """Placement keeps resource identity and owner-local CPU accounting."""
 
+    def test_explicit_owner_map_overrides_balance_without_changing_vm_identity(self):
+        """The operator selects owners; source/tier ordering remains deterministic."""
+        resources = (_resource(2, 'endpoint', 'endpoint', _SMALL),
+                     _resource(1, 'cloud', 'cloud', _LARGE, controller=True))
+        rows = place_resources(resources, (_FIRST, _SECOND), cpu_pin=False,
+                               owner_by_vm={1: 'second', 2: 'first'})
+        self.assertEqual([(row.resource.vm_id, row.owner_id, row.cpu_pins) for row in rows],
+                         [(1, 'second', ()), (2, 'first', ())])
+        self.assertEqual(rows[0].resource, resources[1])
+
+    def test_explicit_pins_use_only_selected_owner_and_fail_on_its_exhaustion(self):
+        """An unselected owner's free cores cannot replace the requested placement."""
+        resources = (_resource(1, 'cloud', 'cloud', _LARGE, controller=True),
+                     _resource(2, 'endpoint', 'endpoint', _SMALL))
+        rows = place_resources(resources, (_FIRST, _SECOND), cpu_pin=True,
+                               owner_by_vm={1: 'second', 2: 'second'})
+        self.assertEqual([row.cpu_pins for row in rows], [(2, 8), (16,)])
+        with self.assertRaisesRegex(ValueError, 'VM 1.*first.*CPU'):
+            place_resources(resources, (HostCapacity('first', (1,)), _SECOND), cpu_pin=True,
+                            owner_by_vm={1: 'first', 2: 'second'})
+
+    def test_explicit_owner_map_requires_exact_valid_vm_and_owner_sets(self):
+        """Missing/extra/boolean IDs and unknown owners fail before returning placements."""
+        resources = (_resource(1, 'cloud', 'cloud', _SMALL),)
+        for mapping in ({}, {2: 'first'}, {1: 'first', 2: 'first'}, {True: 'first'},
+                        {'1': 'first'}, {1: 'unknown'}, {1: []}, []):
+            with self.subTest(mapping=mapping), self.assertRaises(ValueError):
+                place_resources(resources, (_FIRST, _SECOND), cpu_pin=False,
+                                owner_by_vm=mapping)
+
     def test_place_preserves_vm_specs_and_orders_resources_by_tier_role_and_id(self):
         """A later controller ID takes precedence over other cloud IDs."""
         controller = _resource(7, "control", "cloud", _LARGE, controller=True)

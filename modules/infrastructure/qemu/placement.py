@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -117,16 +117,43 @@ def _place_unpinned(
     return tuple(rows)
 
 
+def _place_explicit(resources, hosts, owner_by_vm, cpu_pin):
+    if (not isinstance(owner_by_vm, Mapping)
+        or any(type(vm_id) is not int for vm_id in owner_by_vm)
+        or set(owner_by_vm) != {vm.vm_id for vm in resources}):
+        raise ValueError('Explicit placement must cover every VM exactly')
+    available = {host.owner_id: sorted(host.cpu_ids) for host in hosts}
+    if any(not isinstance(owner, str) or owner not in available
+           for owner in owner_by_vm.values()):
+        raise ValueError('Explicit placement requires admitted owners')
+    rows = []
+    for resource in resources:
+        owner = owner_by_vm[resource.vm_id]
+        pins = ()
+        if cpu_pin:
+            if len(available[owner]) < resource.spec.cores:
+                raise ValueError(f'VM {resource.vm_id} on {owner} requires '
+                                 f'{resource.spec.cores} available CPU IDs')
+            pins = tuple(available[owner][:resource.spec.cores])
+            del available[owner][:resource.spec.cores]
+        rows.append(Placement(resource, owner, pins))
+    return tuple(rows)
+
+
 def place_resources(
-    resources: Sequence[Resource], hosts: Sequence[HostCapacity], *, cpu_pin: bool
+    resources: Sequence[Resource], hosts: Sequence[HostCapacity], *, cpu_pin: bool,
+    owner_by_vm: Mapping[int, str] | None = None,
 ) -> tuple[Placement, ...]:
     """Place guests by tier, explicit cloud controller first, then by stable VM ID.
 
     Host order breaks unpinned utilization ties and governs forward-only pinned placement.
     Pinned placements use the lowest available CPU IDs on the selected host.
+    An explicit complete owner map replaces host selection, preserving resource order.
     """
     _validate_hosts(hosts)
     ordered = _ordered_resources(resources)
+    if owner_by_vm is not None:
+        return _place_explicit(ordered, hosts, owner_by_vm, cpu_pin)
     if cpu_pin:
         return _place_pinned(ordered, hosts)
     return _place_unpinned(ordered, hosts)

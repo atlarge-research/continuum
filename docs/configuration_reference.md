@@ -187,9 +187,12 @@ Top-level keys:
 | `base_path` | string | no | `$HOME` |
 | `cpu_pin` | boolean | no | `false` |
 | `external_physical_machines` | list of strings | no | `[]` |
+| `placement` | mapping, QEMU only | no | Absent: existing automatic placement |
 | `ip` | mapping | no | `{prefix: "192.168", middle: 100, middle_base: 90}` |
 | `netperf` | boolean | no | `false` |
 | `delete_on_exit` | boolean | no | `false` |
+
+QEMU's optional `placement` maps canonical positive VM-ID strings to exact configured owners, for example `{"1": "local", "2": "matthijs@node3"}` when the external machine list contains `matthijs@node3`. A supplied map must cover every VM exactly; unknown owners, missing or extra IDs and noncanonical keys are errors. The map selects the host, preserves VM identity and participates in lock replay and resume compatibility. Explicit pinned placement consumes only the selected owner's admitted CPU IDs; unpinned placement does not imply exclusive CPU capacity. The canonical runtime currently continues to reject remote provisioning pending the complete per-owner lifecycle; this option alone does not enable it. A local-only explicit map is supported by current planning.
 
 ### `provider.config.ip`
 
