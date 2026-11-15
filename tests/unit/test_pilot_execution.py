@@ -2016,11 +2016,15 @@ class PilotExecutionTests(unittest.TestCase):
             with self.subTest(extra_worker=extra_worker):
                 if extra_worker:
                     worker = next(vm for vm in resources if vm.tags.get("role") == "worker")
-                    modified = resources + (replace(worker, vm_id=5, index_in_cluster=2),)
-                    modules = replace(kube, assigned_vm_ids=kube.assigned_vm_ids + (5,)), endpoint
+                    extra = tuple(replace(worker, vm_id=vm_id, index_in_cluster=vm_id - 2)
+                                  for vm_id in range(5, 15))
+                    modified = (*resources, *extra)
+                    modules = replace(kube, assigned_vm_ids=(
+                        *kube.assigned_vm_ids, *(vm.vm_id for vm in extra))), endpoint
                     benchmark = replace(
                         original.benchmark,
-                        assigned_vm_ids=original.benchmark.assigned_vm_ids + (5,),
+                        assigned_vm_ids=(*original.benchmark.assigned_vm_ids,
+                                         *(vm.vm_id for vm in extra)),
                     )
                 else:
                     extra = tuple(replace(resources[-1], vm_id=vm_id, index_in_cluster=vm_id - 2)
@@ -2034,7 +2038,7 @@ class PilotExecutionTests(unittest.TestCase):
                     infrastructure=replace(original.infrastructure, resources=modified),
                     software=modules, benchmark=benchmark,
                 )
-                with self.assertRaisesRegex(ValueError, "one controller.*one worker.*eight endpoints"):
+                with self.assertRaisesRegex(ValueError, "one controller.*eight endpoints"):
                     self.invoke()
                 self.assertEqual(self.events, [])
                 self.assertEqual(list(self.evidence.iterdir()), [])

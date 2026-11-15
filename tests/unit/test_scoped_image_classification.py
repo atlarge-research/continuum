@@ -578,6 +578,25 @@ class ResourceLifecycleTests(unittest.TestCase):
         self.assertEqual(receipt["binding"]["image"], REF)
         self.assertEqual(receipt["observed"]["memory_limit_bytes"], 536870912)
 
+    def test_grouped_publisher_destination_requires_exact_native_environment(self):
+        """A matching owned image cannot silently send to a different worker."""
+        self.run.artifact_prefix = 'worker.3'
+        (self.root / 'benchmark/worker.3').mkdir()
+        self.record['Config']['Labels'] = self.run.publisher_labels(self.publisher)
+        expected = self.run.publisher_environment(self.publisher)
+        self.record['Config']['Env'] = [f'{key}={value}' for key, value in expected.items()]
+        with mock.patch.object(self.run, 'docker', return_value=json.dumps([self.record]).encode()):
+            self.run.inspect_publisher(self.publisher, policy=True)
+        self.record['Config']['Env'].append('MQTT_REMOTE_IP=192.0.2.99')
+        with mock.patch.object(self.run, 'docker', return_value=json.dumps([self.record]).encode()):
+            with self.assertRaisesRegex(ValueError, 'exact worker group'):
+                self.run.inspect_publisher(self.publisher, policy=True)
+            # Policy failure does not revoke exact owned-container cleanup authority.
+            self.run.inspect_publisher(self.publisher)
+        role = 'publisher.3.environment.failed.inspect.json'
+        self.assertEqual(json.loads((self.root / self.run.artifacts[role]).read_bytes()),
+                         [self.record])
+
     def test_foreign_container_never_receives_resource_observation(self):
         self.record["Id"] = "d" * 64
         with mock.patch.object(self.run, "docker", return_value=json.dumps([self.record]).encode()):

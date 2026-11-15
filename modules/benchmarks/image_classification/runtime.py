@@ -55,7 +55,7 @@ class _Scope:
     kernel_cohort: bool = False
 
 
-def _planned_scope(experiment, plan):
+def _planned_groups(experiment, plan):
     benchmark = experiment.benchmark
     if (
         benchmark is None or benchmark.descriptor.name != "image_classification"
@@ -78,10 +78,15 @@ def _planned_scope(experiment, plan):
     workers = {vm.vm_id for vm in resources.values()
                if vm.tier == "cloud" and vm.tags.get("role") == "worker"}
     endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
-    if (len(experiment.infrastructure.resources) != 2 + len(endpoints)
-        or len(controllers) != 1 or len(workers) != 1 or not 1 <= len(endpoints) <= 8):
+    if len(workers) == 1 and not 1 <= len(endpoints) <= 8:
         raise ValueError("First classification slice requires one controller, one worker "
                          "and one through eight endpoints")
+    if (len(experiment.infrastructure.resources) != 1 + len(workers) + len(endpoints)
+        or len(controllers) != 1 or not 1 <= len(workers) <= 10
+        or not 1 <= len(endpoints) <= 40 or len(endpoints) % len(workers)
+        or not 1 <= len(endpoints) // len(workers) <= 8):
+        raise ValueError('First classification slice requires one controller, one through ten '
+                         'workers and equal groups of one through eight endpoints (at most forty)')
     assignments = {module.descriptor.name: set(module.assigned_vm_ids)
                    for module in experiment.software}
     if (len(experiment.software) != 2
@@ -98,14 +103,12 @@ def _planned_scope(experiment, plan):
     declarations = {image.role: image for image in phase.images}
     if len(phase.images) != 2 or set(declarations) != {"publisher", "subscriber"}:
         raise ValueError("Expected exactly the pinned subscriber and publisher roles")
-    worker_id, = declarations["subscriber"].target_vm_ids
+    worker_ids = declarations["subscriber"].target_vm_ids
     endpoint_ids = declarations["publisher"].target_vm_ids
     if (
-        endpoint_ids != tuple(sorted(endpoints)) or controller_id == worker_id
-        or worker_id not in kubernetes.assigned_vm_ids
-        or resources[worker_id].tags.get("role") != "worker"
-        or worker_id not in benchmark.assigned_vm_ids
-        or not set(benchmark.assigned_vm_ids) <= {controller_id, worker_id}
+        endpoint_ids != tuple(sorted(endpoints)) or worker_ids != tuple(sorted(workers))
+        or not workers <= set(benchmark.assigned_vm_ids)
+        or not set(benchmark.assigned_vm_ids) <= controllers | workers
         or any(resources[vm_id].tier != "endpoint" for vm_id in endpoint_ids)
         or set(entry.action.vm_ids) != set(benchmark.assigned_vm_ids) | set(endpoint_ids)
     ):
@@ -136,7 +139,18 @@ def _planned_scope(experiment, plan):
     resource_policy.allocations(options)
     if options["applications_per_worker"] != 1:
         raise ValueError("First classification slice requires one subscriber on the worker")
-    return owner, controller_id, worker_id, endpoint_ids, declarations, options
+    per_worker = len(endpoint_ids) // len(worker_ids)
+    groups = tuple((vm_id, endpoint_ids[index * per_worker:(index + 1) * per_worker])
+                   for index, vm_id in enumerate(worker_ids))
+    return owner, controller_id, groups, declarations, options
+
+
+def _planned_scope(experiment, plan):
+    owner, controller, groups, declarations, options = _planned_groups(experiment, plan)
+    if len(groups) != 1:
+        raise ValueError('Expected one exact Kubernetes worker in the single-worker procedure')
+    worker, endpoints = groups[0]
+    return owner, controller, worker, endpoints, declarations, options
 
 
 def preflight(prepared):
@@ -146,7 +160,7 @@ def preflight(prepared):
         from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
         paired_runtime.planned_scope(prepared.experiment, prepared.plan)
         return None
-    _planned_scope(prepared.experiment, prepared.plan)
+    _planned_groups(prepared.experiment, prepared.plan)
     return None
 
 
@@ -170,6 +184,12 @@ def _endpoint_intent(experiment):
     assigned = set(experiment.benchmark.assigned_vm_ids) if experiment.benchmark else set()
     return any(vm.vm_id in assigned and vm.tier == "endpoint"
                for vm in experiment.infrastructure.resources)
+
+
+def _distributed_intent(experiment):
+    return experiment is not None and sum(
+        vm.tier == 'cloud' and vm.tags.get('role') == 'worker'
+        for vm in experiment.infrastructure.resources) > 1
 
 
 def _bound_images(experiment, plan, deployment, staged, forwards, owner, declarations):
@@ -433,17 +453,23 @@ class _Run:
     cri_id: str | None = None
     cri_log_path: str | None = None
     kernel_samples: dict = field(default_factory=dict)
+    artifact_prefix: str = ''
 
     @property
     def job_name(self):
-        return f"classification-{self.token}"
+        suffix = f'-{self.scope.worker.vm_id}' if self.artifact_prefix else ''
+        return f"classification-{self.token}{suffix}"
 
     @property
     def labels(self):
-        return {"continuum.io/run": self.token, "continuum.io/benchmark": "image-classification"}
+        labels = {"continuum.io/run": self.token, "continuum.io/benchmark": "image-classification"}
+        if self.artifact_prefix:
+            labels['continuum.io/worker-vm-id'] = str(self.scope.worker.vm_id)
+        return labels
 
     def save(self, role, data):
-        path = f"benchmark/{role}"
+        parent = f'benchmark/{self.artifact_prefix}' if self.artifact_prefix else 'benchmark'
+        path = f'{parent}/{role}'
         with (self.directory / path).open("xb") as stream:
             stream.write(data)
         self.artifacts[role] = path
@@ -453,6 +479,19 @@ class _Run:
         expected = self.scope.options["duration"] * self.scope.options["frequency"]
         counts = {"subscriber": expected * len(self.scope.endpoints),
                   **{f"publisher.{guest.vm_id}": expected for guest in self.scope.endpoints}}
+        samples, metadata, optional = extract_measurements(
+            self.measurement_components(), counts, configured_demand={
+                "frequency_hz_per_publisher": self.scope.options["frequency"],
+                "duration_seconds": self.scope.options["duration"],
+                "publisher_count": len(self.scope.endpoints),
+                "kind": "configured_nominal_demand_not_observed_offer_rate",
+            })
+        self.save("samples.csv", samples)
+        self.save("measurement.json", canonical_json(metadata) + b"\n")
+        return optional
+
+    def measurement_components(self):
+        """Expose only admitted native streams for single or grouped extraction."""
         components = []
         targets = [("subscriber", self.scope.worker, self.cri_id, "subscriber.cri", "cri")]
         targets.extend(("publisher", publisher.guest, publisher.container_id,
@@ -468,15 +507,7 @@ class _Run:
                 "artifact": self.artifacts[artifact], "format": native_format,
                 "raw": (self.directory / self.artifacts[artifact]).read_bytes(),
             })
-        samples, metadata, optional = extract_measurements(components, counts, configured_demand={
-            "frequency_hz_per_publisher": self.scope.options["frequency"],
-            "duration_seconds": self.scope.options["duration"],
-            "publisher_count": len(self.scope.endpoints),
-            "kind": "configured_nominal_demand_not_observed_offer_rate",
-        })
-        self.save("samples.csv", samples)
-        self.save("measurement.json", canonical_json(metadata) + b"\n")
-        return optional
+        return components
 
     def command(self, guest, arguments, *, payload=None, timeout=_COMMAND, logs=None):
         key = str(self.deployment.ssh_key)
@@ -500,7 +531,8 @@ class _Run:
         return output
 
     def diagnostic(self, guest, arguments, status, error):
-        path = "benchmark/commands.jsonl"
+        parent = f'benchmark/{self.artifact_prefix}' if self.artifact_prefix else 'benchmark'
+        path = f'{parent}/commands.jsonl'
         with (self.directory / path).open("ab") as stream:
             stream.write(canonical_json({
                 "vm_id": guest.vm_id, "command": list(arguments[:3]),
@@ -837,6 +869,18 @@ class _Run:
             raise ValueError("Refusing publisher whose exact image and ownership differ")
         publisher.verified = True
         if policy:
+            if self.artifact_prefix:
+                expected = self.publisher_environment(publisher)
+                observed = {key: [] for key in expected}
+                for item in result['Config'].get('Env', []):
+                    key, separator, value = item.partition('=')
+                    if separator and key in observed:
+                        observed[key].append(value)
+                if observed != {key: [str(value)] for key, value in expected.items()}:
+                    role = f'publisher.{publisher.guest.vm_id}.environment.failed.inspect.json'
+                    if role not in self.artifacts:
+                        self.save(role, raw)
+                    raise ValueError('Publisher environment differs from its exact worker group')
             self.resource_observation(
                 f"publisher.{publisher.guest.vm_id}", publisher.guest, publisher.container_id,
                 result, resource_policy.docker_policy,
@@ -847,6 +891,12 @@ class _Run:
                                    publisher.container_id,
                                    canonical_json(result))
         return result
+
+    def publisher_environment(self, publisher):
+        """The group mapping controls the exact destination and finite workload operands."""
+        return {'MQTT_LOCAL_IP': publisher.guest.ip, 'MQTT_REMOTE_IP': self.scope.worker.ip,
+                'MQTT_LOGS': 'True', 'FREQUENCY': self.scope.options['frequency'],
+                'DURATION': self.scope.options['duration']}
 
     def create_publishers(self):
         _, image = self.scope.images["publisher"]
@@ -864,10 +914,7 @@ class _Run:
                 raise ValueError("Publisher local image differs from the immutable staged image")
             publisher.image_id = result["Id"]
             self.save(f"publisher.{publisher.guest.vm_id}.image.json", raw)
-            env = {
-                "MQTT_LOCAL_IP": publisher.guest.ip, "MQTT_REMOTE_IP": self.scope.worker.ip,
-                "MQTT_LOGS": "True", "FREQUENCY": options["frequency"], "DURATION": options["duration"],
-            }
+            env = self.publisher_environment(publisher)
             flags = [f"--env={key}={value}" for key, value in env.items()]
             labels = [f"--label={key}={value}"
                       for key, value in self.publisher_labels(publisher).items()]
@@ -887,12 +934,18 @@ class _Run:
             self.inspect_publisher(publisher, policy=True)
 
     def execute(self):
+        self.start_publishers()
+        self.wait_complete(time.monotonic() + self.scope.options['duration'] + 180)
+
+    def start_publishers(self):
+        """Start without waiting so all admitted worker groups can overlap."""
         for publisher in self.publishers:
             self.inspect_publisher(publisher, policy=True)
             self.docker(publisher, "container", "start", publisher.container_id)
             result = self.inspect_publisher(publisher, policy=True)
             self.observe("publisher", publisher.guest, result["Image"])
-        deadline = time.monotonic() + self.scope.options["duration"] + 180
+    def wait_complete(self, deadline):
+        """Wait under the caller's shared finite workload deadline."""
         while time.monotonic() < deadline:
             self.forwards.assert_live()
             job = self.get_job()
@@ -1040,6 +1093,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     if _endpoint_intent(experiment):
         from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
         return paired_runtime.run_benchmark(
+            experiment, plan, deployment, runner, staged, forwards, directory,
+        )
+    if _distributed_intent(experiment):
+        from modules.benchmarks.image_classification import distributed_runtime  # pylint: disable=import-outside-toplevel
+        return distributed_runtime.run_benchmark(
             experiment, plan, deployment, runner, staged, forwards, directory,
         )
     del runner  # The pilot runner decodes output; this procedure captures the raw streams.

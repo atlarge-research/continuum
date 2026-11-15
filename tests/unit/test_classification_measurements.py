@@ -40,6 +40,26 @@ def worker(values=(900, 100), queue=()):
 
 
 class ClassificationMeasurementTests(unittest.TestCase):
+    def test_multiple_subscribers_keep_distinct_native_series_and_queue_coverage(self):
+        """Equal values on different workers remain independent components."""
+        components = [component('subscriber', worker(queue=(100, 200)), vm_id=vm_id, cri=True)
+                      for vm_id in (2, 3)]
+        components[1]['container_id'] = 'd' * 64
+        components[1]['artifact'] = 'benchmark/worker.3/subscriber.cri'
+        data, metadata, metrics = extract(components, {'subscriber.2': 2, 'subscriber.3': 2})
+        self.assertEqual(set(metadata['components']), {'subscriber.2', 'subscriber.3'})
+        self.assertTrue(metadata['direct_queue_complete'])
+        self.assertEqual(metrics, {'subscriber.2.queue_wait_avg_ms': .0001,
+                                   'subscriber.3.queue_wait_avg_ms': .0001})
+        rows = list(csv.DictReader(io.StringIO(data.decode())))
+        self.assertEqual({row['component'] for row in rows}, {'subscriber.2', 'subscriber.3'})
+        _data, missing, partial = extract(components[:1], {'subscriber.2': 2, 'subscriber.3': 2})
+        self.assertFalse(missing['direct_queue_complete'])
+        self.assertFalse(missing['marginal_records_complete'])
+        self.assertNotIn('subscriber.3.queue_wait_avg_ms', partial)
+        with self.assertRaises(ValueError):
+            extract(components, {'subscriber': 4})
+
     def capture(self, raw, expected=2):
         data, metadata, metrics = extract((component("subscriber", raw, cri=True),),
                                           {"subscriber": expected})

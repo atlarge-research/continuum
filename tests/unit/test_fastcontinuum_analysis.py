@@ -34,7 +34,7 @@ def load_project(name):
     return module
 
 
-def fixture(directory, *, run_id="pilot-01"):
+def fixture(directory, *, run_id="pilot-01", subscriber_first=False):
     """Use the real bundle writer and native extractor, with fake log bytes only."""
     directory.mkdir(mode=0o700)
     run = _result()
@@ -60,7 +60,10 @@ def fixture(directory, *, run_id="pilot-01"):
     }
     components = []
     artifacts = {}
-    for image in run["observed_images"]:
+    images = run['observed_images']
+    if subscriber_first:
+        images = sorted(images, key=lambda image: image['role'] != 'subscriber')
+    for image in images:
         role = image["role"]
         path = role + ".stdout"
         (directory / path).write_bytes(raw[role])
@@ -73,7 +76,8 @@ def fixture(directory, *, run_id="pilot-01"):
             "frequency_hz_per_publisher": 5, "duration_seconds": 2,
             "publisher_count": 1, "kind": "configured_nominal_demand_not_observed_offer_rate"})
     (directory / "samples.csv").write_bytes(samples)
-    (directory / "measurement.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (directory / "measurement.json").write_text(json.dumps(metadata, sort_keys=subscriber_first),
+                                               encoding="utf-8")
     artifacts.update({"samples.csv": "samples.csv", "measurement.json": "measurement.json"})
     result_bundle.write_result_bundle(directory, result=run,
                                       expected_artifact_roles=tuple(artifacts),
@@ -273,6 +277,17 @@ def prefix_run(run, prefix):
 
 class FastcontinuumAnalysisTests(unittest.TestCase):
     """Check catalog, mathematical definitions, native integrity and refusal gates."""
+
+    def test_native_csv_block_order_survives_canonical_metadata_sorting(self):
+        """Legacy runtime emits subscriber first while canonical JSON sorts publishers first."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / 'bundle'
+            fixture(root, subscriber_first=True)
+            stored = json.loads((root / 'measurement.json').read_bytes())
+            self.assertEqual(list(stored['components']), ['publisher.3', 'subscriber'])
+            _result, _metadata, rows = self.analysis.read_measurements(root)
+            self.assertEqual(rows[0]['component'], 'subscriber')
+            self.assertEqual(len(rows), 60)
 
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")

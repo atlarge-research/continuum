@@ -177,9 +177,18 @@ def extract(components, expected_counts, *, configured_demand=None):
     image observations. This parser cannot authenticate a user-supplied log.
     """
     bindings, rows, series, optional = {}, [], {}, {}
+    if any(not isinstance(name, str) for name in expected_counts):
+        raise ValueError('Unknown measurement component identity')
+    if ('subscriber' in expected_counts and any(name.startswith('subscriber.')
+                                               for name in expected_counts)):
+        raise ValueError('Cannot mix legacy and per-worker subscriber identities')
+    if any(name != 'subscriber' and not re.fullmatch(r'(subscriber|publisher)\.[1-9][0-9]*', name)
+           for name in expected_counts):
+        raise ValueError('Unknown measurement component identity')
     for component in components:
         role, vm_id = component["role"], component["vm_id"]
-        name = "subscriber" if role == "subscriber" else f"publisher.{vm_id}"
+        name = ('subscriber' if role == 'subscriber' and 'subscriber' in expected_counts
+                else f'{role}.{vm_id}')
         image = component["image"]
         if (role not in _LABELS or name not in expected_counts or name in bindings
             or type(vm_id) is not int or image["role"] != role or image["vm_id"] != vm_id
@@ -207,7 +216,7 @@ def extract(components, expected_counts, *, configured_demand=None):
     for name, expected in expected_counts.items():
         if type(expected) is not int or expected < 1:
             raise ValueError("Measurement expectations must be positive configured counts")
-        role = "subscriber" if name == "subscriber" else "publisher"
+        role = name.partition('.')[0]
         for metric, _unit, _clock in _LABELS[role].values():
             selected = [row for row in rows if row["component"] == name and row["metric"] == metric]
             series[f"{name}.{metric}"] = _series(selected, expected, metric)
@@ -228,23 +237,26 @@ def extract(components, expected_counts, *, configured_demand=None):
                         "unavailable_reason": "incomplete_event_records",
                         "exact_publish_or_ack_rate": "not_observed",
                     }
-    queue = series.get("subscriber.queue_wait", {"complete": False})
-    if queue["complete"]:
-        values = [row["raw_value"] for row in rows if row["metric"] == "queue_wait"
-                  and row["retained_by_historical_trim"]]
-        try:
-            average = statistics.mean(values) / 1e6
-            if not math.isfinite(average):
-                raise OverflowError("nonfinite queue mean")
-            optional["subscriber.queue_wait_avg_ms"] = average
-        except OverflowError:
-            queue.update({"complete": False, "unavailable_reason": "numeric_overflow"})
+    queues = {name: series[name + '.queue_wait'] for name in expected_counts
+              if name.partition('.')[0] == 'subscriber'}
+    for name, queue in queues.items():
+        if queue['complete']:
+            values = [row['raw_value'] for row in rows if row['component'] == name
+                      and row['metric'] == 'queue_wait' and row['retained_by_historical_trim']]
+            try:
+                average = statistics.mean(values) / 1e6
+                if not math.isfinite(average):
+                    raise OverflowError('nonfinite queue mean')
+                optional[name + '.queue_wait_avg_ms'] = average
+            except OverflowError:
+                queue.update(complete=False, unavailable_reason='numeric_overflow')
     metadata = {
         "schema_version": 1, "procedure": "image_classification", "components": bindings,
         "expected_component_counts": dict(expected_counts),
         "unavailable_components": {name: "authenticated_native_observation_missing"
                                    for name in expected_counts if name not in bindings},
-        "series": series, "direct_queue_complete": queue["complete"],
+        "series": series, "direct_queue_complete": bool(queues) and all(
+            queue['complete'] for queue in queues.values()),
         "marginal_records_complete": all(item["complete"] for item in series.values()),
         "study_data_complete": False,
         "study_unavailable_reasons": ["producer_source_model_data_not_observed",
@@ -280,7 +292,7 @@ def extract(components, expected_counts, *, configured_demand=None):
             "No CPU-usage, exact achieved offer rate, historical paper binary provenance or residual-as-direct-queue claim",
         ],
     }
-    if not queue["complete"]:
+    if not metadata['direct_queue_complete']:
         metadata["study_unavailable_reasons"].append("direct_queue_incomplete")
     if not metadata["marginal_records_complete"]:
         metadata["study_unavailable_reasons"].append("marginal_records_incomplete")

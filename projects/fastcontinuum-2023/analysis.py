@@ -139,12 +139,21 @@ def read_measurements(directory):
         components[-1].update(raw=(directory / path).read_bytes(), format=binding["native_format"])
     if set(images) != {(c["role"], c["vm_id"]) for c in components}:
         raise ValueError("Native components do not cover observed images")
+    stored_samples = artifact('samples.csv')
+    stored_rows = list(csv.DictReader(io.StringIO(stored_samples.decode('utf-8'))))
+    order = dict.fromkeys(row['component'] for row in stored_rows)
+    indexed = dict(zip(metadata['components'], components))
+    if set(order) - indexed.keys():
+        raise ValueError('CSV component is outside the native bindings')
+    # JSON object sorting cannot recover CSV block order; preserve the recorded order,
+    # then verify every row against the exact native streams again.
+    components = [indexed.pop(name) for name in order] + list(indexed.values())
     samples, regenerated, _ = extract(
         components, metadata["expected_component_counts"],
         configured_demand=metadata["configured_demand"])
-    if regenerated != metadata or samples != artifact("samples.csv"):
+    if regenerated != metadata or samples != stored_samples:
         raise ValueError("Parsed measurements differ from exact native re-extraction")
-    return result, metadata, list(csv.DictReader(io.StringIO(samples.decode("utf-8"))))
+    return result, metadata, stored_rows
 
 
 def _read_http_publisher(participant, *, result, fixture, images, placements, host, artifact):
@@ -595,7 +604,28 @@ def _run(root, selection, protocol, metrics, case):
         or result["resolved_inputs"].get("duration") != duration):
         raise ValueError("Source case topology/frequency/duration differs")
     count = frequency * duration
-    exact_counts = {"subscriber": count * len(publishers),
+    worker_counts = {'subscriber': count * len(publishers)}
+    if len(workers) > 1:
+        if len(publishers) % len(workers):
+            raise ValueError('Publisher count does not form equal worker groups')
+        per_worker = len(publishers) // len(workers)
+        worker_ids = sorted(image['vm_id'] for image in workers)
+        publisher_ids = sorted(image['vm_id'] for image in publishers)
+        groups = read_json((directory / result['artifacts']['groups.json']['path']).read_bytes())
+        exact_groups = [{'worker_vm_id': vm_id,
+                         'publisher_vm_ids': publisher_ids[index * per_worker:(index + 1) * per_worker]}
+                        for index, vm_id in enumerate(worker_ids)]
+        if (type(groups['schema_version']) is not int or groups['schema_version'] != 1
+            or json.dumps(groups['groups'], sort_keys=True) !=
+                json.dumps(exact_groups, sort_keys=True)
+            or groups['start_policy'] !=
+                'all brokers ready, then sequential publisher starts before any wait'):
+            raise ValueError('Native worker group mapping differs from the selected topology')
+        worker_counts = {f'subscriber.{vm_id}': count * per_worker for vm_id in worker_ids}
+        if any(result['counts'].get(name + '.processed') != expected_count
+               for name, expected_count in worker_counts.items()):
+            raise ValueError('Native per-worker completion counts differ')
+    exact_counts = {**worker_counts,
                     **{f"publisher.{image['vm_id']}": count for image in publishers}}
     if expected != exact_counts:
         raise ValueError("Native count expectations differ from nominal demand/duration")
