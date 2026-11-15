@@ -1492,9 +1492,11 @@ class ClassificationImageInputsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.recipe.verify_oci_archive(archive)
         oci_archive(archive)
-        with mock.patch.object(oci_image_archive, "_MAX_UNCOMPRESSED", 32):
-            with self.assertRaisesRegex(ValueError, "budget"):
-                self.recipe.verify_oci_archive(archive)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            self.recipe.verify_oci_archive(archive, max_expanded_bytes=32)
+        for limit in (True, 0, -1, 1.5, 3 * 1024**3 + 1):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                self.recipe.verify_oci_archive(archive, max_expanded_bytes=limit)
 
     def test_oci_index_media_type_can_be_absent_only_in_known_index_contexts(self):
         """The layout envelope and an explicitly typed nested index allow omission."""
@@ -1614,12 +1616,17 @@ class ClassificationImageInputsTests(unittest.TestCase):
             mock.patch.object(self.recipe, "_admit_builder", return_value={
                 "client": "/private/buildctl", "address": "unix:///private/buildkit.sock",
             })
-        ):
+        ), (
+            mock.patch.object(self.recipe, "verify_oci_archive",
+                              wraps=self.recipe.verify_oci_archive)
+        ) as verification:
             path = self.recipe.build(
                 "publisher", prepared.parent, hashlib.sha256(prepared.read_bytes()).hexdigest(),
                 proof, hashlib.sha256(proof.read_bytes()).hexdigest(), self.workspace / "build",
             )
         result = json.loads(path.read_bytes())
+        verification.assert_called_once_with(path.parent / "image.oci.tar",
+                                             max_expanded_bytes=1024**3)
         self.assertEqual(result["status"], "observed")
         self.assertNotEqual(result["image"]["index_digest"], result["image"]["manifest_digest"])
         self.assertEqual(len(result["image"]["attestations"]), 1)

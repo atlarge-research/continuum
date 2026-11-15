@@ -1,4 +1,6 @@
-"""Authenticate bounded classification OCI exports without executing their contents."""
+"""Authenticate bounded workload OCI exports without executing their contents."""
+# Exact bounds deliberately reject bool values.
+# pylint: disable=unidiomatic-typecheck
 
 import gzip
 import hashlib
@@ -10,7 +12,7 @@ from .oci_image_identity import verify_leaf, verify_leaf_manifest
 
 MAX_ARCHIVE = 512 * 1024**2
 _MAX_ARCHIVE = MAX_ARCHIVE
-_MAX_UNCOMPRESSED = 1024**3
+_MAX_UNCOMPRESSED = 3 * 1024**3
 _INDEX = "application/vnd.oci.image.index.v1+json"
 _MANIFEST = "application/vnd.oci.image.manifest.v1+json"
 
@@ -28,8 +30,11 @@ def _unique(pairs):
     return result
 
 
-def verify_oci_archive(path):
+def verify_oci_archive(path, *, max_expanded_bytes=_MAX_UNCOMPRESSED):
     """Authenticate OCI bytes and streamed ordered layer diff IDs without extracting files."""
+    if (type(max_expanded_bytes) is not int
+        or not 1 <= max_expanded_bytes <= _MAX_UNCOMPRESSED):
+        raise ValueError("Expanded OCI limit must be a positive integer at most 3 GiB")
     if path.stat().st_size > _MAX_ARCHIVE:
         raise ValueError("OCI archive exceeds its fixed budget")
     with tarfile.open(path, "r:") as archive:
@@ -146,7 +151,7 @@ def verify_oci_archive(path):
                 with stream:
                     while chunk := stream.read(1024**2):
                         total += len(chunk)
-                        if total > _MAX_UNCOMPRESSED:
+                        if total > max_expanded_bytes:
                             raise ValueError("Uncompressed layer budget exceeded")
                         hashed.update(chunk)
             actual = "sha256:" + hashed.hexdigest()
