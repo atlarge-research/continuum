@@ -278,6 +278,9 @@ def render_manifests(files, image_refs, placement, image_pins):
                 "kourier.ingress.networking.knative.dev"
             )
             required.add("ingress")
+        elif kind == "ConfigMap" and (namespace, name) == ("knative-serving", "config-features"):
+            document.setdefault("data", {})["kubernetes.podspec-affinity"] = "enabled"
+            required.add("worker-affinity")
         elif kind == "Service" and (namespace, name) == ("kourier-system", "kourier"):
             spec = document["spec"]
             ports = {port["name"]: port for port in spec["ports"]}
@@ -290,7 +293,7 @@ def render_manifests(files, image_refs, placement, image_pins):
             spec["ports"] = [ports["http2"]]
             required.add("service")
     if (workloads != set(_WORKLOADS) or original_images != replaced_images
-        or required != {"queue-image", "queue-config", "ingress", "service"}):
+        or required != {"queue-image", "queue-config", "ingress", "service", "worker-affinity"}):
         raise ValueError("Knative image or object transform closure differs")
     inventory = tuple(sorted(objects, key=_order))
     rendered = {f"{index:03d}.yaml": yaml.safe_dump(objects[identity], sort_keys=True).encode()

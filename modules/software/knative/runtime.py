@@ -283,9 +283,12 @@ def _verify_platform(context, installation, documents):
                       "-n", "knative-serving")
     network = _kubectl(context, controller, "get", "configmap", "config-network",
                        "-n", "knative-serving")
+    features = _kubectl(context, controller, "get", "configmap", "config-features",
+                        "-n", "knative-serving")
     if (queue["spec"]["image"] != queue_ref
         or config["data"]["queue-sidecar-image"] != queue_ref
-        or network["data"]["ingress-class"] != "kourier.ingress.networking.knative.dev"):
+        or network["data"]["ingress-class"] != "kourier.ingress.networking.knative.dev"
+        or features["data"].get("kubernetes.podspec-affinity") != "enabled"):
         raise ValueError("Knative queue or ingress configuration differs")
     observations.verify_nodes(_kubectl(context, controller, "get", "nodes"), installation.guests)
     _record(context, "platform-verification.json", {

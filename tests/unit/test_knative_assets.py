@@ -45,6 +45,8 @@ def fixture():
          "spec": {"image": "example.invalid/queue:tag"}},
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
             "namespace": "knative-serving", "name": "config-network"}, "data": {}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
+            "namespace": "knative-serving", "name": "config-features"}, "data": {}},
         {"apiVersion": "v1", "kind": "Service", "metadata": {
             "namespace": "kourier-system", "name": "kourier"}, "spec": {
                 "type": "LoadBalancer", "selector": {"app": "gateway"}, "ports": [
@@ -141,6 +143,9 @@ class KnativeAssetsTests(unittest.TestCase):
     def test_complete_images_and_control_plane_placement(self):
         """Worker fallback and a missing queue rewrite must be observable."""
         documents = self.documents()
+        features, = (doc for doc in documents if doc["kind"] == "ConfigMap"
+                     and doc["metadata"]["name"] == "config-features")
+        self.assertEqual(features["data"]["kubernetes.podspec-affinity"], "enabled")
         deployments = [doc for doc in documents if doc["kind"] == "Deployment"]
         self.assertEqual(len(deployments), 6)
         for doc in deployments:
@@ -160,7 +165,7 @@ class KnativeAssetsTests(unittest.TestCase):
     def test_fixed_http_route_and_duplicate_inventory(self):
         """Only HTTP 31080 is exposed and the duplicate CRD is emitted once."""
         files, inventory = self.render()
-        self.assertEqual(len(inventory), 11)
+        self.assertEqual(len(inventory), 12)
         self.assertEqual(sum(row[1] == "CustomResourceDefinition" for row in inventory), 1)
         service = next(doc for doc in self.documents() if doc["kind"] == "Service")
         self.assertEqual(service["spec"], {"type": "NodePort", "selector": {"app": "gateway"},

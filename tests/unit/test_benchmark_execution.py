@@ -89,6 +89,16 @@ class SharedExecutionTests(unittest.TestCase):
         )
         self.assertEqual((status, output, error), (7, b"a\x00", b"b"))
 
+    def test_capture_timeout_preserves_partial_streams_and_original_cause(self):
+        """A child that writes both streams before hanging retains actual failure evidence."""
+        with self.assertRaises(execution.CaptureFailure) as caught:
+            execution.capture([sys.executable, "-c",
+                "import os,time; os.write(1,b'partial-out'); os.write(2,b'partial-err'); "
+                "time.sleep(10)"], None, 1)
+        self.assertEqual(caught.exception.stdout, b"partial-out")
+        self.assertEqual(caught.exception.stderr, b"partial-err")
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+
     def test_remote_docker_uses_empty_private_config_and_exact_unix_socket(self):
         """Ambient Docker contexts, credentials and socket selection cannot enter the call."""
         payload = {"arguments": ["image", "inspect", "immutable"], "timeout": 15}

@@ -58,12 +58,14 @@ def validate_binding(experiment, selection):
 
 
 def _plan_actions(selection, resources):
-    controllers, _workers = resource_groups(selection, resources)
+    assigned = tuple(vm for vm in resources if vm.vm_id in selection.assigned_vm_ids)
+    controllers, _workers = resource_groups(selection, assigned)
     return (PlaybookAction("modules/software/knative/install.yml", controllers),)
 
 
 DESCRIPTOR = ModuleDescriptor(
     ModuleKind.SOFTWARE, "knative", software_role="addon",
+    provides=("serverless.knative",),
     requires=(CapabilityRequirement(_CAPABILITY),), resolve_options=_resolve_options,
     plan_actions=_plan_actions, plan_images=image_declarations,
 )

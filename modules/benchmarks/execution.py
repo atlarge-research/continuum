@@ -61,6 +61,15 @@ class BenchmarkFailure(RuntimeError):
         self.evidence = evidence
 
 
+class CaptureFailure(RuntimeError):
+    """Incomplete bounded child streams retained when capture cannot return normally."""
+
+    def __init__(self, cause, output, error):
+        super().__init__(str(cause))
+        self.stdout = output
+        self.stderr = error
+
+
 def capture(argv, payload, timeout):
     """Collect bounded raw child streams with one command deadline and exact child cleanup."""
     deadline = time.monotonic() + timeout
@@ -89,6 +98,8 @@ def capture(argv, payload, timeout):
                         if len(stream) > 32 * 1024 * 1024:
                             raise RuntimeError("Scoped benchmark command output exceeded its limit")
                 code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            except Exception as error:
+                raise CaptureFailure(error, bytes(data[0]), bytes(data[1])) from error
             finally:
                 if child.poll() is None:
                     child.kill()

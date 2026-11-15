@@ -49,6 +49,9 @@ class KnativePlanTests(unittest.TestCase):
         action, = DESCRIPTOR.plan_actions(self.selection, self.resources)
         self.assertEqual(action.vm_ids, (1,))
         self.assertEqual(action.playbook, "modules/software/knative/install.yml")
+        endpoint = SimpleNamespace(vm_id=3, tier="endpoint", tags={})
+        self.assertEqual(DESCRIPTOR.plan_actions(self.selection, self.resources + (endpoint,)),
+                         (action,))
 
     def test_wrong_provider_and_current_cohort_fail(self):
         """Reject provider substitution, legacy versions and duplicate installations."""
