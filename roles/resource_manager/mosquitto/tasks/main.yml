@@ -27,8 +27,21 @@
   delay: 30
   until: rm_mosquitto_install is succeeded
 
-- name: Ensure mosquitto service is enabled and running
+- name: Configure the guest benchmark MQTT listener
+  ansible.builtin.copy:
+    dest: /etc/mosquitto/conf.d/continuum.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # The benchmark uses anonymous MQTT clients on the assigned guest network.
+      # A base image is cloned with new guest addresses, so do not bind its base IP.
+      listener 1883 0.0.0.0
+      allow_anonymous true
+  register: rm_mosquitto_listener
+
+- name: Ensure mosquitto service uses the guest benchmark configuration
   ansible.builtin.systemd:
     name: mosquitto
-    state: started
+    state: "{{ 'restarted' if rm_mosquitto_listener.changed else 'started' }}"
     enabled: true
