@@ -4,9 +4,12 @@ from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
+import io
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import urllib.request
+import urllib.error
 
 import yaml
 
@@ -71,6 +74,50 @@ def fixture():
     placement = {"controllers": ("control-a",), "workers": ("worker-a",),
                  "platform_nodes": ("control-a",)}
     return {"fixture.yaml": raw}, ledger, pins, refs, placement
+
+
+class KnativeSourceAcquisitionTests(unittest.TestCase):
+    """Fetch only hash-bound finite release files without persisting redirect credentials."""
+
+    def test_exact_source_bytes_are_required_before_rendering(self):
+        """Reject short, extended and modified bodies from the same source endpoint."""
+        raw = b"small source fixture"
+        ledger = {"files": {"fixture.yaml": {
+            "url": "https://github.com/knative/serving/releases/download/test/fixture.yaml",
+            "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest(),
+        }}}
+        for body in (raw, raw[:-1], raw + b"x", b"x" * len(raw)):
+            response = io.BytesIO(body)
+            response.geturl = lambda: "https://release-assets.githubusercontent.com/fixture"
+            with self.subTest(body=body), patch.object(assets, "SOURCE", ledger), \
+                    patch("urllib.request.OpenerDirector.open", return_value=response):
+                if body == raw:
+                    self.assertEqual(assets.fetch_sources(), {"fixture.yaml": raw})
+                else:
+                    with self.assertRaises(ValueError):
+                        assets.fetch_sources()
+
+    def test_redirects_reject_downgrades_and_unrelated_origins_before_following(self):
+        """A pinned body does not authorize contacting an unrelated redirect target."""
+        handler = assets.ReleaseSourceRedirect()
+        request = urllib.request.Request("https://github.com/knative/serving")
+        for url in ("http://release-assets.githubusercontent.com/fixture",
+                    "https://example.invalid/fixture", "file:///tmp/fixture",
+                    "https://user:secret@release-assets.githubusercontent.com/fixture"):
+            with self.subTest(url=url), self.assertRaises(ValueError):
+                handler.redirect_request(request, None, 302, "redirect", {}, url)
+
+    def test_failed_download_does_not_disclose_signed_redirect_query(self):
+        """Retain HTTP status without putting temporary artifact credentials in errors."""
+        error = urllib.error.HTTPError(
+            "https://release-assets.githubusercontent.com/fixture?token=private", 503,
+            "unavailable", {}, None,
+        )
+        with patch("urllib.request.OpenerDirector.open", side_effect=error):
+            with self.assertRaisesRegex(ValueError, "status=503") as raised:
+                assets.fetch_sources()
+        self.assertNotIn("token", str(raised.exception))
+        self.assertTrue(raised.exception.__suppress_context__)
 
 
 class KnativeAssetsTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Render a finite Knative source set offline; acquisition and live proof belong elsewhere."""
+"""Acquire hash-bound Knative release files and render their finite offline transforms."""
 
 from collections import Counter
 from collections.abc import Mapping
@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import urllib.parse
+import urllib.request
 
 import yaml
 
@@ -24,6 +26,48 @@ _WORKLOADS = {
     ("knative-serving", "net-kourier-controller"): ("controller", "kourier-controller"),
     ("kourier-system", "3scale-kourier-gateway"): ("kourier-gateway", "envoy"),
 }
+
+
+class ReleaseSourceRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow only TLS release downloads without exposing signed redirect queries."""
+
+    @staticmethod
+    def validate(url):
+        """Reject downgrades, credentials and unrelated artifact origins before contact."""
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme != "https" or parsed.netloc not in {
+            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com",
+        }:
+            raise ValueError("Knative release download origin differs from its fixed HTTPS sources")
+
+    # urllib defines the redirect callback's positional signature.
+    # pylint: disable-next=too-many-positional-arguments
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self.validate(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_sources():
+    """Read only the exact finite pinned release members before any manifest parsing."""
+    opener = urllib.request.build_opener(ReleaseSourceRedirect())
+    files = {}
+    for name, expected in sorted(SOURCE["files"].items()):
+        ReleaseSourceRedirect.validate(expected["url"])
+        request = urllib.request.Request(expected["url"], headers={"Accept-Encoding": "identity"})
+        try:
+            with opener.open(request, timeout=30) as response:
+                ReleaseSourceRedirect.validate(response.geturl())
+                raw = response.read(expected["bytes"] + 1)
+        except OSError as error:
+            # HTTPError may contain a signed artifact URL. Keep useful nonsecret diagnostics.
+            raise ValueError(
+                f"Knative release acquisition failed for {name}: "
+                f"{type(error).__name__}, status={getattr(error, 'code', None)}"
+            ) from None
+        if len(raw) != expected["bytes"] or hashlib.sha256(raw).hexdigest() != expected["sha256"]:
+            raise ValueError(f"Knative release source length or hash differs: {name}")
+        files[name] = raw
+    return files
 _NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
