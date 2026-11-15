@@ -155,6 +155,10 @@ def _planned_scope(experiment, plan):
 
 def preflight(prepared):
     """Check classification scope, capabilities and pins before any runtime effects."""
+    if _local_intent(prepared.experiment):
+        from modules.benchmarks.image_classification import local_runtime  # pylint: disable=import-outside-toplevel
+        local_runtime.planned_scope(prepared.experiment, prepared.plan)
+        return None
     if _endpoint_intent(prepared.experiment):
         # Load the optional sibling only at the dispatch boundary to avoid a module cycle.
         from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
@@ -175,6 +179,11 @@ def _scope(experiment, plan, deployment, staged, forwards):
         tuple(guests[vm_id] for vm_id in endpoint_ids), options, images,
         experiment.provider.config.get('guest_release', '20.04') == '22.04',
     )
+
+
+def _local_intent(experiment):
+    return (experiment is not None and experiment.benchmark is not None
+            and "combined" in experiment.benchmark.config.get("image_pins", {}))
 
 
 def _endpoint_intent(experiment):
@@ -1090,6 +1099,10 @@ def _expected_roles(endpoints):
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Run the exact admitted classification workload and collect its evidence before teardown."""
+    if _local_intent(experiment):
+        from modules.benchmarks.image_classification import local_runtime  # pylint: disable=import-outside-toplevel
+        return local_runtime.run_benchmark(
+            experiment, plan, deployment, runner, staged, forwards, directory)
     if _endpoint_intent(experiment):
         from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
         return paired_runtime.run_benchmark(
@@ -1190,7 +1203,11 @@ def finalize_result(completion):
         if hashlib.sha256(raw).hexdigest() == completion.lock_sha256.removeprefix("sha256:"):
             settings = json.loads(raw).get("payload", {}).get("settings", {})
             assigned = set(settings.get("benchmark", {}).get("resolved_vm_ids", ()))
-            if any(vm["vm_id"] in assigned and vm["tier"] == "endpoint"
+            pins = settings.get("benchmark", {}).get("config", {}).get("image_pins", {})
+            if "combined" in pins:
+                from modules.benchmarks.image_classification import local_runtime  # pylint: disable=import-outside-toplevel
+                expected = local_runtime.expected_roles()
+            elif any(vm["vm_id"] in assigned and vm["tier"] == "endpoint"
                    for vm in settings.get("infrastructure", {}).get("resources", ())):
                 from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
                 publishers = [vm["vm_id"] for vm in settings["infrastructure"]["resources"]

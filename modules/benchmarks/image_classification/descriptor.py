@@ -1,5 +1,7 @@
 """Image-classification configuration descriptor."""
 
+from collections.abc import Mapping
+
 from input.configuration import benchmark_stage_contract
 from input.configuration.descriptor_discovery import (
     CapabilityRequirement,
@@ -15,6 +17,7 @@ _ENDPOINT_CAPABILITY = "capability.endpoint_runtime"
 _IMAGE_ALIASES = {
     "publisher": "image-classification-publisher",
     "subscriber": "image-classification-subscriber",
+    "combined": "image-classification-combined",
 }
 
 
@@ -28,8 +31,11 @@ def _resolve_options(options, path, key):
     except ValueError as exc:
         raise ValueError(f"{path}: {key}: {exc}") from exc
     if "image_pins" in options:
+        supplied = options["image_pins"]
+        roles = {"combined"} if isinstance(supplied, Mapping) and set(supplied) == {
+            "combined"} else {"publisher", "subscriber"}
         resolved["image_pins"] = resolve_image_pins(
-            options["image_pins"], path, f"{key}.image_pins", set(_IMAGE_ALIASES),
+            supplied, path, f"{key}.image_pins", roles,
         )
     return resolved
 
@@ -44,6 +50,13 @@ def _plan_images(selection, owner, resources, actions):
     pins = selection.config.get("image_pins")
     if pins is None:
         return ()
+    if set(pins) == {"combined"}:
+        if (len(resources) != 1 or resources[0].tier != "endpoint"
+            or selection.assigned_vm_ids != (resources[0].vm_id,)):
+            raise ValueError(f"{owner}: combined image requires exactly one assigned endpoint")
+        pin = pins["combined"]
+        return (ImageDeclaration(owner, "combined", pin["source_ref"], _IMAGE_ALIASES["combined"],
+                                selection.assigned_vm_ids, "linux/amd64", pin["config_digest"]),)
     invocation = actions[0].action
     if invocation.participant_capability != _ENDPOINT_CAPABILITY:
         raise ValueError(f"{owner}: pinned publisher requires bound endpoint participants")

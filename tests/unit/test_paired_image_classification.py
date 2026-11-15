@@ -25,7 +25,7 @@ from tests.unit.test_owned_plan import pilot_pin_fixture
 from tests.unit.test_scoped_image_classification import _worker_logs, _publisher_logs
 
 
-def prepared_pair():
+def prepared_pair(*, local=False):
     """Resolve the public three-document shape without host-specific inputs."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -72,6 +72,14 @@ def prepared_pair():
                            "image_pins": pilot_pin_fixture()[1]},
             },
         }
+        if local:
+            experiment["infrastructure"]["clusters"] = [{
+                "id": "local", "tier": "endpoint", "resources": {"vms": {
+                    "count": 1, "spec": {"cores": 1, "memory_gb": 1, "cpu_quota": 0.5}}}}]
+            experiment["infrastructure"]["network"]["endpoint_pairs"] = []
+            experiment["benchmark"]["assign_to"] = {"match": {"tier": "endpoint"}}
+            experiment["benchmark"]["config"]["image_pins"] = {
+                "combined": pilot_pin_fixture()[1]["subscriber"]}
         for name, value in (("environment", environment), ("software", software),
                             ("experiment", experiment)):
             (root / f"{name}.yaml").write_text(yaml.safe_dump(value), encoding="utf-8")

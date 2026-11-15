@@ -121,6 +121,8 @@ class _Container:
     @property
     def prefix(self):
         """Return the native component artifact prefix."""
+        if self.role == "combined":
+            return "combined"
         return "subscriber" if self.role == "subscriber" else f"publisher.{self.guest.vm_id}"
 
 
@@ -136,6 +138,11 @@ class _Run:
     observed_images: list = field(default_factory=list)
     placements: list = field(default_factory=list)
     status: str = "launch_failed"
+    network_mode: str = "host"
+
+    def allocation(self, container):
+        """Keep the existing pair's exact role-specific resource encodings."""
+        return resources.paired_allocations(self.options)[container.role]
 
     def save(self, role, data):
         """Preserve one independently named artifact without replacement."""
@@ -193,14 +200,14 @@ class _Run:
             raise ValueError(f"Refusing {container.role} whose exact image or ownership differs")
         container.verified = True
         if policy:
-            allocation = resources.paired_allocations(self.options)[container.role]
+            allocation = self.allocation(container)
             observed = None
             failure = None
             try:
                 observed = resources.docker_policy(record, allocation)
                 host = record["HostConfig"]
                 env = record["Config"]["Env"]
-                if (host["NetworkMode"] != "host" or host["RestartPolicy"]["Name"] != "no"
+                if (host["NetworkMode"] != self.network_mode or host["RestartPolicy"]["Name"] != "no"
                     or host["Privileged"] is not False or host["Binds"] not in (None, [])
                     or record["Mounts"] or record["Config"]["Tty"] is not False
                     or record["RestartCount"] != 0
@@ -243,11 +250,12 @@ class _Run:
         if self.docker(container, "container", "ls", "--all", "--no-trunc",
                        f"--filter=name=^/{container.name}$", "--format={{.ID}}").strip():
             raise ValueError("Paired container name is already occupied")
-        allocation = resources.paired_allocations(self.options)[container.role]
+        allocation = self.allocation(container)
         container.attempted = True
         raw = self.docker(
             container, "container", "create", "--pull=never", "--platform=linux/amd64",
-            "--network=host", "--restart=no", "--privileged=false", f"--name={container.name}",
+            f"--network={self.network_mode}", "--restart=no", "--privileged=false",
+            f"--name={container.name}",
             f"--cpus={allocation['cpu_millicores'] // 1000}."
             f"{allocation['cpu_millicores'] % 1000:03d}",
             f"--memory={allocation['memory_bytes']}",
@@ -303,9 +311,8 @@ class _Run:
             time.sleep(1)
         raise TimeoutError("Paired subscriber broker/model readiness timed out")
 
-    def execute(self):
-        """Run the two native components to finite successful completion."""
-        subscriber, publisher = self.containers
+    def runtime_versions(self):
+        """Preserve the native Docker version on every admitted component host."""
         versions = []
         for container in self.containers:
             raw = self.docker(container, "version", "--format={{json .}}")
@@ -317,6 +324,11 @@ class _Run:
             "versions": versions, "evidence_scope": "runtime_configuration",
             "kernel_cgroup_limits": "not_observed",
         }))
+
+    def execute(self):
+        """Run the two native components to finite successful completion."""
+        subscriber, publisher = self.containers
+        self.runtime_versions()
         probe = ("python3", "-c",
                  "import socket,sys; socket.create_connection((sys.argv[1],1883),4).close()")
         for source, target in ((subscriber, publisher), (publisher, subscriber)):
@@ -328,6 +340,10 @@ class _Run:
         self.ready()
         self.status = "execution_failed"
         self.start(publisher)
+        self.wait_complete()
+
+    def wait_complete(self):
+        """Require all admitted containers to finish successfully within one finite window."""
         deadline = time.monotonic() + self.options["duration"] + 180
         while time.monotonic() < deadline:
             self.forwards.assert_live()
