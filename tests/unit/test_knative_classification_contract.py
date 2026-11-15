@@ -30,7 +30,7 @@ def options():
                            for index, role in enumerate(("function", "publisher"), 1)}}
 
 
-def prepared_case():
+def prepared_case(*, endpoints=1):
     """Resolve actual YAML modules/capabilities without host or image operations."""
     cloud = {"assign_to": {"match": {"tier": "cloud"}}}
     software = {"schema_version": 1, "kind": "ContinuumSoftware", "software": {"modules": [
@@ -51,7 +51,7 @@ def prepared_case():
                 "registry_refresh": "missing"},
         "infrastructure": {"clusters": [{"id": tier, "tier": tier, "resources": {"vms": {
             "count": count, "spec": {"cores": cores, "memory_gb": memory, "cpu_quota": 1.0}}}}
-            for tier, count, cores, memory in (("cloud", 2, 4, 8), ("endpoint", 1, 1, 1))],
+            for tier, count, cores, memory in (("cloud", 2, 4, 8), ("endpoint", endpoints, 1, 1))],
             "network": {"emulation": False, "wireless_preset": "4g", "overrides": {}}},
         "benchmark": {"id": "classify", "type": contract.PROCEDURE, **cloud, "config": options()}}
     with tempfile.TemporaryDirectory() as temporary:

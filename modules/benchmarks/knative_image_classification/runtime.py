@@ -17,11 +17,11 @@ from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.resolved_experiment import ResolvedExperiment
 from modules.benchmarks.execution import (
-    BenchmarkExecution, BenchmarkFailure, CaptureFailure, capture, docker_image_matches,
-    owned_docker_container_matches, publish_completion,
+    BenchmarkExecution, BenchmarkFailure, CaptureFailure, capture, publish_completion,
 )
 from modules.benchmarks.image_classification import resources
 from modules.benchmarks.knative_image_classification import contract, measurements, observations
+from modules.benchmarks.knative_image_classification.publishers import Publisher
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -31,17 +31,16 @@ from modules.software.kubernetes.runtime_assets import check_cri_image, check_pa
 _CID = re.compile(r"[0-9a-f]{64}")
 _ARTIFACTS = ("commands.jsonl", "resources.requested.json", "service.requested.json",
               "namespace.created.json", "service.created.json", "service.final.json",
-              "workload.final.json", "publisher.created.json", "publisher.final.json",
-              "publisher.stdout", "publisher.stderr", "measurements.json", "route.probe.http")
+              "workload.final.json", "publishers.json", "measurements.json")
 
 
 def preflight(prepared):
-    """Admit only the first fixed-replica, single-worker, single-endpoint functional slice."""
+    """Admit one worker and up to eight endpoints with a fixed single replica."""
     planned = contract.planned_scope(prepared.experiment, prepared.plan)
     options = prepared.experiment.benchmark.config
-    if (len(planned.worker_ids) != 1 or len(planned.endpoint_ids) != 1
+    if (len(planned.worker_ids) != 1 or not 1 <= len(planned.endpoint_ids) <= 8
         or options["min_scale"] != 1 or options["max_scale"] != 1):
-        raise ValueError("The first Knative image runtime requires one worker/endpoint and scale1")
+        raise ValueError("Knative image runtime requires one worker, 1–8 endpoints and scale1")
 
 
 def _uid(value):
@@ -56,7 +55,8 @@ def _scope(experiment, plan, deployment, staged, forwards):
     ids = {vm.vm_id for vm in experiment.infrastructure.resources}
     if (len(guests) != len(deployment.bindings) or set(guests) != ids
         or any(not isinstance(guest, GuestBinding) for guest in guests.values())
-        or len({guest.ip for guest in guests.values()}) != len(guests)):
+        or any(len({getattr(guest, key) for guest in guests.values()}) != len(guests)
+               for key in ("ip", "name", "uuid"))):
         raise ValueError("Knative workload requires exact admitted guest bindings")
     if (not isinstance(forwards, RegistryForwards)
         or not isinstance(forwards.registry, OwnedRegistry)):
@@ -114,13 +114,22 @@ class _Run:
     placements: dict = field(default_factory=dict)
     namespace_uid: str | None = None
     service_uid: str | None = None
-    publisher_id: str | None = None
-    publisher_image_id: str | None = None
-    docker_directory_created: bool = False
+    publishers: tuple[Publisher, ...] = field(init=False)
+    publisher_elapsed_ns: int | None = None
+    command_deadline: float | None = None
     host: str | None = None
     initial_proof: dict | None = None
     namespace_create_attempted: bool = False
-    publisher_create_attempted: bool = False
+
+    def __post_init__(self):
+        self.publishers = tuple(Publisher(self, self.guests[vm_id])
+                                for vm_id in self.planned.endpoint_ids)
+
+    @property
+    def expected_artifacts(self):
+        """Bind required evidence to every planned endpoint before any runtime effect."""
+        return (*_ARTIFACTS, *(role for publisher in self.publishers
+                              for role in publisher.required_artifacts))
 
     @property
     def token(self):
@@ -147,20 +156,6 @@ class _Run:
         """Return the first slice's sole worker guest."""
         return self.guests[self.planned.worker_ids[0]]
 
-    @property
-    def endpoint(self):
-        """Return the first slice's sole publisher guest."""
-        return self.guests[self.planned.endpoint_ids[0]]
-
-    @property
-    def docker_directory(self):
-        """Return the private invocation-specific Docker client configuration directory."""
-        return "/tmp/continuum-knative-docker-" + self.token
-
-    @property
-    def publisher_name(self):
-        """Return the uniquely created endpoint container name."""
-        return "knative-publisher-" + self.token
 
     @property
     def route(self):
@@ -185,6 +180,10 @@ class _Run:
         status, output, error = None, b"", b""
         failure = None
         try:
+            if self.command_deadline is not None:
+                timeout = min(timeout, self.command_deadline - time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError("Knative publisher group deadline exceeded")
             status, output, error = capture(argv, payload, timeout)
         except BaseException as caught:
             if isinstance(caught, CaptureFailure):
@@ -219,10 +218,6 @@ class _Run:
             arguments.extend(("-n", self.namespace))
         return json.loads(self.kube(*arguments, "-o", "json"))
 
-    def docker(self, *arguments, timeout=30):
-        """Invoke the admitted endpoint's explicitly selected local Docker daemon."""
-        return self.command(self.endpoint, ("/usr/bin/docker", "--host=unix:///var/run/docker.sock",
-                            "--config", self.docker_directory, *arguments), timeout=timeout)
 
     def owned(self, obj, name, uid):
         """Reject a different name, UID or invocation ownership label."""
@@ -292,112 +287,61 @@ class _Run:
                 _snapshot, proof = self.snapshot()
                 self.initial_proof = proof
                 self.host = proof["host"]
-                self.probe_route()
+                for publisher in self.publishers:
+                    publisher.probe_route()
                 return
             except ReadinessPending:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Knative function readiness deadline exceeded") from None
                 time.sleep(3)
 
-    def probe_route(self):
-        """Require the assigned endpoint to reach the ready function through actual ingress."""
-        raw = self.command(self.endpoint, ("/usr/bin/curl", "--disable", "--noproxy", "*",
-            "--proto", "=http", "--http1.1", "--silent", "--show-error", "--max-time", "10",
-            "--max-filesize", "65536", "--include", "--header", "Host: " + self.host,
-            self.route.removesuffix("/classify") + "/healthz"), timeout=15)
-        # Curl's normal HTTP-error behavior retains headers/body here; strict status validation
-        # follows. Transport failures still fail command() with their actual partial streams.
-        self.save("route.probe.http", raw)
-        headers, separator, body = raw.partition(b"\r\n\r\n")
-        status = headers.split(b"\r\n", 1)[0].split()
-        if (not separator or len(status) < 2 or status[1] != b"200"
-            or not status[0].startswith(b"HTTP/")):
-            response = headers.split(b"\r\n", 1)[0][:200].decode("ascii", "replace")
-            raise ValueError("Endpoint Knative health route did not return HTTP 200: " + response)
-        health = json.loads(body)
-        if (not isinstance(health, dict) or set(health) != {"ready"}
-            or health["ready"] is not True):
-            raise ValueError("Unexpected function health response through Knative ingress")
-
     def publisher(self):
-        """Create and run one finite resource-limited HTTP publisher."""
-        self.forwards.assert_live()
-        self.command(self.endpoint, ("mkdir", "-m", "700", "--", self.docker_directory))
-        self.docker_directory_created = True
-        image = self.images["publisher"][1]
-        self.docker("pull", image.immutable_ref, timeout=120)
-        inspected, = json.loads(self.docker("image", "inspect", image.immutable_ref))
-        if not docker_image_matches(inspected, image.immutable_ref,
-                                    image.identity.manifest_digest, image.identity.config_digest):
-            raise ValueError("Publisher Docker image differs from its verified input")
-        self.publisher_image_id = inspected["Id"]
-        allocation = resources.allocations(self.options)["publisher"]
-        arguments = ["create", "--name", self.publisher_name, "--network", "host",
-                     "--cpus", str(allocation["cpu_millicores"] / 1000),
-                     "--memory", str(allocation["memory_bytes"]), "--read-only",
-                     "--tmpfs", "/tmp:rw,nosuid,nodev,size=16m"]
-        for key, value in contract.labels(self.token).items():
-            arguments.extend(("--label", key + "=" + value))
-        arguments.extend((image.immutable_ref, "--route", self.route, "--host-header", self.host,
-                          "--run-id", self.token, "--publisher-id", self.endpoint.name,
-                          "--count", str(self.options["count"]),
-                          "--frequency-hz", str(self.options["frequency_hz"])))
-        self.publisher_create_attempted = True
-        cid = self.docker(*arguments).decode().strip()
-        if _CID.fullmatch(cid) is None:
-            raise ValueError("Missing newly created publisher container identity")
-        self.publisher_id = cid
-        inspected = self.inspect_publisher()
-        self.save("publisher.created.json", inspected)
-        self.observe("publisher", self.endpoint, inspected["Image"])
-        self.docker("start", self.publisher_id)
-        deadline = time.monotonic() + self.options["timeout_seconds"]
-        next_snapshot = time.monotonic()
-        while True:
-            self.forwards.assert_live()
-            if time.monotonic() >= next_snapshot:
-                _snapshot, proof = self.snapshot()
-                if proof != self.initial_proof:
-                    raise ValueError("Knative replica or container changed while publishing")
-                next_snapshot = time.monotonic() + 5
-            inspected = self.inspect_publisher()
-            state = inspected["State"]
-            if not state["Running"]:
-                if state["Status"] != "exited" or state["ExitCode"] != 0 or state["OOMKilled"]:
-                    raise RuntimeError("Knative publisher failed: " + str(state))
-                return
-            if time.monotonic() >= deadline:
-                raise TimeoutError("Knative publisher execution deadline exceeded")
-            time.sleep(1)
-
-    def inspect_publisher(self):
-        """Bind native Docker identity, ownership, networking and configured resources."""
-        record, = json.loads(self.docker("inspect", self.publisher_id))
-        if not owned_docker_container_matches(record, self.publisher_id, self.publisher_name,
-                contract.labels(self.token), self.images["publisher"][1].immutable_ref,
-                self.publisher_image_id):
-            raise ValueError("Refusing changed Knative publisher container identity")
-        if record["HostConfig"].get("NetworkMode") != "host":
-            raise ValueError("Knative publisher network differs")
-        resources.docker_policy(record, resources.allocations(self.options)["publisher"])
-        return record
+        """Prepare every endpoint before sequential starts under one shared deadline."""
+        for publisher in self.publishers:
+            publisher.prepare()
+        started = time.monotonic_ns()
+        self.command_deadline = time.monotonic() + self.options["timeout_seconds"]
+        try:
+            for publisher in self.publishers:
+                if time.monotonic() >= self.command_deadline:
+                    raise TimeoutError("Knative publisher group deadline exceeded")
+                publisher.start()
+            next_snapshot = time.monotonic()
+            while True:
+                self.forwards.assert_live()
+                if time.monotonic() >= self.command_deadline:
+                    raise TimeoutError("Knative publisher group deadline exceeded")
+                if time.monotonic() >= next_snapshot:
+                    _snapshot, proof = self.snapshot()
+                    if proof != self.initial_proof:
+                        raise ValueError("Knative replica or container changed while publishing")
+                    next_snapshot = time.monotonic() + 5
+                complete = tuple(publisher.complete() for publisher in self.publishers)
+                if time.monotonic() >= self.command_deadline:
+                    raise TimeoutError("Knative publisher group deadline exceeded")
+                if all(complete):
+                    self.publisher_elapsed_ns = time.monotonic_ns() - started
+                    return
+                time.sleep(min(1, max(0, self.command_deadline - time.monotonic())))
+        finally:
+            # Collection and independent cleanup retain their own bounded command timeouts.
+            self.command_deadline = None
 
     def collect(self):
-        """Preserve partial publisher output independently of success and workload teardown."""
+        """Retain all participants even when one has failed or remains uncertain."""
         errors = []
-        if self.publisher_id:
-            try:
-                self.save("publisher.final.json", self.inspect_publisher())
-            except Exception as error:  # pylint: disable=broad-except
-                errors.append(str(error))
-            try:
-                output, error = self.command(self.endpoint,
-                    ("/usr/bin/docker", "--host=unix:///var/run/docker.sock", "--config",
-                     self.docker_directory, "logs", self.publisher_id), streams=True)
-                self.save("publisher.stdout", output)
-                self.save("publisher.stderr", error)
-            except Exception as error:  # pylint: disable=broad-except
-                errors.append(str(error))
+        for publisher in self.publishers:
+            errors.extend(f"publisher-{publisher.guest.vm_id}: " + error
+                          for error in publisher.collect())
+        self.save("publishers.json", {
+            "start_policy": "all prepared, then sequential controller-issued starts",
+            "controller_window": ("before first start through last observed completion; "
+                                  "includes RPCs"),
+            "controller_elapsed_ns": self.publisher_elapsed_ns,
+            "participants": [{"vm_id": publisher.guest.vm_id,
+                "publisher_id": publisher.guest.name, "container_id": publisher.container_id,
+                "create_attempted": publisher.create_attempted,
+                "artifacts": list(publisher.required_artifacts)} for publisher in self.publishers]})
         return errors
 
     def verify_native(self):
@@ -442,16 +386,11 @@ class _Run:
     def cleanup(self):
         """Attempt each independent removal only after rechecking its exact owned identity."""
         errors = []
-        if self.publisher_create_attempted and self.publisher_id is None:
-            errors.append("publisher create result uncertain; refusing to adopt by name")
+        for publisher in self.publishers:
+            errors.extend(f"publisher-{publisher.guest.vm_id}: " + error
+                          for error in publisher.cleanup())
         if self.namespace_create_attempted and self.namespace_uid is None:
             errors.append("namespace create result uncertain; refusing to adopt by name")
-        if self.publisher_id:
-            try:
-                self.inspect_publisher()
-                self.docker("rm", "--force", self.publisher_id)
-            except Exception as error:  # pylint: disable=broad-except
-                errors.append("publisher: " + str(error))
         if self.namespace_uid:
             try:
                 namespace = self.get("namespace", self.namespace, namespace=False)
@@ -460,11 +399,6 @@ class _Run:
                           timeout=150)
             except Exception as error:  # pylint: disable=broad-except
                 errors.append("namespace: " + str(error))
-        if self.docker_directory_created:
-            try:
-                self.command(self.endpoint, ("rmdir", "--", self.docker_directory))
-            except Exception as error:  # pylint: disable=broad-except
-                errors.append("publisher directory: " + str(error))
         return errors
 
 
@@ -508,20 +442,20 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                         raise ValueError("; ".join(collection_errors))
                     fixture = protocol.load_fixture(Path(__file__).resolve().parents[3]
                         / "application/image_classification/src/assets/inputs.json")
-                    measured = measurements.extract(
-                        (directory / run.artifacts["publisher.stdout"]).read_bytes(),
-                        fixture=fixture, run_id=run.token, publisher_id=run.endpoint.name,
-                        count=run.options["count"],
-                        frequency_hz=run.options["frequency_hz"], route=run.route,
-                        host_header=run.host)
-                    run.save("measurements.json", measured)
-                    counts = {key: measured[key] for key in ("matched", "attempted")}
-                    metrics = {"achieved_rate_hz": measured["achieved_rate_hz"],
-                               "elapsed_ns": measured["elapsed_ns"]}
-                    for key in ("round_trip_ns", "service_duration_ns"):
-                        metrics[key + "_mean"] = sum(measured[key]) / len(measured[key])
-                        metrics[key + "_max"] = max(measured[key])
-                    if not set(_ARTIFACTS) <= set(run.artifacts):
+                    measured = {}
+                    for publisher in run.publishers:
+                        measured[publisher.guest.vm_id] = measurements.extract(
+                            (directory / run.artifacts[publisher.artifact("stdout")]).read_bytes(),
+                            fixture=fixture, run_id=run.token, publisher_id=publisher.guest.name,
+                            count=run.options["count"], frequency_hz=run.options["frequency_hz"],
+                            route=run.route, host_header=run.host)
+                    counts, metrics = measurements.combine(measured,
+                        endpoint_ids=run.planned.endpoint_ids, count=run.options["count"],
+                        controller_elapsed_ns=run.publisher_elapsed_ns)
+                    run.save("measurements.json", {"publishers": {str(key): value
+                                                  for key, value in measured.items()},
+                        "controller_elapsed_ns": run.publisher_elapsed_ns})
+                    if not set(run.expected_artifacts) <= set(run.artifacts):
                         raise ValueError("Missing required Knative workload artifacts")
                     status = "succeeded"
             except Exception as error:  # pylint: disable=broad-except
@@ -534,7 +468,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     inputs = {key: value for key, value in experiment.benchmark.config.items()
               if key != "image_pins"}
     inputs.update(backend="knative", asset_manifest_sha256=protocol.MANIFEST_SHA256)
-    evidence = BenchmarkExecution(contract.PROCEDURE, inputs, _ARTIFACTS,
+    expected = run.expected_artifacts if run else _ARTIFACTS
+    evidence = BenchmarkExecution(contract.PROCEDURE, inputs, expected,
         dict(run.artifacts) if run else {}, tuple(run.observed.values()) if run else (),
         tuple(run.placements.values()) if run else (), counts, metrics, status, detail,
         cleanup, cleanup_detail)

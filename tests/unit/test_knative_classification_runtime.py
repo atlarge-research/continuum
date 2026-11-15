@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from modules.benchmarks.knative_image_classification import runtime
 from modules.benchmarks.result_bundle import load_result_bundle
+from modules.benchmarks.knative_image_classification.publishers import Publisher
 from tests.unit.test_knative_classification_contract import prepared_case
 
 
@@ -23,6 +24,14 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
         """Real resolved YAML has one worker, one endpoint and fixed one-replica scaling."""
         prepared = prepared_case()
         self.assertIsNone(runtime.preflight(prepared))
+
+    def test_endpoint_groups_are_bounded_before_any_runtime_operations(self):
+        """The resolved complete assignment admits eight peers but no unbounded group."""
+        for count in (2, 8):
+            with self.subTest(count=count):
+                self.assertIsNone(runtime.preflight(prepared_case(endpoints=count)))
+        with self.assertRaisesRegex(ValueError, "1–8 endpoints"):
+            runtime.preflight(prepared_case(endpoints=9))
 
     def test_unqualified_scaling_fails_before_runtime_operations(self):
         """The first implementation does not silently accept a broader scaling experiment."""
@@ -44,28 +53,29 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
     def test_publisher_identity_failure_does_not_skip_namespace_cleanup(self):
         """Refuse a changed container and still remove the independently owned namespace."""
         run = self.make_run(Path("/tmp") / ("a" * 32))
-        run.publisher_id = "b" * 64
+        run.publishers[0].container_id = "b" * 64
         run.namespace_uid = "00000000-0000-0000-0000-000000000001"
-        run.docker_directory_created = True
+        run.publishers[0].directory_created = True
         namespace = {"metadata": {"name": run.namespace, "uid": run.namespace_uid,
                                   "labels": runtime.contract.labels(run.token)}}
-        with patch.object(runtime._Run, "inspect_publisher", side_effect=ValueError("foreign")), \
-             patch.object(runtime._Run, "docker") as docker, \
+        with patch.object(Publisher, "inspect", side_effect=ValueError("foreign")), \
+             patch.object(Publisher, "docker") as docker, \
              patch.object(runtime._Run, "get", return_value=namespace), \
              patch.object(runtime._Run, "kube") as kube, \
              patch.object(runtime._Run, "command") as command:
             errors = run.cleanup()
-        self.assertEqual(errors, ["publisher: foreign"])
+        self.assertEqual(errors, ["publisher-3: foreign"])
         docker.assert_not_called()
         self.assertEqual(kube.call_args.args[:3], ("delete", "namespace", run.namespace))
-        self.assertEqual(command.call_args.args[1], ("rmdir", "--", run.docker_directory))
+        self.assertEqual(command.call_args.args[1],
+                         ("rmdir", "--", run.publishers[0].docker_directory))
 
     def test_uncertain_create_is_not_adopted_or_reported_clean(self):
         """A lost create reply stays explicitly uncertain until deployment teardown."""
         run = self.make_run(Path("/tmp") / ("a" * 32))
-        run.publisher_create_attempted = True
+        run.publishers[0].create_attempted = True
         run.namespace_create_attempted = True
-        with patch.object(runtime._Run, "docker") as docker, \
+        with patch.object(Publisher, "docker") as docker, \
              patch.object(runtime._Run, "kube") as kube:
             errors = run.cleanup()
         self.assertEqual(len(errors), 2)
@@ -79,15 +89,15 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
             directory = Path(temporary) / ("a" * 32)
             (directory / "benchmark").mkdir(parents=True)
             run = self.make_run(directory)
-            run.publisher_id = "b" * 64
-            with patch.object(runtime._Run, "inspect_publisher",
+            run.publishers[0].container_id = "b" * 64
+            with patch.object(Publisher, "inspect",
                               side_effect=ValueError("failed")), \
                  patch.object(runtime._Run, "command", return_value=(b"partial\n", b"error\n")):
                 errors = run.collect()
-            self.assertEqual(errors, ["failed"])
-            self.assertEqual((directory / run.artifacts["publisher.stdout"]).read_bytes(),
+            self.assertEqual(errors, ["publisher-3: failed"])
+            self.assertEqual((directory / run.artifacts["publisher-3.stdout"]).read_bytes(),
                              b"partial\n")
-            self.assertEqual((directory / run.artifacts["publisher.stderr"]).read_bytes(),
+            self.assertEqual((directory / run.artifacts["publisher-3.stderr"]).read_bytes(),
                              b"error\n")
 
     def test_command_preserves_timeout_bytes_without_requiring_live_registry(self):
@@ -150,11 +160,11 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
                 run.host = "function.scope.continuum.test"
                 with patch.object(runtime._Run, "command", return_value=response) as command:
                     if accepted:
-                        run.probe_route()
+                        run.publishers[0].probe_route()
                     else:
                         with self.assertRaises(ValueError):
-                            run.probe_route()
-                self.assertEqual((directory / run.artifacts["route.probe.http"]).read_bytes(),
+                            run.publishers[0].probe_route()
+                self.assertEqual((directory / run.artifacts["publisher-3.route.http"]).read_bytes(),
                                  response)
                 arguments = command.call_args.args[1]
                 self.assertIn("--noproxy", arguments)

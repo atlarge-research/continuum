@@ -6,6 +6,7 @@ import json
 import unittest
 
 from application.image_classification.src import knative_protocol as protocol
+from modules.benchmarks.knative_image_classification import measurements
 from modules.benchmarks.knative_image_classification.measurements import extract
 from tests.unit.test_knative_protocol import fixture, result
 
@@ -47,6 +48,30 @@ def parse(rows):
 
 class KnativeClassificationMeasurementsTests(unittest.TestCase):
     """Portable counts require exact invocation identity and coherent local durations."""
+
+    def test_group_retains_each_endpoint_and_uses_only_controller_window_for_group_rate(self):
+        """A summed publisher rate cannot stand in for measured group throughput."""
+        first = parse(records())
+        second = deepcopy(first)
+        second.update(elapsed_ns=400000000, achieved_rate_hz=5)
+        counts, metrics = measurements.combine({3: first, 4: second}, endpoint_ids=(3, 4),
+                                               count=2, controller_elapsed_ns=1000000000)
+        self.assertEqual(counts["requested"], 4)
+        self.assertEqual(counts["matched"], 4)
+        self.assertEqual(counts["publisher-4.matched"], 2)
+        self.assertEqual(metrics["publisher-4.achieved_rate_hz"], 5)
+        self.assertEqual(metrics["controller_group_achieved_rate_hz"], 4)
+        self.assertEqual(metrics["round_trip_ns_mean"], 1000)
+
+    def test_group_rejects_missing_extra_or_incomplete_endpoint(self):
+        """Every planned participant must contribute its entire verified finite result."""
+        first = parse(records())
+        incomplete = {**first, "matched": 1}
+        for group in ({3: first}, {3: first, 4: first, 5: first},
+                      {3: first, 4: incomplete}):
+            with self.subTest(group=group), self.assertRaises(ValueError):
+                measurements.combine(group, endpoint_ids=(3, 4), count=2,
+                                     controller_elapsed_ns=1000000000)
 
     def test_complete_matched_requests_preserve_roundtrip_and_service_durations(self):
         """Report only endpoint-local and function-local intervals."""

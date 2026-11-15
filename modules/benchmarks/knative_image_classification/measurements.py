@@ -100,3 +100,34 @@ def extract(raw, *, fixture, run_id, publisher_id, count, frequency_hz, route, h
     return {"matched": count, "attempted": count, "elapsed_ns": elapsed,
             "achieved_rate_hz": achieved, "round_trip_ns": round_trips,
             "service_duration_ns": service_durations}
+
+
+def combine(publishers, *, endpoint_ids, count, controller_elapsed_ns):
+    """Keep endpoint rates separate from the enclosing controller-monotonic group window."""
+    if (not endpoint_ids or len(endpoint_ids) != len(set(endpoint_ids))
+        or set(publishers) != set(endpoint_ids) or not _integer(count)
+        or not _integer(controller_elapsed_ns)):
+        raise ValueError("Incomplete publisher group or controller interval")
+    counts = {"publishers": len(endpoint_ids), "requested": count * len(endpoint_ids),
+              "attempted": 0, "matched": 0}
+    metrics = {"controller_group_elapsed_ns": controller_elapsed_ns}
+    for vm_id in endpoint_ids:
+        measured = publishers[vm_id]
+        if measured["matched"] != count or measured["attempted"] != count:
+            raise ValueError("Incomplete publisher group")
+        for key in ("matched", "attempted"):
+            counts[key] += measured[key]
+            counts[f"publisher-{vm_id}.{key}"] = measured[key]
+        for key in ("elapsed_ns", "achieved_rate_hz"):
+            metrics[f"publisher-{vm_id}.{key}"] = measured[key]
+    for key in ("round_trip_ns", "service_duration_ns"):
+        samples = []
+        for measured in publishers.values():
+            if len(measured[key]) != count:
+                raise ValueError("Incomplete publisher timing series")
+            samples.extend(measured[key])
+        metrics[key + "_mean"] = sum(samples) / len(samples)
+        metrics[key + "_max"] = max(samples)
+    metrics["controller_group_achieved_rate_hz"] = (
+        counts["matched"] * 1000000000 / controller_elapsed_ns)
+    return counts, metrics
