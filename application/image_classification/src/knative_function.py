@@ -22,20 +22,24 @@ SOCKET_TIMEOUT_SECONDS = 5
 
 
 class ImageClassifier:  # pylint: disable=too-few-public-methods
-    """One process owns one interpreter and serializes inference through HTTPServer."""
+    """Serialize HTTP invocations, each with its own interpreter and tensor allocation."""
 
-    def __init__(self, *, engine, numpy, images, labels, fixture, inputs, outputs):
-        self.engine = engine
+    def __init__(self, *, runtime, numpy, images, model, labels, fixture, num_threads):
+        self.runtime = runtime
         self.numpy = numpy
         self.images = images
+        self.model = model
         self.labels = labels
         self.fixture = fixture
-        self.inputs = inputs
-        self.outputs = outputs
+        self.num_threads = num_threads
 
     def classify(self, request: protocol.ClassificationRequest) -> protocol.ClassificationResult:
         """Classify verified JPEG bytes with the declared float32 MobileNet preprocessing."""
         started = time.monotonic_ns()
+        labels = self.labels.decode("utf-8").splitlines()
+        engine = self.runtime.Interpreter(model_content=self.model, num_threads=self.num_threads)
+        engine.allocate_tensors()
+        inputs, outputs = _tensor_contract(engine, self.numpy, len(labels))
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("error", self.images.DecompressionBombWarning)
@@ -56,15 +60,15 @@ class ImageClassifier:  # pylint: disable=too-few-public-methods
                 self.images.DecompressionBombError) as exc:
             raise protocol.ProtocolError("Invalid bounded JPEG") from exc
         tensor = self.numpy.expand_dims((tensor - 127.5) / 127.5, axis=0)
-        self.engine.set_tensor(self.inputs["index"], tensor)
-        self.engine.invoke()
-        values = self.numpy.squeeze(self.engine.get_tensor(self.outputs["index"])).tolist()
-        protocol.require(type(values) is list and len(values) == len(self.labels)
+        engine.set_tensor(inputs["index"], tensor)
+        engine.invoke()
+        values = self.numpy.squeeze(engine.get_tensor(outputs["index"])).tolist()
+        protocol.require(type(values) is list and len(values) == len(labels)
                           and all(type(value) in (int, float) and math.isfinite(value)
                                   and 0 <= value <= 1 for value in values),
                           "Unsupported model output")
         indices = sorted(range(len(values)), key=lambda index: (-values[index], index))[:5]
-        predictions = tuple(protocol.Prediction(index, self.labels[index], float(values[index]))
+        predictions = tuple(protocol.Prediction(index, labels[index], float(values[index]))
                             for index in indices)
         return protocol.ClassificationResult(request.identity, self.fixture.model_sha256,
                                              self.fixture.labels_sha256, predictions,
@@ -81,12 +85,13 @@ def _verified_file(path, expected, limit):
 
 def load_classifier(model_path: Path, labels_path: Path, fixture: protocol.FixtureIdentity,
                     *, num_threads: int) -> ImageClassifier:
-    """Verify source bytes and initialize exactly one supported LiteRT interpreter."""
+    """Verify immutable assets and validate the tensor contract without running inference."""
     protocol.require(type(num_threads) is int and 1 <= num_threads <= 64, "Invalid thread count")
     model = _verified_file(model_path, fixture.model_sha256, 32 * 1024 * 1024)
-    labels = _verified_file(labels_path, fixture.labels_sha256, 65536).decode("utf-8").splitlines()
-    protocol.require(len(labels) == fixture.class_count
-                      and all(0 < len(label) <= 1024 for label in labels),
+    labels = _verified_file(labels_path, fixture.labels_sha256, 65536)
+    decoded_labels = labels.decode("utf-8").splitlines()
+    protocol.require(len(decoded_labels) == fixture.class_count
+                      and all(0 < len(label) <= 1024 for label in decoded_labels),
                       "Unsupported labels")
     runtime = importlib.import_module("ai_edge_litert.interpreter")
     numpy = importlib.import_module("numpy")
@@ -94,15 +99,21 @@ def load_classifier(model_path: Path, labels_path: Path, fixture: protocol.Fixtu
     # model_content retains the verified bytes across concurrent source-file changes.
     engine = runtime.Interpreter(model_content=model, num_threads=num_threads)
     engine.allocate_tensors()
+    _tensor_contract(engine, numpy, fixture.class_count)
+    return ImageClassifier(runtime=runtime, numpy=numpy, images=images, model=model, labels=labels,
+                           fixture=fixture, num_threads=num_threads)
+
+
+def _tensor_contract(engine, numpy, class_count):
+    """Validate the supported input/output layout for each allocated interpreter."""
     inputs, outputs = engine.get_input_details(), engine.get_output_details()
     protocol.require(len(inputs) == 1 and len(outputs) == 1, "Unsupported tensor count")
     protocol.require(inputs[0]["dtype"] == numpy.float32
                       and list(inputs[0]["shape"]) == [1, 224, 224, 3]
                       and outputs[0]["dtype"] == numpy.float32
-                      and list(outputs[0]["shape"]) == [1, len(labels)],
+                      and list(outputs[0]["shape"]) == [1, class_count],
                       "Unsupported model tensor contract")
-    return ImageClassifier(engine=engine, numpy=numpy, images=images, labels=tuple(labels),
-                           fixture=fixture, inputs=inputs[0], outputs=outputs[0])
+    return inputs[0], outputs[0]
 
 
 def make_server(address: tuple[str, int], classifier: ImageClassifier,

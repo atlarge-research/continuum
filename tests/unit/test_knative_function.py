@@ -1,6 +1,7 @@
 """Inference adapter tests use explicit dependency stubs and synthetic bytes."""
 
 import dataclasses
+from copy import deepcopy
 import hashlib
 import io
 from pathlib import Path
@@ -88,20 +89,67 @@ class KnativeFunctionTests(unittest.TestCase):
         """Load one classifier through the actual startup path."""
         return function.load_classifier(self.model, self.labels, self.source, num_threads=1)
 
-    def test_persistent_engine_exact_preprocessing_and_tie_order(self):
-        """Verify persistent engine exact preprocessing and tie order."""
+    def test_per_invocation_engine_exact_preprocessing_and_tie_order(self):
+        """Each invocation allocates a distinct interpreter using the verified asset snapshot."""
+        engines = [deepcopy(self.engine) for _ in range(3)]
+        self.runtime.Interpreter.side_effect = engines
         classifier = self.load()
+        self.model.write_bytes(b"changed after verified startup")
+        self.labels.write_text("changed after verified startup")
         first = classifier.classify(request())
         classifier.classify(request())
-        self.runtime.Interpreter.assert_called_once()
-        self.engine.allocate_tensors.assert_called_once()
-        self.assertEqual(self.engine.invoke.call_count, 2)
-        self.assertEqual(self.engine.set_tensor.call_args.args[1].values, [-1, 0, 1])
+        self.assertEqual(self.runtime.Interpreter.call_count, 3)
+        for engine in engines:
+            engine.allocate_tensors.assert_called_once()
+        engines[0].invoke.assert_not_called()
+        for engine in engines[1:]:
+            engine.invoke.assert_called_once()
+            self.assertEqual(engine.set_tensor.call_args.args[1].values, [-1, 0, 1])
+        self.assertTrue(all(call.kwargs == {"model_content": b"model", "num_threads": 1}
+                            for call in self.runtime.Interpreter.call_args_list))
         self.image.resize.assert_called_with((224, 224))
         self.image.resize.return_value.convert.assert_called_with(mode="RGB")
         self.assertEqual([p.class_index for p in first.predictions], [1, 2, 0, 4, 3])
         self.assertEqual(first.predictions[0].label, "class1")
         self.assertGreaterEqual(first.service_duration_ns, 0)
+
+    def test_http_duration_includes_each_new_interpreter_setup_but_health_does_not_invoke(self):
+        """Two real handler calls time constructor/allocation/inference independently."""
+        clock = [0]
+        engines = [deepcopy(self.engine) for _ in range(3)]
+
+        def elapsed(amount):
+            clock[0] += amount
+
+        for engine in engines:
+            engine.allocate_tensors.side_effect = lambda: elapsed(30)
+            engine.invoke.side_effect = lambda: elapsed(40)
+
+        def construct(**_kwargs):
+            elapsed(20)
+            return engines.pop(0)
+
+        self.runtime.Interpreter.side_effect = construct
+        classifier = self.load()
+        with mock.patch.object(function, "HTTPServer") as server_class:
+            function.make_server(("127.0.0.1", 0), classifier, self.source)
+        handler = server_class.call_args.args[1]
+        health = FakeSocket(b"GET /healthz HTTP/1.1\r\n\r\n")
+        handler(health, ("127.0.0.1", 1), mock.Mock())
+        self.assertEqual(self.runtime.Interpreter.call_count, 1)
+        payload = protocol.encode_request(request().identity, b"jpeg", self.source)
+        raw = (b"POST /classify HTTP/1.1\r\nContent-Type: application/json\r\nContent-Length: "
+               + str(len(payload)).encode() + b"\r\n\r\n" + payload)
+        for _ in range(2):
+            sock = FakeSocket(raw)
+            with mock.patch.object(function.time, "monotonic_ns", side_effect=lambda: clock[0]):
+                handler(sock, ("127.0.0.1", 1), mock.Mock())
+            self.assertIn(b"200 OK", sock.output)
+            result_row = protocol.decode_response(bytes(sock.output).split(b"\r\n\r\n")[1],
+                                                   request(), self.source)
+            self.assertEqual(result_row.service_duration_ns, 90)
+        self.assertEqual(self.runtime.Interpreter.call_count, 3)
+        self.assertFalse(engines)
 
     def test_asset_failure_precedes_native_import(self):
         """Verify asset failure precedes native import."""
