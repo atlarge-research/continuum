@@ -96,7 +96,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
                                   container['env'])
                     guests = tuple(SimpleNamespace(vm_id=vm_id) for vm_id in ids)
                     required = runtime._expected_roles(guests)
-                    self.assertEqual(len(required), 17 + 7 * count)
+                    self.assertEqual(len(required), 18 + 7 * count)
                     for vm_id in ids:
                         self.assertIn(f'publisher.{vm_id}.inspect.json', required)
                         self.assertIn(f'publisher.{vm_id}.stdout', required)

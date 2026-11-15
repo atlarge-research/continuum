@@ -25,6 +25,7 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks import kernel_resources
 from modules.benchmarks.execution import (
     BenchmarkExecution, BenchmarkFailure, capture as _capture, publish_completion,
     docker_image_matches, owned_docker_container_matches,
@@ -51,6 +52,7 @@ class _Scope:
     endpoints: tuple
     options: dict
     images: dict
+    kernel_cohort: bool = False
 
 
 def _planned_scope(experiment, plan):
@@ -157,6 +159,7 @@ def _scope(experiment, plan, deployment, staged, forwards):
     return _Scope(
         owner, guests[controller_id], guests[worker_id],
         tuple(guests[vm_id] for vm_id in endpoint_ids), options, images,
+        experiment.provider.config.get('guest_release', '20.04') == '22.04',
     )
 
 
@@ -393,6 +396,16 @@ def _metrics(worker, publishers, expected):
     return counts, _finite(metrics)
 
 
+def _kernel_identity(record, cri):
+    """Stable native fields bracket a point; counters and timestamps may change."""
+    if cri:
+        status = record['status']
+        return (status['id'], status['metadata'], status['labels'], status['imageRef'],
+                status['logPath'], record['info']['pid'])
+    return (record['Id'], record['Name'], record['Image'], record['Config']['Image'],
+            record['Config']['Labels'], record['State']['Pid'], record['State']['Running'])
+
+
 @dataclass
 class _Publisher:
     guest: object
@@ -419,6 +432,7 @@ class _Run:
     pod: dict | None = None
     cri_id: str | None = None
     cri_log_path: str | None = None
+    kernel_samples: dict = field(default_factory=dict)
 
     @property
     def job_name(self):
@@ -607,6 +621,81 @@ class _Run:
         if failure is not None:
             raise failure
 
+    def sample_kernel(self, role, guest, cid, before_raw, *, pod_uid=None):
+        """Observe one admitted running process; preserve partial reads before failure."""
+        if not getattr(self.scope, 'kernel_cohort', False) or role in self.kernel_samples:
+            return
+        cri = role == 'subscriber'
+        sample = {'status': 'failed', 'vm_id': guest.vm_id, 'guest_uuid': guest.uuid,
+                  'before_raw': before_raw.decode('utf-8')}
+        self.kernel_samples[role] = sample
+        try:
+            before = json.loads(before_raw)
+            pid = before['info']['pid'] if cri else before['State']['Pid']
+            request = {'pid': pid, 'container_id': cid, 'runtime': 'cri' if cri else 'docker',
+                       'pod_uid': pod_uid}
+            sample['request'] = request
+            if _kernel_identity(before, cri)[0] != cid:
+                raise ValueError('Native container identity differs before kernel observation')
+            if not cri and before['State'].get('OOMKilled') is not False:
+                raise ValueError('Native publisher OOM state is missing or reports a kill')
+            allocation = resource_policy.allocations(self.scope.options)[
+                'subscriber' if cri else 'publisher']
+            arguments = kernel_resources.arguments(request)
+            raw = self.command(guest, arguments)
+            sample.update(collector_argv=list(arguments), collector_raw=raw.decode('utf-8'))
+            proof = kernel_resources.verify(json.loads(raw), request, allocation)
+            sample['proof'] = proof
+            if proof['status'] != 'matches' or proof['usage']['memory_events']['oom_kill'] != 0:
+                raise ValueError('Kernel policy is restricted or reports OOM kills')
+            arguments = (('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid) if cri else
+                         ('docker', 'container', 'inspect', cid))
+            raw = self.command(guest, arguments)
+            sample['after_raw'] = raw.decode('utf-8')
+            after = json.loads(raw)
+            if not cri:
+                after, = after
+                state = after['State']
+                if state.get('OOMKilled') is not False:
+                    raise ValueError('Native publisher OOM state is missing or reports a kill')
+                if (state.get('Running') is False and
+                    (type(state.get('ExitCode')) is not int or state['ExitCode'] != 0)):
+                    raise ValueError('Native publisher reports an unsuccessful exit')
+            first, last = _kernel_identity(before, cri), _kernel_identity(after, cri)
+            if first != last:
+                state = after.get('State', {})
+                if (not cri and first[:-2] == last[:-2] and state.get('Running') is False
+                    and state.get('Status') == 'exited' and type(state.get('Pid')) is int
+                    and state['Pid'] == 0):
+                    sample.update(status='unobserved',
+                                  detail='Admitted publisher exited before the final identity read')
+                    return
+                raise ValueError('Native container identity changed around kernel observation')
+            sample['status'] = 'observed'
+        except kernel_resources.ProcessDisappeared as error:
+            sample.update(status='unobserved', detail=str(error))
+        except BaseException as error:
+            sample['detail'] = str(error) or type(error).__name__
+            raise
+
+    def kernel_summary(self):
+        """Coverage is explicit even when an early failure prevents a live observation."""
+        enabled = getattr(self.scope, 'kernel_cohort', False)
+        expected = (('subscriber', self.scope.worker),
+                    *((f'publisher.{guest.vm_id}', guest) for guest in self.scope.endpoints))
+        samples = {role: self.kernel_samples.get(role, {
+            'status': 'unobserved' if enabled else 'unsupported_cohort',
+            'vm_id': guest.vm_id, 'guest_uuid': guest.uuid,
+            'detail': 'No admitted running process sampled' if enabled else
+                      'Kernel observation is qualified only for explicit Jammy guests',
+        }) for role, guest in expected}
+        return {'kind': 'ContinuumClassificationKernelSamples', 'schema_version': 1,
+                'status': 'complete' if all(row['status'] == 'observed'
+                                           for row in samples.values()) else 'incomplete',
+                'samples': samples,
+                'limits': 'Point observations in the guest; shared ancestors are not exclusive '
+                          'capacity; no continuous usage, peak or physical-host cap claim'}
+
     def runtime_versions(self):
         """Retain native version responses for the producer-specific inspect formats."""
         worker = self.scope.worker
@@ -722,6 +811,7 @@ class _Run:
             "subscriber", worker, cid, record, resource_policy.cri_policy,
             native_role="subscriber.inspect.json", job_uid=self.job_uid, pod_uid=meta["uid"],
         )
+        self.sample_kernel('subscriber', worker, cid, raw, pod_uid=meta['uid'])
         raw = self.command(
             worker, ("sudo", "-n", "crictl", "inspecti", "-o", "json", image.immutable_ref),
         )
@@ -752,6 +842,10 @@ class _Run:
                 result, resource_policy.docker_policy,
                 native_role=f"publisher.{publisher.guest.vm_id}.resources.inspect.json",
             )
+            if result.get('State', {}).get('Running') is True:
+                self.sample_kernel(f'publisher.{publisher.guest.vm_id}', publisher.guest,
+                                   publisher.container_id,
+                                   canonical_json(result))
         return result
 
     def create_publishers(self):
@@ -828,6 +922,7 @@ class _Run:
 
     def collect(self):
         errors = []
+        self.save('kernel_resources.json', canonical_json(self.kernel_summary()) + b'\n')
 
         def capture(operation):
             try:
@@ -931,6 +1026,7 @@ def _expected_roles(endpoints):
         "samples.csv", "measurement.json",
         "resources.requested.json", "resources.runtime.json", "subscriber.resources.json",
         "subscriber.runtime-version.txt", "subscriber.crictl-version.txt",
+        "kernel_resources.json",
     )
     return (*common, *(f"publisher.{guest.vm_id}.{artifact}"
                        for guest in endpoints
