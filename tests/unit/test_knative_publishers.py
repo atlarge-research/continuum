@@ -153,7 +153,7 @@ class KnativePublisherTests(unittest.TestCase):
             run = self.make_group(directory)
             docker = EndpointDocker(run.images["publisher"][1])
             with patch.object(runtime._Run, "command", side_effect=docker.command), \
-                 patch.object(runtime._Run, "snapshot", return_value=({}, None)):
+                 patch.object(runtime._Run, "native_snapshot", return_value=({}, None)):
                 run.publisher()
                 self.assertIsNone(run.command_deadline)
                 self.assertGreater(run.publisher_elapsed_ns, 0)
@@ -178,7 +178,7 @@ class KnativePublisherTests(unittest.TestCase):
             docker = EndpointDocker(run.images["publisher"][1],
                                     failed_endpoint=run.publishers[1].guest.vm_id)
             with patch.object(runtime._Run, "command", side_effect=docker.command), \
-                 patch.object(runtime._Run, "snapshot", return_value=({}, None)):
+                 patch.object(runtime._Run, "native_snapshot", return_value=({}, None)):
                 with self.assertRaisesRegex(RuntimeError, "publisher failed"):
                     run.publisher()
                 self.assertIsNone(run.command_deadline)
@@ -225,7 +225,7 @@ class KnativePublisherTests(unittest.TestCase):
             run = self.make_group(directory)
             docker = EndpointDocker(run.images["publisher"][1])
             with patch.object(runtime._Run, "command", side_effect=docker.command), \
-                 patch.object(runtime._Run, "snapshot", return_value=({}, None)):
+                 patch.object(runtime._Run, "native_snapshot", return_value=({}, None)):
                 run.publisher()
                 other = run.publishers[1].guest.vm_id
                 docker.records[other]["Id"] = "e" * 64

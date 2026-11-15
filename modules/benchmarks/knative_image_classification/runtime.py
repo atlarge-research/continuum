@@ -31,16 +31,29 @@ from modules.software.kubernetes.runtime_assets import check_cri_image, check_pa
 _CID = re.compile(r"[0-9a-f]{64}")
 _ARTIFACTS = ("commands.jsonl", "resources.requested.json", "service.requested.json",
               "namespace.created.json", "service.created.json", "service.final.json",
-              "workload.final.json", "publishers.json", "measurements.json")
+              "workload.final.json", "replicas.json", "publishers.json", "measurements.json")
+
+
+def _pod_identity(pod):
+    return (pod["pod_uid"], pod["node"],
+            tuple(sorted((row["role"], row["container_id"]) for row in pod["containers"])))
+
+
+class _PodReadRace(RuntimeError):
+    """A raw failed read bound to the exact replica it attempted to inspect."""
+
+    def __init__(self, pod, error):
+        super().__init__(str(error))
+        self.identity = _pod_identity(pod)
 
 
 def preflight(prepared):
-    """Admit one worker and up to eight endpoints with a fixed single replica."""
+    """Admit the selected bounded worker, endpoint and autoscaling research range."""
     planned = contract.planned_scope(prepared.experiment, prepared.plan)
     options = prepared.experiment.benchmark.config
-    if (len(planned.worker_ids) != 1 or not 1 <= len(planned.endpoint_ids) <= 8
-        or options["min_scale"] != 1 or options["max_scale"] != 1):
-        raise ValueError("Knative image runtime requires one worker, 1–8 endpoints and scale1")
+    if (not 1 <= len(planned.worker_ids) <= 2 or not 1 <= len(planned.endpoint_ids) <= 8
+        or options["min_scale"] != 1 or not 1 <= options["max_scale"] <= 5):
+        raise ValueError("Knative image runtime requires 1–2 workers, 1–8 endpoints, min1/max1–5")
 
 
 def _uid(value):
@@ -119,6 +132,8 @@ class _Run:
     command_deadline: float | None = None
     host: str | None = None
     initial_proof: dict | None = None
+    replica_timeline: list = field(default_factory=list)
+    native_pods: dict = field(default_factory=dict)
     namespace_create_attempted: bool = False
 
     def __post_init__(self):
@@ -152,9 +167,10 @@ class _Run:
         return self.guests[self.planned.controller_id]
 
     @property
-    def worker(self):
-        """Return the first slice's sole worker guest."""
-        return self.guests[self.planned.worker_ids[0]]
+    def workers(self):
+        """Bind each native worker name to its exact admitted guest."""
+        return {self.guests[vm_id].name.replace("_", ""): self.guests[vm_id]
+                for vm_id in self.planned.worker_ids}
 
 
     @property
@@ -262,7 +278,7 @@ class _Run:
         self.owned(created, contract.SERVICE, self.service_uid)
         self.save("service.created.json", created)
 
-    def snapshot(self):
+    def snapshot(self, *, require_ready=True):
         """Read and validate the ready service and its complete controller ancestry."""
         service = self.get("services.serving.knative.dev", contract.SERVICE)
         self.owned(service, contract.SERVICE, self.service_uid)
@@ -273,27 +289,41 @@ class _Run:
             snapshot[key] = self.get(resource)
         proof = observations.verify(
             snapshot, namespace=self.namespace, service_uid=self.service_uid,
-            worker=self.worker.name.replace("_", ""), options=self.options,
+            workers=tuple(self.workers), options=self.options, require_ready=require_ready,
             references={role: self.images[role][1].immutable_ref
                         for role in ("function", "queue-proxy")})
+        self.replica_timeline.append({"controller_monotonic_ns": time.monotonic_ns(),
+                                     "proof": proof})
+        if self.initial_proof is not None:
+            if self.options["max_scale"] == 1:
+                unchanged = proof == self.initial_proof
+            else:
+                unchanged = all(proof[key] == self.initial_proof[key]
+                                for key in ("host", "revision", "ancestry"))
+            if not unchanged:
+                raise ValueError("Knative workload ancestry or fixed replica changed")
         return snapshot, proof
 
     def ready(self):
         """Wait only for correctly owned incomplete descendants, under one finite deadline."""
         deadline = time.monotonic() + 600
-        while True:
-            try:
-                self.forwards.assert_live()
-                _snapshot, proof = self.snapshot()
-                self.initial_proof = proof
-                self.host = proof["host"]
-                for publisher in self.publishers:
-                    publisher.probe_route()
-                return
-            except ReadinessPending:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Knative function readiness deadline exceeded") from None
-                time.sleep(3)
+        self.command_deadline = deadline
+        try:
+            while True:
+                try:
+                    self.forwards.assert_live()
+                    _snapshot, proof = self.native_snapshot()
+                    self.initial_proof = proof
+                    self.host = proof["host"]
+                    for publisher in self.publishers:
+                        publisher.probe_route()
+                    return
+                except ReadinessPending:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("Knative function readiness deadline exceeded") from None
+                    time.sleep(min(3, max(0, deadline - time.monotonic())))
+        finally:
+            self.command_deadline = None
 
     def publisher(self):
         """Prepare every endpoint before sequential starts under one shared deadline."""
@@ -312,9 +342,7 @@ class _Run:
                 if time.monotonic() >= self.command_deadline:
                     raise TimeoutError("Knative publisher group deadline exceeded")
                 if time.monotonic() >= next_snapshot:
-                    _snapshot, proof = self.snapshot()
-                    if proof != self.initial_proof:
-                        raise ValueError("Knative replica or container changed while publishing")
+                    self.native_snapshot(require_ready=False)
                     next_snapshot = time.monotonic() + 5
                 complete = tuple(publisher.complete() for publisher in self.publishers)
                 if time.monotonic() >= self.command_deadline:
@@ -329,6 +357,9 @@ class _Run:
 
     def collect(self):
         """Retain all participants even when one has failed or remains uncertain."""
+        self.save("replicas.json", {"observations": self.replica_timeline,
+            "native_pods": [receipt for rows in self.native_pods.values() for receipt in rows],
+            "limits": "sampled API and configured CRI resources; no continuous kernel proof"})
         errors = []
         for publisher in self.publishers:
             errors.extend(f"publisher-{publisher.guest.vm_id}: " + error
@@ -346,26 +377,65 @@ class _Run:
 
     def verify_native(self):
         """Bind the measured revision to actual CRI containers, images and sandbox."""
-        snapshot, proof = self.snapshot()
-        if proof != self.initial_proof:
-            raise ValueError("Knative workload revision, Pod or container changed during the run")
+        self.command_deadline = time.monotonic() + 180
+        try:
+            snapshot, _proof = self.native_snapshot(force=True)
+        finally:
+            self.command_deadline = None
         self.save("service.final.json", snapshot["service"])
         self.save("workload.final.json", snapshot)
+
+    def native_snapshot(self, *, force=False, require_ready=True):
+        """Allow one refresh only when a CRI read raced an observed replica replacement."""
+        snapshot, proof = self.snapshot(require_ready=require_ready)
+        try:
+            self.bind_ready_pods(proof, force=force)
+        except _PodReadRace as error:
+            # Unrelated peer churn cannot authorize retrying the same failed identity.
+            refreshed, rebound = self.snapshot(require_ready=require_ready)
+            if (self.options["max_scale"] == 1 or error.identity in {
+                    _pod_identity(pod) for pod in rebound["pods"] if pod["ready"]}):
+                raise
+            self.bind_ready_pods(rebound, force=force)
+            return refreshed, rebound
+        return snapshot, proof
+
+    def bind_ready_pods(self, proof, *, force=False):
+        """Keep per-Pod receipts even when role/VM image summaries are deduplicated."""
+        for pod in proof["pods"]:
+            if not pod["ready"]:
+                continue
+            key = _pod_identity(pod)
+            if force or key not in self.native_pods:
+                try:
+                    receipt = self.bind_pod(pod)
+                except (RuntimeError, CaptureFailure) as error:
+                    self.replica_timeline.append({"controller_monotonic_ns": time.monotonic_ns(),
+                        "native_read_failed": {"pod": pod, "error": str(error)}})
+                    raise _PodReadRace(pod, error) from error
+                self.native_pods.setdefault(key, []).append(receipt)
+
+    def bind_pod(self, proof):
+        """Bind one ready Pod's function, queue and pause on its actual worker."""
+        worker = self.workers[proof["node"]]
+        first_query = len(tuple((self.directory / "benchmark").glob("query-*.json")))
         for observed in proof["containers"]:
             role = observed["role"]
             image = self.images[role][1]
-            actual = json.loads(self.command(self.worker,
+            actual = json.loads(self.command(worker,
                 ("sudo", "-n", "crictl", "inspect", "-o", "json", observed["container_id"])))
             verify_container(actual, observed, image.identity.config_digest)
             if role == "function":
                 resources.cri_policy(actual, resources.allocations(self.options)["subscriber"])
-            actual_image = json.loads(self.command(self.worker,
+            actual_image = json.loads(self.command(worker,
                 ("sudo", "-n", "crictl", "inspecti", "-o", "json", image.immutable_ref)))
             check_cri_image(actual_image, image.immutable_ref, image.identity.config_digest)
-            self.observe(role, self.worker, actual["status"]["imageId"])
-        sandboxes = json.loads(self.command(self.worker,
+            self.observe(role, worker, actual["status"]["imageId"])
+        sandboxes = json.loads(self.command(worker,
             ("sudo", "-n", "crictl", "pods", "--label", "io.kubernetes.pod.uid=" + proof["pod_uid"],
              "-o", "json")))["items"]
+        if not sandboxes:
+            raise RuntimeError("Knative workload sandbox disappeared during native reads")
         if len(sandboxes) != 1:
             raise ValueError("Expected one native Knative workload sandbox")
         sandbox, = sandboxes
@@ -374,14 +444,17 @@ class _Run:
             or _CID.fullmatch(sandbox["id"]) is None):
             raise ValueError("Knative workload sandbox Pod identity differs")
         pause = self.images["pause"][1]
-        actual = json.loads(self.command(self.worker,
+        actual = json.loads(self.command(worker,
             ("sudo", "-n", "crictl", "inspectp", "-o", "json", sandbox["id"])))
         alias = pause.immutable_ref.split("/", 1)[0] + "/" + pause.local_name
         check_pause_container(actual, sandbox["id"], pause.immutable_ref, alias)
-        actual_image = json.loads(self.command(self.worker,
+        actual_image = json.loads(self.command(worker,
             ("sudo", "-n", "crictl", "inspecti", "-o", "json", pause.immutable_ref)))
         check_cri_image(actual_image, pause.immutable_ref, pause.identity.config_digest)
-        self.observe("pause", self.worker, actual_image["status"]["id"])
+        self.observe("pause", worker, actual_image["status"]["id"])
+        last_query = len(tuple((self.directory / "benchmark").glob("query-*.json")))
+        return {"pod": proof, "vm_id": worker.vm_id,
+                "queries": [f"query-{index}" for index in range(first_query, last_query)]}
 
     def cleanup(self):
         """Attempt each independent removal only after rechecking its exact owned identity."""

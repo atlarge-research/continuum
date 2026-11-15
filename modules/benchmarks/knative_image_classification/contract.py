@@ -156,7 +156,9 @@ def service_manifest(namespace, token, worker_names, reference, options):
     resources = {"cpu": allocation["cpu_quantity"], "memory": str(allocation["memory_bytes"])}
     annotations = {"autoscaling.knative.dev/min-scale": str(options["min_scale"]),
                    "autoscaling.knative.dev/max-scale": str(options["max_scale"]),
-                   "autoscaling.knative.dev/target": "1"}
+                   "autoscaling.knative.dev/target": "1",
+                   "autoscaling.knative.dev/class": "kpa.autoscaling.knative.dev",
+                   "autoscaling.knative.dev/metric": "concurrency"}
     for category, kind in (("requests", "request"), ("limits", "limit")):
         for resource, value in QUEUE_RESOURCES[category].items():
             annotations[f"queue.sidecar.serving.knative.dev/{resource}-resource-{kind}"] = value
