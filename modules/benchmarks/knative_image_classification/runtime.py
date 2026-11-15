@@ -32,7 +32,7 @@ _CID = re.compile(r"[0-9a-f]{64}")
 _ARTIFACTS = ("commands.jsonl", "resources.requested.json", "service.requested.json",
               "namespace.created.json", "service.created.json", "service.final.json",
               "workload.final.json", "publisher.created.json", "publisher.final.json",
-              "publisher.stdout", "publisher.stderr", "measurements.json")
+              "publisher.stdout", "publisher.stderr", "measurements.json", "route.probe.http")
 
 
 def preflight(prepared):
@@ -292,11 +292,32 @@ class _Run:
                 _snapshot, proof = self.snapshot()
                 self.initial_proof = proof
                 self.host = proof["host"]
+                self.probe_route()
                 return
             except ReadinessPending:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Knative function readiness deadline exceeded") from None
                 time.sleep(3)
+
+    def probe_route(self):
+        """Require the assigned endpoint to reach the ready function through actual ingress."""
+        raw = self.command(self.endpoint, ("/usr/bin/curl", "--disable", "--noproxy", "*",
+            "--proto", "=http", "--http1.1", "--silent", "--show-error", "--max-time", "10",
+            "--max-filesize", "65536", "--include", "--header", "Host: " + self.host,
+            self.route.removesuffix("/classify") + "/healthz"), timeout=15)
+        # Curl's normal HTTP-error behavior retains headers/body here; strict status validation
+        # follows. Transport failures still fail command() with their actual partial streams.
+        self.save("route.probe.http", raw)
+        headers, separator, body = raw.partition(b"\r\n\r\n")
+        status = headers.split(b"\r\n", 1)[0].split()
+        if (not separator or len(status) < 2 or status[1] != b"200"
+            or not status[0].startswith(b"HTTP/")):
+            response = headers.split(b"\r\n", 1)[0][:200].decode("ascii", "replace")
+            raise ValueError("Endpoint Knative health route did not return HTTP 200: " + response)
+        health = json.loads(body)
+        if (not isinstance(health, dict) or set(health) != {"ready"}
+            or health["ready"] is not True):
+            raise ValueError("Unexpected function health response through Knative ingress")
 
     def publisher(self):
         """Create and run one finite resource-limited HTTP publisher."""
@@ -462,7 +483,10 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         planned, guests, images = _scope(experiment, plan, deployment, staged, forwards)
         (directory / "benchmark").mkdir(mode=0o700)
         run = _Run(directory, experiment, plan, deployment, forwards, planned, guests, images)
-        run.save("resources.requested.json", resources.requested_record(run.options))
+        requested = resources.requested_record(run.options)
+        requested["unit_policy"]["source"] = (
+            "docs/reproduction_inventory.md: R01 Figure 7 and the selected Knative case")
+        run.save("resources.requested.json", requested)
         status = "launch_failed"
         run.launch()
         status = "readiness_timeout"

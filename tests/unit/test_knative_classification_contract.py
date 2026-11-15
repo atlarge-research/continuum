@@ -130,7 +130,8 @@ class KnativeClassificationContractTests(unittest.TestCase):
         for value in ("https://classify.example", "http://user@classify.example",
                       "http://classify.example:1234", "http://classify.example/other",
                       "http://classify.example?x=1", "http://classify.example/#x",
-                      "http://classify.example\r\nInjected:x"):
+                      "http://classify.example\r\nInjected:x",
+                      "http://classify.scope.svc.cluster.local"):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 contract.route_host(value)
 

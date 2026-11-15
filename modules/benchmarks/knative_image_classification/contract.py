@@ -187,4 +187,6 @@ def route_host(value):
     if any(not part or len(part) > 63 or part.startswith("-") or part.endswith("-")
            for part in url.hostname.split(".")):
         raise ValueError("Invalid Knative Service hostname labels")
+    if url.hostname == "svc.cluster.local" or url.hostname.endswith(".svc.cluster.local"):
+        raise ValueError("Cluster-local Knative URL is not exposed through external ingress")
     return url.hostname

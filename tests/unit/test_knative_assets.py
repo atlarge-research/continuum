@@ -47,6 +47,8 @@ def fixture():
             "namespace": "knative-serving", "name": "config-network"}, "data": {}},
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
             "namespace": "knative-serving", "name": "config-features"}, "data": {}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {
+            "namespace": "knative-serving", "name": "config-domain"}, "data": {}},
         {"apiVersion": "v1", "kind": "Service", "metadata": {
             "namespace": "kourier-system", "name": "kourier"}, "spec": {
                 "type": "LoadBalancer", "selector": {"app": "gateway"}, "ports": [
@@ -165,7 +167,7 @@ class KnativeAssetsTests(unittest.TestCase):
     def test_fixed_http_route_and_duplicate_inventory(self):
         """Only HTTP 31080 is exposed and the duplicate CRD is emitted once."""
         files, inventory = self.render()
-        self.assertEqual(len(inventory), 12)
+        self.assertEqual(len(inventory), 13)
         self.assertEqual(sum(row[1] == "CustomResourceDefinition" for row in inventory), 1)
         service = next(doc for doc in self.documents() if doc["kind"] == "Service")
         self.assertEqual(service["spec"], {"type": "NodePort", "selector": {"app": "gateway"},
@@ -174,6 +176,11 @@ class KnativeAssetsTests(unittest.TestCase):
         config = next(doc for doc in self.documents()
                       if doc["metadata"]["name"] == "config-network")
         self.assertEqual(config["data"]["ingress-class"], "kourier.ingress.networking.knative.dev")
+        domain = next(doc for doc in self.documents()
+                      if doc["metadata"]["name"] == "config-domain")
+        self.assertEqual(domain["data"][assets.ROUTE_DOMAIN], "")
+        self.assertEqual({key for key in domain["data"] if not key.startswith("_")},
+                         {"continuum.test"})
         again = assets.render_manifests(dict(reversed(list(self.files.items()))), self.refs,
                                        self.placement, self.pins)
         self.assertEqual((files, inventory), again)
@@ -182,6 +189,19 @@ class KnativeAssetsTests(unittest.TestCase):
         """Changed source bytes cannot enter the transformation path."""
         self.files["fixture.yaml"] += b"\n"
         with self.assertRaisesRegex(ValueError, "source"):
+            self.render()
+
+    def test_missing_domain_configuration_cannot_silently_use_cluster_local_default(self):
+        """A source inventory lacking the externally routable domain must fail closed."""
+        documents = [doc for doc in yaml.safe_load_all(self.files["fixture.yaml"])
+                     if doc["metadata"]["name"] != "config-domain"]
+        raw = yaml.safe_dump_all(documents).encode()
+        self.files["fixture.yaml"] = raw
+        self.ledger["files"]["fixture.yaml"] = {
+            "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+        self.ledger["objects"] = [row for row in self.ledger["objects"]
+                                  if row[-1] != "config-domain"]
+        with self.assertRaisesRegex(ValueError, "transform closure"):
             self.render()
 
     def test_preexisting_object_cannot_be_adopted(self):

@@ -410,7 +410,7 @@ class KnativePreparationTests(unittest.TestCase):
         installation = runtime.KnativeInstallation((), (), (), (
             ("envoy", gateway_ref, config, (1,)), ("queue-proxy", queue_ref, config, (1, 2))),
             self.guests[:2], (1,), (2,), ())
-        for fault in (None, "ingress", "features", "container"):
+        for fault in (None, "ingress", "features", "container", "domain"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 context = replace(self.context, forwards=None, staged_images=(),
                                   evidence_root=Path(temporary))
@@ -441,7 +441,9 @@ class KnativePreparationTests(unittest.TestCase):
                                 "config-network": {"ingress-class": "wrong" if problem == "ingress"
                                     else "kourier.ingress.networking.knative.dev"},
                                 "config-features": {"kubernetes.podspec-affinity":
-                                    "disabled" if problem == "features" else "enabled"}}
+                                    "disabled" if problem == "features" else "enabled"},
+                                "config-domain": {"svc.cluster.local" if problem == "domain"
+                                                   else assets.ROUTE_DOMAIN: ""}}
                             result = {"data": values[args[4]]}
                         else:
                             raise AssertionError("Unexpected Kubernetes operation: " + str(args))

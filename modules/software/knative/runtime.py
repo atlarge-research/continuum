@@ -305,10 +305,13 @@ def _verify_platform(context, installation, documents, *, retained=False, query=
     config = kubectl("get", "configmap", "config-deployment", "-n", "knative-serving")
     network = kubectl("get", "configmap", "config-network", "-n", "knative-serving")
     features = kubectl("get", "configmap", "config-features", "-n", "knative-serving")
+    domain = kubectl("get", "configmap", "config-domain", "-n", "knative-serving")
+    domains = {key: value for key, value in domain["data"].items() if not key.startswith("_")}
     if (queue["spec"]["image"] != queue_ref
         or config["data"]["queue-sidecar-image"] != queue_ref
         or network["data"]["ingress-class"] != "kourier.ingress.networking.knative.dev"
-        or features["data"].get("kubernetes.podspec-affinity") != "enabled"):
+        or features["data"].get("kubernetes.podspec-affinity") != "enabled"
+        or domains != {assets.ROUTE_DOMAIN: ""}):
         raise ValueError("Knative queue or ingress configuration differs")
     observations.verify_nodes(kubectl("get", "nodes"), installation.guests)
     _record(context, "platform-verification.json", {

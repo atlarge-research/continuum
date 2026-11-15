@@ -16,6 +16,7 @@ from input.configuration.descriptor_discovery import resolve_image_pins
 from input.configuration.image_requirements import ImageDeclaration
 
 SOURCE = json.loads(Path(__file__).with_name("source_manifest.json").read_text(encoding="utf-8"))
+ROUTE_DOMAIN = "continuum.test"
 ROLES = ("activator", "autoscaler", "controller", "webhook", "queue-proxy",
          "kourier-controller", "envoy")
 _WORKLOADS = {
@@ -281,6 +282,10 @@ def render_manifests(files, image_refs, placement, image_pins):
         elif kind == "ConfigMap" and (namespace, name) == ("knative-serving", "config-features"):
             document.setdefault("data", {})["kubernetes.podspec-affinity"] = "enabled"
             required.add("worker-affinity")
+        elif kind == "ConfigMap" and (namespace, name) == ("knative-serving", "config-domain"):
+            document["data"] = {"_example": document.get("data", {}).get("_example", ""),
+                                ROUTE_DOMAIN: ""}
+            required.add("route-domain")
         elif kind == "Service" and (namespace, name) == ("kourier-system", "kourier"):
             spec = document["spec"]
             ports = {port["name"]: port for port in spec["ports"]}
@@ -293,7 +298,8 @@ def render_manifests(files, image_refs, placement, image_pins):
             spec["ports"] = [ports["http2"]]
             required.add("service")
     if (workloads != set(_WORKLOADS) or original_images != replaced_images
-        or required != {"queue-image", "queue-config", "ingress", "service", "worker-affinity"}):
+        or required != {"queue-image", "queue-config", "ingress", "service", "worker-affinity",
+                        "route-domain"}):
         raise ValueError("Knative image or object transform closure differs")
     inventory = tuple(sorted(objects, key=_order))
     rendered = {f"{index:03d}.yaml": yaml.safe_dump(objects[identity], sort_keys=True).encode()

@@ -132,3 +132,32 @@ class KnativeClassificationRuntimeTests(unittest.TestCase):
             self.assertEqual(receipt["resolved_inputs"]["asset_manifest_sha256"],
                              runtime.protocol.MANIFEST_SHA256)
             self.assertEqual(receipt["resolved_inputs"]["count"], 150)
+
+    def test_endpoint_probe_preserves_http_errors_and_rejects_wrong_health(self):
+        """Readiness requires the real endpoint route, with raw HTTP evidence on failures."""
+        responses = ((b"HTTP/1.1 200 OK\r\nServer: envoy\r\n\r\n{\"ready\":true}", True),
+                     (b"HTTP/1.1 404 Not Found\r\n\r\n{\"error\":\"route\"}", False),
+                     (b"HTTP/1.1 404 Not Found\r\n\r\nnot found", False),
+                     (b"HTTP/1.1 200 OK\r\n\r\n{\"ready\":false}", False),
+                     (b"HTTP/1.1 200 OK\r\n\r\n{\"ready\":1}", False))
+        for response, accepted in responses:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary) / ("a" * 32)
+                (directory / "benchmark").mkdir(parents=True)
+                run = self.make_run(directory)
+                run.planned = SimpleNamespace(endpoint_ids=(3,), controller_id=1)
+                run.guests[1] = SimpleNamespace(ip="192.0.2.1")
+                run.host = "function.scope.continuum.test"
+                with patch.object(runtime._Run, "command", return_value=response) as command:
+                    if accepted:
+                        run.probe_route()
+                    else:
+                        with self.assertRaises(ValueError):
+                            run.probe_route()
+                self.assertEqual((directory / run.artifacts["route.probe.http"]).read_bytes(),
+                                 response)
+                arguments = command.call_args.args[1]
+                self.assertIn("--noproxy", arguments)
+                self.assertIn("Host: " + run.host, arguments)
+                self.assertEqual(arguments[-1], "http://192.0.2.1:31080/healthz")
+                self.assertEqual(command.call_args.kwargs["timeout"], 15)
