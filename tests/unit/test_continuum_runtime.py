@@ -941,6 +941,30 @@ class EndpointDockerStartDiagnosticsTests(unittest.TestCase):
 
 
 class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
+    def test_long_failure_keeps_fatal_diagnostic_and_recap_in_both_error_branches(self):
+        output = ([f'completed task {index}' for index in range(100)]
+                  + ['fatal: [vm_1]: FAILED!', 'stderr: actual failed-task diagnostic']
+                  + [f'compiler output {index}' for index in range(200)]
+                  + ['PLAY RECAP', 'vm_1: failed=1'])
+        for error in ([], ['nonwarning transport error']):
+            with self.subTest(error=error):
+                with self.assertLogs(level='ERROR') as logged, self.assertRaises(SystemExit):
+                    infrastructure_ansible.check_output((output, error))
+                text = '\n'.join(logged.output)
+                self.assertIn('fatal: [vm_1]: FAILED!', text)
+                self.assertIn('stderr: actual failed-task diagnostic', text)
+                self.assertIn('PLAY RECAP', text)
+                self.assertIn('vm_1: failed=1', text)
+                self.assertNotIn('compiler output 100', text)
+                self.assertLessEqual(len(text.splitlines()), 90)
+
+    def test_short_failed_task_output_is_kept_complete(self):
+        output = ['fatal: [vm_1]: FAILED!', 'stderr: actual diagnostic', 'PLAY RECAP']
+        with self.assertLogs(level='ERROR') as logged, self.assertRaises(SystemExit):
+            infrastructure_ansible.check_output((output, []))
+        for line in output:
+            self.assertIn(line, '\n'.join(logged.output))
+
     def test_check_output_accepts_wrapped_ansible_warning_blocks(self):
         stderr_lines = [
             "[WARNING]: Module remote_tmp /root/.continuum-ansible/tmp did",

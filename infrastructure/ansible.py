@@ -765,6 +765,17 @@ def check_output(out):
         trimmed.extend(lines[-limit:])
         return trimmed
 
+    def _failed_stdout(lines):
+        # Verbose task stdout can push its preceding stderr out of a plain tail.
+        start = next((index for index, line in enumerate(lines) if "FAILED!" in line), None)
+        if start is None or start >= len(lines) - 80:
+            return _tail(lines)
+        excerpt = ["... (%i lines before failed task omitted) ..." % start] if start else []
+        excerpt.extend(lines[start:start + 60])
+        excerpt.append("... (%i lines omitted) ..." % (len(lines) - start - 80))
+        excerpt.extend(lines[-20:])
+        return excerpt
+
     # Print summary of executioo times
     summary = False
     lines = [""]
@@ -783,7 +794,7 @@ def check_output(out):
         failure_lines = ["Ansible command failed."]
         if output:
             failure_lines.append("stdout:")
-            failure_lines.extend(_tail(output))
+            failure_lines.extend(_failed_stdout(output))
         if error:
             failure_lines.append("stderr:")
             failure_lines.extend(_tail(error))
@@ -791,7 +802,7 @@ def check_output(out):
         sys.exit(1)
     elif any("FAILED!" in out for out in output):
         failure_lines = ["Ansible playbook reported FAILED!"]
-        failure_lines.extend(_tail(output))
+        failure_lines.extend(_failed_stdout(output))
         if error:
             failure_lines.append("stderr:")
             failure_lines.extend(_tail(error))
