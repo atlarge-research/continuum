@@ -832,11 +832,18 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
             "deployment_state": state,
         }
         if _fresh_network_artifacts(experiment):
-            raw = _private_bytes(directory / "network_validation.json")
-            receipt["network_validation"] = {
-                "path": "network_validation.json", "size": len(raw),
-                "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
-            }
+            try:
+                raw = _private_bytes(directory / "network_validation.json")
+            except FileNotFoundError:
+                if result.primary_failure is None:
+                    raise
+                receipt["network_validation"] = None
+                receipt["network_validation_missing"] = True
+            else:
+                receipt["network_validation"] = {
+                    "path": "network_validation.json", "size": len(raw),
+                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                }
         write_private_receipt(directory / "phase_leg.json", canonical_json(receipt) + b"\n",
                               "phase leg")
     except BaseException as exc:

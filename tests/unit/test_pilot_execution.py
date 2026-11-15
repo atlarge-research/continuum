@@ -688,6 +688,16 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertIn('rollback', self.events)
         self.assertNotIn('software', self.events)
 
+    def test_failed_network_capture_keeps_failure_receipt_when_snapshot_is_absent(self):
+        source = self.fresh_case(network=True)
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
+            self.invoke(installed_runtime=True, source=source)
+        result = raised.exception.completion
+        receipt = json.loads((result.directory / 'phase_leg.json').read_bytes())
+        self.assertIsNotNone(result.primary_failure)
+        self.assertIsNone(receipt['network_validation'])
+        self.assertTrue(receipt['network_validation_missing'])
+
     def test_benchmark_completion_requires_copied_network_artifact(self):
         self.experiment = replace(self.experiment, provider=replace(
             self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
