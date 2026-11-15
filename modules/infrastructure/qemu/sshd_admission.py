@@ -13,7 +13,7 @@ from infrastructure.pinned_image_registry import _capture
 from infrastructure.registry_forwarding import ActiveSSHDProof, _guest_destination, _ssh
 from input.configuration.image_requirements import is_valid_sha256_digest
 from input.configuration.validation_utils import is_int
-from modules.infrastructure.qemu.deployment_state import GuestAllocation
+from modules.infrastructure.qemu.deployment_state import GuestAllocation, OwnerWorkspace
 from modules.infrastructure.qemu.runtime import Deployment
 
 
@@ -250,18 +250,21 @@ if __name__ == "__main__":
 
 
 def _scope(deployment, vm_ids):
-    if not isinstance(deployment, Deployment) or len(deployment.owners) != 1:
-        raise ValueError("sshd admission requires the held local QEMU deployment")
-    owner = deployment.owners[0]
-    ssh_dir = owner.workspace / ".continuum" / "ssh"
+    if (not isinstance(deployment, Deployment) or not deployment.owners
+        or any(not isinstance(owner, OwnerWorkspace) for owner in deployment.owners)):
+        raise ValueError("sshd admission requires the held QEMU deployment")
+    owners = {owner.owner_id: owner for owner in deployment.owners}
+    if (len(owners) != len(deployment.owners) or deployment.owners[0].owner_id != 'local'
+        or len(owners) > 1 and not callable(deployment.guard_check)):
+        raise ValueError('sshd admission requires unique owners and a guarded local coordinator')
+    ssh_dir = owners['local'].workspace / ".continuum" / "ssh"
     ids = tuple(vm_ids)
     if (
-        owner.owner_id != "local"
-        or not ids
+        not ids
         or any(not is_int(vm_id) or vm_id <= 0 for vm_id in ids)
         or len(set(ids)) != len(ids)
     ):
-        raise ValueError("sshd admission requires unique assigned local VM IDs")
+        raise ValueError("sshd admission requires unique assigned VM IDs")
     if (
         deployment.ssh_key != ssh_dir / "id_rsa_continuum"
         or deployment.known_hosts != ssh_dir / "known_hosts"
@@ -272,6 +275,9 @@ def _scope(deployment, vm_ids):
         raise ValueError("sshd admission requires an exact guest binding for each assigned VM")
     for vm_id in ids:
         guest = bindings[vm_id]
+        owner = owners.get(guest.owner_id)
+        if owner is None:
+            raise ValueError(f'VM {vm_id} lacks an admitted physical owner')
         disks = (str(guest.overlay_path), str(guest.cloud_init_path))
         matches = [
             domain for domain in deployment.domains
@@ -338,17 +344,25 @@ def attest_sshd(
 ) -> dict[int, ActiveSSHDProof]:
     """Test and reload stock sshd, then reauthenticate and attest the loaded policy."""
     guests = _scope(deployment, vm_ids)
+    if deployment.guard_check is not None:
+        deployment.guard_check()
     ssh = _ssh(deployment.ssh_key, deployment.known_hosts)
     proofs = {}
     for guest in guests:
+        if deployment.guard_check is not None:
+            deployment.guard_check()
         before = _probe(ssh, guest, "reload")
         identity = _identity(before, guest)
         after = before.get("reload_after")
         if not is_int(after) or after <= 0:
             raise RuntimeError(f"VM {guest.vm_id}: invalid sshd reload evidence")
+        if deployment.guard_check is not None:
+            deployment.guard_check()
         confirmed = _probe(ssh, guest, "confirm", after=after)
         if confirmed.get("reloaded") is not True or _identity(confirmed, guest) != identity:
             raise RuntimeError(f"VM {guest.vm_id}: active sshd changed or reload was not proved")
         pid, start, digest, *_ = identity
         proofs[guest.vm_id] = ActiveSSHDProof(guest, pid, start, digest)
+    if deployment.guard_check is not None:
+        deployment.guard_check()
     return proofs

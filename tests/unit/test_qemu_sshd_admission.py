@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from infrastructure.qemu.qemu import BoundDomain
 from modules.infrastructure.qemu import sshd_admission
@@ -161,6 +161,56 @@ def _capture_rows(digest="a"):
 
 class QemuSshdAdmissionTests(unittest.TestCase):
     """Test exact guest scoping, fresh SSH proof and fixed guest-side checks."""
+
+    def multi_owner(self):
+        """Foreign disk paths remain literal owner-local identities."""
+        local = _deployment()
+        guest = replace(local.bindings[0], vm_id=2, owner_id='operator@worker',
+                        name='cloud2_operator', ip='192.168.100.3', uuid='remote-uuid',
+                        overlay_path=Path('/foreign/real-root/cloud2.qcow2'),
+                        cloud_init_path=Path('/foreign/real-root/cloud2.img'))
+        return replace(local, owners=(*local.owners, OwnerWorkspace(
+            guest.owner_id, 'operator', Path('/remote/allocation'))),
+            allocations=(*local.allocations, GuestAllocation(
+                2, guest.owner_id, guest.name, guest.ip)), bindings=(*local.bindings, guest),
+            domains=(*local.domains, BoundDomain(guest.owner_id, guest.uuid, guest.name,
+                (str(guest.overlay_path), str(guest.cloud_init_path)))), guard_check=Mock())
+
+    def test_multi_owner_scope_keeps_central_trust_and_proves_each_guest(self):
+        deployment = self.multi_owner()
+        rows = [*_capture_rows(), *(json.dumps({**json.loads(raw),
+            'connection': ['192.168.0.1', '192.168.100.3', 22]}).encode()
+            for raw in _capture_rows())]
+        with patch.object(sshd_admission, '_ssh', return_value=['/usr/bin/ssh']) as trust, \
+             patch.object(sshd_admission, '_capture', side_effect=rows) as capture:
+            proofs = sshd_admission.attest_sshd(deployment, (1, 2))
+        self.assertEqual(proofs[2].guest, deployment.bindings[1])
+        trust.assert_called_once_with(deployment.ssh_key, deployment.known_hosts)
+        self.assertEqual(capture.call_count, 4)
+        self.assertIn('cloud2_operator@192.168.100.3', capture.call_args.args[0])
+        self.assertGreaterEqual(deployment.guard_check.call_count, 4)
+
+    def test_multi_owner_mismatches_and_lost_guard_precede_transport(self):
+        deployment = self.multi_owner()
+        guest = deployment.bindings[1]
+        variants = [replace(deployment, owners=deployment.owners + deployment.owners[1:]),
+                    replace(deployment, owners=deployment.owners[1:]),
+                    replace(deployment, guard_check=None),
+                    replace(deployment, ssh_key=Path('/remote/allocation/.continuum/ssh/key')),
+                    replace(deployment, allocations=deployment.allocations[:1])]
+        variants.extend(replace(deployment, bindings=(deployment.bindings[0], replace(guest,
+            **change))) for change in ({'owner_id': 'unadmitted'}, {'owner_login': 'foreign'},
+                {'overlay_path': Path('/foreign/other.qcow2')}, {'uuid': 'wrong-uuid'}))
+        for changed in variants:
+            with self.subTest(changed=changed), patch.object(sshd_admission, '_capture') as capture:
+                with self.assertRaises(ValueError):
+                    sshd_admission.attest_sshd(changed, (1, 2))
+                capture.assert_not_called()
+        deployment.guard_check.side_effect = RuntimeError('owner lock lost')
+        with patch.object(sshd_admission, '_capture') as capture:
+            with self.assertRaisesRegex(RuntimeError, 'owner lock lost'):
+                sshd_admission.attest_sshd(deployment, (1, 2))
+        capture.assert_not_called()
 
     def test_attestation_requires_a_second_pinned_connection(self):
         """The forwarding proof binds the same live daemon and config."""
