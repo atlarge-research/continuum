@@ -1,9 +1,26 @@
 ---
+- name: Update package metadata for the pinned mosquitto package
+  ansible.builtin.apt:
+    update_cache: true
+    lock_timeout: "{{ rm_mosquitto_apt_lock_timeout }}"
+  register: rm_mosquitto_cache
+  retries: 12
+  delay: 30
+  until: rm_mosquitto_cache is succeeded
+
+- name: Check availability of the exact pinned mosquitto package
+  ansible.builtin.command:
+    argv:
+      - apt-cache
+      - show
+      - "mosquitto={{ rm_mosquitto_version }}"
+  changed_when: false
+
 - name: Install mosquitto broker package
   ansible.builtin.apt:
     name: "mosquitto={{ rm_mosquitto_version }}"
     state: present
-    update_cache: true
+    update_cache: false
     lock_timeout: "{{ rm_mosquitto_apt_lock_timeout }}"
   register: rm_mosquitto_install
   retries: 12

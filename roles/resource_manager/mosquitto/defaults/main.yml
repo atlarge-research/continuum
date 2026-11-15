@@ -1,3 +1,4 @@
 ---
-rm_mosquitto_version: "1.6.9-1"
+# Ubuntu's exact AMD64 Jammy package: https://packages.ubuntu.com/jammy/mosquitto
+rm_mosquitto_version: "{{ '2.0.11-1ubuntu1.2' if ansible_facts.get('distribution_version', '20.04') == '22.04' else '1.6.9-1' }}"
 rm_mosquitto_apt_lock_timeout: 300

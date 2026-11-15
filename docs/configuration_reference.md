@@ -28,6 +28,8 @@ Select benchmark type `knative_image_classification`, assigned to that complete 
 
 Benchmark `image_pins` has exactly `function` and `publisher` roles. Prepare/build these with the existing classification image helper's `function` and `http_publisher` roles respectively; its `http_publisher` export becomes the benchmark's `publisher` pin. An unpublished local export may use `source_ref: oci-archive:/absolute/private/path/image.oci.tar@sha256:<leaf>` plus its verified `config_digest`. The archive parent must be owned by the invoking user with mode `0700`. Images remain outside Git and publication requires separate approval. Portable results label `backend: knative` and the fixed `asset_manifest_sha256`, preserve endpoint round trips and function-local durations, and count only matched invocation and fixture identities. No cross-host clock subtraction or kernel resource-enforcement claim follows from these measurements.
 
+The shared endpoint recipe selects Mosquitto `2.0.11-1ubuntu1.2` for Ubuntu 22.04 guests, matching the [Ubuntu AMD64 package](https://packages.ubuntu.com/jammy/mosquitto), and preserves `1.6.9-1` for the default Focal cohort. Explicit role overrides remain possible. After refreshing package metadata, installation checks the exact selected version before retrying a package fetch. Retained endpoint verification derives its expected package from the authenticated prior guest-release configuration; it never upgrades or repairs the guest during verification.
+
 ## File Model
 
 An experiment references one environment profile and one software profile:

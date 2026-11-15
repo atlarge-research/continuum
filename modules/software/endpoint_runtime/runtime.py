@@ -75,19 +75,22 @@ with tempfile.TemporaryDirectory(prefix="continuum-docker-check-") as private:
 '''
 
 
-def verify_retained(context, _prior_evidence):
+def verify_retained(context, prior_evidence):
     """Check the endpoint's installed service contract without repairing it."""
+    release = prior_evidence.prior.experiment.provider.config.get("guest_release", "20.04")
+    expected_mosquitto = "2.0.11-1ubuntu1.2" if release == "22.04" else "1.6.9-1"
     for resource, guest in context.targets:
         if resource.tier != "endpoint":
             raise ValueError("retained endpoint verification requires assigned endpoints")
         for service in ("docker", "mosquitto"):
             for verb, expected in (("is-active", "active"), ("is-enabled", "enabled")):
-                if retained_query(context, guest, ("systemctl", verb, service), timeout=10) != [expected]:
+                if retained_query(context, guest, ("systemctl", verb, service),
+                                  timeout=10) != [expected]:
                     raise ValueError(f"VM {guest.vm_id}: retained {service} service differs")
         version = retained_query(context, guest, (
             "dpkg-query", "--show", "--showformat=${Version}", "mosquitto",
         ), timeout=10)
-        if version != ["1.6.9-1"]:
+        if version != [expected_mosquitto]:
             raise ValueError(f"VM {guest.vm_id}: retained Mosquitto package differs")
         info = json.loads("\n".join(retained_query(
             context, guest, ("/usr/bin/python3", "-I", "-B", "-c", _DOCKER_INFO), timeout=20,
