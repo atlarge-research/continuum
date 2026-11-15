@@ -227,6 +227,32 @@ def repin_producer(root, run, role, change, observed_change=None):
     reference["observed"]["sha256"] = hashlib.sha256(observed_path.read_bytes()).hexdigest()
 
 
+def http_producer_fixture(root, analysis):
+    """Reuse lightweight licensed-input metadata, changing only the fixed HTTP recipe roles."""
+    _selection, chosen = selection_fixture(root, analysis, flower=True)
+    run = chosen['runs'][0]
+    prefix = 'src/application/image_classification/src/'
+    for role, build_role, component in (
+        ('publisher', 'http_publisher', 'knative_publisher.py'),
+        ('subscriber', 'function', 'knative_function.py'),
+    ):
+        def change(expected, original=role, selected=build_role, program=component):
+            expected['role'] = selected
+            files = expected['files']
+            files[prefix + program] = files.pop('src/' + original + '.py')
+            files[prefix + 'knative_protocol.py'] = {'sha256': 'd' * 64, 'size': 1, 'mode': '0644'}
+        repin_producer(root, run, role, change,
+                       lambda observed, selected=build_role: observed.update(role=selected))
+    run['producers']['function'] = run['producers'].pop('subscriber')
+    images = copy.deepcopy(chosen['protocol']['observed_images'])
+    for image in images:
+        if image['role'] == 'subscriber':
+            image['role'] = 'function'
+    function = next(image for image in images if image['role'] == 'function')
+    images.extend(dict(function, role=role) for role in ('queue-proxy', 'pause'))
+    return run, images
+
+
 def prefix_run(run, prefix):
     """Keep independent synthetic runs in distinct contained subdirectories."""
     result = copy.deepcopy(run)
@@ -244,6 +270,43 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
 
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")
+
+    def test_http_producers_bind_fixed_recipes_and_exclude_backend_images(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run, images = http_producer_fixture(root, self.analysis)
+            result = self.analysis.producer_binding(root, run['producers'], images)
+            self.assertEqual(set(result['producers']), {'function', 'publisher'})
+            self.assertEqual(result['input_set'],
+                             'tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1')
+            self.assertEqual(result['producers']['function']['protocol']['sha256'], 'd' * 64)
+            self.assertEqual(len(result['producers']['publisher']['data']), 60)
+
+    def test_http_producer_substitutions_cannot_hide_behind_rehashed_receipts(self):
+        prefix = 'src/application/image_classification/src/'
+        changes = (
+            lambda value: value.update(role='subscriber'),
+            lambda value: value.pop('input_set'),
+            lambda value: value['files'].pop(prefix + 'knative_function.py'),
+            lambda value: value['files'].pop(prefix + 'knative_protocol.py'),
+            lambda value: value['files']['src/model.tflite'].update(sha256='a' * 64),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, change in enumerate(changes):
+                with self.subTest(index=index):
+                    root = Path(temporary) / str(index)
+                    root.mkdir()
+                    run, images = http_producer_fixture(root, self.analysis)
+                    repin_producer(root, run, 'function', change)
+                    with self.assertRaises(ValueError):
+                        self.analysis.producer_binding(root, run['producers'], images)
+            for extra in ('subscriber', 'unknown-provider'):
+                root = Path(temporary) / extra
+                root.mkdir()
+                run, images = http_producer_fixture(root, self.analysis)
+                images.append(dict(images[0], role=extra))
+                with self.assertRaises(ValueError):
+                    self.analysis.producer_binding(root, run['producers'], images)
 
     def test_http_reader_reextracts_native_intervals_without_image_assets(self):
         with tempfile.TemporaryDirectory() as temporary:

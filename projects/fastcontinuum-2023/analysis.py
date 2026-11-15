@@ -325,7 +325,7 @@ def _input_file(files, name):
     return {"sha256": record["sha256"], "size": record["size"]}
 
 
-def _producer_inputs(root, reference, expected, observed, role):
+def _producer_inputs(root, reference, expected, observed, role, *, program_path=None):
     """Admit the copied raw manifest for flower inputs or preserve explicit historical identity."""
     files = expected["files"]
     if "input_set" not in expected:
@@ -383,21 +383,31 @@ def _producer_inputs(root, reference, expected, observed, role):
                     raise ValueError("Producer model/label fingerprint differs")
     return {"input_set": identity, "asset_manifest_sha256": manifest_sha,
             "data": {name: _input_file(files, name) for name in sorted(required)},
-            "program": _input_file(files, f"src/{role}.py"),
+            "program": _input_file(files, program_path or f"src/{role}.py"),
             "notice": _input_file(files, "src/flower60.NOTICE.txt")
             if role == "publisher" and manifest_sha is not None else None}
 
 
 def producer_binding(root, references, observed_images):
-    """Bind existing producer receipts to every actual image leaf/config."""
+    """Bind fixed workload recipes; backend queue/pause images retain separate qualification."""
     # Receipt admission is one conjunctive identity check, not fallback alternatives.
     # pylint: disable=too-many-boolean-expressions
-    if set(references) != {image["role"] for image in observed_images}:
+    roles = {image['role'] for image in observed_images}
+    http = 'function' in roles
+    allowed = {'function', 'publisher', 'queue-proxy', 'pause'} if http else {
+        'publisher', 'subscriber'}
+    if not roles <= allowed:
+        raise ValueError('Unknown or mixed classification producer families')
+    workload_roles = {'function', 'publisher'} if http else allowed
+    images = [image for image in observed_images if image['role'] in workload_roles]
+    if (set(references) != {image['role'] for image in images}
+        or http and set(references) != workload_roles):
         raise ValueError("Missing producer source/model/data receipt")
     inputs = {}
     for role, reference in references.items():
-        if role not in {"publisher", "subscriber"}:
+        if role not in workload_roles:
             raise ValueError("Unsupported classification producer role")
+        build_role = 'http_publisher' if http and role == 'publisher' else role
         expected = pinned_json(root, reference["expected"])
         observed = pinned_json(root, reference["observed"])
         if (expected["kind"] != "ContinuumClassificationBuildInputs"
@@ -405,15 +415,28 @@ def producer_binding(root, references, observed_images):
             or expected["schema_version"] != 1 or observed["schema_version"] != 1
             or type(expected["schema_version"]) is not int
             or type(observed["schema_version"]) is not int
-            or expected["role"] != role or observed["role"] != role
+            or expected["role"] != build_role or observed["role"] != build_role
             or expected["platform"] != "linux/amd64"
             or observed["status"] != "observed"
             or observed["expected_sha256"] != reference["expected"]["sha256"]
             or expected["producer_git"]["revision"] != reference["producer_revision"]
             or expected["files"] != reference["files"]):
             raise ValueError("Producer source/model/data receipt differs")
-        inputs[role] = _producer_inputs(root, reference, expected, observed, role)
-        for image in (image for image in observed_images if image["role"] == role):
+        if http:
+            prefix = 'src/application/image_classification/src/'
+            program = prefix + ('knative_function.py' if role == 'function'
+                                 else 'knative_publisher.py')
+            protocol = prefix + 'knative_protocol.py'
+            if ('input_set' not in expected or program not in expected['files']
+                or protocol not in expected['files']):
+                raise ValueError('HTTP producers require versioned inputs and packaged sources')
+            asset_role = 'subscriber' if role == 'function' else 'publisher'
+            inputs[role] = _producer_inputs(root, reference, expected, observed, asset_role,
+                                             program_path=program)
+            inputs[role]['protocol'] = _input_file(expected['files'], protocol)
+        else:
+            inputs[role] = _producer_inputs(root, reference, expected, observed, role)
+        for image in (image for image in images if image["role"] == role):
             if any(observed["image"][key] != image[key]
                    for key in ("manifest_digest", "config_digest")):
                 raise ValueError("Producer image differs from observed leaf/config")
