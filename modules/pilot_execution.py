@@ -1324,7 +1324,8 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
             benchmark, = (phase for phase in prepared.plan.phases if phase.phase == "benchmark")
             software_images = preflight_pinned_images(software.images, transport,
                                                       mode=experiment.run.registry_refresh)
-            batch = preflight_pinned_images(benchmark.images, transport,
+            declarations = (*software.images, *benchmark.images)
+            batch = preflight_pinned_images(declarations, transport,
                                             mode=experiment.run.registry_refresh)
             require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
             preflight_owned_registry(admission.registry_port)
@@ -1373,7 +1374,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                     attempt = begin_attempt(experiment, prepared, state, directory)
                     write_private_receipt(directory / "retained/benchmark_attempt.json",
                                           attempt.serialized, "benchmark attempt snapshot")
-                    ids = tuple(sorted({i for image in benchmark.images for i in image.target_vm_ids}))
+                    ids = tuple(sorted({i for image in declarations for i in image.target_vm_ids}))
                     targets = {guest.vm_id: guest for guest in deployment.bindings if guest.vm_id in ids}
                     proofs = attest_sshd(deployment, ids)
                     registry = _enter_owned(resources, owned_registry(directory, run_id.hex,
@@ -1381,7 +1382,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                     staged = stage_pinned_images(batch, registry, transport,
                                 max_declared_blob_bytes=admission.max_declared_blob_bytes)
                     forwards = _enter_owned(resources, registry_forwards(
-                        registry, benchmark.images, staged, targets, ssh_key=deployment.ssh_key,
+                        registry, declarations, staged, targets, ssh_key=deployment.ssh_key,
                         known_hosts=deployment.known_hosts, ssh_admissions=proofs,
                     ), "forwards", progress)
                     result = run_benchmark(experiment, prepared.plan, deployment, runner,

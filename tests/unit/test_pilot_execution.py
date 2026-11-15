@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import sys
@@ -49,7 +50,7 @@ from tests.unit import test_ordinary_workload
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.test_scoped_software import flannel_fixture as _flannel_fixture
 from infrastructure.pinned_image_registry import PreparedImageBatch, StagedImage
-from infrastructure.registry_forwarding import RegistryForwards
+from infrastructure.registry_forwarding import RegistryForwards, _assigned_images
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 
 
@@ -211,11 +212,17 @@ class PilotExecutionTests(unittest.TestCase):
                 for item in declarations})
         def stage(batch, registry, *_args, **_kwargs):
             events.append("stage")
+            benchmark_phase, = (phase for phase in prepare_lock(current).plan.phases
+                                if phase.phase == "benchmark")
+            self.assertEqual({(row.owner, row.role) for row in batch.declarations},
+                {(row.owner, row.role) for row in (*software_phase.images,
+                    *(benchmark_phase.images if running_benchmark else ()))})
             return tuple(StagedImage(item.local_name,
                 f"{registry.guest_authority}/{item.local_name.partition(':')[0]}@{item.source_manifest_digest}",
                 batch.sources[(item.source_ref, item.platform, item.expected_config_digest)],
                 ((item.owner, item.role),)) for item in batch.declarations)
         def forwards(registry, declarations, staged, targets, **_kwargs):
+            _assigned_images(registry, declarations, staged)
             self.assertEqual(set(targets), {vm for item in declarations for vm in item.target_vm_ids})
             return resource("forwards", RegistryForwards(registry, tuple(targets.values()),
                              tuple(Mock(spec=["assert_live"]) for _ in targets)))
@@ -277,9 +284,12 @@ class PilotExecutionTests(unittest.TestCase):
                                     "info": {"image": images["pause"][0]}})
             elif "crictl" in args:
                 value = json.dumps({"items": [{"id": f"{index+1:064x}", "metadata": p["metadata"], "state": "SANDBOX_READY"}
-                    for index, p in enumerate(pods()) if p["spec"]["nodeName"] == guest.name.replace("_", "")]})
+                    for index, p in enumerate(pods()) if p["spec"]["nodeName"] == guest.name.replace("_", "")
+                    and ("--namespace" not in args or re.fullmatch(
+                        args[args.index("--namespace") + 1], p["metadata"]["namespace"]))]})
             else:
-                value = json.dumps({"items": pods()})
+                value = json.dumps({"items": [p for p in pods() if "-n" not in args
+                    or p["metadata"]["namespace"] == args[args.index("-n") + 1]]})
             path = context.evidence_root / f"query-{len(list(context.evidence_root.iterdir()))}.json"
             write_private_receipt(path, canonical_json({"synthetic_argv": list(args), "stdout": value}), "query")
             if fail == "lock drift":
@@ -309,7 +319,9 @@ class PilotExecutionTests(unittest.TestCase):
                 (invocation / "retained_network_validation.json").unlink()
             if fail == "network predecessor missing":
                 (invocation / "retained/software_network_validation.json").unlink()
-            image = staged[0]
+            benchmark_phase, = (phase for phase in plan.phases if phase.phase == "benchmark")
+            expected = {(row.owner, row.role) for row in benchmark_phase.images}
+            image = next(image for image in staged if set(image.bindings) & expected)
             declaration, = (d for d in plan.image_declarations if (d.owner, d.role) == image.bindings[0])
             guest = next(g for g in deployment.bindings if g.vm_id == declaration.target_vm_ids[0])
             evidence = BenchmarkExecution(exp.benchmark.descriptor.name, {}, ("fixture.stdout",),
@@ -530,6 +542,15 @@ class PilotExecutionTests(unittest.TestCase):
                 self.addCleanup(case.doCleanups)
                 result = case.benchmark_continuation(producer=producer, produce_entries=True)
                 self.assertTrue(load_result_bundle(result.parent)["acceptance"]["passed"])
+
+    def test_retained_benchmark_preserves_provider_image_bindings_in_real_forwarding_contract(self):
+        """A benchmark can consume authenticated provider images as it can in a fresh full run."""
+        case = PilotExecutionTests()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        result = case.benchmark_continuation(producer="fresh", delete=True)
+        self.assertTrue(result.is_file())
+        self.assertEqual(case.continuation[0].count("stage"), 1)
 
     def test_retained_benchmark_bundle_survives_predecessor_and_source_removal(self):
         import shutil

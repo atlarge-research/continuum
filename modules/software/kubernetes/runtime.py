@@ -265,16 +265,25 @@ def _check_guest_images(query, targets, assets, *, pull=False, modern=False):
 
 
 def _check_installed_pods(query, controller, names, targets, assets, *, attempts=5):
+    """Validate only provider-owned namespaces; other software verifies its own workloads."""
     controller_name = controller.name.replace("_", "")
     pause = assets.image("pause")
     for attempt in range(attempts):
         try:
-            pods = _json(query, controller, (
-                "kubectl", "--request-timeout=10s", "get", "pods", "-A", "-o", "json",
-            ))
+            pods = {"items": []}
+            for namespace in ("kube-system", "kube-flannel"):
+                pods["items"].extend(_json(query, controller, (
+                    "kubectl", "--request-timeout=10s", "get", "pods", "-n", namespace,
+                    "-o", "json",
+                ))["items"])
             sandboxes = check_system_pods(pods, names, controller_name, assets)
             for _resource, guest in targets:
-                listing = _json(query, guest, ("sudo", "-n", "crictl", "pods", "-o", "json"))
+                listing = {"items": []}
+                for namespace in ("kube-system", "kube-flannel"):
+                    listing["items"].extend(_json(query, guest, (
+                        "sudo", "-n", "crictl", "pods", "--namespace", "^" + namespace + "$",
+                        "-o", "json",
+                    ))["items"])
                 expected = sandboxes[guest.name.replace("_", "")]
                 for sandbox in ready_sandbox_ids(listing, expected):
                     actual = _json(query, guest, (

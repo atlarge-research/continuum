@@ -3,6 +3,7 @@
 from dataclasses import replace
 import hashlib
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -278,12 +279,15 @@ class ScopedSoftwareTests(unittest.TestCase):
                 node(guest.name.replace("_", ""), guest.ip) for guest in self.guests[:2]
             ]}
         elif args[0] == "kubectl" and "pods" in args:
-            result = {"items": self.pods()}
+            result = {"items": [row for row in self.pods() if "-n" not in args
+                or row["metadata"]["namespace"] == args[args.index("-n") + 1]]}
         elif "crictl" in args and "pods" in args:
             hostname = self.guests[vm_id - 1].name.replace("_", "")
             result = {"items": [
                 {"id": f"{index + 1:064x}", "metadata": pod["metadata"], "state": "SANDBOX_READY"}
                 for index, pod in enumerate(self.pods()) if pod["spec"]["nodeName"] == hostname
+                and ("--namespace" not in args or re.fullmatch(
+                    args[args.index("--namespace") + 1], pod["metadata"]["namespace"]))
             ]}
         elif "inspectp" in args:
             result = {"status": {"id": args[-1]}, "info": {"image": self.images["pause"][0]}}
@@ -486,9 +490,10 @@ class ScopedSoftwareTests(unittest.TestCase):
                     return [json.dumps({"status": {"id": argv[-1]},
                                         "info": {"image": "registry.k8s.io/pause:3.9"}})], []
                 if not bad_sandbox and "kubectl" in argv and "pods" in argv:
-                    pods = self.pods()
+                    output, errors = self.command(argv, **kwargs)
+                    pods = json.loads(output[0])["items"]
                     pods[0]["status"]["containerStatuses"][0]["imageID"] = "unexpected"
-                    return [json.dumps({"items": pods})], []
+                    return [json.dumps({"items": pods})], errors
                 return self.command(argv, **kwargs)
 
             with self.subTest(bad_sandbox=bad_sandbox):
@@ -498,13 +503,31 @@ class ScopedSoftwareTests(unittest.TestCase):
                         self.execute()
                 self.assertEqual(self.runner.run_scoped_playbook.call_count, 2)
 
+    def test_other_software_pods_and_sandboxes_do_not_enter_kubernetes_provider_scope(self):
+        """A complete Kubernetes provider coexists with independently verified Knative resources."""
+        pods = self.pods()
+        pods.append({"metadata": {"namespace": "knative-serving", "name": "activator-abc"},
+            "status": {"phase": "Running"},
+            "spec": {"nodeName": self.guests[0].name.replace("_", "")}})
+        with patch.object(self, "pods", return_value=pods):
+            self.execute()
+        pod_queries = [call.args[0] for call in self.runner.run_command.call_args_list
+                       if "kubectl" in call.args[0] and "pods" in call.args[0]]
+        self.assertEqual({argv[argv.index("-n") + 1] for argv in pod_queries},
+                         {"kube-system", "kube-flannel"})
+        cri_queries = [call.args[0] for call in self.runner.run_command.call_args_list
+                       if "crictl" in call.args[0] and "pods" in call.args[0]]
+        self.assertTrue(cri_queries)
+        self.assertEqual({argv[argv.index("--namespace") + 1] for argv in cri_queries},
+                         {"^kube-system$", "^kube-flannel$"})
+
     def test_unexpected_active_pod_or_ready_sandbox_prevents_endpoint_dispatch(self):
         for unexpected_pod in (True, False):
             self.runner.run_scoped_playbook.reset_mock()
 
             def rejected(argv, **kwargs):
                 output, errors = self.command(argv, **kwargs)
-                metadata = {"namespace": "default", "name": "unplanned"}
+                metadata = {"namespace": "kube-system", "name": "unplanned"}
                 if unexpected_pod and "kubectl" in argv and "pods" in argv:
                     payload = json.loads(output[0])
                     payload["items"].append({
@@ -539,11 +562,13 @@ class ScopedSoftwareTests(unittest.TestCase):
 
     def test_missing_coredns_replica_prevents_endpoint_dispatch(self):
         def incomplete(argv, **kwargs):
-            if "kubectl" in argv and "pods" in argv:
-                pods = self.pods()
+            output, errors = self.command(argv, **kwargs)
+            if ("kubectl" in argv and "pods" in argv
+                and argv[argv.index("-n") + 1] == "kube-system"):
+                pods = json.loads(output[0])["items"]
                 pods.remove(next(row for row in pods if row["metadata"]["name"].startswith("coredns-")))
-                return [json.dumps({"items": pods})], []
-            return self.command(argv, **kwargs)
+                return [json.dumps({"items": pods})], errors
+            return output, errors
 
         self.runner.run_command.side_effect = incomplete
         with patch("modules.software.kubernetes.runtime.time.sleep"):
