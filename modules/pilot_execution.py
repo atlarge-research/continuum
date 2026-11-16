@@ -520,7 +520,8 @@ def _base_installer(launch, invocation_dir, bundle, progress):
         }}
         base = {"hosts": hosts} if generic else {"children": {group: {"hosts": hosts}}}
         inventory = {"all": {
-            "vars": {**recipe.variables, "continuum_enable_mahimahi": False},
+            "vars": {**recipe.variables, "continuum_enable_mahimahi":
+                     recipe.variables.get('continuum_enable_mahimahi', False)},
             "children": {"base": base},
         }}
         with tempfile.TemporaryDirectory(prefix="base-install-", dir=invocation_dir) as scratch:
@@ -556,7 +557,32 @@ def _snapshot_fresh_network(experiment, admission, deployment, directory):
 
 def _fresh_network_artifacts(experiment):
     required = experiment.provider.config["netperf"] or experiment.infrastructure.network.emulation
-    return (("infrastructure.network_validation", "network_validation.json"),) if required else ()
+    artifacts = (
+        (("infrastructure.network_validation", "network_validation.json"),) if required else ())
+    if experiment.infrastructure.network.trace_pair is not None:
+        artifacts += (("infrastructure.replay_validation", "replay_validation.json"),)
+    return artifacts
+
+
+def _snapshot_final_replay(experiment, admission, directory, progress):
+    """Capture final guest cleanup after the deployment context closes, including failures."""
+    if directory is None or experiment.infrastructure.network.trace_pair is None:
+        return
+    source = admission.base_path/'.continuum/replay_validation.json'
+    try:
+        if not source.exists() and progress.primary is not None:
+            return  # Admission/base setup failed before any replay scope existed.
+        raw = _private_bytes(source)
+        write_private_receipt(directory/'replay_validation.json', raw, 'final replay snapshot')
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.get('schema_version') != 1:
+            raise ValueError('invalid final replay evidence')
+        if (payload.get('status') != 'complete' or payload.get('cleanup') != 'verified'):
+            if progress.primary is None and not progress.cleanup_failures:
+                raise ValueError('replay execution or live cleanup did not complete')
+    except Exception as error:  # Preserve the original phase failure and evidence uncertainty.
+        progress.cleanup_failures.append(('qemu-replay-evidence', error))
+        progress.uncertain_resources.append('qemu-replay-evidence')
 
 
 def _check_deployment(deployment):
@@ -752,6 +778,7 @@ def run_pilot(
         except BaseException as exc:
             progress.primary = exc
 
+    _snapshot_final_replay(experiment, admission, directory, progress)
     if directory is None:
         if progress.primary is not None:
             raise progress.primary
@@ -892,6 +919,7 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
         except BaseException as exc:
             if progress.primary is None:
                 progress.primary = exc
+    _snapshot_final_replay(experiment, admission, directory, progress)
     if directory is None:
         if progress.primary is not None:
             raise progress.primary

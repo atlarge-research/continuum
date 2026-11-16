@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,9 +14,72 @@ import unittest
 
 import yaml
 
+from infrastructure.qemu import qemu
+
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROOT/'roles/infrastructure/mahimahi'
+
+
+class MahimahiCanonicalSourceTests(unittest.TestCase):
+    """Admit one reviewed coordinator preparation role without relaxing arbitrary recipes."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(
+            tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
+        self.role = self.root/'roles/infrastructure/mahimahi'
+        shutil.copytree(ROLE, self.role)
+        self.entry = {'role': 'mahimahi',
+                      'when': 'continuum_enable_mahimahi | default(false)'}
+        self.config = {'base': str(self.root), 'infrastructure': {
+            'wireless_network_preset': '4g_us_verizon_mahimahi'}}
+
+    def closure(self):
+        """Exercise the real canonical role discovery and content admission."""
+        play = self.root/'base.yml'
+        play.write_text(yaml.safe_dump([{'hosts': 'base', 'roles': [self.entry]}]))
+        return qemu._canonical_source_closure(  # pylint: disable=protected-access
+            self.config, ('base.yml',), {'continuum_enable_mahimahi': True})
+
+    def test_exact_reviewed_role_enters_source_fingerprint_closure(self):
+        """The maintained coordinator tasks are explicitly admitted, not generally enabled."""
+        roles, files = self.closure()
+        self.assertEqual([name for name, _path, _vars in roles], ['mahimahi'])
+        expected = {str(self.root/'base.yml')}
+        expected.update(str(path) for path in self.role.rglob('*') if path.is_file())
+        self.assertEqual(set(files), expected)
+
+    def test_changed_missing_extra_and_linked_sources_are_rejected(self):
+        """Every admitted role file is immutable; foreign code never inherits its exception."""
+        source = self.role/'tasks/main.yml'
+        original = source.read_bytes()
+        for damage in ('changed', 'missing', 'extra', 'symlink'):
+            with self.subTest(damage=damage):
+                extra = self.role/'foreign.yml'
+                if damage == 'changed':
+                    source.write_bytes(original+b'\n')
+                elif damage == 'missing':
+                    source.unlink()
+                elif damage == 'extra':
+                    extra.write_text('foreign controller task')
+                else:
+                    extra.write_bytes(original)
+                    source.unlink()
+                    source.symlink_to(extra)
+                with self.assertRaisesRegex(ValueError, 'Mahimahi|symlink'):
+                    self.closure()
+                source.unlink(missing_ok=True)
+                source.write_bytes(original)
+                extra.unlink(missing_ok=True)
+
+    def test_role_parameters_and_public_overrides_cannot_redirect_controller_actions(self):
+        """A module or play cannot change the trusted role's cache, source or build intent."""
+        self.entry['vars'] = {'mahimahi_source_dir': '/foreign'}
+        with self.assertRaisesRegex(ValueError, 'Mahimahi|reserved'):
+            self.closure()
+        for key in ('mahimahi_source_dir', 'mahimahi_repo_url', 'mahimahi_compiler_environment'):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'reserved'):
+                qemu.validate_base_recipe_variables({key: '/foreign'})
 
 
 class MahimahiSourceCacheTests(unittest.TestCase):

@@ -468,6 +468,17 @@ def _validate_base_role_sources(path):
                 raise RuntimeError("Invalid QEMU base role task shape: %s" % source)
 
 
+# This reviewed coordinator-preparation role deliberately fetches and exports an
+# external source tree. Admit its exact implementation rather than broadening the
+# generic recipe language to arbitrary delegation, lookups and dynamic copy paths.
+_CANONICAL_MAHIMAHI_FILES = {
+    'tasks/main.yml': 'b0a03e52649a935a322efcfbc7d4132c15336d30f519152f66b782f600a7bb01',
+    'defaults/main.yml': 'f9371e409ce241e3f4461e8454257ff1d1efc12f03858ad491761f2622387798',
+    'files/packet-match-stack.patch':
+        'ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5',
+}
+
+
 def _canonical_source_closure(config, playbooks, variables):
     """Resolve supported static Ansible sources or reject an incomplete closure."""
     root = Path(config["base"])
@@ -561,7 +572,8 @@ def _canonical_source_closure(config, playbooks, variables):
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", name):
             raise ValueError("Base source requires a literal contained role name")
         condition = entry.get("when") if isinstance(entry, dict) else None
-        if (name == "mahimahi" and not _mahimahi_enabled(config)
+        if (name == "mahimahi" and not variables.get(
+            'continuum_enable_mahimahi', _mahimahi_enabled(config))
             and condition == "continuum_enable_mahimahi | default(false)"):
             return
         binary_guard = ('(continuum_install_binary_override | default(false)) '
@@ -585,6 +597,29 @@ def _canonical_source_closure(config, playbooks, variables):
             raise ValueError(f"Missing base role: {name}")
         role_dir = Path(role_dir)
         no_local_plugins(role_dir)
+        if name == 'mahimahi':
+            expected = root/'roles/infrastructure/mahimahi'
+            if (role_dir != expected or inherited or entry != {
+                'role': 'mahimahi', 'when': 'continuum_enable_mahimahi | default(false)',
+            }):
+                raise ValueError('Canonical Mahimahi requires its exact core inclusion')
+            entries = list(role_dir.rglob('*'))
+            if any(source.is_symlink() for source in entries):
+                raise ValueError('Canonical Mahimahi source is a symlink')
+            sources = [source for source in entries if not source.is_dir()]
+            if {str(source.relative_to(role_dir)) for source in sources} != set(
+                _CANONICAL_MAHIMAHI_FILES
+            ):
+                raise ValueError('Canonical Mahimahi source inventory differs')
+            for source in sources:
+                admitted = contained(source)
+                if _file_digest(admitted) != _CANONICAL_MAHIMAHI_FILES[
+                    str(source.relative_to(role_dir))
+                ]:
+                    raise ValueError('Canonical Mahimahi source differs from reviewed bytes')
+            roles.append((name, str(role_dir), {}))
+            visited.add(key)
+            return
         active.add(key)
         for source in role_dir.rglob("*"):
             if source.is_symlink() or not source.is_dir() and not source.is_file():
@@ -972,7 +1007,7 @@ def validate_base_recipe_variables(variables):
     }
     from modules.infrastructure.qemu.python_bootstrap import cache_identity
     identity = cache_identity(variables.get("continuum_guest_python_guest_release", "20.04"))
-    if any(key in reserved or key.startswith("ansible_") or (
+    if any(key in reserved or key.startswith(("ansible_", "mahimahi_", "continuum_replay_")) or (
         key.startswith("continuum_guest_python_") and key not in identity
     ) for key in variables):
         raise ValueError("Base recipe supplied a reserved core variable")
@@ -1020,7 +1055,8 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         variables = dict(recipe.variables)
     recipe_inputs = {
         "timezone": _controller_timezone() if timezone is None else timezone,
-        "mahimahi_enabled": _mahimahi_enabled(config),
+        "mahimahi_enabled": (variables.get('continuum_enable_mahimahi', False)
+                             if variables is not None else _mahimahi_enabled(config)),
     }
     image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
     if image.release != "20.04":

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 from collections.abc import Mapping
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field, replace
@@ -32,6 +33,8 @@ from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.guest_images import guest_image
 from modules.infrastructure.qemu import cpu_affinity, host_transport
+from modules.infrastructure.qemu.replay import prepare_inputs as prepare_replay_inputs
+from modules.infrastructure.qemu.replay import session as replay_session
 from modules.infrastructure.qemu.host_workspace import account_guard
 
 
@@ -92,7 +95,14 @@ def _validate_local_scope(experiment):
         raise ValueError("QEMU pilot requires a QEMU provider")
     network = experiment.infrastructure.network
     if network.wireless_preset.endswith("_mahimahi"):
-        raise ValueError("QEMU canonical runtime does not support Mahimahi replay")
+        tiers = {resource.tier for resource in experiment.infrastructure.resources}
+        if (network.trace_pair is None or not network.emulation or network.endpoint_pairs
+            or 'endpoint' not in tiers or not tiers.intersection({'cloud', 'edge'})):
+            raise ValueError('QEMU replay requires admitted endpoint-to-cloud/edge trace pairs')
+        if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase is not None
+            or not experiment.provider.config['delete_on_exit']):
+            raise ValueError('QEMU replay does not support retained execution')
+        return
     if network.emulation and network.wireless_preset not in {"4g", "5g"}:
         raise ValueError("QEMU canonical runtime requires a static 4g or 5g link preset")
 
@@ -176,6 +186,22 @@ def _select_recipes(experiment, base_recipes):
 
 def _bind_recipe(config, name, recipe):
     """Freeze the inventory values which the exact scoped installer must receive."""
+    replay = config.get('qemu_replay')
+    if replay is not None:
+        enabled = orchestration_schema.tier_from_base_name(name) in (None, 'endpoint')
+        recipe = qemu.BaseRecipe(recipe.playbooks, {
+            **recipe.variables, 'continuum_enable_mahimahi': enabled,
+        })
+    if replay is not None and orchestration_schema.tier_from_base_name(name) in (None, 'endpoint'):
+        cache = str(Path(config['infrastructure']['base_path'])/'.continuum/mahimahi')
+        identity = {key: value for key, value in replay.items() if key != 'helper_path'}
+        recipe = qemu.BaseRecipe(recipe.playbooks, {
+            **recipe.variables, 'continuum_enable_mahimahi': True,
+            'continuum_replay_inputs_sha256': hashlib.sha256(
+                json.dumps(identity, sort_keys=True).encode()).hexdigest(),
+            'mahimahi_cache_dir': cache, 'mahimahi_repo_dir': cache+'/repo',
+            'mahimahi_source_dir': cache+'/source', 'mahimahi_build_dir': '/home/mahimahi',
+        })
     if not recipe.playbooks:
         return recipe
     orchestrator = config["domains"]["software"]["modules"][0]
@@ -224,8 +250,11 @@ def validate_request(experiment, *, base_recipes=None, repo_root=None):
         "base": str(Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[3]),
         "canonical_orchestrator": orchestrator,
         "domains": {"software": {"modules": [projected]}},
-        "infrastructure": {"wireless_network_preset": ""},
+        "infrastructure": {
+            "wireless_network_preset": experiment.infrastructure.network.wireless_preset,
+        },
     }
+    prepare_replay_inputs(experiment.infrastructure.network, config['base'])
     for recipe in recipes.values():
         qemu.validate_base_recipe_sources(config, recipe)
     # Uncontributed slots still run core common setup, with the managed interpreter.
@@ -307,6 +336,9 @@ def _plan_guests(experiment, capacities, repo_root, username):
     }
     if "guest_release" in options:
         config["infrastructure"]["guest_release"] = guest_image(options["guest_release"]).release
+    replay = prepare_replay_inputs(experiment.infrastructure.network, repo)
+    if replay is not None:
+        config['qemu_replay'] = replay
     placement = options.get('placement')
     owner_by_vm = (None if placement is None else
                    {int(key): owner for key, owner in placement.items()})
@@ -873,18 +905,20 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
                 or any(link.profile is not None for link in launch.links)):
                 evidence = apply_directed_links(launch, deployment)
                 deployment = replace(deployment, network_validation_path=evidence)
-            check_guards()
-            yield deployment
-            check_guards()
-            cpu_affinity.observe(launch, bound)
-            if not delete_on_exit:
-                observed, problems = _bind_owners(launch, baselines)
-                if problems or set(observed) != set(bound):
-                    raise RuntimeError("QEMU domain bindings changed before retained completion")
-                _verify_guest_ssh(launch)
-                observed, problems = _bind_owners(launch, baselines)
-                if problems or set(observed) != set(bound):
-                    raise RuntimeError("QEMU domain bindings changed during retained final SSH")
+            with replay_session(launch, deployment):
+                check_guards()
+                yield deployment
+                check_guards()
+                cpu_affinity.observe(launch, bound)
+                if not delete_on_exit:
+                    observed, problems = _bind_owners(launch, baselines)
+                    if problems or set(observed) != set(bound):
+                        raise RuntimeError(
+                            "QEMU domain bindings changed before retained completion")
+                    _verify_guest_ssh(launch)
+                    observed, problems = _bind_owners(launch, baselines)
+                    if problems or set(observed) != set(bound):
+                        raise RuntimeError("QEMU domain bindings changed during retained final SSH")
         except BaseException:
             for owner in launch.owners:
                 owned = None if bound is None else tuple(
