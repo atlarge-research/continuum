@@ -1,0 +1,124 @@
+---
+- name: Require explicit node archive and admitted projections
+  ansible.builtin.assert:
+    that:
+      - rm_k8s_binary_override_tarball_path is defined
+      - rm_kubecontrol_node_archive_sha256 is match('^[0-9a-f]{64}$')
+      - rm_kubecontrol_node_manifest_sha256 is match('^[0-9a-f]{64}$')
+      - rm_kubecontrol_node_source_sha256 is match('^[0-9a-f]{64}$')
+      - rm_kubecontrol_node_members_json is defined
+      - rm_kubecontrol_node_native_json is defined
+      - rm_kubecontrol_node_expected_version is defined
+
+- name: Allocate private node staging directory
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: continuum-kubecontrol-
+  register: rm_kubecontrol_node_staging
+
+- name: Verify staged inputs before replacing node binaries
+  block:
+    - name: Copy admitted archive to private staging
+      ansible.builtin.copy:
+        src: "{{ rm_k8s_binary_override_tarball_path }}"
+        dest: "{{ rm_kubecontrol_node_staging.path }}/node.tar.gz"
+        mode: '0600'
+
+    - name: Hash the copied node archive
+      ansible.builtin.stat:
+        path: "{{ rm_kubecontrol_node_staging.path }}/node.tar.gz"
+        checksum_algorithm: sha256
+      register: rm_kubecontrol_node_copied
+
+    - name: Require the exact admitted archive
+      ansible.builtin.assert:
+        that: rm_kubecontrol_node_copied.stat.checksum == rm_kubecontrol_node_archive_sha256
+
+    - name: Extract only the six admitted node binaries
+      ansible.builtin.unarchive:
+        src: "{{ rm_kubecontrol_node_staging.path }}/node.tar.gz"
+        dest: "{{ rm_kubecontrol_node_staging.path }}"
+        remote_src: true
+        include:
+          - kubernetes/node/bin/kubelet
+          - kubernetes/node/bin/kubeadm
+          - kubernetes/node/bin/kubectl
+          - kubernetes/node/bin/kubectl-convert
+          - kubernetes/node/bin/kube-proxy
+          - kubernetes/node/bin/kube-log-runner
+
+    - name: Copy fixed node checker
+      ansible.builtin.copy:
+        src: check_node.py
+        dest: "{{ rm_kubecontrol_node_staging.path }}/check_node.py"
+        mode: '0600'
+
+    - name: Copy admitted scalar projections
+      ansible.builtin.copy:
+        dest: "{{ rm_kubecontrol_node_staging.path }}/expected.json"
+        mode: '0600'
+        content: >-
+          {{ {'members': rm_kubecontrol_node_members_json | from_json,
+              'native': rm_kubecontrol_node_native_json | from_json,
+              'archive_sha256': rm_kubecontrol_node_archive_sha256,
+              'manifest_sha256': rm_kubecontrol_node_manifest_sha256,
+              'source_sha256': rm_kubecontrol_node_source_sha256,
+              'version': rm_kubecontrol_node_expected_version} | to_json }}
+
+    - name: Verify staged ELF binaries and native kubelet closure before service stop
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_python_interpreter }}"
+          - "{{ rm_kubecontrol_node_staging.path }}/check_node.py"
+          - "{{ rm_kubecontrol_node_staging.path }}/kubernetes/node/bin"
+          - "{{ rm_kubecontrol_node_staging.path }}/expected.json"
+      register: rm_kubecontrol_node_observations
+      changed_when: false
+
+    - name: Preserve native loader and library observations in play output
+      ansible.builtin.debug:
+        var: rm_kubecontrol_node_observations.stdout
+
+    - name: Stop kubelet before installing verified node binaries
+      ansible.builtin.systemd:
+        name: kubelet
+        state: stopped
+        daemon_reload: true
+
+    - name: Install only the six admitted node binaries
+      ansible.builtin.copy:
+        src: "{{ rm_kubecontrol_node_staging.path }}/kubernetes/node/bin/{{ item }}"
+        dest: "/usr/bin/{{ item }}"
+        remote_src: true
+        mode: '0755'
+        force: true
+      loop: [kubelet, kubeadm, kubectl, kubectl-convert, kube-proxy, kube-log-runner]
+
+    - name: Recheck installed node binary hashes
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_python_interpreter }}"
+          - "{{ rm_kubecontrol_node_staging.path }}/check_node.py"
+          - /usr/bin
+          - "{{ rm_kubecontrol_node_staging.path }}/expected.json"
+          - --hashes-only
+      changed_when: false
+
+    - name: Configure crictl endpoints
+      ansible.builtin.copy:
+        dest: /etc/crictl.yaml
+        mode: '0644'
+        content: |
+          runtime-endpoint: unix:///run/containerd/containerd.sock
+          image-endpoint: unix:///run/containerd/containerd.sock
+
+    - name: Restart kubelet after verified node installation
+      ansible.builtin.systemd:
+        name: kubelet
+        state: started
+        daemon_reload: true
+  always:
+    - name: Remove only this invocation's node staging directory
+      ansible.builtin.file:
+        path: "{{ rm_kubecontrol_node_staging.path }}"
+        state: absent

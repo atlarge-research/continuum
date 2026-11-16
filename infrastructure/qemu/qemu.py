@@ -445,7 +445,7 @@ def _validate_base_role_sources(path):
     # Defaults are optional for arbitrary Ansible roles, not for these recipes.
     if os.path.basename(path) in {
         "netperf", "mahimahi", "k8s_prereqs", "containerd_setup", "mosquitto",
-        "k8s_binary_override", "kubeedge_prereqs", "docker_setup",
+        "k8s_binary_override", "kubecontrol_node", "kubeedge_prereqs", "docker_setup",
         "endpoint_prereqs", "endpoint_runtime",
     }:
         _recipe_yaml(os.path.join(path, "defaults", "main.yml"))
@@ -674,7 +674,8 @@ def _canonical_source_closure(config, playbooks, variables):
             raise ValueError("Base local input path must be a string")
         # Existing explicit copied-input resolution handles these admitted artifact paths.
         known = {("containerd_setup", "{{ rm_containerd_setup_config_src }}"),
-                 ("k8s_binary_override", "{{ rm_k8s_binary_override_tarball_path }}")}
+                 ("k8s_binary_override", "{{ rm_k8s_binary_override_tarball_path }}"),
+                 ("kubecontrol_node", "{{ rm_k8s_binary_override_tarball_path }}")}
         if module == "copy" and (role_name, source) in known:
             return
         directory = role_dir / ("templates" if module == "template" else "files") if role_dir else parent
@@ -713,7 +714,7 @@ def _canonical_source_closure(config, playbooks, variables):
         short_actions = {
             "apt", "apt_key", "apt_repository", "command", "copy", "dpkg_selections", "fail",
             "file", "get_url", "git", "lineinfile", "package_facts", "replace", "set_fact",
-            "stat", "systemd", "unarchive", "user", "debug", "assert", "include_tasks",
+            "stat", "systemd", "tempfile", "unarchive", "user", "debug", "assert", "include_tasks",
             "import_tasks", "include_role", "import_role", "include_vars", "template", "script",
         }
         external_actions = {"ansible.posix.sysctl", "community.general.modprobe",
@@ -885,7 +886,7 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
     inputs = {}
     relevant = {name for name, _path, _overrides in roles}
     if not relevant.intersection({"containerd_setup", "docker_setup", "k8s_binary_override",
-                                  "kubeedge_prereqs"}):
+                                  "kubecontrol_node", "kubeedge_prereqs"}):
         return copied, inputs
     context = {
         "continuum_repo_root": os.path.abspath(config.get("base", ".")),
@@ -910,12 +911,13 @@ def _copied_base_recipe_inputs(config, roles, variables=None):
     for name, path, overrides in roles:
         key = {"containerd_setup": "rm_containerd_setup_config_src",
                "k8s_binary_override": "rm_k8s_binary_override_tarball_path",
+               "kubecontrol_node": "rm_k8s_binary_override_tarball_path",
                "kubeedge_prereqs": "rm_kubeedge_prereqs_repo_major_minor"}.get(name)
         if key is None:
             continue
         defaults_path = os.path.join(path, "defaults", "main.yml")
         defaults = _recipe_yaml(defaults_path) or {}
-        if (name == "k8s_binary_override" and canonical
+        if (name in {"k8s_binary_override", "kubecontrol_node"} and canonical
             and key not in variables and key not in overrides):
             raise RuntimeError(f"Canonical base requires explicit admitted {key}")
         value = overrides.get(key, variables.get(key, defaults.get(key)))

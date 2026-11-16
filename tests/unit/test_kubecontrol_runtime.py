@@ -1,0 +1,295 @@
+"""Offline runtime composition and inert node-role failure ordering tests."""
+
+# pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
+
+import copy
+from dataclasses import replace
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import yaml
+
+from infrastructure.qemu import qemu
+from modules.software.kubecontrol import descriptor, runtime
+from modules.software.kubecontrol.node_artifact import NodeArtifact
+from tests.unit import test_kubecontrol_inputs, test_scoped_software
+
+ROOT = Path(__file__).resolve().parents[2]
+ROLE = ROOT / "roles/resource_manager/kubecontrol_node"
+SPEC = importlib.util.spec_from_file_location("kubecontrol_check_node",
+                                            ROLE / "files/check_node.py")
+CHECKER = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(CHECKER)
+
+
+class KubecontrolRuntimeTests(unittest.TestCase):
+    def artifact(self):
+        return NodeArtifact(Path("/private/node.tar.gz"), "a" * 64,
+                            {"version": "KUBE_GIT_VERSION='v1.27.0-16+abc.r03corr1'\n"},
+                            {role: "b" * 64 for role in CHECKER.ROLES}, {})
+
+    def test_base_recipe_verifies_before_build_and_binds_only_scalar_inputs(self):
+        selection = SimpleNamespace(config={"kube_version": "v1.27.0",
+                                            "node_artifact": {"manifest_sha256": "c" * 64}})
+        artifact = self.artifact()
+        with mock.patch.object(runtime, "verify_node_artifact", return_value=artifact) as verify:
+            recipe = runtime.base_recipe(selection, "127.0.0.1:5000")
+        verify.assert_called_once_with(selection.config["node_artifact"])
+        self.assertEqual(recipe.playbooks, ("modules/software/kubecontrol/base.yml",
+                                           "playbooks/infrastructure/common_base_install.yml"))
+        self.assertEqual(recipe.variables["rm_k8s_binary_override_tarball_path"],
+                         str(artifact.archive))
+        self.assertFalse(recipe.variables["continuum_install_binary_override"])
+        self.assertTrue(all(isinstance(value, (str, int, bool, float))
+                            for value in recipe.variables.values()))
+        self.assertEqual(recipe.variables["rm_kubecontrol_node_expected_version"],
+                         "v1.27.0-16+abc.r03corr1")
+        with mock.patch.object(runtime, "verify_node_artifact",
+                               side_effect=ValueError("corrupt")), \
+                mock.patch.object(runtime.kubernetes, "base_recipe") as stock:
+            with self.assertRaisesRegex(ValueError, "corrupt"):
+                runtime.base_recipe(selection, "127.0.0.1:5000")
+            stock.assert_not_called()
+
+    def test_complete_shipped_base_recipe_passes_qemu_source_admission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "node.tar.gz"
+            archive.write_bytes(b"explicit copied input; artifact verification tested separately")
+            artifact = replace(self.artifact(), archive=archive)
+            selection = SimpleNamespace(config={
+                "kube_version": "v1.27.0",
+                "node_artifact": {"manifest_sha256": "c" * 64},
+            })
+            with mock.patch.object(runtime, "verify_node_artifact", return_value=artifact):
+                recipe = runtime.base_recipe(selection, "127.0.0.1:5000")
+            config = {"base": str(ROOT), "infrastructure": {"wireless_network_preset": ""},
+                      "domains": {"software": {"modules": [{
+                          "id": "control", "type": "kubecontrol", "config": {},
+                      }]}}}
+            closure = qemu.validate_base_recipe_sources(config, recipe)
+            for source in (ROOT / "modules/software/kubecontrol/base.yml",
+                           ROLE / "tasks/main.yml", ROLE / "defaults/main.yml",
+                           ROLE / "files/check_node.py"):
+                self.assertIn(str(source), closure)
+
+    def test_runtime_keeps_identity_and_custom_selection_during_prepare_and_preflight(self):
+        helper = test_kubecontrol_inputs.KubecontrolInputTests()
+        selection = SimpleNamespace(config=helper.resolve(helper.options()))
+        context = SimpleNamespace(selection=selection)
+        with mock.patch.object(runtime.kubernetes, "preflight") as preflight:
+            runtime.preflight("experiment", "plan", selection, "actions")
+            preflight.assert_called_once_with("experiment", "plan", selection, "actions")
+        with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
+                mock.patch.object(runtime.kubernetes, "prepare",
+                                  return_value="prepared") as prepare:
+            self.assertEqual(runtime.prepare(context), "prepared")
+            prepare.assert_called_once_with(context,
+                                            expected_binary_version="v1.27.0-16+abc.r03corr1")
+        self.assertEqual(runtime.RUNTIME.module_type, "kubecontrol")
+        self.assertIsNone(runtime.RUNTIME.verify_retained)
+        self.assertTrue(all(selection.config["image_pins"][role]["source_ref"].startswith(
+            "oci-archive:")
+                            for role in ("kube-apiserver", "kube-controller-manager",
+                                         "kube-scheduler", "kube-proxy")))
+
+    def test_source_version_preserves_derivative_and_rejects_other_cohorts(self):
+        for value in ("v1.27.0", "v1.27.0-16+abc.r03corr1"):
+            self.assertEqual(runtime.source_version({"version": value}), value)
+        for value in ("v1.27.1", "v1.35.0", "fixture dirty derivative",
+                      "KUBE_GIT_VERSION='v1.27.0'\nKUBE_GIT_VERSION='v1.27.0'"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                runtime.source_version({"version": value})
+
+    def test_real_prepare_keeps_four_local_pins_through_assets_inventory_and_registry_checks(self):
+        fixture = test_scoped_software.ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        inputs = test_kubecontrol_inputs.KubecontrolInputTests()
+        selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
+                            config=inputs.resolve(inputs.options()))
+        resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
+                          if vm.vm_id in selection.assigned_vm_ids)
+        actions = tuple(SimpleNamespace(action=action) for action in
+                        selection.descriptor.plan_actions(selection, resources))
+        images = selection.descriptor.plan_images(selection, "software.module:" + selection.id,
+                                                  resources, actions)
+        staged = tuple(test_scoped_software.StagedImage(
+            image.local_name,
+            f"{fixture.authority}/{image.local_name.split(':')[0]}@{image.source_manifest_digest}",
+            test_scoped_software.ImageIdentity(test_scoped_software.LeafManifest(
+                image.source_manifest_digest,
+                test_scoped_software.BlobDescriptor(image.expected_config_digest, 1, "config"), ()),
+                "linux/amd64"), ((image.owner, image.role),)) for image in images)
+        fixture.images = {image.role: (f"{fixture.authority}/{record.local_name}",
+                                      record.immutable_ref, record.identity.config_digest)
+                          for image, record in zip(images, staged)}
+        version = "v1.27.0-16+abc.r03corr1"
+
+        def command(arguments, **kwargs):
+            if "version" in arguments and "kubeadm" in arguments:
+                return [version], []
+            return fixture.command(arguments, **kwargs)
+
+        fixture.runner.run_command.side_effect = command
+        context = SimpleNamespace(
+            selection=selection, actions=actions,
+            targets=tuple((vm, guest) for vm in resources for guest in fixture.guests
+                          if guest.vm_id == vm.vm_id),
+            runner=fixture.runner, ssh_key=fixture.key, known_hosts=fixture.known_hosts,
+            scratch=fixture.root, images=images, staged_images=staged, forwards=fixture.forwards,
+            flannel_source=fixture.flannel_source,
+        )
+        with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
+                mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(fixture.flannel_source).hexdigest()):
+            prepared = runtime.prepare(context)
+            prepared.after_action(0)
+        inventory = prepared.inventories[0]["all"]
+        self.assertEqual(set(inventory["children"]), {"cloudcontroller", "clouds"})
+        self.assertEqual(inventory["vars"]["rm_k8s_control_plane_image_repository"],
+                         fixture.authority)
+        self.assertEqual(len(images), 9)
+        self.assertEqual(sum(image.source_ref.startswith("oci-archive:") for image in images), 4)
+
+    def test_source_identity_changes_recipe_identity(self):
+        selection = SimpleNamespace(config={"kube_version": "v1.27.0",
+                                            "node_artifact": {"manifest_sha256": "c" * 64}})
+        first = self.artifact()
+        second = copy.deepcopy(first)
+        second.source["commit"] = "different explicit source"
+        with mock.patch.object(runtime, "verify_node_artifact", side_effect=[first, second]):
+            one = runtime.base_recipe(selection, "127.0.0.1:5000")
+            two = runtime.base_recipe(selection, "127.0.0.1:5000")
+        self.assertNotEqual(one.variables["rm_kubecontrol_node_source_sha256"],
+                            two.variables["rm_kubecontrol_node_source_sha256"])
+
+
+class NodeCheckerTests(unittest.TestCase):
+    def test_elf_architecture_and_declarations_are_checked_without_binutils(self):
+        path = Path("/usr/bin/true")
+        interpreter, needed = CHECKER.elf_requirements(path)
+        self.assertEqual(interpreter, "/lib64/ld-linux-x86-64.so.2")
+        self.assertIn("libc.so.6", needed)
+        declaration = {"CGO_ENABLED": "1", "ELF_needed_lines": [
+            "[Requesting program interpreter: " + interpreter + "]",
+            *["0x0000000000000001 (NEEDED) Shared library: [" + name + "]" for name in needed]]}
+        self.assertEqual(CHECKER.declared_requirements(declaration), (interpreter, needed))
+        declaration["ELF_needed_lines"].append("unrecognized requirement")
+        with self.assertRaises(ValueError):
+            CHECKER.declared_requirements(declaration)
+        with tempfile.TemporaryDirectory() as directory:
+            foreign = Path(directory) / "foreign"
+            raw = bytearray(path.read_bytes())
+            struct.pack_into("<H", raw, 18, 183)
+            foreign.write_bytes(raw)
+            with self.assertRaisesRegex(ValueError, "amd64"):
+                CHECKER.elf_requirements(foreign)
+
+    def test_zero_exit_does_not_admit_unresolved_native_symbols(self):
+        for output in (b"libc.so.6 => not found\n", b"undefined symbol: foreign\n",
+                       b"unresolved relocation\n"):
+            def process(_arguments, fixture_output=output, **kwargs):
+                kwargs["stdout"].write(fixture_output)
+                return SimpleNamespace(returncode=0)
+            with self.subTest(output=output), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(CHECKER.subprocess, "run", side_effect=process), \
+                    self.assertRaisesRegex(ValueError, "loader/relocation"):
+                CHECKER.run(["/usr/bin/ldd", "-r", "fixture"], directory)
+
+    def test_actual_inert_binary_has_resolved_target_libraries_and_native_execution(self):
+        interpreter, needed = CHECKER.elf_requirements(Path("/usr/bin/true"))
+        with tempfile.TemporaryDirectory() as directory:
+            observation = CHECKER.native_closure(Path("/usr/bin/true"), interpreter,
+                                                needed, directory)
+            self.assertTrue(needed <= set(observation["libraries"]))
+            self.assertTrue(Path(observation["loader"]["path"]).is_absolute())
+            self.assertEqual(CHECKER.run(["/usr/bin/true"], directory), "")
+
+    def test_hash_or_declared_closure_failure_precedes_native_execution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            expected = {"members": {}, "native": {}}
+            interpreter, needed = CHECKER.elf_requirements(Path("/usr/bin/true"))
+            for role in CHECKER.ROLES:
+                path = root / role
+                shutil.copyfile("/usr/bin/true", path)
+                path.chmod(0o755)
+                expected["members"][role] = CHECKER.file_hash(path)
+                expected["native"][role] = {"CGO_ENABLED": "0", "ELF_needed_lines": []}
+            with mock.patch.object(CHECKER, "native_closure") as native:
+                with self.assertRaisesRegex(ValueError, "requirements differ"):
+                    CHECKER.check(root, expected)
+                native.assert_not_called()
+                expected["members"]["kubelet"] = "0" * 64
+                with self.assertRaisesRegex(ValueError, "hash differs"):
+                    CHECKER.check(root, expected)
+                native.assert_not_called()
+            self.assertIsNotNone(interpreter)
+            self.assertTrue(needed)
+
+
+class NodeRoleTests(unittest.TestCase):
+    def test_real_local_ansible_elf_failure_precedes_stop_and_cleans_private_stage(self):
+        helper = test_kubecontrol_inputs.KubecontrolInputTests()
+        self.addCleanup(helper.doCleanups)
+        _module, manifest, option = helper.fixture()
+        executable = Path(os.sys.executable).with_name("ansible-playbook")
+        self.assertTrue(executable.is_file(), "Qualified environment must provide Ansible")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role_root = root / "roles/kubecontrol_node"
+            shutil.copytree(ROLE, role_root)
+            task_path = role_root / "tasks/main.yml"
+            tasks = yaml.safe_load(task_path.read_text())
+            marker = root / "STOP-WAS-REACHED"
+            for task in tasks[2]["block"]:
+                if "ansible.builtin.systemd" in task:
+                    # Fail closed at either sentinel, even if a checker regression reaches it.
+                    del task["ansible.builtin.systemd"]
+                    task["ansible.builtin.command"] = {"argv": [str(os.sys.executable), "-c",
+                        "from pathlib import Path; Path(" + repr(str(marker))
+                        + ").touch(); raise SystemExit(1)"]}
+            task_path.write_text(yaml.safe_dump(tasks, sort_keys=False))
+            play = [{"hosts": "localhost", "connection": "local", "gather_facts": False,
+                     "become": False, "vars": {
+                         "ansible_python_interpreter": os.sys.executable,
+                         "ansible_remote_tmp": str(root / "remote"),
+                         "rm_k8s_binary_override_tarball_path": option["archive"],
+                         "rm_kubecontrol_node_archive_sha256": option["sha256"],
+                         "rm_kubecontrol_node_manifest_sha256": option["manifest_sha256"],
+                         "rm_kubecontrol_node_source_sha256": "a" * 64,
+                         "rm_kubecontrol_node_expected_version": "v1.27.0",
+                         "rm_kubecontrol_node_members_json": json.dumps({role:
+                             manifest["node_members"]["kubernetes/node/bin/" + role]["sha256"]
+                             for role in CHECKER.ROLES}),
+                         "rm_kubecontrol_node_native_json": json.dumps(
+                             manifest["native_requirements"]),
+                     }, "roles": ["kubecontrol_node"]}]
+            play_path = root / "play.yml"
+            play_path.write_text(yaml.safe_dump(play))
+            environment = {**os.environ, "ANSIBLE_ROLES_PATH": str(root / "roles"),
+                           "ANSIBLE_LOCAL_TEMP": str(root / "local"),
+                           "ANSIBLE_STDOUT_CALLBACK": "default",
+                           "ANSIBLE_NOCOLOR": "1"}
+            result = subprocess.run([str(executable), "-i", "localhost,", str(play_path)],
+                                    env=environment, capture_output=True, text=True,
+                                    check=False, timeout=60)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Invalid ELF section bounds", result.stdout + result.stderr)
+            self.assertNotIn("TASK [kubecontrol_node : Stop kubelet", result.stdout)
+            self.assertFalse(marker.exists())
+            self.assertIn("Remove only this invocation", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

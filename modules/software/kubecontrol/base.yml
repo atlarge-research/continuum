@@ -1,0 +1,9 @@
+---
+- name: Prepare explicit kubecontrol base images
+  hosts: base_cloud:base_edge
+  become: true
+  roles:
+    - role: k8s_prereqs
+    - role: containerd_setup
+    - role: mosquitto
+    - role: kubecontrol_node

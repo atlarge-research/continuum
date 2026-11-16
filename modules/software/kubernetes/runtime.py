@@ -218,9 +218,10 @@ def _readiness(runner, controller, names, ssh_key, known_hosts, *, query=None):
     )
 
 
-def _preflight_kubeadm(query, controller, version, assets):
+def _preflight_kubeadm(query, controller, version, assets, *, expected_binary_version=None):
     query(controller, ("sudo", "-n", "test", "!", "-e", "/etc/kubernetes/admin.conf"))
-    if query(controller, ("kubeadm", "version", "-o", "short")) != [version]:
+    expected = version if expected_binary_version is None else expected_binary_version
+    if query(controller, ("kubeadm", "version", "-o", "short")) != [expected]:
         raise ValueError("installed kubeadm version does not match the resolved Kubernetes version")
     aliases = query(controller, (
         "kubeadm", "config", "images", "list",
@@ -303,7 +304,7 @@ def _check_installed_pods(query, controller, names, targets, assets, *, attempts
             time.sleep(5)
 
 
-def prepare(context):
+def prepare(context, *, expected_binary_version=None):
     """Bind staged identities and finish authenticated read-only kubeadm checks."""
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, context.images, context.staged_images,
@@ -323,7 +324,8 @@ def prepare(context):
             assets=assets,
         )
 
-    _preflight_kubeadm(query, controller, context.selection.config["kube_version"], assets)
+    _preflight_kubeadm(query, controller, context.selection.config["kube_version"], assets,
+                       expected_binary_version=expected_binary_version)
     if "cri_profile" in context.selection.config:
         cri_profile.prepare_inventory(context, inventory, assets, query)
 

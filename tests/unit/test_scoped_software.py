@@ -68,6 +68,24 @@ class KubeadmImageWarningTests(unittest.TestCase):
             "--image-repository", self.authority,
         )
 
+    def test_binary_build_version_preserves_resolved_image_alias_version(self):
+        """Custom builds must match exactly while image aliases retain their upstream version."""
+        build = "v1.27.0-16+1b4ffff113e941.r03corr1"
+        query = Mock(side_effect=[[], [build], self.aliases])
+        kubernetes_runtime._preflight_kubeadm(  # pylint: disable=protected-access
+            query, "controller", "v1.27.0", self.assets, expected_binary_version=build,
+        )
+        self.assertEqual(query.call_args.args, ("controller", self.arguments))
+        for installed, expectation in ((build, None), ("v1.27.0", build),
+                                       (build+".other", build)):
+            query = Mock(side_effect=[[], [installed]])
+            with self.subTest(installed=installed), self.assertRaisesRegex(ValueError, "version"):
+                kubernetes_runtime._preflight_kubeadm(  # pylint: disable=protected-access
+                    query, "controller", "v1.27.0", self.assets,
+                    expected_binary_version=expectation,
+                )
+            self.assertEqual(query.call_count, 2)
+
     def query(self, errors, *, arguments=None, output=None, assets=None):
         """Run the real query boundary with controlled transport output."""
         runner = Mock(spec=AnsibleRunner)

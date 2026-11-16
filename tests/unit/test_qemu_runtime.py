@@ -745,6 +745,58 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertFalse(any("k8s_binary_override" in item["path"]
                                  for item in before["base_install_fingerprints"]))
 
+    def test_kubecontrol_node_archive_bytes_enter_the_actual_base_fingerprint(self):
+        """The admitted role cannot exempt a copied archive from cache identity."""
+        qemu = runtime.qemu
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = root/'roles/resource_manager/kubecontrol_node'
+            (role/'tasks').mkdir(parents=True)
+            (role/'defaults').mkdir()
+            (role/'defaults/main.yml').write_text('{}\n', encoding='utf-8')
+            (role/'tasks/main.yml').write_text(yaml.safe_dump([{
+                'name': 'Copy the admitted node archive',
+                'ansible.builtin.copy': {
+                    'src': '{{ rm_k8s_binary_override_tarball_path }}',
+                    'dest': '/tmp/admitted-node.tar.gz', 'mode': '0600',
+                },
+            }]), encoding='utf-8')
+            for name, body in (
+                ('modules/software/kubecontrol/base.yml',
+                 [{'hosts': 'all', 'roles': ['kubecontrol_node']}]),
+                (_COMMON, [{'hosts': 'all', 'tasks': []}]),
+            ):
+                source = root/name
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_text(yaml.safe_dump(body), encoding='utf-8')
+            archive = root/'node.tar.gz'
+            archive.write_bytes(b'first artifact')
+            recipe = _recipe(('modules/software/kubecontrol/base.yml',), {
+                'rm_k8s_binary_override_tarball_path': str(archive),
+            })
+            experiment = _with_kubernetes(_experiment(Path('/allocation')))
+            launch = runtime.plan(experiment, (HostCapacity('local', (1, 2)),),
+                                  repo_root=root, username='operator', base_recipes={'k8s': recipe})
+            name, = launch.owner.base_names
+
+            def metadata():
+                return qemu._expected_base_image_metadata(
+                    launch.config, (launch.owner,), name, timezone='Etc/UTC',
+                )
+
+            before = metadata()
+            self.assertIn({'path': 'node.tar.gz', 'sha256': qemu._file_digest(archive)},
+                          before['base_install_fingerprints'])
+            archive.write_bytes(b'changed artifact, identical scalar recipe variables')
+            self.assertNotEqual(before['base_install_fingerprints'],
+                                metadata()['base_install_fingerprints'])
+            archive.unlink()
+            with self.assertRaisesRegex(RuntimeError, 'required QEMU base input'):
+                metadata()
+            launch.config['qemu_base_recipes'] = {name: _recipe(recipe.playbooks, {})}
+            with self.assertRaisesRegex(RuntimeError, 'explicit admitted'):
+                metadata()
+
     def test_endpoint_only_request_has_no_cloud_base_or_orchestrator(self):
         from tests.unit import test_pilot_execution as coordinator_fixture
         fixture = coordinator_fixture.PilotExecutionTests()
