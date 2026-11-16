@@ -591,7 +591,8 @@ class Replay:  # pylint: disable=too-many-public-methods
                 # This stdlib-only guest helper is single-threaded; the child gets a fixed cap.
                 # pylint: disable=subprocess-popen-preexec-fn
                 child = subprocess.Popen(  # pylint: disable=consider-using-with
-                    [str(TCPDUMP), '-n', '-p', '-U', '-s', '65535', '-Z', 'root', '-i', interface,
+                    [str(TCPDUMP), '--immediate-mode', '-n', '-p', '-U', '-s', '65535',
+                     '-Z', 'root', '-i', interface,
                      '-w', str(self.capture_directory/(name+'.pcap')),
                      'ip or ip6'],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic,

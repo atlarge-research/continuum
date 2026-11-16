@@ -495,6 +495,8 @@ class ReplayValidationTests(unittest.TestCase):
 
                 # pylint: disable=missing-function-docstring
                 def __init__(self, argv, **kwargs):
+                    if '--immediate-mode' not in argv or '-U' not in argv:
+                        raise AssertionError('captures require immediate delivery and packet flush')
                     if argv[-1] != 'ip or ip6':
                         raise AssertionError('validation must capture all IPv4/IPv6 L3 traffic')
                     self.returncode, self.diagnostic = None, kwargs['stderr']
