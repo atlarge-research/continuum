@@ -2,6 +2,10 @@
 schema_version: 1
 kind: ContinuumSoftware
 
+# Operator template: copy outside Git as the columbo-r03-local software profile.
+# Complete mandatory node_artifact and image_pins from admitted prepared outputs.
+# No archive location, digest, source search or personal-path fallback is supplied.
+# See projects/columbo/README.md for the closed inputs and normal CLI workflow.
 software:
   modules:
     - id: kubecontrol-main

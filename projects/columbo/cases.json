@@ -6,8 +6,15 @@
       "sha256": "1a734f22934af2f9682acfb67846b7f3c9546dc12b795fb8dad81c79727fbf1c"
     },
     "structured_configuration": {
+      "bytes": 1034,
+      "sha256": "8b7c8df1d0a2118390dcc28ac2b2cd54bd291020923852da168ec4bcaacee381"
+    },
+    "historical_structured_configuration": {
       "bytes": 825,
-      "sha256": "45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6"
+      "sha256": "45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6",
+      "path": "configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml",
+      "source_commit": "9e8f3de635a1c41f634ae6e16acbafd84d513443",
+      "scope": "Preserved pre-canonical application/pipeline configuration; not the current CLI input."
     }
   },
   "correlated_instrumentation": {
@@ -85,6 +92,29 @@
     "No wider sweep, scientific figure, statistical calibration or prediction is provided."
   ],
   "legacy_configuration": "configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg",
+  "normal_cli": {
+    "procedure_id": "empty",
+    "environment_profile": "columbo-r03-local",
+    "software_profile": "columbo-r03-local",
+    "profile_source": "Existing private operator profile lookup; no repository fallback inputs.",
+    "admission": "CONTINUUM_PILOT_ADMISSION",
+    "result_manifest": "result.json",
+    "trace_artifacts": {
+      "manifest": "benchmark/manifest.json",
+      "proof": "benchmark/proof.json",
+      "annotations": "benchmark/annotated.json",
+      "timings": "benchmark/timings.csv"
+    },
+    "job_policy": {
+      "cpu_request": "50m",
+      "memory_request": "500Mi",
+      "limits": {},
+      "image_pull_policy": "Never",
+      "sleep_seconds": 30
+    },
+    "current_outcome": "missing_required_data with all six offsets null and a nonzero CLI exit until independently bounded clock evidence exists",
+    "strict_suite_status": "Unaccepted. Existing RUN harness migration and fresh strict native/clock evidence are required before final acceptance."
+  },
   "paper": "Columbo: A Reasoning Framework for Kubernetes' Configuration Space, ICPE 2025",
   "plan_review_sha256": "d56cb3369768a082aba060593fec4cbfb9557d4ca7b747aa77fcb102fbb6e823",
   "plan_sha256": "2169a5851ea82651bb3efea314d8cf3d8f9504f8e1cc58d32257a37ba1988a3c",

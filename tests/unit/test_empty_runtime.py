@@ -4,6 +4,7 @@
 
 from copy import deepcopy
 from dataclasses import replace
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -15,6 +16,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
+from input.configuration import yaml_io
 from modules.benchmarks.empty import descriptor, runtime, trace
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
@@ -27,6 +29,8 @@ CID = 'b'*64
 SID = 'c'*64
 PIN = descriptor.IMAGE_PIN
 REF = '127.0.0.1:15300/columbo-r03-empty@'+PIN['source_ref'].partition('@')[2]
+ROOT = Path(__file__).resolve().parents[2]
+CASE = ROOT/'configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml'
 
 
 def prepared(root):
@@ -55,6 +59,25 @@ def prepared(root):
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
+def operator_profiles(root):
+    """Synthetic private inputs exercise the shipped case without binary assets or hosts."""
+    home = root/'operator-home'
+    paths = {}
+    environment = yaml.safe_load((ROOT/'configs/profiles/environment/local-qemu-cpupin.yaml')
+                                 .read_text())
+    environment['provider']['config'].update(base_path=str(root/'runtime'), guest_release='22.04',
+                                              delete_on_exit=True)
+    software = yaml.safe_load((ROOT/'configs/profiles/software/kubecontrol.yaml').read_text())
+    options = test_kubecontrol_inputs.KubecontrolInputTests().options()
+    software['software']['modules'][0]['config'].update(options)
+    for name, document in (('environment', environment), ('software', software)):
+        path = home/'.continuum/configs/profiles'/name/'columbo-r03-local.yaml'
+        path.parent.mkdir(parents=True)
+        path.write_text(yaml.safe_dump(document), encoding='utf-8')
+        paths[name] = path
+    return home, paths
+
+
 def run_fixture(root):
     directory = root/TOKEN
     (directory/'benchmark').mkdir(parents=True)
@@ -75,6 +98,56 @@ def pod_fixture():
 
 
 class EmptyRuntimeTests(unittest.TestCase):
+    def test_shipped_case_resolves_actual_private_profiles_lock_and_trusted_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            home, profiles = operator_profiles(Path(temporary))
+            with patch.object(yaml_io.Path, 'home', return_value=home):
+                scope = prepare_lock(resolve_experiment(CASE))
+            admitted = load_benchmark_runtime(scope, repo_root=ROOT)
+            self.assertEqual(admitted.procedure_id, 'empty')
+            self.assertEqual({source.path for source in scope.experiment.sources},
+                             {CASE, *profiles.values()})
+            self.assertEqual(scope.experiment.run.targets,
+                             ('infrastructure', 'software', 'benchmark'))
+            self.assertEqual([(vm.spec.cores, vm.spec.memory_gb)
+                              for vm in scope.experiment.infrastructure.resources], [(8, 32)]*2)
+            self.assertEqual(dict(scope.experiment.benchmark.config['image_pins']['worker']), PIN)
+            self.assertEqual(scope.experiment.provider.config['guest_release'], '22.04')
+            self.assertTrue(scope.experiment.provider.config['delete_on_exit'])
+            images = scope.plan.phases[-2].images
+            self.assertEqual(len(images), 9)
+            self.assertEqual({d.role for d in images if d.source_ref.startswith('oci-archive:')},
+                             {'kube-apiserver', 'kube-controller-manager',
+                              'kube-scheduler', 'kube-proxy'})
+            lock = json.loads(scope.serialized)
+            self.assertIn(str(profiles['software']), json.dumps(lock))
+        catalog = json.loads((ROOT/'projects/columbo/cases.json').read_bytes())
+        pin = catalog['configuration_pins']['structured_configuration']
+        self.assertEqual(pin, {'bytes': CASE.stat().st_size,
+                               'sha256': hashlib.sha256(CASE.read_bytes()).hexdigest()})
+        self.assertEqual(catalog['configuration_pins']['legacy_configuration'], {
+            'bytes': 445,
+            'sha256': '1a734f22934af2f9682acfb67846b7f3c9546dc12b795fb8dad81c79727fbf1c'})
+        self.assertEqual(catalog['configuration_pins']['historical_structured_configuration'][
+            'sha256'], '45a26297e9efe621aa63c9d949a24993b7ba5a727fdae7a8b873c9573a6939e6')
+        self.assertFalse(catalog['runtime_ready'])
+
+    def test_shipped_case_refuses_missing_private_profiles_or_mandatory_inputs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home, profiles = operator_profiles(root)
+            with patch.object(yaml_io.Path, 'home', return_value=root/'missing-home'), \
+                    self.assertRaises(FileNotFoundError):
+                resolve_experiment(CASE)
+            source = profiles['software'].read_text()
+            for key in ('node_artifact', 'image_pins'):
+                document = yaml.safe_load(source)
+                del document['software']['modules'][0]['config'][key]
+                profiles['software'].write_text(yaml.safe_dump(document))
+                with patch.object(yaml_io.Path, 'home', return_value=home), \
+                        self.assertRaisesRegex(ValueError, key):
+                    prepare_lock(resolve_experiment(CASE))
+
     def test_real_closed_yaml_plan_is_pure_and_exact(self):
         with tempfile.TemporaryDirectory() as temporary:
             scope = prepared(Path(temporary))

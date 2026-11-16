@@ -3,12 +3,17 @@
 # pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
 
 import argparse
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from input import input as input_module
 from input.configuration import yaml_io, yaml_parser
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.runtime_dispatch import load_benchmark_runtime
+from tests.unit import test_empty_runtime
 
 
 class ExampleConfigTests(unittest.TestCase):
@@ -49,6 +54,17 @@ class ExampleConfigTests(unittest.TestCase):
 
         for experiment_path in experiment_paths:
             with self.subTest(experiment=str(experiment_path.relative_to(root))):
+                if experiment_path == test_empty_runtime.CASE:
+                    # This shipped module case uses canonical syntax and explicit operator inputs.
+                    with tempfile.TemporaryDirectory() as temporary:
+                        home, profiles = test_empty_runtime.operator_profiles(Path(temporary))
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=home):
+                            prepared = prepare_lock(resolve_experiment(experiment_path))
+                        runtime = load_benchmark_runtime(prepared, repo_root=root)
+                        self.assertEqual(runtime.procedure_id, 'empty')
+                        self.assertEqual({source.path for source in prepared.experiment.sources},
+                                         {experiment_path, *profiles.values()})
+                    continue
                 parser = argparse.ArgumentParser(prog="example-config-test")
                 cfg = input_module.start(parser, str(experiment_path))
                 self.assertEqual(cfg["config_format"], "yaml")
