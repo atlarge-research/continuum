@@ -328,7 +328,7 @@ def _read_flannel(path: Path) -> bytes:
 
 def _software_flannel(experiment, admission):
     """Collect the existing Kubernetes asset only for its selected software owner."""
-    if not any(module.descriptor.name in {"kubernetes", "kubeedge"}
+    if not any(module.descriptor.name in {"kubernetes", "kubeedge", "kubecontrol"}
                for module in experiment.software):
         return None
     if admission.flannel_manifest is None:

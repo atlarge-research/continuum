@@ -2019,6 +2019,47 @@ class PilotExecutionTests(unittest.TestCase):
                             self.invoke(real_flannel=True)
                     self.assertEqual(self.events, [])
 
+    def kubecontrol_case(self):
+        """Resolve an actual kubecontrol selection with explicit inert artifact pins."""
+        from input.configuration.resolve_experiment import resolve_experiment
+        from tests.unit.test_kubecontrol_inputs import KubecontrolInputTests
+        documents = {
+            'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
+                            'provider': {'name': 'qemu', 'config': {'base_path': str(self.base)}}},
+            'software': {'kind': 'ContinuumSoftware', 'schema_version': 1, 'software': {
+                'modules': [{'id': 'columbo', 'type': 'kubecontrol',
+                             'assign_to': {'match': {'tier': 'cloud'}},
+                             'config': KubecontrolInputTests().options()}]}},
+            'case': {'kind': 'ContinuumExperiment', 'schema_version': 1,
+                     'use': {'environment': './environment.yaml', 'software': './software.yaml'},
+                     'run': {'targets': ['infrastructure', 'software']},
+                     'infrastructure': {'clusters': [{'id': 'cloud', 'tier': 'cloud',
+                         'resources': {'vms': {'count': 2, 'spec': {
+                             'cores': 2, 'memory_gb': 4, 'cpu_quota': 1.0}}}}]}},
+        }
+        for name, document in documents.items():
+            (self.root / (name + '.yaml')).write_text(yaml.safe_dump(document))
+        return resolve_experiment(self.root / 'case.yaml')
+
+    def test_kubecontrol_requires_an_admitted_flannel_manifest(self):
+        """The delegated Kubernetes backend cannot receive an absent Flannel asset."""
+        experiment = self.kubecontrol_case()
+        admission = replace(load_admission(self.path), flannel_manifest=None)
+        with self.assertRaisesRegex(ValueError, 'admitted flannel_manifest'):
+            pilot_execution._software_flannel(experiment, admission)
+
+    def test_kubecontrol_forwards_only_pinned_admitted_flannel_bytes(self):
+        """Read the admitted file and enforce its release pin before forwarding bytes."""
+        experiment = self.kubecontrol_case()
+        admission = load_admission(self.path)
+        contents = self.manifest.read_bytes()
+        with patch.object(pilot_execution, 'FLANNEL_MANIFEST_SHA256',
+                          hashlib.sha256(contents).hexdigest()):
+            self.assertEqual(pilot_execution._software_flannel(experiment, admission), contents)
+            self.manifest.write_bytes(b'changed after admission')
+            with self.assertRaisesRegex(ValueError, 'exact release hash'):
+                pilot_execution._software_flannel(experiment, admission)
+
     def test_provider_recipe_validation_rejects_before_image_transport(self):
         with patch.object(qemu_runtime, "validate_request", side_effect=ValueError("pure QEMU")):
             with self.assertRaisesRegex(ValueError, "pure QEMU"):
