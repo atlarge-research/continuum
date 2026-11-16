@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+"""Owned guest replay lifecycle, adapted from Continuum sibling 543b23fb5bd1.
+
+This file is staged intact on admitted guests and uses only Python 3.8+ stdlib.
+Providers supply layout and input identities; discovery and transport stay outside it.
+"""
+
+import argparse
+import fcntl
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import signal
+import stat
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+
+RUNTIME_ROOT = Path('/run/continuum-replay')
+BUILD_ROOT = Path('/home/mahimahi')
+BINARY = Path('/usr/local/bin/mm-link')
+OUTER, INNER = '10.0.0.1', '10.0.0.2'
+TABLE, PRIORITY = '200', '20000'
+_INTERFACE = re.compile(r'[a-zA-Z0-9_.-]{1,15}\Z')
+_SHA = re.compile(r'[0-9a-f]{64}\Z')
+
+
+def run(command, check=True):
+    """Run bounded native argv without a shell."""
+    result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=False)
+    if check and result.returncode:
+        raise subprocess.CalledProcessError(
+            result.returncode, command, result.stdout, result.stderr)
+    return result
+
+
+def _unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate replay field: '+key)
+        result[key] = value
+    return result
+
+
+def _json(raw):
+    return json.loads(raw, object_pairs_hook=_unique)
+
+
+def _address(value):
+    address = ipaddress.IPv4Address(value)
+    if (str(address) != value or address.is_unspecified or address.is_loopback
+        or address.is_multicast or int(address) == 2**32-1):
+        raise ValueError('expected a canonical unicast address')
+    return value
+
+
+def _protected_file(path, owner=0, modes=(0o600, 0o644)):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != owner or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) not in modes):
+        raise RuntimeError('unprotected replay file: '+str(path))
+    return info
+
+
+def _private_directory(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700):
+        raise RuntimeError('unprotected replay directory: '+str(path))
+
+
+def validate_trace(path, expected):
+    """Verify exact trace bytes and nondecreasing integer packet-opportunity timestamps."""
+    digest, previous, count = hashlib.sha256(), -1, 0
+    if not stat.S_ISREG(Path(path).lstat().st_mode):
+        raise ValueError('trace must be a regular file')
+    with Path(path).open('rb') as stream:
+        for line in stream:
+            digest.update(line)
+            text = line.strip()
+            if not text or not all(48 <= byte <= 57 for byte in text):
+                raise ValueError('trace contains a non-integer timestamp')
+            value = int(text)
+            if value < previous:
+                raise ValueError('trace timestamps decrease')
+            previous, count = value, count+1
+    if not count or previous <= 0 or 'sha256:'+digest.hexdigest() != expected:
+        raise ValueError('trace bytes or positive-duration schedule differ from admission')
+    return {'path': str(path), 'sha256': expected, 'packets': count, 'duration_ms': previous}
+
+
+class Replay:
+    """One admitted invocation on one guest; no provider or address allocation logic."""
+
+    def __init__(self, spec):
+        required = {'invocation_id', 'address', 'interface', 'targets',
+                    'management_destinations', 'traces', 'expected_build_recipe'}
+        if not isinstance(spec, dict) or set(spec) != required:
+            raise ValueError('incomplete or unexpected replay specification')
+        if not isinstance(spec['invocation_id'], str) or not isinstance(spec['address'], str):
+            raise ValueError('replay invocation and guest address must be strings')
+        identifier = UUID(spec['invocation_id'])
+        if str(identifier) != spec['invocation_id']:
+            raise ValueError('replay invocation must be a canonical UUID')
+        self.address = ipaddress.IPv4Interface(spec['address'])
+        _address(str(self.address.ip))
+        if (str(self.address) != spec['address'] or
+            any(ipaddress.IPv4Address(value) in self.address.network for value in (INNER, OUTER))):
+            raise ValueError('guest prefix conflicts with replay namespace addresses')
+        self.interface = spec['interface']
+        if not isinstance(self.interface, str) or not _INTERFACE.fullmatch(self.interface):
+            raise ValueError('invalid replay physical interface')
+        if not isinstance(spec['targets'], list) or not spec['targets']:
+            raise ValueError('replay requires explicit target routes')
+        self.targets = {}
+        for target in spec['targets']:
+            if not isinstance(target, dict) or set(target) != {'address', 'gateway'}:
+                raise ValueError('target requires address and optional gateway value')
+            address = _address(target['address'])
+            gateway = target['gateway']
+            if address in self.targets or address in (str(self.address.ip), INNER, OUTER):
+                raise ValueError('duplicate or invalid replay target')
+            if gateway is not None:
+                _address(gateway)
+                if (ipaddress.IPv4Address(gateway) not in self.address.network
+                    or gateway == str(self.address.ip)):
+                    raise ValueError('gateway must be admitted on the physical guest prefix')
+            elif ipaddress.IPv4Address(address) not in self.address.network:
+                raise ValueError('off-link replay target requires its physical gateway')
+            self.targets[address] = gateway
+        management = spec['management_destinations']
+        if (not isinstance(management, list) or not management
+            or not all(isinstance(value, str) for value in management)
+            or len(set(management)) != len(management)):
+            raise ValueError('replay requires distinct explicit management destinations')
+        for value in management:
+            _address(value)
+            if value in self.targets or value in (INNER, OUTER, str(self.address.ip)):
+                raise ValueError('target and management bypass destinations must be disjoint')
+        traces = spec['traces']
+        if not isinstance(traces, dict) or set(traces) != {'uplink', 'downlink'}:
+            raise ValueError('replay requires both directional trace identities')
+        for item in traces.values():
+            if not isinstance(item, dict) or set(item) != {'path', 'sha256'}:
+                raise ValueError('staged trace requires a path and sha256')
+            if (not isinstance(item['path'], str) or not Path(item['path']).is_absolute()
+                or '\x00' in item['path'] or not isinstance(item['sha256'], str)
+                or not re.fullmatch(r'sha256:[0-9a-f]{64}', item['sha256'])):
+                raise ValueError('invalid staged guest trace identity')
+        recipe = spec['expected_build_recipe']
+        if not isinstance(recipe, dict) or set(recipe) != {
+            'source_revision', 'patch_sha256', 'role_sha256', 'compiler_environment'}:
+            raise ValueError('incomplete expected replay build recipe')
+        if (not isinstance(recipe['source_revision'], str)
+            or not re.fullmatch(r'[0-9a-f]{40}', recipe['source_revision'])
+            or any(not isinstance(recipe[key], str) or not _SHA.fullmatch(recipe[key])
+                   for key in ('patch_sha256', 'role_sha256'))
+            or not isinstance(recipe['compiler_environment'], dict)):
+            raise ValueError('invalid replay source/patch/recipe identity')
+        if (set(recipe['compiler_environment']) != {'CC', 'CXX'}
+            or any(not isinstance(value, str) or not Path(value).is_absolute()
+                   for value in recipe['compiler_environment'].values())):
+            raise ValueError('invalid expected replay build recipe')
+        self.spec = _json(json.dumps(spec, sort_keys=True))
+        self.invocation_id = str(identifier)
+        self.digest = hashlib.sha256(json.dumps(
+            self.spec, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        self.directory = RUNTIME_ROOT/identifier.hex
+        self.state_path = self.directory/'state.json'
+        self.ready_path = self.directory/'namespace-ready'
+        self.unit = 'continuum-replay-'+identifier.hex+'.service'
+        self.comment = 'continuum-replay-'+identifier.hex
+        self.description = 'ContinuumReplay '+self.invocation_id+' '+self.digest
+        self.observations = []
+
+    def command(self, argv, check=True):
+        """Retain raw native successes and failures for the coordinator's evidence packet."""
+        try:
+            result = run(argv, check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.observations.append({'argv': argv, 'returncode': None, 'stdout': '',
+                                      'stderr': type(error).__name__+': '+str(error)})
+            raise
+        self.observations.append({'argv': argv, 'returncode': result.returncode,
+                                  'stdout': result.stdout, 'stderr': result.stderr})
+        if check and result.returncode:
+            raise subprocess.CalledProcessError(result.returncode, argv,
+                                                result.stdout, result.stderr)
+        return result
+
+    def read_json(self, argv):
+        """Decode one native response while keeping its raw command record."""
+        return _json(self.command(argv).stdout)
+
+    def initial_state(self):
+        """Create the ownership journal before any replay mutation."""
+        return {'invocation_id': self.invocation_id, 'spec_sha256': self.digest,
+                'undo': [], 'service_started': False}
+
+    def save_state(self, state):
+        """Write ownership before mutations; failed writes cannot authorize another add."""
+        _private_directory(self.directory)
+        temporary = self.directory/'state.tmp'
+        descriptor = os.open(str(temporary), os.O_CREAT | os.O_TRUNC | os.O_WRONLY |
+                             os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != os.geteuid() or info.st_nlink != 1 or not stat.S_ISREG(info.st_mode):
+                raise RuntimeError('unsafe replay state temporary file')
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(state, stream, sort_keys=True)
+        temporary.replace(self.state_path)
+
+    def load_state(self):
+        """Trust only this invocation's protected finite inverse journal."""
+        _protected_file(self.state_path, owner=os.geteuid(), modes=(0o600,))
+        state = _json(self.state_path.read_text())
+        if not isinstance(state, dict):
+            raise RuntimeError('replay state must be an owned object journal')
+        if (state.get('invocation_id') != self.invocation_id
+            or state.get('spec_sha256') != self.digest or not isinstance(state.get('undo'), list)):
+            raise RuntimeError('replay state ownership differs')
+        if state['undo']:
+            allowed = [undo for _add, undo in self.routing_commands(state.get('tun', ''))]
+            remaining = iter(allowed)
+            for command in state['undo']:
+                if not any(command == candidate for candidate in remaining):
+                    raise RuntimeError('replay state contains a foreign inverse operation')
+        return state
+
+    def check_build(self):
+        """Bind protected installed metadata to the actual privileged replay binary."""
+        parent = BUILD_ROOT.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
+            or stat.S_IMODE(parent.st_mode) & 0o022):
+            raise RuntimeError('unprotected replay build directory')
+        marker = BUILD_ROOT/'.continuum-build-identity.json'
+        _protected_file(marker)
+        _protected_file(BINARY, modes=(0o4755,))
+        identity = _json(marker.read_text())
+        if (identity.get('recipe') != self.spec['expected_build_recipe']
+            or identity.get('binary_sha256') != hashlib.sha256(BINARY.read_bytes()).hexdigest()):
+            raise RuntimeError('replay build recipe or native binary differs')
+        return identity
+
+    def service_properties(self):
+        """Read selected native systemd ownership and process fields."""
+        result = self.command(['systemctl', 'show', self.unit, '--property=LoadState',
+                               '--property=ActiveState', '--property=MainPID',
+                               '--property=ControlPID', '--property=Description'], check=False)
+        fields = []
+        for line in result.stdout.splitlines():
+            key, separator, value = line.partition('=')
+            if not separator:
+                raise RuntimeError('malformed replay unit properties')
+            fields.append((key, value))
+        values = _unique(fields)
+        if values.get('LoadState') == 'not-found':
+            return values
+        required = {'LoadState', 'ActiveState', 'MainPID', 'ControlPID', 'Description'}
+        if result.returncode or set(values) != required:
+            raise RuntimeError('could not inspect replay service')
+        return values
+
+    def owned_service(self, properties):
+        """Distinguish absence from this exact unit and a foreign replacement."""
+        if properties.get('LoadState') == 'not-found':
+            return False
+        if properties.get('Description') != self.description:
+            raise RuntimeError('foreign replay service ownership; refusing shutdown')
+        return True
+
+    def route(self, destination, *extra):
+        """Read one route without discovering addresses or allocating resources."""
+        rows = self.read_json(['ip', '-j', '-4', 'route', 'get', destination, *extra])
+        if not isinstance(rows, list) or len(rows) != 1:
+            raise RuntimeError('expected one guest route')
+        return rows[0]
+
+    @staticmethod
+    def route_fields(route):
+        """Compare semantic bypass fields, excluding native cache and caller counters."""
+        return {key: route.get(key) for key in ('dev', 'gateway', 'prefsrc')}
+
+    def preflight(self):
+        """Inspect original physical reachability before TUN target routes exist."""
+        addresses = self.read_json(['ip', '-j', '-4', 'address', 'show'])
+        if not any(link['ifname'] == self.interface and item['local'] == str(self.address.ip)
+                   and item['prefixlen'] == self.address.network.prefixlen
+                   for link in addresses for item in link.get('addr_info', [])):
+            raise RuntimeError('guest address/interface/prefix differs from admission')
+        if any(item['local'] in (INNER, OUTER) for link in addresses
+               for item in link.get('addr_info', [])):
+            raise RuntimeError('replay namespace addresses are occupied')
+        routes = self.read_json(['ip', '-N', '-j', '-4', 'route', 'show', 'table', 'all'])
+        for route in routes:
+            destination = route.get('dst', 'default')
+            if str(route.get('table')) == TABLE:
+                raise RuntimeError('replay policy table is occupied')
+            if destination != 'default':
+                network = ipaddress.IPv4Network(destination, strict=False)
+                if any(ipaddress.IPv4Address(value) in network for value in (INNER, OUTER)):
+                    raise RuntimeError('existing routes cover replay namespace addresses')
+                if network.prefixlen == 32 and str(network.network_address) in self.targets:
+                    raise RuntimeError('a replay target already has a host route')
+        rules = self.read_json(['ip', '-N', '-j', '-4', 'rule', 'show'])
+        if any(str(row.get('table')) == TABLE or str(row.get('priority')) == PRIORITY
+               for row in rules):
+            raise RuntimeError('replay policy table or priority is occupied')
+        if self.command(['sysctl', '-n', 'net.ipv4.ip_forward']).stdout.strip() != '1':
+            raise RuntimeError('IPv4 forwarding is disabled')
+        filters = [int(self.command(['sysctl', '-n', 'net.ipv4.conf.'+name+'.rp_filter']).stdout)
+                   for name in ('all', self.interface)]
+        if max(filters) == 1:
+            raise RuntimeError('strict reverse-path filtering conflicts with replay')
+        for table in ('nat', 'filter'):
+            if 'continuum-replay-' in self.command(['iptables', '-t', table, '-S']).stdout:
+                raise RuntimeError('another replay rule is present')
+        targets = {}
+        for target, gateway in self.targets.items():
+            observed = self.route(target)
+            if (observed.get('dev') != self.interface or observed.get('gateway') != gateway
+                or observed.get('prefsrc') != str(self.address.ip)):
+                raise RuntimeError('physical target route differs from admission')
+            targets[target] = observed
+        management = {address: self.route(address)
+                      for address in self.spec['management_destinations']}
+        if any(row.get('gateway') == INNER for row in management.values()):
+            raise RuntimeError('management already routes through replay')
+        return {'physical_routes': targets, 'management_routes': management}
+
+    def routing_commands(self, tun):
+        """Preserve the recovered exact add/inverse pairs with admitted physical routes."""
+        if not isinstance(tun, str) or not _INTERFACE.fullmatch(tun) or tun == self.interface:
+            raise ValueError('invalid replay TUN interface')
+        additions = [['ip', 'route', 'add', str(self.address.network), 'dev', self.interface,
+                      'table', TABLE]]
+        for target, gateway in self.targets.items():
+            route = ['ip', 'route', 'add', target+'/32']
+            if gateway is not None:
+                route += ['via', gateway]
+            additions.append(route+['dev', self.interface, 'table', TABLE])
+        additions.append(['ip', 'rule', 'add', 'priority', PRIORITY,
+                          'from', INNER+'/32', 'table', TABLE])
+        for target in self.targets:
+            for incoming, outgoing, source, destination in (
+                (self.interface, tun, target, INNER), (tun, self.interface, INNER, target),
+            ):
+                additions.append(['iptables', '-w', '-I', 'FORWARD', '-i', incoming,
+                                  '-o', outgoing, '-s', source, '-d', destination,
+                                  '-m', 'comment', '--comment', self.comment, '-j', 'ACCEPT'])
+            for chain, match, action in (
+                ('PREROUTING', ['-i', self.interface, '-s', target, '-d', str(self.address.ip)],
+                 ['DNAT', '--to-destination', INNER]),
+                ('POSTROUTING', ['-s', str(self.address.ip), '-d', target, '-o', tun],
+                 ['MASQUERADE']),
+                ('POSTROUTING', ['-s', INNER, '-d', target, '-o', self.interface],
+                 ['MASQUERADE']),
+            ):
+                additions.append(['iptables', '-w', '-t', 'nat', '-A', chain, *match,
+                                  '-m', 'comment', '--comment', self.comment, '-j', *action])
+        additions.extend(['ip', 'route', 'add', target+'/32', 'via', INNER]
+                         for target in self.targets)
+        return [(command, [('del' if word == 'add' else word) if command[0] == 'ip'
+                           else ('-D' if word in ('-A', '-I') else word) for word in command])
+                for command in additions]
+
+    def undo_routing(self, state):
+        """Attempt every inverse in reverse order and retain failures for recovery."""
+        failed = []
+        for command in reversed(state['undo']):
+            try:
+                result = self.command(command, check=False)
+                absent = any(text in result.stderr for text in (
+                    'No such process', 'No such file or directory',
+                    'Bad rule (does a matching rule exist'))
+                if result.returncode and not absent:
+                    failed.insert(0, command)
+            except (OSError, subprocess.SubprocessError):
+                failed.insert(0, command)
+        state['undo'] = failed
+        self.save_state(state)
+        return failed
+
+    def apply_routing(self, pairs, state):
+        """Journal before each add; a rejected add cannot acquire another owner's object."""
+        try:
+            for command, inverse in pairs:
+                state['undo'].append(inverse)
+                self.save_state(state)
+                try:
+                    self.command(command)
+                except subprocess.CalledProcessError as error:
+                    if error.returncode > 0:
+                        state['undo'].pop()
+                        self.save_state(state)
+                    raise
+        except BaseException:
+            self.undo_routing(state)
+            raise
+
+    def wait_ready(self, timeout=20):
+        """Require the owned active unit and invocation-bound namespace stamp."""
+        deadline = time.monotonic()+timeout
+        while time.monotonic() < deadline:
+            properties = self.service_properties()
+            if (not self.owned_service(properties)
+                or properties.get('ActiveState') not in ('active', 'activating')):
+                raise RuntimeError('replay service exited before namespace readiness')
+            if properties.get('ActiveState') == 'active' and self.ready_path.exists():
+                _protected_file(self.ready_path, owner=os.geteuid(), modes=(0o600,))
+                if self.ready_path.read_text().strip() != self.digest:
+                    raise RuntimeError('namespace readiness belongs to another specification')
+                return
+            time.sleep(0.1)
+        raise RuntimeError('replay namespace readiness timed out')
+
+    def check(self, state=None):
+        """Verify effective routing against retained physical facts, not a new TUN discovery."""
+        state = self.load_state() if state is None else state
+        self.check_build()
+        self.wait_ready(timeout=1)
+        properties = self.service_properties()
+        if properties.get('ActiveState') != 'active' or int(properties.get('MainPID', '0')) <= 0:
+            raise RuntimeError('replay service has no active main process')
+        for inverse in state['undo']:
+            if inverse[0] == 'iptables':
+                self.command(['-C' if word == '-D' else word for word in inverse])
+        rules = self.read_json(['ip', '-N', '-j', '-4', 'rule', 'show'])
+        selected = [row for row in rules if str(row.get('priority')) == PRIORITY]
+        if (len(selected) != 1 or str(selected[0].get('table')) != TABLE
+            or ipaddress.IPv4Network(selected[0].get('src', '0.0.0.0/0')) !=
+               ipaddress.IPv4Network(INNER+'/32')):
+            raise RuntimeError('replay source policy rule differs')
+        table = self.read_json(['ip', '-N', '-j', '-4', 'route', 'show', 'table', TABLE])
+        expected = {(str(self.address.network), self.interface, None)} | {
+            (target+'/32', self.interface, gateway) for target, gateway in self.targets.items()}
+        observed = {(str(ipaddress.IPv4Network(row['dst'], strict=False)),
+                     row.get('dev'), row.get('gateway')) for row in table}
+        if observed != expected or len(table) != len(expected):
+            raise RuntimeError('replay physical egress policy table differs')
+        effective = {}
+        for target in self.targets:
+            outward = self.route(target)
+            returned = self.route(target, 'from', INNER, 'iif', state['tun'])
+            original = state['physical_routes'][target]
+            if (outward.get('gateway') != INNER or outward.get('dev') != state['tun']
+                or returned.get('dev') != original.get('dev')
+                or returned.get('gateway') != original.get('gateway')):
+                raise RuntimeError('effective replay target route differs')
+            effective[target] = {'outward': outward, 'physical_egress': returned}
+        bypass = {address: self.route(address) for address in self.spec['management_destinations']}
+        if any(self.route_fields(row) != self.route_fields(state['management_routes'][address])
+               for address, row in bypass.items()):
+            raise RuntimeError('management bypass route changed')
+        return {'service': properties, 'effective_routes': effective,
+                'management_routes': bypass, 'policy_table': table, 'policy_rules': rules}
+
+    def namespace_setup(self):
+        """Initialize only the namespace callback bound to this protected invocation."""
+        self.load_state()
+        if not self.owned_service(self.service_properties()):
+            raise RuntimeError('namespace callback has no owned unit')
+        if os.stat('/proc/self/ns/net').st_ino == os.stat('/proc/1/ns/net').st_ino:
+            raise RuntimeError('refusing namespace setup in the guest main network namespace')
+        addresses = self.read_json(['ip', '-j', '-4', 'address', 'show', 'dev', 'ingress'])
+        if not any(item['local'] == INNER for link in addresses
+                   for item in link.get('addr_info', [])):
+            raise RuntimeError('namespace address differs from selected replay cohort')
+        self.command(['iptables', '-w', '-t', 'nat', '-A', 'PREROUTING', '-d', INNER,
+                      '-j', 'DNAT', '--to-destination', OUTER])
+        self.command(['iptables', '-w', '-t', 'nat', '-A', 'POSTROUTING',
+                      '-o', 'ingress', '-j', 'MASQUERADE'])
+        descriptor = os.open(str(self.ready_path), os.O_WRONLY | os.O_CREAT |
+                             os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(descriptor, 'w') as stream:
+            stream.write(self.digest+'\n')
+        while True:
+            signal.pause()
+
+    def start(self):
+        """Start the selected guest workload and retain ownership through interruption."""
+        if (os.path.lexists(self.state_path) or os.path.lexists(self.ready_path)
+            or self.service_properties().get('LoadState') != 'not-found'):
+            raise RuntimeError('replay already exists or needs owned cleanup')
+        baseline = self.preflight()
+        identity = self.check_build()
+        user = pwd.getpwuid(int(os.environ['SUDO_UID']))
+        if user.pw_uid == 0:
+            raise RuntimeError('invoke replay through sudo from the admitted guest user')
+        traces = [validate_trace(self.spec['traces'][name]['path'],
+                                 self.spec['traces'][name]['sha256'])
+                  for name in ('uplink', 'downlink')]
+        state = {**self.initial_state(), **baseline, 'build_identity': identity, 'traces': traces}
+        self.save_state(state)
+        try:
+            self.command([
+                'systemd-run', '--quiet', '--collect', '--unit='+self.unit,
+                '--description='+self.description, '--uid='+user.pw_name, '--gid='+str(user.pw_gid),
+                '--property=Type=exec', '--property=KillMode=mixed', '--property=TimeoutStopSec=10',
+                '/usr/bin/env', 'SRC_TO_IGNORE='+OUTER, 'DEST_TO_IGNORE='+OUTER, str(BINARY),
+                traces[0]['path'], traces[1]['path'], '--', 'sudo', '-n', '/usr/bin/python3',
+                str(Path(__file__).resolve()), 'namespace', json.dumps(self.spec, sort_keys=True),
+            ])
+            state['service_started'] = True
+            self.save_state(state)
+            self.wait_ready()
+            link = self.route(INNER)
+            if link.get('prefsrc') != OUTER:
+                raise RuntimeError('replay outer address differs from selected cohort')
+            state['tun'] = link['dev']
+            self.save_state(state)
+            self.apply_routing(self.routing_commands(state['tun']), state)
+            observed = self.check(state)
+            state['status'] = 'ready'
+            self.save_state(state)
+            return {**state, 'live': observed}
+        except BaseException as error:
+            try:
+                self.stop()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as cleanup:
+                raise RuntimeError(
+                    'replay startup failed: '+str(error)+'; cleanup: '+str(cleanup)) from error
+            raise
+
+    def verify_absence(self, state):
+        """Read back absence of admitted routing resources after their exact inverse operations."""
+        addresses = self.read_json(['ip', '-j', '-4', 'address', 'show'])
+        if any(item['local'] in (INNER, OUTER) for link in addresses
+               for item in link.get('addr_info', [])):
+            raise RuntimeError('replay namespace addresses remain after service shutdown')
+        if 'tun' not in state and state['undo']:
+            raise RuntimeError('routing cleanup has no trustworthy TUN binding')
+        pairs = self.routing_commands(state['tun']) if 'tun' in state else ()
+        for _add, inverse in pairs:
+            if inverse[0] == 'iptables':
+                result = self.command(
+                    ['-C' if word == '-D' else word for word in inverse], check=False)
+                if (result.returncode != 1 or (result.stderr.strip()
+                    and 'Bad rule (does a matching rule exist' not in result.stderr)):
+                    raise RuntimeError('owned replay firewall rule remains or cannot be checked')
+        rules = self.read_json(['ip', '-N', '-j', '-4', 'rule', 'show'])
+        if any(str(row.get('priority')) == PRIORITY and str(row.get('table')) == TABLE
+               for row in rules):
+            raise RuntimeError('replay source policy rule remains')
+        # Query all tables: some iproute2 versions fail when an empty table no longer exists.
+        routes = self.read_json(['ip', '-N', '-j', '-4', 'route', 'show', 'table', 'all'])
+        table = [row for row in routes if str(row.get('table')) == TABLE]
+        if table:
+            raise RuntimeError('replay egress policy routes remain')
+        if any(row.get('gateway') == INNER and
+               str(ipaddress.IPv4Network(row.get('dst', '0.0.0.0/0'), strict=False).network_address)
+               in self.targets for row in routes):
+            raise RuntimeError('replay target route remains')
+
+    def stop(self):
+        """Attempt both cleanups even with damaged state; never stop a foreign unit."""
+        errors, state = [], None
+        try:
+            state = self.load_state()
+            if self.undo_routing(state):
+                errors.append('owned replay routing inverses failed')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append('routing state cleanup: '+str(error))
+        try:
+            before = self.service_properties()
+            if self.owned_service(before):
+                self.command(['systemctl', 'stop', self.unit])
+                after = self.service_properties()
+                if self.owned_service(after) and (
+                    after.get('ActiveState') not in ('inactive', 'failed')
+                    or after.get('MainPID') != '0' or after.get('ControlPID') != '0'
+                ):
+                    raise RuntimeError('owned replay service/processes remain')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            errors.append('service cleanup: '+str(error))
+        if state is not None:
+            try:
+                self.verify_absence(state)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                errors.append('routing absence: '+str(error))
+        if errors:
+            raise RuntimeError('; '.join(errors)+'; retained replay state for recovery')
+        self.state_path.unlink()
+        self.ready_path.unlink(missing_ok=True)
+        return {'status': 'stopped', 'invocation_id': self.invocation_id,
+                'spec_sha256': self.digest, 'routing_absence': 'verified'}
+
+
+def main():
+    """Run only in the admitted guest; namespace callbacks use the same bound specification."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('start', 'check', 'stop', 'namespace'))
+    parser.add_argument('spec', help='provider-admitted JSON specification')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        parser.error('run through sudo on the admitted guest')
+    context = Replay(_json(args.spec))
+    _private_directory(RUNTIME_ROOT)
+    _private_directory(context.directory)
+    if args.action == 'namespace':
+        context.namespace_setup()
+        return
+    lock_path = RUNTIME_ROOT/'lock'
+    descriptor = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, 'w') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            result = getattr(context, args.action)()
+        except BaseException as error:
+            print(json.dumps({'status': 'failed', 'invocation_id': context.invocation_id,
+                              'error': type(error).__name__+': '+str(error),
+                              'observations': context.observations}, sort_keys=True))
+            raise
+        print(json.dumps({'status': 'ok', 'result': result,
+                          'observations': context.observations}, sort_keys=True))
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as failure:
+        print('Replay failed: '+str(failure), file=sys.stderr)
+        sys.exit(1)
