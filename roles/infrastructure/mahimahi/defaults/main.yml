@@ -2,8 +2,8 @@
 # Mahimahi is an optional runtime dependency. Continuum fetches the modded
 # source tree into the run workspace instead of vendoring it in this repo.
 mahimahi_repo_url: "https://github.com/atlarge-research/continuum-modded-mahimahi.git"
-mahimahi_repo_version: "master"
-mahimahi_repo_update: false
+mahimahi_repo_version: "42c0e016778e1ad61617b33a7c6758e575599b5d"
+mahimahi_repo_update: true
 mahimahi_cache_dir: "{{ continuum_base_path }}/.continuum/mahimahi"
 mahimahi_repo_dir: "{{ mahimahi_cache_dir }}/repo"
 mahimahi_source_dir: "{{ mahimahi_cache_dir }}/source"

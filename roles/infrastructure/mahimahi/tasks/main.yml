@@ -1,4 +1,13 @@
 ---
+- name: Require an immutable Mahimahi source revision
+  ansible.builtin.assert:
+    that:
+      - mahimahi_repo_version is match('^[0-9a-f]{40}$')
+    fail_msg: Mahimahi requires an explicit full Git commit
+  delegate_to: localhost
+  run_once: true
+  become: false
+
 - name: Ensure Mahimahi cache directory exists on control host
   ansible.builtin.file:
     path: "{{ mahimahi_cache_dir }}"
@@ -14,6 +23,34 @@
     dest: "{{ mahimahi_repo_dir }}"
     version: "{{ mahimahi_repo_version }}"
     update: "{{ mahimahi_repo_update }}"
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Read actual Mahimahi checkout revision
+  ansible.builtin.command:
+    argv: [git, -C, "{{ mahimahi_repo_dir }}", rev-parse, HEAD]
+  register: mahimahi_checkout_revision
+  changed_when: false
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Read tracked untracked and ignored Mahimahi checkout changes
+  ansible.builtin.command:
+    argv: [git, -C, "{{ mahimahi_repo_dir }}", status, --porcelain, --untracked-files=all, --ignored]
+  register: mahimahi_checkout_changes
+  changed_when: false
+  delegate_to: localhost
+  run_once: true
+  become: false
+
+- name: Verify exact clean Mahimahi checkout before export
+  ansible.builtin.assert:
+    that:
+      - mahimahi_checkout_revision.stdout == mahimahi_repo_version
+      - mahimahi_checkout_changes.stdout == ''
+    fail_msg: Mahimahi source cache differs from its requested clean commit
   delegate_to: localhost
   run_once: true
   become: false
