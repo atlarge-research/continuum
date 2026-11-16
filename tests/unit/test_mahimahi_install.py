@@ -29,6 +29,9 @@ class MahimahiCanonicalSourceTests(unittest.TestCase):
             tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
         self.role = self.root/'roles/infrastructure/mahimahi'
         shutil.copytree(ROLE, self.role)
+        preparation = self.root/'playbooks/infrastructure/qemu_prepare_replay_source.yml'
+        preparation.parent.mkdir(parents=True)
+        shutil.copy2(ROOT/'playbooks/infrastructure/qemu_prepare_replay_source.yml', preparation)
         self.entry = {'role': 'mahimahi',
                       'when': 'continuum_enable_mahimahi | default(false)'}
         self.config = {'base': str(self.root), 'infrastructure': {
@@ -46,6 +49,7 @@ class MahimahiCanonicalSourceTests(unittest.TestCase):
         roles, files = self.closure()
         self.assertEqual([name for name, _path, _vars in roles], ['mahimahi'])
         expected = {str(self.root/'base.yml')}
+        expected.add(str(self.root/'playbooks/infrastructure/qemu_prepare_replay_source.yml'))
         expected.update(str(path) for path in self.role.rglob('*') if path.is_file())
         self.assertEqual(set(files), expected)
 
@@ -81,6 +85,17 @@ class MahimahiCanonicalSourceTests(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'reserved'):
                 qemu.validate_base_recipe_variables({key: '/foreign'})
 
+    def test_imported_source_and_preparation_changes_remain_rejected(self):
+        """Both acquisition entrypoints belong to the exact reviewed source closure."""
+        for path in (self.role/'tasks/source.yml',
+                     self.root/'playbooks/infrastructure/qemu_prepare_replay_source.yml'):
+            with self.subTest(path=path):
+                original = path.read_bytes()
+                path.write_bytes(original+b'\n')
+                with self.assertRaisesRegex(ValueError, 'reviewed bytes'):
+                    self.closure()
+                path.write_bytes(original)
+
 
 class MahimahiSourceCacheTests(unittest.TestCase):
     """An existing cache must follow the requested commit and reject dirty exports."""
@@ -112,15 +127,16 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         defaults.update(continuum_base_path=str(self.root/'allocation'),
                         mahimahi_repo_url=str(self.repo), mahimahi_repo_version=revision,
                         ansible_python_interpreter=sys.executable)
-        tasks = [task for task in yaml.safe_load((ROLE/'tasks/main.yml').read_bytes())
-                 if task.get('delegate_to') == 'localhost']
+        tasks = yaml.safe_load((ROOT/'playbooks/infrastructure/qemu_prepare_replay_source.yml')
+                               .read_bytes())[0]['tasks']
         return self.run_tasks(tasks, defaults)
 
     def run_tasks(self, tasks, variables):
         """Run actual maintained tasks with temporary files and local module transports."""
         playbook = self.root/'playbook.json'
         playbook.write_text(json.dumps([{
-            'hosts': 'localhost', 'gather_facts': False, 'vars': variables, 'tasks': tasks,
+            'hosts': 'localhost', 'gather_facts': False, 'become': False,
+            'vars': variables, 'tasks': tasks,
         }]))
         environment = {**os.environ, 'ANSIBLE_HOME': str(self.root/'ansible'),
                        'ANSIBLE_LOCAL_TEMP': str(self.root/'ansible/tmp'),
@@ -151,6 +167,30 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         self.assertNotEqual(dirty.returncode, 0, dirty.stdout+dirty.stderr)
         self.assertFalse((cache/'source/untracked-input').exists())
 
+    def test_acquired_source_stays_frozen_and_later_mutation_still_fails(self):
+        """Repeat preparation is stable; later source corruption still refuses sealing."""
+        first = self.run_control_tasks(self.first)
+        self.assertEqual(first.returncode, 0, first.stdout+first.stderr)
+        name = 'base0_alice'
+        config = {'base': str(ROOT), 'infrastructure': {
+            'base_path': str(self.root/'allocation'),
+            'wireless_network_preset': '4g_us_verizon_mahimahi'},
+            'qemu_base_recipes': {name: qemu.BaseRecipe(
+                ('playbooks/infrastructure/common_base_install.yml',),
+                {'continuum_enable_mahimahi': True})}}
+        baseline = qemu._expected_base_image_metadata(  # pylint: disable=protected-access
+            config, (), name, timezone='UTC')
+        self.assertEqual(baseline['base_recipe_inputs']['mahimahi_source'], 'available')
+        second = self.run_control_tasks(self.first)
+        self.assertEqual(second.returncode, 0, second.stdout+second.stderr)
+        entries = ((None, name, 'base', 'missing'),)
+        qemu._verify_canonical_base_snapshot(  # pylint: disable=protected-access
+            config, (), entries, 'UTC', {name: baseline})
+        (self.root/'allocation/.continuum/mahimahi/repo/source.txt').write_text('changed')
+        with self.assertRaisesRegex(RuntimeError, 'recipe changed'):
+            qemu._verify_canonical_base_snapshot(  # pylint: disable=protected-access
+                config, (), entries, 'UTC', {name: baseline})
+
     @staticmethod
     def selected_tasks(names):
         """Preserve real block conditions when exercising a bounded external-command seam."""
@@ -159,12 +199,43 @@ class MahimahiSourceCacheTests(unittest.TestCase):
             for task in tasks:
                 own = task.get('when', [])
                 conditions = (*inherited, *((own,) if isinstance(own, str) else own))
-                if 'block' in task:
-                    visit(task['block'], conditions)
-                elif task['name'] in names:
+                if task['name'] in names:
                     selected.append({**task, 'when': list(conditions)})
+                elif 'block' in task:
+                    visit(task['block'], conditions)
         visit(yaml.safe_load((ROLE/'tasks/main.yml').read_bytes()))
         return selected
+
+    def test_source_archive_preserves_tree_and_cleans_transient_files(self):
+        """Actual staging preserves source bytes, executable modes and relative symlinks."""
+        source, build, cache = (self.root/name for name in ('export', 'build', 'cache'))
+        for directory in (source, build, cache):
+            directory.mkdir()
+        (source/'sub').mkdir()
+        (source/'sub/trace').write_bytes(b'0\n1\n')
+        (source/'sub/trace').chmod(0o640)
+        (source/'configure').write_text('#!/bin/sh\nexit 0\n')
+        (source/'configure').chmod(0o750)
+        (source/'relative-link').symlink_to('sub/trace')
+        tasks = self.selected_tasks({'Stage Mahimahi source through one archive'})
+        self.assertEqual(len(tasks), 1)
+        result = self.run_tasks(tasks, {
+            'mahimahi_build_ready': False, 'mahimahi_source_dir': str(source),
+            'mahimahi_build_dir': str(build), 'mahimahi_cache_dir': str(cache),
+        })
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertEqual({str(path.relative_to(build)) for path in build.rglob('*')},
+                         {str(path.relative_to(source)) for path in source.rglob('*')})
+        for path in source.rglob('*'):
+            target = build/path.relative_to(source)
+            if path.is_symlink():
+                self.assertEqual(os.readlink(target), os.readlink(path))
+            else:
+                self.assertEqual(target.stat().st_mode & 0o777, path.stat().st_mode & 0o777)
+                if path.is_file():
+                    self.assertEqual(target.read_bytes(), path.read_bytes())
+        self.assertEqual(list(cache.iterdir()), [])
+        self.assertFalse((build/'.git').exists())
 
     def test_native_cache_identity_controls_real_scoped_build_and_install_commands(self):
         """Stale binaries/recipes must rebuild; an exact protected cache must skip installation."""
@@ -176,7 +247,11 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         recipe = {
             'source_revision': '1'*40,
             'patch_sha256': 'ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5',
-            'role_sha256': hashlib.sha256((ROLE/'tasks/main.yml').read_bytes()).hexdigest(),
+            'role_sha256': hashlib.sha256(''.join(hashlib.sha256(path.read_bytes()).hexdigest()
+                                                 for path in (
+                ROLE/'tasks/main.yml', ROLE/'tasks/source.yml',
+                ROOT/'playbooks/infrastructure/qemu_prepare_replay_source.yml',
+            )).encode()).hexdigest(),
             'compiler_environment': {'CC': '/usr/bin/gcc-7', 'CXX': '/usr/bin/g++-7'},
         }
         identity = {'recipe': recipe, 'binary_sha256': 'a'*64}

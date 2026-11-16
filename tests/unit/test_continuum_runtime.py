@@ -7103,8 +7103,12 @@ class MahimahiRoleTests(unittest.TestCase):
         self.assertNotIn("continuum_repo_root", defaults)
 
     def test_role_fetches_and_exports_clean_source_on_control_host(self):
-        tasks = (
+        main = (
             self.repo_root / "roles" / "infrastructure" / "mahimahi" / "tasks" / "main.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ansible.builtin.import_tasks: source.yml", main)
+        tasks = (
+            self.repo_root / "roles" / "infrastructure" / "mahimahi" / "tasks" / "source.yml"
         ).read_text(encoding="utf-8")
 
         self.assertIn("ansible.builtin.git:", tasks)
@@ -7116,8 +7120,9 @@ class MahimahiRoleTests(unittest.TestCase):
         self.assertIn("become: false", tasks)
         self.assertIn("path: \"{{ mahimahi_source_dir }}/.git\"", tasks)
         self.assertIn("state: absent", tasks)
-        self.assertIn("src: \"{{ mahimahi_source_dir }}/\"", tasks)
-        self.assertIn("dest: \"{{ mahimahi_build_dir }}/\"", tasks)
+        self.assertIn("ansible.builtin.unarchive:", main)
+        self.assertIn("dest: \"{{ mahimahi_build_dir }}/\"", main)
+        self.assertIn("remote_src: true", main)
 
 
 class QemuGatewayDetectionTests(unittest.TestCase):

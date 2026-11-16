@@ -472,11 +472,16 @@ def _validate_base_role_sources(path):
 # external source tree. Admit its exact implementation rather than broadening the
 # generic recipe language to arbitrary delegation, lookups and dynamic copy paths.
 _CANONICAL_MAHIMAHI_FILES = {
-    'tasks/main.yml': 'b0a03e52649a935a322efcfbc7d4132c15336d30f519152f66b782f600a7bb01',
+    'tasks/main.yml': 'd4e28cf497cfd2382d09e7d58db71382db8e86cd79c279b3aeb6d23fceaca6c7',
+    'tasks/source.yml': '9a1227256cdbcb9d35b96a27d55a9d9f29ed69ad5da009c93c02c9d7c2cb936c',
     'defaults/main.yml': 'f9371e409ce241e3f4461e8454257ff1d1efc12f03858ad491761f2622387798',
     'files/packet-match-stack.patch':
         'ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5',
 }
+_CANONICAL_MAHIMAHI_PREPARATION = (
+    'playbooks/infrastructure/qemu_prepare_replay_source.yml',
+    '808504107d55054f4942d2142493279db7dd65ab03b24fac0ecae0937520862b',
+)
 
 
 def _canonical_source_closure(config, playbooks, variables):
@@ -617,6 +622,9 @@ def _canonical_source_closure(config, playbooks, variables):
                     str(source.relative_to(role_dir))
                 ]:
                     raise ValueError('Canonical Mahimahi source differs from reviewed bytes')
+            preparation = contained(root/_CANONICAL_MAHIMAHI_PREPARATION[0])
+            if _file_digest(preparation) != _CANONICAL_MAHIMAHI_PREPARATION[1]:
+                raise ValueError('Canonical Mahimahi preparation differs from reviewed bytes')
             roles.append((name, str(role_dir), {}))
             visited.add(key)
             return
@@ -2170,6 +2178,17 @@ def base_image(config, machines, runner=None, *, base_installer=None):
     pinned = config.get("ssh_pinned_host_keys", False)
     if runner is None:
         runner = ansible.AnsibleRunner(config, machines)
+    replay_slots = [recipe for recipe in config.get('qemu_base_recipes', {}).values()
+                    if recipe.variables.get('continuum_enable_mahimahi', False)]
+    if replay_slots:
+        cache = str(Path(config['infrastructure']['base_path'])/'.continuum/mahimahi')
+        inputs = {'mahimahi_cache_dir': cache, 'mahimahi_repo_dir': cache+'/repo',
+                  'mahimahi_source_dir': cache+'/source'}
+        if any(any(recipe.variables.get(key) != value for key, value in inputs.items())
+               for recipe in replay_slots):
+            raise ValueError('Canonical replay source preparation requires core-bound cache paths')
+        runner.run_playbook('playbooks/infrastructure/qemu_prepare_replay_source.yml',
+                            inventory='machine', extra_vars=inputs, env=_machine_playbook_env())
     if pinned and len(machines) > 1:
         for owner in machines:
             _prepare_base_images(config, (owner,), runner, base_installer=base_installer)

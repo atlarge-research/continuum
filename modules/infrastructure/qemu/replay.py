@@ -35,6 +35,11 @@ def prepare_inputs(settings, repo_root):
     role = root/'roles/infrastructure/mahimahi'
     defaults = yaml.safe_load((role/'defaults/main.yml').read_bytes())
     helper = root/'infrastructure/replay.py'
+    recipe_files = (role/'tasks/main.yml', role/'tasks/source.yml',
+                    root/'playbooks/infrastructure/qemu_prepare_replay_source.yml')
+    component_hashes = ''.join(hashlib.sha256(path.read_bytes()).hexdigest()
+                               for path in recipe_files)
+    recipe_sha256 = hashlib.sha256(component_hashes.encode()).hexdigest()
     return {
         'preset': settings.wireless_preset, 'custom': custom, 'traces': traces,
         'helper_path': str(helper),
@@ -42,7 +47,7 @@ def prepare_inputs(settings, repo_root):
         'build_recipe': {
             'source_revision': defaults['mahimahi_repo_version'],
             'patch_sha256': defaults['mahimahi_patch_sha256'],
-            'role_sha256': hashlib.sha256((role/'tasks/main.yml').read_bytes()).hexdigest(),
+            'role_sha256': recipe_sha256,
             'compiler_environment': defaults['mahimahi_compiler_environment'],
         },
     }

@@ -1,94 +1,6 @@
 ---
-- name: Require an immutable Mahimahi source revision
-  ansible.builtin.assert:
-    that:
-      - mahimahi_repo_version is match('^[0-9a-f]{40}$')
-    fail_msg: Mahimahi requires an explicit full Git commit
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Ensure Mahimahi cache directory exists on control host
-  ansible.builtin.file:
-    path: "{{ mahimahi_cache_dir }}"
-    state: directory
-    mode: "0755"
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Fetch Mahimahi source repository on control host
-  ansible.builtin.git:
-    repo: "{{ mahimahi_repo_url }}"
-    dest: "{{ mahimahi_repo_dir }}"
-    version: "{{ mahimahi_repo_version }}"
-    update: "{{ mahimahi_repo_update }}"
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Read actual Mahimahi checkout revision
-  ansible.builtin.command:
-    argv: [git, -C, "{{ mahimahi_repo_dir }}", rev-parse, HEAD]
-  register: mahimahi_checkout_revision
-  changed_when: false
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Read tracked untracked and ignored Mahimahi checkout changes
-  ansible.builtin.command:
-    argv: [git, -C, "{{ mahimahi_repo_dir }}", status, --porcelain, --untracked-files=all, --ignored]
-  register: mahimahi_checkout_changes
-  changed_when: false
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Verify exact clean Mahimahi checkout before export
-  ansible.builtin.assert:
-    that:
-      - mahimahi_checkout_revision.stdout == mahimahi_repo_version
-      - mahimahi_checkout_changes.stdout == ''
-    fail_msg: Mahimahi source cache differs from its requested clean commit
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Remove previous clean Mahimahi source export
-  ansible.builtin.file:
-    path: "{{ mahimahi_source_dir }}"
-    state: absent
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Recreate clean Mahimahi source export directory
-  ansible.builtin.file:
-    path: "{{ mahimahi_source_dir }}"
-    state: directory
-    mode: "0755"
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Export clean Mahimahi source tree on control host
-  ansible.builtin.copy:
-    src: "{{ mahimahi_repo_dir }}/"
-    dest: "{{ mahimahi_source_dir }}/"
-    remote_src: true
-    mode: preserve
-  delegate_to: localhost
-  run_once: true
-  become: false
-
-- name: Remove Git metadata from Mahimahi source export
-  ansible.builtin.file:
-    path: "{{ mahimahi_source_dir }}/.git"
-    state: absent
-  delegate_to: localhost
-  run_once: true
-  become: false
+- name: Prepare verified Mahimahi source on the coordinator
+  ansible.builtin.import_tasks: source.yml
 
 - name: Read guest Mahimahi build directory without following links
   ansible.builtin.stat:
@@ -134,7 +46,11 @@
     mahimahi_expected_recipe:
       source_revision: "{{ mahimahi_repo_version }}"
       patch_sha256: "{{ mahimahi_patch_sha256 }}"
-      role_sha256: "{{ lookup('ansible.builtin.file', role_path ~ '/tasks/main.yml', rstrip=false) | hash('sha256') }}"
+      role_sha256: >-
+        {{ [lookup('ansible.builtin.file', role_path ~ '/tasks/main.yml', rstrip=false) | hash('sha256'),
+            lookup('ansible.builtin.file', role_path ~ '/tasks/source.yml', rstrip=false) | hash('sha256'),
+            lookup('ansible.builtin.file', role_path ~ '/../../../playbooks/infrastructure/qemu_prepare_replay_source.yml', rstrip=false) | hash('sha256')]
+           | join('') | hash('sha256') }}
       compiler_environment: "{{ mahimahi_compiler_environment }}"
 
 - name: Decide whether Mahimahi build is current
@@ -164,11 +80,58 @@
         state: directory
         mode: "0755"
 
-    - name: Copy Mahimahi source tree to target nodes
-      ansible.builtin.copy:
-        src: "{{ mahimahi_source_dir }}/"
-        dest: "{{ mahimahi_build_dir }}/"
-        mode: "0755"
+    - name: Stage Mahimahi source through one archive
+      block:
+        - name: Create owned transient control source archive
+          ansible.builtin.tempfile:
+            state: file
+            path: "{{ mahimahi_cache_dir }}"
+            suffix: .tar
+          register: mahimahi_source_archive
+          delegate_to: localhost
+          run_once: true
+          become: false
+
+        - name: Archive the verified clean source export
+          ansible.builtin.command:
+            argv:
+              - tar
+              - -cf
+              - "{{ mahimahi_source_archive.path }}"
+              - -C
+              - "{{ mahimahi_source_dir }}"
+              - .
+          changed_when: true
+          delegate_to: localhost
+          run_once: true
+          become: false
+
+        - name: Copy one source archive into the owned guest build
+          ansible.builtin.copy:
+            src: "{{ mahimahi_source_archive.path }}"
+            dest: "{{ mahimahi_build_dir }}/.continuum-source.tar"
+            mode: "0600"
+
+        - name: Extract source without importing coordinator ownership
+          ansible.builtin.unarchive:
+            src: "{{ mahimahi_build_dir }}/.continuum-source.tar"
+            dest: "{{ mahimahi_build_dir }}/"
+            remote_src: true
+            extra_opts: [--no-same-owner]
+      always:
+        - name: Remove exact transient guest source archive
+          ansible.builtin.file:
+            path: "{{ mahimahi_build_dir }}/.continuum-source.tar"
+            state: absent
+
+        - name: Remove exact transient control source archive
+          ansible.builtin.file:
+            path: "{{ mahimahi_source_archive.path }}"
+            state: absent
+          when: mahimahi_source_archive.path is defined
+          delegate_to: localhost
+          run_once: true
+          become: false
 
     - name: Install Mahimahi build dependencies
       ansible.builtin.apt:

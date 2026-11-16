@@ -85,6 +85,28 @@ class QemuReplayTests(unittest.TestCase):
                     deployment, None, '/unused', b'input', 'a'*64, report={})
         native.assert_not_called()
 
+    def test_source_acquisition_precedes_canonical_base_snapshot(self):
+        """A fresh pinned source cache must exist before QEMU freezes its recipe fingerprint."""
+        cache = '/private/replay-allocation/.continuum/mahimahi'
+        variables = {'continuum_enable_mahimahi': True, 'mahimahi_cache_dir': cache,
+                     'mahimahi_repo_dir': cache+'/repo', 'mahimahi_source_dir': cache+'/source'}
+        config = {'ssh_pinned_host_keys': True,
+                  'infrastructure': {'base_path': '/private/replay-allocation'},
+                  'prefetch_image_requirements': [],
+                  'qemu_base_recipes': {'base0_alice': runtime.qemu.BaseRecipe((), variables)}}
+        events = []
+        runner = Mock()
+        runner.run_playbook.side_effect = lambda *_args, **_kw: events.append('acquire')
+        with patch.object(runtime.qemu, '_prepare_base_images',
+                          side_effect=lambda *_args, **_kw: events.append('snapshot')):
+            runtime.qemu.base_image(config, (SimpleNamespace(base_names=['base0_alice']),),
+                                    runner=runner, base_installer=Mock())
+        self.assertEqual(events, ['acquire', 'snapshot'])
+        self.assertEqual(runner.run_playbook.call_args.args,
+                         ('playbooks/infrastructure/qemu_prepare_replay_source.yml',))
+        expected = {key: value for key, value in variables.items() if key.startswith('mahimahi_')}
+        self.assertEqual(runner.run_playbook.call_args.kwargs['extra_vars'], expected)
+
     def test_replay_plan_binds_build_and_helper_into_existing_generic_base(self):
         """The shared infrastructure-only base explicitly installs replay for both clones."""
         experiment = _experiment(Path('/private/replay-allocation'))

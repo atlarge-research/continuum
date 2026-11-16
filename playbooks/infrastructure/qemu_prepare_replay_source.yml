@@ -1,0 +1,11 @@
+---
+- name: Prepare pinned replay source before freezing canonical base identity
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Acquire and verify the existing Mahimahi source cache
+      ansible.builtin.include_role:
+        name: mahimahi
+        tasks_from: source.yml
