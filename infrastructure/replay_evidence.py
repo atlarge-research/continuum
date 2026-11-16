@@ -96,17 +96,27 @@ def packets(raw):
         previous = timestamp
         frame = raw[offset:offset+captured]
         offset += captured
+        ethernet = None
         if linktype == 1:
             require(len(frame) >= 14 and frame[12:14] in (b'\x08\x00', b'\x86\xdd'),
                     'unexpected Ethernet capture protocol')
             version = 4 if frame[12:14] == b'\x08\x00' else 6
+            ethernet = {
+                'source': ':'.join(f'{byte:02x}' for byte in frame[6:12]),
+                'destination': ':'.join(f'{byte:02x}' for byte in frame[:6]),
+                'ethertype': struct.unpack('!H', frame[12:14])[0],
+            }
             frame = frame[14:]
         else:
             require(frame, 'empty captured L3 packet')
             version = frame[0] >> 4
         require(frame and frame[0] >> 4 == version and version in (4, 6),
                 'captured L3 version differs')
-        result.append(_ipv4(frame, timestamp) if version == 4 else _ipv6(frame, timestamp))
+        row = _ipv4(frame, timestamp) if version == 4 else _ipv6(frame, timestamp)
+        row['linktype'] = linktype
+        if ethernet is not None:
+            row['ethernet'] = ethernet
+        result.append(row)
         require(len(result) <= 8192, 'capture packet count cap')
     return result
 
@@ -298,11 +308,43 @@ def _forward_counts(observation, expected):
                 (len(rows), sum(row['bytes'] for row in rows)), 'FORWARD packet/byte delta differs')
 
 
+def _unicast_mac(value):
+    return (isinstance(value, str)
+            and re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', value) is not None
+            and value != '00:00:00:00:00:00' and not int(value[:2], 16) & 1)
+
+
+def _physical_identity(observation):
+    snapshots = observation.get('physical_interface')
+    require(isinstance(snapshots, dict) and set(snapshots) == {'before', 'after'},
+            'native physical interface identity is required')
+    before, after = snapshots['before'], snapshots['after']
+    require(isinstance(before, dict) and before == after
+            and set(before) == {'ifname', 'ifindex', 'mac'}
+            and isinstance(before['ifname'], str)
+            and re.fullmatch(r'[a-zA-Z0-9_.-]{1,15}', before['ifname']) is not None
+            and isinstance(before['ifindex'], int) and not isinstance(before['ifindex'], bool)
+            and before['ifindex'] > 0
+            and _unicast_mac(before['mac']), 'unknown or changed physical interface identity')
+    return before
+
+
+def _foreign_group_context(row, own_mac, bound_ips):
+    """Classify positively foreign group frames, without granting a nonreceipt proof."""
+    ethernet = row.get('ethernet')
+    return (row['linktype'] == 1 and ethernet is not None
+            and _unicast_mac(ethernet['source']) and ethernet['source'] != own_mac
+            and ethernet['destination'] != own_mac
+            and int(ethernet['destination'][:2], 16) & 1
+            and not bound_ips.intersection((row['source'], row['destination'])))
+
+
 def prove(raw_files, observation, exchanges, management, before_guard, after_guard):
     """Prove only the finite observed ICMP exchanges and actual management SSH flow."""
     # Keep the three independently captured native domains explicit at this boundary.
     # pylint: disable=too-many-positional-arguments
     physical, tun = packets(raw_files['physical.pcap']), packets(raw_files['tun.pcap'])
+    identity = _physical_identity(observation)
     require(observation.get('queue_framing') == QUEUE_FRAMING, 'unqualified native queue framing')
     window = observation['proof_start']['end_ms'], observation['proof_end']['end_ms']
     start, end = window
@@ -315,6 +357,12 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
                          for row in rows if not start <= row['time_ms'] <= end]
     physical = [row for row in physical if start <= row['time_ms'] <= end]
     tun = [row for row in tun if start <= row['time_ms'] <= end]
+    bound_ips = {observation['endpoint'], *observation['management']}
+    bound_ips.update(address for exchange in exchanges for address in exchange['request'])
+    shared_link = [row for row in physical
+                   if _foreign_group_context(row, identity['mac'], bound_ips)]
+    physical = [row for row in physical
+                if not _foreign_group_context(row, identity['mac'], bound_ips)]
     require(all(row['ip_version'] == 4 and row['supported_probe'] for row in physical + tun),
             'unsupported or extra L3 traffic inside finite proof window')
     expected = _icmp_paths(physical, tun, exchanges, observation['endpoint'])
@@ -323,6 +371,14 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
     _forward_counts(observation, expected)
     return {'scope': 'finite_observed_exchanges_and_management_flow_only',
             'window': {'start_ms': start, 'end_ms': end}, 'outside_window': context,
+            'physical_interface': observation['physical_interface'],
+            'shared_link_context': {
+                'scope': 'unqualified_shared_link_context',
+                'physical': [{key: value for key, value in row.items() if key != 'payload'}
+                             for row in shared_link],
+                'limits': 'L2/IP scope only; no authentication, nonreceipt, '
+                          'absence-of-effects or network-exclusivity proof.',
+            },
             'queue_framing': dict(QUEUE_FRAMING),
             'icmp_packets': len(expected), 'management_physical_packets': len(flow),
             'packet_bindings': [{

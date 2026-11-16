@@ -476,13 +476,29 @@ class ReplayValidationTests(unittest.TestCase):
                 [], 0, '', 'tcpdump version 4.9.3\nlibpcap version 1.9.1\n')):
                 self.assertIn('tcpdump version 4.9.3', self.context.capture_tool()['version'])
 
+    def test_physical_interface_identity_requires_exact_native_ethernet_binding(self):
+        """Require one named Ethernet device with a native unicast identity."""
+        identity = {'ifname': 'enp7s0', 'ifindex': 2, 'link_type': 'ether',
+                    'address': '52:54:00:12:34:56'}
+        with patch.object(self.context, 'read_json', return_value=[identity]) as native:
+            self.assertEqual(self.context.physical_interface_identity(), {
+                'ifname': 'enp7s0', 'ifindex': 2, 'mac': '52:54:00:12:34:56'})
+        native.assert_called_once_with(['ip', '-j', 'link', 'show', 'dev', 'enp7s0'])
+        for change in ({'ifname': 'foreign'}, {'ifindex': False}, {'link_type': 'loopback'},
+                       {'address': '00:00:00:00:00:00'}, {'address': '01:00:5e:00:00:01'},
+                       {'address': 'malformed'}):
+            with self.subTest(change=change), patch.object(self.context, 'read_json',
+                return_value=[{**identity, **change}]), self.assertRaises(RuntimeError):
+                self.context.physical_interface_identity()
+
     def test_observer_requires_actual_attachment_and_final_drop_accounting(self):
         """An alive Popen alone is insufficient; every owned child is stopped on failure."""
         values = spec()
         values['validation'] = True
-        for attached, dropped in ((True, 0), (False, 0), (True, 1)):
+        for attached, dropped, changed in ((True, 0, False), (False, 0, False),
+                                          (True, 1, False), (True, 0, True)):
             context = replay.Replay(values)
-            suffix = str(attached)+'-'+str(dropped)
+            suffix = str(attached)+'-'+str(dropped)+'-'+str(changed)
             context.directory = self.root/('journal-'+suffix)
             context.directory.mkdir(mode=0o700)
             context.capture_directory = self.root/('capture-'+suffix)
@@ -522,21 +538,28 @@ class ReplayValidationTests(unittest.TestCase):
 
             output = io.StringIO()
             clock = iter((0, 0, 9)) if not attached else iter((0, 0, 1, 1))
+            identity = {'ifname': 'enp7s0', 'ifindex': 2, 'mac': '52:54:00:12:34:56'}
             with (self.subTest(attached=attached, dropped=dropped), redirect_stdout(output),
                   patch.object(context, 'load_state', return_value={'tun': 'tun7'}),
                   patch.object(context, 'check'),
                   patch.object(context, 'capture_tool', return_value={}),
+                  patch.object(context, 'physical_interface_identity', side_effect=[
+                      identity, {**identity, 'mac': '52:54:00:23:45:67'} if changed else identity]),
                   patch.object(context, 'counter_snapshot', return_value={}),
                   patch.object(replay.subprocess, 'Popen', Child),
                   patch.object(replay.time, 'monotonic', side_effect=lambda: next(clock)),
                   patch.object(replay.time, 'sleep'),
                   patch.object(replay.select, 'select', return_value=([True], [], [])),
                   patch.object(replay.sys, 'stdin', io.StringIO('stop\n'))):
-                if attached and not dropped:
-                    self.assertTrue(context.observe()['stopped'])
+                if attached and not dropped and not changed:
+                    result = context.observe()
+                    self.assertTrue(result['stopped'])
+                    self.assertEqual(result['physical_interface'], {
+                        'before': identity, 'after': identity})
                     self.assertTrue(json.loads(output.getvalue())['ready'])
                 else:
-                    with self.assertRaisesRegex((RuntimeError, TimeoutError), 'attach|drop'):
+                    with self.assertRaisesRegex((RuntimeError, TimeoutError),
+                                                'attach|drop|identity'):
                         context.observe()
                     if not attached:
                         self.assertEqual(output.getvalue(), '')

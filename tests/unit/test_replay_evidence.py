@@ -11,6 +11,10 @@ import unittest
 
 from infrastructure import replay_evidence as evidence
 
+OWN_MAC = '52:54:00:12:34:56'
+PEER_MAC = '52:54:00:23:45:67'
+FOREIGN_MAC = '52:54:00:34:56:78'
+
 
 def ip_packet(source, destination, kind, identifier, size, nonce):
     pattern = bytes.fromhex(nonce)
@@ -22,15 +26,24 @@ def ip_packet(source, destination, kind, identifier, size, nonce):
     return header + body
 
 
-def pcap(rows, ethernet=False):
+def pcap(rows, ethernet=False, *, source_mac=OWN_MAC, destination_mac=PEER_MAC):
     raw = b'\xd4\xc3\xb2\xa1' + struct.pack('<HHIIII', 2, 4, 0, 0, 65535,
                                                 1 if ethernet else 101)
     for stamp, packet in sorted(rows):
         if ethernet:
-            packet = bytes(12) + (b'\x86\xdd' if packet[0] >> 4 == 6 else b'\x08\x00') + packet
+            header = bytes.fromhex(destination_mac.replace(':', '') + source_mac.replace(':', ''))
+            packet = header + (b'\x86\xdd' if packet[0] >> 4 == 6 else b'\x08\x00') + packet
         raw += struct.pack('<IIII', int(stamp // 1000), int(stamp % 1000) * 1000,
                            len(packet), len(packet)) + packet
     return raw
+
+
+def dhcp_packet(source='0.0.0.0', destination='255.255.255.255'):
+    payload = bytes(236) + bytes.fromhex('63825363') + bytes((53, 1, 1, 255))
+    body = struct.pack('!HHHH', 68, 67, len(payload) + 8, 0) + payload
+    return struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(body), 0, 0, 64, 17, 0,
+                       ipaddress.IPv4Address(source).packed,
+                       ipaddress.IPv4Address(destination).packed) + body
 
 
 def ipv6_packet(hop_by_hop=False):
@@ -79,6 +92,9 @@ def fixture(extra_tun=()):
     keys = {('10.0.0.2', peer, 'tun7', 'enp7s0'): (2, 219),
             (peer, '10.0.0.2', 'enp7s0', 'tun7'): (2, 219)}
     observation = {'endpoint': endpoint, 'management': [management],
+                   'physical_interface': {
+                       side: {'ifname': 'enp7s0', 'ifindex': 2, 'mac': OWN_MAC}
+                       for side in ('before', 'after')},
                    'before': {'counters': {key: (0, 0) for key in keys}, 'end_ms': 1000000},
                    'after': {'counters': keys, 'start_ms': 1000075},
                    'proof_start': {'start_ms': 1000004, 'end_ms': 1000005,
@@ -97,6 +113,102 @@ def fixture(extra_tun=()):
 
 
 class ReplayEvidenceTests(unittest.TestCase):
+    def test_foreign_group_dhcp_is_unqualified_shared_link_context_only(self):
+        args = fixture()
+        args[0]['physical.pcap'] += pcap([(1000065, dhcp_packet())], True,
+            source_mac=FOREIGN_MAC, destination_mac='ff:ff:ff:ff:ff:ff')[24:]
+        proof = evidence.prove(*args)
+        context = proof['shared_link_context']
+        self.assertEqual(context['scope'], 'unqualified_shared_link_context')
+        row, = context['physical']
+        self.assertEqual(row['ethernet'], {'source': FOREIGN_MAC,
+            'destination': 'ff:ff:ff:ff:ff:ff', 'ethertype': 0x0800})
+        self.assertEqual((row['source'], row['destination'], row['protocol']),
+                         ('0.0.0.0', '255.255.255.255', 17))
+        self.assertEqual(proof['icmp_packets'], 4)
+        self.assertEqual(proof['management_physical_packets'], 1)
+
+    def test_foreign_multicast_ipv6_context_has_no_dhcp_port_or_size_requirement(self):
+        args = fixture()
+        args[0]['physical.pcap'] += pcap([(1000065, ipv6_packet())], True,
+            source_mac=FOREIGN_MAC, destination_mac='33:33:00:00:00:02')[24:]
+        proof = evidence.prove(*args)
+        row, = proof['shared_link_context']['physical']
+        self.assertEqual((row['ip_version'], row['icmpv6_type']), (6, 133))
+        self.assertEqual(row['ethernet']['destination'], '33:33:00:00:00:02')
+
+    def test_own_unknown_unicast_raw_and_bound_ip_group_traffic_stays_strict(self):
+        for source_mac, destination_mac in (
+            (OWN_MAC, 'ff:ff:ff:ff:ff:ff'), (FOREIGN_MAC, OWN_MAC),
+            (FOREIGN_MAC, PEER_MAC), ('00:00:00:00:00:00', 'ff:ff:ff:ff:ff:ff'),
+            ('01:00:5e:00:00:01', 'ff:ff:ff:ff:ff:ff'),
+        ):
+            args = fixture()
+            args[0]['physical.pcap'] += pcap([(1000065, dhcp_packet())], True,
+                source_mac=source_mac, destination_mac=destination_mac)[24:]
+            with self.subTest(mac=(source_mac, destination_mac)), self.assertRaises(ValueError):
+                evidence.prove(*args)
+        for address in ('172.20.1.8', '172.20.1.10', '172.20.1.1'):
+            for field in ('source', 'destination'):
+                args = fixture()
+                packet = dhcp_packet(**{field: address})
+                args[0]['physical.pcap'] += pcap([(1000065, packet)], True,
+                    source_mac=FOREIGN_MAC, destination_mac='ff:ff:ff:ff:ff:ff')[24:]
+                with self.subTest(address=address, field=field), self.assertRaises(ValueError):
+                    evidence.prove(*args)
+        args = fixture()
+        rows = evidence.packets(args[0]['physical.pcap'])
+        # RAW captures have no L2 ownership evidence and cannot grant this exemption.
+        original = args[0]['physical.pcap']
+        # Rebuild the fixture's complete L3 records as RAW without changing any packets.
+        records, offset = [], 24
+        while offset < len(original):
+            sec, fraction, size, _ = struct.unpack('<IIII', original[offset:offset+16])
+            frame = original[offset+16:offset+16+size]
+            records.append((sec*1000 + fraction/1000, frame[14:]))
+            offset += 16 + size
+        self.assertEqual(len(records), len(rows))
+        args[0]['physical.pcap'] = pcap([*records, (1000065, dhcp_packet())])
+        with self.assertRaises(ValueError):
+            evidence.prove(*args)
+
+    def test_missing_malformed_or_changed_owned_interface_identity_fails(self):
+        for mutation in ('missing', 'unknown', 'changed', 'multicast', 'index'):
+            args = fixture()
+            if mutation == 'missing':
+                del args[1]['physical_interface']
+            elif mutation == 'unknown':
+                args[1]['physical_interface']['before']['mac'] = '00:00:00:00:00:00'
+                args[1]['physical_interface']['after']['mac'] = '00:00:00:00:00:00'
+            elif mutation == 'changed':
+                args[1]['physical_interface']['after']['mac'] = FOREIGN_MAC
+            elif mutation == 'multicast':
+                for row in args[1]['physical_interface'].values():
+                    row['mac'] = '01:00:5e:00:00:01'
+            else:
+                args[1]['physical_interface']['after']['ifindex'] = 3
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                evidence.prove(*args)
+
+    def test_foreign_physical_context_cannot_hide_tun_queue_forward_or_guard_traffic(self):
+        for mutation in ('tun', 'queue', 'forward', 'guard'):
+            args = fixture()
+            packet = dhcp_packet()
+            args[0]['physical.pcap'] += pcap([(1000065, packet)], True,
+                source_mac=FOREIGN_MAC, destination_mac='ff:ff:ff:ff:ff:ff')[24:]
+            if mutation == 'tun':
+                args[0]['tun.pcap'] += pcap([(1000065, packet)])[24:]
+            elif mutation == 'queue':
+                args[0]['uplink.log'] += b'65 + 276\n66 - 276 1\n'
+            else:
+                snapshot = args[1]['proof_end'] if mutation == 'forward' else args[5]
+                snapshot['counters'] = dict(snapshot['counters'])
+                key = next(iter(snapshot['counters']))
+                count, length = snapshot['counters'][key]
+                snapshot['counters'][key] = count+1, length+len(packet)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                evidence.prove(*args)
+
     def test_both_initiators_queue_once_in_each_direction_and_management_bypasses(self):
         result = evidence.prove(*fixture())
         self.assertEqual(result['icmp_packets'], 4)

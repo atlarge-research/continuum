@@ -436,7 +436,8 @@ class QemuReplayTests(unittest.TestCase):
                 raw['observation.json'] = json.dumps({
                     'tun': 'tun7', 'before': {'raw': counters(0, 0), 'end_ms': 1000000},
                     'after': {'raw': counters(2, 219), 'start_ms': 1000075},
-                    'queue_framing': original['queue_framing']}).encode()
+                    'queue_framing': original['queue_framing'],
+                    'physical_interface': original['physical_interface']}).encode()
                 payload = (b'continuum replay management bypass\n' * 32)[:512]
                 management.update(payload_base64=base64.b64encode(payload).decode(),
                                   bytes=len(payload),

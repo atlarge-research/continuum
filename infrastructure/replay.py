@@ -563,6 +563,22 @@ class Replay:  # pylint: disable=too-many-public-methods
         return {'path': str(TCPDUMP), 'sha256': hashlib.sha256(TCPDUMP.read_bytes()).hexdigest(),
                 'version': version}
 
+    def physical_interface_identity(self):
+        """Read the exact admitted Ethernet interface and its native unicast MAC."""
+        rows = self.read_json(['ip', '-j', 'link', 'show', 'dev', self.interface])
+        if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+            raise RuntimeError('physical interface identity is unavailable')
+        row, mac = rows[0], rows[0].get('address')
+        if (row.get('ifname') != self.interface or row.get('link_type') != 'ether'
+            or not isinstance(row.get('ifindex'), int) or isinstance(row['ifindex'], bool)
+            or row['ifindex'] <= 0):
+            raise RuntimeError('physical interface identity is unknown or non-Ethernet')
+        if (not isinstance(mac, str)
+            or re.fullmatch(r'(?:[0-9a-f]{2}:){5}[0-9a-f]{2}', mac) is None
+            or mac == '00:00:00:00:00:00' or int(mac[:2], 16) & 1):
+            raise RuntimeError('physical interface identity is unknown or non-Ethernet')
+        return {'ifname': self.interface, 'ifindex': row['ifindex'], 'mac': mac}
+
     def counter_snapshot(self):
         """Keep native whole-table counter text for exact owned-rule analysis by the caller."""
         started = time.time() * 1000
@@ -582,6 +598,7 @@ class Replay:  # pylint: disable=too-many-public-methods
         state = self.load_state()
         self.check(state)
         tool = self.capture_tool()
+        physical_identity = self.physical_interface_identity()
         self.capture_directory.mkdir(mode=0o700)
         children, streams, record, primary = [], [], None, None
         try:
@@ -614,6 +631,7 @@ class Replay:  # pylint: disable=too-many-public-methods
                 time.sleep(0.05)
             record = {'invocation_id': self.invocation_id, 'spec_sha256': self.digest,
                       'tool': tool, 'tun': state['tun'], 'before': self.counter_snapshot(),
+                      'physical_interface': {'before': physical_identity},
                       'lease_seconds': 60, 'queue_framing': {
                           'tun_pi_bytes': 4,
                           'source_revision': self.spec['expected_build_recipe']['source_revision'],
@@ -634,6 +652,9 @@ class Replay:  # pylint: disable=too-many-public-methods
                         raise RuntimeError('validation observation lease disconnected')
                     break
             record['after'] = self.counter_snapshot()
+            record['physical_interface']['after'] = self.physical_interface_identity()
+            if record['physical_interface']['after'] != physical_identity:
+                raise RuntimeError('physical interface identity changed during capture')
         except BaseException as error:
             primary = error
         finally:
