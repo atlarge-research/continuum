@@ -17,9 +17,10 @@ from uuid import UUID
 
 from application.image_classification.src import knative_protocol as http_protocol
 from input.configuration.resolved_lock import load_lock
-from modules.benchmarks.execution import owned_docker_container_matches
+from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
-from modules.benchmarks.image_classification import resources
+from modules.benchmarks.image_classification import local_measurements, local_runtime, resources
 from modules.benchmarks.knative_image_classification import contract as http_contract
 from modules.benchmarks.knative_image_classification import measurements as http_measurements
 from modules.benchmarks.result_bundle import load_result_bundle
@@ -31,6 +32,7 @@ METRICS = {"service_ms": "service", "queue_ms": "queue_wait",
            "preparation_ms": "preparation", "payload_bytes": "payload"}
 HTTP_METRICS = {'http_round_trip_ms', 'service_ms', 'endpoint_achieved_hz_mean',
                 'controller_group_achieved_hz'}
+LOCAL_METRICS = {'local_processing_ms':'processing_ns', 'local_latency_ms':'latency_ns'}
 
 
 def _unique(pairs):
@@ -497,6 +499,111 @@ def producer_binding(root, references, observed_images):
             "producers": inputs}
 
 
+def _local_case_settings(directory, result, case, selected):
+    """Replay declared local policy and each literal source setting without physical promotion."""
+    # Keep the complete fixed ownership/policy predicates visible, as in the native executor.
+    # pylint: disable=too-many-locals,too-many-boolean-expressions
+    lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
+    if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
+        raise ValueError('Local case lock SHA-256 differs')
+    experiment, plan = load_lock(lock)
+    run, provider = experiment.run, experiment.provider
+    if (run.targets != ('infrastructure', 'software', 'benchmark')
+        or run.prepare_for_resume or run.required_prior_phase is not None
+        or provider.descriptor.name != 'qemu' or provider.config.get('delete_on_exit') is not True):
+        raise ValueError('Local case requires a fresh complete deleted QEMU deployment')
+    _, vm_id, declarations, options = local_runtime.planned_scope(experiment, plan)
+    vm, = experiment.infrastructure.resources
+    network = experiment.infrastructure.network
+    allocation = resources.paired_allocations(options)['publisher']
+    policy = {'vm_cores':vm.spec.cores, 'vm_memory_gib':vm.spec.memory_gb,
+        'vm_cpu_quota':vm.spec.cpu_quota, 'cpu_pin':provider.config['cpu_pin'],
+        'application_cpu_millicores':allocation['cpu_millicores'],
+        'application_memory_bytes':allocation['memory_bytes'],
+        'guest_release':provider.config.get('guest_release', '20.04'),
+        'network_emulation':network.emulation, 'wireless_preset':network.wireless_preset,
+        'netperf':provider.config.get('netperf', True), 'frequency_hz':options['frequency'],
+        'duration_seconds':options['duration']}
+    if canonical_json(selected) != canonical_json(policy) or network.overrides:
+        raise ValueError('Local declared policy differs from the closed lock')
+    source = case['source_declarations']['infrastructure']
+    if (source.get('provider','qemu') != 'qemu'
+        or int(source.get('endpoint_nodes','1')) != 1
+        or any(int(source.get(name,'0')) for name in ('cloud_nodes','edge_nodes'))):
+        raise ValueError('Local source topology differs')
+    for name, key, convert in (
+        ('endpoint_cores','vm_cores',int), ('endpoint_memory','vm_memory_gib',float),
+        ('endpoint_quota','vm_cpu_quota',float),
+        ('cpu_pin','cpu_pin',{'True':True,'False':False}.__getitem__),
+        ('network_emulation','network_emulation',{'True':True,'False':False}.__getitem__),
+        ('netperf','netperf',{'True':True,'False':False}.__getitem__),
+        ('wireless_network_preset','wireless_preset',str),
+    ):
+        if name in source and policy[key] != convert(source[name]):
+            raise ValueError('Local source policy differs: ' + name)
+    if (case['target']['workers'] != 0 or case['target']['publishers'] != 1
+        or options['frequency'] != case['target']['frequency_hz']):
+        raise ValueError('Local source topology/frequency differs')
+    image, = result['observed_images']
+    declared = declarations['combined']
+    if (image['role'] != 'combined' or image['vm_id'] != vm_id
+        or image['source_ref'] != declared.source_ref
+        or image['manifest_digest'] != declared.source_digest
+        or image['config_digest'] != declared.expected_config_digest
+        or result['resolved_inputs'] != options):
+        raise ValueError('Local native image/settings differ from the closed lock')
+    def artifact(role):
+        return read_json(_contained(directory, result['artifacts'][role]['path']).read_bytes())
+    native_image, = artifact('combined.image.json')
+    if (not docker_image_matches(native_image, image['staged_ref'], image['manifest_digest'],
+                                 image['config_digest'])
+        or native_image['Id'] != image['observed_image_id']
+        or native_image.get('Config',{}).get('Volumes')):
+        raise ValueError('Local native image inspection differs')
+    final = artifact('combined.inspect.json')
+    token = UUID(result['run_id']).hex
+    environment = {'CPU_THREADS':str(max(1,int(options['application_endpoint_cpu']))),
+                   'FREQUENCY':str(options['frequency']), 'DURATION':str(options['duration'])}
+    labels = {'continuum.io/run':token, 'continuum.io/benchmark':'image-classification',
+              'continuum.io/vm-id':str(vm_id), 'continuum.io/role':'combined'}
+    for record in (artifact('combined.created.json'), final):
+        if not owned_docker_container_matches(record, final['Id'],
+            f'classification-local-{token}-{vm_id}',labels,image['staged_ref'],
+            image['observed_image_id']):
+            raise ValueError('Local native container ownership differs')
+        resources.docker_policy(record, allocation)
+        host, config = record['HostConfig'], record['Config']
+        pairs = [value.partition('=') for value in config['Env']]
+        if (host['NetworkMode'] != 'none' or host['RestartPolicy']['Name'] != 'no'
+            or host['Privileged'] is not False or host['Binds'] not in (None, [])
+            or record['Mounts'] or config['Tty'] is not False
+            or type(record['RestartCount']) is not int or record['RestartCount'] != 0
+            or config.get('Entrypoint') not in (None, [])
+            or config.get('Cmd') != ['python3','-u','combined.py']
+            or config.get('WorkingDir') != '/function'
+            or len({key for key, _equal, _value in pairs}) != len(pairs)
+            or any(not equal for _key, equal, _value in pairs)
+            or not environment.items() <= dict((key,value) for key,_equal,value in pairs).items()):
+            raise ValueError('Local native command/environment/execution policy differs')
+    state = final['State']
+    if (state['Status'] != 'exited' or state['Running'] is not False
+        or type(state['ExitCode']) is not int or state['ExitCode'] != 0
+        or state['OOMKilled'] is not False or state['Error']):
+        raise ValueError('Local native terminal state differs')
+
+
+def _local_observations(metadata, rows, metrics, inputs):
+    series = {name:summarize([int(row[column]) for row in rows],worker=True)
+              for name,column in LOCAL_METRICS.items()}
+    return {'metrics':{name:series[name]['mean'] for name in metrics}, 'unavailable':{},
+            'series':{'combined':series}, 'input_identity':inputs,
+            'recorder_windows':{'combined':{'clock':'time.time_ns','scope':'same_guest_processes',
+                'first_generated_ns':metadata['records'][0]['generated_ns'],
+                'last_completed_ns':metadata['records'][-1]['completed_ns']}},
+            'limitations':[metadata['limits'], 'Configured policy replay; whole-case physical '
+                           'qualification remains held. Local metrics form a separate family.']}
+
+
 def _http_case_settings(directory, result, case):
     """Replay exact configured study inputs; native effective policy remains a held gate."""
     path = _contained(directory, result['artifacts']['experiment.lock']['path'])
@@ -593,6 +700,9 @@ def _http_observations(metadata, metrics, inputs):
 def _run(root, selection, protocol, metrics, case):
     if case.get('backend') == 'knative' and set(metrics) - HTTP_METRICS:
         raise ValueError('Unknown HTTP metric family')
+    local = case.get('backend') == 'local_combined'
+    if local and set(metrics) - set(LOCAL_METRICS):
+        raise ValueError('Unknown local metric family')
     # Every independent field must agree with source and native observation counts.
     # pylint: disable=too-many-boolean-expressions
     directory = _contained(root, selection["directory"])
@@ -600,7 +710,9 @@ def _run(root, selection, protocol, metrics, case):
         raise ValueError("Selected result SHA-256 differs")
     http = case.get('backend') == 'knative'
     rows = ()
-    if http:
+    if local:
+        result, metadata, rows = local_measurements.read_measurements(directory)
+    elif http:
         result, metadata = read_knative_measurements(directory)
     else:
         result, metadata, rows = read_measurements(directory)
@@ -615,6 +727,10 @@ def _run(root, selection, protocol, metrics, case):
     for key in ("resolved_inputs", "placements", "observed_images"):
         if result[key] != protocol[key]:
             raise ValueError(f"Selected protocol differs: {key}")
+    if local:
+        _local_case_settings(directory,result,case,protocol['local_policy'])
+        inputs = producer_binding(root,selection['producers'],result['observed_images'])
+        return _local_observations(metadata,rows,metrics,inputs)
     if http:
         if protocol['selected_protocol'] != case['selected_protocol']:
             raise ValueError('Selected HTTP study protocol differs')
@@ -731,7 +847,8 @@ def analyze(selection, root, *, case_catalog=None):
     for identity, case in known.items():
         record = {"case": identity, "figure": case["figure"], "status": "missing",
                   "reasons": ["case_not_selected"], "metrics": {}}
-        family = 'http' if case.get('backend') == 'knative' else 'mqtt'
+        family = ('local_combined' if case.get('backend') == 'local_combined' else
+                  'http' if case.get('backend') == 'knative' else 'mqtt')
         record['measurement_family'] = family
         report["cases"].append(record)
         if identity not in selection["cases"]:
@@ -759,8 +876,8 @@ def analyze(selection, root, *, case_catalog=None):
                 raise ValueError("Duplicate run identity across cases")
             seen.update(ids)
             metrics = chosen["metrics"]
-            allowed = HTTP_METRICS if case.get('backend') == 'knative' else (
-                set(METRICS) | {'load_percent'})
+            allowed = (set(LOCAL_METRICS) if family == 'local_combined' else
+                       HTTP_METRICS if family == 'http' else set(METRICS) | {'load_percent'})
             if (not metrics or len(set(metrics)) != len(metrics) or set(metrics) - allowed):
                 raise ValueError("Unknown, missing or duplicate selected metrics")
             values = [(run["run_id"], _run(root, run, protocol, metrics, case)) for run in runs]
@@ -794,6 +911,12 @@ def analyze(selection, root, *, case_catalog=None):
                 record['between_run_variance'] = case['selected_protocol']['between_run_variance']
                 for value in record['metrics'].values():
                     value['std_ddof0'] = None
+            elif family == 'local_combined':
+                record['between_run_variance'] = ('unavailable from one selected deployment'
+                    if repetitions == 1 else 'population std across explicitly selected runs')
+                if repetitions == 1:
+                    for value in record['metrics'].values():
+                        value['std_ddof0'] = None
             record["observations_complete"] = not record["unavailable_metrics"]
             if record["unavailable_metrics"]:
                 record["reasons"].append("selected_metrics_incomplete")

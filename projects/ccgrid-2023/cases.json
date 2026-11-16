@@ -389,6 +389,7 @@
     },
     {
       "case": "r02-f07-endpoint-local",
+      "backend": "local_combined",
       "source": "configuration/experiment_endpoint_scaling/endpoint1.cfg",
       "study": "CCGRID",
       "figure": 7,
@@ -643,6 +644,7 @@
     },
     {
       "case": "r02-f08-local",
+      "backend": "local_combined",
       "source": "configuration/model/local.cfg",
       "study": "CCGRID",
       "figure": 8,
@@ -693,6 +695,7 @@
     },
     {
       "case": "r02-f08-local-normalize",
+      "backend": "local_combined",
       "source": "configuration/model/local_normalize.cfg",
       "study": "CCGRID",
       "figure": 8,

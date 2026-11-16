@@ -6,10 +6,13 @@ import importlib.util
 import json
 from pathlib import Path
 import runpy
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest import mock
+from types import SimpleNamespace
+from uuid import UUID
 
 import yaml
 
@@ -286,6 +289,74 @@ def combined_producer_fixture(root, analysis):
     return run, [image]
 
 
+def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
+                            pin=True, emulation=True, memory=1.0, quota=0.5, token='b' * 32):
+    """Create a real owned lifecycle bundle over fake transport, without host or binary inputs."""
+    # Reuse the existing transport fixtures without coupling collection-time module imports.
+    # pylint: disable=too-many-locals,import-outside-toplevel
+    from modules.benchmarks.image_classification import paired_runtime, runtime, local_measurements
+    from tests.unit import test_paired_image_classification as paired_fixture
+    from tests.unit.test_local_image_classification import LocalDockerTranscript
+    run, _images = combined_producer_fixture(root, load_project('fastcontinuum-2023'))
+    prepared = paired_fixture.prepared_pair(local=True)
+    documents = _intent(json.loads(prepared.serialized)['payload']['settings'])
+    experiment, environment, _software = documents
+    for value, kind in zip(documents, ('Experiment', 'Environment', 'Software')):
+        value.update(schema_version=1, kind='Continuum' + kind)
+    experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+    environment['provider']['config'].update(cpu_pin=pin, guest_release='22.04', netperf=False)
+    experiment['infrastructure']['network']['emulation'] = emulation
+    experiment['infrastructure']['clusters'][0]['resources']['vms']['spec'].update(
+        memory_gb=memory, cpu_quota=quota)
+    config = experiment['benchmark']['config']
+    config.update(application_endpoint_cpu=quota, application_endpoint_memory=quota)
+    for name, value in zip(('experiment', 'environment', 'software'), documents):
+        (root / (name + '.yaml')).write_text(yaml.safe_dump(value), encoding='utf-8')
+    prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+    deployment, staged, forwards = paired_fixture.deployment_inputs(prepared)
+    deployment.guest_release = '22.04'
+    directory = root / token
+    directory.mkdir(mode=0o700)
+    transcript = LocalDockerTranscript(staged)
+    with mock.patch.object(paired_runtime, 'capture', side_effect=transcript.capture):
+        evidence = runtime.run_benchmark(prepared.experiment, prepared.plan, deployment,
+                                         None, staged, forwards, directory)
+    (directory / 'experiment_lock.json').write_bytes(prepared.serialized)
+    completion = SimpleNamespace(run_id=str(UUID(token)), directory=directory,
+        lock_sha256=hashlib.sha256(prepared.serialized).hexdigest(), phase_completed='benchmark',
+        benchmark=evidence, cleanup='verified', primary_failure=None, teardown_failure=None)
+    runtime.finalize_result(completion)
+    result, _metadata, _rows = local_measurements.read_measurements(directory)
+    image, = result['observed_images']
+    repin_producer(root, run, 'combined', lambda _expected: None,
+        lambda observed: observed.update(image={key:image[key] for key in
+                                                ('manifest_digest', 'config_digest')}))
+    case = next(value for value in analysis.catalog()['cases'] if value['case'] == case_id)
+    policy = {'vm_cores':1, 'vm_memory_gib':memory, 'vm_cpu_quota':quota,
+              'application_cpu_millicores':int(quota * 1000),
+              'application_memory_bytes':int(quota * 2**30), 'cpu_pin':pin,
+              'guest_release':'22.04', 'network_emulation':emulation, 'wireless_preset':'4g',
+              'netperf':False, 'frequency_hz':5, 'duration_seconds':12}
+    protocol = {'case':case_id, 'source_sha256':case['current_source_SHA256'],
+                'decisions':case['required_decisions'], 'local_policy':policy,
+                **{key:result[key] for key in ('resolved_inputs', 'placements', 'observed_images')}}
+    raw = (directory / 'result.json').read_bytes()
+    pinned_result = hashlib.sha256(raw).hexdigest()
+    bound = {'run_id':result['run_id'], 'result_sha256':pinned_result,
+             'lock_sha256':result['lock_sha256'], 'protocol':protocol}
+    evidence_raw = json.dumps(bound).encode()
+    (root / 'evidence.json').write_bytes(evidence_raw)
+    selected = {'run_id':result['run_id'], 'directory':token, 'result_sha256':pinned_result,
+                'producers':run['producers'],
+                'evidence':{'path':'evidence.json',
+                            'sha256':hashlib.sha256(evidence_raw).hexdigest()}}
+    chosen = {'protocol':protocol, 'protocol_sha256':hashlib.sha256(json.dumps(
+                  protocol,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
+              'repetitions':1, 'metrics':['local_processing_ms','local_latency_ms'],
+              'runs':[selected]}
+    return {'schema_version':1, 'cases':{case_id:chosen}}, chosen, directory
+
+
 def prefix_run(run, prefix):
     """Keep independent synthetic runs in distinct contained subdirectories."""
     result = copy.deepcopy(run)
@@ -372,6 +443,178 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                            lambda value: value['image'].update(config_digest='sha256:' + 'a' * 64))
             with self.assertRaises(ValueError):
                 self.analysis.producer_binding(root, run['producers'], images)
+
+    def test_local_case_report_replays_exact_native_data_and_keeps_physical_gate(self):
+        """The actual CLI path admits local numbers without qualifying the paper case."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, chosen, directory = local_selection_fixture(root, self.analysis)
+            moved = root / 'moved'
+            shutil.move(directory, moved)
+            chosen['runs'][0]['directory'] = moved.name
+            report = self.analysis.analyze(selection, root)
+            record = next(row for row in report['cases'] if row['case'] in selection['cases'])
+            self.assertTrue(record.get('observations_complete'), record['reasons'])
+            self.assertEqual(record['status'], 'incomplete')
+            self.assertEqual(record['measurement_family'], 'local_combined')
+            self.assertEqual(set(record['metrics']), {'local_processing_ms','local_latency_ms'})
+            for summary in record['metrics'].values():
+                self.assertEqual(summary['mean'], 0.0001)
+                self.assertIsNone(summary['std_ddof0'])
+            self.assertIn('whole_case_backend_and_effective_policy_qualification_held',
+                          record['reasons'])
+            (root / 'selection.json').write_text(json.dumps(selection), encoding='utf-8')
+            self.assertEqual(self.analysis.main([str(root / 'selection.json'),
+                                                 str(root / 'report.json')]), 2)
+
+    def test_local_source_policy_differences_cannot_inherit_development_acceptance(self):
+        """The f05 source requires pinning, emulation and its exact VM budget."""
+        changes = ({'pin':False}, {'emulation':False}, {'memory':2.0}, {'quota':1.0})
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, options in enumerate(changes):
+                with self.subTest(options=options):
+                    root = Path(temporary) / str(index)
+                    root.mkdir()
+                    selected, _chosen, _directory = local_selection_fixture(
+                        root, self.analysis, **options)
+                    report = self.analysis.analyze(selected, root)
+                    record = next(row for row in report['cases'] if row['case'] in selected['cases'])
+                    self.assertFalse(record.get('observations_complete', False))
+                    self.assertTrue(any('source' in reason for reason in record['reasons']),
+                                    record['reasons'])
+
+    def test_ccgrid_local_cases_use_actual_cli_and_explicit_omitted_memory(self):
+        """All three local cases retain held physical gates, including full-quota normalization."""
+        analysis = load_project('ccgrid-2023')
+        cases = (('r02-f07-endpoint-local',True,0.5,1.0),
+                 ('r02-f08-local',False,0.5,2.0),
+                 ('r02-f08-local-normalize',False,1.0,2.0))
+        with tempfile.TemporaryDirectory() as temporary:
+            for index,(case,emulation,quota,memory) in enumerate(cases):
+                with self.subTest(case=case):
+                    root = Path(temporary) / str(index)
+                    root.mkdir()
+                    selection,_chosen,_directory = local_selection_fixture(root,analysis,
+                        case_id=case,emulation=emulation,quota=quota,memory=memory)
+                    (root / 'selection.json').write_text(json.dumps(selection),encoding='utf-8')
+                    with mock.patch.object(sys,'argv',['analysis.py',str(root/'selection.json'),
+                                                       str(root/'report.json')]), \
+                         self.assertRaises(SystemExit) as stopped:
+                        runpy.run_path(str(ROOT/'projects/ccgrid-2023/analysis.py'),run_name='__main__')
+                    self.assertEqual(stopped.exception.code,2)
+                    record = next(row for row in json.loads((root/'report.json').read_bytes())
+                                  ['cases'] if row['case']==case)
+                    self.assertTrue(record.get('observations_complete'),record['reasons'])
+                    self.assertEqual(record['status'],'incomplete')
+
+    def test_local_coherent_native_policy_tampering_rejects_before_metrics(self):
+        """Rehashing a successful bundle cannot hide wrong command, ownership or native policy."""
+        changes = (
+            ('combined.created.json',lambda value:value['Config'].update(Cmd=['sh'])),
+            ('combined.created.json',lambda value:value['Config']['Labels'].update(
+                {'continuum.io/run':'foreign'})),
+            ('combined.created.json',lambda value:value['Config']['Env'].append('DURATION=999')),
+            ('combined.inspect.json',lambda value:value['HostConfig'].update(NetworkMode='host')),
+            ('combined.inspect.json',lambda value:value['HostConfig'].update(Memory=1)),
+            ('combined.inspect.json',lambda value:value['State'].update(ExitCode=2)),
+            ('combined.inspect.json',lambda value:value['State'].update(ExitCode=False)),
+            ('combined.inspect.json',lambda value:value['State'].update(OOMKilled=True)),
+            ('combined.inspect.json',lambda value:value.update(RestartCount=1)),
+            ('combined.image.json',lambda value:value[0].update(RepoDigests=['foreign'])),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            for index,(role,change) in enumerate(changes):
+                with self.subTest(role=role,index=index):
+                    root = Path(temporary)/str(index)
+                    root.mkdir()
+                    selection,chosen,directory = local_selection_fixture(root,self.analysis)
+                    result_path = directory/'result.json'
+                    result = json.loads(result_path.read_bytes())
+                    binding = result['artifacts'][role]
+                    target = directory/binding['path']
+                    value = json.loads(target.read_bytes())
+                    change(value)
+                    raw = json.dumps(value).encode()
+                    target.write_bytes(raw)
+                    binding.update(size=len(raw),sha256='sha256:'+hashlib.sha256(raw).hexdigest())
+                    result_path.write_text(json.dumps(result),encoding='utf-8')
+                    selected = chosen['runs'][0]
+                    selected['result_sha256'] = hashlib.sha256(result_path.read_bytes()).hexdigest()
+                    evidence = json.loads((root/'evidence.json').read_bytes())
+                    evidence['result_sha256'] = selected['result_sha256']
+                    (root/'evidence.json').write_text(json.dumps(evidence),encoding='utf-8')
+                    selected['evidence']['sha256'] = hashlib.sha256((root/'evidence.json')
+                                                                  .read_bytes()).hexdigest()
+                    report = self.analysis.analyze(selection,root)
+                    record = next(row for row in report['cases'] if row['case'] in selection['cases'])
+                    self.assertFalse(record.get('observations_complete',False),record)
+                    self.assertFalse(record['metrics'])
+
+    def test_local_missing_policy_unknown_metrics_duplicate_runs_and_bad_producer_reject(self):
+        """The normal selection path enforces its declared family, independent runs and inputs."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            selection,chosen,_directory=local_selection_fixture(root,self.analysis)
+            variants=[]
+            missing=copy.deepcopy(selection)
+            record=next(iter(missing['cases'].values()))
+            del record['protocol']['local_policy']
+            record['protocol_sha256']=hashlib.sha256(json.dumps(record['protocol'],sort_keys=True,
+                separators=(',',':')).encode()).hexdigest()
+            evidence=json.loads((root/'evidence.json').read_bytes())
+            evidence['protocol']=record['protocol']
+            raw=json.dumps(evidence).encode()
+            (root/'evidence-missing-policy.json').write_bytes(raw)
+            record['runs'][0]['evidence']={'path':'evidence-missing-policy.json',
+                                          'sha256':hashlib.sha256(raw).hexdigest()}
+            variants.append(missing)
+            mixed=copy.deepcopy(selection)
+            next(iter(mixed['cases'].values()))['metrics'].append('rtt_ms')
+            variants.append(mixed)
+            duplicate=copy.deepcopy(selection)
+            record=next(iter(duplicate['cases'].values()))
+            record['repetitions']=2
+            record['runs']*=2
+            variants.append(duplicate)
+            for variant in variants:
+                report=self.analysis.analyze(variant,root)
+                row=next(row for row in report['cases'] if row['case'] in variant['cases'])
+                self.assertFalse(row.get('observations_complete',False))
+            repin_producer(root,chosen['runs'][0],'combined',
+                lambda expected:expected['files']['src/model.tflite'].update(sha256='a'*64))
+            report=self.analysis.analyze(selection,root)
+            row=next(row for row in report['cases'] if row['case'] in selection['cases'])
+            self.assertFalse(row.get('observations_complete',False))
+            self.assertTrue(any('model/label fingerprint' in reason for reason in row['reasons']),
+                            row['reasons'])
+
+    def test_local_independent_equal_runs_and_other_measurement_family_stay_separate(self):
+        """Equal observations remain separate repetitions and local/MQTT cohorts never pool."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root=Path(temporary)
+            runs=[]
+            chosen=None
+            for prefix,token in (('first','b'*32),('second','c'*32)):
+                child=root/prefix
+                child.mkdir()
+                _selection,current,_directory=local_selection_fixture(child,self.analysis,token=token)
+                chosen=chosen or current
+                self.assertEqual(current['protocol'],chosen['protocol'])
+                runs.append(prefix_run(current['runs'][0],prefix))
+            chosen.update(repetitions=2,runs=runs)
+            selection={'schema_version':1,'cases':{'r01-f05-endpoint-local':chosen}}
+            child=root/'mqtt'
+            child.mkdir()
+            _mqtt,mqtt=selection_fixture(child,self.analysis,flower=False)
+            mqtt['runs']=[prefix_run(mqtt['runs'][0],'mqtt')]
+            selection['cases']['r01-f05-cloud-ep1']=mqtt
+            report=self.analysis.analyze(selection,root)
+            local=next(row for row in report['cases'] if row['case']=='r01-f05-endpoint-local')
+            self.assertTrue(local.get('observations_complete'),local['reasons'])
+            self.assertEqual(local['metrics']['local_processing_ms']['runs'],2)
+            self.assertEqual(local['metrics']['local_processing_ms']['std_ddof0'],0)
+            self.assertEqual(set(report['input_cohorts']),{'mqtt','local_combined'})
+            self.assertIsNone(report['input_cohort'])
 
     def test_http_producers_bind_fixed_recipes_and_exclude_backend_images(self):
         with tempfile.TemporaryDirectory() as temporary:

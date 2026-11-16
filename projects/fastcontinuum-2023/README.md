@@ -18,7 +18,28 @@ The protocol contains exact `case`, `source_sha256` matching the catalog's `curr
 
 For HTTP images, logical `function` and `publisher` roles bind the existing `function` and `http_publisher` build receipts respectively. Their packaged component paths are `src/application/image_classification/src/knative_function.py` and `src/application/image_classification/src/knative_publisher.py`, with the packaged `knative_protocol.py` fingerprint retained for each producer. HTTP receipts require the versioned licensed fixture; historical ImageNet fallback, unknown roles and mixed producer families reject. The existing complete file-map, source-revision, leaf/config, manifest, photo attribution and model/label checks remain in force. Queue-proxy and pause remain separately owned backend inputs and gain no workload-producer qualification from this reader. HTTP invocation extraction checks the deterministic manifest sample sequence. Producer binding alone does not enable Figure 7 case admission or scientific figures.
 
-The existing `producer_binding` API separately admits exactly one `combined` image with its `combined` build receipts and packaged `src/combined.py`. It requires the versioned licensed fixture, all sixty photo and two model/label fingerprints, the flower notice and all six model/label notice files declared in the checked-in input manifest. Mixed producer families, missing or changed required assets/notices and contradictory source/build/image identities reject. This supplies the producer-input handoff for the accepted local container; its numerical reader remains separate in `local_measurements.py`, and local whole-case CLI integration and scientific qualification remain open.
+The existing `producer_binding` API separately admits exactly one `combined` image with its `combined` build receipts and packaged `src/combined.py`. It requires the versioned licensed fixture, all sixty photo and two model/label fingerprints, the flower notice and all six model/label notice files declared in the checked-in input manifest. Mixed producer families, missing or changed required assets/notices and contradictory source/build/image identities reject. This supplies the producer-input handoff for the accepted local container. The report integration below reuses its separate `local_measurements.py` numerical reader; producer admission grants no whole-case physical or scientific qualification.
+
+The FAST endpoint-local case and three CCGRID local cases use measurement backend `local_combined`. Their report path reuses exact local CSV/metadata re-extraction and the combined producer binding. Select only `local_processing_ms` and `local_latency_ms`; processing covers preparation, preprocessing and inference, while latency covers generation through completion on the same guest, including queue time. Each raw nanosecond interval is rounded to four-decimal milliseconds before its independent 5–90-percent rank trim. Local timing and input cohorts remain separate from MQTT and HTTP. Explicitly selected independent runs receive equal weight; one selected deployment leaves between-run standard deviation unavailable rather than supplying error bars. All four whole-case physical/scientific gates remain held.
+
+Local selections retain the common case/source/decisions, resolved-input, placement, observed-image and per-run evidence fields and add a complete `protocol.local_policy`. It must exactly replay the authenticated lock and every literal archived VM, pinning, network and frequency value. Where the archive omits memory, preset or duration, the selected value remains explicit rather than being labelled a historical default. The following example selects 300 seconds and Jammy guests for the half-quota endpoint case; it is an input example, not collected evidence. Full-quota normalization selects its matching VM quota and application budget. The earlier development pilot's disabled pinning and emulation cannot satisfy the endpoint-scaling cases that explicitly require both.
+
+```json
+{
+  "vm_cores": 1,
+  "vm_memory_gib": 1.0,
+  "vm_cpu_quota": 0.5,
+  "application_cpu_millicores": 500,
+  "application_memory_bytes": 536870912,
+  "cpu_pin": true,
+  "guest_release": "22.04",
+  "network_emulation": true,
+  "wireless_preset": "4g",
+  "netperf": false,
+  "frequency_hz": 5,
+  "duration_seconds": 300
+}
+```
 
 Effective kernel resources, directed links and whole-case backend qualification remain open gates in the catalog and report. Their admission requires a reviewed physical evidence contract. Cross-host one-way data remain unavailable pending a reviewed run/image/window-bound clock contract that establishes appropriate synchronization and uncertainty. Local RTT/service/load use their local-clock evidence. Whole-case native bindings and physical qualification are prerequisites for figure generation. Renderer and plotting CLI implementation remain open in this partial prerequisite packet and require a later bounded review with real complete data. Synthetic fixtures support offline mathematical validation.
 

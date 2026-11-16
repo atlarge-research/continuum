@@ -570,6 +570,7 @@
     },
     {
       "case": "r01-f05-endpoint-local",
+      "backend": "local_combined",
       "source": "configuration/experiment_endpoint_scaling/endpoint1.cfg",
       "study": "FAST",
       "figure": 5,
