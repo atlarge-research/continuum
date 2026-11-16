@@ -187,7 +187,7 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         tasks = yaml.safe_load(task_file.read_bytes())
         script = next(row['ansible.builtin.shell'] for row in tasks
                       if row['name'] == 'Join edge node to CloudCore')
-        environment = Environment(undefined=StrictUndefined)
+        environment = Environment(undefined=StrictUndefined, trim_blocks=True)
         environment.filters.update(bool=bool,quote=shlex.quote)
         tools = self.root/'tools'
         tools.mkdir()
@@ -203,15 +203,81 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
             'continuum_scoped_kubeedge_guest_token_file':str(token),
             'rm_kubeedge_edge_join_cloud_ip':'192.0.2.1',
             'rm_kubeedge_edge_join_kubeedge_version':'1.22.0'}
-        rendered = environment.from_string(script).render(variables)
-        result = subprocess.run(['/bin/bash'],input=rendered,text=True,capture_output=True,
-                                env={'PATH':str(tools)},timeout=10,check=False)
-        self.assertEqual(result.returncode,0,result.stderr)
-        arguments = json.loads(captured.read_text())
-        self.assertEqual(arguments[0],'join')
-        self.assertIn('--kubeedge-version=1.22.0',arguments)
-        self.assertIn('--image-repository=127.0.0.1:5000',arguments)
-        self.assertIn('--remote-runtime-endpoint=unix:///run/containerd/containerd.sock',arguments)
+        for trimmed in (False, True):
+            environment.trim_blocks = trimmed
+            for scoped in (False, True):
+                with self.subTest(trimmed=trimmed, scoped=scoped):
+                    variables['continuum_scoped_kubeedge'] = scoped
+                    rendered = environment.from_string(script).render(variables)
+                    result = subprocess.run(['/bin/bash'],input=rendered,text=True,
+                        capture_output=True,env={'PATH':str(tools)},timeout=10,check=False)
+                    self.assertEqual(result.returncode,0,result.stderr)
+                    arguments = json.loads(captured.read_text())
+                    expected = ['join', '--cloudcore-ipport=192.0.2.1:10000',
+                        '--token=test-only-token', '--cgroupdriver=systemd',
+                        '--kubeedge-version=1.22.0']
+                    if scoped:
+                        expected.extend(['--image-repository=127.0.0.1:5000',
+                            '--remote-runtime-endpoint=unix:///run/containerd/containerd.sock'])
+                    self.assertEqual(arguments, expected)
+
+    def test_real_ansible_join_preserves_status_and_does_not_reset_success(self):
+        """Use Ansible's own templating with inert tools, never real reset or removal."""
+        ansible = Path(sys.executable).with_name('ansible-playbook')
+        if not ansible.is_file():
+            self.skipTest('ansible-playbook beside test Python is required')
+        tasks = yaml.safe_load((ROOT/'roles/resource_manager/kubeedge_edge_join/tasks/main.yml')
+                               .read_bytes())
+        join = next(row for row in tasks if row['name'] == 'Join edge node to CloudCore')
+        join = {**join, 'args': {**join['args'], 'creates': str(self.root/'absent-config')},
+                'environment': {'PATH': str(self.root/'join-tools'),
+                                'CAPTURE': '{{ capture_file }}', 'JOIN_EXIT': '{{ join_exit }}'}}
+        tools = self.root/'join-tools'
+        tools.mkdir()
+        (tools/'cat').symlink_to('/usr/bin/cat')
+        for name in ('keadm', 'systemctl', 'rm', 'sleep'):
+            fake = tools/name
+            fake.write_text('#!'+sys.executable+'\nimport json,os,sys\n'
+                'from pathlib import Path\n'
+                'with open(os.environ["CAPTURE"],"a") as stream:\n'
+                '    stream.write(json.dumps([Path(sys.argv[0]).name,*sys.argv[1:]])+"\\n")\n'
+                'sys.exit(int(os.environ["JOIN_EXIT"]) if '
+                'Path(sys.argv[0]).name=="keadm" and sys.argv[1]=="join" else 0)\n')
+            fake.chmod(0o700)
+        token = self.root/'join-token'
+        token.write_text('test-only-token')
+        (self.root/'join.cfg').write_text('[defaults]\nstdout_callback=default\n')
+        for scoped in (False, True):
+            for exit_code in (0, 7):
+                with self.subTest(scoped=scoped, exit_code=exit_code):
+                    captured = self.root/f'join-{scoped}-{exit_code}.jsonl'
+                    variables = {'ansible_python_interpreter': sys.executable,
+                        'continuum_scoped_kubeedge': scoped,
+                        'continuum_registry_ip': '127.0.0.1:5000',
+                        'continuum_scoped_kubeedge_guest_token_file': str(token),
+                        'rm_kubeedge_edge_join_continuum_home': str(self.root),
+                        'rm_kubeedge_edge_join_cloud_ip': '192.0.2.1',
+                        'rm_kubeedge_edge_join_kubeedge_version': '1.22.0',
+                        'rm_kubeedge_edge_join_state': {'stat': {'exists': False}},
+                        'capture_file': str(captured), 'join_exit': str(exit_code)}
+                    play = [{'hosts': 'all', 'gather_facts': False, 'vars': variables,
+                        'tasks': [join, {'name': 'Check actual shell status',
+                            'ansible.builtin.assert': {'that':
+                                f'rm_kubeedge_edge_join_result.rc == {exit_code}'}}]}]
+                    path = self.root/'join.yml'
+                    path.write_text(yaml.safe_dump(play))
+                    result = subprocess.run([str(ansible), '-i', 'localhost,', '-c', 'local',
+                        str(path)],capture_output=True,text=True,timeout=30,
+                        env={**os.environ,'ANSIBLE_CONFIG':str(self.root/'join.cfg'),
+                             'ANSIBLE_HOME':str(self.root/'join-home'),
+                             'ANSIBLE_LOCAL_TEMP':str(self.root/'join-tmp')},check=False)
+                    self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                    calls = [json.loads(line) for line in captured.read_text().splitlines()]
+                    joins = [call for call in calls if call[:2] == ['keadm', 'join']]
+                    self.assertEqual(len(joins), 1 if exit_code == 0 else 3)
+                    self.assertTrue(all(not any(arg.startswith('rc=') for arg in call)
+                                        for call in joins))
+                    self.assertEqual(len(calls), 1 if exit_code == 0 else 11)
 
     def test_rendered_cloud_init_keeps_both_platform_components_schedulable(self):
         """Only the canonical branch adds controller tolerations for the iptables DaemonSet."""

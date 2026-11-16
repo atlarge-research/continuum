@@ -44,6 +44,7 @@
     path: /etc/kubeedge/config/edgecore.yaml
   register: rm_kubeedge_edge_join_state
 
+# The explicit +%} below preserves the command/status boundary under Ansible's trim_blocks.
 - name: Join edge node to CloudCore
   ansible.builtin.shell: |
     set -u
@@ -55,7 +56,7 @@
         --cgroupdriver=systemd \
         --kubeedge-version={{ rm_kubeedge_edge_join_kubeedge_version }}{% if continuum_scoped_kubeedge | default(false) | bool %} \
         --image-repository={{ continuum_registry_ip }} \
-        --remote-runtime-endpoint=unix:///run/containerd/containerd.sock{% endif %}
+        --remote-runtime-endpoint=unix:///run/containerd/containerd.sock{% endif +%}
       rc=$?
       if [ "$rc" -eq 0 ]; then
         exit 0
