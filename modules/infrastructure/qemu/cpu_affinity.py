@@ -1,5 +1,6 @@
-"""Check native workload-vCPU affinity; never change host or guest policy."""
+"""Check native workload-vCPU affinity and live bandwidth without changing policy."""
 
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,49 @@ def masks(output):
     return observed
 
 
+def bandwidth(output):
+    """Read unique live scheduler fields, retaining extra native fields for inspection."""
+    observed = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        key, separator, value = line.strip().partition(':')
+        key, value = key.strip(), value.strip()
+        if not separator or not key or not value or key in observed:
+            raise ValueError('Malformed or duplicate native scheduler field')
+        observed[key] = value
+    if observed.get('Scheduler') != 'posix':
+        raise ValueError('Expected native POSIX scheduler information')
+    for key in ('vcpu_period', 'vcpu_quota'):
+        if not re.fullmatch(r'-?(?:0|[1-9][0-9]*)', observed.get(key, '')):
+            raise ValueError('Missing or invalid native vCPU bandwidth')
+        observed[key] = int(observed[key])
+    return observed
+
+
+def _observe_bandwidth(launch, owner, guest, domain, row, *, guard):
+    """Compare explicit positive bandwidth with libvirt's live scheduler readback."""
+    argv = ['env', 'LC_ALL=C', 'virsh', '--connect', 'qemu:///system',
+            'schedinfo', '--live', domain.uuid]
+    expected = {'vcpu_period': 100000,
+                'vcpu_quota': int(Decimal(str(guest.placement.resource.spec.cpu_quota)) * 100000)}
+    record = {'argv': argv, 'expected': expected, 'status': 'failed'}
+    row['scheduler'] = record
+    guard()
+    [(output, errors)] = owner.process_on_owner(launch.config, argv, timeout_seconds=30)
+    record.update(stdout='\n'.join(output), stderr='\n'.join(errors))
+    if errors:
+        raise RuntimeError(f'Native scheduler query failed for {domain.uuid}')
+    actual = bandwidth(record['stdout'])
+    record['observed'] = actual
+    if expected['vcpu_quota'] == 0:
+        record['status'] = 'unqualified-unlimited'
+        return
+    if any(actual[key] != value for key, value in expected.items()):
+        raise RuntimeError(f'Effective vCPU bandwidth differs for {domain.uuid}')
+    record['status'] = 'verified-positive-bandwidth'
+
+
 def _append(launch, observation):
     """Keep raw successes and failures together beneath the held private runtime root."""
     parent = Path(launch.config['tmp_dir']).parent
@@ -63,12 +107,15 @@ def observe(launch, domains):
 
     libvirt 8 qemuDomainGetVcpus uses virProcessGetAffinity on each vCPU PID:
     https://github.com/libvirt/libvirt/blob/v8.0.0/src/qemu/qemu_driver.c
-    This point observation proves neither continuous affinity nor exclusive CPU use.
+    Scheduler parameters are a separate libvirt live readback. Neither observation
+    proves continuous enforcement, host ancestor limits or exclusive CPU use.
     """
     if not launch.config['infrastructure']['cpu_pin']:
         return
     observation = {'schema_version': 1, 'started_ns': time.time_ns(), 'queries': [],
-                   'status': 'failed', 'limits': 'Point vCPU affinity; no CPU exclusivity.'}
+                   'status': 'failed', 'limits': 'Point vCPU affinity and live scheduler policy; '
+                   'unlimited bandwidth remains unqualified; no host ancestor, continuous '
+                   'enforcement or CPU exclusivity claim.'}
     try:
         guard = launch.config.get('_qemu_guard_check')
         if not callable(guard):
@@ -107,6 +154,7 @@ def observe(launch, domains):
             row['observed_masks'] = actual
             if actual != {index: (cpu,) for index, cpu in enumerate(pins)}:
                 raise RuntimeError(f'Effective vCPU affinity differs for {domain.uuid}')
+            _observe_bandwidth(launch, owners[domain.owner_id], guest, domain, row, guard=guard)
         verify()
         observation['status'] = 'verified'
     except BaseException as error:
