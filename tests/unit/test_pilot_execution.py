@@ -1317,7 +1317,7 @@ class PilotExecutionTests(unittest.TestCase):
         receipt = json.loads((result.directory / "retained_leg.json").read_bytes())
         self.assertEqual(receipt["same_source_revision"], "operator-precondition")
         self.assertNotIn("benchmark", receipt)
-        self.assertEqual(self.python_events, [g.name for g in self.deployment.bindings])
+        self.assertCountEqual(self.python_events, [g.name for g in self.deployment.bindings])
         self.verify_python.assert_not_called()
         self.assertEqual(len(list(result.directory.glob("python-vm-*.json"))),
                          len(self.deployment.bindings))
@@ -1337,9 +1337,8 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertEqual(self.events, ["admit"])
         completion = failure.exception.completion
         self.assertEqual(completion.phase_completed, "infrastructure")
-        self.assertEqual(completion.uncertain_resources, (
-            f"guest-python:{self.deployment.bindings[0].name}@{self.deployment.bindings[0].ip}",
-        ))
+        self.assertEqual(completion.uncertain_resources, tuple(
+            f"guest-python:{guest.name}@{guest.ip}" for guest in self.deployment.bindings))
         saved = json.loads((self.base / ".continuum/state.json").read_bytes())
         self.assertEqual(saved["phase_completed"], "infrastructure")
         self.assertEqual(saved["deployment_id"], self.prior_state.deployment_id)
@@ -1368,10 +1367,10 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertNotIn("registry", self.events)
         self.assertIn("teardown", self.events)
         receipts = list(self.record.directory.glob("python-vm-*.json"))
-        self.assertEqual(len(receipts), 1)
-        row = json.loads(receipts[0].read_bytes())
-        self.assertEqual(row["guest_binding"]["uuid"], self.deployment.bindings[0].uuid)
-        self.assertEqual(row["installation"]["mapped_files"], [])
+        rows = [json.loads(path.read_bytes()) for path in receipts]
+        self.assertEqual({row['guest_binding']['uuid'] for row in rows},
+                         {guest.uuid for guest in self.deployment.bindings if guest != failing})
+        self.assertTrue(all(row['installation']['mapped_files'] == [] for row in rows))
         self.assertFalse((self.base / ".continuum/state.json").exists())
         self.assertFalse((self.base / ".continuum/experiment_lock.json").exists())
 
@@ -1404,7 +1403,10 @@ class PilotExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "changed installation") as raised:
             self.invoke_retained(software=True)
         completion = raised.exception.completion
-        self.assertEqual(len(list(completion.directory.glob("python-vm-*.json"))), 1)
+        rows = [json.loads(path.read_bytes())
+                for path in completion.directory.glob('python-vm-*.json')]
+        self.assertEqual({row['guest_binding']['uuid'] for row in rows},
+                         {guest.uuid for guest in self.deployment.bindings if guest != failing})
         self.assertEqual(self.events, ["admit"])
         self.assertFalse((self.base / ".continuum/phase_attempt.json").exists())
         self.bootstrap_python.assert_not_called()

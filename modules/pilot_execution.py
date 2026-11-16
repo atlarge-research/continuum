@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
@@ -434,15 +435,35 @@ def _python_installation(bundle, target, directory, progress, *, ssh_key, known_
 
 
 def _workload_python(bundle, deployment, directory, progress, *, verify_only=False):
-    return {
-        binding.vm_id: _python_installation(
+    """Drain bounded independent guest work before the surrounding phase can advance."""
+    def install(binding, guest_progress):
+        return _python_installation(
             bundle, python_bootstrap.PythonTarget(
                 binding.name, binding.ip, guest_login_name(binding.name),
                 deployment.guest_release,
-            ), directory, progress, ssh_key=deployment.ssh_key,
+            ), directory, guest_progress, ssh_key=deployment.ssh_key,
             known_hosts=deployment.known_hosts, binding=binding, verify_only=verify_only,
-        ) for binding in deployment.bindings
-    }
+        )
+    if len(deployment.bindings) < 2:
+        return {binding.vm_id: install(binding, progress) for binding in deployment.bindings}
+    selected = [(binding, _Progress()) for binding in deployment.bindings]
+    results, failures = {}, []
+    with ThreadPoolExecutor(max_workers=min(4, len(selected))) as executor:
+        futures = [executor.submit(install, binding, guest_progress)
+                   for binding, guest_progress in selected]
+        for (binding, guest_progress), future in zip(selected, futures):
+            try:
+                results[binding.vm_id] = future.result()
+            except BaseException as error:
+                failures.append((binding.vm_id, error))
+    for _binding, guest_progress in selected:
+        progress.uncertain_resources.extend(guest_progress.uncertain_resources)
+    if failures:
+        _vm_id, primary = failures[0]
+        for vm_id, error in failures[1:]:
+            primary.add_note(f'Additional guest Python failure for VM {vm_id}: {error}')
+        raise primary
+    return results
 
 
 def _software_python(experiment, prepared, installations):
