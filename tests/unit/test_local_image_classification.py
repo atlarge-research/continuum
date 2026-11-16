@@ -95,8 +95,8 @@ class LocalClassificationTests(unittest.TestCase):
         with mock.patch.object(run, 'inspect', return_value=native), \
              mock.patch.object(run, 'command', return_value=json.dumps(raw).encode()):
             run.sample_kernel(container)
-        self.assertEqual(run.kernel_sample['status'], 'observed')
-        self.assertEqual(run.kernel_sample['proof']['memory_limit_bytes'], 536870912)
+        self.assertEqual(run.kernel_samples['combined']['status'], 'observed')
+        self.assertEqual(run.kernel_samples['combined']['proof']['memory_limit_bytes'], 536870912)
         wrong = deepcopy(raw)
         wrong['before']['limits'][-1]['cpu_max'] = '10000 100000'
         wrong['after'] = deepcopy(wrong['before'])
@@ -104,8 +104,8 @@ class LocalClassificationTests(unittest.TestCase):
              mock.patch.object(run, 'command', return_value=json.dumps(wrong).encode()), \
              self.assertRaises(ValueError):
             run.sample_kernel(container)
-        self.assertEqual(run.kernel_sample['status'], 'failed')
-        self.assertIn('collector_raw', run.kernel_sample)
+        self.assertEqual(run.kernel_samples['combined']['status'], 'failed')
+        self.assertIn('collector_raw', run.kernel_samples['combined'])
 
     def run_case(self, failure=None):
         prepared = paired_fixture.prepared_pair(local=True)

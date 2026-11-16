@@ -14,6 +14,8 @@ from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
+from input.configuration.validation_utils import is_int
+from modules.benchmarks import kernel_resources
 from modules.benchmarks.execution import (
     BenchmarkExecution, BenchmarkFailure, capture,
     docker_image_matches, owned_docker_container_matches,
@@ -96,7 +98,7 @@ def expected_roles(publisher_id=None):
     """Require native Docker artifacts, independently of which files collection produced."""
     common = ("commands.jsonl", "resources.requested.json", "resources.runtime.json",
               "subscriber.readiness.stdout", "subscriber.readiness.stderr",
-              "metrics.json", "samples.csv", "measurement.json")
+              "kernel_resources.json", "metrics.json", "samples.csv", "measurement.json")
     prefixes = ("subscriber",) if publisher_id is None else (
         "subscriber", f"publisher.{publisher_id}",
     )
@@ -139,10 +141,76 @@ class _Run:
     placements: list = field(default_factory=list)
     status: str = "launch_failed"
     network_mode: str = "host"
+    kernel_samples: dict = field(default_factory=dict)
 
     def allocation(self, container):
         """Keep the existing pair's exact role-specific resource encodings."""
         return resources.paired_allocations(self.options)[container.role]
+
+    def sample_kernel(self, container):
+        """Bracket one admitted Jammy Docker process with identity and kernel reads."""
+        guest = container.guest
+        sample = {'status': 'unobserved', 'vm_id': guest.vm_id, 'guest_uuid': guest.uuid}
+        self.kernel_samples[container.prefix] = sample
+        if getattr(self.deployment, 'guest_release', '20.04') != '22.04':
+            sample.update(status='unsupported_cohort', detail='Requires explicit Jammy guest')
+            return
+        try:
+            before = self.inspect(container, policy=True)
+            sample['before_raw'] = canonical_json(before).decode()
+            if before['State']['OOMKilled'] is not False:
+                raise ValueError('Docker native OOM state is missing or reports a kill')
+            if before['State']['Running'] is not True:
+                state = before['State']
+                if (state['Status'] != 'exited' or not is_int(state['ExitCode'])
+                    or state['ExitCode'] != 0):
+                    raise ValueError('Docker component exited unsuccessfully before observation')
+                sample['detail'] = 'Finite component exited before kernel observation'
+                return
+            request = {'pid': before['State']['Pid'], 'container_id': container.cid,
+                       'runtime': 'docker', 'pod_uid': None}
+            sample['request'] = request
+            arguments = kernel_resources.arguments(request)
+            raw = self.command(guest, arguments)
+            sample.update(collector_argv=list(arguments), collector_raw=raw.decode())
+            proof = kernel_resources.verify(json.loads(raw), request, self.allocation(container))
+            sample['proof'] = proof
+            if proof['status'] != 'matches' or proof['usage']['memory_events']['oom_kill'] != 0:
+                raise ValueError('Docker kernel policy is restricted or reports OOM kills')
+            after = self.inspect(container, policy=True)
+            sample['after_raw'] = canonical_json(after).decode()
+            state = after['State']
+            if state['OOMKilled'] is not False or (state['Running'] is False and (
+                    not is_int(state['ExitCode']) or state['ExitCode'] != 0)):
+                raise ValueError('Docker native completion reports OOM or an unsuccessful exit')
+            first = runtime._kernel_identity(before, False)
+            last = runtime._kernel_identity(after, False)
+            if first != last:
+                if (first[:-2] == last[:-2] and state['Running'] is False
+                    and state['Status'] == 'exited' and is_int(state['Pid']) and state['Pid'] == 0):
+                    sample['detail'] = 'Finite component exited before the closing identity read'
+                    return
+                raise ValueError('Docker container identity changed around kernel observation')
+            sample['status'] = 'observed'
+        except kernel_resources.ProcessDisappeared as error:
+            sample.update(status='unobserved', detail=str(error))
+        except BaseException as error:
+            sample.update(status='failed', detail=str(error) or type(error).__name__)
+            raise
+
+    def kernel_summary(self):
+        """Report each point without upgrading unsupported or incomplete observations."""
+        samples = {container.prefix: self.kernel_samples.get(container.prefix) or {
+            'status': 'unobserved' if getattr(self.deployment, 'guest_release', '20.04') == '22.04'
+                      else 'unsupported_cohort',
+            'vm_id': container.guest.vm_id, 'guest_uuid': container.guest.uuid,
+            'detail': 'No admitted running process sampled'} for container in self.containers}
+        return {'kind': 'ContinuumClassificationKernelSamples', 'schema_version': 1,
+                'status': 'complete' if samples and all(row['status'] == 'observed'
+                          for row in samples.values()) else 'incomplete',
+                'samples': samples,
+                'limits': 'Point observations only; no continuous/peak, physical-host '
+                          'or exclusivity claim.'}
 
     def save(self, role, data):
         """Preserve one independently named artifact without replacement."""
@@ -340,6 +408,8 @@ class _Run:
         self.ready()
         self.status = "execution_failed"
         self.start(publisher)
+        for container in self.containers:
+            self.sample_kernel(container)
         self.wait_complete()
 
     def wait_complete(self):
@@ -374,6 +444,10 @@ class _Run:
                             logs=container.prefix)
             except Exception as exc:
                 errors.append(str(exc))
+        try:
+            self.save('kernel_resources.json', canonical_json(self.kernel_summary()))
+        except Exception as exc:
+            errors.append(str(exc))
         return errors
 
     def cleanup_container(self, container):

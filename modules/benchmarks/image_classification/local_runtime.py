@@ -3,16 +3,13 @@
 # Exact admission predicates deliberately remain together for review.
 # pylint: disable=too-many-boolean-expressions,protected-access
 
-from dataclasses import dataclass, field
-import json
+from dataclasses import dataclass
 from pathlib import Path
 import re
 
 from application.image_classification.src import knative_protocol as fixture_protocol
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
-from input.configuration.validation_utils import is_int
-from modules.benchmarks import kernel_resources
 from modules.benchmarks.execution import BenchmarkExecution, BenchmarkFailure
 from modules.benchmarks.image_classification import local_measurements, paired_runtime, resources
 from modules.benchmarks.image_classification import runtime
@@ -77,8 +74,6 @@ def expected_roles():
 
 @dataclass
 class _Run(paired_runtime._Run):  # pylint: disable=protected-access
-    kernel_sample: dict = field(default_factory=dict)
-
     def allocation(self, container):
         if container.role != 'combined':
             raise ValueError('Local runtime requires its one combined component')
@@ -101,57 +96,6 @@ class _Run(paired_runtime._Run):  # pylint: disable=protected-access
                 raise ValueError('Local baked command or exact environment differs')
         return record
 
-    def sample_kernel(self, container):
-        """Bracket one admitted Jammy process with native identity and kernel reads."""
-        guest = container.guest
-        sample = {'status': 'unobserved', 'vm_id': guest.vm_id, 'guest_uuid': guest.uuid}
-        self.kernel_sample = sample
-        if getattr(self.deployment, 'guest_release', '20.04') != '22.04':
-            sample.update(status='unsupported_cohort', detail='Requires explicit Jammy guest')
-            return
-        try:
-            before = self.inspect(container, policy=True)
-            sample['before_raw'] = canonical_json(before).decode()
-            if before['State']['OOMKilled'] is not False:
-                raise ValueError('Local native OOM state is missing or reports a kill')
-            if before['State']['Running'] is not True:
-                state = before['State']
-                if (state['Status'] != 'exited' or not is_int(state['ExitCode'])
-                    or state['ExitCode'] != 0):
-                    raise ValueError('Local component exited unsuccessfully before observation')
-                sample['detail'] = 'Finite component exited before kernel observation'
-                return
-            request = {'pid': before['State']['Pid'], 'container_id': container.cid,
-                       'runtime': 'docker', 'pod_uid': None}
-            sample['request'] = request
-            arguments = kernel_resources.arguments(request)
-            raw = self.command(guest, arguments)
-            sample.update(collector_argv=list(arguments), collector_raw=raw.decode())
-            proof = kernel_resources.verify(json.loads(raw), request, self.allocation(container))
-            sample['proof'] = proof
-            if proof['status'] != 'matches' or proof['usage']['memory_events']['oom_kill'] != 0:
-                raise ValueError('Local kernel policy is restricted or reports OOM kills')
-            after = self.inspect(container, policy=True)
-            sample['after_raw'] = canonical_json(after).decode()
-            state = after['State']
-            if state['OOMKilled'] is not False or (state['Running'] is False and (
-                    not is_int(state['ExitCode']) or state['ExitCode'] != 0)):
-                raise ValueError('Local native completion reports OOM or an unsuccessful exit')
-            first = runtime._kernel_identity(before, False)
-            last = runtime._kernel_identity(after, False)
-            if first != last:
-                if (first[:-2] == last[:-2] and state['Running'] is False
-                    and state['Status'] == 'exited' and is_int(state['Pid']) and state['Pid'] == 0):
-                    sample['detail'] = 'Finite component exited before the closing identity read'
-                    return
-                raise ValueError('Local container identity changed around kernel observation')
-            sample['status'] = 'observed'
-        except kernel_resources.ProcessDisappeared as error:
-            sample.update(status='unobserved', detail=str(error))
-        except BaseException as error:
-            sample.update(status='failed', detail=str(error) or type(error).__name__)
-            raise
-
     def execute(self):
         container, = self.containers
         self.runtime_versions()
@@ -160,20 +104,6 @@ class _Run(paired_runtime._Run):  # pylint: disable=protected-access
         self.start(container)
         self.sample_kernel(container)
         self.wait_complete()
-
-    def kernel_summary(self):
-        """Report point coverage without upgrading unsupported or incomplete observations."""
-        container, = self.containers
-        sample = self.kernel_sample or {
-            'status': 'unobserved' if getattr(self.deployment, 'guest_release', '20.04') == '22.04'
-                      else 'unsupported_cohort',
-            'vm_id': container.guest.vm_id, 'guest_uuid': container.guest.uuid,
-            'detail': 'No admitted running process sampled'}
-        return {'kind': 'ContinuumClassificationKernelSamples', 'schema_version': 1,
-                'status': 'complete' if sample.get('status') == 'observed' else 'incomplete',
-                'samples': {'combined': sample},
-                'limits': 'One guest point; no continuous/peak, physical-host '
-                          'or exclusivity claim.'}
 
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
@@ -214,7 +144,6 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         if run is not None:
             try:
                 errors = run.collect()
-                run.save('kernel_resources.json', canonical_json(run.kernel_summary()))
                 if cause is None:
                     if errors:
                         raise RuntimeError('; '.join(errors))

@@ -224,18 +224,21 @@ class DockerTranscript:
                                "NetworkMode": "host", "RestartPolicy": {"Name": "no"},
                                "Privileged": False, "Binds": None},
                 "State": {"Status": "created", "ExitCode": 0, "OOMKilled": False,
-                          "Error": "", "StartedAt": "0001-01-01T00:00:00Z"},
+                          "Error": "", "StartedAt": "0001-01-01T00:00:00Z",
+                          "Running": False, "Pid": 0},
             }
             self.records[vm] = record
             return 0, (record["Id"] + "\n").encode(), b""
         if operation == ["container", "start"]:
             self.started.add(vm)
-            self.records[vm]["State"].update(Status="running", StartedAt="2026-11-07T00:00:00Z")
+            self.records[vm]["State"].update(Status="running", StartedAt="2026-11-07T00:00:00Z",
+                                               Running=True, Pid=123)
             return 0, b"started\n", b""
         if operation == ["container", "inspect"]:
             record = self.records[vm]
             if len(self.started) == 2:
                 record["State"]["Status"] = "exited"
+                record["State"].update(Running=False, Pid=0)
                 if self.failure == "exit" and vm == 1:
                     record["State"]["ExitCode"] = 2
                 if self.failure == "oom" and vm == 2:
@@ -282,7 +285,7 @@ class DockerTranscript:
 class PairedLifecycleTests(unittest.TestCase):
     """Exercise lifecycle and portable results against native command responses."""
 
-    def run_case(self, failure=None, count=2):
+    def run_case(self, failure=None, count=2, *, guest_release=None):
         """Run the actual executor with one admitted fake transport and private output."""
         prepared = prepared_pair()
         options = dict(prepared.experiment.benchmark.config)
@@ -290,6 +293,8 @@ class PairedLifecycleTests(unittest.TestCase):
         experiment = replace(prepared.experiment,
                              benchmark=replace(prepared.experiment.benchmark, config=options))
         deployment, staged, forwards = deployment_inputs(prepared)
+        if guest_release is not None:
+            deployment.guest_release = guest_release
         # Keep evidence until unittest cleanup, including after assertions fail.
         temporary = tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         self.addCleanup(temporary.cleanup)
@@ -369,6 +374,15 @@ class PairedLifecycleTests(unittest.TestCase):
                                       prepared.experiment, prepared.plan, deployment, staged,
                                       SimpleNamespace(guests=guests, registry=forwards.registry),
                                       owner, declarations)
+
+    def test_finite_jammy_pair_preserves_unobserved_points_without_false_resource_pass(self):
+        """The normal executor collects both participant obligations after clean early exits."""
+        directory, evidence, _transcript, _prepared = self.run_case(guest_release='22.04')
+        self.assertEqual(evidence.status, 'succeeded')
+        kernel = json.loads((directory / evidence.artifacts['kernel_resources.json']).read_bytes())
+        self.assertEqual(kernel['status'], 'incomplete')
+        self.assertEqual(set(kernel['samples']), {'subscriber', 'publisher.1'})
+        self.assertTrue(all(row['status'] == 'unobserved' for row in kernel['samples'].values()))
 
     def test_foreign_identity_blocks_removal_but_other_owned_container_is_cleaned(self):
         """An ownership mismatch blocks deletion of that identity only."""
