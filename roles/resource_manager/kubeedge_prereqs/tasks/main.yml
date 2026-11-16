@@ -119,11 +119,18 @@
     - kubeadm
     - kubectl
 
-- name: Download and extract keadm
-  ansible.builtin.unarchive:
-    src: >-
+- name: Download checksum-pinned keadm
+  ansible.builtin.get_url:
+    url: >-
       https://github.com/kubeedge/kubeedge/releases/download/{{ rm_kubeedge_prereqs_kubeedge_version
       }}/keadm-{{ rm_kubeedge_prereqs_kubeedge_version }}-linux-amd64.tar.gz
+    dest: "/tmp/keadm-{{ rm_kubeedge_prereqs_kubeedge_version }}-linux-amd64.tar.gz"
+    checksum: "sha256:{{ rm_kubeedge_prereqs_keadm_sha256 }}"
+    mode: "0600"
+
+- name: Extract verified keadm archive
+  ansible.builtin.unarchive:
+    src: "/tmp/keadm-{{ rm_kubeedge_prereqs_kubeedge_version }}-linux-amd64.tar.gz"
     dest: /tmp
     remote_src: true
 

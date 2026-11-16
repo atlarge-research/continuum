@@ -2,6 +2,8 @@
 rm_kubeedge_prereqs_repo_major_minor: >-
   {{ kubeversion_major | default(continuum_kubeversion_major | default('v1.27')) }}
 rm_kubeedge_prereqs_kubeedge_version: "v1.22.0"
+# Official v1.22.0 linux-amd64 release asset; update together with the version.
+rm_kubeedge_prereqs_keadm_sha256: "22a82abfe102548adaa32a06e4992fdbd243caa4910b033b318e90f691779aec"
 rm_kubeedge_prereqs_registry_ip: >-
   {{ registry_ip | default(continuum_registry_ip | default('')) }}
 rm_kubeedge_prereqs_username: >-
