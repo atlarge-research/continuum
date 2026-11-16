@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 import math
+import re
 from pathlib import Path
 from types import MappingProxyType
 from typing import Literal
@@ -114,6 +115,34 @@ class EndpointPair:
 
 
 @dataclass(frozen=True)
+class TraceFile:
+    """One immutable trace input; staging verifies its bytes before runtime effects."""
+
+    path: str
+    sha256: str
+
+    def __post_init__(self):
+        if (not isinstance(self.path, str) or not self.path.strip()
+            or '\x00' in self.path or '://' in self.path):
+            raise ValueError('trace path must be a nonempty local path without NUL')
+        if (not isinstance(self.sha256, str)
+            or not re.fullmatch(r'sha256:[0-9a-f]{64}', self.sha256)):
+            raise ValueError('trace sha256 must be a canonical sha256 digest')
+
+
+@dataclass(frozen=True)
+class TracePair:
+    """Distinct direction names preserve uplink/downlink identity in resolved locks."""
+
+    uplink: TraceFile
+    downlink: TraceFile
+
+    def __post_init__(self):
+        if not isinstance(self.uplink, TraceFile) or not isinstance(self.downlink, TraceFile):
+            raise ValueError('trace pair requires typed uplink and downlink inputs')
+
+
+@dataclass(frozen=True)
 class Network:
     """Guest network settings carried into planning."""
 
@@ -121,6 +150,7 @@ class Network:
     wireless_preset: str
     overrides: Mapping[str, str | float]
     endpoint_pairs: tuple[EndpointPair, ...] = ()
+    trace_pair: TracePair | None = None
 
 
 @dataclass(frozen=True)

@@ -128,6 +128,7 @@ def _resolve_infrastructure(value, path: Path) -> Infrastructure:
         _NETWORK_NUMERIC_KEYS,
         _NETWORK_STRING_KEYS,
         allow_endpoint_pairs=True,
+        allow_trace_pair=True,
     )
     by_id = {vm.vm_id: vm for vm in resources}
     for index, pair in enumerate(network["endpoint_pairs"]):

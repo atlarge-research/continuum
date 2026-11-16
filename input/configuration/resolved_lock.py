@@ -159,6 +159,9 @@ def _settings(experiment: ResolvedExperiment) -> dict:
         settings["infrastructure"]["network"]["endpoint_pairs"] = [
             asdict(pair) for pair in infrastructure.network.endpoint_pairs
         ]
+    if infrastructure.network.trace_pair is not None:
+        settings['infrastructure']['network']['trace_pair'] = asdict(
+            infrastructure.network.trace_pair)
     if experiment.benchmark is not None:
         benchmark = _selection(experiment.benchmark, resources)
         benchmark["tags"] = dict(experiment.benchmark.tags)

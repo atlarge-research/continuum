@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 
 from . import legacy_projection, validation_utils
-from .resolved_experiment import EndpointPair, LinkProfile
+from .resolved_experiment import EndpointPair, LinkProfile, TraceFile, TracePair
+from .replay_inputs import BUILTIN_TRACE_PAIRS
 
 _fail = validation_utils.fail
 _fail_unknown_keys = validation_utils.fail_unknown_keys
@@ -51,6 +53,55 @@ def _validate_endpoint_pairs(value, path: Path, prefix: str) -> tuple[EndpointPa
     return tuple(pairs)
 
 
+def _validate_trace_file(value, path: Path, prefix: str, *, coordinator: bool) -> TraceFile:
+    """Validate identity lexically; offline lock replay must not read original trace bytes."""
+    if not isinstance(value, dict):
+        _fail(path, prefix, 'must be a path/sha256 mapping')
+    _fail_unknown_keys(path, prefix, value, {'path', 'sha256'})
+    try:
+        record = TraceFile(value.get('path'), value.get('sha256'))
+    except ValueError as exc:
+        raise ValueError(f'{path}: {prefix}: {exc}') from exc
+    if coordinator:
+        # Custom inputs belong to the coordinator and are later staged on guests.
+        # abspath normalizes lexically without resolving symlinks or requiring the file.
+        source = Path(record.path).expanduser()
+        if not source.is_absolute():
+            source = path.parent/source
+        record = TraceFile(os.path.abspath(source), record.sha256)
+    return record
+
+
+def _validate_trace_pair(network, path: Path, prefix: str) -> TracePair | None:
+    """Materialize fixed guest assets or an explicit custom coordinator input pair."""
+    preset = network['wireless_preset']
+    replay = preset.endswith('_mahimahi')
+    if not replay:
+        if 'trace_pair' in network:
+            _fail(path, f'{prefix}.trace_pair', 'requires a replay wireless_preset')
+        return None
+    if preset not in BUILTIN_TRACE_PAIRS and preset != 'custom_mahimahi':
+        _fail(path, f'{prefix}.wireless_preset', 'unknown replay preset')
+    if not network['emulation']:
+        _fail(path, f'{prefix}.emulation', 'must be true for replay')
+    expected = BUILTIN_TRACE_PAIRS.get(preset)
+    if 'trace_pair' not in network and expected is not None:
+        return expected
+    value = network.get('trace_pair')
+    key = f'{prefix}.trace_pair'
+    if not isinstance(value, dict):
+        _fail(path, key, 'requires explicit uplink/downlink mappings')
+    _fail_unknown_keys(path, key, value, {'uplink', 'downlink'})
+    pair = TracePair(*(
+        _validate_trace_file(value.get(direction), path, f'{key}.{direction}',
+                             coordinator=expected is None)
+        for direction in ('uplink', 'downlink')
+    ))
+    if expected is not None and pair != expected:
+        _fail(path, key, 'differs from fixed preset paths/checksums; use custom_mahimahi')
+    return pair
+
+
 def validate_network(
     network: dict,
     path: Path,
@@ -60,12 +111,15 @@ def validate_network(
     network_override_string_keys: tuple[str, ...],
     *,
     allow_endpoint_pairs: bool = False,
+    allow_trace_pair: bool = False,
 ) -> dict:
     if not isinstance(network, dict):
         _fail(path, prefix, "must be a mapping")
     allowed = {"emulation", "wireless_preset", "overrides"}
     if allow_endpoint_pairs:
         allowed.add("endpoint_pairs")
+    if allow_trace_pair:
+        allowed.add('trace_pair')
     _fail_unknown_keys(path, prefix, network, allowed)
 
     emulation = network.get("emulation", False)
@@ -104,6 +158,8 @@ def validate_network(
         normalized["endpoint_pairs"] = _validate_endpoint_pairs(
             network.get("endpoint_pairs", []), path, f"{prefix}.endpoint_pairs"
         )
+    if allow_trace_pair:
+        normalized['trace_pair'] = _validate_trace_pair({**network, **normalized}, path, prefix)
     return normalized
 
 
