@@ -458,6 +458,53 @@ class QemuDirectedLinksTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(len(report["probes"]), 4)
 
+    def test_replay_listener_override_preserves_ordinary_probe_destinations(self):
+        """Only the selected endpoint listener follows the replay DNAT destination."""
+        with tempfile.TemporaryDirectory() as temporary:
+            launch, deployment = self.launch(Path(temporary))
+            for overrides in (None, {2: '10.0.0.1'}):
+                seen = {}
+
+                # Bind this iteration's mutable observation sink for the synchronous callback.
+                # pylint: disable-next=dangerous-default-value
+                def start(_deployment, guest, _budget, records, bindings=seen, **options):
+                    bindings[guest.vm_id] = options.get('listener_address', guest.ip)
+                    records.append({'vm_id': guest.vm_id,
+                                    'listener_address': bindings[guest.vm_id]})
+                    return Mock()
+
+                def command(_vm_id, argv, timeout=30):
+                    del timeout
+                    self.assertNotIn('10.0.0.1', argv)
+                    raise RuntimeError('stop after selecting both listeners')
+
+                report = {}
+                with (patch.object(runtime, '_Netserver', side_effect=start),
+                      self.assertRaisesRegex(RuntimeError, 'stop after')):
+                    runtime._measure(launch, deployment, report, command,
+                                     listener_addresses=overrides)
+                self.assertEqual(seen[1], deployment.allocations[0].ip)
+                self.assertEqual(seen[2], overrides[2] if overrides
+                                 else deployment.allocations[1].ip)
+
+    def test_netserver_command_and_receipt_use_selected_listener_address(self):
+        """The SSH supervisor receives the same binding recorded for review."""
+        with tempfile.TemporaryDirectory() as temporary:
+            _launch, deployment = self.launch(Path(temporary))
+            guest = deployment.allocations[0]
+            for selected in (None, '10.0.0.1'):
+                header = iter(b'{"pid":123,"start_ticks":"456","ready":true}\n')
+                records = []
+                with (patch.object(runtime.subprocess, 'Popen') as start,
+                      patch.object(runtime.select, 'select', return_value=([1], [], [])),
+                      patch.object(runtime.os, 'read',
+                                   side_effect=lambda *_, stream=header: bytes([next(stream)]))):
+                    runtime._Netserver(deployment, guest, 30, records, listener_address=selected)
+                address = guest.ip if selected is None else selected
+                self.assertEqual(shlex.split(start.call_args.args[0][-1])[-3:],
+                                 [address, '12865', '30'])
+                self.assertEqual(records[0]['listener_address'], address)
+
     def test_netperf_keeps_roundtrip_units_and_forward_rate_separate(self):
         """TCP_RR measures RTT; TCP_STREAM is a separate measured forward rate."""
         with tempfile.TemporaryDirectory() as temporary:

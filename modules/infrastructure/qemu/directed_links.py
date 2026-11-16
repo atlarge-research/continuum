@@ -88,13 +88,15 @@ with tempfile.TemporaryFile() as log:
 class _Netserver:  # pylint: disable=too-few-public-methods
     """Own one foreground guest netserver through a finite SSH lease."""
 
-    def __init__(self, deployment, guest, budget, records):
-        self.record = {"vm_id": guest.vm_id, "cleanup": "unverified"}
+    def __init__(self, deployment, guest, budget, records, *, listener_address=None):
+        listener_address = guest.ip if listener_address is None else listener_address
+        self.record = {"vm_id": guest.vm_id, "cleanup": "unverified",
+                       "listener_address": listener_address}
         records.append(self.record)
         argv = ["/usr/bin/ssh", *scoped_ssh_options(deployment.known_hosts), "-T",
                 "-i", str(deployment.ssh_key), "--",
                 f"{guest_login_name(guest.name)}@{guest.ip}",
-                shlex.join(["/usr/bin/python3", "-I", "-c", _SERVER, guest.ip,
+                shlex.join(["/usr/bin/python3", "-I", "-c", _SERVER, listener_address,
                             "12865", str(budget)])]
         self.process = subprocess.Popen(  # pylint: disable=consider-using-with
             argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -138,7 +140,7 @@ class _Netserver:  # pylint: disable=too-few-public-methods
                 stream.close()
 
 
-def _measure(launch, deployment, report, command):
+def _measure(launch, deployment, report, command, *, listener_addresses=None):
     probes = plan_netperf(launch.links)
     if not probes:
         raise ValueError("netperf requires at least one planned directed guest link")
@@ -149,8 +151,10 @@ def _measure(launch, deployment, report, command):
         targets = {probe.target_vm_id for probe in probes}
         for guest in deployment.allocations:
             if guest.vm_id in targets:
+                options = ({"listener_address": listener_addresses[guest.vm_id]}
+                           if listener_addresses and guest.vm_id in listener_addresses else {})
                 servers.append(_Netserver(deployment, guest, len(probes) * 35 + 30,
-                                          report["netservers"]))
+                                          report["netservers"], **options))
         for probe in probes:
             output = command(probe.source_vm_id, list(probe.argv), timeout=30)
             observation = NetperfObservation(

@@ -209,7 +209,9 @@ def session(launch, deployment):
             attempted.append((vm_id, specification, entry))
             entry['start'] = _invoke(command, vm_id, 'start', specification)
         if launch.config['qemu_netperf']:
-            _measure(launch, deployment, report, command)
+            _measure(launch, deployment, report, command,
+                     listener_addresses={vm_id: guest_replay.OUTER
+                                         for vm_id, _specification in specifications})
         yield
         for vm_id, specification, entry in attempted:
             entry['final_check'] = _invoke(command, vm_id, 'check', specification)

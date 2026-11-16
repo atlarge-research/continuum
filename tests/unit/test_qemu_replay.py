@@ -254,7 +254,7 @@ class QemuReplayTests(unittest.TestCase):
                 base = Path(directory)
                 (base/'.continuum').mkdir(mode=0o700)
                 launch = SimpleNamespace(config={
-                    'infrastructure': {'base_path': directory}, 'qemu_netperf': False,
+                    'infrastructure': {'base_path': directory}, 'qemu_netperf': True,
                     'qemu_replay': replay.prepare_inputs(self.settings(), ROOT),
                 })
                 specifications = [(1, spec()), (2, spec())]
@@ -279,6 +279,7 @@ class QemuReplayTests(unittest.TestCase):
                 with (
                     patch.object(replay, '_specifications', return_value=specifications),
                     patch.object(replay, '_upload'),
+                    patch.object(replay, '_measure') as measure,
                     patch.object(replay, '_command', return_value=command), expected,
                 ):
                     binding = GuestBinding(1, 'local', 'alice', 'endpoint0_alice',
@@ -293,6 +294,10 @@ class QemuReplayTests(unittest.TestCase):
                             raise RuntimeError('body failed')
                 self.assertEqual([row for row in seen if row[1] == 'stop'],
                                  [(2, 'stop'), (1, 'stop')])
+                if failure != 'start':
+                    measure.assert_called_once()
+                    self.assertEqual(measure.call_args.kwargs['listener_addresses'],
+                                     {1: guest_replay.OUTER, 2: guest_replay.OUTER})
                 result = json.loads((base/'.continuum/replay_validation.json').read_bytes())
                 self.assertEqual(result['bindings'][0]['overlay_path'], str(base/'endpoint.qcow2'))
                 self.assertEqual(result['cleanup'],

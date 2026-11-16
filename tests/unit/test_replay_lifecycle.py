@@ -180,6 +180,43 @@ class ReplayLifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'firewall|checked|permission'):
                 self.context.verify_absence(state)
 
+    def test_firewall_absence_uses_successful_table_listings(self):
+        """Missing-rule backend diagnostics cannot replace successful native table reads."""
+        seen = []
+
+        def command(argv, check=True):
+            del check
+            seen.append(argv)
+            self.assertNotIn('-C', argv)
+            return subprocess.CompletedProcess(argv, 0, '-P FORWARD ACCEPT\n', '')
+
+        state = {**self.context.initial_state(), 'tun': 'tun7'}
+        with (patch.object(replay, 'run', command),
+              patch.object(self.context, 'read_json', return_value=[])):
+            self.context.verify_absence(state)
+        self.assertEqual(seen, [['iptables', '-w', '-t', table, '-S']
+                                for table in ('filter', 'nat')])
+
+    def test_firewall_absence_rejects_owned_comments_and_unknown_failures(self):
+        """Foreign comments remain allowed; owned rules and unreadable tables stay uncertain."""
+        state = {**self.context.initial_state(), 'tun': 'tun7'}
+        for code, output, error, fails in (
+            (0, '-A FORWARD -m comment --comment '+self.context.comment+' -j ACCEPT', '', True),
+            (0, '-A FORWARD -m comment --comment '+self.context.comment+'-other -j ACCEPT',
+             '', False),
+            (2, '', 'No chain/target/match by that name.', True),
+            (1, '', 'Permission denied', True),
+        ):
+            with (self.subTest(code=code, output=output, error=error),
+                  patch.object(replay, 'run', return_value=subprocess.CompletedProcess(
+                      [], code, output, error)),
+                  patch.object(self.context, 'read_json', return_value=[])):
+                if fails:
+                    with self.assertRaisesRegex(RuntimeError, 'firewall|checked'):
+                        self.context.verify_absence(state)
+                else:
+                    self.context.verify_absence(state)
+
     def test_stopped_unit_without_a_recorded_tun_still_requires_namespace_address_absence(self):
         """Stopping a process alone does not establish kernel interface cleanup."""
         with patch.object(self.context, 'read_json', return_value=[{

@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import pwd
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -540,14 +541,15 @@ class Replay:
             raise RuntimeError('replay namespace addresses remain after service shutdown')
         if 'tun' not in state and state['undo']:
             raise RuntimeError('routing cleanup has no trustworthy TUN binding')
-        pairs = self.routing_commands(state['tun']) if 'tun' in state else ()
-        for _add, inverse in pairs:
-            if inverse[0] == 'iptables':
-                result = self.command(
-                    ['-C' if word == '-D' else word for word in inverse], check=False)
-                if (result.returncode != 1 or (result.stderr.strip()
-                    and 'Bad rule (does a matching rule exist' not in result.stderr)):
-                    raise RuntimeError('owned replay firewall rule remains or cannot be checked')
+        for table in ('filter', 'nat'):
+            result = self.command(['iptables', '-w', '-t', table, '-S'], check=False)
+            if result.returncode or result.stderr.strip():
+                raise RuntimeError('replay firewall absence cannot be checked')
+            for line in result.stdout.splitlines():
+                tokens = shlex.split(line)
+                if any(token == '--comment' and tokens[index+1:index+2] == [self.comment]
+                       for index, token in enumerate(tokens)):
+                    raise RuntimeError('owned replay firewall rule remains')
         rules = self.read_json(['ip', '-N', '-j', '-4', 'rule', 'show'])
         if any(str(row.get('priority')) == PRIORITY and str(row.get('table')) == TABLE
                for row in rules):
