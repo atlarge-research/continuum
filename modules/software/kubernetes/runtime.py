@@ -199,11 +199,11 @@ def _query(runner, guest, ssh_key, known_hosts, arguments, *, timeout=30, assets
     return output
 
 
-def _readiness(runner, controller, names, ssh_key, known_hosts, *, query=None):
+def _readiness(runner, controller, names, ssh_key, known_hosts, *, query=None, attempts=1):
     if query is not None:
         wait_for_scoped_cluster(
             lambda: (query(controller, ("kubectl", "--request-timeout=10s", "get",
-                                        "nodes", "-o", "json")), []), names, attempts=1,
+                                        "nodes", "-o", "json")), []), names, attempts=attempts,
         )
         return
     command = _guest_command(
@@ -304,7 +304,7 @@ def _check_installed_pods(query, controller, names, targets, assets, *, attempts
             time.sleep(5)
 
 
-def prepare(context, *, expected_binary_version=None):
+def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None):
     """Bind staged identities and finish authenticated read-only kubeadm checks."""
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, context.images, context.staged_images,
@@ -319,6 +319,9 @@ def prepare(context, *, expected_binary_version=None):
             raise ValueError("Kubernetes command is outside its admitted guest scope")
         if modern:
             return retained_query(context, guest, arguments, timeout=timeout)
+        if kubectl_stderr_policy is not None and arguments[0] == 'kubectl':
+            return retained_query(context, guest, arguments, timeout=timeout,
+                                  stderr_policy=kubectl_stderr_policy)
         return _query(
             context.runner, guest, context.ssh_key, context.known_hosts, arguments, timeout=timeout,
             assets=assets,
@@ -336,7 +339,8 @@ def prepare(context, *, expected_binary_version=None):
                 cri_profile.verify_activation(context, query)
             _check_guest_images(query, context.targets, assets, pull=True, modern=modern)
         else:
-            _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts)
+            _readiness(context.runner, controller, names, context.ssh_key, context.known_hosts,
+                       query=query if kubectl_stderr_policy is not None else None, attempts=5)
             _check_guest_images(query, context.targets, assets, modern=modern)
             _check_installed_pods(query, controller, names, context.targets, assets)
 

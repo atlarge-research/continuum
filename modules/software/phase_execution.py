@@ -33,7 +33,7 @@ from modules.runtime_dispatch import (
 )
 
 
-def retained_query(context, guest, arguments, *, timeout=30):
+def retained_query(context, guest, arguments, *, timeout=30, stderr_policy=None):
     """Capture one module-owned query with finite raw streams and exact SSH scope."""
     assigned = getattr(context, "assigned_guests", ()) or tuple(
         binding for _resource, binding in context.targets
@@ -108,7 +108,9 @@ def retained_query(context, guest, arguments, *, timeout=30):
         failure.add_note(f"Retained query evidence failed: {evidence_failure!r}")
     if failure is not None:
         raise failure
-    if child.returncode or outputs[1]:
+    if child.returncode != 0 or (outputs[1] and not (
+        stderr_policy is not None and stderr_policy(bytes(outputs[1])) is True
+    )):
         raise ValueError(f"VM {guest.vm_id}: retained software query failed")
     return bytes(outputs[0]).decode("utf-8").splitlines()
 

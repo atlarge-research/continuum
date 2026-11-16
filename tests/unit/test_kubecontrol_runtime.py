@@ -9,9 +9,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -29,6 +31,12 @@ from tests.unit import test_kubecontrol_inputs, test_scoped_software
 
 ROOT = Path(__file__).resolve().parents[2]
 ROLE = ROOT / "roles/resource_manager/kubecontrol_node"
+KUBECTL_TRACE = (
+    b'I1116 23:50:34.594472    8318 kubectl.go:32] '
+    b'%!s(int64=1794869434594450218) [CONTINUUM] 0400\n'
+    b'I1116 23:50:34.643012    8318 kubectl.go:38] '
+    b'%!s(int64=1794869434642997569) [CONTINUUM] 0402\n'
+)
 SPEC = importlib.util.spec_from_file_location("kubecontrol_check_node",
                                             ROLE / "files/check_node.py")
 CHECKER = importlib.util.module_from_spec(SPEC)
@@ -95,7 +103,8 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         prepared = object()
         with mock.patch.object(runtime.kubernetes, 'prepare', return_value=prepared) as backend:
             self.assertIs(runtime.prepare(context), prepared)
-        backend.assert_called_once_with(context, expected_binary_version=version)
+        backend.assert_called_once_with(context, expected_binary_version=version,
+                                        kubectl_stderr_policy=runtime.accept_kubectl_trace_stderr)
 
     def test_base_recipe_verifies_before_build_and_binds_only_scalar_inputs(self):
         selection = SimpleNamespace(config={"kube_version": "v1.27.0",
@@ -153,13 +162,40 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                                   return_value="prepared") as prepare:
             self.assertEqual(runtime.prepare(context), "prepared")
             prepare.assert_called_once_with(context,
-                                            expected_binary_version="v1.27.0-16+abc.r03corr1")
+                expected_binary_version="v1.27.0-16+abc.r03corr1",
+                kubectl_stderr_policy=runtime.accept_kubectl_trace_stderr)
         self.assertEqual(runtime.RUNTIME.module_type, "kubecontrol")
         self.assertIsNone(runtime.RUNTIME.verify_retained)
         self.assertTrue(all(selection.config["image_pins"][role]["source_ref"].startswith(
             "oci-archive:")
                             for role in ("kube-apiserver", "kube-controller-manager",
                                          "kube-scheduler", "kube-proxy")))
+
+    def test_kubectl_stderr_policy_requires_the_complete_pinned_info_pair(self):
+        self.assertTrue(runtime.accept_kubectl_trace_stderr(KUBECTL_TRACE))
+        for raw in (b'', KUBECTL_TRACE.rstrip(b'\n'),
+                    KUBECTL_TRACE.splitlines(keepends=True)[0],
+                    KUBECTL_TRACE + b'Error from server: forbidden\n',
+                    KUBECTL_TRACE.replace(b'I1116', b'E1116', 1),
+                    KUBECTL_TRACE.replace(b'I1116', b'I9999'),
+                    KUBECTL_TRACE.replace(b'I1116', b'I0000'),
+                    KUBECTL_TRACE.replace(b'kubectl.go:32', b'other.go:32'),
+                    KUBECTL_TRACE.replace(b'8318 kubectl.go:38', b'8319 kubectl.go:38'),
+                    KUBECTL_TRACE.replace(b'1794869434642997569', b'1794869434594450217'),
+                    KUBECTL_TRACE.replace(b'1794869434642997569', b'9999999999999999999'),
+                    KUBECTL_TRACE.replace(b'0402', b'0400'),
+                    b'\n'.join(reversed(KUBECTL_TRACE.rstrip(b'\n').split(b'\n'))) + b'\n'):
+            with self.subTest(raw=raw):
+                self.assertFalse(runtime.accept_kubectl_trace_stderr(raw))
+
+    def test_kubectl_stderr_policy_accepts_year_rollover_with_ordered_native_epochs(self):
+        raw = (
+            b'I1231 23:59:59.999500    8318 kubectl.go:32] '
+            b'%!s(int64=1798761599999500000) [CONTINUUM] 0400\n'
+            b'I0101 00:00:00.000500    8318 kubectl.go:38] '
+            b'%!s(int64=1798761600000500000) [CONTINUUM] 0402\n'
+        )
+        self.assertTrue(runtime.accept_kubectl_trace_stderr(raw))
 
     def test_source_version_preserves_derivative_and_rejects_other_cohorts(self):
         for value in ("v1.27.0", "v1.27.0-16+abc.r03corr1"):
@@ -206,13 +242,37 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                           if guest.vm_id == vm.vm_id),
             runner=fixture.runner, ssh_key=fixture.key, known_hosts=fixture.known_hosts,
             scratch=fixture.root, images=images, staged_images=staged, forwards=fixture.forwards,
-            flannel_source=fixture.flannel_source,
+            flannel_source=fixture.flannel_source, evidence_root=fixture.root,
         )
+        popen, node_queries = subprocess.Popen, []
+
+        def local_query(argv, **kwargs):
+            arguments = shlex.split(argv[-1])
+            output, errors = fixture.command(['ssh', '--', argv[-2], *arguments])
+            self.assertEqual(errors, [])
+            if 'nodes' in arguments:
+                node_queries.append(arguments)
+                if len(node_queries) < 5:
+                    document = json.loads(output[0])
+                    document['items'][0]['status']['conditions'][0]['status'] = 'False'
+                    output = [json.dumps(document)]
+            program = 'import os;os.write(1,' + repr(('\n'.join(output)+'\n').encode())
+            program += ');os.write(2,' + repr(KUBECTL_TRACE) + ')'
+            return popen([sys.executable, '-I', '-B', '-c', program], **kwargs)
+
         with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
+                mock.patch('modules.software.phase_execution.subprocess.Popen',
+                           side_effect=local_query), \
+                mock.patch('resource_manager.kubernetes.kubernetes.time.sleep'), \
                 mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
                            hashlib.sha256(fixture.flannel_source).hexdigest()):
             prepared = runtime.prepare(context)
             prepared.after_action(0)
+            prepared.after_action(1)
+        self.assertEqual(len(node_queries), 5)
+        streams = list(fixture.root.glob('query-*.stderr'))
+        self.assertGreaterEqual(len(streams), 6)
+        self.assertTrue(all(path.read_bytes() == KUBECTL_TRACE for path in streams))
         inventory = prepared.inventories[0]["all"]
         self.assertEqual(set(inventory["children"]), {"cloudcontroller", "clouds"})
         self.assertEqual(inventory["vars"]["rm_k8s_control_plane_image_repository"],

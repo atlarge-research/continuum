@@ -12,6 +12,28 @@ from modules.software.kubecontrol.node_artifact import verify_node_artifact
 from modules.software.kubernetes import runtime as kubernetes
 
 
+def accept_kubectl_trace_stderr(stderr: bytes) -> bool:
+    """Recognize only the pinned kubectl INFO pair; the caller must check exit status."""
+    if not isinstance(stderr, bytes) or not stderr.endswith(b'\n') or b'\r' in stderr:
+        return False
+    lines = stderr.splitlines()
+    if len(lines) != 2:
+        return False
+    observations = []
+    for line, location, code in zip(lines, (b'32', b'38'), (b'0400', b'0402')):
+        match = re.fullmatch(
+            rb'I((?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01])) '
+            rb'((?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6})'
+            rb' +([1-9][0-9]*) kubectl\.go:' + location
+            + rb'\] %!s\(int64=([1-9][0-9]{18})\) \[CONTINUUM\] ' + code, line,
+        )
+        if match is None:
+            return False
+        observations.append(match.groups())
+    first, last = observations[0], observations[1]
+    return (first[2] == last[2] and 0 < int(first[3]) <= int(last[3]) <= 2**63 - 1)
+
+
 def source_version(source):
     """Keep the explicit version from either prepared source metadata representation."""
     version = source["version"]
@@ -58,7 +80,10 @@ def base_recipe(selection, registry_authority):
 def prepare(context):
     """Use admitted custom images in the existing inventories and native readiness."""
     artifact = verify_node_artifact(context.selection.config["node_artifact"])
-    return kubernetes.prepare(context, expected_binary_version=source_version(artifact.source))
+    return kubernetes.prepare(
+        context, expected_binary_version=source_version(artifact.source),
+        kubectl_stderr_policy=accept_kubectl_trace_stderr,
+    )
 
 
 RUNTIME = SoftwareRuntime("kubecontrol", preflight, base_recipe, prepare)

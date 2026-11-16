@@ -23,6 +23,7 @@ from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu import python_bootstrap
 from modules.software.phase_execution import execute_software, retained_query
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.kubernetes import runtime as kubernetes_runtime
 from modules.software.kubernetes.runtime_assets import (
     FLANNEL_CONTAINERS,
@@ -755,7 +756,7 @@ class RetainedQueryTests(unittest.TestCase):
         )
         self.popen = subprocess.Popen
 
-    def query(self, program, *, timeout=2, guest=None):
+    def query(self, program, *, timeout=2, guest=None, stderr_policy=None):
         captured = []
 
         def local_child(argv, **kwargs):
@@ -764,8 +765,9 @@ class RetainedQueryTests(unittest.TestCase):
             return self.popen([sys.executable, "-I", "-B", "-c", program], **kwargs)
 
         with patch("modules.software.phase_execution.subprocess.Popen", side_effect=local_child):
+            options = {} if stderr_policy is None else {'stderr_policy': stderr_policy}
             result = retained_query(self.context, guest or self.guest,
-                                    ("fixed-read", "a b"), timeout=timeout)
+                                    ("fixed-read", "a b"), timeout=timeout, **options)
         self.assertEqual(captured[0][0], "/usr/bin/ssh")
         self.assertEqual(captured[0][-1], "fixed-read 'a b'")
         self.assertIn("StrictHostKeyChecking=yes", captured[0])
@@ -808,6 +810,38 @@ class RetainedQueryTests(unittest.TestCase):
         self.assertEqual(self.receipt()["returncode"], 7)
         self.assertEqual((self.context.evidence_root / "query-0.stdout").read_bytes(), b"prefix\n")
         self.assertEqual((self.context.evidence_root / "query-0.stderr").read_bytes(), b"diagnostic\n")
+
+    def test_trusted_stderr_policy_requires_real_zero_exit_and_preserves_raw_streams(self):
+        """The explicit module policy cannot override exit status or stock strictness."""
+        raw = (b'I1116 23:50:34.594472    8318 kubectl.go:32] '
+               b'%!s(int64=1794869434594450218) [CONTINUUM] 0400\n'
+               b'I1116 23:50:34.643012    8318 kubectl.go:38] '
+               b'%!s(int64=1794869434642997569) [CONTINUUM] 0402\n')
+        runner = Mock(spec=AnsibleRunner)
+        runner.run_command.return_value = (['{}'], raw.decode().splitlines())
+        with self.assertRaisesRegex(ValueError, 'verified Kubernetes command failed'):
+            kubernetes_runtime._query(  # pylint: disable=protected-access
+                runner, self.guest, self.context.ssh_key, self.context.known_hosts,
+                ('kubectl', 'get', 'pods', '-o', 'json'),
+            )
+        program = "import os;print('payload');os.write(2," + repr(raw) + ')'
+        with self.assertRaisesRegex(ValueError, 'query failed'):
+            self.query(program)
+        self.assertEqual(self.query(program, stderr_policy=accept_kubectl_trace_stderr),
+                         ['payload'])
+        self.assertEqual((self.context.evidence_root / 'query-1.stderr').read_bytes(), raw)
+        self.assertEqual(json.loads((self.context.evidence_root / 'query-1.json').read_bytes())[
+            'returncode'], 0)
+        with self.assertRaisesRegex(ValueError, 'query failed'):
+            self.query(program + ";raise SystemExit(7)",
+                       stderr_policy=lambda _raw: self.fail('nonzero must not call the policy'))
+        self.assertEqual(json.loads((self.context.evidence_root / 'query-2.json').read_bytes())[
+            'returncode'], 7)
+        with self.assertRaisesRegex(ValueError, 'query failed'):
+            self.query(program + ";os.write(2,b'Error from server: forbidden\\n')",
+                       stderr_policy=accept_kubectl_trace_stderr)
+        self.assertEqual((self.context.evidence_root / 'query-3.stderr').read_bytes(),
+                         raw + b'Error from server: forbidden\n')
 
     def test_finite_pull_budget_captures_actual_success(self):
         """A slow native image pull may use 120 seconds without losing its actual status."""
