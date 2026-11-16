@@ -27,13 +27,22 @@ def pcap(rows, ethernet=False):
                                                 1 if ethernet else 101)
     for stamp, packet in sorted(rows):
         if ethernet:
-            packet = bytes(12) + b'\x08\x00' + packet
+            packet = bytes(12) + (b'\x86\xdd' if packet[0] >> 4 == 6 else b'\x08\x00') + packet
         raw += struct.pack('<IIII', int(stamp // 1000), int(stamp % 1000) * 1000,
                            len(packet), len(packet)) + packet
     return raw
 
 
-def fixture():
+def ipv6_packet(hop_by_hop=False):
+    body = bytes((143 if hop_by_hop else 133, 0)) + bytes(26 if hop_by_hop else 6)
+    if hop_by_hop:
+        body = bytes((58, 0)) + bytes(6) + body
+    return struct.pack('!IHBB16s16s', 6 << 28, len(body), 0 if hop_by_hop else 58, 255,
+                       ipaddress.IPv6Address('fe80::1').packed,
+                       ipaddress.IPv6Address('ff02::2').packed) + body
+
+
+def fixture(extra_tun=()):
     endpoint, peer, management = '172.20.1.8', '172.20.1.10', '172.20.1.1'
     physical, tun, exchanges = [], [], []
     for reverse, size, nonce, identifier, times in (
@@ -58,10 +67,10 @@ def fixture():
     physical.append((1000060, struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 0, 0,
                                          64, 6, 0, ipaddress.IPv4Address(endpoint).packed,
                                          ipaddress.IPv4Address(management).packed) + tcp))
-    files = {'physical.pcap': pcap(physical, True), 'tun.pcap': pcap(tun)}
+    files = {'physical.pcap': pcap(physical, True), 'tun.pcap': pcap(tun + list(extra_tun))}
     for direction, events in (
-            ('uplink', ((11, 12, 101), (41, 42, 118))),
-            ('downlink', ((22, 23, 101), (32, 33, 118)))):
+            ('uplink', ((11, 12, 105), (41, 42, 122))),
+            ('downlink', ((22, 23, 105), (32, 33, 122)))):
         raw = ('# mahimahi mm-link (' + direction.capitalize() + ') [trace] > log\n'
                '# init timestamp: 1000000\n# base timestamp: 0\n')
         for arrival, departure, size in events:
@@ -70,8 +79,16 @@ def fixture():
     keys = {('10.0.0.2', peer, 'tun7', 'enp7s0'): (2, 219),
             (peer, '10.0.0.2', 'enp7s0', 'tun7'): (2, 219)}
     observation = {'endpoint': endpoint, 'management': [management],
-                   'before': {'counters': {key: (0, 0) for key in keys}},
-                   'after': {'counters': keys}}
+                   'before': {'counters': {key: (0, 0) for key in keys}, 'end_ms': 1000000},
+                   'after': {'counters': keys, 'start_ms': 1000075},
+                   'proof_start': {'start_ms': 1000004, 'end_ms': 1000005,
+                                   'counters': {key: (0, 0) for key in keys}},
+                   'proof_end': {'start_ms': 1000070, 'end_ms': 1000071, 'counters': keys},
+                   'queue_framing': {
+                       'tun_pi_bytes': 4,
+                       'source_revision': '42c0e016778e1ad61617b33a7c6758e575599b5d',
+                       'patch_sha256': ('ac34c7fee63ab89faab14d1b9729777e0'
+                                        '20393554802403c2ed19bf1279478d5')}}
     transfer = {'connection': [management, 40000, endpoint, 22],
                 'start_ms': 1000050, 'end_ms': 1000051, 'bytes': 512}
     before = {'start_ms': 1000046, 'end_ms': 1000047, 'counters': keys}
@@ -102,14 +119,14 @@ class ReplayEvidenceTests(unittest.TestCase):
             lambda args: args[0].update({'uplink.log': args[0]['downlink.log']}),
             lambda args: args[0].update({'tun.pcap': args[0]['tun.pcap'][:-1]}),
             lambda args: args[0].update({'uplink.log': args[0]['uplink.log'].replace(
-                b'11 + 101', b'10 + 102')}),
+                b'11 + 105', b'10 + 106')}),
             lambda args: args[0].update({'uplink.log': args[0]['uplink.log'].replace(
                 b'1000000', b'1000010')}),
             lambda args: args[2][0].update(nonce='ff' * 16),
             lambda args: args[3].update(connection=['172.20.1.99', 40000, '172.20.1.8', 22]),
             lambda args: args[4].update(counters={}),
-            lambda args: args[1]['after'].update(counters={key: (4, 438)
-                for key in args[1]['after']['counters']}),
+            lambda args: args[1]['proof_end'].update(counters={key: (4, 438)
+                for key in args[1]['proof_end']['counters']}),
         )
         for mutate in mutations:
             args = copy.deepcopy(fixture())
@@ -127,6 +144,59 @@ class ReplayEvidenceTests(unittest.TestCase):
         for value in (raw.splitlines()[0], raw.replace('219', 'unknown'), raw + raw):
             with self.subTest(raw=value), self.assertRaises(ValueError):
                 evidence.counters(value, comment, ['172.20.1.10'], 'enp7s0', 'tun7')
+
+    def test_tun_pi_is_pinned_while_forward_counters_keep_full_ip_bytes(self):
+        args = fixture()
+        self.assertEqual(evidence.prove(*args)['queue_framing']['tun_pi_bytes'], 4)
+        for key, value in (('tun_pi_bytes', 0), ('source_revision', '0' * 40),
+                           ('patch_sha256', '0' * 64)):
+            copied = copy.deepcopy(args)
+            copied[1]['queue_framing'][key] = value
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                evidence.prove(*copied)
+
+    def test_bounded_ipv6_identification_and_unqualified_startup_context(self):
+        raw = ipv6_packet(True)
+        args = fixture(extra_tun=[(1000001, raw)])
+        row, = evidence.packets(pcap([(1000001, raw)]))
+        self.assertEqual((row['ip_version'], row['protocol'], row['icmpv6_type']), (6, 58, 143))
+        self.assertEqual(row['extension_headers'], [0])
+        self.assertEqual(row['bytes'], 76)
+        # Preserve the complete startup packet and queue pair outside the claimed window.
+        args[0]['uplink.log'] = args[0]['uplink.log'].replace(
+            b'# base timestamp: 0\n', b'# base timestamp: 0\n1 + 80\n2 - 80 1\n')
+        proof = evidence.prove(*args)
+        self.assertEqual(proof['icmp_packets'], 4)
+        self.assertEqual(proof['outside_window']['scope'], 'unqualified_context')
+        self.assertEqual(proof['outside_window']['tun'][0]['icmpv6_type'], 143)
+        self.assertEqual(proof['outside_window']['queue']['uplink'][0]['bytes'], 80)
+        later = fixture(extra_tun=[(1000080, ipv6_packet())])
+        later[0]['uplink.log'] += b'80 + 52\n81 - 52 1\n'
+        proof = evidence.prove(*later)
+        self.assertEqual(proof['outside_window']['tun'][0]['icmpv6_type'], 133)
+        self.assertEqual(proof['outside_window']['queue']['uplink'][0]['bytes'], 52)
+
+    def test_unknown_ipv4_ipv6_and_boundary_straddlers_cannot_enter_proof_window(self):
+        # pylint: disable=protected-access
+        udp = bytearray(ip_packet('172.20.1.8', '172.20.1.10', 8, 15, 73, 'ff' * 16))
+        udp[9] = 17
+        for packet in (ipv6_packet(), bytes(udp)):
+            args = fixture(extra_tun=[(1000035, packet)])
+            with self.subTest(packet=packet[:8]), self.assertRaises(ValueError):
+                evidence.prove(*args)
+        for boundary in ('proof_start', 'proof_end'):
+            args = fixture()
+            args[1][boundary]['end_ms'] = 1000011.5
+            with self.subTest(boundary=boundary), self.assertRaises(ValueError):
+                evidence.prove(*args)
+        args = fixture()
+        for window in ((1000011.5, 1000071), (1000005, 1000011.5)):
+            with self.subTest(window=window), self.assertRaisesRegex(ValueError, 'straddles'):
+                evidence._queue_paths(args[0], [], args[4], args[5], window)
+        broken = bytearray(ipv6_packet(True))
+        broken[41] = 255
+        with self.assertRaises(ValueError):
+            evidence.packets(pcap([(1000001, bytes(broken))]))
 
 
 if __name__ == '__main__':

@@ -11,6 +11,7 @@ import gzip
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -406,14 +407,14 @@ class QemuReplayTests(unittest.TestCase):
     def test_each_finite_validation_failure_closes_observer_and_never_collects_before_stop(self):
         """Use actual proof orchestration with finite native transport responses replaced."""
         # pylint: disable=protected-access
-        for failure in (None, 'probe', 'quiet', 'management', 'observer', 'stop',
-                        'collect', 'proof'):
+        for failure in (None, 'settle', 'budget', 'probe', 'quiet', 'management', 'observer',
+                        'stop', 'collect', 'proof'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 values = {**spec(), 'validation': True}
                 values['targets'] = values['targets'][:1]
                 context = guest_replay.Replay(values)
-                raw, _observation, _exchanges, management, before, after = (
+                raw, original, _exchanges, management, before, after = (
                     test_replay_evidence.fixture())
                 line = (' -A FORWARD -s {source}/32 -d {destination}/32 '
                         '-i {incoming} -o {outgoing} '
@@ -427,11 +428,15 @@ class QemuReplayTests(unittest.TestCase):
                             ('172.20.1.10', '10.0.0.2', 'enp7s0', 'tun7')))
                 queues = {'uplink': {'arrivals': 2, 'departures': 2},
                           'downlink': {'arrivals': 2, 'departures': 2}}
+                start = {**original['proof_start'], 'raw': counters(0, 0), 'queues': {
+                    'uplink': {'arrivals': 0, 'departures': 0},
+                    'downlink': {'arrivals': 0, 'departures': 0}}}
                 before = {**before, 'raw': counters(2, 219), 'queues': queues}
                 after = {**after, 'raw': counters(2, 219), 'queues': queues}
                 raw['observation.json'] = json.dumps({
-                    'tun': 'tun7', 'before': {'raw': counters(0, 0)},
-                    'after': {'raw': counters(2, 219)}}).encode()
+                    'tun': 'tun7', 'before': {'raw': counters(0, 0), 'end_ms': 1000000},
+                    'after': {'raw': counters(2, 219), 'start_ms': 1000075},
+                    'queue_framing': original['queue_framing']}).encode()
                 payload = (b'continuum replay management bypass\n' * 32)[:512]
                 management.update(payload_base64=base64.b64encode(payload).decode(),
                                   bytes=len(payload),
@@ -441,6 +446,7 @@ class QemuReplayTests(unittest.TestCase):
                 if failure == 'quiet':
                     before = {**before, 'queues': {'uplink': {'arrivals': 3, 'departures': 2}}}
                 observer = Mock()
+                observer.deadline = time.monotonic() + (0 if failure == 'budget' else 60)
                 if failure == 'observer':
                     observer.close.side_effect = RuntimeError('observer failure')
                 def command(_vm_id, argv, **_kwargs):
@@ -450,10 +456,13 @@ class QemuReplayTests(unittest.TestCase):
                 deployment = SimpleNamespace(allocations=(
                     GuestAllocation(1, 'local', 'endpoint0_alice', '172.20.1.8'),
                     GuestAllocation(2, 'local', 'cloud0_alice', '172.20.1.10')))
-                entry = {'cleanup': 'unverified'}
-                expected = (self.assertRaises((RuntimeError, ValueError))
+                entry = {'cleanup': 'unverified', 'observer_ready': {'tun': 'tun7'}}
+                expected = (self.assertRaises((RuntimeError, ValueError, TimeoutError))
                             if failure else nullcontext())
                 with (patch.object(replay, '_Observer', return_value=observer),
+                      patch.object(replay, '_settle', return_value=start,
+                                   side_effect=TimeoutError('settle budget')
+                                   if failure == 'settle' else None),
                       patch.object(replay, '_snapshot', side_effect=[before, before, after]),
                       patch.object(replay.time, 'sleep'),
                       patch.object(replay, 'uuid4', side_effect=[SimpleNamespace(hex='12'*16),
@@ -470,7 +479,7 @@ class QemuReplayTests(unittest.TestCase):
                                               report={'commands': []},
                                               path=root/'replay_validation.json')
                 observer.close.assert_called_once()
-                if failure in ('probe', 'quiet', 'management', 'observer'):
+                if failure in ('settle', 'budget', 'probe', 'quiet', 'management', 'observer'):
                     stop.assert_not_called()
                     collect.assert_not_called()
                 elif failure == 'stop':
@@ -478,6 +487,37 @@ class QemuReplayTests(unittest.TestCase):
                 else:
                     stop.assert_called_once()
                     collect.assert_called_once()
+
+    def test_settle_uses_continuous_drained_queue_and_owned_counter_stability(self):
+        """Startup activity resets settling; no traffic is discarded to manufacture quiet."""
+        # pylint: disable=protected-access
+        for mode, deadline in (('startup', 50), ('noisy', 50), ('short', 9)):
+            clock = [0.0]
+            context = SimpleNamespace(comment='owned', targets=['192.168.190.2'],
+                                      interface='ens2')
+            def snapshot(*_args, **_kwargs):
+                count = int(clock[0]) if mode == 'noisy' else min(3, int(clock[0]))
+                return {'raw': str(count), 'queues': {
+                    'uplink': {'arrivals': count, 'departures': count},
+                    'downlink': {'arrivals': count, 'departures': count}},
+                    'start_ms': 1000000 + clock[0] * 1000,
+                    'end_ms': 1000001 + clock[0] * 1000}
+            def advance(seconds):
+                clock[0] += seconds
+            with (self.subTest(mode=mode),
+                  patch.object(replay.time, 'monotonic', side_effect=lambda: clock[0]),
+                  patch.object(replay.time, 'sleep', side_effect=advance),
+                  patch.object(replay, '_snapshot', side_effect=snapshot),
+                  patch.object(replay.replay_evidence, 'counters',
+                               side_effect=lambda raw, *_args: {'owned': (int(raw), 0)})):
+                if mode == 'startup':
+                    result = replay._settle(Mock(), 2, context, 'tun7', deadline)
+                    self.assertEqual(clock[0], 13)
+                    self.assertEqual(result['queues']['uplink']['arrivals'], 3)
+                else:
+                    with self.assertRaises(TimeoutError):
+                        replay._settle(Mock(), 2, context, 'tun7', deadline)
+                    self.assertLessEqual(clock[0], min(30, deadline))
 
     def test_finalized_collection_is_bounded_hashed_private_and_portable_in_report(self):
         """Existing report-only snapshots retain the compressed bytes as well as local file refs."""

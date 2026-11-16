@@ -7,6 +7,13 @@ import shlex
 import struct
 
 CAP = 8 * 1024 * 1024
+# The admitted source uses IFF_TUN without IFF_NO_PI and logs contents.size().
+# libpcap and IPv4 FORWARD counters expose L3 bytes without Linux's four-byte tun_pi.
+QUEUE_FRAMING = {
+    'tun_pi_bytes': 4,
+    'source_revision': '42c0e016778e1ad61617b33a7c6758e575599b5d',
+    'patch_sha256': 'ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5',
+}
 
 
 def require(value, message):
@@ -15,8 +22,60 @@ def require(value, message):
         raise ValueError(message)
 
 
+def _ipv6(frame, timestamp):
+    """Identify bounded IPv6 packets and extension chains, without qualifying their traffic."""
+    require(len(frame) >= 40, 'truncated IPv6 header')
+    length = 40 + struct.unpack('!H', frame[4:6])[0]
+    require(40 < length <= len(frame), 'truncated/unsupported IPv6 payload length')
+    protocol, offset, extensions = frame[6], 40, []
+    while protocol in (0, 43, 44, 51, 60):
+        require(len(extensions) < 8 and offset + 2 <= length, 'IPv6 extension count/bounds')
+        extensions.append(protocol)
+        size = (8 if protocol == 44 else (frame[offset+1] + 2) * 4
+                if protocol == 51 else (frame[offset+1] + 1) * 8)
+        require(offset + size <= length, 'truncated IPv6 extension header')
+        protocol, offset = frame[offset], offset + size
+    row = {'time_ms': timestamp, 'bytes': length, 'ip_version': 6, 'protocol': protocol,
+           'source': str(ipaddress.IPv6Address(frame[8:24])),
+           'destination': str(ipaddress.IPv6Address(frame[24:40])),
+           'extension_headers': extensions, 'supported_probe': False,
+           'packet_sha256': hashlib.sha256(frame[:length]).hexdigest()}
+    if protocol == 58 and 44 not in extensions:
+        require(offset + 4 <= length, 'truncated ICMPv6 header')
+        row.update(icmpv6_type=frame[offset], icmpv6_code=frame[offset+1])
+    return row
+
+
+def _ipv4(frame, timestamp):
+    require(len(frame) >= 20, 'truncated IPv4 header')
+    header = (frame[0] & 15) * 4
+    length, fragment = struct.unpack('!H', frame[2:4])[0], struct.unpack('!H', frame[6:8])[0]
+    require(20 <= header <= length <= len(frame), 'truncated IPv4 packet')
+    body = frame[header:length]
+    row = {'time_ms': timestamp, 'bytes': length, 'ip_version': 4, 'protocol': frame[9],
+           'source': str(ipaddress.IPv4Address(frame[12:16])),
+           'destination': str(ipaddress.IPv4Address(frame[16:20])), 'supported_probe': False,
+           'packet_sha256': hashlib.sha256(frame[:length]).hexdigest()}
+    if header != 20 or fragment & 0x3fff:
+        return row  # Retain options/fragments as unqualified context; reject them inside proof.
+    if row['protocol'] == 1:
+        require(len(body) >= 8, 'truncated ICMP header')
+        row.update(type=body[0], code=body[1])
+        if body[0] in (0, 8) and body[1] == 0:
+            row.update(identifier=struct.unpack('!H', body[4:6])[0],
+                       sequence=struct.unpack('!H', body[6:8])[0], payload=body[8:].hex(),
+                       supported_probe=True)
+    elif row['protocol'] == 6:
+        require(len(body) >= 20 and 20 <= (body[12] >> 4) * 4 <= len(body),
+                'truncated TCP header')
+        row.update(source_port=struct.unpack('!H', body[:2])[0],
+                   destination_port=struct.unpack('!H', body[2:4])[0],
+                   data_bytes=len(body) - (body[12] >> 4) * 4, supported_probe=True)
+    return row
+
+
 def packets(raw):
-    """Decode complete classic-PCAP Ethernet/RAW IPv4 ICMP and TCP packets only."""
+    """Decode complete classic-PCAP Ethernet/RAW L3 packets; preserve unsupported context."""
     require(24 <= len(raw) < CAP, 'capture size/termination cap')
     formats = {b'\xd4\xc3\xb2\xa1': ('<', 1000000), b'\xa1\xb2\xc3\xd4': ('>', 1000000),
                b'\x4d\x3c\xb2\xa1': ('<', 1000000000), b'\xa1\xb2\x3c\x4d': ('>', 1000000000)}
@@ -38,32 +97,16 @@ def packets(raw):
         frame = raw[offset:offset+captured]
         offset += captured
         if linktype == 1:
-            require(len(frame) >= 14 and frame[12:14] == b'\x08\x00',
+            require(len(frame) >= 14 and frame[12:14] in (b'\x08\x00', b'\x86\xdd'),
                     'unexpected Ethernet capture protocol')
+            version = 4 if frame[12:14] == b'\x08\x00' else 6
             frame = frame[14:]
-        require(len(frame) >= 20 and frame[0] >> 4 == 4, 'expected captured IPv4')
-        header = (frame[0] & 15) * 4
-        length, fragment = struct.unpack('!HH', frame[2:6])[0], struct.unpack('!H', frame[6:8])[0]
-        require(header == 20 and header <= length <= len(frame) and fragment & 0x3fff == 0,
-                'fragmented, optioned or truncated IPv4 packet')
-        body = frame[header:length]
-        row = {'time_ms': timestamp, 'bytes': length, 'protocol': frame[9],
-               'source': str(ipaddress.IPv4Address(frame[12:16])),
-               'destination': str(ipaddress.IPv4Address(frame[16:20]))}
-        if row['protocol'] == 1:
-            require(len(body) >= 8 and body[0] in (0, 8) and body[1] == 0,
-                    'unexpected captured ICMP traffic')
-            row.update(type=body[0], identifier=struct.unpack('!H', body[4:6])[0],
-                       sequence=struct.unpack('!H', body[6:8])[0], payload=body[8:].hex())
-        elif row['protocol'] == 6:
-            require(len(body) >= 20 and 20 <= (body[12] >> 4) * 4 <= len(body),
-                    'truncated TCP header')
-            row.update(source_port=struct.unpack('!H', body[:2])[0],
-                       destination_port=struct.unpack('!H', body[2:4])[0],
-                       data_bytes=len(body) - (body[12] >> 4) * 4)
         else:
-            raise ValueError('unexpected captured IP protocol')
-        result.append(row)
+            require(frame, 'empty captured L3 packet')
+            version = frame[0] >> 4
+        require(frame and frame[0] >> 4 == version and version in (4, 6),
+                'captured L3 version differs')
+        result.append(_ipv4(frame, timestamp) if version == 4 else _ipv6(frame, timestamp))
         require(len(result) <= 8192, 'capture packet count cap')
     return result
 
@@ -96,8 +139,8 @@ def queue(raw, direction):
             require((kind == '-') == (delay is not None), 'queue event fields differ')
             require(kind != '#' or size == 1504, 'unexpected native opportunity size')
             if kind != '#':
-                require(size < 1500 and initial is not None and base is not None,
-                        'queue data outside finite probe domain')
+                require(size <= 1504 and initial is not None and base is not None,
+                        'queue data exceeds pinned TUN domain')
                 events.append({'time_ms': initial + stamp, 'kind': kind, 'bytes': size,
                                'arrival_ms': initial + stamp - int(delay or 0)})
     require(initial is not None and initial > 0 and base is not None and base >= 0,
@@ -187,21 +230,36 @@ def _icmp_paths(physical, tun, exchanges, endpoint):
     return expected
 
 
-def _queue_paths(raw_files, expected, before_guard, after_guard):
+def _queue_paths(raw_files, expected, before_guard, after_guard, window):
+    outside = {}
     for direction in ('uplink', 'downlink'):
         arrivals, departures = queue(raw_files[direction+'.log'], direction)
+        selected, context = [], []
+        start, end = window
+        for arrival, departure in zip(arrivals, departures):
+            require(not any(arrival['time_ms'] - 1 <= boundary <= departure['time_ms'] + 1
+                            for boundary in window), 'queue pair straddles proof boundary')
+            if start < arrival['time_ms'] < end:
+                selected.append((arrival, departure))
+            else:
+                context.append({'arrival_ms': arrival['time_ms'],
+                                'departure_ms': departure['time_ms'], 'bytes': arrival['bytes']})
+        outside[direction] = context
         traffic = sorted([row for name, *row in expected if name == direction],
                          key=lambda row: row[0]['time_ms'])
-        require(len(arrivals) == len(traffic), 'extra/missing native queue arrival')
-        for (_outside, inside, bypass), arrival, departure in zip(traffic, arrivals, departures):
+        require(len(selected) == len(traffic), 'extra/missing native queue arrival')
+        for (_outside, inside, bypass), (arrival, departure) in zip(traffic, selected):
             before, after = (bypass, inside) if direction == 'uplink' else (inside, bypass)
             # CLOCK_REALTIME millisecond floors permit only one millisecond at each edge.
             require(before['time_ms'] - 1 <= arrival['time_ms']
                     <= departure['time_ms'] <= after['time_ms'] + 1
-                    and arrival['bytes'] == departure['bytes'] == before['bytes'],
+                    and arrival['bytes'] == departure['bytes']
+                    == before['bytes'] + QUEUE_FRAMING['tun_pi_bytes'],
                     'ambiguous clock/direction/once-through queue correlation')
-            require(not before_guard['start_ms'] <= arrival['time_ms'] <= after_guard['end_ms'],
+            require(departure['time_ms'] + 1 < before_guard['start_ms']
+                    or arrival['time_ms'] - 1 > after_guard['end_ms'],
                     'management transfer entered a replay queue')
+    return outside
 
 
 def _management_flow(physical, observation, management, before_guard, after_guard):
@@ -228,7 +286,7 @@ def _management_flow(physical, observation, management, before_guard, after_guar
 
 
 def _forward_counts(observation, expected):
-    start, end = observation['before']['counters'], observation['after']['counters']
+    start, end = observation['proof_start']['counters'], observation['proof_end']['counters']
     for key, (packets_before, bytes_before) in start.items():
         count, length = end[key]
         source, destination, _incoming, _outgoing = key
@@ -245,11 +303,27 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
     # Keep the three independently captured native domains explicit at this boundary.
     # pylint: disable=too-many-positional-arguments
     physical, tun = packets(raw_files['physical.pcap']), packets(raw_files['tun.pcap'])
+    require(observation.get('queue_framing') == QUEUE_FRAMING, 'unqualified native queue framing')
+    window = observation['proof_start']['end_ms'], observation['proof_end']['end_ms']
+    start, end = window
+    require(observation['before']['end_ms'] <= start < before_guard['start_ms']
+            <= after_guard['end_ms'] <= end <= observation['after']['start_ms'],
+            'proof window is outside attached capture or management boundaries')
+    context = {'scope': 'unqualified_context'}
+    for name, rows in (('physical', physical), ('tun', tun)):
+        context[name] = [{key: value for key, value in row.items() if key != 'payload'}
+                         for row in rows if not start <= row['time_ms'] <= end]
+    physical = [row for row in physical if start <= row['time_ms'] <= end]
+    tun = [row for row in tun if start <= row['time_ms'] <= end]
+    require(all(row['ip_version'] == 4 and row['supported_probe'] for row in physical + tun),
+            'unsupported or extra L3 traffic inside finite proof window')
     expected = _icmp_paths(physical, tun, exchanges, observation['endpoint'])
-    _queue_paths(raw_files, expected, before_guard, after_guard)
+    context['queue'] = _queue_paths(raw_files, expected, before_guard, after_guard, window)
     flow = _management_flow(physical, observation, management, before_guard, after_guard)
     _forward_counts(observation, expected)
     return {'scope': 'finite_observed_exchanges_and_management_flow_only',
+            'window': {'start_ms': start, 'end_ms': end}, 'outside_window': context,
+            'queue_framing': dict(QUEUE_FRAMING),
             'icmp_packets': len(expected), 'management_physical_packets': len(flow),
             'packet_bindings': [{
                 'direction': direction, 'icmp_type': outside['type'],

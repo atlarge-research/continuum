@@ -187,6 +187,8 @@ class _Observer:  # pylint: disable=too-few-public-methods
             deployment.guard_check()
         context = guest_replay.Replay(specification)
         self.record, self.context = record, context
+        # Start before SSH/attachment so the caller's deadline precedes the guest's lease.
+        self.deadline = time.monotonic() + 60
         argv = ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
                 str(deployment.ssh_key), '--', f'{guest_login_name(guest.name)}@{guest.ip}',
                 shlex.join(['sudo', '-n', '/usr/bin/python3', '-I',
@@ -208,7 +210,8 @@ class _Observer:  # pylint: disable=too-few-public-methods
             ready = json.loads(header)
             if (ready.get('ready') is not True
                 or ready.get('invocation_id') != context.invocation_id
-                or ready.get('spec_sha256') != context.digest):
+                or ready.get('spec_sha256') != context.digest
+                or ready.get('lease_seconds') != 60):
                 raise RuntimeError('replay capture readiness differs from this invocation')
             record['observer_ready'] = ready
         except BaseException as error:
@@ -233,6 +236,8 @@ class _Observer:  # pylint: disable=too-few-public-methods
                 or result.get('spec_sha256') != self.context.digest):
                 raise RuntimeError('replay capture cleanup belongs to another invocation')
             self.record['observer_final'] = response
+            if time.monotonic() > self.deadline:
+                raise TimeoutError('replay observation shared time budget exhausted')
         finally:
             if self.process.poll() is None:
                 self.process.kill()
@@ -275,9 +280,37 @@ print(json.dumps({'start_ms':start,'end_ms':time.time()*1000,
 '''
 
 
-def _snapshot(command, vm_id, context):
+def _remaining(deadline, limit):
+    seconds = int(deadline - time.monotonic())
+    if seconds < 1:
+        raise TimeoutError('finite replay shared time budget exhausted')
+    return min(limit, seconds)
+
+
+def _snapshot(command, vm_id, context, *, deadline):
     return json.loads(command(vm_id, ['sudo', '-n', '/usr/bin/python3', '-I', '-c',
-                                      _SNAPSHOT, str(context.queue_directory)]))
+                                      _SNAPSHOT, str(context.queue_directory)],
+                              timeout=_remaining(deadline, 5)))
+
+
+def _settle(command, vm_id, context, tun, deadline):
+    """Wait for ten continuous drained/stable seconds, never beyond the existing lease."""
+    deadline = min(deadline, time.monotonic() + 30)
+    previous, quiet_since = None, None
+    while True:
+        _remaining(deadline, 5)
+        snapshot = _snapshot(command, vm_id, context, deadline=deadline)
+        signature = (snapshot['queues'], replay_evidence.counters(
+            snapshot['raw'], context.comment, context.targets, context.interface, tun))
+        drained = all(row['arrivals'] == row['departures']
+                      for row in snapshot['queues'].values())
+        now = time.monotonic()
+        if not drained or signature != previous:
+            quiet_since = now if drained else None
+        elif quiet_since is not None and now - quiet_since >= 10:
+            return snapshot
+        previous = signature
+        time.sleep(min(1, _remaining(deadline, 1)))
 
 
 def _collect_validation(command, vm_id, specification, destination, report, *, diagnostic=False):
@@ -334,7 +367,7 @@ def _collect_validation(command, vm_id, specification, destination, report, *, d
     return decoded, references, unavailable
 
 
-def _probe_exchanges(command, vm_id, context, guests):
+def _probe_exchanges(command, vm_id, context, guests, *, deadline):
     exchanges = []
     for index, target in enumerate(context.targets):
         target_id, = (key for key, row in guests.items() if row.ip == target)
@@ -344,7 +377,7 @@ def _probe_exchanges(command, vm_id, context, guests):
             nonce = uuid4().hex
             size = 73 + 17 * (2 * index + int(reverse))
             command(source_id, ['ping', '-n', '-c', '1', '-W', '2', '-s', str(size),
-                                '-p', nonce, destination], timeout=5)
+                                '-p', nonce, destination], timeout=_remaining(deadline, 5))
             exchanges.append({'request': [target, guests[vm_id].ip] if reverse
                               else [guests[vm_id].ip, target], 'size': size, 'nonce': nonce})
     return exchanges
@@ -359,24 +392,29 @@ def _finite_validation(deployment, command, vm_id, specification, entry, *, repo
     observer, failure = None, None
     try:
         observer = _Observer(deployment, guest, specification, entry)
-        exchanges = _probe_exchanges(command, vm_id, context, guests)
-        previous = _snapshot(command, vm_id, context)
+        deadline = observer.deadline - 12  # Reserve the existing owned-child cleanup bound.
+        start = _settle(command, vm_id, context, entry['observer_ready']['tun'], deadline)
+        entry['proof_start'] = start
+        exchanges = _probe_exchanges(command, vm_id, context, guests, deadline=deadline)
+        previous = _snapshot(command, vm_id, context, deadline=deadline)
+        _remaining(deadline, 1)
         time.sleep(1)
-        before = _snapshot(command, vm_id, context)
+        before = _snapshot(command, vm_id, context, deadline=deadline)
         if (previous['queues'] != before['queues'] or any(row['arrivals'] != row['departures']
                                                        for row in before['queues'].values())):
             raise ValueError('replay queues are not quiet and drained before management proof')
-        management = json.loads(command(vm_id, ['/usr/bin/python3', '-I', '-c', _MANAGEMENT]))
+        management = json.loads(command(vm_id, ['/usr/bin/python3', '-I', '-c', _MANAGEMENT],
+                                        timeout=_remaining(deadline, 5)))
         payload = base64.b64decode(management['payload_base64'], validate=True)
         expected = (b'continuum replay management bypass\n' * 32)[:512]
         if (payload != expected or management['bytes'] != len(expected)
             or management['sha256'] != hashlib.sha256(expected).hexdigest()):
             raise ValueError('management SSH transfer bytes differ')
-        after = _snapshot(command, vm_id, context)
+        after = _snapshot(command, vm_id, context, deadline=deadline)
         if before['queues'] != after['queues']:
             raise ValueError('management transfer changed replay queue arrivals/departures')
         entry.update(exchanges=exchanges, management=management,
-                     guard_before=before, guard_after=after)
+                     guard_before=before, guard_after=after, proof_end=after)
     except BaseException as error:
         failure = error
         raise
@@ -395,13 +433,15 @@ def _finite_validation(deployment, command, vm_id, specification, entry, *, repo
         command, vm_id, specification, path.parent/'replay-evidence'/context.directory.name, report)
     entry['raw_files'] = references
     observation = json.loads(raw['observation.json'])
-    observation.update(endpoint=guest.ip, management=specification['management_destinations'])
+    observation.update(endpoint=guest.ip, management=specification['management_destinations'],
+                       proof_start=start, proof_end=after)
     def parsed(snapshot):
         native = replay_evidence.counters(snapshot['raw'], context.comment, context.targets,
                                           context.interface, observation['tun'])
         return {**snapshot, 'counters': native}
     observation['before'], observation['after'] = (parsed(observation['before']),
                                                   parsed(observation['after']))
+    observation['proof_start'], observation['proof_end'] = parsed(start), parsed(after)
     before, after = parsed(before), parsed(after)
     entry['proof'] = replay_evidence.prove(raw, observation, exchanges, management, before, after)
 

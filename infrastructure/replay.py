@@ -593,7 +593,7 @@ class Replay:  # pylint: disable=too-many-public-methods
                 child = subprocess.Popen(  # pylint: disable=consider-using-with
                     [str(TCPDUMP), '-n', '-p', '-U', '-s', '65535', '-Z', 'root', '-i', interface,
                      '-w', str(self.capture_directory/(name+'.pcap')),
-                     'ip and (icmp or tcp port 22)'],
+                     'ip or ip6'],
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic,
                     preexec_fn=self._capture_limits,
                 )
@@ -612,7 +612,11 @@ class Replay:  # pylint: disable=too-many-public-methods
                     raise TimeoutError('native captures did not attach')
                 time.sleep(0.05)
             record = {'invocation_id': self.invocation_id, 'spec_sha256': self.digest,
-                      'tool': tool, 'tun': state['tun'], 'before': self.counter_snapshot()}
+                      'tool': tool, 'tun': state['tun'], 'before': self.counter_snapshot(),
+                      'lease_seconds': 60, 'queue_framing': {
+                          'tun_pi_bytes': 4,
+                          'source_revision': self.spec['expected_build_recipe']['source_revision'],
+                          'patch_sha256': self.spec['expected_build_recipe']['patch_sha256']}}
             print(json.dumps({'ready': True, **record}, sort_keys=True), flush=True)
             deadline = time.monotonic() + 60
             while True:
