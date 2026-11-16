@@ -8,6 +8,7 @@ from infrastructure.directed_links import (
     plan_netperf, plan_static_links, render_tc,
 )
 from input.configuration.resolved_experiment import Network, Resource, VmSpec, freeze
+from input.configuration.replay_inputs import BUILTIN_TRACE_PAIRS
 from modules.infrastructure.qemu.deployment_state import GuestAllocation
 
 
@@ -29,6 +30,48 @@ def _network(*, enabled=True, preset="4g", **overrides):
 
 class DirectedLinksTests(unittest.TestCase):
     """Check deterministic direction, exact guest scope and measured units."""
+
+    def test_replay_keeps_core_profiles_separate_from_cellular_trace_capacity(self):
+        """All admitted trace pairs use core shaping without a static 4g/5g rate cap."""
+        resources, guests = _fixture(("cloud", "edge", "endpoint"))
+        for preset, pair in BUILTIN_TRACE_PAIRS.items():
+            for location, delay in (('', 0), ('eu_central_1', 3.125),
+                                    ('eu_west_3', 7.5), ('us_east_1', 45)):
+                with self.subTest(preset=preset, location=location):
+                    settings = replace(_network(preset=preset, cloud_location=location,
+                                                edge_location='base_edge'), trace_pair=pair)
+                    links = plan_static_links(settings, resources, guests)
+                    profiles = {(row.source.vm_id, row.target.vm_id): row.profile
+                                for row in links}
+                    self.assertEqual(profiles[1, 3],
+                                     LinkProfile(delay, 0 if not location else .01,
+                                                 1000 if not location else 10000))
+                    self.assertEqual(profiles[3, 1], profiles[1, 3])
+                    self.assertEqual(profiles[2, 3], LinkProfile(0, 0, 1000))
+                    self.assertEqual(profiles[1, 2], LinkProfile(7.5, 2.5, 1000))
+
+    def test_custom_replay_retains_numeric_core_override_precedence(self):
+        """Explicit core settings override a selected location independently of trace bytes."""
+        resources, guests = _fixture(("cloud", "edge", "endpoint"))
+        settings = replace(_network(preset='custom_mahimahi', cloud_location='us_east_1',
+                                    edge_location='aws_vodafone_edge',
+                                    cloud_endpoint_latency_avg=12,
+                                    cloud_endpoint_latency_var=2,
+                                    cloud_endpoint_throughput=500),
+                           trace_pair=next(iter(BUILTIN_TRACE_PAIRS.values())))
+        profiles = {(row.source.vm_id, row.target.vm_id): row.profile
+                    for row in plan_static_links(settings, resources, guests)}
+        self.assertEqual(profiles[1, 3], LinkProfile(12, 2, 500))
+        self.assertEqual(profiles[2, 3], LinkProfile(.07, .01, 10000))
+
+    def test_replay_rejects_unknown_core_locations(self):
+        """Misspelled locations cannot silently become zero-delay replay plans."""
+        resources, guests = _fixture(("cloud", "endpoint"))
+        for key in ('cloud_location', 'edge_location'):
+            settings = replace(_network(preset='custom_mahimahi', **{key: 'typo'}),
+                               trace_pair=next(iter(BUILTIN_TRACE_PAIRS.values())))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                plan_static_links(settings, resources, guests)
 
     def test_ordinary_4g_profiles_overrides_and_legacy_sentinel(self):
         """Preserve the existing static values and explicit override precedence."""

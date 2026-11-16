@@ -10,7 +10,10 @@ import re
 from typing import Literal
 
 from infrastructure import network
-from input.configuration.resolved_experiment import EndpointPair, LinkProfile, Network, Resource
+from input.configuration.resolved_experiment import (
+    EndpointPair, LinkProfile, Network, Resource, TracePair,
+)
+from input.configuration.replay_inputs import BUILTIN_TRACE_PAIRS
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu.deployment_state import GuestAllocation
 
@@ -95,8 +98,20 @@ def plan_static_links(
     peers = _peer_profiles(by_id, endpoint_pairs)
     profiles = dict.fromkeys(_PROFILE_TIERS)
     if settings.emulation:
-        if settings.wireless_preset not in _STATIC_PRESETS:
+        replay = (isinstance(settings.trace_pair, TracePair)
+                  and (settings.wireless_preset == 'custom_mahimahi'
+                       or BUILTIN_TRACE_PAIRS.get(settings.wireless_preset) == settings.trace_pair))
+        if settings.wireless_preset not in _STATIC_PRESETS and not replay:
             raise ValueError(f"unsupported static link preset {settings.wireless_preset!r}")
+        if replay:
+            for key, allowed in (
+                ('cloud_location', {'', 'eu_central_1', 'us_east_1', 'eu_west_3'}),
+                ('edge_location', {'', 'base_edge', 'aws_vodafone_edge'}),
+            ):
+                if settings.overrides.get(key, '') not in allowed:
+                    raise ValueError(f'unsupported replay core {key}')
+        # Replay selects only the physical core profile here. Its cellular capacity
+        # comes from directional trace scheduling, never a substituted 4g/5g cap.
         values = network.tc_values({
             "infrastructure": {
                 **settings.overrides, "wireless_network_preset": settings.wireless_preset,
