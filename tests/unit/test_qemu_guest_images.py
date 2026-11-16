@@ -83,7 +83,8 @@ class QemuGuestImagesTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             pilot_execution, "_python_installation", side_effect=install,
-        ), patch.object(pilot_execution, "AnsibleRunner"):
+        ), patch.object(pilot_execution, "AnsibleRunner") as runner:
+            runner.return_value.run_scoped_playbook.return_value = ([], [])
             name, = launch.owner.base_names
             base = pilot_execution._base_installer(launch, Path(temporary), None, Mock())
             base(launch.owner, name, launch.owner.base_ips[0],
