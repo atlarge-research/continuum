@@ -241,7 +241,8 @@ class Replay:
         parent = BUILD_ROOT.lstat()
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != 0
             or stat.S_IMODE(parent.st_mode) & 0o022):
-            raise RuntimeError('unprotected replay build directory')
+            raise RuntimeError('unprotected replay build directory: uid='+str(parent.st_uid)
+                               +', mode='+format(stat.S_IMODE(parent.st_mode), '04o'))
         marker = BUILD_ROOT/'.continuum-build-identity.json'
         _protected_file(marker)
         _protected_file(BINARY, modes=(0o4755,))

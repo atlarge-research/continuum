@@ -118,6 +118,12 @@
             dest: "{{ mahimahi_build_dir }}/"
             remote_src: true
             extra_opts: [--no-same-owner]
+
+        - name: Keep the newly extracted owned build root protected
+          ansible.builtin.file:
+            path: "{{ mahimahi_build_dir }}"
+            state: directory
+            mode: "0755"
       always:
         - name: Remove exact transient guest source archive
           ansible.builtin.file:

@@ -211,6 +211,7 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         source, build, cache = (self.root/name for name in ('export', 'build', 'cache'))
         for directory in (source, build, cache):
             directory.mkdir()
+        source.chmod(0o775)  # The real controller checkout/export uses a collaborative umask.
         (source/'sub').mkdir()
         (source/'sub/trace').write_bytes(b'0\n1\n')
         (source/'sub/trace').chmod(0o640)
@@ -224,6 +225,8 @@ class MahimahiSourceCacheTests(unittest.TestCase):
             'mahimahi_build_dir': str(build), 'mahimahi_cache_dir': str(cache),
         })
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertEqual(build.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(build.stat().st_uid, os.geteuid())
         self.assertEqual({str(path.relative_to(build)) for path in build.rglob('*')},
                          {str(path.relative_to(source)) for path in source.rglob('*')})
         for path in source.rglob('*'):
