@@ -209,6 +209,7 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
             for reference in (image.alias, image.immutable_ref)}
     roles, coverage, seen_pods, seen_containers = set(), {}, set(), set()
     sandboxes = {name: set() for name in names}
+    native_pod_uids = {}
     for pod in pods['items']:
         guest = names.get(pod['spec'].get('nodeName'))
         if (guest is None or pod['metadata'].get('deletionTimestamp') is not None
@@ -221,6 +222,7 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
         if pod_uid in seen_pods or owner.get('controller') is not True:
             raise ValueError('Duplicate or unowned KubeEdge provider Pod')
         seen_pods.add(pod_uid)
+        native_pod_uid = pod_uid
         sandboxes[pod['spec']['nodeName']].add((namespace, pod['metadata']['name']))
         if owner['kind'] == 'Node':
             if (owner['name'] != pod['spec']['nodeName'] or namespace != 'kube-system'
@@ -231,12 +233,22 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
                            if pod['metadata']['name'] == role+'-'+owner['name']), None)
             if static is None:
                 raise ValueError('Unexpected KubeEdge static Pod component')
+            annotations = pod['metadata'].get('annotations', {})
+            mirror = annotations.get('kubernetes.io/config.mirror', '')
+            if (not isinstance(mirror, str) or not re.fullmatch('[0-9a-f]{32}', mirror)
+                or annotations.get('kubernetes.io/config.hash') != mirror
+                or annotations.get('kubernetes.io/config.source') != 'file'):
+                raise ValueError('KubeEdge static mirror Pod identity differs')
+            native_pod_uid = mirror
             expected_components = {'containers': {static: static}}
         elif (owner['kind'] not in {'DaemonSet', 'ReplicaSet'}
               or owners.get(owner['uid']) != (owner['kind'], owner['name'])):
             raise ValueError('KubeEdge provider Pod controller identity differs')
         else:
             expected_components = components[owner['uid']]
+        if native_pod_uid in native_pod_uids.values():
+            raise ValueError('Duplicate KubeEdge native Pod identity')
+        native_pod_uids[pod_uid] = native_pod_uid
         for section, status_section in (('containers', 'containerStatuses'),
                                          ('initContainers', 'initContainerStatuses')):
             statuses = {row['name']: row for row in pod['status'].get(status_section, [])}
@@ -268,7 +280,7 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
                     or section == 'initContainers' and native.get('exitCode') != 0):
                     raise ValueError('KubeEdge native container is not healthy')
                 if (native['id'] != identity
-                    or native['labels'].get('io.kubernetes.pod.uid') != pod['metadata']['uid']
+                    or native['labels'].get('io.kubernetes.pod.uid') != native_pod_uid
                     or native['metadata']['name'] != container['name']
                     or native['imageRef'].split('@')[-1] not in {
                         image.config_digest, image.immutable_ref.split('@')[-1]}):
@@ -294,7 +306,7 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
             actual = json.loads('\n'.join(query(guest, (
                 'sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sandbox))))
             metadata = actual['status']['metadata']
-            if not any(row['metadata']['uid'] == metadata['uid']
+            if not any(native_pod_uids[row['metadata']['uid']] == metadata['uid']
                        and row['metadata']['name'] == metadata['name']
                        and row['metadata']['namespace'] == metadata['namespace']
                        and row['spec']['nodeName'] == name for row in pods['items']):

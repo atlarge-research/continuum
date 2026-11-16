@@ -523,7 +523,11 @@ def provider_fixture():
                 'labels':{'io.kubernetes.pod.uid':uid},'imageRef':image.immutable_ref}}
             sandboxes[uid] = hashlib.sha256((uid+'sandbox').encode()).hexdigest()
     state = SimpleNamespace(api=api, native=native, sandboxes=sandboxes,
-                            pause_ref=assets.image('pause').alias)
+                            pause_ref=assets.image('pause').alias, native_pod_uids={})
+    def native_metadata(row):
+        metadata = row['metadata']
+        return {key: (state.native_pod_uids.get(metadata['uid'], metadata['uid'])
+                      if key == 'uid' else metadata[key]) for key in ('name', 'namespace', 'uid')}
     def query(guest, arguments, **_options):
         if arguments[0] == 'kubectl':
             payload = api[arguments[3]]
@@ -531,13 +535,13 @@ def provider_fixture():
             payload = native[arguments[-1]]
         elif 'pods' in arguments:
             payload = {'items':[{'id':sandboxes[row['metadata']['uid']],
-                                  'metadata':row['metadata'],'state':'SANDBOX_READY'}
+                                  'metadata':native_metadata(row),'state':'SANDBOX_READY'}
                 for row in api['pods']['items'] if row['spec']['nodeName'] == guest.name
                 and row['metadata']['uid'] in sandboxes]}
         elif 'inspectp' in arguments:
             uid = next(uid for uid,value in sandboxes.items() if value == arguments[-1])
-            metadata = next(row['metadata'] for row in api['pods']['items']
-                            if row['metadata']['uid'] == uid)
+            metadata = native_metadata(next(row for row in api['pods']['items']
+                                            if row['metadata']['uid'] == uid))
             payload = {'status':{'id':arguments[-1],'metadata':metadata},
                        'info':{'image':state.pause_ref}}
         elif 'inspecti' in arguments:
@@ -546,6 +550,59 @@ def provider_fixture():
         else:
             raise AssertionError(arguments)
         return [json.dumps(payload)]
+    return state, query, names, assets
+
+
+def static_provider_fixture():
+    """Use distinct API mirror UIDs and native file hashes for all four static components."""
+    state, query, names, _assets = provider_fixture()
+    static_roles = ('kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'etcd')
+    roles = (*static_roles, 'kube-proxy', 'coredns', 'pause')
+    images = tuple(RuntimeImage(role, '127.0.0.1:5000/'+role+':fixed',
+        '127.0.0.1:5000/'+role+'@sha256:'+hashlib.sha256(role.encode()).hexdigest(),
+        'sha256:'+hashlib.sha256((role+'config').encode()).hexdigest(), (1,)) for role in roles)
+    assets = KubernetesAssets('127.0.0.1:5000', images, 'unused')
+    deployment = {'kind': 'Deployment', 'name': 'coredns', 'uid': 'dns-deployment',
+                  'controller': True}
+    replica = {'kind': 'ReplicaSet', 'name': 'coredns-rs', 'uid': 'dns-replica',
+               'controller': True}
+    daemon = {'kind': 'DaemonSet', 'name': 'kube-proxy', 'uid': 'proxy-daemon',
+              'controller': True}
+    state.api.update(deployments={'items': [{'kind': 'Deployment', 'metadata': deployment}]},
+        replicasets={'items': [{'kind': 'ReplicaSet', 'metadata': {
+            **replica, 'ownerReferences': [deployment]}}]},
+        daemonsets={'items': [{'kind': 'DaemonSet', 'metadata': daemon}]}, pods={'items': []})
+    state.native.clear()
+    state.sandboxes.clear()
+    for role in roles[:-1]:
+        image = assets.image(role)
+        api_uid = 'api-'+role
+        native_uid = hashlib.sha256((role+'file').encode()).hexdigest()[:32]
+        annotations = {}
+        if role in static_roles:
+            parent = {'kind': 'Node', 'name': 'controller', 'uid': 'node-controller',
+                      'controller': True}
+            annotations = {'kubernetes.io/config.source': 'file',
+                           'kubernetes.io/config.mirror': native_uid,
+                           'kubernetes.io/config.hash': native_uid}
+            state.native_pod_uids[api_uid] = native_uid
+        else:
+            parent = replica if role == 'coredns' else daemon
+            native_uid = api_uid
+        identity = hashlib.sha256((role+'container').encode()).hexdigest()
+        pod = {'metadata': {'name': role+'-controller', 'namespace': 'kube-system',
+                           'uid': api_uid, 'annotations': annotations,
+                           'ownerReferences': [parent]},
+            'spec': {'nodeName': 'controller',
+                     'containers': [{'name': role, 'image': image.alias}]},
+            'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}],
+                       'containerStatuses': [{'name': role, 'ready': True, 'restartCount': 0,
+                           'state': {'running': {}}, 'containerID': 'containerd://'+identity}]}}
+        state.api['pods']['items'].append(pod)
+        state.native[identity] = {'status': {'id': identity, 'metadata': {'name': role},
+            'state': 'CONTAINER_RUNNING', 'labels': {'io.kubernetes.pod.uid': native_uid},
+            'imageRef': image.immutable_ref}}
+        state.sandboxes[api_uid] = hashlib.sha256((role+'sandbox').encode()).hexdigest()
     return state, query, names, assets
 
 
@@ -561,6 +618,60 @@ class KubeEdgeNativeBindingTests(unittest.TestCase):
         """The complete API/CRI fixture has all declared per-edge brokers and pause bindings."""
         _state, query, names, assets = provider_fixture()
         self.verify(query, names, assets)
+
+    def test_static_mirror_uids_bind_both_containers_and_pause_sandboxes(self):
+        """File-backed static Pods use their verified mirror hash in native CRI metadata."""
+        _state, query, names, assets = static_provider_fixture()
+        kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
+            query, names['controller'], names, assets, 'kube-system',
+            node_uids={'controller': 'node-controller'})
+
+    def test_static_identity_mutations_fail_without_accepting_either_uid(self):
+        """A mirror annotation cannot excuse changed owners or native identities."""
+        for failure in ('missing-mirror', 'wrong-hash', 'malformed-mirror',
+                        'wrong-source', 'wrong-node',
+                        'native-api-uid', 'sandbox-uid', 'collision', 'nonstatic-mirror'):
+            with self.subTest(failure=failure):
+                state, query, names, assets = static_provider_fixture()
+                pods = state.api['pods']['items']
+                pod = pods[0]
+                annotations = pod['metadata']['annotations']
+                identity = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
+                if failure == 'missing-mirror':
+                    del annotations['kubernetes.io/config.mirror']
+                elif failure == 'wrong-hash':
+                    annotations['kubernetes.io/config.hash'] = '0'*32
+                elif failure == 'malformed-mirror':
+                    annotations['kubernetes.io/config.hash'] = 'z'*32
+                    annotations['kubernetes.io/config.mirror'] = 'z'*32
+                    state.native_pod_uids[pod['metadata']['uid']] = 'z'*32
+                    state.native[identity]['status']['labels']['io.kubernetes.pod.uid'] = 'z'*32
+                elif failure == 'wrong-source':
+                    annotations['kubernetes.io/config.source'] = 'api'
+                elif failure == 'wrong-node':
+                    pod['metadata']['ownerReferences'][0]['uid'] = 'foreign-node'
+                elif failure == 'native-api-uid':
+                    state.native[identity]['status']['labels']['io.kubernetes.pod.uid'] = (
+                        pod['metadata']['uid'])
+                elif failure == 'sandbox-uid':
+                    state.native_pod_uids[pod['metadata']['uid']] = 'foreign-sandbox'
+                elif failure == 'collision':
+                    other = pods[1]
+                    other['metadata']['annotations'].update(annotations)
+                    native_uid = annotations['kubernetes.io/config.mirror']
+                    state.native_pod_uids[other['metadata']['uid']] = native_uid
+                    cid = other['status']['containerStatuses'][0]['containerID'].split('://')[1]
+                    state.native[cid]['status']['labels']['io.kubernetes.pod.uid'] = native_uid
+                else:
+                    other = pods[-1]
+                    other['metadata']['annotations'].update(annotations)
+                    cid = other['status']['containerStatuses'][0]['containerID'].split('://')[1]
+                    state.native[cid]['status']['labels']['io.kubernetes.pod.uid'] = (
+                        annotations['kubernetes.io/config.mirror'])
+                with self.assertRaises(ValueError):
+                    kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
+                        query, names['controller'], names, assets, 'kube-system',
+                        node_uids={'controller': 'node-controller'})
 
     def test_native_mutations_fail_closed(self):
         """Coherent API records cannot excuse missing edges or foreign native identities."""
