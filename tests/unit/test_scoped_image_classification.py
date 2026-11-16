@@ -294,7 +294,9 @@ class MeasurementArtifactTests(unittest.TestCase):
     """Use real measurement/summary extraction inside the normal procedure boundary."""
 
     def run_fixture(self, *, queue=False, missing_processing=False, fail=False,
-                    worker_name="cloud2"):
+                    worker_name="cloud2", procedure=None, options=None,
+                    worker_lines=None, publisher_lines=None):
+        procedure = runtime if procedure is None else procedure
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         directory = root / TOKEN
@@ -305,10 +307,11 @@ class MeasurementArtifactTests(unittest.TestCase):
             manifest_digest=LEAF, config_digest=CONFIG,
         ))
         scope = SimpleNamespace(worker=worker, endpoints=(endpoint,),
-            options={**resource_options(), "duration": 1, "frequency": 2},
+            options={**resource_options(), "duration": 1, "frequency": 2, **(options or {})},
             images={role: (SimpleNamespace(source_ref=REF), image)
                     for role in ("subscriber", "publisher")})
-        worker_lines = _worker_logs()
+        worker_lines = _worker_logs() if worker_lines is None else list(worker_lines)
+        publisher_lines = _publisher_logs() if publisher_lines is None else list(publisher_lines)
         if queue:
             with_queue = []
             queue_count = 0
@@ -334,22 +337,24 @@ class MeasurementArtifactTests(unittest.TestCase):
             run.observe("publisher", endpoint, CONFIG)
         def collect(run):
             run.save("subscriber.cri", native)
-            run.save("publisher.3.stdout", ("\n".join(_publisher_logs()) + "\n").encode())
-            for role in runtime._expected_roles(scope.endpoints):
-                if role not in {*run.artifacts, "metrics.json", "samples.csv", "measurement.json"}:
+            run.save("publisher.3.stdout", ("\n".join(publisher_lines) + "\n").encode())
+            roles = getattr(procedure, 'expected_roles', runtime._expected_roles)(scope.endpoints)
+            for role in roles:
+                if role not in {*run.artifacts, "metrics.json", "samples.csv", "measurement.json",
+                                "outputs.json"}:
                     run.save(role, b"offline bound fixture\n")
             return []
         with (
-            mock.patch.object(runtime, "_scope", return_value=scope),
-            mock.patch.object(runtime._Run, "prepare", prepare),
-            mock.patch.object(runtime._Run, "create_publishers"),
-            mock.patch.object(runtime._Run, "ready"),
-            mock.patch.object(runtime._Run, "execute", side_effect=RuntimeError("original failure") if fail else None),
-            mock.patch.object(runtime._Run, "collect", collect),
-            mock.patch.object(runtime._Run, "cleanup", return_value=[]),
+            mock.patch.object(procedure, "_scope", return_value=scope),
+            mock.patch.object(procedure._Run, "prepare", prepare),
+            mock.patch.object(procedure._Run, "create_publishers"),
+            mock.patch.object(procedure._Run, "ready"),
+            mock.patch.object(procedure._Run, "execute", side_effect=RuntimeError("original failure") if fail else None),
+            mock.patch.object(procedure._Run, "collect", collect),
+            mock.patch.object(procedure._Run, "cleanup", return_value=[]),
         ):
             try:
-                evidence = runtime.run_benchmark(None, None, None, None, (), None, directory)
+                evidence = procedure.run_benchmark(None, None, None, None, (), None, directory)
             except runtime.BenchmarkFailure as exc:
                 return directory, exc.evidence, observed_runs[0], exc
         return directory, evidence, observed_runs[0], None

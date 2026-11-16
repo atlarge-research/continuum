@@ -170,7 +170,8 @@ def _series(rows, expected, metric):
     return result
 
 
-def extract(components, expected_counts, *, configured_demand=None):
+def extract(components, expected_counts, *, configured_demand=None,
+            procedure_id='image_classification'):
     """Return CSV, completeness metadata and optional complete direct-queue metrics.
 
     Bindings come exclusively from the procedure's admitted native container and
@@ -251,7 +252,7 @@ def extract(components, expected_counts, *, configured_demand=None):
             except OverflowError:
                 queue.update(complete=False, unavailable_reason='numeric_overflow')
     metadata = {
-        "schema_version": 1, "procedure": "image_classification", "components": bindings,
+        "schema_version": 1, "procedure": procedure_id, "components": bindings,
         "expected_component_counts": dict(expected_counts),
         "unavailable_components": {name: "authenticated_native_observation_missing"
                                    for name in expected_counts if name not in bindings},

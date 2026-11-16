@@ -325,7 +325,17 @@ class ImageDeclaration:
     @property
     def source_manifest_digest(self) -> str | None:
         """Return the runnable leaf pin, using the trusted leaf for translation indexes."""
-        return _TRANSLATION_PLATFORM_MANIFESTS.get(self.source_ref, self.source_digest)
+        return expected_source_manifest_digest(self.source_ref)
+
+
+def expected_source_manifest_digest(source_ref: str) -> str | None:
+    """Use only checked-in leaf identities; valid tagged inputs retain their unpinned value."""
+    if not isinstance(source_ref, str):
+        raise ValueError('Expected an image source reference')
+    digest = source_ref.partition('@')[2] or None
+    if digest is not None and not is_valid_sha256_digest(digest):
+        raise ValueError('Invalid image source digest')
+    return _TRANSLATION_PLATFORM_MANIFESTS.get(source_ref, digest)
 
 
 def validate_image_declarations(

@@ -12,7 +12,9 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 
-from input.configuration.image_requirements import is_valid_sha256_digest
+from input.configuration.image_requirements import (
+    expected_local_config_digest, expected_source_manifest_digest, is_valid_sha256_digest,
+)
 from input.configuration.runtime_receipt import (
     ReceiptDurabilityError,
     canonical_json,
@@ -161,10 +163,14 @@ def _check_image(image):
     if (
         not is_valid_sha256_digest(image["manifest_digest"])
         or not is_valid_sha256_digest(image["config_digest"])
-        or _image_pin(image["source_ref"]) != image["manifest_digest"]
+        or _image_pin(image["source_ref"]) is None
+        or expected_source_manifest_digest(image["source_ref"]) != image["manifest_digest"]
         or _image_pin(image["staged_ref"]) != image["manifest_digest"]
     ):
         raise ValueError("Invalid benchmark image identity")
+    expected_config = expected_local_config_digest(image['source_ref'])
+    if expected_config is not None and expected_config != image['config_digest']:
+        raise ValueError('Invalid benchmark image configuration identity')
 
 
 def _check_placement(placement):

@@ -56,10 +56,10 @@ class _Scope:
     kernel_cohort: bool = False
 
 
-def _planned_groups(experiment, plan):
+def _planned_groups(experiment, plan, *, procedure_id="image_classification"):
     benchmark = experiment.benchmark
     if (
-        benchmark is None or benchmark.descriptor.name != "image_classification"
+        benchmark is None or benchmark.descriptor.name != procedure_id
         or "benchmark" not in plan.targets or plan.targets != experiment.run.targets
     ):
         raise ValueError("Expected the selected image-classification benchmark")
@@ -160,8 +160,9 @@ def _planned_groups(experiment, plan):
     return owner, controller_id, groups, declarations, options
 
 
-def _planned_scope(experiment, plan):
-    owner, controller, groups, declarations, options = _planned_groups(experiment, plan)
+def _planned_scope(experiment, plan, *, procedure_id="image_classification"):
+    owner, controller, groups, declarations, options = _planned_groups(
+        experiment, plan, procedure_id=procedure_id)
     if len(groups) != 1:
         raise ValueError('Expected one exact Kubernetes worker in the single-worker procedure')
     worker, endpoints = groups[0]
@@ -232,12 +233,12 @@ def _bound_images(experiment, plan, deployment, staged, forwards, owner, declara
         vm_id for image in staged for declaration in plan.image_declarations
         if (declaration.owner, declaration.role) in image.bindings
         and image.local_name == declaration.local_name
-        and image.identity.manifest_digest == declaration.source_digest
+        and image.identity.manifest_digest == declaration.source_manifest_digest
         and image.identity.config_digest == declaration.expected_config_digest
         and image.identity.platform == declaration.platform
         and image.immutable_ref == (
             f"{forwards.registry.guest_authority}/{declaration.local_name.partition(':')[0]}"
-            f"@{declaration.source_digest}"
+            f"@{declaration.source_manifest_digest}"
         )
         for vm_id in declaration.target_vm_ids
     }
@@ -257,7 +258,7 @@ def _bound_images(experiment, plan, deployment, staged, forwards, owner, declara
         image = matches[0]
         if (
             declaration.owner != owner or image.immutable_ref != ref
-            or image.identity.manifest_digest != declaration.source_digest
+            or image.identity.manifest_digest != declaration.source_manifest_digest
             or image.identity.config_digest != declaration.expected_config_digest
             or image.identity.platform != "linux/amd64"
         ):
@@ -462,6 +463,9 @@ class _Publisher:
 
 @dataclass
 class _Run:
+    procedure_id = 'image_classification'
+    name_prefix = 'classification'
+    benchmark_label = 'image-classification'
     directory: Path
     scope: _Scope
     deployment: object
@@ -482,14 +486,45 @@ class _Run:
     @property
     def job_name(self):
         suffix = f'-{self.scope.worker.vm_id}' if self.artifact_prefix else ''
-        return f"classification-{self.token}{suffix}"
+        return f"{self.name_prefix}-{self.token}{suffix}"
 
     @property
     def labels(self):
-        labels = {"continuum.io/run": self.token, "continuum.io/benchmark": "image-classification"}
+        labels = {"continuum.io/run": self.token, "continuum.io/benchmark": self.benchmark_label}
         if self.artifact_prefix:
             labels['continuum.io/worker-vm-id'] = str(self.scope.worker.vm_id)
         return labels
+
+    @property
+    def expected_count(self):
+        """Keep the procedure's finite published pacing separate from resource policy."""
+        return self.scope.options['duration'] * self.scope.options['frequency']
+
+    @property
+    def cpu_threads(self):
+        """Classification retains its existing per-CPU processing child count."""
+        return max(1, int(self.scope.options['application_worker_cpu']))
+
+    def publisher_name(self, guest):
+        """Bind names to the same owned procedure as the Job and labels."""
+        return f'{self.name_prefix}-{self.token}-{guest.vm_id}'
+
+    def requested_resources(self):
+        """Preserve the existing classification resource receipt by default."""
+        return resource_policy.requested_record(self.scope.options)
+
+    def measurement_demand(self):
+        """Configured demand remains separate from observed offer or completion rate."""
+        return {
+            'frequency_hz_per_publisher': self.scope.options['frequency'],
+            'duration_seconds': self.scope.options['duration'],
+            'publisher_count': len(self.scope.endpoints),
+            'kind': 'configured_nominal_demand_not_observed_offer_rate',
+        }
+
+    def completion_metrics(self, worker_lines, publisher_lines):
+        """Validate this procedure's summaries and finite observations."""
+        return _metrics(worker_lines, publisher_lines, self.expected_count)
 
     def save(self, role, data):
         parent = f'benchmark/{self.artifact_prefix}' if self.artifact_prefix else 'benchmark'
@@ -500,16 +535,12 @@ class _Run:
 
     def measurements(self):
         """Bind available marginal samples only to admitted native observations."""
-        expected = self.scope.options["duration"] * self.scope.options["frequency"]
+        expected = self.expected_count
         counts = {"subscriber": expected * len(self.scope.endpoints),
                   **{f"publisher.{guest.vm_id}": expected for guest in self.scope.endpoints}}
         samples, metadata, optional = extract_measurements(
-            self.measurement_components(), counts, configured_demand={
-                "frequency_hz_per_publisher": self.scope.options["frequency"],
-                "duration_seconds": self.scope.options["duration"],
-                "publisher_count": len(self.scope.endpoints),
-                "kind": "configured_nominal_demand_not_observed_offer_rate",
-            })
+            self.measurement_components(), counts, configured_demand=self.measurement_demand(),
+            procedure_id=self.procedure_id)
         self.save("samples.csv", samples)
         self.save("measurement.json", canonical_json(metadata) + b"\n")
         return optional
@@ -836,7 +867,7 @@ class _Run:
                     elif statuses[0].get("containerID") != f"containerd://{self.cri_id}":
                         raise ValueError("Ready subscriber container identity changed")
                     logs = self.kube("logs", pod["metadata"]["name"], "-c", _SUBSCRIBER)
-                    threads = max(1, int(self.scope.options["application_worker_cpu"]))
+                    threads = self.cpu_threads
                     if (b"Subscribed to topic" in logs
                         and len(set(re.findall(rb"\[(ForkPoolWorker-[0-9]+)\] Preparations finished",
                                                logs))) >= threads):
@@ -1128,11 +1159,23 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         return distributed_runtime.run_benchmark(
             experiment, plan, deployment, runner, staged, forwards, directory,
         )
+    return _run_single(experiment, plan, deployment, runner, staged, forwards, directory)
+
+
+# Keep the dispatcher interface and concrete procedure hooks together at this boundary.
+# pylint: disable-next=too-many-arguments,too-many-positional-arguments
+def _run_single(experiment, plan, deployment, runner, staged, forwards, directory, *,
+                scope_factory=None, run_factory=None, roles_factory=None,
+                procedure_id='image_classification'):
+    """Share the existing owned single-worker MQTT lifecycle between concrete procedures."""
+    scope_factory = _scope if scope_factory is None else scope_factory
+    run_factory = _Run if run_factory is None else run_factory
+    roles_factory = _expected_roles if roles_factory is None else roles_factory
     del runner  # The pilot runner decodes output; this procedure captures the raw streams.
     directory = Path(directory)
     scope = None
     run = None
-    expected = _expected_roles(())
+    expected = roles_factory(())
     status = "invalid_input"
     detail = None
     cleanup = "not_started"
@@ -1142,14 +1185,14 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     try:
         if not re.fullmatch(r"[0-9a-f]{32}", directory.name):
             raise ValueError("Expected a fresh pilot invocation token")
-        scope = _scope(experiment, plan, deployment, staged, forwards)
-        expected = _expected_roles(scope.endpoints)
+        scope = scope_factory(experiment, plan, deployment, staged, forwards)
+        expected = roles_factory(scope.endpoints)
         (directory / "benchmark").mkdir(mode=0o700)
-        run = _Run(directory, scope, deployment, forwards, directory.name)
+        run = run_factory(directory, scope, deployment, forwards, directory.name)
         run.save("resources.requested.json",
-                 canonical_json(resource_policy.requested_record(scope.options)) + b"\n")
+                 canonical_json(run.requested_resources()) + b"\n")
         run.publishers = tuple(
-            _Publisher(guest, f"classification-{run.token}-{guest.vm_id}") for guest in scope.endpoints
+            _Publisher(guest, run.publisher_name(guest)) for guest in scope.endpoints
         )
         status = "launch_failed"
         run.prepare()
@@ -1179,10 +1222,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                         .read_text(encoding="utf-8").splitlines()
                         for guest in scope.endpoints
                     }
-                    counts, metrics = _metrics(
-                        worker_lines, publisher_lines,
-                        scope.options["duration"] * scope.options["frequency"],
-                    )
+                    counts, metrics = run.completion_metrics(worker_lines, publisher_lines)
                     metrics.update(optional_metrics)
                     run.save("metrics.json", canonical_json({"counts": counts, "metrics": metrics}))
                     if set(run.artifacts) != set(expected):
@@ -1197,7 +1237,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup = "failed" if errors else "succeeded"
                 cleanup_detail = "; ".join(errors) or None
     evidence = BenchmarkExecution(
-        "image_classification", scope.options if scope else {}, expected,
+        procedure_id, scope.options if scope else {}, expected,
         dict(run.artifacts) if run else {}, tuple(run.images) if run else (),
         tuple(run.placements) if run else (), counts, metrics, status, detail,
         cleanup, cleanup_detail,
