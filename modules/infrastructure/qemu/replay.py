@@ -2,17 +2,24 @@
 
 from contextlib import contextmanager
 from dataclasses import asdict
+import base64
 import hashlib
 from ipaddress import IPv4Address
 import json
+import os
 from pathlib import Path
 import shlex
+import select
 import subprocess
+import stat
+import time
 from uuid import uuid4
+import zlib
 
 import yaml
 
 from infrastructure import replay as guest_replay
+from infrastructure import replay_evidence
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.replay_inputs import BUILTIN_TRACE_PAIRS
@@ -163,13 +170,251 @@ def _invoke(command, vm_id, action, specification):
         or not isinstance(response.get('result'), dict)):
         raise RuntimeError('replay helper did not acknowledge '+action)
     result = response['result']
-    if action in ('start', 'stop') and (
+    if action in ('start', 'stop', 'collect', 'collect_diagnostic') and (
         result.get('invocation_id') != context.invocation_id
         or result.get('spec_sha256') != context.digest
         or (action == 'stop' and result.get('status') != 'stopped')
     ):
         raise RuntimeError('replay helper acknowledgement differs from admitted invocation')
     return response
+
+
+class _Observer:  # pylint: disable=too-few-public-methods
+    """Hold one existing SSH transport open as the guest helper's finite observation lease."""
+
+    def __init__(self, deployment, guest, specification, record):
+        if deployment.guard_check is not None:
+            deployment.guard_check()
+        context = guest_replay.Replay(specification)
+        self.record, self.context = record, context
+        argv = ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
+                str(deployment.ssh_key), '--', f'{guest_login_name(guest.name)}@{guest.ip}',
+                shlex.join(['sudo', '-n', '/usr/bin/python3', '-I',
+                            str(context.directory/'helper.py'), 'observe',
+                            json.dumps(specification, sort_keys=True)])]
+        self.process = subprocess.Popen(  # pylint: disable=consider-using-with
+            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        try:
+            header, deadline = bytearray(), time.monotonic() + 15
+            while not header.endswith(b'\n'):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not select.select([self.process.stdout], [], [], remaining)[0]:
+                    raise TimeoutError('replay capture attachment acknowledgement timed out')
+                chunk = os.read(self.process.stdout.fileno(), 1)
+                if not chunk or len(header) >= 1024 * 1024:
+                    raise RuntimeError('replay observer failed before attachment acknowledgement')
+                header.extend(chunk)
+            ready = json.loads(header)
+            if (ready.get('ready') is not True
+                or ready.get('invocation_id') != context.invocation_id
+                or ready.get('spec_sha256') != context.digest):
+                raise RuntimeError('replay capture readiness differs from this invocation')
+            record['observer_ready'] = ready
+        except BaseException as error:
+            try:
+                self.close()
+            except BaseException as cleanup:
+                error.add_note('Replay observer startup cleanup: '+str(cleanup))
+            raise
+
+    def close(self):
+        """Require exact capture cleanup before the caller stops or collects replay."""
+        try:
+            output, errors = self.process.communicate(b'stop\n', timeout=12)
+            self.record['observer_stderr'] = errors.decode(errors='replace')
+            if len(output) <= 2 * 1024 * 1024:
+                self.record['observer_stdout'] = output.decode(errors='replace')
+            if len(output) > 2 * 1024 * 1024 or self.process.returncode or errors:
+                raise RuntimeError('replay capture cleanup was not acknowledged')
+            response = json.loads(output)
+            result = response.get('result', {})
+            if (response.get('status') != 'ok' or result.get('stopped') is not True
+                or result.get('spec_sha256') != self.context.digest):
+                raise RuntimeError('replay capture cleanup belongs to another invocation')
+            self.record['observer_final'] = response
+        finally:
+            if self.process.poll() is None:
+                self.process.kill()
+                self.process.wait(timeout=2)
+            for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
+                stream.close()
+
+
+_SNAPSHOT = '''
+import json,os,pathlib,stat,subprocess,sys,time
+start=time.time()*1000
+r=subprocess.run(['iptables-save','-c','-t','filter'],capture_output=True,text=True,timeout=5)
+if r.returncode or r.stderr or len(r.stdout)>1048576: raise RuntimeError('counter snapshot failed')
+queues={}
+for direction in ('uplink','downlink'):
+ p=pathlib.Path(sys.argv[1])/(direction+'.log')
+ fd=os.open(str(p),os.O_RDONLY|os.O_NOFOLLOW)
+ with os.fdopen(fd,'rb') as stream:
+  info=os.fstat(stream.fileno())
+  if not stat.S_ISREG(info.st_mode) or info.st_uid!=int(os.environ['SUDO_UID']):
+   raise RuntimeError('unsafe queue snapshot')
+  raw=stream.read(8388608)
+ if not raw.endswith(b'\\n') or len(raw)>=8388608: raise RuntimeError('queue log cap/partial record')
+ rows=[line.split() for line in raw.decode('ascii').splitlines() if not line.startswith('#')]
+ kinds=[row[1] for row in rows]
+ if 'd' in kinds: raise RuntimeError('queue dropped a probe')
+ queues[direction]={'arrivals':kinds.count('+'),'departures':kinds.count('-')}
+print(json.dumps({'start_ms':start,'end_ms':time.time()*1000,'raw':r.stdout,'queues':queues}))
+'''
+
+_MANAGEMENT = '''
+import base64,hashlib,json,os,time
+start=time.time()*1000
+payload=(b'continuum replay management bypass\\n'*32)[:512]
+connection=os.environ['SSH_CONNECTION'].split()
+print(json.dumps({'start_ms':start,'end_ms':time.time()*1000,
+ 'connection':[connection[0],int(connection[1]),connection[2],int(connection[3])],
+ 'bytes':len(payload),'sha256':hashlib.sha256(payload).hexdigest(),
+ 'payload_base64':base64.b64encode(payload).decode('ascii')}))
+'''
+
+
+def _snapshot(command, vm_id, context):
+    return json.loads(command(vm_id, ['sudo', '-n', '/usr/bin/python3', '-I', '-c',
+                                      _SNAPSHOT, str(context.queue_directory)]))
+
+
+def _collect_validation(command, vm_id, specification, destination, report, *, diagnostic=False):
+    action = 'collect_diagnostic' if diagnostic else 'collect'
+    response = _invoke(command, vm_id, action, specification)
+    if report['commands']:
+        report['commands'][-1]['stdout'] = ['finalized evidence collection: '+str(destination)]
+    files = response['result'].get('files')
+    unavailable = response['result'].get('unavailable', {})
+    expected = {'uplink.log', 'downlink.log', 'physical.pcap', 'tun.pcap',
+                'physical.stderr', 'tun.stderr', 'observation.json'}
+    if not isinstance(files, dict) or not set(files) <= expected:
+        raise ValueError('invalid finalized replay file set')
+    if ((not diagnostic and set(files) != expected)
+        or response['result'].get('diagnostic_only', False) is not diagnostic):
+        raise ValueError('incomplete finalized replay evidence')
+    if (not isinstance(unavailable, dict)
+        or not all(isinstance(reason, str) for reason in unavailable.values())
+        or (diagnostic and set(unavailable) != expected - set(files))):
+        raise ValueError('invalid replay diagnostic availability record')
+    destination.parent.mkdir(mode=0o700, exist_ok=True)
+    info = destination.parent.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError('replay evidence parent must remain private and owned')
+    destination.mkdir(mode=0o700, exist_ok=False)
+    decoded, references = {}, {}
+    for name, row in files.items():
+        if not isinstance(row, dict) or set(row) != {'bytes', 'sha256', 'gzip_base64'}:
+            raise ValueError('invalid replay evidence descriptor')
+        compressed = base64.b64decode(row['gzip_base64'], validate=True)
+        decoder = zlib.decompressobj(31)
+        raw = decoder.decompress(compressed, replay_evidence.CAP + 1)
+        limit = replay_evidence.CAP if diagnostic else replay_evidence.CAP - 1
+        if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+            or not 0 < len(raw) == row['bytes'] <= limit
+            or hashlib.sha256(raw).hexdigest() != row['sha256']):
+            raise ValueError('partial, oversized or corrupt collected replay evidence')
+        output = destination/name
+        with output.open('xb') as stream:
+            output.chmod(0o600)
+            stream.write(raw)
+        decoded[name] = raw
+        references[name] = {'path': str(output), **row}
+    embedded = sum(len(row['gzip_base64']) for entry in report.get('finite_validation', ())
+                   for archive in (entry.get('raw_files', {}),
+                                   entry.get('diagnostic_collection', {}).get('raw_files', {}))
+                   for row in archive.values())
+    if embedded + sum(len(row['gzip_base64']) for row in references.values()) > 8 * 1024 * 1024:
+        raise ValueError('portable replay evidence encoded byte cap')
+    # The private files and bounded embedded bodies preserve the same exact native bytes.
+    if report['commands']:
+        report['commands'][-1]['stdout'] = ['finalized evidence saved: '+str(destination)]
+    return decoded, references, unavailable
+
+
+def _probe_exchanges(command, vm_id, context, guests):
+    exchanges = []
+    for index, target in enumerate(context.targets):
+        target_id, = (key for key, row in guests.items() if row.ip == target)
+        for reverse in (False, True):
+            source_id = target_id if reverse else vm_id
+            destination = guests[vm_id].ip if reverse else target
+            nonce = uuid4().hex
+            size = 73 + 17 * (2 * index + int(reverse))
+            command(source_id, ['ping', '-n', '-c', '1', '-W', '2', '-s', str(size),
+                                '-p', nonce, destination], timeout=5)
+            exchanges.append({'request': [target, guests[vm_id].ip] if reverse
+                              else [guests[vm_id].ip, target], 'size': size, 'nonce': nonce})
+    return exchanges
+
+
+def _finite_validation(deployment, command, vm_id, specification, entry, *, report, path):
+    context = guest_replay.Replay(specification)
+    guests = {guest.vm_id: guest for guest in deployment.allocations}
+    guest = guests[vm_id]
+    if len(context.targets) > 8:
+        raise ValueError('finite replay proof supports at most eight admitted targets')
+    observer, failure = None, None
+    try:
+        observer = _Observer(deployment, guest, specification, entry)
+        exchanges = _probe_exchanges(command, vm_id, context, guests)
+        previous = _snapshot(command, vm_id, context)
+        time.sleep(1)
+        before = _snapshot(command, vm_id, context)
+        if (previous['queues'] != before['queues'] or any(row['arrivals'] != row['departures']
+                                                       for row in before['queues'].values())):
+            raise ValueError('replay queues are not quiet and drained before management proof')
+        management = json.loads(command(vm_id, ['/usr/bin/python3', '-I', '-c', _MANAGEMENT]))
+        payload = base64.b64decode(management['payload_base64'], validate=True)
+        expected = (b'continuum replay management bypass\n' * 32)[:512]
+        if (payload != expected or management['bytes'] != len(expected)
+            or management['sha256'] != hashlib.sha256(expected).hexdigest()):
+            raise ValueError('management SSH transfer bytes differ')
+        after = _snapshot(command, vm_id, context)
+        if before['queues'] != after['queues']:
+            raise ValueError('management transfer changed replay queue arrivals/departures')
+        entry.update(exchanges=exchanges, management=management,
+                     guard_before=before, guard_after=after)
+    except BaseException as error:
+        failure = error
+        raise
+    finally:
+        if observer is not None:
+            try:
+                observer.close()
+            except BaseException as error:
+                if failure is not None:
+                    failure.add_note('Replay capture cleanup: '+str(error))
+                else:
+                    raise
+    entry['stop'] = _invoke(command, vm_id, 'stop', specification)
+    entry['cleanup'] = 'verified'
+    raw, references, _unavailable = _collect_validation(
+        command, vm_id, specification, path.parent/'replay-evidence'/context.directory.name, report)
+    entry['raw_files'] = references
+    observation = json.loads(raw['observation.json'])
+    observation.update(endpoint=guest.ip, management=specification['management_destinations'])
+    def parsed(snapshot):
+        native = replay_evidence.counters(snapshot['raw'], context.comment, context.targets,
+                                          context.interface, observation['tun'])
+        return {**snapshot, 'counters': native}
+    observation['before'], observation['after'] = (parsed(observation['before']),
+                                                  parsed(observation['after']))
+    before, after = parsed(before), parsed(after)
+    entry['proof'] = replay_evidence.prove(raw, observation, exchanges, management, before, after)
+
+
+def _stage(deployment, guest, prepared, specification, report, *, helper):
+    context = guest_replay.Replay(specification)
+    _upload(deployment, guest, str(context.directory/'helper.py'), helper,
+            prepared['helper_sha256'], report=report)
+    if prepared['custom']:
+        for direction, trace in prepared['traces'].items():
+            guest_replay.validate_trace(trace['path'], trace['sha256'])
+            _upload(deployment, guest, specification['traces'][direction]['path'],
+                    Path(trace['path']).read_bytes(), trace['sha256'][7:], report=report)
 
 
 @contextmanager
@@ -194,17 +439,27 @@ def session(launch, deployment):
         helper = Path(prepared['helper_path']).read_bytes()
         if hashlib.sha256(helper).hexdigest() != prepared['helper_sha256']:
             raise ValueError('replay helper changed after planning')
+        if launch.config['qemu_netperf']:
+            report['finite_validation'] = []
+            for vm_id, ordinary in specifications:
+                identifier = uuid4()
+                validation = {**ordinary, 'invocation_id': str(identifier), 'validation': True}
+                if prepared['custom']:
+                    validation['traces'] = {
+                        direction: {**trace, 'path': '/home/mahimahi/continuum-'
+                                    + identifier.hex+'-'+direction}
+                        for direction, trace in ordinary['traces'].items()}
+                entry = {'vm_id': vm_id, 'specification': validation, 'cleanup': 'unverified'}
+                report['finite_validation'].append(entry)
+                _stage(deployment, guests[vm_id], prepared, validation, report, helper=helper)
+                attempted.append((vm_id, validation, entry))
+                entry['start'] = _invoke(command, vm_id, 'start', validation)
+                _finite_validation(deployment, command, vm_id, validation, entry,
+                                   report=report, path=path)
         for vm_id, specification in specifications:
             entry = {'vm_id': vm_id, 'specification': specification, 'cleanup': 'unverified'}
             report['endpoints'].append(entry)
-            context = guest_replay.Replay(specification)
-            _upload(deployment, guests[vm_id], str(context.directory/'helper.py'), helper,
-                    prepared['helper_sha256'], report=report)
-            if prepared['custom']:
-                for direction, trace in prepared['traces'].items():
-                    guest_replay.validate_trace(trace['path'], trace['sha256'])
-                    _upload(deployment, guests[vm_id], specification['traces'][direction]['path'],
-                            Path(trace['path']).read_bytes(), trace['sha256'][7:], report=report)
+            _stage(deployment, guests[vm_id], prepared, specification, report, helper=helper)
             # A timeout/lost response can follow a successful start. Record ownership first.
             attempted.append((vm_id, specification, entry))
             entry['start'] = _invoke(command, vm_id, 'start', specification)
@@ -214,7 +469,8 @@ def session(launch, deployment):
                                          for vm_id, _specification in specifications})
         yield
         for vm_id, specification, entry in attempted:
-            entry['final_check'] = _invoke(command, vm_id, 'check', specification)
+            if not specification.get('validation', False):
+                entry['final_check'] = _invoke(command, vm_id, 'check', specification)
         report['status'] = 'complete'
     except BaseException as error:
         failure = error
@@ -223,6 +479,8 @@ def session(launch, deployment):
     finally:
         errors = []
         for vm_id, specification, entry in reversed(attempted):
+            if entry['cleanup'] == 'verified':
+                continue
             try:
                 entry['stop'] = _invoke(command, vm_id, 'stop', specification)
                 entry['cleanup'] = 'verified'
@@ -237,6 +495,29 @@ def session(launch, deployment):
                     failure.add_note('Replay cleanup: '+str(error))
             else:
                 failure = RuntimeError('replay cleanup failed: '+str(errors[0]))
+        for vm_id, specification, entry in reversed(attempted):
+            if not specification.get('validation', False) or 'raw_files' in entry:
+                continue
+            if entry['cleanup'] != 'verified':
+                entry['diagnostic_collection'] = {
+                    'status': 'unavailable', 'failure': 'owned replay shutdown is unverified'}
+                continue
+            try:
+                context = guest_replay.Replay(specification)
+                _raw, references, unavailable = _collect_validation(
+                    command, vm_id, specification,
+                    path.parent/'replay-evidence'/(context.directory.name+'-diagnostic'),
+                    report,
+                    diagnostic=True)
+                entry['diagnostic_collection'] = {
+                    'status': 'diagnostic_only', 'raw_files': references,
+                    'unavailable': unavailable}
+            except BaseException as error:
+                entry['diagnostic_collection'] = {'status': 'unavailable', 'failure': str(error)}
+                report.setdefault('secondary_failures', []).append(
+                    'Replay diagnostic collection VM '+str(vm_id)+': '+str(error))
+                if failure is not None:
+                    failure.add_note('Replay diagnostic collection: '+str(error))
         _publish_report(path, report, failure)
         if errors and report.get('failure') is None:
             raise failure

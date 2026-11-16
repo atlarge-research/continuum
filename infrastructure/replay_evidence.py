@@ -1,0 +1,263 @@
+"""Finite native replay evidence decoding; no capture, networking or guest effects."""
+
+import hashlib
+import ipaddress
+import re
+import shlex
+import struct
+
+CAP = 8 * 1024 * 1024
+
+
+def require(value, message):
+    """Reject partial or ambiguous observations instead of granting a proof."""
+    if not value:
+        raise ValueError(message)
+
+
+def packets(raw):
+    """Decode complete classic-PCAP Ethernet/RAW IPv4 ICMP and TCP packets only."""
+    require(24 <= len(raw) < CAP, 'capture size/termination cap')
+    formats = {b'\xd4\xc3\xb2\xa1': ('<', 1000000), b'\xa1\xb2\xc3\xd4': ('>', 1000000),
+               b'\x4d\x3c\xb2\xa1': ('<', 1000000000), b'\xa1\xb2\x3c\x4d': ('>', 1000000000)}
+    require(raw[:4] in formats, 'unsupported native PCAP format')
+    endian, precision = formats[raw[:4]]
+    major, minor, zone, accuracy, snaplen, linktype = struct.unpack(endian+'HHIIII', raw[4:24])
+    require((major, minor, zone, accuracy) == (2, 4, 0, 0) and snaplen >= 65535
+            and linktype in (1, 101), 'unsupported native PCAP header/link type')
+    offset, result, previous = 24, [], -1
+    while offset < len(raw):
+        require(offset + 16 <= len(raw), 'truncated PCAP record header')
+        sec, fraction, captured, original = struct.unpack(endian+'IIII', raw[offset:offset+16])
+        offset += 16
+        require(fraction < precision and 0 < captured == original <= snaplen
+                and offset + captured <= len(raw), 'truncated/oversized PCAP packet')
+        timestamp = sec * 1000 + fraction * 1000 / precision
+        require(timestamp >= previous, 'capture clock moved backwards')
+        previous = timestamp
+        frame = raw[offset:offset+captured]
+        offset += captured
+        if linktype == 1:
+            require(len(frame) >= 14 and frame[12:14] == b'\x08\x00',
+                    'unexpected Ethernet capture protocol')
+            frame = frame[14:]
+        require(len(frame) >= 20 and frame[0] >> 4 == 4, 'expected captured IPv4')
+        header = (frame[0] & 15) * 4
+        length, fragment = struct.unpack('!HH', frame[2:6])[0], struct.unpack('!H', frame[6:8])[0]
+        require(header == 20 and header <= length <= len(frame) and fragment & 0x3fff == 0,
+                'fragmented, optioned or truncated IPv4 packet')
+        body = frame[header:length]
+        row = {'time_ms': timestamp, 'bytes': length, 'protocol': frame[9],
+               'source': str(ipaddress.IPv4Address(frame[12:16])),
+               'destination': str(ipaddress.IPv4Address(frame[16:20]))}
+        if row['protocol'] == 1:
+            require(len(body) >= 8 and body[0] in (0, 8) and body[1] == 0,
+                    'unexpected captured ICMP traffic')
+            row.update(type=body[0], identifier=struct.unpack('!H', body[4:6])[0],
+                       sequence=struct.unpack('!H', body[6:8])[0], payload=body[8:].hex())
+        elif row['protocol'] == 6:
+            require(len(body) >= 20 and 20 <= (body[12] >> 4) * 4 <= len(body),
+                    'truncated TCP header')
+            row.update(source_port=struct.unpack('!H', body[:2])[0],
+                       destination_port=struct.unpack('!H', body[2:4])[0],
+                       data_bytes=len(body) - (body[12] >> 4) * 4)
+        else:
+            raise ValueError('unexpected captured IP protocol')
+        result.append(row)
+        require(len(result) <= 8192, 'capture packet count cap')
+    return result
+
+
+def queue(raw, direction):
+    """Use epoch init timestamp plus native event time; '#' opportunities are not traffic."""
+    require(0 < len(raw) < CAP and raw.endswith(b'\n'), 'partial/oversized queue log')
+    lines = raw.decode('ascii').splitlines()
+    require(lines[0].startswith('# mahimahi mm-link ('+direction.capitalize()+') ['),
+            'queue log direction differs')
+    initial, base, events, previous = None, None, [], -1
+    for line in lines:
+        if line.startswith('# init timestamp: '):
+            require(initial is None, 'duplicate queue epoch')
+            initial = int(line.split(': ')[1])
+        elif line.startswith('# base timestamp: '):
+            require(base is None, 'duplicate queue scheduling offset')
+            base = int(line.split(': ')[1])
+        elif line.startswith('#'):
+            require(line.startswith(('# mahimahi mm-link (', '# command line: ', '# queue: ',
+                                     '# mahimahi config: ')), 'unknown native queue header')
+            continue
+        else:
+            match = re.fullmatch(r'([0-9]+) ([+#-]) ([0-9]+)(?: ([0-9]+))?', line)
+            require(match is not None, 'unknown/dropped native queue event')
+            stamp, kind, size, delay = match.groups()
+            stamp, size = int(stamp), int(size)
+            require(stamp >= previous and size > 0, 'invalid queue event ordering/size')
+            previous = stamp
+            require((kind == '-') == (delay is not None), 'queue event fields differ')
+            require(kind != '#' or size == 1504, 'unexpected native opportunity size')
+            if kind != '#':
+                require(size < 1500 and initial is not None and base is not None,
+                        'queue data outside finite probe domain')
+                events.append({'time_ms': initial + stamp, 'kind': kind, 'bytes': size,
+                               'arrival_ms': initial + stamp - int(delay or 0)})
+    require(initial is not None and initial > 0 and base is not None and base >= 0,
+            'missing queue clock headers')
+    arrivals = [row for row in events if row['kind'] == '+']
+    departures = [row for row in events if row['kind'] == '-']
+    require(len(arrivals) == len(departures), 'undrained native queue')
+    for arrival, departure in zip(arrivals, departures):
+        require(arrival['bytes'] == departure['bytes']
+                and arrival['time_ms'] == departure['arrival_ms'],
+                'native queue lost, reordered or duplicated a packet')
+    return arrivals, departures
+
+
+def counters(raw, comment, targets, physical, tun):
+    """Read only the exact owned FORWARD rules from native iptables-save -c output."""
+    expected = {(source, destination, incoming, outgoing)
+                for target in targets for source, destination, incoming, outgoing in (
+                    (target, '10.0.0.2', physical, tun), ('10.0.0.2', target, tun, physical))}
+    found = {}
+    for line in raw.splitlines():
+        if comment not in line:
+            continue
+        match = re.fullmatch(r'\[([0-9]+):([0-9]+)\] (.+)', line)
+        require(match is not None, 'missing owned native counters')
+        tokens = shlex.split(match[3])
+        fields = dict(zip(tokens[::2], tokens[1::2]))
+        require(fields.get('--comment') == comment and fields.get('-A') == 'FORWARD'
+                and fields.get('-j') == 'ACCEPT' and fields.get('-m') == 'comment',
+                'unexpected owned firewall rule')
+        identity = (fields.get('-s', '').removesuffix('/32'),
+                    fields.get('-d', '').removesuffix('/32'), fields.get('-i'), fields.get('-o'))
+        require(identity in expected and identity not in found, 'owned firewall scope differs')
+        found[identity] = (int(match[1]), int(match[2]))
+    require(set(found) == expected, 'incomplete owned FORWARD counters')
+    return found
+
+
+def _icmp_paths(physical, tun, exchanges, endpoint):
+    """Bind each nonce-bearing physical packet to its exact queued and bypass TUN legs."""
+    expected = []
+    for exchange in exchanges:
+        matches = [row for row in physical if row['protocol'] == 1 and row['type'] == 8
+                   and row['bytes'] == exchange['size'] + 28
+                   and (row['source'], row['destination']) == tuple(exchange['request'])]
+        require(len(matches) == 1, 'missing/ambiguous physical probe request')
+        request, = matches
+        payload = bytes.fromhex(request['payload'])
+        # iputils ping reserves the first timeval bytes, then fills from the supplied pattern.
+        pattern = bytes.fromhex(exchange['nonce'])
+        require(len(payload) == exchange['size'] and payload[16:] ==
+                (pattern * ((len(payload) + len(pattern) - 1) // len(pattern)))[:len(payload)-16],
+                'probe nonce payload differs')
+        identity = (request['identifier'], request['sequence'], request['payload'])
+        for kind in (8, 0):
+            source, destination = exchange['request'] if kind == 8 else exchange['request'][::-1]
+            physical_match = [row for row in physical if row['protocol'] == 1
+                              and row['type'] == kind and row['source'] == source
+                              and row['destination'] == destination
+                              and (row['identifier'], row['sequence'], row['payload']) == identity]
+            tun_match = [row for row in tun if row['protocol'] == 1 and row['type'] == kind
+                         and (row['identifier'], row['sequence'], row['payload']) == identity]
+            require(len(physical_match) == 1 and len(tun_match) == 2,
+                    'ICMP request/reply identity is missing, duplicated or changed by replay')
+            outside = physical_match[0]
+            outward = source == endpoint
+            peer = destination if outward else source
+            queued_tuple = ('10.0.0.2', peer) if outward else (peer, '10.0.0.2')
+            bypass_tuple = (('10.0.0.1', peer) if kind == 8 else ('10.0.0.1', '10.0.0.2')) \
+                if outward else (('10.0.0.2', '10.0.0.1') if kind == 8
+                                  else (peer, '10.0.0.1'))
+            queued = [row for row in tun_match
+                      if (row['source'], row['destination']) == queued_tuple]
+            bypass = [row for row in tun_match
+                      if (row['source'], row['destination']) == bypass_tuple]
+            require(len(queued) == len(bypass) == 1, 'unobserved NAT address translation')
+            require(all(row['bytes'] == outside['bytes'] for row in tun_match),
+                    'replay changed full IP packet size')
+            require((bypass[0]['time_ms'] <= queued[0]['time_ms'] <= outside['time_ms'])
+                    if outward else
+                    (outside['time_ms'] <= queued[0]['time_ms'] <= bypass[0]['time_ms']),
+                    'TUN hairpin/physical packet order differs')
+            direction = 'uplink' if outward else 'downlink'
+            expected.append((direction, outside, queued[0], bypass[0]))
+    require(sum(row['protocol'] == 1 for row in physical) == len(expected)
+            and len(tun) == 2 * len(expected), 'unexpected or duplicate data-plane packet')
+    return expected
+
+
+def _queue_paths(raw_files, expected, before_guard, after_guard):
+    for direction in ('uplink', 'downlink'):
+        arrivals, departures = queue(raw_files[direction+'.log'], direction)
+        traffic = sorted([row for name, *row in expected if name == direction],
+                         key=lambda row: row[0]['time_ms'])
+        require(len(arrivals) == len(traffic), 'extra/missing native queue arrival')
+        for (_outside, inside, bypass), arrival, departure in zip(traffic, arrivals, departures):
+            before, after = (bypass, inside) if direction == 'uplink' else (inside, bypass)
+            # CLOCK_REALTIME millisecond floors permit only one millisecond at each edge.
+            require(before['time_ms'] - 1 <= arrival['time_ms']
+                    <= departure['time_ms'] <= after['time_ms'] + 1
+                    and arrival['bytes'] == departure['bytes'] == before['bytes'],
+                    'ambiguous clock/direction/once-through queue correlation')
+            require(not before_guard['start_ms'] <= arrival['time_ms'] <= after_guard['end_ms'],
+                    'management transfer entered a replay queue')
+
+
+def _management_flow(physical, observation, management, before_guard, after_guard):
+    client, client_port, server, server_port = management['connection']
+    require(client in observation['management'] and server == observation['endpoint']
+            and server_port == 22, 'SSH transfer used an unadmitted management peer')
+    require(before_guard['start_ms'] <= before_guard['end_ms'] <= management['start_ms']
+            <= management['end_ms'] <= after_guard['start_ms'] <= after_guard['end_ms'],
+            'management guard clocks are ambiguous')
+    require(all(row['protocol'] == 1 or
+                (row['source'] in observation['management'] and row['destination'] == server
+                 and row['destination_port'] == 22) or
+                (row['destination'] in observation['management'] and row['source'] == server
+                 and row['source_port'] == 22) for row in physical),
+            'unexpected captured management TCP flow')
+    flow = [row for row in physical if row['protocol'] == 6
+            and (row['source'], row['source_port'], row['destination'], row['destination_port'])
+            == (server, server_port, client, client_port) and row['data_bytes'] > 0
+            and management['start_ms'] - 1 <= row['time_ms'] <= after_guard['end_ms'] + 1]
+    require(sum(row['data_bytes'] for row in flow) >= management['bytes']
+            and before_guard['counters'] == after_guard['counters'],
+            'management transfer lacks physical SSH data or bypassed data-FORWARD counters')
+    return flow
+
+
+def _forward_counts(observation, expected):
+    start, end = observation['before']['counters'], observation['after']['counters']
+    for key, (packets_before, bytes_before) in start.items():
+        count, length = end[key]
+        source, destination, _incoming, _outgoing = key
+        peer = destination if source == '10.0.0.2' else source
+        rows = [outside for _name, outside, _inside, _bypass in expected
+                if peer in (outside['source'], outside['destination'])
+                and ((source == '10.0.0.2') == (outside['destination'] == peer))]
+        require((count - packets_before, length - bytes_before) ==
+                (len(rows), sum(row['bytes'] for row in rows)), 'FORWARD packet/byte delta differs')
+
+
+def prove(raw_files, observation, exchanges, management, before_guard, after_guard):
+    """Prove only the finite observed ICMP exchanges and actual management SSH flow."""
+    # Keep the three independently captured native domains explicit at this boundary.
+    # pylint: disable=too-many-positional-arguments
+    physical, tun = packets(raw_files['physical.pcap']), packets(raw_files['tun.pcap'])
+    expected = _icmp_paths(physical, tun, exchanges, observation['endpoint'])
+    _queue_paths(raw_files, expected, before_guard, after_guard)
+    flow = _management_flow(physical, observation, management, before_guard, after_guard)
+    _forward_counts(observation, expected)
+    return {'scope': 'finite_observed_exchanges_and_management_flow_only',
+            'icmp_packets': len(expected), 'management_physical_packets': len(flow),
+            'packet_bindings': [{
+                'direction': direction, 'icmp_type': outside['type'],
+                'identifier': outside['identifier'], 'sequence': outside['sequence'],
+                'payload_sha256': hashlib.sha256(bytes.fromhex(outside['payload'])).hexdigest(),
+                'physical': [outside[key] for key in ('source', 'destination', 'time_ms')],
+                'queued_tun': [inside[key] for key in ('source', 'destination', 'time_ms')],
+                'bypass_tun': [bypass[key] for key in ('source', 'destination', 'time_ms')],
+            } for direction, outside, inside, bypass in expected],
+            'raw_sha256': {name: hashlib.sha256(raw).hexdigest()
+                           for name, raw in raw_files.items()}}

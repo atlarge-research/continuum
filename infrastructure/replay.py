@@ -6,7 +6,9 @@ Providers supply layout and input identities; discovery and transport stay outsi
 """
 
 import argparse
+import base64
 import fcntl
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -14,6 +16,8 @@ import os
 from pathlib import Path
 import pwd
 import re
+import resource
+import select
 import shlex
 import signal
 import stat
@@ -30,6 +34,8 @@ OUTER, INNER = '10.0.0.1', '10.0.0.2'
 TABLE, PRIORITY = '200', '20000'
 _INTERFACE = re.compile(r'[a-zA-Z0-9_.-]{1,15}\Z')
 _SHA = re.compile(r'[0-9a-f]{64}\Z')
+VALIDATION_CAP = 8 * 1024 * 1024
+TCPDUMP = Path('/usr/sbin/tcpdump')
 
 
 def run(command, check=True):
@@ -98,13 +104,14 @@ def validate_trace(path, expected):
     return {'path': str(path), 'sha256': expected, 'packets': count, 'duration_ms': previous}
 
 
-class Replay:
+class Replay:  # pylint: disable=too-many-public-methods
     """One admitted invocation on one guest; no provider or address allocation logic."""
 
     def __init__(self, spec):
         required = {'invocation_id', 'address', 'interface', 'targets',
                     'management_destinations', 'traces', 'expected_build_recipe'}
-        if not isinstance(spec, dict) or set(spec) != required:
+        if (not isinstance(spec, dict) or set(spec) - {'validation'} != required
+            or ('validation' in spec and not isinstance(spec['validation'], bool))):
             raise ValueError('incomplete or unexpected replay specification')
         if not isinstance(spec['invocation_id'], str) or not isinstance(spec['address'], str):
             raise ValueError('replay invocation and guest address must be strings')
@@ -181,6 +188,9 @@ class Replay:
         self.comment = 'continuum-replay-'+identifier.hex
         self.description = 'ContinuumReplay '+self.invocation_id+' '+self.digest
         self.observations = []
+        self.validation = spec.get('validation', False)
+        self.queue_directory = Path('/tmp')/('continuum-replay-'+identifier.hex+'-queue')
+        self.capture_directory = Path('/tmp')/('continuum-replay-'+identifier.hex+'-capture')
 
     def command(self, argv, check=True):
         """Retain raw native successes and failures for the coordinator's evidence packet."""
@@ -495,6 +505,8 @@ class Replay:
             raise RuntimeError('replay already exists or needs owned cleanup')
         baseline = self.preflight()
         identity = self.check_build()
+        if self.validation:
+            self.capture_tool()
         user = pwd.getpwuid(int(os.environ['SUDO_UID']))
         if user.pw_uid == 0:
             raise RuntimeError('invoke replay through sudo from the admitted guest user')
@@ -504,12 +516,20 @@ class Replay:
         state = {**self.initial_state(), **baseline, 'build_identity': identity, 'traces': traces}
         self.save_state(state)
         try:
+            limits, logging = [], []
+            if self.validation:
+                self.queue_directory.mkdir(mode=0o700)
+                os.chown(self.queue_directory, user.pw_uid, user.pw_gid)
+                limits = ['--property=RuntimeMaxSec=120', '--property=LimitFSIZE=8388608']
+                logging = ['--'+direction+'-log='+str(self.queue_directory/(direction+'.log'))
+                           for direction in ('uplink', 'downlink')]
             self.command([
                 'systemd-run', '--quiet', '--collect', '--unit='+self.unit,
                 '--description='+self.description, '--uid='+user.pw_name, '--gid='+str(user.pw_gid),
                 '--property=Type=exec', '--property=KillMode=mixed', '--property=TimeoutStopSec=10',
-                '/usr/bin/env', 'SRC_TO_IGNORE='+OUTER, 'DEST_TO_IGNORE='+OUTER, str(BINARY),
-                traces[0]['path'], traces[1]['path'], '--', 'sudo', '-n', '/usr/bin/python3',
+                *limits, '/usr/bin/env', 'SRC_TO_IGNORE='+OUTER, 'DEST_TO_IGNORE='+OUTER,
+                str(BINARY), *logging, traces[0]['path'], traces[1]['path'],
+                '--', 'sudo', '-n', '/usr/bin/python3',
                 str(Path(__file__).resolve()), 'namespace', json.dumps(self.spec, sort_keys=True),
             ])
             state['service_started'] = True
@@ -532,6 +552,207 @@ class Replay:
                 raise RuntimeError(
                     'replay startup failed: '+str(error)+'; cleanup: '+str(cleanup)) from error
             raise
+
+    def capture_tool(self):
+        """Check the existing native capture tool before validation replay can start."""
+        _protected_file(TCPDUMP, modes=(0o755,))
+        response = self.command([str(TCPDUMP), '--version'])
+        version = response.stdout + response.stderr
+        if 'tcpdump version ' not in version or 'libpcap version ' not in version:
+            raise RuntimeError('native tcpdump/libpcap version is unavailable')
+        return {'path': str(TCPDUMP), 'sha256': hashlib.sha256(TCPDUMP.read_bytes()).hexdigest(),
+                'version': version}
+
+    def counter_snapshot(self):
+        """Keep native whole-table counter text for exact owned-rule analysis by the caller."""
+        started = time.time() * 1000
+        value = self.command(['iptables-save', '-c', '-t', 'filter'])
+        if value.stderr.strip() or len(value.stdout) > 1024 * 1024:
+            raise RuntimeError('native firewall counter observation is ambiguous')
+        return {'start_ms': started, 'end_ms': time.time() * 1000, 'raw': value.stdout}
+
+    @staticmethod
+    def _capture_limits():
+        resource.setrlimit(resource.RLIMIT_FSIZE, (VALIDATION_CAP, VALIDATION_CAP))
+
+    def observe(self):
+        """Lease exactly two finite captures, acknowledging readiness only after attachment."""
+        if not self.validation:
+            raise ValueError('observation requires a finite validation invocation')
+        state = self.load_state()
+        self.check(state)
+        tool = self.capture_tool()
+        self.capture_directory.mkdir(mode=0o700)
+        children, streams, record, primary = [], [], None, None
+        try:
+            for name, interface in (('physical', self.interface), ('tun', state['tun'])):
+                diagnostic = (self.capture_directory/(name+'.stderr')).open('xb')
+                streams.append(diagnostic)
+                # This stdlib-only guest helper is single-threaded; the child gets a fixed cap.
+                # pylint: disable=subprocess-popen-preexec-fn
+                child = subprocess.Popen(  # pylint: disable=consider-using-with
+                    [str(TCPDUMP), '-n', '-p', '-U', '-s', '65535', '-Z', 'root', '-i', interface,
+                     '-w', str(self.capture_directory/(name+'.pcap')),
+                     'ip and (icmp or tcp port 22)'],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=diagnostic,
+                    preexec_fn=self._capture_limits,
+                )
+                children.append((name, interface, child))
+            deadline = time.monotonic() + 8
+            while True:
+                attached = []
+                for name, interface, child in children:
+                    text = (self.capture_directory/(name+'.stderr')).read_bytes()
+                    if child.poll() is not None or len(text) > 65536:
+                        raise RuntimeError('owned capture exited before attachment: '+text.decode())
+                    attached.append(('listening on '+interface+',').encode() in text)
+                if all(attached):
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError('native captures did not attach')
+                time.sleep(0.05)
+            record = {'invocation_id': self.invocation_id, 'spec_sha256': self.digest,
+                      'tool': tool, 'tun': state['tun'], 'before': self.counter_snapshot()}
+            print(json.dumps({'ready': True, **record}, sort_keys=True), flush=True)
+            deadline = time.monotonic() + 60
+            while True:
+                if any(child.poll() is not None for _name, _interface, child in children):
+                    raise RuntimeError('owned capture exited during validation')
+                for directory in (self.queue_directory, self.capture_directory):
+                    if any(path.stat().st_size >= VALIDATION_CAP for path in directory.iterdir()):
+                        raise RuntimeError('validation log/capture byte cap reached')
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('validation observation lease expired')
+                if select.select([sys.stdin], [], [], min(0.1, remaining))[0]:
+                    if sys.stdin.readline() != 'stop\n':
+                        raise RuntimeError('validation observation lease disconnected')
+                    break
+            record['after'] = self.counter_snapshot()
+        except BaseException as error:
+            primary = error
+        finally:
+            errors = []
+            for _name, _interface, child in children:
+                try:
+                    if child.poll() is None:
+                        child.send_signal(signal.SIGINT)
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired as error:
+                        child.kill()
+                        child.wait(timeout=2)
+                        raise RuntimeError('capture required forced shutdown') from error
+                    if child.returncode != 0:
+                        raise RuntimeError('capture did not finalize successfully')
+                except BaseException as error:
+                    errors.append(error)
+            for stream in streams:
+                stream.close()
+            if all(child.poll() is not None for _name, _interface, child in children):
+                try:
+                    descriptor = os.open(str(self.directory/'capture-closed'),
+                                         os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                                         0o600)
+                    with os.fdopen(descriptor, 'w') as receipt:
+                        receipt.write(self.digest)
+                except OSError as error:
+                    errors.append(error)
+            if primary is not None:
+                if errors:
+                    raise RuntimeError(str(primary)+'; capture cleanup: '
+                                       +str(errors[0])) from primary
+                raise primary
+            if errors:
+                raise RuntimeError('capture cleanup failed: '+str(errors[0]))
+        for name, _interface, _child in children:
+            text = (self.capture_directory/(name+'.stderr')).read_text()
+            drops = re.findall(r'^([0-9]+) packets dropped by kernel$', text, re.MULTILINE)
+            if drops != ['0']:
+                raise RuntimeError('capture drop accounting absent or nonzero')
+        path = self.directory/'observation.json'
+        descriptor = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(descriptor, 'w') as output:
+            json.dump(record, output, sort_keys=True)
+        return {'stopped': True, **record}
+
+    @staticmethod
+    def _validation_bytes(path, owner, diagnostic):
+        info = path.lstat()
+        size_limit = VALIDATION_CAP if diagnostic else VALIDATION_CAP - 1
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid != owner or not 0 < info.st_size <= size_limit):
+            raise RuntimeError('validation file is partial, unsafe or oversized')
+        directory = os.open(str(path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            with os.fdopen(descriptor, 'rb') as stream:
+                before = os.fstat(stream.fileno())
+                if (before.st_uid != owner or not stat.S_ISREG(before.st_mode)
+                    or before.st_nlink != 1 or before.st_size != info.st_size):
+                    raise RuntimeError('validation input ownership changed')
+                raw = stream.read(VALIDATION_CAP)
+                after = os.fstat(stream.fileno())
+                if (before.st_mtime_ns, before.st_ctime_ns, before.st_size) != (
+                    after.st_mtime_ns, after.st_ctime_ns, after.st_size
+                ):
+                    raise RuntimeError('validation input changed during collection')
+        finally:
+            os.close(directory)
+        if len(raw) != info.st_size or path.stat().st_size != info.st_size:
+            raise RuntimeError('validation file changed after shutdown')
+        return raw
+
+    def collect(self, diagnostic=False):
+        """Return only finalized bounded validation bytes after verified replay shutdown."""
+        if not self.validation or self.state_path.exists():
+            raise RuntimeError('validation collection requires completed owned shutdown')
+        receipt = self.directory/'validation-stopped'
+        _protected_file(receipt, owner=os.geteuid(), modes=(0o600,))
+        if receipt.read_text() != self.digest:
+            raise RuntimeError('validation shutdown receipt differs')
+        capture_closed = False
+        try:
+            capture_receipt = self.directory/'capture-closed'
+            _protected_file(capture_receipt, owner=os.geteuid(), modes=(0o600,))
+            capture_closed = capture_receipt.read_text() == self.digest
+        except (OSError, RuntimeError):
+            if not diagnostic:
+                raise
+        if not capture_closed and not diagnostic:
+            raise RuntimeError('validation capture shutdown is unverified')
+        files, unavailable = {}, {}
+        paths = [(direction+'.log', self.queue_directory/(direction+'.log'))
+                 for direction in ('uplink', 'downlink')]
+        paths += [(name+'.'+suffix, self.capture_directory/(name+'.'+suffix))
+                  for name in ('physical', 'tun') for suffix in ('pcap', 'stderr')]
+        paths += [('observation.json', self.directory/'observation.json')]
+        total = 0
+        for name, path in paths:
+            owner = int(os.environ['SUDO_UID']) if name.endswith('.log') else os.geteuid()
+            try:
+                if path.parent == self.capture_directory and not capture_closed:
+                    raise RuntimeError('owned capture writers are not verified closed')
+                raw = self._validation_bytes(path, owner, diagnostic)
+            except (OSError, RuntimeError) as error:
+                if not diagnostic:
+                    raise
+                unavailable[name] = type(error).__name__+': '+str(error)
+                continue
+            if total + len(raw) > 32 * 1024 * 1024:
+                if diagnostic:
+                    unavailable[name] = 'validation evidence total cap'
+                    continue
+                raise RuntimeError('validation evidence total cap')
+            total += len(raw)
+            files[name] = {'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
+                           'gzip_base64': base64.b64encode(gzip.compress(raw)).decode('ascii')}
+        return {'invocation_id': self.invocation_id, 'spec_sha256': self.digest, 'files': files,
+                'diagnostic_only': diagnostic, 'unavailable': unavailable}
+
+    def collect_diagnostic(self):
+        """Preserve safe available failure bytes without claiming complete capture or proof."""
+        return self.collect(diagnostic=True)
 
     def verify_absence(self, state):
         """Read back absence of admitted routing resources after their exact inverse operations."""
@@ -592,6 +813,11 @@ class Replay:
                 errors.append('routing absence: '+str(error))
         if errors:
             raise RuntimeError('; '.join(errors)+'; retained replay state for recovery')
+        if self.validation:
+            descriptor = os.open(str(self.directory/'validation-stopped'),
+                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(descriptor, 'w') as receipt:
+                receipt.write(self.digest)
         self.state_path.unlink()
         self.ready_path.unlink(missing_ok=True)
         return {'status': 'stopped', 'invocation_id': self.invocation_id,
@@ -601,7 +827,8 @@ class Replay:
 def main():
     """Run only in the admitted guest; namespace callbacks use the same bound specification."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=('start', 'check', 'stop', 'namespace'))
+    parser.add_argument('action', choices=('start', 'check', 'stop', 'namespace',
+                                          'observe', 'collect', 'collect_diagnostic'))
     parser.add_argument('spec', help='provider-admitted JSON specification')
     args = parser.parse_args()
     if os.geteuid() != 0:

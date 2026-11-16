@@ -6,6 +6,8 @@
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
+import base64
+import gzip
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -21,6 +23,7 @@ from modules import pilot_execution
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.deployment_state import GuestAllocation, GuestBinding
 from tests.unit.test_replay_lifecycle import spec
+from tests.unit import test_replay_evidence
 from tests.unit.test_qemu_runtime import (
     _bound_fixture, _deployment_options, _experiment, _phase_launch,
 )
@@ -131,8 +134,9 @@ class QemuReplayTests(unittest.TestCase):
         runtime.qemu.validate_canonical_base_install(launch.config, launch.owners, Mock())
         inventories = []
 
-        def inspect_inventory(_playbook, path, *_args):
+        def inspect_inventory(_playbook, path, *_args, **_kwargs):
             inventories.append(json.loads(path.read_bytes()))
+            return [], []
 
         with (
             tempfile.TemporaryDirectory() as directory,
@@ -254,7 +258,7 @@ class QemuReplayTests(unittest.TestCase):
                 base = Path(directory)
                 (base/'.continuum').mkdir(mode=0o700)
                 launch = SimpleNamespace(config={
-                    'infrastructure': {'base_path': directory}, 'qemu_netperf': True,
+                    'infrastructure': {'base_path': directory}, 'qemu_netperf': False,
                     'qemu_replay': replay.prepare_inputs(self.settings(), ROOT),
                 })
                 specifications = [(1, spec()), (2, spec())]
@@ -294,10 +298,7 @@ class QemuReplayTests(unittest.TestCase):
                             raise RuntimeError('body failed')
                 self.assertEqual([row for row in seen if row[1] == 'stop'],
                                  [(2, 'stop'), (1, 'stop')])
-                if failure != 'start':
-                    measure.assert_called_once()
-                    self.assertEqual(measure.call_args.kwargs['listener_addresses'],
-                                     {1: guest_replay.OUTER, 2: guest_replay.OUTER})
+                measure.assert_not_called()
                 result = json.loads((base/'.continuum/replay_validation.json').read_bytes())
                 self.assertEqual(result['bindings'][0]['overlay_path'], str(base/'endpoint.qcow2'))
                 self.assertEqual(result['cleanup'],
@@ -305,3 +306,243 @@ class QemuReplayTests(unittest.TestCase):
                 self.assertEqual(result['status'], 'complete' if failure == 'none' else 'failed')
                 if failure in ('body', 'body+stop'):
                     self.assertEqual(result['failure'], 'RuntimeError: body failed')
+
+    def test_finite_validation_stops_and_collects_before_ordinary_replay_and_measurement(self):
+        """Unknown validation cleanup never authorizes the ordinary benchmark invocation."""
+        # pylint: disable=protected-access
+        for failure in (None, 'probe', 'management', 'observer', 'stop', 'collect', 'diagnostic'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                (base/'.continuum').mkdir(mode=0o700)
+                launch = SimpleNamespace(config={
+                    'infrastructure': {'base_path': directory}, 'qemu_netperf': True,
+                    'qemu_replay': replay.prepare_inputs(self.settings(), ROOT),
+                })
+                specifications = [(1, spec()), (2, spec())]
+                events = []
+
+                def command(vm_id, argv, timeout=30):
+                    del timeout
+                    values = json.loads(argv[-1])
+                    validation = values.get('validation', False)
+                    action = argv[-2]
+                    events.append((vm_id, action, validation))
+                    if action == 'collect_diagnostic':
+                        if failure == 'diagnostic':
+                            raise RuntimeError('diagnostic collection broke')
+                        raw = b'final raw bytes after validation failure\n'
+                        files = {'uplink.log': {
+                            'bytes': len(raw), 'sha256': replay.hashlib.sha256(raw).hexdigest(),
+                            'gzip_base64': base64.b64encode(gzip.compress(raw)).decode()}}
+                        return json.dumps({'status': 'ok', 'result': {
+                            'invocation_id': values['invocation_id'],
+                            'spec_sha256': guest_replay.Replay(values).digest,
+                            'files': files, 'diagnostic_only': True,
+                            'unavailable': {name: 'not produced before failure' for name in (
+                                'downlink.log', 'physical.pcap', 'tun.pcap', 'physical.stderr',
+                                'tun.stderr', 'observation.json')}}})
+                    if failure == 'stop' and vm_id == 2 and action == 'stop' and validation:
+                        raise RuntimeError('uncertain validation stop')
+                    context = guest_replay.Replay(values)
+                    return json.dumps({'status': 'ok', 'result': {
+                        'invocation_id': context.invocation_id, 'spec_sha256': context.digest,
+                        'status': 'stopped' if action == 'stop' else 'ready'}})
+
+                def validate(_deployment, transport, vm_id, values, entry, **_kwargs):
+                    if vm_id == 2 and failure in ('probe', 'management', 'observer', 'diagnostic'):
+                        primary = 'probe' if failure == 'diagnostic' else failure
+                        raise RuntimeError('failed validation '+primary)
+                    entry['stop'] = replay._invoke(transport, vm_id, 'stop', values)
+                    entry['cleanup'] = 'verified'
+                    events.append((vm_id, 'collect', True))
+                    if vm_id == 2 and failure == 'collect':
+                        raise RuntimeError('failed validation collection')
+                    entry['raw_files'] = {}
+
+                deployment = SimpleNamespace(bindings=(), allocations=(
+                    GuestAllocation(1, 'local', 'endpoint0_alice', '172.20.1.8'),
+                    GuestAllocation(2, 'local', 'endpoint1_alice', '172.20.1.9')))
+                expected = (self.assertRaisesRegex(RuntimeError, 'validation')
+                            if failure else nullcontext())
+                with (patch.object(replay, '_specifications', return_value=specifications),
+                      patch.object(replay, '_upload'),
+                      patch.object(replay, '_finite_validation', side_effect=validate),
+                      patch.object(replay, '_measure', side_effect=lambda *_args, **_kwargs:
+                                   events.append((0, 'measure', False))) as measure,
+                      patch.object(replay, '_command', return_value=command), expected):
+                    with replay.session(launch, deployment):
+                        events.append((0, 'body', False))
+                ordinary = [row for row in events if row[1] == 'start' and not row[2]]
+                if failure:
+                    self.assertEqual(ordinary, [])
+                    measure.assert_not_called()
+                else:
+                    self.assertLess(events.index((2, 'collect', True)),
+                                    events.index((1, 'start', False)))
+                    self.assertLess(events.index((2, 'start', False)),
+                                    events.index((0, 'measure', False)))
+                    measure.assert_called_once()
+                    self.assertEqual(measure.call_args.kwargs['listener_addresses'],
+                                     {1: guest_replay.OUTER, 2: guest_replay.OUTER})
+                result = json.loads((base/'.continuum/replay_validation.json').read_bytes())
+                self.assertEqual(result['cleanup'], 'failed' if failure == 'stop' else 'verified')
+                if failure and failure != 'stop':
+                    diagnostic = result['finite_validation'][1]['diagnostic_collection']
+                    if failure == 'diagnostic':
+                        self.assertEqual(result['failure'], 'RuntimeError: failed validation probe')
+                        self.assertEqual(diagnostic['status'], 'unavailable')
+                        self.assertIn('diagnostic collection broke',
+                                      result['secondary_failures'][0])
+                        captured = getattr(expected, 'exception', None)
+                        self.assertTrue(any('diagnostic collection broke' in note
+                                            for note in getattr(captured, '__notes__', ())))
+                    else:
+                        self.assertEqual(diagnostic['status'], 'diagnostic_only')
+                        row = diagnostic['raw_files']['uplink.log']
+                        self.assertEqual(gzip.decompress(base64.b64decode(row['gzip_base64'])),
+                                         b'final raw bytes after validation failure\n')
+                        self.assertNotIn('proof', result['finite_validation'][1])
+
+    def test_each_finite_validation_failure_closes_observer_and_never_collects_before_stop(self):
+        """Use actual proof orchestration with finite native transport responses replaced."""
+        # pylint: disable=protected-access
+        for failure in (None, 'probe', 'quiet', 'management', 'observer', 'stop',
+                        'collect', 'proof'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                values = {**spec(), 'validation': True}
+                values['targets'] = values['targets'][:1]
+                context = guest_replay.Replay(values)
+                raw, _observation, _exchanges, management, before, after = (
+                    test_replay_evidence.fixture())
+                line = (' -A FORWARD -s {source}/32 -d {destination}/32 '
+                        '-i {incoming} -o {outgoing} '
+                        '-m comment --comment '+context.comment+' -j ACCEPT\n')
+                def counters(count, length):
+                    return ''.join(f'[{count}:{length}]'+line.format(
+                        source=source, destination=destination,
+                        incoming=incoming, outgoing=outgoing)
+                        for source, destination, incoming, outgoing in (
+                            ('10.0.0.2', '172.20.1.10', 'tun7', 'enp7s0'),
+                            ('172.20.1.10', '10.0.0.2', 'enp7s0', 'tun7')))
+                queues = {'uplink': {'arrivals': 2, 'departures': 2},
+                          'downlink': {'arrivals': 2, 'departures': 2}}
+                before = {**before, 'raw': counters(2, 219), 'queues': queues}
+                after = {**after, 'raw': counters(2, 219), 'queues': queues}
+                raw['observation.json'] = json.dumps({
+                    'tun': 'tun7', 'before': {'raw': counters(0, 0)},
+                    'after': {'raw': counters(2, 219)}}).encode()
+                payload = (b'continuum replay management bypass\n' * 32)[:512]
+                management.update(payload_base64=base64.b64encode(payload).decode(),
+                                  bytes=len(payload),
+                                  sha256=replay.hashlib.sha256(payload).hexdigest())
+                if failure == 'management':
+                    management['sha256'] = '0' * 64
+                if failure == 'quiet':
+                    before = {**before, 'queues': {'uplink': {'arrivals': 3, 'departures': 2}}}
+                observer = Mock()
+                if failure == 'observer':
+                    observer.close.side_effect = RuntimeError('observer failure')
+                def command(_vm_id, argv, **_kwargs):
+                    if argv[0] == 'ping' and failure == 'probe':
+                        raise RuntimeError('probe failure')
+                    return json.dumps(management) if argv[0] == '/usr/bin/python3' else ''
+                deployment = SimpleNamespace(allocations=(
+                    GuestAllocation(1, 'local', 'endpoint0_alice', '172.20.1.8'),
+                    GuestAllocation(2, 'local', 'cloud0_alice', '172.20.1.10')))
+                entry = {'cleanup': 'unverified'}
+                expected = (self.assertRaises((RuntimeError, ValueError))
+                            if failure else nullcontext())
+                with (patch.object(replay, '_Observer', return_value=observer),
+                      patch.object(replay, '_snapshot', side_effect=[before, before, after]),
+                      patch.object(replay.time, 'sleep'),
+                      patch.object(replay, 'uuid4', side_effect=[SimpleNamespace(hex='12'*16),
+                                                                SimpleNamespace(hex='34'*16)]),
+                      patch.object(replay, '_invoke', side_effect=RuntimeError('stop failure')
+                                   if failure == 'stop' else None) as stop,
+                      patch.object(replay, '_collect_validation', return_value=(raw, {}, {}),
+                                   side_effect=RuntimeError('collect failure')
+                                   if failure == 'collect' else None) as collect,
+                      patch.object(replay.replay_evidence, 'prove',
+                                   side_effect=ValueError('proof failure') if failure == 'proof'
+                                   else replay.replay_evidence.prove), expected):
+                    replay._finite_validation(deployment, command, 1, values, entry,
+                                              report={'commands': []},
+                                              path=root/'replay_validation.json')
+                observer.close.assert_called_once()
+                if failure in ('probe', 'quiet', 'management', 'observer'):
+                    stop.assert_not_called()
+                    collect.assert_not_called()
+                elif failure == 'stop':
+                    collect.assert_not_called()
+                else:
+                    stop.assert_called_once()
+                    collect.assert_called_once()
+
+    def test_finalized_collection_is_bounded_hashed_private_and_portable_in_report(self):
+        """Existing report-only snapshots retain the compressed bytes as well as local file refs."""
+        # pylint: disable=protected-access
+        files = {name: ('native '+name).encode() for name in (
+            'uplink.log', 'downlink.log', 'physical.pcap', 'tun.pcap',
+            'physical.stderr', 'tun.stderr', 'observation.json')}
+        rows = {name: {'bytes': len(raw), 'sha256': replay.hashlib.sha256(raw).hexdigest(),
+                       'gzip_base64': base64.b64encode(gzip.compress(raw)).decode()}
+                for name, raw in files.items()}
+        for failure in (None, 'sha256', 'missing', 'oversized'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                copied = json.loads(json.dumps(rows))
+                if failure == 'sha256':
+                    copied['uplink.log']['sha256'] = '0' * 64
+                elif failure == 'missing':
+                    del copied['uplink.log']
+                elif failure == 'oversized':
+                    copied['uplink.log'] = {'bytes': replay.replay_evidence.CAP,
+                        'sha256': 'a' * 64, 'gzip_base64': base64.b64encode(gzip.compress(
+                            b'a' * replay.replay_evidence.CAP)).decode()}
+                report = {'commands': [{'stdout': ['large transport response']}],
+                          'finite_validation': []}
+                destination = Path(directory)/'evidence'/'validation'
+                expected = self.assertRaises(ValueError) if failure else nullcontext()
+                with (patch.object(replay, '_invoke', return_value={'result': {'files': copied}}),
+                      expected):
+                    decoded, references, unavailable = replay._collect_validation(
+                        Mock(), 1, spec(), destination, report)
+                    self.assertEqual(decoded, files)
+                    self.assertEqual(unavailable, {})
+                    portable = json.loads(json.dumps(references))
+                    for name, row in portable.items():
+                        self.assertEqual(gzip.decompress(base64.b64decode(row['gzip_base64'])),
+                                         files[name])
+                        self.assertEqual(Path(row['path']).stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(destination.stat().st_mode & 0o777, 0o700)
+                    self.assertEqual(destination.parent.stat().st_mode & 0o777, 0o700)
+                self.assertNotEqual(report['commands'][-1]['stdout'], ['large transport response'])
+
+    def test_diagnostic_collection_preserves_exact_file_cap_as_diagnostic_only(self):
+        """A file-limit failure retains the whole closed file, without qualifying its contents."""
+        # pylint: disable=protected-access
+        raw = b'a' * replay.replay_evidence.CAP
+        result = {'diagnostic_only': True, 'files': {'uplink.log': {
+            'bytes': len(raw), 'sha256': replay.hashlib.sha256(raw).hexdigest(),
+            'gzip_base64': base64.b64encode(gzip.compress(raw)).decode()}},
+            'unavailable': {name: 'not produced' for name in (
+                'downlink.log', 'physical.pcap', 'tun.pcap', 'physical.stderr',
+                'tun.stderr', 'observation.json')}}
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(replay, '_invoke', return_value={'result': result}):
+            decoded, references, unavailable = replay._collect_validation(
+                Mock(), 1, {**spec(), 'validation': True}, Path(directory)/'evidence'/'diagnostic',
+                {'commands': []}, diagnostic=True)
+        self.assertEqual(decoded['uplink.log'], raw)
+        self.assertEqual(references['uplink.log']['bytes'], len(raw))
+        self.assertIn('observation.json', unavailable)
+
+    def test_collection_acknowledgements_are_bound_to_the_exact_owned_invocation(self):
+        """A foreign complete or partial collection cannot replace this invocation's bytes."""
+        # pylint: disable=protected-access
+        values = {**spec(), 'validation': True}
+        for action in ('collect', 'collect_diagnostic'):
+            command = Mock(return_value=json.dumps({'status': 'ok', 'result': {
+                'invocation_id': values['invocation_id'], 'spec_sha256': '0' * 64}}))
+            with self.subTest(action=action), self.assertRaisesRegex(RuntimeError, 'invocation'):
+                replay._invoke(command, 1, action, values)

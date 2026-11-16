@@ -18,7 +18,7 @@ import sys
 import tempfile
 from uuid import UUID, uuid4
 
-from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
+from infrastructure.ansible import AnsibleRunner, check_output, scoped_ssh_options
 from infrastructure.machine import Machine
 from infrastructure.orchestration_schema import guest_login_name, tier_from_base_name
 from infrastructure.owned_registry import (
@@ -528,10 +528,30 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             path = Path(scratch) / "inventory.json"
             write_private_receipt(path, canonical_json(inventory) + b"\n", "base inventory")
             runner = AnsibleRunner(launch.config, launch.owners)
-            for playbook in recipe.playbooks:
-                runner.run_scoped_playbook(
-                    playbook, path, ("vm_1",), launch.config["ssh_known_hosts_file"]
+            for ordinal, playbook in enumerate(recipe.playbooks):
+                result = runner.run_scoped_playbook(
+                    playbook, path, ("vm_1",), launch.config["ssh_known_hosts_file"], check=False,
                 )
+                owner_index = launch.owners.index(owner)
+                receipt = {
+                    "kind": "ContinuumBasePlayOutput", "schema_version": 1,
+                    "owner": owner.name, "owner_index": owner_index, "base": name,
+                    "playbook": playbook, "playbook_ordinal": ordinal,
+                    "stdout": result[0], "stderr": result[1],
+                }
+                filename = f"base-play-{owner_index}-{name}-{ordinal}.json"
+                try:
+                    write_private_receipt(invocation_dir / filename,
+                                          canonical_json(receipt) + b"\n", "base play output")
+                except BaseException as retention_error:
+                    try:
+                        check_output(result)
+                    except BaseException as primary:
+                        primary.add_note(
+                            f"Base play output retention also failed: {retention_error}")
+                        raise
+                    raise
+                check_output(result)
 
     return install
 

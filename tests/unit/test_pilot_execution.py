@@ -709,7 +709,7 @@ class PilotExecutionTests(unittest.TestCase):
             events.append('python')
             return original(*args, **kwargs)
         self.bootstrap_python.side_effect = bootstrap
-        def common(playbook, inventory_path, aliases, _known_hosts):
+        def common(playbook, inventory_path, aliases, _known_hosts, *, check):
             events.append('common')
             self.assertEqual(playbook, 'playbooks/infrastructure/common_base_install.yml')
             inventory = json.loads(inventory_path.read_bytes())
@@ -719,6 +719,8 @@ class PilotExecutionTests(unittest.TestCase):
             self.assertEqual(aliases, ('vm_1',))
             self.assertNotEqual(host['ansible_python_interpreter'], '/usr/bin/python3')
             self.assertIn('/ansible-python', host['ansible_python_interpreter'])
+            self.assertFalse(check)
+            return [], []
         with patch.object(pilot_execution, 'AnsibleRunner') as runner:
             runner.return_value.run_scoped_playbook.side_effect = common
             installer = _base_installer(self.launch, self.evidence, self.bundle,
@@ -1613,10 +1615,83 @@ class PilotExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "untrusted ancestor"):
             _trusted_ancestors(self.root)
 
+    def test_base_output_retains_verbatim_vectors_after_scratch_cleanup(self):
+        """Completed base plays retain exact line vectors outside temporary inventory."""
+        self.fresh_case()
+        name = self.launch.owner.base_names[0]
+        recipe = self.launch.config['qemu_base_recipes'][name]
+        vectors = (["early native closure\n", "", "PLAY RECAP", "vm_1 : ok=1 failed=0"],
+                   ["[WARNING] retained warning\n"])
+        install = _base_installer(self.launch, self.evidence, self.bundle,
+                                  pilot_execution._Progress())
+        with patch.object(pilot_execution, 'AnsibleRunner') as runner:
+            runner.return_value.run_scoped_playbook.return_value = vectors
+            install(self.launch.owner, name, self.launch.owner.base_ips[0], recipe)
+        receipts = list(self.evidence.glob('base-play-*.json'))
+        self.assertEqual(len(receipts), 1)
+        receipt = json.loads(receipts[0].read_bytes())
+        self.assertEqual(receipt['stdout'], vectors[0])
+        self.assertEqual(receipt['stderr'], vectors[1])
+        self.assertEqual(receipt['owner_index'], 0)
+        self.assertEqual(receipt['owner'], self.launch.owner.name)
+        self.assertEqual(receipt['base'], name)
+        self.assertEqual(receipt['playbook'], 'playbooks/infrastructure/common_base_install.yml')
+        self.assertEqual(receipt['playbook_ordinal'], 0)
+        self.assertEqual(receipts[0].stat().st_mode & 0o777, 0o600)
+        self.assertFalse(list(self.evidence.glob('base-install-*')))
+        self.assertNotIn('variables', receipt)
+        self.assertNotIn('ssh_key', receipt)
+
+    def test_base_output_failure_retains_full_vectors_and_preserves_primary(self):
+        """A failed command retains its full vectors before strict validation propagates."""
+        self.fresh_case()
+        name = self.launch.owner.base_names[0]
+        recipe = self.launch.config['qemu_base_recipes'][name]
+        vectors = ([f'line {index}\n' for index in range(130)], ['ERROR! command failed\n'])
+        install = _base_installer(self.launch, self.evidence, self.bundle,
+                                  pilot_execution._Progress())
+        with (patch.object(pilot_execution, 'AnsibleRunner') as runner,
+              self.assertLogs(level='ERROR'),
+              self.assertRaises(SystemExit) as failure):
+            runner.return_value.run_scoped_playbook.return_value = vectors
+            install(self.launch.owner, name, self.launch.owner.base_ips[0], recipe)
+        self.assertEqual(failure.exception.code, 1)
+        receipt, = self.evidence.glob('base-play-*.json')
+        self.assertEqual(json.loads(receipt.read_bytes())['stdout'], vectors[0])
+        self.assertEqual(json.loads(receipt.read_bytes())['stderr'], vectors[1])
+        self.assertFalse(list(self.evidence.glob('base-install-*')))
+
+    def test_base_output_writer_failure_is_fatal_and_preserves_command_failure(self):
+        """Receipt failures are fatal without replacing an existing command failure."""
+        self.fresh_case()
+        name = self.launch.owner.base_names[0]
+        recipe = self.launch.config['qemu_base_recipes'][name]
+        install = _base_installer(self.launch, self.evidence, self.bundle,
+                                  pilot_execution._Progress())
+        actual_writer = pilot_execution.write_private_receipt
+        secondary = OSError('output receipt unavailable')
+        def write(path, *args):
+            if path.name.startswith('base-play-'):
+                raise secondary
+            return actual_writer(path, *args)
+        for primary in (None, SystemExit(1), RuntimeError('output checking failed')):
+            with self.subTest(primary=primary):
+                with (patch.object(pilot_execution, 'AnsibleRunner') as runner,
+                      patch.object(pilot_execution, 'write_private_receipt', side_effect=write),
+                      patch.object(pilot_execution, 'check_output', side_effect=primary),
+                      self.assertRaises(BaseException) as failure):
+                    runner.return_value.run_scoped_playbook.return_value = ([], [])
+                    install(self.launch.owner, name, self.launch.owner.base_ips[0], recipe)
+                self.assertIs(failure.exception, primary if primary is not None else secondary)
+                if primary is not None:
+                    self.assertTrue(any('output receipt unavailable' in note
+                                        for note in getattr(primary, '__notes__', ())))
+
     def test_base_callback_writes_only_one_verified_slot_inventory(self):
         name = "base_cloud_kubernetes_fixture"
         address = "192.168.90.2"
         owner = Mock(base_names=[name], base_ips=[address])
+        owner.name = 'local'
         recipe = BaseRecipe(
             ("playbooks/resource_manager/k8s_base_install.yml",
              "playbooks/infrastructure/common_base_install.yml"), {"registry_ip": ""}
@@ -1628,11 +1703,13 @@ class PilotExecutionTests(unittest.TestCase):
         install = _base_installer(launch, self.evidence, self.bundle, pilot_execution._Progress())
         expected = []
 
-        def capture(_playbook, path, aliases, known_hosts):
+        def capture(_playbook, path, aliases, known_hosts, *, check):
             expected.append(json.loads(path.read_bytes()))
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(aliases, ("vm_1",))
             self.assertEqual(known_hosts, "/private/known_hosts")
+            self.assertFalse(check)
+            return [], []
 
         with patch("modules.pilot_execution.AnsibleRunner") as runner:
             runner.return_value.run_scoped_playbook.side_effect = capture
@@ -1652,6 +1729,10 @@ class PilotExecutionTests(unittest.TestCase):
                          + python_bootstrap.cache_identity()["continuum_guest_python_artifact_sha256"]
                          + "/ansible-python")
         self.assertEqual(len(list(self.evidence.glob("python-base-*.json"))), 1)
+        receipts = [json.loads(path.read_bytes())
+                    for path in sorted(self.evidence.glob('base-play-*.json'))]
+        self.assertEqual([receipt['playbook'] for receipt in receipts], list(recipe.playbooks))
+        self.assertEqual([receipt['playbook_ordinal'] for receipt in receipts], [0, 1])
 
     def invoke(self, *, fail=None, installed_runtime=False, source=None, cli=False,
                real_flannel=False):

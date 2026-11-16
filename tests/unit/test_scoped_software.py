@@ -644,6 +644,26 @@ class ScopedAnsibleCommandTests(unittest.TestCase):
         _, errors = runner.run_command(command, check=False, timeout_seconds=0.05)
         self.assertTrue(any("Command timed out" in line for line in errors))
 
+    def test_scoped_output_check_defaults_strict_and_can_be_deferred(self):
+        """Deferring output checks preserves vectors and exact host scope validation."""
+        runner = object.__new__(AnsibleRunner)
+        runner.ansible_playbook_bin = 'ansible-playbook'
+        runner.repo_root = str(Path(__file__).resolve().parents[2])
+        runner.config = {}
+        runner.default_env = {}
+        runner._executor = Mock()
+        vectors = ([f'full stdout {index}\n' for index in range(130)], ['ERROR! failure\n'])
+        runner._executor.process.return_value = [vectors]
+        arguments = ('playbooks/resource_manager/endpoint_install.yml',
+                     Path('/tmp/private/inventory.json'), ('vm_1',),
+                     Path('/tmp/private/known_hosts'))
+        with self.assertLogs(level='ERROR'), self.assertRaises(SystemExit):
+            runner.run_scoped_playbook(*arguments)
+        result = runner.run_scoped_playbook(*arguments, check=False)
+        self.assertIs(result, vectors)
+        with self.assertRaisesRegex(ValueError, 'canonical host aliases'):
+            runner.run_scoped_playbook(*arguments[:2], ('all',), arguments[3], check=False)
+
     def test_scoped_argv_limits_hosts_and_filters_inherited_ansible_environment(self):
         runner = object.__new__(AnsibleRunner)
         runner.ansible_playbook_bin = "ansible-playbook"

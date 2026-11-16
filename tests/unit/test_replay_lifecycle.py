@@ -4,9 +4,11 @@
 # pylint: disable=cell-var-from-loop
 
 from copy import deepcopy
+from contextlib import redirect_stdout
 import ast
 import hashlib
 import json
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -402,3 +404,203 @@ class ReplayLifecycleTests(unittest.TestCase):
               patch.object(replay.time, 'sleep'),
               patch.object(replay.time, 'monotonic', side_effect=[0, 0.1, 0.2])):
             self.context.wait_ready()
+
+class ReplayValidationTests(unittest.TestCase):
+    """Reuse the existing inert guest layout for finite validation additions."""
+
+    def setUp(self):
+        fixture = ReplayLifecycleTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.root, self.context = fixture.root, fixture.context
+
+    def test_only_internal_validation_adds_logs_limits_and_user_writable_queue_directory(self):
+        """The ordinary service argv stays unlogged; finite validation has separate owned paths."""
+        user = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid(), pw_name='endpoint')
+        for validation in (False, True):
+            values = spec()
+            if validation:
+                values['validation'] = True
+            context = replay.Replay(values)
+            context.queue_directory = self.root/('queue-'+str(validation))
+            seen = []
+            with (self.subTest(validation=validation),
+                  patch.object(context, 'service_properties',
+                               return_value={'LoadState': 'not-found'}),
+                  patch.object(context, 'preflight', return_value={}),
+                  patch.object(context, 'check_build', return_value={}),
+                  patch.object(context, 'capture_tool') as tool,
+                  patch.object(context, 'save_state'), patch.object(context, 'stop'),
+                  patch.object(context, 'wait_ready', side_effect=RuntimeError('stop fixture')),
+                  patch.object(context, 'command', side_effect=seen.append),
+                  patch.object(replay.os, 'chown') as chown,
+                  patch.object(replay.pwd, 'getpwuid', return_value=user),
+                  patch.dict(os.environ, {'SUDO_UID': str(os.getuid())}),
+                  patch.object(replay, 'validate_trace',
+                               side_effect=lambda path, _pin: {'path': path})):
+                with self.assertRaisesRegex(RuntimeError, 'stop fixture'):
+                    context.start()
+                self.assertEqual(len(seen), 1)
+                argv = seen[0]
+                self.assertEqual(any('RuntimeMaxSec' in part for part in argv), validation)
+                self.assertEqual(any('--uplink-log=' in part for part in argv), validation)
+                self.assertEqual(any('--downlink-log=' in part for part in argv), validation)
+                self.assertEqual(tool.call_count, int(validation))
+                self.assertEqual(chown.call_count, int(validation))
+                if validation:
+                    self.assertEqual(context.queue_directory.stat().st_mode & 0o777, 0o700)
+                    self.assertNotIn(context.directory, context.queue_directory.parents)
+
+    def test_missing_native_capture_tool_fails_before_validation_journal_or_service(self):
+        """Missing tcpdump cannot leave a replay process or an ownership journal."""
+        values = spec()
+        values['validation'] = True
+        context = replay.Replay(values)
+        with (patch.object(context, 'service_properties', return_value={'LoadState': 'not-found'}),
+              patch.object(context, 'preflight', return_value={}),
+              patch.object(context, 'check_build', return_value={}),
+              patch.object(replay, '_protected_file', side_effect=FileNotFoundError('tcpdump')),
+              patch.object(context, 'save_state') as save,
+              patch.object(context, 'command') as native):
+            with self.assertRaisesRegex(FileNotFoundError, 'tcpdump'):
+                context.start()
+        save.assert_not_called()
+        native.assert_not_called()
+
+    def test_capture_version_may_be_printed_on_stderr_with_zero_exit(self):
+        """Accept the actual existing Focal tool's native version stream convention."""
+        with (patch.object(replay, '_protected_file'),
+              patch.object(replay, 'TCPDUMP', self.root/'native-tcpdump')):
+            replay.TCPDUMP.write_bytes(b'inert tool identity')
+            with patch.object(self.context, 'command', return_value=subprocess.CompletedProcess(
+                [], 0, '', 'tcpdump version 4.9.3\nlibpcap version 1.9.1\n')):
+                self.assertIn('tcpdump version 4.9.3', self.context.capture_tool()['version'])
+
+    def test_observer_requires_actual_attachment_and_final_drop_accounting(self):
+        """An alive Popen alone is insufficient; every owned child is stopped on failure."""
+        values = spec()
+        values['validation'] = True
+        for attached, dropped in ((True, 0), (False, 0), (True, 1)):
+            context = replay.Replay(values)
+            suffix = str(attached)+'-'+str(dropped)
+            context.directory = self.root/('journal-'+suffix)
+            context.directory.mkdir(mode=0o700)
+            context.capture_directory = self.root/('capture-'+suffix)
+            context.queue_directory = self.root/('queue-'+suffix)
+            context.queue_directory.mkdir()
+            children = []
+
+            class Child:
+                """One inert owned tcpdump child with its own native diagnostic stream."""
+
+                # pylint: disable=missing-function-docstring
+                def __init__(self, argv, **kwargs):
+                    self.returncode, self.diagnostic = None, kwargs['stderr']
+                    if attached:
+                        interface = argv[argv.index('-i')+1]
+                        self.diagnostic.write(('listening on '+interface
+                                               +', link-type RAW\n').encode())
+                        self.diagnostic.flush()
+                    children.append(self)
+
+                def poll(self):
+                    return self.returncode
+
+                def send_signal(self, _number):
+                    self.diagnostic.write(('4 packets captured\n4 packets received by filter\n'
+                                           +str(dropped)+' packets dropped by kernel\n').encode())
+                    self.diagnostic.flush()
+                    self.returncode = 0
+
+                def wait(self, timeout):
+                    del timeout
+                    return self.returncode
+
+            output = io.StringIO()
+            clock = iter((0, 0, 9)) if not attached else iter((0, 0, 1, 1))
+            with (self.subTest(attached=attached, dropped=dropped), redirect_stdout(output),
+                  patch.object(context, 'load_state', return_value={'tun': 'tun7'}),
+                  patch.object(context, 'check'),
+                  patch.object(context, 'capture_tool', return_value={}),
+                  patch.object(context, 'counter_snapshot', return_value={}),
+                  patch.object(replay.subprocess, 'Popen', Child),
+                  patch.object(replay.time, 'monotonic', side_effect=lambda: next(clock)),
+                  patch.object(replay.time, 'sleep'),
+                  patch.object(replay.select, 'select', return_value=([True], [], [])),
+                  patch.object(replay.sys, 'stdin', io.StringIO('stop\n'))):
+                if attached and not dropped:
+                    self.assertTrue(context.observe()['stopped'])
+                    self.assertTrue(json.loads(output.getvalue())['ready'])
+                else:
+                    with self.assertRaisesRegex((RuntimeError, TimeoutError), 'attach|drop'):
+                        context.observe()
+                    if not attached:
+                        self.assertEqual(output.getvalue(), '')
+            self.assertEqual([child.returncode for child in children], [0, 0])
+
+    def test_validation_collection_requires_verified_stop_and_preserves_final_native_bytes(self):
+        """Post-stop collection binds every complete raw file instead of a live prefix."""
+        values = spec()
+        values['validation'] = True
+        context = replay.Replay(values)
+        context.capture_directory, context.queue_directory = self.root/'capture', self.root/'queue'
+        context.capture_directory.mkdir()
+        context.queue_directory.mkdir()
+        context.save_state(context.initial_state())
+        with self.assertRaisesRegex(RuntimeError, 'shutdown'):
+            context.collect()
+        context.state_path.unlink()
+        receipt = context.directory/'validation-stopped'
+        receipt.write_text(context.digest)
+        receipt.chmod(0o600)
+        capture_receipt = context.directory/'capture-closed'
+        capture_receipt.write_text(context.digest)
+        capture_receipt.chmod(0o600)
+        for directory, names in (
+                (context.queue_directory, ('uplink.log', 'downlink.log')),
+                (context.capture_directory, ('physical.pcap', 'tun.pcap',
+                                             'physical.stderr', 'tun.stderr')),
+                (context.directory, ('observation.json',))):
+            for name in names:
+                (directory/name).write_bytes(b'finalized '+name.encode())
+        with patch.dict(os.environ, {'SUDO_UID': str(os.getuid())}):
+            result = context.collect()
+        self.assertEqual(len(result['files']), 7)
+        for name, row in result['files'].items():
+            raw = replay.gzip.decompress(replay.base64.b64decode(row['gzip_base64']))
+            self.assertEqual(raw, b'finalized '+name.encode())
+            self.assertEqual(hashlib.sha256(raw).hexdigest(), row['sha256'])
+
+    def test_partial_diagnostics_keep_safe_closed_files_without_granting_complete_proof(self):
+        """Missing files remain explicit, and open capture writers never authorize prefix reads."""
+        values = {**spec(), 'validation': True}
+        context = replay.Replay(values)
+        context.capture_directory, context.queue_directory = self.root/'capture', self.root/'queue'
+        context.capture_directory.mkdir()
+        context.queue_directory.mkdir()
+        (context.queue_directory/'uplink.log').write_bytes(b'final queue after failed probe\n')
+        (context.capture_directory/'physical.pcap').write_bytes(b'closed truncated PCAP diagnostic')
+        (context.capture_directory/'physical.stderr').write_bytes(b'1 packets dropped by kernel\n')
+        receipt = context.directory/'validation-stopped'
+        receipt.write_text(context.digest)
+        receipt.chmod(0o600)
+        capture_receipt = context.directory/'capture-closed'
+        capture_receipt.write_text(context.digest)
+        capture_receipt.chmod(0o600)
+        with patch.dict(os.environ, {'SUDO_UID': str(os.getuid())}):
+            partial = context.collect_diagnostic()
+            self.assertTrue(partial['diagnostic_only'])
+            self.assertEqual(set(partial['files']),
+                             {'uplink.log', 'physical.pcap', 'physical.stderr'})
+            self.assertIn('downlink.log', partial['unavailable'])
+            self.assertIn('observation.json', partial['unavailable'])
+            with self.assertRaises(FileNotFoundError):
+                context.collect()
+            capture_receipt.unlink()
+            uncertain = context.collect_diagnostic()
+            self.assertEqual(set(uncertain['files']), {'uplink.log'})
+            self.assertIn('writers are not verified closed',
+                          uncertain['unavailable']['physical.pcap'])
+            receipt.unlink()
+            with self.assertRaises(FileNotFoundError):
+                context.collect_diagnostic()

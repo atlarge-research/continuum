@@ -582,8 +582,9 @@ class AnsibleRunner:
                 check_output((output, error))
         return results
 
-    def run_scoped_playbook(self, playbook_path, inventory_path, host_aliases, known_hosts):
-        """Execute a trusted playbook with an exact inventory and guest SSH policy."""
+    def run_scoped_playbook(self, playbook_path, inventory_path, host_aliases, known_hosts,
+                            *, check=True):
+        """Execute with exact inventory/SSH scope; optionally defer output validation."""
         if (
             not host_aliases
             or not all(re.fullmatch(r"vm_[1-9][0-9]*", alias) for alias in host_aliases)
@@ -610,7 +611,8 @@ class AnsibleRunner:
         environment["ANSIBLE_SSH_ARGS"] = shlex.join(scoped_ssh_options(known_hosts))
         self._scoped_callback(environment)
         result = self._executor.process(self.config, command, env=environment)[0]
-        check_output(result)
+        if check:
+            check_output(result)
         return result
 
     def run_command(self, command, check=True, shell=False, env=None, *, timeout_seconds=None):
