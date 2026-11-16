@@ -6,6 +6,10 @@ from modules.software.kubernetes.runtime_assets import (
     KubernetesAssets, RuntimeImage, prepare_kubernetes_assets,
 )
 
+# /usr/local/bin/edgecore from the pinned installation-package image below;
+# verified compressed layer, uncompressed diff-ID and absence of later overrides.
+EDGECORE_SHA256 = '196bc1eb6f240bd45336552c69adf8d52798552044a9a3ffe61478a49c032964'
+
 # Role, upstream repository, exact keadm/chart alias, manifest digest, config digest.
 # Official release manifests/configs were retrieved and independently hashed.
 KUBEEDGE_IMAGES = (

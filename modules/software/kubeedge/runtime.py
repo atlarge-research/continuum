@@ -10,7 +10,7 @@ from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.qemu.qemu import BaseRecipe
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
 from modules.software.kubeedge.descriptor import CLUSTER_PLAYBOOK, REGISTRY_PLAYBOOK
-from modules.software.kubeedge.runtime_assets import prepare_assets
+from modules.software.kubeedge.runtime_assets import EDGECORE_SHA256, prepare_assets
 from modules.software.kubernetes.runtime import base_recipe as stock_base_recipe
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, check_cri_image, check_pause_container, ready_sandbox_ids,
@@ -133,11 +133,15 @@ def _verify_ready(assets, query, controller, names):
         expected = 'v1.27.0' if guest == controller else 'v1.31.12-kubeedge-v1.22.0'
         if node['status']['nodeInfo']['kubeletVersion'] != expected:
             raise ValueError('KubeEdge node version differs from its selected implementation')
+        if node['status']['nodeInfo']['containerRuntimeVersion'] != 'containerd://1.7.27':
+            raise ValueError('KubeEdge container runtime differs from its selected cohort')
         if guest != controller:
             if query(guest, ('systemctl', 'is-active', 'edgecore')) != ['active']:
                 raise ValueError('Assigned edgecore service is not active')
-            if query(guest, ('sudo', '-n', 'edgecore', '--version')) != ['KubeEdge v1.22.0']:
-                raise ValueError('Assigned edgecore binary version differs')
+            if query(guest, ('sudo', '-n', 'sha256sum', '/usr/local/bin/edgecore')) != [
+                EDGECORE_SHA256+'  /usr/local/bin/edgecore',
+            ]:
+                raise ValueError('Assigned edgecore binary differs from its pinned image')
             public_config = query(guest, (
                 'sudo', '-n', 'grep', '-E',
                 '^[[:space:]]*(cgroupDriver|remoteRuntimeEndpoint):',

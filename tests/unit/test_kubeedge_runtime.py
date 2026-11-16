@@ -399,6 +399,71 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
                     self.assertIn('[redacted]',result.stdout)
 
 
+class KubeEdgeReadinessTests(unittest.TestCase):
+    """The real readiness verifier must read binary identity without starting a daemon."""
+
+    def fixture(self):
+        """Provide native readbacks for the exact controller and edge cohort."""
+        names = {name: SimpleNamespace(vm_id=index, name=name, ip='192.0.2.'+str(index))
+                 for index, name in enumerate(('controller', 'edge'), 1)}
+        nodes = {'items': [{'metadata': {'name': name, 'uid': name+'-uid'}, 'status': {
+            'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
+            'conditions': [{'type': 'Ready', 'status': 'True'}],
+            'nodeInfo': {'kubeletVersion': 'v1.27.0' if name == 'controller'
+                         else 'v1.31.12-kubeedge-v1.22.0',
+                         'containerRuntimeVersion': 'containerd://1.7.27'}}}
+            for name, guest in names.items()]}
+        state = SimpleNamespace(nodes=nodes,
+            edgecore_sha='196bc1eb6f240bd45336552c69adf8d52798552044a9a3ffe61478a49c032964')
+        calls = []
+        def query(guest, arguments, **_options):
+            calls.append((guest, arguments))
+            if arguments[0] == 'kubectl':
+                payload = (state.nodes if 'nodes' in arguments else
+                           {key: {'gitVersion': 'v1.27.0'}
+                            for key in ('clientVersion', 'serverVersion')})
+                return [json.dumps(payload)]
+            if 'sha256sum' in arguments:
+                digest = (state.edgecore_sha if arguments[-1].endswith('/edgecore') else
+                          'af36b787e02f1a9dd355ecfeb25fc3eb9a1ab212df43fdc7b343ca20e435ecf4')
+                return [digest+'  '+arguments[-1]]
+            if arguments == ('systemctl', 'is-active', 'edgecore'):
+                return ['active']
+            if 'grep' in arguments:
+                return ['cgroupDriver: systemd',
+                        'remoteRuntimeEndpoint: unix:///run/containerd/containerd.sock']
+            raise AssertionError('Unexpected command; must not execute edgecore: '+repr(arguments))
+        return state, query, calls, names
+
+    def test_readiness_uses_passive_binary_identity_and_preserves_native_checks(self):
+        """Ready nodes and active edgecore are checked without invoking its executable."""
+        _state, query, calls, names = self.fixture()
+        with patch.object(kubeedge_runtime, '_verify_namespace_pods') as verify:
+            kubeedge_runtime._verify_ready(None, query, names['controller'], names)  # pylint: disable=protected-access
+        self.assertEqual(verify.call_count, 3)
+        self.assertIn((names['edge'],
+                       ('sudo', '-n', 'sha256sum', '/usr/local/bin/edgecore')), calls)
+        self.assertFalse(any(arguments[:3] == ('sudo', '-n', 'edgecore')
+                             for _guest, arguments in calls))
+
+    def test_readiness_rejects_wrong_binary_and_runtime_cohort(self):
+        """Ready status cannot excuse a changed installed binary or runtime version."""
+        for failure in ('binary', 'controller-runtime', 'edge-runtime', 'edge-version'):
+            with self.subTest(failure=failure):
+                state, query, _calls, names = self.fixture()
+                if failure == 'binary':
+                    state.edgecore_sha = '0'*64
+                else:
+                    index = 0 if failure == 'controller-runtime' else 1
+                    field = ('kubeletVersion' if failure == 'edge-version'
+                             else 'containerRuntimeVersion')
+                    state.nodes['items'][index]['status']['nodeInfo'][field] = 'changed'
+                with patch.object(kubeedge_runtime, '_verify_namespace_pods'), (
+                    self.assertRaises(ValueError)
+                ):
+                    kubeedge_runtime._verify_ready(None, query, names['controller'], names)  # pylint: disable=protected-access
+
+
 def provider_fixture():
     """Supply real-shaped API and native CRI observations for two edge guests."""
 
