@@ -21,6 +21,8 @@ import yaml
 
 from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from modules.software.kubecontrol import descriptor, runtime
 from modules.software.kubecontrol.node_artifact import NodeArtifact
 from tests.unit import test_kubecontrol_inputs, test_scoped_software
@@ -39,7 +41,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                             {"version": "KUBE_GIT_VERSION='v1.27.0-16+abc.r03corr1'\n"},
                             {role: "b" * 64 for role in CHECKER.ROLES}, {})
 
-    def test_actual_resolved_artifact_reaches_base_recipe_and_thin_prepare(self):
+    def test_actual_resolved_artifact_reaches_dispatch_base_recipe_and_thin_prepare(self):
         inputs = test_kubecontrol_inputs.KubecontrolInputTests()
         self.addCleanup(inputs.doCleanups)
         module, record, option = inputs.fixture()
@@ -69,6 +71,20 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         experiment = resolve_experiment(directory / 'experiment.yaml')
         selection, = experiment.software
         self.assertNotIsInstance(selection.config['node_artifact'], dict)
+        prepared_lock = prepare_lock(experiment)
+        admitted = load_software_runtimes(experiment, prepared_lock.plan, repo_root=ROOT)
+        owner, = admitted
+        self.assertEqual((owner.id, admitted[owner].module_type), ('columbo', 'kubecontrol'))
+        actions = software_action_groups(experiment, prepared_lock.plan)[owner]
+        pins = selection.config['image_pins']
+        for invalid in (
+            {**pins, 'foreign-role': pins['kube-proxy']},
+            {**pins, 'kube-proxy': {**pins['kube-proxy'], 'extra': True}},
+            {**pins, 'kube-proxy': 'invalid pin'},
+        ):
+            bad = replace(selection, config={**selection.config, 'image_pins': invalid})
+            with self.subTest(pins=invalid), self.assertRaisesRegex(ValueError, 'image_pins'):
+                runtime.preflight(experiment, prepared_lock.plan, bad, actions)
         recipe = runtime.base_recipe(selection, '127.0.0.1:5000')
         self.assertEqual(recipe.variables['rm_k8s_binary_override_tarball_path'], option['archive'])
         self.assertEqual(recipe.variables['rm_kubecontrol_node_archive_sha256'], option['sha256'])

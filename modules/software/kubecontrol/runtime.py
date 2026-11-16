@@ -1,5 +1,6 @@
 """Own explicit Columbo node inputs while reusing the Kubernetes lifecycle."""
 
+from collections.abc import Mapping
 import hashlib
 import json
 import re
@@ -26,7 +27,13 @@ def source_version(source):
 
 def preflight(experiment, plan, selection, actions):
     """Keep the installed kubecontrol identity and the existing scoped contracts."""
-    _resolve_options(selection.config, "kubecontrol", "options")
+    options = dict(selection.config)
+    pins = options.get("image_pins")
+    if isinstance(pins, Mapping):
+        options["image_pins"] = {
+            role: dict(pin) if isinstance(pin, Mapping) else pin for role, pin in pins.items()
+        }
+    _resolve_options(options, "kubecontrol", "options")
     kubernetes.preflight(experiment, plan, selection, actions)
 
 
