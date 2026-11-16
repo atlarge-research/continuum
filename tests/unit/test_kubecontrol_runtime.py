@@ -20,6 +20,7 @@ from unittest import mock
 import yaml
 
 from infrastructure.qemu import qemu
+from input.configuration.resolve_experiment import resolve_experiment
 from modules.software.kubecontrol import descriptor, runtime
 from modules.software.kubecontrol.node_artifact import NodeArtifact
 from tests.unit import test_kubecontrol_inputs, test_scoped_software
@@ -37,6 +38,48 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         return NodeArtifact(Path("/private/node.tar.gz"), "a" * 64,
                             {"version": "KUBE_GIT_VERSION='v1.27.0-16+abc.r03corr1'\n"},
                             {role: "b" * 64 for role in CHECKER.ROLES}, {})
+
+    def test_actual_resolved_artifact_reaches_base_recipe_and_thin_prepare(self):
+        inputs = test_kubecontrol_inputs.KubecontrolInputTests()
+        self.addCleanup(inputs.doCleanups)
+        module, record, option = inputs.fixture()
+        version = 'v1.27.0-16+abc.r03corr1'
+        record['source']['version'] = "KUBE_GIT_VERSION='" + version + "'\n"
+        inputs.save_manifest(module, record, option)
+        directory = Path(option['archive']).parent
+        options = {**inputs.options(), 'node_artifact': option}
+        documents = {
+            'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
+                            'provider': {'name': 'qemu', 'config': {
+                                'base_path': str(directory / 'runtime')}}},
+            'software': {'kind': 'ContinuumSoftware', 'schema_version': 1,
+                         'software': {'modules': [{
+                             'id': 'columbo', 'type': 'kubecontrol',
+                             'assign_to': {'match': {'tier': 'cloud'}}, 'config': options}]}},
+            'experiment': {'kind': 'ContinuumExperiment', 'schema_version': 1,
+                           'use': {'environment': './environment.yaml',
+                                   'software': './software.yaml'},
+                           'run': {'targets': ['infrastructure', 'software']},
+                           'infrastructure': {'clusters': [{'id': 'cloud', 'tier': 'cloud',
+                               'resources': {'vms': {'count': 2, 'spec': {
+                                   'cores': 2, 'memory_gb': 4, 'cpu_quota': 1.0}}}}]}},
+        }
+        for name, document in documents.items():
+            (directory / (name + '.yaml')).write_text(yaml.safe_dump(document))
+        experiment = resolve_experiment(directory / 'experiment.yaml')
+        selection, = experiment.software
+        self.assertNotIsInstance(selection.config['node_artifact'], dict)
+        recipe = runtime.base_recipe(selection, '127.0.0.1:5000')
+        self.assertEqual(recipe.variables['rm_k8s_binary_override_tarball_path'], option['archive'])
+        self.assertEqual(recipe.variables['rm_kubecontrol_node_archive_sha256'], option['sha256'])
+        self.assertEqual(recipe.variables['rm_kubecontrol_node_expected_version'], version)
+        self.assertEqual(set(json.loads(recipe.variables['rm_kubecontrol_node_members_json'])),
+                         set(module.NODE_ROLES))
+        context = SimpleNamespace(selection=selection)
+        prepared = object()
+        with mock.patch.object(runtime.kubernetes, 'prepare', return_value=prepared) as backend:
+            self.assertIs(runtime.prepare(context), prepared)
+        backend.assert_called_once_with(context, expected_binary_version=version)
 
     def test_base_recipe_verifies_before_build_and_binds_only_scalar_inputs(self):
         selection = SimpleNamespace(config={"kube_version": "v1.27.0",

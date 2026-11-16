@@ -5,7 +5,7 @@
 import copy
 import hashlib
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest import mock
 import zlib
@@ -84,6 +84,19 @@ class KubecontrolInputTests(unittest.TestCase):
                 resolve_option(dict(valid, **{key: value}))
         with self.assertRaises(ValueError):
             resolve_option({})
+
+    def test_locator_accepts_immutable_mappings_without_relaxing_its_closed_contract(self):
+        from modules.software.kubecontrol.node_artifact import resolve_option
+        valid = self.options()['node_artifact']
+        normalized = resolve_option(MappingProxyType(valid))
+        self.assertEqual(normalized, valid)
+        self.assertIs(type(normalized), dict)
+        for value in (None, [], tuple(valid.items()), 'archive',
+                      MappingProxyType({**valid, 'extra': True}),
+                      MappingProxyType({**valid, 'archive': 'relative'}),
+                      MappingProxyType({**valid, 'sha256': 'A' * 64})):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                resolve_option(value)
 
     def fixture(self):
         helper = test_columbo_artifacts.ColumboArtifactTests()

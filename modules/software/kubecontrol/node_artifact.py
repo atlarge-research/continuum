@@ -3,6 +3,7 @@
 Pins establish input identity; this module makes no runtime or qualification claim.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
@@ -24,7 +25,7 @@ def _sha(value):
 
 def resolve_option(value):
     """Validate the closed locator without reading files or resolving symlinks."""
-    _require(isinstance(value, dict)
+    _require(isinstance(value, Mapping)
              and set(value) == {"archive", "sha256", "manifest", "manifest_sha256"},
              "node_artifact requires archive, sha256, manifest and manifest_sha256")
     for key in ("archive", "manifest"):
