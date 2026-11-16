@@ -162,7 +162,7 @@ def preflight(prepared):
     if _endpoint_intent(prepared.experiment):
         # Load the optional sibling only at the dispatch boundary to avoid a module cycle.
         from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
-        paired_runtime.planned_scope(prepared.experiment, prepared.plan)
+        paired_runtime.planned_pairs(prepared.experiment, prepared.plan)
         return None
     _planned_groups(prepared.experiment, prepared.plan)
     return None
@@ -1212,8 +1212,14 @@ def finalize_result(completion):
                 from modules.benchmarks.image_classification import paired_runtime  # pylint: disable=import-outside-toplevel
                 publishers = [vm["vm_id"] for vm in settings["infrastructure"]["resources"]
                               if vm["vm_id"] not in assigned and vm["tier"] == "endpoint"]
-                expected = paired_runtime.expected_roles(publishers[0] if len(publishers) == 1
-                                                        else None)
+                if len(publishers) == 1:
+                    expected = paired_runtime.expected_roles(publishers[0])
+                else:
+                    from modules.benchmarks.image_classification import paired_group_runtime  # pylint: disable=import-outside-toplevel
+                    pairs = settings['infrastructure']['network'].get('endpoint_pairs', ())
+                    groups = paired_runtime.pair_assignments(assigned, publishers,
+                        ((pair['first_vm_id'], pair['second_vm_id']) for pair in pairs))
+                    expected = paired_group_runtime.expected_roles(groups)
     return publish_completion(
         completion, procedure_id="image_classification",
         expected_artifact_roles=expected,

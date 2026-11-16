@@ -34,7 +34,27 @@ if TYPE_CHECKING:
 # pylint: disable=protected-access,too-many-boolean-expressions
 
 
-def planned_scope(experiment, plan):
+def pair_assignments(workers, publishers, pairs):
+    """Resolve disjoint explicit edges without guessing sorted publisher assignments."""
+    workers, publishers = set(workers), set(publishers)
+    if not 1 <= len(workers) <= 10 or len(workers) != len(publishers) or workers & publishers:
+        raise ValueError("Paired classification requires one to ten disjoint endpoint pairs")
+    assignments, used = {}, set()
+    for first, second in pairs:
+        edge = {first, second}
+        if (len(edge) != 2 or edge & used or len(edge & workers) != 1
+            or len(edge & publishers) != 1):
+            raise ValueError("Expected disjoint subscriber/publisher endpoint pairs")
+        worker, = edge & workers
+        publisher, = edge & publishers
+        assignments[worker] = publisher
+        used.update(edge)
+    if used != workers | publishers:
+        raise ValueError("Explicit endpoint pairs must cover every participant")
+    return tuple(sorted(assignments.items()))
+
+
+def planned_pairs(experiment, plan):
     """Reject unsupported endpoint shapes before the normal coordinator deploys guests."""
     benchmark = experiment.benchmark
     if (benchmark is None or benchmark.descriptor.name != "image_classification"
@@ -42,15 +62,15 @@ def planned_scope(experiment, plan):
         raise ValueError("Expected the selected paired classification benchmark")
     guests = experiment.infrastructure.resources
     ids = {vm.vm_id for vm in guests}
-    if len(guests) != 2 or len(ids) != 2 or any(vm.tier != "endpoint" for vm in guests):
-        raise ValueError("Paired classification requires exactly two endpoints")
-    if len(benchmark.assigned_vm_ids) != 1 or not set(benchmark.assigned_vm_ids) < ids:
-        raise ValueError("Paired classification assigns exactly its subscriber endpoint")
-    worker, = benchmark.assigned_vm_ids
-    publisher, = ids - {worker}
+    if len(ids) != len(guests) or any(vm.tier != "endpoint" for vm in guests):
+        raise ValueError("Paired classification requires distinct endpoints")
+    workers = set(benchmark.assigned_vm_ids)
+    if not workers < ids:
+        raise ValueError("Paired classification assigns its subscriber endpoints")
+    publishers = ids - workers
     pairs = experiment.infrastructure.network.endpoint_pairs
-    if len(pairs) != 1 or {pairs[0].first_vm_id, pairs[0].second_vm_id} != ids:
-        raise ValueError("Paired classification requires one explicit exact endpoint pair")
+    groups = pair_assignments(workers, publishers,
+                              ((pair.first_vm_id, pair.second_vm_id) for pair in pairs))
     if (len(experiment.software) != 1
         or experiment.software[0].descriptor.name != "endpoint_runtime"
         or set(experiment.software[0].assigned_vm_ids) != ids):
@@ -80,9 +100,9 @@ def planned_scope(experiment, plan):
     if len(phase.images) != 2 or set(declarations) != {"publisher", "subscriber"}:
         raise ValueError("Expected exactly two paired classification image declarations")
     pins = benchmark.config.get("image_pins", {})
-    for role, target in (("subscriber", worker), ("publisher", publisher)):
+    for role, targets in (("subscriber", workers), ("publisher", publishers)):
         image = declarations[role]
-        if (image.target_vm_ids != (target,) or image.owner != owner
+        if (image.target_vm_ids != tuple(sorted(targets)) or image.owner != owner
             or image.platform != "linux/amd64" or role not in pins
             or image.source_ref != pins[role]["source_ref"]
             or image.expected_config_digest != pins[role]["config_digest"]):
@@ -91,6 +111,15 @@ def planned_scope(experiment, plan):
     resources.paired_allocations(options)
     if options["applications_per_worker"] != 1:
         raise ValueError("Paired classification requires one subscriber")
+    return owner, groups, declarations, options
+
+
+def planned_scope(experiment, plan):
+    """Keep the original single-pair API and artifact contract."""
+    owner, groups, declarations, options = planned_pairs(experiment, plan)
+    if len(groups) != 1:
+        raise ValueError("Expected a single explicit endpoint pair")
+    worker, publisher = groups[0]
     return owner, worker, publisher, declarations, options
 
 
@@ -142,6 +171,7 @@ class _Run:
     status: str = "launch_failed"
     network_mode: str = "host"
     kernel_samples: dict = field(default_factory=dict)
+    artifact_prefix: str = ""
 
     def allocation(self, container):
         """Keep the existing pair's exact role-specific resource encodings."""
@@ -214,10 +244,14 @@ class _Run:
 
     def save(self, role, data):
         """Preserve one independently named artifact without replacement."""
-        path = f"benchmark/{role}"
+        path = self.artifact_path(role)
         with (self.directory / path).open("xb") as stream:
             stream.write(data)
         self.artifacts[role] = path
+
+    def artifact_path(self, role):
+        """Use an independent directory for each explicit pair when grouped."""
+        return f"benchmark/{self.artifact_prefix + '/' if self.artifact_prefix else ''}{role}"
 
     def command(self, guest, arguments, *, timeout=30, logs=None):
         """Capture a bounded command through the coordinator's pinned SSH identity."""
@@ -232,12 +266,12 @@ class _Run:
             error = str(exc).encode()
             raise
         finally:
-            with (self.directory / "benchmark/commands.jsonl").open("ab") as stream:
+            with (self.directory / self.artifact_path("commands.jsonl")).open("ab") as stream:
                 stream.write(canonical_json({
                     "vm_id": guest.vm_id, "command": list(arguments), "exit_status": status,
                     "stderr_excerpt": error[:4096].decode(errors="replace"),
                 }) + b"\n")
-            self.artifacts["commands.jsonl"] = "benchmark/commands.jsonl"
+            self.artifacts["commands.jsonl"] = self.artifact_path("commands.jsonl")
         if logs:
             self.save(f"{logs}.stdout", output)
             self.save(f"{logs}.stderr", error)
@@ -393,8 +427,8 @@ class _Run:
             "kernel_cgroup_limits": "not_observed",
         }))
 
-    def execute(self):
-        """Run the two native components to finite successful completion."""
+    def prepare(self):
+        """Create both owned components and make the subscriber ready."""
         subscriber, publisher = self.containers
         self.runtime_versions()
         probe = ("python3", "-c",
@@ -407,14 +441,20 @@ class _Run:
         self.status = "readiness_timeout"
         self.ready()
         self.status = "execution_failed"
+
+    def execute(self):
+        """Run the two native components to finite successful completion."""
+        self.prepare()
+        _, publisher = self.containers
         self.start(publisher)
         for container in self.containers:
             self.sample_kernel(container)
         self.wait_complete()
 
-    def wait_complete(self):
+    def wait_complete(self, deadline=None):
         """Require all admitted containers to finish successfully within one finite window."""
-        deadline = time.monotonic() + self.options["duration"] + 180
+        if deadline is None:
+            deadline = time.monotonic() + self.options["duration"] + 180
         while time.monotonic() < deadline:
             self.forwards.assert_live()
             states = [self.inspect(container, policy=True)["State"]
@@ -482,10 +522,27 @@ class _Run:
                 errors.append(str(exc))
         return errors
 
+    def measurement_components(self):
+        """Bind raw Docker logs to each verified native component identity."""
+        components = []
+        for container in self.containers:
+            artifact = f"{container.prefix}.stdout"
+            images = [image for image in self.observed_images if image["role"] == container.role]
+            if container.verified and len(images) == 1 and artifact in self.artifacts:
+                components.append({"role": container.role, "vm_id": container.guest.vm_id,
+                    "container_id": container.cid, "image": images[0],
+                    "artifact": self.artifacts[artifact], "format": "docker",
+                    "raw": (self.directory / self.artifacts[artifact]).read_bytes()})
+        return components
+
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Execute the finite native Docker pair and preserve failures before owned cleanup."""
     # pylint: disable=too-many-locals
+    if len(experiment.infrastructure.resources) > 2:
+        from modules.benchmarks.image_classification import paired_group_runtime  # pylint: disable=import-outside-toplevel
+        return paired_group_runtime.run_benchmark(
+            experiment, plan, deployment, runner, staged, forwards, directory)
     del runner
     directory = Path(directory)
     run = None
@@ -527,18 +584,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         if run is not None:
             try:
                 errors = run.collect()
-                components = []
-                for container in run.containers:
-                    artifact = f"{container.prefix}.stdout"
-                    images = [image for image in run.observed_images
-                              if image["role"] == container.role]
-                    if container.verified and len(images) == 1 and artifact in run.artifacts:
-                        components.append({
-                            "role": container.role, "vm_id": container.guest.vm_id,
-                            "container_id": container.cid, "image": images[0],
-                            "artifact": run.artifacts[artifact], "format": "docker",
-                            "raw": (directory / run.artifacts[artifact]).read_bytes(),
-                        })
+                components = run.measurement_components()
                 n = options["frequency"] * options["duration"]
                 samples, metadata, optional = extract(
                     components, {"subscriber": n, f"publisher.{publisher}": n},

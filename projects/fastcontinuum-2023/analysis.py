@@ -615,6 +615,29 @@ def _run(root, selection, protocol, metrics, case):
         exact_groups = [{'worker_vm_id': vm_id,
                          'publisher_vm_ids': publisher_ids[index * per_worker:(index + 1) * per_worker]}
                         for index, vm_id in enumerate(worker_ids)]
+        lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
+        if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
+            raise ValueError('Grouped case lock SHA-256 differs')
+        experiment, plan = load_lock(lock)
+        paired = any(vm.tier == 'endpoint' and vm.vm_id in experiment.benchmark.assigned_vm_ids
+                     for vm in experiment.infrastructure.resources)
+        if paired:
+            from modules.benchmarks.image_classification import paired_runtime
+            if groups.get('backend') != 'paired_endpoint_docker':
+                raise ValueError('Paired native backend differs from the closed lock')
+            _, pairs, declarations, _ = paired_runtime.planned_pairs(experiment, plan)
+            if (sorted(worker for worker, _ in pairs) != worker_ids
+                or sorted(publisher for _, publisher in pairs) != publisher_ids):
+                raise ValueError('Paired native participants differ from the closed lock')
+            for image in (*workers, *publishers):
+                declared = declarations[image['role']]
+                if (image['manifest_digest'] != declared.source_digest
+                    or image['config_digest'] != declared.expected_config_digest):
+                    raise ValueError('Paired native image differs from the closed lock')
+            exact_groups = [{'worker_vm_id': worker, 'publisher_vm_ids': [publisher]}
+                            for worker, publisher in pairs]
+        elif groups.get('backend') is not None:
+            raise ValueError('Cloud group backend differs from the closed lock')
         if (type(groups['schema_version']) is not int or groups['schema_version'] != 1
             or json.dumps(groups['groups'], sort_keys=True) !=
                 json.dumps(exact_groups, sort_keys=True)

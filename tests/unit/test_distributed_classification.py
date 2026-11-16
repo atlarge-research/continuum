@@ -202,9 +202,12 @@ class DistributedClassificationTests(unittest.TestCase):
                 observed_images=list(completed.images), placements=list(completed.placements),
                 counts=completed.counts, metrics=completed.metrics)
             bundle = directory
+            lock = prepared_case(2, 2).serialized
+            (bundle / 'experiment_lock.json').write_bytes(lock)
+            result['lock_sha256'] = 'sha256:' + hashlib.sha256(lock).hexdigest()
             result_bundle.write_result_bundle(bundle, result=result,
-                expected_artifact_roles=completed.expected_artifact_roles,
-                artifact_paths=completed.artifacts)
+                expected_artifact_roles=(*completed.expected_artifact_roles, 'experiment.lock'),
+                artifact_paths={**completed.artifacts, 'experiment.lock': 'experiment_lock.json'})
             moved = root / 'moved'
             shutil.move(bundle, moved)
             from tests.unit.test_fastcontinuum_analysis import load_project
