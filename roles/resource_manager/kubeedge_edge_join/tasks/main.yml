@@ -73,7 +73,22 @@
     executable: /bin/bash
     creates: /etc/kubeedge/config/edgecore.yaml
   when: not rm_kubeedge_edge_join_state.stat.exists
+  register: rm_kubeedge_edge_join_result
+  failed_when: false
   no_log: true
+
+- name: Report a redacted KubeEdge join failure
+  ansible.builtin.fail:
+    msg: >-
+      KubeEdge join failed (rc={{ rm_kubeedge_edge_join_result.rc | default('missing') }}):
+      {{ (((rm_kubeedge_edge_join_result.stdout | default('')) ~ '\n' ~
+      (rm_kubeedge_edge_join_result.stderr | default(''))) | replace(
+      lookup('ansible.builtin.file', continuum_scoped_kubeedge_token_file |
+      default(rm_kubeedge_edge_join_continuum_home ~ '/join-command.txt')) | trim,
+      '[redacted]'))[-8192:] }}
+  when:
+    - not (rm_kubeedge_edge_join_result.skipped | default(false) | bool)
+    - rm_kubeedge_edge_join_result.rc is not integer or rm_kubeedge_edge_join_result.rc != 0
 
 - name: Remove temporary KubeEdge join token file
   ansible.builtin.file:

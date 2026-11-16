@@ -290,6 +290,48 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
                 self.assertFalse(guest.exists(),result.stdout)
                 self.assertFalse(flannel.exists(),result.stdout)
 
+    def test_real_join_error_reporter_redacts_before_bounding_and_keeps_failures(self):
+        """Actual Ansible output exposes useful errors without a full or truncated token."""
+        ansible = Path(sys.executable).with_name('ansible-playbook')
+        if not ansible.is_file():
+            self.skipTest('ansible-playbook beside test Python is required')
+        tasks = yaml.safe_load((ROOT/'roles/resource_manager/kubeedge_edge_join/tasks/main.yml')
+                               .read_bytes())
+        reporter = next(row for row in tasks
+                        if row['name'] == 'Report a redacted KubeEdge join failure')
+        secret = 'sensitive-token-'*60
+        token = self.root/'reporter-token'
+        token.write_text(secret+'\n')
+        token.chmod(0o600)
+        (self.root/'reporter.cfg').write_text('[defaults]\nstdout_callback=default\n')
+        examples = (
+            ({'rc':1,'stdout':secret+' join failure '+'x'*8000,
+              'stderr':'actionable image error '+secret},False),
+            ({'stdout':'missing status','stderr':''},False),
+            ({'rc':0,'stdout':secret},True),
+            ({'skipped':True},True),
+        )
+        for number,(result_value,succeeds) in enumerate(examples):
+            with self.subTest(number=number):
+                play = [{'name':'Exercise the real secret-safe reporter','hosts':'all',
+                    'gather_facts':False,'vars':{
+                        'continuum_scoped_kubeedge_token_file':str(token),
+                        'rm_kubeedge_edge_join_continuum_home':str(self.root),
+                        'rm_kubeedge_edge_join_result':result_value,
+                    },'tasks':[reporter]}]
+                path = self.root/('reporter-'+str(number)+'.yml')
+                path.write_text(yaml.safe_dump(play))
+                result = subprocess.run([str(ansible),'-i','localhost,','-c','local',str(path)],
+                    capture_output=True,text=True,timeout=30,
+                    env={**os.environ,'ANSIBLE_CONFIG':str(self.root/'reporter.cfg'),
+                         'ANSIBLE_HOME':str(self.root/'reporter-home'),
+                         'ANSIBLE_LOCAL_TEMP':str(self.root/'reporter-tmp')},check=False)
+                self.assertEqual(result.returncode == 0,succeeds,result.stdout+result.stderr)
+                self.assertNotIn('sensitive-token-',result.stdout+result.stderr)
+                if number == 0:
+                    self.assertIn('actionable image error',result.stdout)
+                    self.assertIn('[redacted]',result.stdout)
+
 
 def provider_fixture():
     """Supply real-shaped API and native CRI observations for two edge guests."""
