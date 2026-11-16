@@ -400,16 +400,51 @@ def _producer_inputs(root, reference, expected, observed, role, *, program_path=
             if role == "publisher" and manifest_sha is not None else None}
 
 
+def _combined_producer_inputs(root, reference, expected, observed):
+    """Require the versioned photo/model union and both packaged notice families."""
+    if 'input_set' not in expected:
+        raise ValueError('Combined producers require versioned licensed inputs')
+    assets = Path(__file__).resolve().parents[2] / 'application/image_classification/src/assets'
+    policy = read_json((assets / 'inputs.json').read_bytes())
+    notice_files = policy['model_labels']['notice_binding']['files']
+    required = {'src/combined.py', 'src/model.tflite', 'src/labels.txt',
+                'src/flower60.NOTICE.txt',
+                *('src/notices/' + notice['path'] for notice in notice_files)}
+    if not required <= set(expected['files']):
+        raise ValueError('Combined program, model or notice inventory is incomplete')
+    photos = _producer_inputs(root, reference, expected, observed, 'publisher',
+                              program_path='src/combined.py')
+    model = _producer_inputs(root, reference, expected, observed, 'subscriber',
+                             program_path='src/combined.py')
+    notices = {'src/flower60.NOTICE.txt': photos['notice']}
+    for notice in notice_files:
+        name = 'src/notices/' + notice['path']
+        raw = (assets / notice['path']).read_bytes()
+        pin = {'sha256': notice['sha256'], 'size': notice['bytes']}
+        if ({'sha256': digest(raw), 'size': len(raw)} != pin
+            or _input_file(expected['files'], name) != pin):
+            raise ValueError('Combined model/label notice fingerprint differs')
+        notices[name] = pin
+    return {'input_set': photos['input_set'],
+            'asset_manifest_sha256': photos['asset_manifest_sha256'],
+            'data': {**photos['data'], **model['data']},
+            'program': photos['program'], 'notices': notices}
+
+
 def producer_binding(root, references, observed_images):
     """Bind fixed workload recipes; backend queue/pause images retain separate qualification."""
     # Receipt admission is one conjunctive identity check, not fallback alternatives.
     # pylint: disable=too-many-boolean-expressions
     roles = {image['role'] for image in observed_images}
     http = 'function' in roles
-    allowed = {'function', 'publisher', 'queue-proxy', 'pause'} if http else {
-        'publisher', 'subscriber'}
+    combined = roles == {'combined'}
+    allowed = ({'combined'} if combined else
+               {'function', 'publisher', 'queue-proxy', 'pause'} if http else
+               {'publisher', 'subscriber'})
     if not roles <= allowed:
         raise ValueError('Unknown or mixed classification producer families')
+    if combined and len(observed_images) != 1:
+        raise ValueError('Combined producer requires exactly one native image')
     workload_roles = {'function', 'publisher'} if http else allowed
     images = [image for image in observed_images if image['role'] in workload_roles]
     if (set(references) != {image['role'] for image in images}
@@ -434,7 +469,9 @@ def producer_binding(root, references, observed_images):
             or expected["producer_git"]["revision"] != reference["producer_revision"]
             or expected["files"] != reference["files"]):
             raise ValueError("Producer source/model/data receipt differs")
-        if http:
+        if combined:
+            inputs[role] = _combined_producer_inputs(root, reference, expected, observed)
+        elif http:
             prefix = 'src/application/image_classification/src/'
             program = prefix + ('knative_function.py' if role == 'function'
                                  else 'knative_publisher.py')

@@ -263,6 +263,29 @@ def http_producer_fixture(root, analysis):
     return run, images
 
 
+def combined_producer_fixture(root, analysis):
+    """Use only licensed-input fingerprints; no JPEGs or model bytes enter tests."""
+    _selection, chosen = selection_fixture(root, analysis, flower=True)
+    run = chosen['runs'][0]
+    subscriber = json.loads((root / run['producers']['subscriber']['expected']['path']).read_bytes())
+    policy = json.loads((root / 'asset-manifest.json').read_bytes())
+    def combine(expected):
+        expected['role'] = 'combined'
+        files = expected['files']
+        program = files.pop('src/publisher.py')
+        files.update(subscriber['files'])
+        del files['src/subscriber.py']
+        files['src/combined.py'] = program
+        for notice in policy['model_labels']['notice_binding']['files']:
+            files['src/notices/' + notice['path']] = {
+                'sha256': notice['sha256'], 'size': notice['bytes'], 'mode': '0644'}
+    repin_producer(root, run, 'publisher', combine,
+                  lambda observed: observed.update(role='combined'))
+    run['producers'] = {'combined': run['producers']['publisher']}
+    image = dict(chosen['protocol']['observed_images'][0], role='combined')
+    return run, [image]
+
+
 def prefix_run(run, prefix):
     """Keep independent synthetic runs in distinct contained subdirectories."""
     result = copy.deepcopy(run)
@@ -291,6 +314,64 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
 
     def setUp(self):
         self.analysis = load_project("fastcontinuum-2023")
+
+    def test_combined_producer_binds_both_asset_families_and_all_notices(self):
+        """One combined producer must carry sixty photos, two model inputs and seven notices."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run, images = combined_producer_fixture(root, self.analysis)
+            result = self.analysis.producer_binding(root, run['producers'], images)
+            combined = result['producers']['combined']
+            self.assertEqual(len(combined['data']), 62)
+            self.assertEqual(len(combined['notices']), 7)
+            self.assertEqual(combined['program']['sha256'], 'e' * 64)
+            self.assertEqual(result['input_set'],
+                             'tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1')
+
+    def test_combined_coherent_receipt_substitutions_are_rejected(self):
+        """Rehashing receipts cannot bypass pinned photos, model, notices or selected source."""
+        assets = ROOT / 'application/image_classification/src/assets'
+        policy = json.loads((assets / 'inputs.json').read_bytes())
+        photo = policy['photos']['images'][0]['context_path']
+        changes = [
+            lambda value: value.pop('input_set'),
+            lambda value: value['files'].pop('src/combined.py'),
+            lambda value: value['files']['src/combined.py'].update(sha256='g' * 64),
+            lambda value: value['files'].pop('src/model.tflite'),
+            lambda value: value['files']['src/model.tflite'].update(sha256='a' * 64),
+            lambda value: value['files']['src/labels.txt'].update(sha256='a' * 64),
+            lambda value: value['files'].pop(photo),
+            lambda value: value['files'][photo].update(sha256='a' * 64),
+            lambda value: value['files'].pop('src/flower60.NOTICE.txt'),
+            lambda value: value['producer_git'].update(revision='0' * 40),
+        ]
+        for notice in policy['model_labels']['notice_binding']['files']:
+            path = 'src/notices/' + notice['path']
+            changes.extend((lambda value, name=path: value['files'].pop(name),
+                            lambda value, name=path: value['files'][name].update(sha256='a' * 64)))
+        with tempfile.TemporaryDirectory() as temporary:
+            for index, change in enumerate(changes):
+                with self.subTest(index=index):
+                    root = Path(temporary) / str(index)
+                    root.mkdir()
+                    run, images = combined_producer_fixture(root, self.analysis)
+                    repin_producer(root, run, 'combined', change)
+                    with self.assertRaises(ValueError):
+                        self.analysis.producer_binding(root, run['producers'], images)
+
+    def test_combined_rejects_mixed_duplicate_and_wrong_observed_images(self):
+        """The separate local producer family contains exactly one matching native image."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run, images = combined_producer_fixture(root, self.analysis)
+            for extra in ('publisher', 'subscriber', 'function', 'queue-proxy', 'combined'):
+                with self.subTest(extra=extra), self.assertRaises(ValueError):
+                    self.analysis.producer_binding(root, run['producers'],
+                                                   [*images, dict(images[0], role=extra)])
+            repin_producer(root, run, 'combined', lambda _value: None,
+                           lambda value: value['image'].update(config_digest='sha256:' + 'a' * 64))
+            with self.assertRaises(ValueError):
+                self.analysis.producer_binding(root, run['producers'], images)
 
     def test_http_producers_bind_fixed_recipes_and_exclude_backend_images(self):
         with tempfile.TemporaryDirectory() as temporary:
