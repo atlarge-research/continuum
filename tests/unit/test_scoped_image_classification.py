@@ -293,12 +293,13 @@ class WorkloadEvidenceTests(unittest.TestCase):
 class MeasurementArtifactTests(unittest.TestCase):
     """Use real measurement/summary extraction inside the normal procedure boundary."""
 
-    def run_fixture(self, *, queue=False, missing_processing=False, fail=False):
+    def run_fixture(self, *, queue=False, missing_processing=False, fail=False,
+                    worker_name="cloud2"):
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root, ignore_errors=True)
         directory = root / TOKEN
         directory.mkdir(mode=0o700)
-        worker = SimpleNamespace(vm_id=2, name="cloud2", ip="192.0.2.2")
+        worker = SimpleNamespace(vm_id=2, name=worker_name, ip="192.0.2.2")
         endpoint = SimpleNamespace(vm_id=3, name="endpoint3", ip="192.0.2.3")
         image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
             manifest_digest=LEAF, config_digest=CONFIG,

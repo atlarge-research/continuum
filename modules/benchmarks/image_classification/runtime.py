@@ -31,6 +31,7 @@ from modules.benchmarks.execution import (
     docker_image_matches, owned_docker_container_matches,
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
+from modules.software.kubeedge.runtime import preflight as kubeedge_preflight
 from modules.benchmarks.image_classification import resources as resource_policy
 from modules.benchmarks.image_classification.measurements import extract as extract_measurements
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -75,9 +76,18 @@ def _planned_groups(experiment, plan):
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
     controllers = {vm.vm_id for vm in resources.values()
                    if vm.tier == "cloud" and vm.tags.get("role") == "controller"}
+    edges = {vm.vm_id for vm in resources.values() if vm.tier == "edge"}
     workers = {vm.vm_id for vm in resources.values()
-               if vm.tier == "cloud" and vm.tags.get("role") == "worker"}
+               if vm.tier == ("edge" if edges else "cloud")
+               and vm.tags.get("role") == "worker"}
     endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
+    if edges and (len(edges) != 1 or len(endpoints) != 1):
+        raise ValueError('First classification slice for KubeEdge requires one edge and endpoint')
+    if edges and (experiment.provider.config.get('guest_release') != '22.04'
+                  or plan.targets != ('infrastructure', 'software', 'benchmark')
+                  or experiment.run.required_prior_phase is not None):
+        raise ValueError('First classification slice for KubeEdge requires one fresh Jammy edge '
+                         'and one endpoint')
     if len(workers) == 1 and not 1 <= len(endpoints) <= 8:
         raise ValueError("First classification slice requires one controller, one worker "
                          "and one through eight endpoints")
@@ -89,14 +99,19 @@ def _planned_groups(experiment, plan):
                          'workers and equal groups of one through eight endpoints (at most forty)')
     assignments = {module.descriptor.name: set(module.assigned_vm_ids)
                    for module in experiment.software}
+    orchestrator_type = "kubeedge" if edges else "kubernetes"
     if (len(experiment.software) != 2
-        or assignments != {"kubernetes": controllers | workers, "endpoint_runtime": endpoints}):
+        or assignments != {orchestrator_type: controllers | workers,
+                           "endpoint_runtime": endpoints}):
         raise ValueError("First classification slice requires exact stock software assignments")
     software, = (phase for phase in plan.phases if phase.phase == "software")
-    if len(software.images) != 9:
+    if len(software.images) != (13 if edges else 9):
         raise ValueError("First classification slice requires exact stock and Flannel image pins")
     kubernetes, = (module for module in experiment.software
-                   if module.descriptor.name == "kubernetes")
+                   if module.descriptor.name == orchestrator_type)
+    if edges:
+        kubeedge_preflight(experiment, plan, kubernetes, tuple(
+            action for action in software.actions if action.owner.id == kubernetes.id))
     controller_id, = (vm_id for vm_id in kubernetes.assigned_vm_ids
                       if resources[vm_id].tags.get("role") == "controller")
     owner = f"benchmark.stage:{benchmark.id}"

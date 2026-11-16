@@ -76,13 +76,14 @@ def _plan_images(selection, owner, resources, actions):
         or not endpoints
         or {vm.vm_id for vm in selected} != assigned
         or any(
-            not paired and (vm.tier != "cloud"
-                            or vm.tags.get("role") not in ("controller", "worker"))
+            not paired and not (
+                vm.tier == "cloud" and vm.tags.get("role") in ("controller", "worker")
+                or vm.tier == "edge" and vm.tags.get("role") == "worker")
             for vm in selected
         )
     ):
         raise ValueError(
-            f"{owner}: pinned images require assigned cloud workers, optional controllers, "
+            f"{owner}: pinned images require assigned cloud or edge workers, optional controllers, "
             "and endpoint participants"
         )
     return tuple(
