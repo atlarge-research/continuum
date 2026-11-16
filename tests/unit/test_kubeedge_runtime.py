@@ -414,7 +414,10 @@ class KubeEdgeReadinessTests(unittest.TestCase):
                          'containerRuntimeVersion': 'containerd://1.7.27'}}}
             for name, guest in names.items()]}
         state = SimpleNamespace(nodes=nodes,
-            edgecore_sha='196bc1eb6f240bd45336552c69adf8d52798552044a9a3ffe61478a49c032964')
+            edgecore_sha='196bc1eb6f240bd45336552c69adf8d52798552044a9a3ffe61478a49c032964',
+            public_config=['cgroupDriver: systemd',
+                           'containerRuntimeEndpoint: unix:///run/containerd/containerd.sock',
+                           'imageServiceEndpoint: unix:///run/containerd/containerd.sock'])
         calls = []
         def query(guest, arguments, **_options):
             calls.append((guest, arguments))
@@ -430,8 +433,10 @@ class KubeEdgeReadinessTests(unittest.TestCase):
             if arguments == ('systemctl', 'is-active', 'edgecore'):
                 return ['active']
             if 'grep' in arguments:
-                return ['cgroupDriver: systemd',
-                        'remoteRuntimeEndpoint: unix:///run/containerd/containerd.sock']
+                self.assertEqual(arguments, ('sudo', '-n', 'grep', '-E',
+                    '^[[:space:]]*(cgroupDriver|containerRuntimeEndpoint|imageServiceEndpoint):',
+                    '/etc/kubeedge/config/edgecore.yaml'))
+                return state.public_config
             raise AssertionError('Unexpected command; must not execute edgecore: '+repr(arguments))
         return state, query, calls, names
 
@@ -448,11 +453,19 @@ class KubeEdgeReadinessTests(unittest.TestCase):
 
     def test_readiness_rejects_wrong_binary_and_runtime_cohort(self):
         """Ready status cannot excuse a changed installed binary or runtime version."""
-        for failure in ('binary', 'controller-runtime', 'edge-runtime', 'edge-version'):
+        for failure in ('binary', 'controller-runtime', 'edge-runtime', 'edge-version',
+                        'config-missing', 'config-wrong', 'config-duplicate'):
             with self.subTest(failure=failure):
                 state, query, _calls, names = self.fixture()
                 if failure == 'binary':
                     state.edgecore_sha = '0'*64
+                elif failure.startswith('config-'):
+                    if failure == 'config-missing':
+                        state.public_config.pop()
+                    elif failure == 'config-wrong':
+                        state.public_config[1] = 'containerRuntimeEndpoint: unix:///wrong.sock'
+                    else:
+                        state.public_config.append(state.public_config[1])
                 else:
                     index = 0 if failure == 'controller-runtime' else 1
                     field = ('kubeletVersion' if failure == 'edge-version'

@@ -144,12 +144,13 @@ def _verify_ready(assets, query, controller, names):
                 raise ValueError('Assigned edgecore binary differs from its pinned image')
             public_config = query(guest, (
                 'sudo', '-n', 'grep', '-E',
-                '^[[:space:]]*(cgroupDriver|remoteRuntimeEndpoint):',
+                '^[[:space:]]*(cgroupDriver|containerRuntimeEndpoint|imageServiceEndpoint):',
                 '/etc/kubeedge/config/edgecore.yaml',
             ))
             if sorted(line.strip() for line in public_config) != [
                 'cgroupDriver: systemd',
-                'remoteRuntimeEndpoint: unix:///run/containerd/containerd.sock',
+                'containerRuntimeEndpoint: unix:///run/containerd/containerd.sock',
+                'imageServiceEndpoint: unix:///run/containerd/containerd.sock',
             ]:
                 raise ValueError('Assigned edgecore public runtime configuration differs')
     version = json.loads('\n'.join(query(controller, (
