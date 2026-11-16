@@ -785,6 +785,53 @@ class QemuRuntimeTests(unittest.TestCase):
 
     """Check pure planning and the boundary around host effects."""
 
+    def test_single_guest_emulation_publishes_empty_network_evidence(self):
+        """A configured network with no peers still has an explicit complete receipt."""
+        for enabled in (False, True):
+            with self.subTest(emulation=enabled), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                (base / '.continuum').mkdir(mode=0o700)
+                experiment = _experiment(base)
+                experiment = replace(experiment, infrastructure=replace(
+                    experiment.infrastructure,
+                    resources=experiment.infrastructure.resources[:1],
+                    network=Network(enabled, '4g', freeze({})),
+                ))
+                launch = runtime.plan(
+                    experiment, (HostCapacity('local', (3, 11)),),
+                    repo_root=Path(__file__).resolve().parents[2], username='operator',
+                )
+                self.assertEqual(launch.links, ())
+                domains = _bound_fixture(launch)
+                with (
+                    patch.object(runtime, 'inspect', return_value=frozenset()),
+                    patch.object(runtime, 'account_guard'),
+                    patch.object(runtime, '_create_workspace'),
+                    patch.object(runtime.qemu, 'start'),
+                    patch.object(runtime.qemu, 'bind_new_domains', return_value=(domains, ())),
+                    patch.object(runtime, '_verify_guest_ssh'),
+                    patch.object(runtime.qemu, 'destroy_bound_domains'),
+                    patch.object(runtime.qemu, 'scrub_unattached_seeds'),
+                    patch.object(launch.owner, 'process') as command,
+                ):
+                    with runtime.deploy(launch, base_installer=Mock(),
+                                        **_deployment_options(launch)) as live:
+                        path = base / '.continuum/network_validation.json'
+                        if enabled:
+                            self.assertEqual(live.network_validation_path, path)
+                            report = json.loads(path.read_bytes())
+                            self.assertEqual(report['status'], 'complete')
+                            self.assertEqual(len(report['allocations']), 1)
+                            self.assertEqual(report['bindings'][0]['uuid'], domains[0].uuid)
+                            for key in ('links', 'commands', 'probes', 'measurements'):
+                                self.assertEqual(report[key], [])
+                            self.assertEqual(report['effective_tc_comparison'],
+                                             'not_applicable_no_shaped_links')
+                        else:
+                            self.assertIsNone(live.network_validation_path)
+                            self.assertFalse(path.exists())
+                    command.assert_not_called()
+
     def test_network_execution_is_guarded_before_phase_and_failure_rolls_back(self):
         """Network setup receives verified bindings and cannot fail into software execution."""
         for fails in (False, True):

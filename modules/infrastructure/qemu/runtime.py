@@ -302,6 +302,7 @@ def _plan_guests(experiment, capacities, repo_root, username):
             "middleIP": options["ip"]["middle"],
             "middleIP_base": options["ip"]["middle_base"],
             "wireless_network_preset": experiment.infrastructure.network.wireless_preset,
+            "network_emulation": experiment.infrastructure.network.emulation,
         },
     }
     if "guest_release" in options:
@@ -868,7 +869,8 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
             observed, problems = _bind_owners(launch, baselines)
             if problems or set(observed) != set(bound):
                 raise RuntimeError("QEMU domain bindings changed during pinned SSH verification")
-            if config["qemu_netperf"] or any(link.profile is not None for link in launch.links):
+            if (config["qemu_netperf"] or config["infrastructure"].get("network_emulation", False)
+                or any(link.profile is not None for link in launch.links)):
                 evidence = apply_directed_links(launch, deployment)
                 deployment = replace(deployment, network_validation_path=evidence)
             check_guards()
