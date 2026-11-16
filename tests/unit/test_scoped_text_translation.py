@@ -76,8 +76,38 @@ class ScopedTextTranslationTests(unittest.TestCase):
             'application/text_translation/src/publisher/src/crime_and_punishment.txt')
         raw = corpus.read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), FIXTURE['corpus_sha256'])
-        self.assertEqual(raw.decode('utf-8').splitlines()[0].strip(),
-                         FIXTURE['entries'][0]['input'])
+        self.assertEqual([line.strip() for line in raw.decode('utf-8').splitlines()],
+                         [row['input'] for row in FIXTURE['entries']])
+        self.assertEqual(len(FIXTURE['entries']), 53)
+
+    def test_full_corpus_yaml_preserves_published_pacing_and_refuses_overflow(self):
+        """The selected 530-second case covers all 53 corpus entries once."""
+        with tempfile.TemporaryDirectory() as temporary:
+            docs = documents()
+            docs[0]['benchmark']['config'].update(frequency=1, duration=530)
+            prepared = resolve(Path(temporary), docs)
+            runtime.preflight(prepared)
+            self.assertEqual(runtime.expected_count(prepared.experiment.benchmark.config), 53)
+
+    def test_reference_provenance_binds_recipe_runtime_and_packaged_model_lock(self):
+        """Keep the offline reference bound to executable source and locked model assets."""
+        root = Path(__file__).resolve().parents[2]
+        reference = FIXTURE['reference']
+        recipe_root = root/'modules/benchmarks/text_translation'
+        for name, digest in reference['recipes_sha256'].items():
+            with self.subTest(recipe=name):
+                self.assertEqual(hashlib.sha256((recipe_root/name).read_bytes()).hexdigest(),
+                                 digest)
+        subscriber = root/'application/text_translation/src/subscriber'
+        self.assertEqual(hashlib.sha256((subscriber/'src/translation_runtime.py').read_bytes())
+                         .hexdigest(), reference['runtime_sha256'])
+        lock_path = subscriber/'model.lock.json'
+        lock = json.loads(lock_path.read_bytes())
+        self.assertEqual(lock['model']['repository'], FIXTURE['model'])
+        self.assertEqual(lock['model']['revision'], FIXTURE['model_revision'])
+        expected = {row['filename']: row['sha256'] for row in lock['artifacts']}
+        expected['model.lock.json'] = hashlib.sha256(lock_path.read_bytes()).hexdigest()
+        self.assertEqual(reference['reference_observations']['model_files'], expected)
 
     def test_portable_image_pins_keep_index_leaf_and_config_distinct(self):
         """Only the existing trusted mapping admits an index paired with another digest."""
@@ -165,7 +195,7 @@ class ScopedTextTranslationTests(unittest.TestCase):
                     next(c for c in experiment['infrastructure']['clusters']
                          if c['tier'] == 'endpoint')['resources']['vms']['count'] = 2
                 else:
-                    experiment['benchmark']['config']['duration'] = 2
+                    experiment['benchmark']['config']['duration'] = 54
                 with self.assertRaises(ValueError):
                     runtime.preflight(resolve(Path(temporary), docs))
 
@@ -341,3 +371,31 @@ class ScopedTextTranslationTests(unittest.TestCase):
                              for line in publisher]):
             with self.subTest(publisher=replacement), self.assertRaises(ValueError):
                 runtime.text_metrics(worker, {3: replacement}, 1)
+
+    def test_full_corpus_metrics_require_every_ordered_input_output_and_reply(self):
+        """Reject reordered or omitted native outputs even when counts still agree."""
+        self.assertEqual(len(FIXTURE['entries']), 53)
+        worker, publisher = [], []
+        for row in FIXTURE['entries']:
+            worker.extend(['[ForkPoolWorker-1] Latency (ns): 1000',
+                           '[ForkPoolWorker-1] Translated text: '+row['output'],
+                           '[ForkPoolWorker-1] Processing (ns): 2000'])
+            reply = row['output'].encode('utf-8')+b'00001700000000000000'
+            publisher.extend(['Sending text: '+row['input'], 'Sending data (bytes): 100',
+                              'Preparation and preprocessing (ns): 1000', repr(reply),
+                              'Latency (ns): 3000'])
+        worker.append('Finished, processed texts: 53')
+        publisher.extend(['Finished, sent 53 texts', 'All 53 texts have been received back'])
+        counts, _, outputs = runtime.text_metrics(worker, {3: publisher}, 53)
+        self.assertEqual(counts['publisher.3.received'], 53)
+        self.assertEqual(outputs['observed_outputs'],
+                         [row['output'] for row in FIXTURE['entries']])
+        reordered = list(worker)
+        reordered[1], reordered[4] = reordered[4], reordered[1]
+        for changed in (reordered, worker[:1]+worker[2:], worker+[worker[1]]):
+            with self.subTest(worker=changed), self.assertRaises(ValueError):
+                runtime.text_metrics(changed, {3: publisher}, 53)
+        for changed in (publisher[:3]+publisher[4:], publisher+[publisher[3]],
+                        ['Sending text: wrong']+publisher[1:]):
+            with self.subTest(publisher=changed), self.assertRaises(ValueError):
+                runtime.text_metrics(worker, {3: changed}, 53)
