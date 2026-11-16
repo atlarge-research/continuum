@@ -181,6 +181,14 @@
     --set cloudCore.tolerations[1].key=node-role.kubernetes.io/master
     --set cloudCore.tolerations[1].operator=Exists
     --set cloudCore.tolerations[1].effect=NoSchedule
+    {% if continuum_scoped_kubeedge | default(false) | bool %}
+    --set iptablesManager.tolerations[0].key=node-role.kubernetes.io/control-plane
+    --set iptablesManager.tolerations[0].operator=Exists
+    --set iptablesManager.tolerations[0].effect=NoSchedule
+    --set iptablesManager.tolerations[1].key=node-role.kubernetes.io/master
+    --set iptablesManager.tolerations[1].operator=Exists
+    --set iptablesManager.tolerations[1].effect=NoSchedule
+    {% endif %}
   changed_when: false
 
 - name: Wait for cloudcore deployment rollout

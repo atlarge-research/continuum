@@ -213,6 +213,36 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         self.assertIn('--image-repository=127.0.0.1:5000',arguments)
         self.assertIn('--remote-runtime-endpoint=unix:///run/containerd/containerd.sock',arguments)
 
+    def test_rendered_cloud_init_keeps_both_platform_components_schedulable(self):
+        """Only the canonical branch adds controller tolerations for the iptables DaemonSet."""
+        task_file = ROOT/'roles/resource_manager/kubeedge_cloudcore/tasks/main.yml'
+        tasks = yaml.safe_load(task_file.read_bytes())
+        command = next(row['ansible.builtin.command'] for row in tasks
+                       if row['name'] == 'Initialize KubeEdge CloudCore')
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters['bool'] = bool
+        for scoped in (False,True):
+            with self.subTest(scoped=scoped):
+                variables = {'continuum_scoped_kubeedge':scoped,
+                    'continuum_registry_ip':'127.0.0.1:5000',
+                    'rm_kubeedge_cloudcore_username':'controller',
+                    'rm_kubeedge_cloudcore_cloud_ip':'192.0.2.1',
+                    'rm_kubeedge_cloudcore_kubeedge_version':'1.22.0',
+                    'rm_kubeedge_cloudcore_enable_incluster_config':True}
+                arguments = shlex.split(environment.from_string(command).render(variables))
+                settings = dict(arguments[index+1].split('=',1)
+                                for index,value in enumerate(arguments) if value == '--set')
+                for component in ('cloudCore','iptablesManager'):
+                    if component == 'iptablesManager' and not scoped:
+                        self.assertFalse(any(key.startswith(component+'.tolerations')
+                                             for key in settings))
+                        continue
+                    for index,taint in enumerate(('control-plane','master')):
+                        prefix = component+'.tolerations['+str(index)+'].'
+                        self.assertEqual(settings[prefix+'key'],'node-role.kubernetes.io/'+taint)
+                        self.assertEqual(settings[prefix+'operator'],'Exists')
+                        self.assertEqual(settings[prefix+'effect'],'NoSchedule')
+
     def test_actual_cluster_playbook_cleans_tokens_after_each_role_failure(self):
         """Execute the real block/always flow with inert roles and local temporary files."""
         ansible = Path(sys.executable).with_name('ansible-playbook')
