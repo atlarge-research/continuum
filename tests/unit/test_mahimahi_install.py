@@ -1,5 +1,8 @@
 """Run the role's actual control-host tasks against local Git cache fixtures."""
 
+import base64
+from copy import deepcopy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -47,9 +50,13 @@ class MahimahiSourceCacheTests(unittest.TestCase):
                         ansible_python_interpreter=sys.executable)
         tasks = [task for task in yaml.safe_load((ROLE/'tasks/main.yml').read_bytes())
                  if task.get('delegate_to') == 'localhost']
+        return self.run_tasks(tasks, defaults)
+
+    def run_tasks(self, tasks, variables):
+        """Run actual maintained tasks with temporary files and local module transports."""
         playbook = self.root/'playbook.json'
         playbook.write_text(json.dumps([{
-            'hosts': 'localhost', 'gather_facts': False, 'vars': defaults, 'tasks': tasks,
+            'hosts': 'localhost', 'gather_facts': False, 'vars': variables, 'tasks': tasks,
         }]))
         environment = {**os.environ, 'ANSIBLE_HOME': str(self.root/'ansible'),
                        'ANSIBLE_LOCAL_TEMP': str(self.root/'ansible/tmp'),
@@ -79,3 +86,136 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         dirty = self.run_control_tasks(self.first)
         self.assertNotEqual(dirty.returncode, 0, dirty.stdout+dirty.stderr)
         self.assertFalse((cache/'source/untracked-input').exists())
+
+    @staticmethod
+    def selected_tasks(names):
+        """Preserve real block conditions when exercising a bounded external-command seam."""
+        selected = []
+        def visit(tasks, inherited=()):
+            for task in tasks:
+                own = task.get('when', [])
+                conditions = (*inherited, *((own,) if isinstance(own, str) else own))
+                if 'block' in task:
+                    visit(task['block'], conditions)
+                elif task['name'] in names:
+                    selected.append({**task, 'when': list(conditions)})
+        visit(yaml.safe_load((ROLE/'tasks/main.yml').read_bytes()))
+        return selected
+
+    def test_native_cache_identity_controls_real_scoped_build_and_install_commands(self):
+        """Stale binaries/recipes must rebuild; an exact protected cache must skip installation."""
+        tasks = self.selected_tasks({
+            'Define requested Mahimahi build identity', 'Decide whether Mahimahi build is current',
+            'Run Mahimahi autogen step', 'Run Mahimahi configure step',
+            'Build Mahimahi', 'Install Mahimahi',
+        })
+        recipe = {
+            'source_revision': '1'*40,
+            'patch_sha256': 'ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5',
+            'role_sha256': hashlib.sha256((ROLE/'tasks/main.yml').read_bytes()).hexdigest(),
+            'compiler_environment': {'CC': '/usr/bin/gcc-7', 'CXX': '/usr/bin/g++-7'},
+        }
+        identity = {'recipe': recipe, 'binary_sha256': 'a'*64}
+        for case in ('hit', 'changed-binary', 'changed-recipe', 'missing-marker',
+                     'malformed-marker', 'writable-marker', 'symlink-binary',
+                     'missing-binary', 'symlink-marker'):
+            with self.subTest(case=case):
+                build = self.root/case
+                build.mkdir()
+                for name, body in (
+                    ('autogen.sh', '#!/bin/sh\nprintf generated > generated\n'),
+                    ('configure', '#!/bin/sh\nprintf "%s\\n" "CC=$CC" "CXX=$CXX" > configured\n'),
+                ):
+                    (build/name).write_text(body)
+                    (build/name).chmod(0o700)
+                (build/'Makefile').write_text(
+                    '.PHONY: all install\nall:\n\tprintf "%s\\n" "$(MAKEFLAGS)" > built\n'
+                    'install:\n\tprintf installed > installed\n')
+                stamp = deepcopy(identity)
+                if case == 'changed-recipe':
+                    stamp['recipe']['source_revision'] = '0'*40
+                content = json.dumps(stamp, sort_keys=True).encode()
+                if case == 'malformed-marker':
+                    content = b'not a build identity'
+                variables = yaml.safe_load((ROLE/'defaults/main.yml').read_bytes())
+                variables.update(
+                    role_path=str(ROLE), mahimahi_repo_version='1'*40,
+                    mahimahi_build_dir=str(build),
+                    mahimahi_installed={'stat': {
+                        'exists': True, 'isreg': case != 'symlink-binary',
+                        'islnk': case == 'symlink-binary', 'uid': 0, 'mode': '4755',
+                        'checksum': ('b' if case == 'changed-binary' else 'a')*64}},
+                    mahimahi_marker={'stat': {'exists': case != 'missing-marker',
+                                             'isreg': case != 'symlink-marker',
+                                             'islnk': case == 'symlink-marker', 'uid': 0,
+                                             'mode': ('0666' if case == 'writable-marker'
+                                                      else '0644')}},
+                    mahimahi_marker_content={'content': base64.b64encode(content).decode()},
+                    mahimahi_build_directory={'stat': {'exists': True, 'isdir': True,
+                                                       'islnk': False, 'uid': 0, 'mode': '0755'}},
+                )
+                if case == 'missing-binary':
+                    variables['mahimahi_installed'] = {'stat': {'exists': False}}
+                result = self.run_tasks(tasks, variables)
+                self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+                if case == 'hit':
+                    self.assertFalse((build/'installed').exists())
+                else:
+                    self.assertTrue((build/'configured').is_file(), result.stdout+result.stderr)
+                    self.assertEqual((build/'configured').read_text(),
+                                     'CC=/usr/bin/gcc-7\nCXX=/usr/bin/g++-7\n')
+                    self.assertIn('-j2', (build/'built').read_text())
+                    self.assertEqual((build/'installed').read_text(), 'installed')
+
+    def test_recursive_refresh_refuses_foreign_or_overridden_build_directories(self):
+        """Only the fixed root-owned guest build directory may be refreshed."""
+        tasks = self.selected_tasks({'Require owned guest Mahimahi build directory'})
+        for path, uid, mode, symlink in (
+            ('/', 0, '0755', False), ('/home/matthijs', 0, '0755', False),
+            ('/home/mahimahi', 1000, '0755', False),
+            ('/home/mahimahi', 0, '0777', False), ('/home/mahimahi', 0, '0755', True),
+        ):
+            with self.subTest(path=path, uid=uid, mode=mode, symlink=symlink):
+                result = self.run_tasks(tasks, {
+                    'mahimahi_build_dir': path,
+                    'mahimahi_build_directory': {'stat': {
+                        'exists': True, 'uid': uid, 'mode': mode,
+                        'isdir': not symlink, 'islnk': symlink}},
+                })
+                self.assertNotEqual(result.returncode, 0, result.stdout+result.stderr)
+        for state in ({'exists': False}, {'exists': True, 'uid': 0, 'mode': '0755',
+                                         'isdir': True, 'islnk': False}):
+            result = self.run_tasks(tasks, {
+                'mahimahi_build_dir': '/home/mahimahi',
+                'mahimahi_build_directory': {'stat': state},
+            })
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+
+    def test_maintained_correction_applies_with_the_actual_zero_fuzz_command(self):
+        """Git applicability alone must not hide a GNU-patch context incompatibility."""
+        # Independent context from pinned 42c0e016 src/frontend/link_queue.cc, lines 38-55.
+        source = (
+            '\n    // Checking for the source ip\n\n'
+            '    struct packet* pkt = (struct packet*)malloc(sizeof(struct packet));\n\n'
+            '    if (pkt == NULL) {\n        return false;\n    }\n\n'
+            '    const char* raw_bytes = contents.data();\n'
+            '    size_t packet_len = contents.size();\n\n'
+            '    if (packet_len < sizeof(struct ethernet_header) + sizeof(struct ip_hdr)) {\n'
+            '        free(pkt);\n        return false;\n    }\n\n'
+            '    memcpy(&pkt->eth_hdr, raw_bytes, sizeof(struct ethernet_header));\n'
+        )
+        target = self.root/'src/frontend/link_queue.cc'
+        target.parent.mkdir(parents=True)
+        target.write_text(source)
+        (self.root/'packet-match-stack.patch').write_bytes(
+            (ROLE/'files/packet-match-stack.patch').read_bytes())
+        commands = self.selected_tasks({'Apply packet matcher correction to clean source'})
+        self.assertEqual(len(commands), 1)
+        command = commands[0]
+        result = subprocess.run(command['ansible.builtin.command']['argv'], cwd=self.root,
+                                capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+        self.assertNotIn('fuzz', result.stdout.lower())
+        self.assertIn('struct packet packet_storage;', target.read_text())
+        self.assertNotIn('malloc(', target.read_text())
+        self.assertNotIn('free(pkt)', target.read_text())

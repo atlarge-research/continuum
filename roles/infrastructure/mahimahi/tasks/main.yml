@@ -90,86 +90,217 @@
   run_once: true
   become: false
 
-- name: Copy Mahimahi source tree to target nodes
-  ansible.builtin.copy:
-    src: "{{ mahimahi_source_dir }}/"
-    dest: "{{ mahimahi_build_dir }}/"
-    mode: "0755"
+- name: Read guest Mahimahi build directory without following links
+  ansible.builtin.stat:
+    path: "{{ mahimahi_build_dir }}"
+    follow: false
+  register: mahimahi_build_directory
 
-- name: Install Mahimahi build dependencies
-  ansible.builtin.apt:
-    update_cache: true
-    state: present
-    name:
-      - protobuf-compiler
-      - libprotobuf-dev
-      - autoconf
-      - automake
-      - libtool
-      - autotools-dev
-      - dh-autoreconf
-      - pkg-config
-      - iptables
-      - dnsmasq-base
-      - apache2-bin
-      - debhelper
-      - libssl-dev
-      - ssl-cert
-      - libxcb-present-dev
-      - libcairo2-dev
-      - libpango1.0-dev
-      - apache2-dev
-      - g++-7
-
-- name: Set GCC 7 as default alternative
-  community.general.alternatives:
-    name: gcc
-    path: /usr/bin/gcc-7
-    link: /usr/bin/gcc
-    priority: 60
-    slaves:
-      - name: g++
-        path: /usr/bin/g++-7
-        link: /usr/bin/g++
+- name: Require owned guest Mahimahi build directory
+  ansible.builtin.assert:
+    that:
+      - mahimahi_build_dir == '/home/mahimahi'
+      - >-
+        not mahimahi_build_directory.stat.exists or
+        (mahimahi_build_directory.stat.isdir and not mahimahi_build_directory.stat.islnk and
+         mahimahi_build_directory.stat.uid == 0 and
+         mahimahi_build_directory.stat.mode in ['0700', '0755'])
+    fail_msg: Refusing to refresh a foreign or unsafe Mahimahi build directory
 
 - name: Check whether Mahimahi binary is already installed
   ansible.builtin.stat:
     path: /usr/local/bin/mm-link
+    follow: false
+    checksum_algorithm: sha256
   register: mahimahi_installed
 
-- name: Ensure autogen script is executable
-  ansible.builtin.file:
-    path: "{{ mahimahi_build_dir }}/autogen.sh"
-    state: file
-    mode: "0755"
-  when: not mahimahi_installed.stat.exists
+- name: Read Mahimahi build marker metadata
+  ansible.builtin.stat:
+    path: "{{ mahimahi_build_dir }}/.continuum-build-identity.json"
+    follow: false
+  register: mahimahi_marker
 
-- name: Run Mahimahi autogen step
-  ansible.builtin.command: ./autogen.sh
-  args:
-    chdir: "{{ mahimahi_build_dir }}"
-  changed_when: true
-  when: not mahimahi_installed.stat.exists
+- name: Read protected Mahimahi build marker
+  ansible.builtin.slurp:
+    src: "{{ mahimahi_build_dir }}/.continuum-build-identity.json"
+  register: mahimahi_marker_content
+  when: >-
+    mahimahi_marker.stat.exists and mahimahi_marker.stat.isreg and
+    not mahimahi_marker.stat.islnk and mahimahi_marker.stat.uid == 0 and
+    mahimahi_marker.stat.mode in ['0600', '0644']
 
-- name: Run Mahimahi configure step
-  ansible.builtin.command: ./configure
-  args:
-    chdir: "{{ mahimahi_build_dir }}"
-  changed_when: true
-  when: not mahimahi_installed.stat.exists
+- name: Define requested Mahimahi build identity
+  ansible.builtin.set_fact:
+    mahimahi_expected_recipe:
+      source_revision: "{{ mahimahi_repo_version }}"
+      patch_sha256: "{{ mahimahi_patch_sha256 }}"
+      role_sha256: "{{ lookup('ansible.builtin.file', role_path ~ '/tasks/main.yml', rstrip=false) | hash('sha256') }}"
+      compiler_environment: "{{ mahimahi_compiler_environment }}"
 
-- name: Build Mahimahi
-  ansible.builtin.command: make
-  args:
-    chdir: "{{ mahimahi_build_dir }}"
-  changed_when: true
-  when: not mahimahi_installed.stat.exists
+- name: Decide whether Mahimahi build is current
+  ansible.builtin.set_fact:
+    mahimahi_build_ready: >-
+      {{ mahimahi_marker.stat.exists and mahimahi_marker.stat.isreg and
+         not mahimahi_marker.stat.islnk and mahimahi_marker.stat.uid == 0 and
+         mahimahi_marker.stat.mode in ['0600', '0644'] and
+         mahimahi_installed.stat.exists and mahimahi_installed.stat.isreg and
+         not mahimahi_installed.stat.islnk and mahimahi_installed.stat.uid == 0 and
+         mahimahi_installed.stat.mode == '4755' and
+         (mahimahi_marker_content.content | default('')) ==
+         ({'recipe': mahimahi_expected_recipe,
+           'binary_sha256': mahimahi_installed.stat.checksum} | to_json(sort_keys=True) | b64encode) }}
 
-- name: Install Mahimahi
-  ansible.builtin.command: make install
-  args:
-    chdir: "{{ mahimahi_build_dir }}"
-    creates: /usr/local/bin/mm-link
+- name: Build and install the selected Mahimahi source on a cache miss
+  when: not mahimahi_build_ready
+  block:
+    - name: Remove previous owned guest Mahimahi build
+      ansible.builtin.file:
+        path: "{{ mahimahi_build_dir }}"
+        state: absent
+
+    - name: Recreate owned guest Mahimahi build directory
+      ansible.builtin.file:
+        path: "{{ mahimahi_build_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Copy Mahimahi source tree to target nodes
+      ansible.builtin.copy:
+        src: "{{ mahimahi_source_dir }}/"
+        dest: "{{ mahimahi_build_dir }}/"
+        mode: "0755"
+
+    - name: Install Mahimahi build dependencies
+      ansible.builtin.apt:
+        update_cache: true
+        state: present
+        name:
+          - protobuf-compiler
+          - libprotobuf-dev
+          - autoconf
+          - automake
+          - libtool
+          - autotools-dev
+          - dh-autoreconf
+          - pkg-config
+          - iproute2
+          - iptables
+          - dnsmasq-base
+          - apache2-bin
+          - debhelper
+          - libssl-dev
+          - ssl-cert
+          - libxcb-present-dev
+          - libcairo2-dev
+          - libpango1.0-dev
+          - apache2-dev
+          - gcc-7
+          - g++-7
+          - make
+          - patch
+
+    - name: Copy verified packet matcher correction
+      ansible.builtin.copy:
+        src: "{{ role_path }}/files/packet-match-stack.patch"
+        dest: "{{ mahimahi_build_dir }}/packet-match-stack.patch"
+        mode: "0644"
+
+    - name: Read packet matcher correction checksum
+      ansible.builtin.stat:
+        path: "{{ mahimahi_build_dir }}/packet-match-stack.patch"
+        checksum_algorithm: sha256
+      register: mahimahi_patch
+
+    - name: Verify packet matcher correction identity
+      ansible.builtin.assert:
+        that:
+          - mahimahi_patch.stat.checksum == mahimahi_patch_sha256
+
+    - name: Apply packet matcher correction to clean source
+      ansible.builtin.command:
+        argv: [patch, --batch, --forward, --fuzz=0, -p1, -i, packet-match-stack.patch]
+      args:
+        chdir: "{{ mahimahi_build_dir }}"
+      changed_when: true
+
+    - name: Run Mahimahi autogen step
+      ansible.builtin.command: ./autogen.sh
+      args:
+        chdir: "{{ mahimahi_build_dir }}"
+      environment: "{{ mahimahi_compiler_environment }}"
+      changed_when: true
+
+    - name: Run Mahimahi configure step
+      ansible.builtin.command: ./configure
+      args:
+        chdir: "{{ mahimahi_build_dir }}"
+      environment: "{{ mahimahi_compiler_environment }}"
+      changed_when: true
+
+    - name: Build Mahimahi
+      ansible.builtin.command: make -j2
+      args:
+        chdir: "{{ mahimahi_build_dir }}"
+      environment: "{{ mahimahi_compiler_environment }}"
+      changed_when: true
+
+    - name: Install Mahimahi
+      ansible.builtin.command: make install
+      args:
+        chdir: "{{ mahimahi_build_dir }}"
+      environment: "{{ mahimahi_compiler_environment }}"
+      changed_when: true
+
+    - name: Read installed replay binary identity
+      ansible.builtin.stat:
+        path: /usr/local/bin/mm-link
+        follow: false
+        checksum_algorithm: sha256
+      register: mahimahi_installed
+
+    - name: Verify upstream guest replay installation
+      ansible.builtin.assert:
+        that:
+          - mahimahi_installed.stat.exists
+          - mahimahi_installed.stat.isreg
+          - not mahimahi_installed.stat.islnk
+          - mahimahi_installed.stat.uid == 0
+          - mahimahi_installed.stat.mode == '4755'
+          - mahimahi_installed.stat.checksum | length == 64
+
+    - name: Read selected native compiler versions
+      ansible.builtin.command:
+        argv: ["{{ item }}", --version]
+      loop:
+        - "{{ mahimahi_compiler_environment.CC }}"
+        - "{{ mahimahi_compiler_environment.CXX }}"
+      register: mahimahi_compiler_versions
+      changed_when: false
+
+    - name: Preserve native compiler version readbacks
+      ansible.builtin.copy:
+        content: "{{ mahimahi_compiler_versions.results | to_nice_json }}"
+        dest: "{{ mahimahi_build_dir }}/compiler-versions.json"
+        mode: "0644"
+
+    - name: Read native guest build dependency versions
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, "-f=${binary:Package}=${Version}\n"]
+        expand_argument_vars: false
+      register: mahimahi_package_versions
+      changed_when: false
+
+    - name: Preserve native guest build dependency versions
+      ansible.builtin.copy:
+        content: "{{ mahimahi_package_versions.stdout }}\n"
+        dest: "{{ mahimahi_build_dir }}/build-packages.txt"
+        mode: "0644"
+
+    - name: Publish verified installed Mahimahi build identity
+      ansible.builtin.copy:
+        content: "{{ {'recipe': mahimahi_expected_recipe, 'binary_sha256': mahimahi_installed.stat.checksum} | to_json(sort_keys=True) }}"
+        dest: "{{ mahimahi_build_dir }}/.continuum-build-identity.json"
+        mode: "0644"
 
 - name: Ensure setup_container.sh is executable
   ansible.builtin.file:

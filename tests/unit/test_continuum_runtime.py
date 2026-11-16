@@ -7090,8 +7090,10 @@ class MahimahiRoleTests(unittest.TestCase):
             'mahimahi_repo_url: "https://github.com/atlarge-research/continuum-modded-mahimahi.git"',
             defaults,
         )
-        self.assertIn('mahimahi_repo_version: "master"', defaults)
-        self.assertIn("mahimahi_repo_update: false", defaults)
+        self.assertIn(
+            'mahimahi_repo_version: "42c0e016778e1ad61617b33a7c6758e575599b5d"', defaults,
+        )
+        self.assertIn("mahimahi_repo_update: true", defaults)
         self.assertIn(
             'mahimahi_cache_dir: "{{ continuum_base_path }}/.continuum/mahimahi"',
             defaults,

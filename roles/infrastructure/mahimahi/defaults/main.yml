@@ -10,3 +10,7 @@ mahimahi_source_dir: "{{ mahimahi_cache_dir }}/source"
 
 # Directory where copied Mahimahi sources are built on target nodes.
 mahimahi_build_dir: "/home/mahimahi"
+mahimahi_patch_sha256: "ac34c7fee63ab89faab14d1b9729777e020393554802403c2ed19bf1279478d5"
+mahimahi_compiler_environment:
+  CC: /usr/bin/gcc-7
+  CXX: /usr/bin/g++-7
