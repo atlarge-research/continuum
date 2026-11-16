@@ -523,12 +523,17 @@ def provider_fixture():
                 'labels':{'io.kubernetes.pod.uid':uid},'imageRef':image.immutable_ref}}
             sandboxes[uid] = hashlib.sha256((uid+'sandbox').encode()).hexdigest()
     state = SimpleNamespace(api=api, native=native, sandboxes=sandboxes,
-                            pause_ref=assets.image('pause').alias, native_pod_uids={})
+                            pause_ref=assets.image('pause').alias, native_pod_uids={}, queries=[],
+                            image_inspections={reference: {'status': {
+                                'id': image.config_digest, 'repoDigests': [image.immutable_ref]}}
+                                for image in images
+                                for reference in (image.alias, image.immutable_ref)})
     def native_metadata(row):
         metadata = row['metadata']
         return {key: (state.native_pod_uids.get(metadata['uid'], metadata['uid'])
                       if key == 'uid' else metadata[key]) for key in ('name', 'namespace', 'uid')}
     def query(guest, arguments, **_options):
+        state.queries.append((guest.vm_id, arguments))
         if arguments[0] == 'kubectl':
             payload = api[arguments[3]]
         elif 'inspect' in arguments:
@@ -545,11 +550,56 @@ def provider_fixture():
             payload = {'status':{'id':arguments[-1],'metadata':metadata},
                        'info':{'image':state.pause_ref}}
         elif 'inspecti' in arguments:
-            pause = assets.image('pause')
-            payload = {'status':{'id':pause.config_digest,'repoDigests':[pause.immutable_ref]}}
+            payload = state.image_inspections[arguments[-1]]
         else:
             raise AssertionError(arguments)
         return [json.dumps(payload)]
+    return state, query, names, assets
+
+
+def flannel_provider_fixture():
+    """Completed init records remain in the API after their native containers are absent."""
+    state, query, names, _assets = provider_fixture()
+    images = tuple(RuntimeImage(role, '127.0.0.1:5000/'+role+':fixed',
+        '127.0.0.1:5000/'+role+'@sha256:'+hashlib.sha256(role.encode()).hexdigest(),
+        'sha256:'+hashlib.sha256((role+'config').encode()).hexdigest(), (1, 2, 3))
+        for role in ('flannel', 'flannel-cni-plugin', 'pause'))
+    assets = KubernetesAssets('127.0.0.1:5000', images, 'unused')
+    parent = {'kind': 'DaemonSet', 'name': 'kube-flannel-ds', 'uid': 'flannel-daemon',
+              'controller': True}
+    state.api.update(deployments={'items': []}, replicasets={'items': []},
+        daemonsets={'items': [{'kind': 'DaemonSet', 'metadata': parent}]}, pods={'items': []})
+    state.native.clear()
+    state.sandboxes.clear()
+    state.image_inspections = {reference: {'status': {
+        'id': image.config_digest, 'repoDigests': [image.immutable_ref]}}
+        for image in images for reference in (image.alias, image.immutable_ref)}
+    for guest in names.values():
+        uid = 'flannel-pod-'+str(guest.vm_id)
+        image = assets.image('flannel')
+        identity = hashlib.sha256((uid+'main').encode()).hexdigest()
+        pod = {'metadata': {'name': 'kube-flannel-ds-'+str(guest.vm_id),
+                           'namespace': 'kube-flannel', 'uid': uid, 'ownerReferences': [parent]},
+            'spec': {'nodeName': guest.name, 'containers': [
+                {'name': 'kube-flannel', 'image': image.alias}], 'initContainers': []},
+            'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}],
+                'containerStatuses': [{'name': 'kube-flannel', 'ready': True, 'restartCount': 0,
+                    'state': {'running': {}}, 'containerID': 'containerd://'+identity}],
+                'initContainerStatuses': []}}
+        for name, role in (('install-cni-plugin', 'flannel-cni-plugin'),
+                           ('install-cni', 'flannel')):
+            selected = assets.image(role)
+            cid = 'containerd://'+hashlib.sha256((uid+name).encode()).hexdigest()
+            pod['spec']['initContainers'].append({'name': name, 'image': selected.alias})
+            pod['status']['initContainerStatuses'].append({'name': name, 'ready': True,
+                'restartCount': 0, 'containerID': cid, 'imageID': selected.immutable_ref,
+                'state': {'terminated': {'exitCode': 0, 'reason': 'Completed',
+                                         'containerID': cid}}})
+        state.api['pods']['items'].append(pod)
+        state.native[identity] = {'status': {'id': identity, 'metadata': {'name': 'kube-flannel'},
+            'state': 'CONTAINER_RUNNING', 'labels': {'io.kubernetes.pod.uid': uid},
+            'imageRef': image.immutable_ref}}
+        state.sandboxes[uid] = hashlib.sha256((uid+'sandbox').encode()).hexdigest()
     return state, query, names, assets
 
 
@@ -625,6 +675,54 @@ class KubeEdgeNativeBindingTests(unittest.TestCase):
         kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
             query, names['controller'], names, assets, 'kube-system',
             node_uids={'controller': 'node-controller'})
+
+    def test_completed_flannel_init_binds_api_completion_and_native_image_inventory(self):
+        """Past init-process retention is unnecessary for exact completed image evidence."""
+        state, query, names, assets = flannel_provider_fixture()
+        kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
+            query, names['controller'], names, assets, 'kube-flannel', node_uids={})
+        for pod in state.api['pods']['items']:
+            for status in pod['status']['initContainerStatuses']:
+                identity = status['containerID'].split('://')[1]
+                self.assertNotIn(identity, state.native)
+                self.assertFalse(any('inspect' in argv and argv[-1] == identity
+                                     for _vm_id, argv in state.queries))
+                self.assertTrue(any('inspecti' in argv and argv[-1] == status['imageID']
+                                    for _vm_id, argv in state.queries))
+
+    def test_completed_init_rejects_changed_completion_image_or_sidecar(self):
+        """Completion records must bind the exact fixed component, ID and verified image."""
+        for failure in ('exit', 'reason', 'terminal-id', 'duplicate-id', 'image',
+                        'native-config', 'native-leaf', 'sidecar', 'missing-image'):
+            with self.subTest(failure=failure):
+                state, query, names, assets = flannel_provider_fixture()
+                pod = state.api['pods']['items'][0]
+                status = pod['status']['initContainerStatuses'][0]
+                terminal = status['state']['terminated']
+                if failure == 'exit':
+                    terminal['exitCode'] = 1
+                elif failure == 'reason':
+                    terminal['reason'] = 'Error'
+                elif failure == 'terminal-id':
+                    terminal['containerID'] = 'containerd://'+'0'*64
+                elif failure == 'duplicate-id':
+                    status['containerID'] = pod['status']['containerStatuses'][0]['containerID']
+                    terminal['containerID'] = status['containerID']
+                elif failure == 'image':
+                    status['imageID'] = assets.image('flannel').immutable_ref
+                elif failure == 'missing-image':
+                    del status['imageID']
+                elif failure == 'sidecar':
+                    pod['spec']['initContainers'][0]['restartPolicy'] = 'Always'
+                else:
+                    image = state.image_inspections[status['imageID']]['status']
+                    if failure == 'native-config':
+                        image['id'] = 'sha256:'+'0'*64
+                    else:
+                        image['repoDigests'] = ['foreign/image@sha256:'+'0'*64]
+                with self.assertRaises(ValueError):
+                    kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
+                        query, names['controller'], names, assets, 'kube-flannel', node_uids={})
 
     def test_static_identity_mutations_fail_without_accepting_either_uid(self):
         """A mirror annotation cannot excuse changed owners or native identities."""

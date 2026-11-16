@@ -273,18 +273,27 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
                     or not re.fullmatch('[0-9a-f]{64}', identity) or identity in seen_containers):
                     raise ValueError('KubeEdge native container identity is malformed')
                 seen_containers.add(identity)
-                native = json.loads('\n'.join(query(guest, (
-                    'sudo', '-n', 'crictl', 'inspect', '-o', 'json', identity))))['status']
-                if (native['state'] != ('CONTAINER_RUNNING' if section == 'containers'
-                                        else 'CONTAINER_EXITED')
-                    or section == 'initContainers' and native.get('exitCode') != 0):
-                    raise ValueError('KubeEdge native container is not healthy')
-                if (native['id'] != identity
-                    or native['labels'].get('io.kubernetes.pod.uid') != native_pod_uid
-                    or native['metadata']['name'] != container['name']
-                    or native['imageRef'].split('@')[-1] not in {
-                        image.config_digest, image.immutable_ref.split('@')[-1]}):
-                    raise ValueError('KubeEdge native container binding differs')
+                if section == 'initContainers':
+                    if (container.get('restartPolicy') is not None
+                        or terminal.get('reason') != 'Completed'
+                        or terminal.get('containerID') != status['containerID']
+                        or status.get('imageID') != image.immutable_ref):
+                        raise ValueError('KubeEdge completed init identity or image differs')
+                    # Completion is API evidence; the past process need not remain in CRI.
+                    native = json.loads('\n'.join(query(guest, (
+                        'sudo', '-n', 'crictl', 'inspecti', '-o', 'json', image.immutable_ref))))
+                    check_cri_image(native, image.immutable_ref, image.config_digest)
+                else:
+                    native = json.loads('\n'.join(query(guest, (
+                        'sudo', '-n', 'crictl', 'inspect', '-o', 'json', identity))))['status']
+                    if native['state'] != 'CONTAINER_RUNNING':
+                        raise ValueError('KubeEdge native container is not healthy')
+                    if (native['id'] != identity
+                        or native['labels'].get('io.kubernetes.pod.uid') != native_pod_uid
+                        or native['metadata']['name'] != container['name']
+                        or native['imageRef'].split('@')[-1] not in {
+                            image.config_digest, image.immutable_ref.split('@')[-1]}):
+                        raise ValueError('KubeEdge native container binding differs')
                 roles.add(image.role)
                 coverage.setdefault(image.role, set()).add(guest.vm_id)
     required = {'kube-flannel': {'flannel', 'flannel-cni-plugin'},
