@@ -1,0 +1,1 @@
+"""Canonical KubeEdge software adapter."""

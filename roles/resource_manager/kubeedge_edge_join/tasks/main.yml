@@ -9,25 +9,35 @@
   retries: 12
   delay: 30
   until: rm_kubeedge_edge_join_mosquitto_install is succeeded
+  when: not (continuum_scoped_kubeedge | default(false) | bool)
 
 - name: Ensure host mosquitto service does not conflict with KubeEdge broker pod
   ansible.builtin.systemd:
     name: mosquitto
     state: stopped
     enabled: false
+  when: not (continuum_scoped_kubeedge | default(false) | bool)
+
+- name: Keep the ordinary kubelet stopped on scoped edgecore nodes
+  ansible.builtin.systemd:
+    name: kubelet
+    state: stopped
+    enabled: false
+  when: continuum_scoped_kubeedge | default(false) | bool
 
 - name: Wait for join token file on local controller
   ansible.builtin.wait_for:
-    path: "{{ rm_kubeedge_edge_join_continuum_home }}/join-command.txt"
+    path: "{{ continuum_scoped_kubeedge_token_file | default(rm_kubeedge_edge_join_continuum_home ~ '/join-command.txt') }}"
     timeout: 900
   delegate_to: localhost
   become: false
 
 - name: Copy KubeEdge join token to edge node
   ansible.builtin.copy:
-    src: "{{ rm_kubeedge_edge_join_continuum_home }}/join-command.txt"
-    dest: /tmp/join-command.txt
-    mode: "0644"
+    src: "{{ continuum_scoped_kubeedge_token_file | default(rm_kubeedge_edge_join_continuum_home ~ '/join-command.txt') }}"
+    dest: "{{ continuum_scoped_kubeedge_guest_token_file | default('/tmp/join-command.txt') }}"
+    mode: "0600"
+  no_log: true
 
 - name: Check whether edge node is already joined
   ansible.builtin.stat:
@@ -41,9 +51,11 @@
     for attempt in 1 2 3; do
       keadm join \
         --cloudcore-ipport={{ rm_kubeedge_edge_join_cloud_ip }}:10000 \
-        --token=$(cat /tmp/join-command.txt) \
+        --token=$(cat {{ continuum_scoped_kubeedge_guest_token_file | default('/tmp/join-command.txt') | quote }}) \
         --cgroupdriver=systemd \
-        --kubeedge-version={{ rm_kubeedge_edge_join_kubeedge_version }}
+        --kubeedge-version={{ rm_kubeedge_edge_join_kubeedge_version }}{% if continuum_scoped_kubeedge | default(false) | bool %} \
+        --image-repository={{ continuum_registry_ip }} \
+        --remote-runtime-endpoint=unix:///run/containerd/containerd.sock{% endif %}
       rc=$?
       if [ "$rc" -eq 0 ]; then
         exit 0
@@ -61,11 +73,13 @@
     executable: /bin/bash
     creates: /etc/kubeedge/config/edgecore.yaml
   when: not rm_kubeedge_edge_join_state.stat.exists
+  no_log: true
 
 - name: Remove temporary KubeEdge join token file
   ansible.builtin.file:
-    path: /tmp/join-command.txt
+    path: "{{ continuum_scoped_kubeedge_guest_token_file | default('/tmp/join-command.txt') }}"
     state: absent
+  no_log: true
 
 - name: Enable edgeStream in edgecore config
   ansible.builtin.replace:

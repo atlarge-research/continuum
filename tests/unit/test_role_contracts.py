@@ -964,10 +964,14 @@ class KubeEdgeRoleTests(unittest.TestCase):
         install_task = next(
             task for task in tasks if task.get("name") == "Install Kubernetes binaries for KubeEdge"
         )
-        self.assertEqual(
-            install_task["ansible.builtin.apt"]["name"],
-            ["kubelet", "kubeadm", "kubectl"],
-        )
+        from jinja2 import Environment, StrictUndefined
+        templates = install_task["ansible.builtin.apt"]["name"]
+        environment = Environment(undefined=StrictUndefined)
+        self.assertEqual([environment.from_string(value).render() for value in templates],
+                         ["kubelet", "kubeadm", "kubectl"])
+        self.assertEqual([environment.from_string(value).render(
+            continuum_k8s_package_version='1.27.0-2.1') for value in templates],
+            ["kubelet=1.27.0-2.1", "kubeadm=1.27.0-2.1", "kubectl=1.27.0-2.1"])
 
     def test_kubeedge_prereqs_configure_containerd_registry_for_edgecore(self):
         repo_root = Path(__file__).resolve().parents[2]

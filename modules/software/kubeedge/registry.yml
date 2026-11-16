@@ -1,0 +1,9 @@
+---
+- name: Configure the verified KubeEdge guest registry
+  hosts: cloudcontroller:edges
+  become: true
+  tasks:
+    - name: Render the installed containerd registry and pause configuration
+      ansible.builtin.include_role:
+        name: containerd_setup
+        tasks_from: runtime_config.yml

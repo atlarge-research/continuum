@@ -1,0 +1,389 @@
+"""Offline contracts for the fresh canonical KubeEdge software cohort."""
+
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import Mock, patch
+from uuid import UUID
+
+import yaml
+from jinja2 import Environment, StrictUndefined
+
+from infrastructure.ansible import AnsibleRunner
+from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
+from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.registry_forwarding import RegistryForwards
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.runtime_dispatch import SoftwareContext, load_software_runtimes
+from modules.software.kubeedge import runtime as kubeedge_runtime
+from modules.software.kubernetes.runtime_assets import KubernetesAssets, RuntimeImage
+from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.test_scoped_software import flannel_fixture
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class KubeEdgeRuntimeTests(unittest.TestCase):
+    """Resolve real software locks and reject unsupported plans before host effects."""
+    def setUp(self):
+        self.root = Path(self.enterContext(
+            tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
+        pins, _ = pilot_pin_fixture()
+        self.environment = {
+            'schema_version': 1, 'kind': 'ContinuumEnvironment',
+            'provider': {'name': 'qemu', 'config': {
+                'base_path': str(self.root/'allocation'), 'guest_release': '22.04',
+                'cpu_pin': False, 'delete_on_exit': True,
+                'external_physical_machines': [], 'netperf': False,
+                'ip': {'prefix': '192.0', 'middle': 2, 'middle_base': 3},
+            }},
+        }
+        self.software = {
+            'schema_version': 1, 'kind': 'ContinuumSoftware',
+            'software': {'modules': [{
+                'id': 'edge-stack', 'type': 'kubeedge',
+                'assign_to': {'any_of': [{'tier': 'cloud'}, {'tier': 'edge'}]},
+                'config': {'kube_version': 'v1.27.0', 'image_pins': pins},
+            }]},
+        }
+        self.experiment = {
+            'schema_version': 1, 'kind': 'ContinuumExperiment',
+            'use': {'environment': './environment.yaml', 'software': './software.yaml'},
+            'run': {'targets': ['infrastructure', 'software'], 'registry_refresh': 'missing'},
+            'infrastructure': {
+                'clusters': [self.cluster('cloud', 1), self.cluster('edge', 1)],
+                'network': {'emulation': False, 'wireless_preset': '4g', 'overrides': {}},
+            },
+        }
+
+    @staticmethod
+    def cluster(tier, count):
+        """Construct one explicit resource cluster."""
+        return {'id': tier, 'tier': tier, 'resources': {'vms': {
+            'count': count, 'spec': {'cores': 2, 'memory_gb': 4, 'cpu_quota': 1.0},
+        }}}
+
+    def resolve(self):
+        """Use actual YAML composition and installed module discovery."""
+        for name in ('environment', 'software', 'experiment'):
+            (self.root/(name+'.yaml')).write_text(yaml.safe_dump(getattr(self, name)))
+        return resolve_experiment(self.root/'experiment.yaml')
+
+    def test_real_lock_loads_exact_fresh_actions_images_and_base(self):
+        """One through ten edges retain exact actions, image closure and stock packages."""
+        for edges in (1, 2, 10):
+            with self.subTest(edges=edges):
+                self.experiment['infrastructure']['clusters'][1] = self.cluster('edge', edges)
+                prepared = prepare_lock(self.resolve())
+                selection, = prepared.experiment.software
+                runtimes = load_software_runtimes(
+                    prepared.experiment, prepared.plan, repo_root=ROOT)
+                runtime, = runtimes.values()
+                self.assertEqual(runtime.module_type, 'kubeedge')
+                self.assertIsNone(runtime.verify_retained)
+                phase, = (row for row in prepared.plan.phases if row.phase == 'software')
+                self.assertEqual(len(phase.images), 13)
+                self.assertEqual([row.action.playbook for row in phase.actions], [
+                    'modules/software/kubeedge/registry.yml',
+                    'modules/software/kubeedge/cluster.yml',
+                ])
+                self.assertTrue(all(row.action.vm_ids == selection.assigned_vm_ids
+                                    for row in phase.actions))
+                resources = prepared.experiment.infrastructure.resources
+                self.assertEqual([vm.tags['role'] for vm in resources],
+                                 ['controller', *['worker']*edges])
+                recipe = runtime.base_recipe(selection, '127.0.0.1:5000')
+                self.assertEqual(recipe.variables['continuum_k8s_package_version'], '1.27.0-2.1')
+                self.assertEqual(recipe.variables['continuum_containerd_package_version'],
+                                 '1.7.27-1')
+                self.assertTrue(recipe.variables['continuum_scoped_kubeedge'])
+
+    def test_wrong_topology_cohort_and_action_fail_before_host_effects(self):
+        """Neither extra roles nor edited compiled actions authorize execution."""
+        for tier, count in (('cloud', 2), ('edge', 11), ('endpoint', 1)):
+            with self.subTest(tier=tier, count=count):
+                self.experiment['infrastructure']['clusters'][1] = self.cluster(tier, count)
+                with self.assertRaises(ValueError):
+                    prepare_lock(self.resolve())
+        self.experiment['infrastructure']['clusters'][1] = self.cluster('edge', 1)
+        self.software['software']['modules'][0]['config']['kube_version'] = 'v1.35.0'
+        with self.assertRaises(ValueError):
+            prepare_lock(self.resolve())
+        self.software['software']['modules'][0]['config']['kube_version'] = 'v1.27.0'
+        prepared = prepare_lock(self.resolve())
+        phase = next(row for row in prepared.plan.phases if row.phase == 'software')
+        altered = replace(phase, actions=phase.actions[:1])
+        plan = replace(prepared.plan, phases=tuple(
+            altered if row.phase == 'software' else row for row in prepared.plan.phases))
+        with self.assertRaises(ValueError):
+            load_software_runtimes(prepared.experiment, plan, repo_root=ROOT)
+
+    def context(self):
+        """Prepare genuine typed staged-image and forwarding fixtures without host effects."""
+        prepared = prepare_lock(self.resolve())
+        selection, = prepared.experiment.software
+        phase = next(row for row in prepared.plan.phases if row.phase == 'software')
+        resources = prepared.experiment.infrastructure.resources
+        guests = tuple(GuestBinding(vm.vm_id, 'local', 'runner', vm.tier+str(vm.vm_id)+'_runner',
+                       str(UUID(int=vm.vm_id)), '192.0.2.'+str(vm.vm_id),
+                       self.root/'overlay', self.root/'seed') for vm in resources)
+        staged = tuple(StagedImage(image.local_name,
+            '127.0.0.1:5000/'+image.local_name.split(':')[0]+'@'+image.source_manifest_digest,
+            ImageIdentity(LeafManifest(image.source_manifest_digest,
+                BlobDescriptor(image.expected_config_digest,1,'config'),()),'linux/amd64'),
+            ((image.owner,image.role),)) for image in phase.images)
+        forwards = RegistryForwards(
+            OwnedRegistry('127.0.0.1:5000','127.0.0.1:5000','1'*64,True,'2'*32), guests,
+            tuple(Mock(spec=['assert_live']) for _guest in guests))
+        scratch = self.root/'scratch'
+        scratch.mkdir(mode=0o700)
+        return SoftwareContext(selection,phase.actions,tuple(zip(resources,guests)),
+            Mock(spec=AnsibleRunner),self.root/'key',self.root/'known_hosts',scratch,
+            phase.images,staged,forwards,flannel_fixture(),self.root/'evidence',guests)
+
+    def test_preparation_has_exact_private_inventories_and_rejects_changed_images(self):
+        """The existing registry handoff authenticates all thirteen declared images."""
+        context = self.context()
+        digest = hashlib.sha256(context.flannel_source).hexdigest()
+        with (
+            patch('modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256',digest),
+            patch.object(kubeedge_runtime,'retained_query',
+                         side_effect=AssertionError('early effect')),
+        ):
+            prepared = kubeedge_runtime.prepare(context)
+            self.assertEqual(prepared.inventories[0],prepared.inventories[1])
+            inventory = prepared.inventories[0]['all']
+            self.assertEqual(set(inventory['children']),{'cloudcontroller','edges'})
+            variables = inventory['vars']
+            self.assertEqual(Path(variables['continuum_scoped_kubeedge_token_file']).parent,
+                             context.scratch)
+            self.assertTrue(variables['continuum_scoped_kubeedge_guest_token_file'].startswith(
+                '/tmp/kubeedge-'))
+            for role in ('cloudcore','iptables-manager','edgecore-installation','mosquitto'):
+                index = next(index for index,image in enumerate(context.staged_images)
+                             if (context.images[index].owner,role) in image.bindings)
+                original = context.staged_images[index]
+                wrong = replace(original,identity=replace(original.identity,
+                    manifest=replace(original.identity.manifest,digest='sha256:'+'0'*64)))
+                changed = replace(context,staged_images=tuple(
+                    wrong if row == original else row for row in context.staged_images))
+                with self.subTest(role=role),self.assertRaises(ValueError):
+                    kubeedge_runtime.prepare(changed)
+
+    def test_rendered_join_preserves_version_and_registry_in_one_command(self):
+        """Run the actual rendered shell against inert tools in a closed PATH."""
+        task_file = ROOT/'roles/resource_manager/kubeedge_edge_join/tasks/main.yml'
+        tasks = yaml.safe_load(task_file.read_bytes())
+        script = next(row['ansible.builtin.shell'] for row in tasks
+                      if row['name'] == 'Join edge node to CloudCore')
+        environment = Environment(undefined=StrictUndefined)
+        environment.filters.update(bool=bool,quote=shlex.quote)
+        tools = self.root/'tools'
+        tools.mkdir()
+        (tools/'cat').symlink_to('/usr/bin/cat')
+        captured = self.root/'arguments.json'
+        fake = tools/'keadm'
+        fake.write_text('#!'+sys.executable+'\nimport json,sys\n'
+                        'json.dump(sys.argv[1:],open('+repr(str(captured))+',"w"))\n')
+        fake.chmod(0o700)
+        token = self.root/'token'
+        token.write_text('test-only-token')
+        variables = {'continuum_scoped_kubeedge':True,'continuum_registry_ip':'127.0.0.1:5000',
+            'continuum_scoped_kubeedge_guest_token_file':str(token),
+            'rm_kubeedge_edge_join_cloud_ip':'192.0.2.1',
+            'rm_kubeedge_edge_join_kubeedge_version':'1.22.0'}
+        rendered = environment.from_string(script).render(variables)
+        result = subprocess.run(['/bin/bash'],input=rendered,text=True,capture_output=True,
+                                env={'PATH':str(tools)},timeout=10,check=False)
+        self.assertEqual(result.returncode,0,result.stderr)
+        arguments = json.loads(captured.read_text())
+        self.assertEqual(arguments[0],'join')
+        self.assertIn('--kubeedge-version=1.22.0',arguments)
+        self.assertIn('--image-repository=127.0.0.1:5000',arguments)
+        self.assertIn('--remote-runtime-endpoint=unix:///run/containerd/containerd.sock',arguments)
+
+    def test_actual_cluster_playbook_cleans_tokens_after_each_role_failure(self):
+        """Execute the real block/always flow with inert roles and local temporary files."""
+        ansible = Path(sys.executable).with_name('ansible-playbook')
+        if not ansible.is_file():
+            self.skipTest('ansible-playbook beside test Python is required')
+        for failure in ('none','cloud','edge'):
+            with self.subTest(failure=failure):
+                work = self.root/failure
+                work.mkdir()
+                local, guest = work/'local-token', work/'guest-token'
+                flannel = work/'flannel.yaml'
+                for role in ('kubeedge_cloudcore','kubeedge_edge_join'):
+                    tasks = work/'roles'/role/'tasks'
+                    tasks.mkdir(parents=True)
+                    content = [{'name':'Create inert owned fixture files',
+                                'ansible.builtin.copy':{'dest':str(path),
+                                    'content':'test-only-token','mode':'0600'}}
+                               for path in ((local,guest,flannel) if role.endswith('cloudcore')
+                                            else (guest,))]
+                    point = 'cloud' if role.endswith('cloudcore') else 'edge'
+                    content.append({'name':'Controlled inert role outcome',
+                        'ansible.builtin.assert':{'that':'failure_point != '+repr(point)}})
+                    (tasks/'main.yml').write_text(yaml.safe_dump(content))
+                playbook = work/'cluster.yml'
+                playbook.write_bytes((ROOT/'modules/software/kubeedge/cluster.yml').read_bytes())
+                inventory = {'all':{'vars':{
+                    'ansible_connection':'local','ansible_become':False,
+                    'ansible_python_interpreter':sys.executable,'failure_point':failure,
+                    'continuum_scoped_kubeedge_token_file':str(local),
+                    'continuum_scoped_kubeedge_guest_token_file':str(guest),
+                    'continuum_scoped_flannel_path':str(flannel),
+                },'children':{'cloudcontroller':{'hosts':{'controller':{}}},
+                              'edges':{'hosts':{'edge':{}}}}}}
+                (work/'inventory.yml').write_text(yaml.safe_dump(inventory))
+                (work/'ansible.cfg').write_text(
+                    '[defaults]\nroles_path='+str(work/'roles')+'\nstdout_callback=default\n')
+                result = subprocess.run([str(ansible),'-i',str(work/'inventory.yml'),
+                    '--forks','1',str(playbook)],capture_output=True,text=True,timeout=60,
+                    env={**os.environ,'ANSIBLE_CONFIG':str(work/'ansible.cfg'),
+                         'ANSIBLE_HOME':str(work/'ansible-home'),
+                         'ANSIBLE_LOCAL_TEMP':str(work/'ansible-tmp')},check=False)
+                self.assertEqual(result.returncode == 0,failure == 'none',
+                                 result.stdout+'\n'+result.stderr)
+                self.assertFalse(local.exists(),result.stdout)
+                self.assertFalse(guest.exists(),result.stdout)
+                self.assertFalse(flannel.exists(),result.stdout)
+
+
+def provider_fixture():
+    """Supply real-shaped API and native CRI observations for two edge guests."""
+
+    names = {name: SimpleNamespace(vm_id=index, name=name, ip='192.0.2.'+str(index))
+             for index, name in enumerate(('controller', 'edge1', 'edge2'), start=1)}
+    roles = {'cloudcore': (1,), 'iptables-manager': (1,), 'mosquitto': (2, 3), 'pause': (1, 2, 3)}
+    images = tuple(RuntimeImage(role, '127.0.0.1:5000/'+role+':fixed',
+        '127.0.0.1:5000/'+role+'@sha256:'+hashlib.sha256(role.encode()).hexdigest(),
+        'sha256:'+hashlib.sha256((role+'config').encode()).hexdigest(), ids)
+        for role, ids in roles.items())
+    assets = KubernetesAssets('127.0.0.1:5000', images, 'unused')
+    def owner(kind, name):
+        return {'kind':kind, 'name':name, 'uid':kind+'-'+name, 'controller':True}
+    deployment = {'kind':'Deployment', 'metadata':owner('Deployment','cloudcore')}
+    replica = {'kind':'ReplicaSet', 'metadata':{
+        **owner('ReplicaSet','cloudcore-rs'), 'ownerReferences':[deployment['metadata']]}}
+    daemons = [{'kind':'DaemonSet', 'metadata':owner('DaemonSet',name)}
+               for name in ('cloud-iptables-manager','edge-eclipse-mosquitto')]
+    api = {'deployments':{'items':[deployment]}, 'replicasets':{'items':[replica]},
+           'daemonsets':{'items':daemons}, 'pods':{'items':[]}}
+    native, sandboxes = {}, {}
+    for role, ids in roles.items():
+        if role == 'pause':
+            continue
+        image = assets.image(role)
+        for vm_id in ids:
+            guest = next(row for row in names.values() if row.vm_id == vm_id)
+            name = role+'-'+guest.name
+            uid = 'pod-'+name
+            identity = hashlib.sha256(uid.encode()).hexdigest()
+            parent = (replica['metadata'] if role == 'cloudcore' else
+                      daemons[0 if role == 'iptables-manager' else 1]['metadata'])
+            component = 'edge-eclipse-mosquitto' if role == 'mosquitto' else role
+            pod = {'metadata':{'name':name,'namespace':'kubeedge','uid':uid,
+                               'ownerReferences':[parent]},
+                   'spec':{'nodeName':guest.name,
+                           'containers':[{'name':component,'image':image.alias}]},
+                   'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}],
+                             'containerStatuses':[{'name':component,'ready':True,'restartCount':0,
+                                 'state':{'running':{}},'containerID':'containerd://'+identity}]}}
+            api['pods']['items'].append(pod)
+            native[identity] = {'status':{'id':identity,'metadata':{'name':component},
+                'state':'CONTAINER_RUNNING',
+                'labels':{'io.kubernetes.pod.uid':uid},'imageRef':image.immutable_ref}}
+            sandboxes[uid] = hashlib.sha256((uid+'sandbox').encode()).hexdigest()
+    state = SimpleNamespace(api=api, native=native, sandboxes=sandboxes,
+                            pause_ref=assets.image('pause').alias)
+    def query(guest, arguments, **_options):
+        if arguments[0] == 'kubectl':
+            payload = api[arguments[3]]
+        elif 'inspect' in arguments:
+            payload = native[arguments[-1]]
+        elif 'pods' in arguments:
+            payload = {'items':[{'id':sandboxes[row['metadata']['uid']],
+                                  'metadata':row['metadata'],'state':'SANDBOX_READY'}
+                for row in api['pods']['items'] if row['spec']['nodeName'] == guest.name
+                and row['metadata']['uid'] in sandboxes]}
+        elif 'inspectp' in arguments:
+            uid = next(uid for uid,value in sandboxes.items() if value == arguments[-1])
+            metadata = next(row['metadata'] for row in api['pods']['items']
+                            if row['metadata']['uid'] == uid)
+            payload = {'status':{'id':arguments[-1],'metadata':metadata},
+                       'info':{'image':state.pause_ref}}
+        elif 'inspecti' in arguments:
+            pause = assets.image('pause')
+            payload = {'status':{'id':pause.config_digest,'repoDigests':[pause.immutable_ref]}}
+        else:
+            raise AssertionError(arguments)
+        return [json.dumps(payload)]
+    return state, query, names, assets
+
+
+class KubeEdgeNativeBindingTests(unittest.TestCase):
+    """Replay complete provider ownership, image and per-edge sandbox observations."""
+
+    def verify(self, query, names, assets):
+        """Exercise the actual backend verifier without process effects."""
+        kubeedge_runtime._verify_namespace_pods(  # pylint: disable=protected-access
+            query, names['controller'], names, assets, 'kubeedge', node_uids={})
+
+    def test_complete_native_provider_with_two_edges(self):
+        """The complete API/CRI fixture has all declared per-edge brokers and pause bindings."""
+        _state, query, names, assets = provider_fixture()
+        self.verify(query, names, assets)
+
+    def test_native_mutations_fail_closed(self):
+        """Coherent API records cannot excuse missing edges or foreign native identities."""
+        for failure in ('missing-edge', 'replica-owner', 'pod-owner', 'image', 'placement',
+                        'duplicate-pod', 'native-label', 'native-image', 'sandbox', 'pause',
+                        'coherent-component-swap'):
+            with self.subTest(failure=failure):
+                state, query, names, assets = provider_fixture()
+                pods = state.api['pods']['items']
+                if failure == 'missing-edge':
+                    pods.pop()
+                elif failure == 'replica-owner':
+                    state.api['replicasets']['items'][0]['metadata']['ownerReferences'][0] = {
+                        'kind':'Deployment','name':'foreign','uid':'foreign','controller':True}
+                elif failure == 'pod-owner':
+                    pods[0]['metadata']['ownerReferences'] = [{
+                        'kind':'ReplicaSet','name':'foreign','uid':'foreign','controller':True}]
+                elif failure == 'image':
+                    pods[0]['spec']['containers'][0]['image'] = 'public/foreign:latest'
+                elif failure == 'placement':
+                    pods[0]['spec']['nodeName'] = 'edge1'
+                elif failure == 'duplicate-pod':
+                    pods.append(pods[0])
+                elif failure == 'native-label':
+                    labels = next(iter(state.native.values()))['status']['labels']
+                    labels['io.kubernetes.pod.uid'] = 'foreign'
+                elif failure == 'native-image':
+                    next(iter(state.native.values()))['status']['imageRef'] = 'sha256:'+'0'*64
+                elif failure == 'sandbox':
+                    state.sandboxes.clear()
+                elif failure == 'pause':
+                    state.pause_ref = 'public/pause:latest'
+                elif failure == 'coherent-component-swap':
+                    first = pods[0]['spec']['containers'][0]
+                    second = pods[1]['spec']['containers'][0]
+                    first['image'],second['image'] = second['image'],first['image']
+                    first_native,second_native,*_ = state.native.values()
+                    first_status,second_status = first_native['status'],second_native['status']
+                    first_status['imageRef'],second_status['imageRef'] = (
+                        second_status['imageRef'],first_status['imageRef'])
+                with self.assertRaises(ValueError):
+                    self.verify(query, names, assets)

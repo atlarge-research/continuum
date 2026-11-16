@@ -1,0 +1,37 @@
+---
+- name: Configure the exact fresh KubeEdge controller and edges
+  hosts: cloudcontroller:edges
+  become: true
+  tasks:
+    - name: Install the selected KubeEdge cohort
+      block:
+        - name: Configure the assigned cloud controller
+          ansible.builtin.include_role:
+            name: kubeedge_cloudcore
+          when: inventory_hostname in groups['cloudcontroller']
+
+        - name: Join the assigned edge workers
+          ansible.builtin.include_role:
+            name: kubeedge_edge_join
+          when: inventory_hostname in groups['edges']
+      always:
+        - name: Retire the scoped Flannel manifest
+          ansible.builtin.file:
+            path: "{{ continuum_scoped_flannel_path }}"
+            state: absent
+          when: inventory_hostname in groups['cloudcontroller']
+
+        - name: Retire guest bootstrap token copies on success or failure
+          ansible.builtin.file:
+            path: "{{ continuum_scoped_kubeedge_guest_token_file }}"
+            state: absent
+          no_log: true
+
+        - name: Retire the controller-side bootstrap token on success or failure
+          ansible.builtin.file:
+            path: "{{ continuum_scoped_kubeedge_token_file }}"
+            state: absent
+          delegate_to: localhost
+          become: false
+          when: inventory_hostname in groups['cloudcontroller']
+          no_log: true
