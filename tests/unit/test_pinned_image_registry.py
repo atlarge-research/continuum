@@ -12,6 +12,7 @@ from unittest import mock
 from infrastructure import pinned_image_registry as registry
 from input.configuration.image_requirements import ImageDeclaration
 from tests.unit.test_oci_image_identity import WASI_CONFIG, WASI_MANIFEST
+from modules.benchmarks.text_translation.fixture import PINS as TRANSLATION_PINS
 
 
 def _sha(blob):
@@ -76,6 +77,69 @@ class PinnedRegistryTests(unittest.TestCase):
         return registry.stage_pinned_images(
             batch, self.binding, self.transport, max_declared_blob_bytes=limit,
         )
+
+    def test_known_translation_indexes_stage_only_the_exact_runnable_leaf(self):
+        """Real public metadata authenticates both known mappings without fetching layers."""
+        fixtures = Path(__file__).resolve().parents[1]/'fixtures/text_translation'
+        for role, pin in TRANSLATION_PINS.items():
+            with self.subTest(role=role):
+                manifest = (fixtures/(role+'.manifest.json')).read_bytes()
+                config = (fixtures/(role+'.config.json')).read_bytes()
+                declaration = ImageDeclaration(
+                    'benchmark.stage:translation', role, pin['source_ref'],
+                    'text_translation_'+role+'_en-nl-8aad73b-r1', (1,), 'linux/amd64',
+                    pin['config_digest'])
+                leaf = declaration.source_manifest_digest
+                source = pin['source_ref'].partition('@')[0]+'@'+leaf
+                self.local = {}
+                self.transport.reset_mock()
+                self.transport.source_manifest.side_effect = {source: manifest}.get
+                self.transport.source_config.return_value = config
+                self.transport.local_config.return_value = config
+
+                def copy(_source, _registry, alias, raw=manifest, digest=leaf):
+                    self.local[alias, 'latest'] = raw
+                    self.local[alias, digest] = raw
+
+                self.transport.copy.side_effect = copy
+                batch = registry.preflight_pinned_images(
+                    (declaration,), self.transport, mode='missing')
+                staged, = registry.stage_pinned_images(
+                    batch, self.binding, self.transport, max_declared_blob_bytes=1024**3)
+                self.assertEqual(staged.identity.manifest_digest, leaf)
+                self.assertEqual(staged.identity.config_digest, pin['config_digest'])
+                self.assertEqual(batch.declarations[0].source_ref, pin['source_ref'])
+                self.transport.source_manifest.assert_called_once_with(source)
+                self.transport.source_config.assert_called_once_with(source, pin['config_digest'])
+                self.transport.copy.assert_called_once_with(source, self.binding,
+                                                            declaration.local_name)
+                self.transport.copy.reset_mock()
+                self.transport.local_manifest.reset_mock()
+                self.transport.source_config.return_value = b'{}'
+                with self.assertRaises(ValueError):
+                    registry.preflight_pinned_images((declaration,), self.transport, mode='missing')
+                self.transport.copy.assert_not_called()
+                self.transport.local_manifest.assert_not_called()
+
+    def test_index_metadata_never_becomes_a_runnable_leaf_or_cache_write(self):
+        """A known mapping cannot accept index bytes, and unknown indexes remain unsupported."""
+        index = json.dumps({'schemaVersion': 2,
+                            'mediaType': 'application/vnd.oci.image.index.v1+json',
+                            'manifests': []}).encode()
+        pin = TRANSLATION_PINS['publisher']
+        declarations = (
+            ImageDeclaration('benchmark.stage:translation', 'publisher', pin['source_ref'],
+                             'text_translation_publisher_en-nl-8aad73b-r1', (1,),
+                             'linux/amd64', pin['config_digest']),
+            replace(_declaration(), source_ref='docker.io/example/index@'+_sha(index)),
+        )
+        self.transport.source_manifest.side_effect = None
+        self.transport.source_manifest.return_value = index
+        for declaration in declarations:
+            with self.subTest(source=declaration.source_ref), self.assertRaises(ValueError):
+                registry.preflight_pinned_images((declaration,), self.transport, mode='missing')
+        self.transport.copy.assert_not_called()
+        self.transport.local_manifest.assert_not_called()
 
     def test_unknown_config_is_authenticated_before_any_cache_access(self):
         """A rejected origin leaves the destination untouched."""

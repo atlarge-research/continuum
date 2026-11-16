@@ -18,6 +18,7 @@ from typing import Iterable, Mapping
 from input.configuration.image_requirements import (
     ImageDeclaration,
     _is_registry_authority,
+    expected_local_config_digest,
     external_tls_authority,
     local_oci_archive_path,
     validate_image_declarations,
@@ -277,8 +278,21 @@ class RegctlTransport:
         return lengths == [str(layer.size).encode("ascii")]
 
 
+def _runnable_source(declaration):
+    """Normalize only the existing trusted index mappings to an explicit source leaf."""
+    if declaration.source_digest is None:
+        raise ValueError('Pinned staging requires an explicit runnable platform leaf')
+    if declaration.source_digest != declaration.source_manifest_digest:
+        expected = expected_local_config_digest(declaration.source_ref)
+        if (expected is None or expected != declaration.expected_config_digest
+            or declaration.platform != 'linux/amd64'):
+            raise ValueError('Pinned staging requires a trusted runnable leaf/config mapping')
+        return declaration.source_ref.partition('@')[0]+'@'+declaration.source_manifest_digest
+    return declaration.source_ref
+
+
 def _source_identity(transport, declaration):
-    source = declaration.source_ref
+    source = _runnable_source(declaration)
     digest = declaration.source_manifest_digest
     manifest = transport.source_manifest(source)
     leaf = oci.verify_leaf_manifest(manifest, digest)
@@ -339,10 +353,7 @@ def preflight_pinned_images(
         raise ValueError("Invalid registry refresh mode")
     declarations = validate_image_declarations(declarations)
     for declaration in declarations:
-        if declaration.source_digest is None or (
-            declaration.source_digest != declaration.source_manifest_digest
-        ):
-            raise ValueError("Pinned staging requires an explicit runnable platform leaf")
+        _runnable_source(declaration)
 
     sources = {}
     for declaration in declarations:
@@ -415,7 +426,7 @@ def stage_pinned_images(
 
     for alias, origin in to_copy.items():
         declaration = aliases[alias][0]
-        transport.copy(declaration.source_ref, registry, alias)
+        transport.copy(_runnable_source(declaration), registry, alias)
         identity = _cached_identity(transport, registry, declaration, origin.config_digest)
         if identity != origin:
             raise ValueError(f"Cannot verify staged pinned image alias {alias!r}")
