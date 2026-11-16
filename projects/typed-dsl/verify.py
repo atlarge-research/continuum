@@ -131,6 +131,74 @@ class TypedDslTests(unittest.TestCase):
         self.assertIn("Type 'string' is not assignable to type 'number'", diagnostics)
         self.assertEqual(list(output.rglob("*.js")), [], diagnostics)
 
+    def runtime_inputs(self, suffix):
+        """Provide explicit lightweight profiles and fake immutable pins without host effects."""
+        software = yaml.safe_load((ROOT / 'configs/profiles/software/k8s-endpoint-runtime.yaml')
+                                  .read_text())
+        software['software']['modules'][0]['id'] = 'runtime-k8s'
+        profile = self.output / (suffix + '-software.yaml')
+        profile.write_text(yaml.safe_dump(software))
+        pins = {role: {'source_ref': f'registry.example/{role}@sha256:' + digit * 64,
+                       'config_digest': 'sha256:' + config * 64}
+                for role, digit, config in (('publisher', '1', '2'), ('subscriber', '3', '4'))}
+        inputs = {'environment': 'local-qemu-netperf', 'software': str(profile),
+                  'image_pins': pins}
+        path = self.output / (suffix + '-inputs.json')
+        path.write_text(json.dumps(inputs))
+        return path, inputs
+
+    def test_runtime_profiles_and_pins_match_independent_reference(self):
+        """Runtime profiles/images retain all historical workload values."""
+        path, inputs = self.runtime_inputs('runtime')
+        emitted = command([NODE, self.output / 'positive/author.js', '--runtime-inputs', path])
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        generated = self.output / 'runtime-generated.yaml'
+        generated.write_text(emitted.stdout)
+        reference, _digest = load_yaml_source(PROJECT / 'reference.yaml')
+        reference['use'] = {key: inputs[key] for key in ('environment', 'software')}
+        reference['benchmark']['config']['image_pins'] = inputs['image_pins']
+        expected_path = self.output / 'runtime-reference.yaml'
+        expected_path.write_text(yaml.safe_dump(reference))
+        actual = prepare_lock(resolve_experiment(generated))
+        expected = prepare_lock(resolve_experiment(expected_path))
+        left, right = (json.loads(lock.serialized)['payload'] for lock in (actual, expected))
+        for key in ('settings', 'plan', 'resume_fingerprint'):
+            self.assertEqual(left[key], right[key], key)
+        self.assertEqual(dict(actual.experiment.benchmark.config),
+                         {**EXPECTED_WORKLOAD, 'image_pins': inputs['image_pins']})
+        self.assertEqual({image.role for image in actual.plan.phases[-1].images},
+                         {'publisher', 'subscriber'})
+
+    def test_unknown_or_incomplete_runtime_inputs_emit_no_yaml(self):
+        """Input errors cannot produce a partially usable deployment document."""
+        path, inputs = self.runtime_inputs('invalid')
+        variants = [None, {**inputs, 'frequency': 99},
+                    {**inputs, 'software': ''},
+                    {**inputs, 'image_pins': {'publisher': inputs['image_pins']['publisher']}},
+                    {**inputs, 'image_pins': {**inputs['image_pins'], 'combined': {}}}]
+        for value in variants:
+            with self.subTest(value=value):
+                path.write_text(json.dumps(value))
+                result = command([NODE, self.output / 'positive/author.js',
+                                  '--runtime-inputs', path])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, '')
+        result = command([NODE, self.output / 'positive/author.js', '--unknown-option'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, '')
+
+    def test_runtime_pin_semantics_remain_owned_by_continuum(self):
+        """The authoring handoff leaves digest validation to the ordinary resolver."""
+        path, inputs = self.runtime_inputs('semantic')
+        inputs['image_pins']['publisher']['config_digest'] = 'not-a-digest'
+        path.write_text(json.dumps(inputs))
+        emitted = command([NODE, self.output / 'positive/author.js', '--runtime-inputs', path])
+        self.assertEqual(emitted.returncode, 0, emitted.stderr)
+        generated = self.output / 'bad-runtime-pin.yaml'
+        generated.write_text(emitted.stdout)
+        with self.assertRaisesRegex(ValueError, 'image_pins'):
+            resolve_experiment(generated)
+
     def test_numeric_zero_frequency_is_rejected_by_continuum(self):
         """The ordinary resolver owns numeric validation after compilation."""
         experiment, _digest = load_yaml_source(self.generated)

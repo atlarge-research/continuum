@@ -55,4 +55,33 @@ The type-error fixture puts a string in `frequency`. Verification requires TS232
 
 ## Runtime qualification
 
-The emitted YAML is the input for the normal Continuum CLI. From the repository root, the eventual command is `python3 continuum.py projects/typed-dsl/.generated/r05-dsl-k8s-image-4g.yaml`. Live qualification depends on the completed first slice, qualified image inputs and the LINK packet's `4g` implementation. The current pilot rejects network emulation. Record the emitted source hash, resolved profiles, CLI result, benchmark outcomes and teardown evidence when that qualification runs. [Selected case contract](../../docs/reproduction_inventory.md#additional-nominated-workflows)
+The default emission preserves the historical authoring example and its existing profile references. For a live run, supply `--runtime-inputs` with a private JSON file selecting the qualified environment, software and exact publisher/subscriber image identities. This changes those references only: VM specs, quotas, frequency, 300-second duration and application allocations remain the historical values above. The default software profile selects Kubernetes 1.27; the currently qualified modern workflow uses an explicit Kubernetes 1.35/Jammy software/environment profile. Record that stack change and the licensed flower inputs in the live evidence.
+
+The JSON has exactly `environment`, `software` and `image_pins`; the pin family has exactly `publisher` and `subscriber`, each with nonempty `source_ref` and `config_digest` strings. Unknown arguments/fields and incomplete families fail before YAML emission. Continuum validates profile contents and image-reference/digest semantics. For example, replace the placeholders below with qualified identities and keep this file outside tracked source:
+
+```json
+{
+  "environment": "./environment.yaml",
+  "software": "./software.yaml",
+  "image_pins": {
+    "publisher": {
+      "source_ref": "oci-archive:/absolute/private/publisher/image.oci.tar@sha256:<leaf>",
+      "config_digest": "sha256:<config>"
+    },
+    "subscriber": {
+      "source_ref": "oci-archive:/absolute/private/subscriber/image.oci.tar@sha256:<leaf>",
+      "config_digest": "sha256:<config>"
+    }
+  }
+}
+```
+
+Profile references retain normal Continuum resolution from the emitted YAML, including relative paths; they are not relative to the JSON file. Absolute private profile paths also work. For the relative example, place `environment.yaml` and `software.yaml` beside `r05-emitted.yaml`:
+
+```sh
+node .generated/build/author.js \
+  --runtime-inputs /absolute/private/runtime-inputs.json \
+  > /absolute/private/r05-emitted.yaml
+```
+
+The emitted YAML goes through the ordinary Continuum CLI, for example `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root, under the normal physical-host admission workflow. The first slice and selected-field `4g` implementation now have development evidence. The actual emitted three-VM, 300-second case remains a separate open qualification: record emitted bytes, resolved profiles and pins, source revision, CLI/benchmark outcomes, resource/link evidence and owned teardown. This authoring handoff grants no publication or scientific/frozen-candidate acceptance. [Selected case contract](../../docs/reproduction_inventory.md#additional-nominated-workflows)
