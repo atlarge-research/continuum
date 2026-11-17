@@ -4,6 +4,7 @@
 # pylint: disable=protected-access
 
 from dataclasses import dataclass, field
+from datetime import datetime
 import base64
 import hashlib
 import json
@@ -42,6 +43,43 @@ SHIM = '/opt/kata/bin/containerd-shim-kata-v2'
 CONTAINERD = '/run/containerd/containerd.sock'
 ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
+
+
+def _ctr_registry_warnings(arguments, stderr):
+    """Admit only the pinned registry warning pair on this collector's ctr readbacks."""
+    prefix = ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io')
+    if arguments[:7] != prefix:
+        return False
+    tail = arguments[7:]
+    command = (len(tail) == 3 and tail[:2] == ('containers', 'info')
+               and trace.CID.fullmatch(tail[2]) is not None
+               or len(tail) == 5 and tail[:4] == ('snapshots', '--snapshotter', 'overlayfs', 'info')
+               and isinstance(tail[4], str) and bool(tail[4])
+               or tail == ('tasks', 'list'))
+    if not command or not stderr.endswith(b'\n') or b'\r' in stderr:
+        return False
+    lines = stderr.splitlines()
+    if len(lines) != 2:
+        return False
+    # containerd v1.7.27 commands.NewClient reports these daemon deprecations.
+    messages = {json.dumps(
+        'DEPRECATION: The `'+key+'` property of '
+        '`[plugins."io.containerd.grpc.v1.cri".registry]` is deprecated since containerd '
+        'v1.5 and will be removed in containerd v2.1. Use `config_path` instead.'
+    ).encode() for key in ('configs', 'mirrors')}
+    for line in lines:
+        match = re.fullmatch(
+            rb'time="([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+            rb'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]))" '
+            rb'level=warning msg=(.+)', line)
+        if match is None or match[2] not in messages:
+            return False
+        try:
+            datetime.fromisoformat(match[1].decode('ascii'))
+        except ValueError:
+            return False
+        messages.remove(match[2])
+    return not messages
 
 
 def planned_scope(experiment, plan):
@@ -229,7 +267,9 @@ class _Run:
         self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         trace.require(status == 0, 'One-pod native command failed')
         if error:
-            if arguments == ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+            if guest.vm_id == self.worker.vm_id and _ctr_registry_warnings(arguments, error):
+                accepted = True
+            elif arguments == ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
                              'apply', '-f', '-', '-o', 'json') and self.current is not None:
                 accepted = accept_kubectl_apply_stderr(error, self.current['name'])
             else:

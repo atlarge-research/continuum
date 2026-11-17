@@ -36,6 +36,12 @@ PIN = descriptor.IMAGE_PIN
 REF = '127.0.0.1:15300/columbo-r03-empty@'+PIN['source_ref'].partition('@')[2]
 ROOT = Path(__file__).resolve().parents[2]
 CASE = ROOT/'configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml'
+CTR_WARNINGS = b''.join(
+    b'time="2026-11-17T07:23:15+01:00" level=warning msg='+json.dumps(
+        'DEPRECATION: The `'+key+'` property of '
+        '`[plugins."io.containerd.grpc.v1.cri".registry]` is deprecated since containerd '
+        'v1.5 and will be removed in containerd v2.1. Use `config_path` instead.'
+    ).encode()+b'\n' for key in ('configs', 'mirrors'))
 
 
 def prepared(root):
@@ -103,6 +109,79 @@ def pod_fixture():
 
 
 class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
+    def test_kata_ctr_saved_registry_warnings_are_complete_and_command_bound(self):
+        self.assertEqual(len(CTR_WARNINGS), 492)
+        self.assertEqual(hashlib.sha256(CTR_WARNINGS).hexdigest(),
+                         '68ef81d0d740678bb224a1c69b0d16662c4584674773b6f381b068cf20dba40d')
+        prefix = ('sudo', '-n', 'ctr', '--address', kata_runtime.CONTAINERD, '-n', 'k8s.io')
+        commands = (prefix+('containers', 'info', SID),
+                    prefix+('snapshots', '--snapshotter', 'overlayfs', 'info', CID),
+                    prefix+('tasks', 'list'))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+            controller = SimpleNamespace(vm_id=1, name='controller', ip='192.0.2.1')
+            run = kata_runtime._Run(root, SimpleNamespace(ssh_key=root/'key',
+                known_hosts=root/'known_hosts'), controller, worker, REF,
+                PIN['config_digest'], {}, REF, 'software.module:kata')
+            capture = kata_runtime.execution.capture
+            def child(_argv, payload, timeout, error=CTR_WARNINGS, status=0):
+                return capture([sys.executable, '-I', '-B', '-c',
+                    'import os;os.write(1,b"{\\"ID\\":\\"current\\"}");os.write(2,'
+                    +repr(error)+');raise SystemExit('+str(status)+')'], payload, timeout)
+            for command in commands:
+                with patch.object(kata_runtime.execution, 'capture', side_effect=child):
+                    self.assertEqual(json.loads(run.command(worker, command)), {'ID': 'current'})
+                self.assertEqual((root/f'benchmark/command-{run.serial:04d}.stderr').read_bytes(),
+                                 CTR_WARNINGS)
+                rows = (root/'benchmark/commands.jsonl').read_bytes().splitlines()
+                receipt = json.loads(rows[-1])
+                self.assertEqual(receipt['returncode'], 0)
+                self.assertEqual(receipt['argv'], list(command))
+            lines = CTR_WARNINGS.splitlines(keepends=True)
+            for accepted in (lines[1]+lines[0], CTR_WARNINGS.replace(
+                    b'2026-11-17T07:23:15+01:00', b'2026-11-17T06:23:15.123456789Z')):
+                with patch.object(kata_runtime.execution, 'capture',
+                                  return_value=(0, b'{}', accepted)):
+                    self.assertEqual(run.command(worker, commands[0]), b'{}')
+            for error in (CTR_WARNINGS+b'Error: failed\n', CTR_WARNINGS[:-1],
+                          lines[0]+lines[0], lines[0],
+                          CTR_WARNINGS.replace(b'level=warning', b'level=error', 1),
+                          CTR_WARNINGS.replace(b'configs', b'unknown', 1),
+                          CTR_WARNINGS.replace(b'2026-11-17T07:23:15+01:00', b'invalid', 1),
+                          CTR_WARNINGS.replace(b'2026-11-17', b'2026-02-31', 1),
+                          CTR_WARNINGS.replace(b'+01:00', b'+01:99', 1),
+                          CTR_WARNINGS.replace(b'+01:00', b'+24:00', 1),
+                          CTR_WARNINGS+b'\xff\n'):
+                with patch.object(kata_runtime.execution, 'capture',
+                                  return_value=(0, b'{}', error)), self.assertRaises(ValueError):
+                    run.command(worker, commands[0])
+                self.assertEqual((root/f'benchmark/command-{run.serial:04d}.stderr').read_bytes(),
+                                 error)
+            refused = (('ctr', 'containers', 'info', SID),
+                       prefix+('containers', 'delete', SID), prefix+('containers', 'info', 'bad'),
+                       prefix+('tasks', 'list', '--quiet'),
+                       prefix+('snapshots', '--snapshotter', 'devmapper', 'info', CID),
+                       prefix[:4]+('/foreign.sock',)+prefix[5:]+('containers', 'info', SID),
+                       prefix[:6]+('foreign', 'containers', 'info', SID))
+            for command in refused:
+                with patch.object(kata_runtime.execution, 'capture',
+                                  return_value=(0, b'{}', CTR_WARNINGS)), \
+                        self.assertRaises(ValueError):
+                    run.command(worker, command)
+            with patch.object(kata_runtime.execution, 'capture',
+                              return_value=(0, b'{}', CTR_WARNINGS)), self.assertRaises(ValueError):
+                run.command(controller, commands[0])
+            with patch.object(kata_runtime, '_ctr_registry_warnings',
+                              side_effect=AssertionError('nonzero must remain primary')), \
+                    patch.object(kata_runtime.execution, 'capture',
+                                 return_value=(7, b'{}', CTR_WARNINGS)), \
+                    self.assertRaisesRegex(ValueError, 'native command failed'):
+                run.command(worker, commands[0])
+            self.assertEqual((root/f'benchmark/command-{run.serial:04d}.stderr').read_bytes(),
+                             CTR_WARNINGS)
+
     def test_apply_stderr_real_capture_reaches_only_exact_job_consumers_after_receipts(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
