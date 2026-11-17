@@ -1,12 +1,19 @@
 """Unit tests for canonical resume contract metadata."""
 
 import argparse
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
+import yaml
+
 from input import input as input_module
 from input.configuration import resume_contract
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.runtime_dispatch import load_benchmark_runtime
+from tests.unit.test_owned_plan import pilot_pin_fixture
 
 
 class ResumeContractTests(unittest.TestCase):
@@ -47,16 +54,41 @@ class ResumeContractTests(unittest.TestCase):
             "configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml",
         ]
 
-        sections = [
-            resume_contract.build_persisted_resume_contract(self._parse_config(path))
-            for path in config_paths
-        ]
+        root = self._repo_root()
+        kube_pins, benchmark_pins = pilot_pin_fixture()
+        with tempfile.TemporaryDirectory() as temporary:
+            private = Path(temporary)
+            software = yaml.safe_load(
+                (root / 'configs/profiles/software/k8s-endpoint-runtime.yaml').read_bytes())
+            software['software']['modules'][0]['config']['image_pins'] = kube_pins
+            software_path = private / 'software.yaml'
+            software_path.write_text(yaml.safe_dump(software), encoding='utf-8')
+            prepared = []
+            for index, relative in enumerate(config_paths):
+                document = yaml.safe_load((root / relative).read_bytes())
+                environment_path = root / 'configs/profiles/environment' / (
+                    document['use']['environment']+'.yaml')
+                environment = yaml.safe_load(environment_path.read_bytes())
+                environment['provider']['config']['base_path'] = str(private / 'runtime')
+                environment_path = private / f'environment-{index}.yaml'
+                environment_path.write_text(yaml.safe_dump(environment), encoding='utf-8')
+                document['use'] = {'environment': str(environment_path),
+                                   'software': str(software_path)}
+                if 'benchmark' in document:
+                    document['benchmark']['config']['image_pins'] = benchmark_pins
+                path = private / Path(relative).name
+                path.write_text(yaml.safe_dump(document), encoding='utf-8')
+                prepared.append(prepare_lock(resolve_experiment(path)))
 
-        self.assertEqual(len({section["hash"] for section in sections}), 1)
-        details = sections[0]["details"]
-        self.assertNotIn("benchmark", details)
-        self.assertEqual(details["provider"]["name"], "qemu")
-        self.assertEqual(details["software"]["resource_manager"], "kubernetes")
+            self.assertEqual([item.experiment.run.targets for item in prepared],
+                             [('infrastructure',), ('software',), ('benchmark',)])
+            self.assertEqual([item.experiment.run.required_prior_phase for item in prepared],
+                             [None, 'infrastructure', 'software'])
+            self.assertEqual([item.experiment.provider.config['delete_on_exit']
+                              for item in prepared], [False, False, True])
+            self.assertEqual(len({item.resume_fingerprint for item in prepared}), 1)
+            self.assertEqual(load_benchmark_runtime(prepared[-1], repo_root=root).procedure_id,
+                             'image_classification')
 
     def test_contract_hash_changes_on_real_topology_drift(self):
         config = self._parse_config(
