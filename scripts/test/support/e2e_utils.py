@@ -27,10 +27,22 @@ _ORCHESTRATOR_MODULE_TYPES = ("none", "kubernetes", "kubeedge", "kubecontrol", "
 _VERIFY_NETWORK_PROFILES = None
 
 
+def is_operational_case(path):
+    """Identify the six maintained public operational selections, not private copies."""
+    root = Path(__file__).resolve().parents[3] / 'configs/experiments'
+    names = {
+        'smoke/infra_one_vm.yaml', 'smoke/software_k8s_two_vm.yaml',
+        'smoke/network_netperf_two_vm.yaml', 'benchmark_smoke/01_infra_k8s_three_vm.yaml',
+        'benchmark_smoke/02_software_k8s_three_vm.yaml',
+        'benchmark_smoke/03_application_k8s_image_classification.yaml',
+    }
+    return Path(path).resolve() in {root / name for name in names}
+
+
 def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=None,
                            middle_ip=None, middle_ip_base=None,
                            external_physical_machines=None, delete_on_exit=False):
-    """Prepare one explicit fresh admitted case without rewriting operator inputs."""
+    """Prepare one explicit admitted case without rewriting operator inputs."""
     # Preserve legacy import/initialization behavior until the admitted path is selected.
     # pylint: disable=import-outside-toplevel
     from input.configuration.resolve_experiment import resolve_experiment
@@ -40,8 +52,6 @@ def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=Non
     source = Path(config_path).expanduser().resolve(strict=True)
     prepared = prepare_lock(resolve_experiment(source))
     experiment = prepared.experiment
-    if experiment.run.required_prior_phase is not None or experiment.run.prepare_for_resume:
-        raise ValueError('canonical runner first packet requires a fresh case, not a retained leg')
     if not re.fullmatch('[0-9a-f]{32}', run_id) or UUID(hex=run_id).version != 4:
         raise ValueError('canonical runner requires a fresh UUID4')
     options = experiment.provider.config
@@ -58,13 +68,20 @@ def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=Non
         assertions += (external == tuple(options['external_physical_machines']),)
     if not all(assertions):
         raise ValueError('canonical runner flags must equal admitted inputs; no overrides')
-    admission = load_admission(Path(admission_path))
+    admission = load_admission(Path(admission_path),
+                               retained=experiment.run.required_prior_phase is not None)
     if Path(options['base_path']) != admission.base_path:
         raise ValueError('canonical case base path differs from operator admission')
     if os.path.lexists(admission.evidence_root/run_id):
         raise ValueError('canonical runner invocation evidence already exists')
-    return {'prepared': prepared, 'admission': admission, 'run_id': run_id,
-            'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+    context = {'prepared': prepared, 'admission': admission, 'run_id': run_id,
+               'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+    if experiment.run.required_prior_phase is not None:
+        # The runtime compares these same bytes again inside its retained guest guard.
+        from modules.infrastructure.qemu.phase_attempt import _private_bytes
+        raw = _private_bytes(admission.base_path / '.continuum/state.json')
+        context['expected_state_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
+    return context
 
 
 def detect_canonical_success(stdout, stderr, exit_code, context):
@@ -73,13 +90,16 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
     # pylint: disable=import-outside-toplevel
     from input.configuration.resolved_lock import load_lock, prepare_lock
     from modules.benchmarks.result_bundle import load_result_bundle
-    from modules.pilot_execution import read_fresh_phase_result
+    from modules.pilot_execution import read_fresh_phase_result, read_retained_phase_result
     from modules.infrastructure.qemu.phase_attempt import _private_bytes
 
     del stderr  # The actual exit code and structured receipts remain authoritative.
     prepared = context['prepared']
     benchmark = prepared.experiment.benchmark
     basename = 'result.json' if 'benchmark' in prepared.plan.targets else 'phase_leg.json'
+    if (prepared.experiment.run.prepare_for_resume
+        or prepared.experiment.run.targets == ('software',)):
+        basename = 'retained_leg.json'
     expected = context['admission'].evidence_root/context['run_id']/basename
     binding = {'execution_contract': 'canonical-v2', 'run_id': context['run_id'],
                'lock_sha256': context['lock_sha256'], 'receipt_path': str(expected)}
@@ -103,7 +123,15 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
         if _stdout_has_fatal_ansible_failure(stdout):
             return False, 'Ansible reported FAILED in stdout despite exit_code=0', binding
         if basename == 'phase_leg.json':
-            read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
+            receipt = read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
+            binding['deployment_state'] = receipt['deployment_state']
+            network = prepared.experiment.infrastructure.network
+            if (context.get('success_detection', {}).get('canonical_network_validation')
+                and (network.emulation or prepared.experiment.provider.config.get('netperf'))):
+                _canonical_network_result(expected.parent, prepared)
+        elif basename == 'retained_leg.json':
+            receipt = read_retained_phase_result(expected.parent, prepared, run_id=context['run_id'])
+            binding['deployment_state'] = receipt['deployment_state']
         else:
             receipt = load_result_bundle(expected.parent)
             lock = receipt['artifacts'].get('experiment.lock', {})
@@ -127,12 +155,125 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
             )
             if not all(valid):
                 raise ValueError('portable outcome, identity, artifacts or cleanup failed')
+            criteria = context.get('success_detection', {})
+            if 'canonical_classification_latency_max_ms' in criteria:
+                _canonical_classification_metrics(expected.parent, prepared, receipt,
+                    criteria['canonical_classification_latency_max_ms'])
         return True, 'Success: canonical invocation receipt and exact lock verified', binding
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         if exit_code != 0:
             binding['evidence_error'] = str(error)
             return False, f'Exit code {exit_code} (expected 0)', binding
         return False, 'Canonical evidence failed: '+str(error), binding
+
+
+def _canonical_network_result(directory, prepared):
+    """Compare bound native observations with the exact directed plan, without probes."""
+    from dataclasses import asdict  # pylint: disable=import-outside-toplevel
+    from infrastructure.directed_links import (
+        NetperfObservation, collect_observations, plan_netperf, plan_static_links, render_tc,
+    )
+    from modules.infrastructure.qemu.deployment_state import GuestAllocation
+    from modules.infrastructure.qemu.tc_policy import compare
+
+    report = json.loads((directory / 'network_validation.json').read_bytes())
+    state = json.loads((directory / 'deployment_state.json').read_bytes())
+    guests = state['guests']
+    allocations = tuple(GuestAllocation(**{key: guest[key] for key in
+                        ('vm_id', 'owner_id', 'name', 'ip')}) for guest in guests)
+    infrastructure = prepared.experiment.infrastructure
+    links = plan_static_links(infrastructure.network, infrastructure.resources, allocations,
+                              endpoint_pairs=infrastructure.network.endpoint_pairs)
+    plain = lambda rows: json.loads(json.dumps([asdict(row) for row in rows], default=str))
+    if (report['bindings'] != guests or report['allocations'] != plain(allocations)
+        or report['links'] != plain(links)):
+        raise ValueError('network observations differ from bound guests or directed plan')
+    interfaces = {int(key): value for key, value in report['interfaces'].items()}
+    commands = render_tc(links, interfaces)
+    expected_status = 'passed_selected_policy_fields' if commands else 'not_applicable_no_shaped_links'
+    if report['effective_tc_comparison'] != expected_status:
+        raise ValueError('network report lacks selected traffic-control policy validation')
+    for vm_id, argv in commands.items():
+        native = report['native_tc'][str(vm_id)]
+        if json.loads(native['raw']) != native['data']:
+            raise ValueError('network native traffic-control raw/parsed observations differ')
+        fields = compare(argv, interfaces[vm_id], native['data'],
+                         report['effective_tc'][str(vm_id)]['filter']['raw'])
+        if json.loads(json.dumps(fields)) != report['effective_tc_fields'][str(vm_id)]:
+            raise ValueError('network selected policy fields differ from native observations')
+    if prepared.experiment.provider.config.get('netperf'):
+        probes = plan_netperf(links)
+        observations = tuple(NetperfObservation(**row) for row in report['observations'])
+        if (report['probes'] != plain(probes)
+            or report['measurements'] != plain(collect_observations(probes, observations))):
+            raise ValueError('network measurements differ from exact native probe observations')
+
+
+def _canonical_classification_metrics(directory, prepared, receipt, maximum):
+    """Re-extract the existing bound native samples; apply the historical RTT bound."""
+    from io import StringIO  # pylint: disable=import-outside-toplevel
+    from modules.benchmarks.image_classification.measurements import extract
+
+    if (prepared.experiment.benchmark.descriptor.name != 'image_classification'
+        or isinstance(maximum, bool) or not isinstance(maximum, (int, float))
+        or not math.isfinite(maximum) or maximum <= 0):
+        raise ValueError('invalid canonical classification latency criterion')
+    artifacts = receipt['artifacts']
+    def artifact(role):
+        return directory / artifacts[role]['path']
+    metadata = json.loads(artifact('measurement.json').read_bytes())
+    options = prepared.experiment.benchmark.config
+    expected = options['frequency'] * options['duration']
+    publishers = [vm.vm_id for vm in prepared.experiment.infrastructure.resources
+                  if vm.tier == 'endpoint']
+    counts = {'subscriber': expected * len(publishers),
+              **{f'publisher.{vm}': expected for vm in publishers}}
+    demand = {'frequency_hz_per_publisher': options['frequency'],
+              'duration_seconds': options['duration'], 'publisher_count': len(publishers),
+              'kind': 'configured_nominal_demand_not_observed_offer_rate'}
+    components = []
+    paths = {value['path'] for value in artifacts.values()}
+    for item in metadata['components'].values():
+        if item['artifact'] not in paths or item['image'] not in receipt['observed_images']:
+            raise ValueError('measurement native stream or image is not bundle-bound')
+        components.append({key: item[key] for key in
+                           ('role', 'vm_id', 'container_id', 'image', 'artifact')}
+                          | {'format': item['native_format'],
+                             'raw': (directory / item['artifact']).read_bytes()})
+    samples, extracted, _optional = extract(components, counts, configured_demand=demand)
+    if (samples != artifact('samples.csv').read_bytes() or extracted != metadata
+        or metadata['unavailable_components']):
+        raise ValueError('classification samples differ from native extraction or configured demand')
+    rows = list(csv.DictReader(StringIO(samples.decode('utf-8'))))
+    required = {'subscriber.service': counts['subscriber'],
+                'subscriber.one_way': counts['subscriber'],
+                **{f'publisher.{vm}.{metric}': expected for vm in publishers
+                   for metric in ('payload', 'preparation', 'source_stamp_reply')}}
+    for name, count in required.items():
+        series = metadata['series'][name]
+        if series['raw_count'] != count or series['expected_count'] != count:
+            raise ValueError('classification series differs from configured raw count: '+name)
+        component, _separator, metric = name.rpartition('.')
+        invalid = [row for row in rows if row['component'] == component
+                   and row['metric'] == metric and row['valid'] != 'True']
+        cross_clock_only = (name == 'subscriber.one_way' and invalid
+                            and series.get('unavailable_reason') == 'excluded_records'
+                            and all(row['exclusion_reason'] == 'negative_cross_clock'
+                                    and int(row['raw_value']) < 0 for row in invalid))
+        if not series['complete'] and not cross_clock_only:
+            raise ValueError('classification required native series is unavailable: '+name)
+    for vm_id in publishers:
+        values = [float(row['raw_value']) / 1e6 for row in rows
+                  if row['component'] == f'publisher.{vm_id}' and row['metric'] == 'source_stamp_reply'
+                  and row['valid'] == 'True' and row['retained_by_historical_trim'] == 'True']
+        if not values or any(not math.isfinite(value) or not 0 <= value <= maximum
+                             for value in values):
+            raise ValueError('classification publisher round-trip samples violate latency bound')
+        mean = sum(values) / len(values)
+        reported = receipt['metrics'].get(f'publisher.{vm_id}.latency_avg')
+        if (isinstance(reported, bool) or not isinstance(reported, (int, float))
+            or not math.isfinite(reported) or not math.isclose(reported, mean, rel_tol=1e-12)):
+            raise ValueError('classification latency metric differs from native samples')
 
 
 def _load_verify_network_profiles():
@@ -195,6 +336,14 @@ def discover_config_files(
     if provider:
         filtered_files = []
         for config_file in config_files:
+            if manifest and manifest.get('admissions'):
+                from input.configuration.resolve_experiment import resolve_experiment
+
+                mapping = canonical_case_mapping(config_file, manifest)
+                actual = resolve_experiment(Path(mapping['experiment']))
+                if actual.provider.descriptor.name == provider:
+                    filtered_files.append(config_file)
+                continue
             try:
                 parsed = parse_config_simple(config_file)
                 if parsed.get("infrastructure", {}).get("provider") == provider:
@@ -1370,7 +1519,7 @@ def save_test_results(results: List[Dict], output_dir: str) -> str:
     timestamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime())
     results_file = os.path.join(output_dir, f"test_results_{timestamp}.json")
     artifacts_dir = os.path.join(output_dir, f"test_results_{timestamp}")
-    os.makedirs(artifacts_dir, exist_ok=True)
+    os.makedirs(artifacts_dir, exist_ok=False)
 
     serialized_results = []
     for index, result in enumerate(results, 1):
@@ -1405,7 +1554,7 @@ def save_test_results(results: List[Dict], output_dir: str) -> str:
         serialized["metadata_artifact"] = metadata_path
         serialized_results.append(serialized)
 
-    with open(results_file, "w", encoding="utf-8") as f:
+    with open(results_file, "x", encoding="utf-8") as f:
         json.dump(
             {
                 "timestamp": timestamp,
@@ -1432,15 +1581,133 @@ def load_test_manifest(manifest_path: str) -> Optional[Dict]:
     Returns:
         Manifest dictionary or None if file doesn't exist
     """
-    if not os.path.exists(manifest_path):
-        return None
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError('duplicate manifest key: '+key)
+            result[key] = value
+        return result
 
-    try:
-        with open(manifest_path, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except (json.JSONDecodeError, IOError) as e:
-        print(f"Warning: Could not load manifest {manifest_path}: {e}")
+    with open(manifest_path, encoding='utf-8') as stream:
+        manifest = json.load(stream, object_pairs_hook=pairs)
+    if not isinstance(manifest, dict) or set(manifest) - {'include', 'exclude', 'admissions'}:
+        raise ValueError('manifest must contain only include, exclude and admissions')
+    for name in ('include', 'exclude'):
+        values = manifest.get(name, [])
+        if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
+            raise ValueError('manifest '+name+' must be a list of nonempty patterns')
+    admissions = manifest.get('admissions', {})
+    if not isinstance(admissions, dict):
+        raise ValueError('manifest admissions must be an explicit case mapping')
+    for selection, entry in admissions.items():
+        if (not isinstance(selection, str) or not selection
+            or not isinstance(entry, dict) or set(entry) != {'experiment', 'admission'}
+            or any(not isinstance(v, str) or not Path(v).is_absolute() for v in entry.values())):
+            raise ValueError('manifest admissions require exact experiment/admission absolute paths')
+    return manifest
+
+
+def canonical_case_mapping(selection, manifest):
+    """Bind a selected public case to an equivalent explicit operator copy."""
+    from input.configuration.yaml_io import load_yaml  # pylint: disable=import-outside-toplevel
+
+    entries = manifest.get('admissions', {}) if manifest else {}
+    key = Path(selection).as_posix()
+    entry = entries.get(key)
+    if entry is None:
+        if entries:
+            raise ValueError('manifest lacks the selected case admission: '+key)
         return None
+    public = load_yaml(Path(selection))
+    private = load_yaml(Path(entry['experiment']))
+    # Profiles carry host addresses, users, archive locators and platform software pins.
+    # The workload's protocol/resources/counts/phase/topology remain the selected case.
+    for document in (public, private):
+        document.pop('use', None)
+        document.get('benchmark', {}).get('config', {}).pop('image_pins', None)
+    if public != private:
+        raise ValueError('operator experiment changes the selected case protocol or resources')
+    from input.configuration.resolve_experiment import resolve_experiment
+    from input.configuration.image_requirements import expected_source_manifest_digest
+
+    selected = resolve_experiment(Path(selection))
+    actual = resolve_experiment(Path(entry['experiment']))
+    def roster(experiment):
+        return [(item.id, item.descriptor.name, item.assigned_vm_ids,
+                 {key: value for key, value in item.config.items()
+                  if key not in ('image_pins', 'flannel_manifest_sha256')})
+                for item in experiment.software]
+    if (selected.provider.descriptor.name != actual.provider.descriptor.name
+        or roster(selected) != roster(actual)):
+        raise ValueError('operator profiles change the selected software protocol or placement')
+    locators = {'base_path', 'ip', 'external_physical_machines', 'placement'}
+    if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):
+        # Fresh matrix children explicitly request teardown through the existing wrapper flag.
+        locators.add('delete_on_exit')
+    def provider_policy(experiment):
+        values = {key: value for key, value in experiment.provider.config.items()
+                  if key not in locators}
+        values.setdefault('guest_release', '20.04')
+        return values
+    if provider_policy(selected) != provider_policy(actual):
+        raise ValueError('operator profile changes the selected provider/resource/teardown policy')
+    if is_operational_case(selection):
+        from input.configuration.resolved_lock import prepare_lock
+
+        prepared = prepare_lock(actual)
+        if any(module.descriptor.name == 'kubernetes' for module in actual.software):
+            software_phase, = (phase for phase in prepared.plan.phases if phase.phase == 'software')
+            if len(software_phase.images) != 9:
+                raise ValueError('operational Kubernetes requires all seven stock and two Flannel pins')
+        if actual.benchmark is not None:
+            from modules.runtime_dispatch import load_benchmark_runtime
+
+            load_benchmark_runtime(prepared, repo_root=Path(__file__).resolve().parents[3])
+    if (Path(selection).name in ('infra_one_vm.yaml', 'network_netperf_two_vm.yaml')
+        and actual.software):
+        raise ValueError('operational infrastructure-only cases require an empty software roster')
+    if selected.benchmark and selected.benchmark.descriptor.name == 'image_classification':
+        pins = actual.benchmark.config.get('image_pins', {})
+        identities = {
+            'publisher': ('sha256:554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
+                          'sha256:c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f'),
+            'subscriber': ('sha256:144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
+                           'sha256:683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359'),
+        }
+        if (set(pins) != set(identities) or any(
+            (expected_source_manifest_digest(pins[role]['source_ref']),
+             pins[role]['config_digest']) != identity for role, identity in identities.items())):
+            raise ValueError('operational classification requires the accepted immutable A3 pair')
+    return {**entry, 'selection_path': str(Path(selection).resolve(strict=True)),
+            'selection_sha256': 'sha256:'+hashlib.sha256(Path(selection).read_bytes()).hexdigest(),
+            'experiment_sha256': 'sha256:'+hashlib.sha256(Path(entry['experiment']).read_bytes()).hexdigest(),
+            'equivalence_policy': 'profiles-and-immutable-workload-image-locators-only-v1'}
+
+
+def validate_canonical_admissions(selections, manifest):
+    """Read every selected authority before a seed can retain guests; never probe hosts."""
+    from input.configuration.resolve_experiment import resolve_experiment
+    from input.configuration.resolved_lock import prepare_lock
+    from modules.pilot_execution import load_admission
+    from modules.infrastructure.qemu.runtime import validate_owner_admissions
+
+    retained_chain = None
+    for selection in selections:
+        mapping = canonical_case_mapping(selection, manifest)
+        experiment = resolve_experiment(Path(mapping['experiment']))
+        # Future software/benchmark state does not exist until its predecessor completes.
+        # The child still performs full fresh/retained admission again before effects.
+        admission = load_admission(Path(mapping['admission']), retained=True)
+        if Path(experiment.provider.config['base_path']) != admission.base_path:
+            raise ValueError('selected admission base differs from its actual experiment')
+        validate_owner_admissions(admission.physical_hosts,
+                                  experiment.provider.config['external_physical_machines'])
+        if is_operational_case(selection) and Path(selection).parent.name == 'benchmark_smoke':
+            identity = (admission, prepare_lock(experiment).resume_fingerprint)
+            if retained_chain is not None and identity != retained_chain:
+                raise ValueError('operational retained legs require one compatible base and admission')
+            retained_chain = identity
 
 
 def calculate_total_cores(config: Dict) -> int:

@@ -831,6 +831,130 @@ class RunSingleTestTests(unittest.TestCase):
         legacy.assert_not_called()
         rewrite.assert_not_called()
 
+    def test_manifest_selects_private_copy_with_actual_admission_and_current_cli_receipt(self):
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        selection = fixture.fresh_case(software=False, delete=True)
+        source = selection.with_name('operator-copy.yaml')
+        source.write_bytes(selection.read_bytes())
+        manifest = {'admissions': {str(selection): {'experiment': str(source),
+                                                   'admission': str(fixture.path)}}}
+        def child(argv, **kwargs):
+            self.assertEqual(argv[-1], str(source))
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
+                code = fixture.invoke(installed_runtime=True, source=source, cli=True)
+            return _mock_process(code, output.getvalue().encode(), b'')
+        with mock.patch.dict(os.environ, {}, clear=True), \
+                mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child), \
+                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError):
+            result = run_tests_module.run_single_test(str(selection), {}, manifest=manifest)
+        self.assertTrue(result['success'], result)
+        self.assertEqual(result['config_path'], str(selection))
+        self.assertEqual(result['case_binding']['experiment'], str(source))
+        self.assertNotEqual(result['case_binding']['selection_path'], str(source))
+
+    def test_manifest_sequence_carries_immutable_snapshot_and_stops_on_any_failure(self):
+        manifest = {'admissions': {'one': {}, 'two': {}, 'three': {}}}
+        results = [{'success': True, 'execution_time': 0, 'success_reason': 'ok',
+                    'deployment_state': {'sha256': 'sha256:'+'a'*64}},
+                   {'success': False, 'execution_time': 0, 'error': 'cleanup uncertain'}]
+        with mock.patch.object(run_tests_module.test_utils, 'validate_canonical_admissions'), \
+                mock.patch.object(run_tests_module, '_run_single_test', side_effect=results) as run:
+            actual = run_tests_module.run_tests(['one', 'two', 'three'], {}, manifest=manifest)
+        self.assertEqual(len(actual), 2)
+        self.assertEqual(run.call_args_list[1].kwargs['predecessor_state_sha256'], 'sha256:'+'a'*64)
+
+    def test_mapped_smoke_suite_runs_three_fresh_children_without_state_handoff(self):
+        """Actual suite/runner/CLI receipts keep unrelated fresh snapshots independent."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixtures, admissions = {}, {}
+            for _index in range(3):
+                fixture = pilot_fixture.PilotExecutionTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                source = fixture.fresh_case(software=False, delete=True)
+                fixtures[str(source)] = fixture
+                admissions[str(source)] = {'experiment': str(source),
+                                           'admission': str(fixture.path)}
+            manifest = root / 'manifest.json'
+            manifest.write_text(json.dumps({'admissions': admissions}))
+            children = []
+            def child(argv, **kwargs):
+                self.assertNotIn('CONTINUUM_PILOT_EXPECTED_STATE_SHA256', kwargs['env'])
+                children.append(argv[-1])
+                fixture = fixtures[argv[-1]]
+                output = io.StringIO()
+                with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
+                    code = fixture.invoke(installed_runtime=True, source=Path(argv[-1]), cli=True)
+                return _mock_process(code, output.getvalue().encode(), b'')
+            with mock.patch.dict(os.environ, {'CONTINUUM_TEST_RESULTS_DIR': str(root / 'reports')},
+                                 clear=True), \
+                    mock.patch.object(sys, 'argv', ['run_tests.py', '--suite', 'smoke',
+                                                  '--manifest', str(manifest)]), \
+                    mock.patch.object(run_tests_module, 'validate_suite_prerequisites', return_value=[]), \
+                    mock.patch.object(run_tests_module, 'validate_suite_prerequisite_checks', return_value=[]), \
+                    mock.patch.object(run_tests_module.test_utils, 'discover_config_files',
+                                      return_value=list(fixtures)), \
+                    mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child), \
+                    mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError), \
+                    redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as stopped:
+                run_tests_module.main()
+            self.assertEqual(stopped.exception.code, 0)
+            self.assertEqual(children, list(fixtures))
+            report, = (root / 'reports').glob('test_results_*.json')
+            results = json.loads(report.read_bytes())
+            self.assertEqual((results['total_tests'], results['passed']), (3, 3))
+            self.assertTrue(all('deployment_state' in item for item in results['results']))
+
+    def test_later_invalid_mapped_admission_refuses_every_child_before_seed(self):
+        for problem in ('missing', 'malformed', 'base', 'uid', 'remote-owner'):
+            with self.subTest(problem=problem):
+                fixtures, admissions = {}, {}
+                for _index in range(3):
+                    fixture = pilot_fixture.PilotExecutionTests()
+                    fixture.setUp()
+                    self.addCleanup(fixture.doCleanups)
+                    source = fixture.fresh_case(software=False, delete=True)
+                    fixtures[str(source)] = fixture
+                    admissions[str(source)] = {'experiment': str(source),
+                                               'admission': str(fixture.path)}
+                last = fixture
+                if problem == 'missing':
+                    last.path.unlink()
+                elif problem == 'malformed':
+                    last.path.write_bytes(b'{broken')
+                elif problem == 'base':
+                    other = last.root / 'wrong-base'
+                    other.mkdir(mode=0o711)
+                    last.raw['base_path'] = str(other)
+                    last.write_admission()
+                elif problem == 'uid':
+                    last.raw['uid'] += 1
+                    last.write_admission()
+                else:
+                    import yaml
+                    path = last.root / 'environment.yaml'
+                    environment = yaml.safe_load(path.read_bytes())
+                    environment['provider']['config']['external_physical_machines'] = ['owner@node.invalid']
+                    path.write_text(yaml.safe_dump(environment))
+                with mock.patch.dict(os.environ, {}, clear=True), \
+                        mock.patch.object(run_tests_module.subprocess, 'Popen') as popen, \
+                        self.assertRaises((OSError, ValueError)):
+                    run_tests_module.run_tests(list(fixtures), {},
+                                              manifest={'admissions': admissions})
+                popen.assert_not_called()
+
+    def test_public_operational_case_without_mapping_cannot_launch_legacy_path(self):
+        path = Path(__file__).resolve().parents[2] / 'configs/experiments/smoke/infra_one_vm.yaml'
+        with mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
+            result = run_tests_module.run_single_test(str(path), {})
+        self.assertFalse(result['success'])
+        self.assertIn('--manifest', result['error'])
+        popen.assert_not_called()
+
     def test_canonical_input_change_or_legacy_criteria_refuses_launch(self):
         """Disallow silent input rewriting and legacy evidence-policy substitution."""
         for kind in ('override', 'criteria', 'nested-network', 'nested-markers', 'malformed'):

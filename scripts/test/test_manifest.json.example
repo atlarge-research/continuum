@@ -5,5 +5,31 @@
   ],
   "exclude": [
     "**/*template*.yaml"
-  ]
+  ],
+  "admissions": {
+    "configs/experiments/smoke/infra_one_vm.yaml": {
+      "experiment": "/absolute/private/experiments/infra_one_vm.yaml",
+      "admission": "/absolute/private/admissions/infra_one_vm.json"
+    },
+    "configs/experiments/smoke/software_k8s_two_vm.yaml": {
+      "experiment": "/absolute/private/experiments/software_k8s_two_vm.yaml",
+      "admission": "/absolute/private/admissions/software_k8s_two_vm.json"
+    },
+    "configs/experiments/smoke/network_netperf_two_vm.yaml": {
+      "experiment": "/absolute/private/experiments/network_netperf_two_vm.yaml",
+      "admission": "/absolute/private/admissions/network_netperf_two_vm.json"
+    },
+    "configs/experiments/benchmark_smoke/01_infra_k8s_three_vm.yaml": {
+      "experiment": "/absolute/private/experiments/01_infra_k8s_three_vm.yaml",
+      "admission": "/absolute/private/admissions/benchmark_k8s_resume.json"
+    },
+    "configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml": {
+      "experiment": "/absolute/private/experiments/02_software_k8s_three_vm.yaml",
+      "admission": "/absolute/private/admissions/benchmark_k8s_resume.json"
+    },
+    "configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml": {
+      "experiment": "/absolute/private/experiments/03_application_k8s_image_classification.yaml",
+      "admission": "/absolute/private/admissions/benchmark_k8s_resume.json"
+    }
+  }
 }

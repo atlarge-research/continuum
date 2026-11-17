@@ -13,8 +13,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 import yaml
+from dataclasses import replace
 
-from input.configuration import resume_contract, yaml_parser
+from input.configuration import resume_contract, yaml_parser, yaml_io
 from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
@@ -38,6 +39,245 @@ NETWORK_RESULTS_TIMESTAMP = "2026-05-21_15:30:42"
 
 class CanonicalRunnerEvidenceTests(unittest.TestCase):
     """Use real coordinator phase receipts to check the runner's offline evidence boundary."""
+
+    def test_canonical_classification_reads_native_samples_and_keeps_clock_exclusions(self):
+        from tests.unit.test_owned_plan import OwnedPlanTests
+        from tests.unit.test_classification_measurements import component, worker
+        from tests.unit.test_scoped_image_classification import _publisher_logs
+        from modules.benchmarks.image_classification.measurements import extract
+        fixture = OwnedPlanTests()
+        fixture.setUp()
+        experiment = fixture._pinned_experiment()
+        experiment = replace(experiment, benchmark=replace(experiment.benchmark,
+            config={**experiment.benchmark.config, 'frequency': 1, 'duration': 2}))
+        prepared = prepare_lock(experiment)
+        publishers = [vm.vm_id for vm in experiment.infrastructure.resources if vm.tier == 'endpoint']
+        subscriber = worker((100, 100, 100, 100)).replace(b'Latency (ns): 100',
+                                                       b'Latency (ns): -1', 2)
+        components = [component('subscriber', subscriber, cri=True)]
+        for vm_id in publishers:
+            item = component('publisher', ('\n'.join(_publisher_logs())+'\n').encode(), vm_id=vm_id)
+            item['artifact'] = f'benchmark/publisher.{vm_id}.stdout'
+            components.append(item)
+        demand = {'frequency_hz_per_publisher': 1, 'duration_seconds': 2,
+                  'publisher_count': len(publishers),
+                  'kind': 'configured_nominal_demand_not_observed_offer_rate'}
+        samples, metadata, _ = extract(components, {'subscriber': 2*len(publishers),
+            **{f'publisher.{vm}': 2 for vm in publishers}}, configured_demand=demand)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'benchmark').mkdir()
+            receipt = {'observed_images': [c['image'] for c in components],
+                       'metrics': {f'publisher.{vm}.latency_avg': .0015 for vm in publishers},
+                       'artifacts': {}}
+            for role, data in [('samples.csv', samples), ('measurement.json', json.dumps(metadata).encode()),
+                               *((c['artifact'], c['raw']) for c in components)]:
+                path = role if role.startswith('benchmark/') else 'benchmark/'+role
+                (directory / path).write_bytes(data)
+                receipt['artifacts'][role] = {'path': path}
+            test_utils._canonical_classification_metrics(directory, prepared, receipt, 600000.)
+            configured = prepare_lock(replace(experiment, benchmark=replace(experiment.benchmark,
+                config={**experiment.benchmark.config, 'duration': 30})))
+            short_samples, short_metadata, _ = extract(components,
+                {'subscriber': 30*len(publishers), **{f'publisher.{vm}': 30 for vm in publishers}},
+                configured_demand={**demand, 'duration_seconds': 30})
+            (directory / 'benchmark/samples.csv').write_bytes(short_samples)
+            (directory / 'benchmark/measurement.json').write_text(json.dumps(short_metadata))
+            with self.assertRaisesRegex(ValueError, 'configured raw count'):
+                test_utils._canonical_classification_metrics(directory, configured, receipt, 600000.)
+            malformed = [dict(item) for item in components]
+            malformed[1]['raw'] = malformed[1]['raw'].replace(b'Sending data (bytes):',
+                                                             b'Sending data (ns):', 1)
+            unavailable_samples, unavailable_metadata, _ = extract(malformed,
+                {'subscriber': 2*len(publishers), **{f'publisher.{vm}': 2 for vm in publishers}},
+                configured_demand=demand)
+            (directory / malformed[1]['artifact']).write_bytes(malformed[1]['raw'])
+            (directory / 'benchmark/samples.csv').write_bytes(unavailable_samples)
+            (directory / 'benchmark/measurement.json').write_text(json.dumps(unavailable_metadata))
+            with self.assertRaisesRegex(ValueError, 'required native series is unavailable'):
+                test_utils._canonical_classification_metrics(directory, prepared, receipt, 600000.)
+            (directory / components[1]['artifact']).write_bytes(components[1]['raw'])
+            (directory / 'benchmark/samples.csv').write_bytes(samples)
+            (directory / 'benchmark/measurement.json').write_text(json.dumps(metadata))
+            with self.assertRaisesRegex(ValueError, 'latency bound'):
+                test_utils._canonical_classification_metrics(directory, prepared, receipt, .0001)
+            receipt['metrics'][f'publisher.{publishers[0]}.latency_avg'] = 999
+            with self.assertRaisesRegex(ValueError, 'differs from native'):
+                test_utils._canonical_classification_metrics(directory, prepared, receipt, 600000.)
+            (directory / 'benchmark/samples.csv').write_bytes(samples+b'corrupt')
+            with self.assertRaisesRegex(ValueError, 'native extraction'):
+                test_utils._canonical_classification_metrics(directory, prepared, receipt, 600000.)
+
+    def test_canonical_network_rechecks_actual_native_producer_report(self):
+        from tests.unit.test_qemu_directed_links import QemuDirectedLinksTests
+        from tests.unit.test_directed_links import _fixture, _network
+        from modules.infrastructure.qemu import directed_links
+        from dataclasses import asdict
+        fixture = QemuDirectedLinksTests()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            launch, deployment = fixture.launch(root)
+            launch.config['qemu_netperf'] = True
+            deployment.bindings = deployment.allocations
+            fixture.transport(launch)
+            transport = launch.owner.process.side_effect
+            def probes(config, argv, **kwargs):
+                if argv[0] == 'netperf':
+                    return [(['1,90000,100000,1,2,3,4,5' if 'TCP_RR' in argv else '6.5'], [])]
+                return transport(config, argv, **kwargs)
+            launch.owner.process.side_effect = probes
+            with mock.patch.object(directed_links, '_Netserver'):
+                report_path = directed_links.apply(launch, deployment)
+            report = json.loads(report_path.read_bytes())
+            directory = report_path.parent
+            (directory / 'deployment_state.json').write_text(json.dumps(
+                {'guests': [asdict(guest) for guest in deployment.bindings]}))
+            prepared = SimpleNamespace(experiment=SimpleNamespace(
+                provider=SimpleNamespace(config={'netperf': True}),
+                infrastructure=SimpleNamespace(network=_network(), resources=_fixture(('cloud', 'endpoint'))[0])))
+            test_utils._canonical_network_result(directory, prepared)
+            for key in ('measurements', 'links', 'effective_tc_fields', 'observations'):
+                changed = dict(report)
+                changed[key] = [] if isinstance(report[key], list) else {}
+                report_path.write_text(json.dumps(changed))
+                with self.subTest(key=key), self.assertRaises((ValueError, KeyError)):
+                    test_utils._canonical_network_result(directory, prepared)
+
+    def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
+        from tests.unit.test_owned_plan import pilot_pin_fixture
+        from modules.runtime_dispatch import load_benchmark_runtime
+        root = Path(__file__).resolve().parents[2]
+        authority = pilot_fixture.PilotExecutionTests()
+        authority.setUp()
+        self.addCleanup(authority.doCleanups)
+        with tempfile.TemporaryDirectory() as temporary:
+            private = Path(temporary)
+            none = private / '.continuum/configs/profiles/software/operational-none.yaml'
+            none.parent.mkdir(parents=True)
+            none.write_text(yaml.safe_dump({'kind': 'ContinuumSoftware', 'schema_version': 1,
+                                           'software': {'modules': []}}))
+            cases = [*sorted((root / 'configs/experiments/smoke').glob('*.yaml')),
+                     *sorted((root / 'configs/experiments/benchmark_smoke').glob('*.yaml'))]
+            self.assertEqual(len(cases), 6)
+            chain = {}
+            policies = []
+            fingerprints = []
+            for index, case in enumerate(cases):
+                with self.subTest(case=case.name):
+                    document = yaml.safe_load(case.read_bytes())
+                    environment = yaml.safe_load((root / 'configs/profiles/environment' /
+                        (document['use']['environment']+'.yaml')).read_bytes())
+                    environment['provider']['config']['base_path'] = str(authority.base)
+                    software_name = document['use']['software']
+                    software = (yaml.safe_load(none.read_bytes()) if software_name == 'operational-none'
+                                else yaml.safe_load((root / 'configs/profiles/software' /
+                                     (software_name+'.yaml')).read_bytes()))
+                    for module in software['software']['modules']:
+                        if module['type'] == 'kubernetes':
+                            module['config']['image_pins'] = pilot_pin_fixture()[0]
+                    for name, data in (('environment', environment), ('software', software)):
+                        path = private / f'{index}-{name}.yaml'
+                        path.write_text(yaml.safe_dump(data))
+                        document['use'][name] = './'+path.name
+                    if 'benchmark' in document:
+                        document['benchmark']['config']['image_pins'] = {
+                            role: {'source_ref': f'oci-archive:{private}/{role}.tar@sha256:'+manifest,
+                                   'config_digest': 'sha256:'+config}
+                            for role, manifest, config in (
+                                ('publisher', '554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
+                                 'c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f'),
+                                ('subscriber', '144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
+                                 '683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359'))}
+                    copy = private / case.name
+                    copy.write_text(yaml.safe_dump(document))
+                    original_copy = copy.read_bytes()
+                    original_software = (private / f'{index}-software.yaml').read_bytes()
+                    manifest = {'admissions': {str(case): {'experiment': str(copy),
+                                                          'admission': str(authority.path)}}}
+                    with mock.patch.object(yaml_io.Path, 'home', return_value=private):
+                        binding = test_utils.canonical_case_mapping(str(case), manifest)
+                    self.assertEqual(binding['selection_sha256'],
+                                     'sha256:'+hashlib.sha256(case.read_bytes()).hexdigest())
+                    prepared = prepare_lock(resolve_experiment(copy))
+                    if case.parent.name == 'benchmark_smoke':
+                        chain.update(manifest['admissions'])
+                        policies.append(prepared.experiment.provider.config['delete_on_exit'])
+                        fingerprints.append(prepared.resume_fingerprint)
+                    if 'benchmark' in document:
+                        self.assertEqual(load_benchmark_runtime(prepared, repo_root=root).procedure_id,
+                                         'image_classification')
+                        publisher = document['benchmark']['config']['image_pins']['publisher']
+                        original = publisher['config_digest']
+                        publisher['config_digest'] = 'sha256:'+'f'*64
+                        copy.write_text(yaml.safe_dump(document))
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
+                                self.assertRaisesRegex(ValueError, 'accepted immutable A3 pair'):
+                            test_utils.canonical_case_mapping(str(case), manifest)
+                        publisher['config_digest'] = original
+                    else:
+                        if software_name != 'operational-none':
+                            software['software']['modules'][0]['config'].pop('image_pins')
+                            (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
+                            with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
+                                    self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
+                                test_utils.canonical_case_mapping(str(case), manifest)
+                    document['infrastructure']['clusters'][0]['resources']['vms']['spec']['cores'] += 1
+                    copy.write_text(yaml.safe_dump(document))
+                    with self.assertRaisesRegex(ValueError, 'protocol or resources'):
+                        test_utils.canonical_case_mapping(str(case), manifest)
+                    copy.write_bytes(original_copy)
+                    (private / f'{index}-software.yaml').write_bytes(original_software)
+            self.assertEqual(policies, [False, False, True])
+            self.assertEqual(len(set(fingerprints)), 1)
+            test_utils.validate_canonical_admissions(list(chain), {'admissions': chain})
+            # A fully valid later admission for another empty base still cannot seed this chain.
+            final = next(reversed(chain))
+            copy = Path(chain[final]['experiment'])
+            document = yaml.safe_load(copy.read_bytes())
+            environment_path = private / document['use']['environment']
+            environment = yaml.safe_load(environment_path.read_bytes())
+            other_base = authority.root / 'other-admitted-base'
+            other_base.mkdir(mode=0o711)
+            environment['provider']['config']['base_path'] = str(other_base)
+            environment_path.write_text(yaml.safe_dump(environment))
+            admission_path = authority.root / 'other-admission.json'
+            admission_path.write_text(json.dumps({**authority.raw, 'base_path': str(other_base)}))
+            admission_path.chmod(0o600)
+            chain[final]['admission'] = str(admission_path)
+            with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
+                test_utils.validate_canonical_admissions(list(chain), {'admissions': chain})
+
+    def test_explicit_manifest_is_closed_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'manifest.json'
+            for document in ('{"include":[],"include":[]}', '{"unexpected":true}',
+                             '{"admissions":{"case":{"admission":"/receipt"}}}',
+                             '{"admissions":{"case":{"experiment":"relative",'
+                             '"admission":"/receipt"}}}'):
+                path.write_text(document)
+                with self.subTest(document=document), self.assertRaises(ValueError):
+                    test_utils.load_test_manifest(str(path))
+            with self.assertRaises(OSError):
+                test_utils.load_test_manifest(str(path.parent / 'missing.json'))
+
+    def test_retained_producer_snapshot_binds_current_receipt_and_detects_corruption(self):
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        # Use the actual three-leg coordinator fixture, including both retained producers.
+        result = fixture.benchmark_continuation(producer='retained', produce_entries=True)
+        _events, _root, _state, previous = fixture.continuation
+        from input.configuration.resolved_lock import load_lock
+        from modules.pilot_execution import read_retained_phase_result
+        experiment, _plan = load_lock(previous / 'experiment_lock.json')
+        prepared = prepare_lock(experiment)
+        receipt = read_retained_phase_result(previous, prepared, run_id=previous.name)
+        self.assertNotEqual(receipt['run_id'], json.loads(
+            (previous / 'deployment_state.json').read_bytes())['deployment_id'])
+        self.assertTrue(result.exists())
+        (previous / 'deployment_state.json').write_bytes(b'{}\n')
+        with self.assertRaises(ValueError):
+            read_retained_phase_result(previous, prepared, run_id=previous.name)
 
     def test_current_phase_receipt_is_bound_to_exact_uuid_lock_and_teardown(self):
         """A copied same-lock result cannot satisfy another child invocation."""

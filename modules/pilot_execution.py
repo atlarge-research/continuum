@@ -704,6 +704,7 @@ def _save_phase_state(state_args, state, directory, progress, *, snapshot):
 def run_pilot(
     source, admission_path, *, repo_root, attest_sshd, run_benchmark=None, finalize_result=None,
     benchmark_success_type=None, run_id=None, expected_lock_sha256=None,
+    expected_state_sha256=None,
 ):
     """Run admitted fresh target phases or one supported retained preparation leg."""
     callbacks = (run_benchmark, finalize_result, benchmark_success_type)
@@ -713,6 +714,11 @@ def run_pilot(
         raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    if expected_state_sha256 is not None:
+        if (run_id is None or experiment.run.required_prior_phase is None
+            or not isinstance(expected_state_sha256, str)
+            or not re.fullmatch('sha256:[0-9a-f]{64}', expected_state_sha256)):
+            raise ValueError('expected predecessor state requires a retained runner handoff')
     handoff = {}
     if run_id is not None or expected_lock_sha256 is not None:
         if (not isinstance(run_id, str) or not re.fullmatch('[0-9a-f]{32}', run_id)
@@ -729,6 +735,8 @@ def run_pilot(
         if os.path.lexists(admission.evidence_root/run_id.hex):
             raise ValueError('runner invocation evidence already exists')
         handoff['run_id'] = run_id
+    if expected_state_sha256 is not None:
+        handoff['expected_state_sha256'] = expected_state_sha256
     if experiment.run.targets == ("benchmark",):
         return _run_retained_benchmark(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
@@ -1195,7 +1203,7 @@ def run_retained_leg(source, admission_path, *, repo_root, attest_sshd):
 
 
 def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
-                             run_id=None):
+                             run_id=None, expected_state_sha256=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
     admission = load_admission(admission_path, retained=software)
@@ -1251,6 +1259,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                     )
                     _check_deployment(deployment)
                     write_state(*state_args, state)
+                    _snapshot_retained_state(admission, directory)
                     progress.phase = state.phase_completed
             else:
                 capacities = _admitted_capacities(experiment, admission)
@@ -1264,6 +1273,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                     reserved_ips=admission.reserved_ips, on_verified_exit=finish,
                     **_owner_options(admission),
                 ) as (state, deployment):
+                    _check_expected_state(admission, expected_state_sha256)
                     _snapshot_guest_trust(deployment, directory)
                     progress.deployment_entered = True
                     progress.phase = state.phase_completed
@@ -1282,6 +1292,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                         state, *state_args, "software", datetime.now(timezone.utc),
                     )
                     write_state(*state_args, completed_state)
+                    _snapshot_retained_state(admission, directory)
                     progress.phase = completed_state.phase_completed
                     write_private_receipt(
                         admission.base_path / ".continuum/experiment_lock.json",
@@ -1309,6 +1320,8 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
         write_private_receipt(directory / "retained_leg.json", canonical_json({
             **_leg_receipt(result), "kind": "ContinuumRetainedLeg",
             "same_source_revision": result.same_source_revision,
+            "deployment_state": (_state_snapshot_pin(directory)
+                                 if (directory / 'deployment_state.json').exists() else None),
         }) + b"\n", "retained leg")
     except BaseException as exc:
         if result.primary_failure is None:
@@ -1327,6 +1340,63 @@ def _retained_document(path):
     if not isinstance(value, dict) or canonical_json(value) + b"\n" != raw:
         raise ValueError(f"Expected a canonical retained receipt: {path}")
     return raw, value
+
+
+def _state_snapshot_pin(directory):
+    raw = _private_bytes(directory / 'deployment_state.json')
+    return {'path': 'deployment_state.json', 'size': len(raw),
+            'sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
+
+
+def _snapshot_retained_state(admission, directory):
+    write_private_receipt(directory / 'deployment_state.json',
+                          _private_bytes(admission.base_path / '.continuum/state.json'),
+                          'deployment state snapshot')
+
+
+def _check_expected_state(admission, expected):
+    """Compare the runner predecessor inside the existing retained guest guard."""
+    if expected is not None:
+        raw = _private_bytes(admission.base_path / '.continuum/state.json')
+        if expected != 'sha256:'+hashlib.sha256(raw).hexdigest():
+            raise ValueError('retained predecessor state differs from runner handoff')
+
+
+def read_retained_phase_result(directory, prepared, *, run_id):
+    """Validate an immutable retained leg snapshot without touching live guests."""
+    directory = Path(directory)
+    if directory.resolve(strict=True) != directory:
+        raise ValueError('retained phase result requires a canonical directory')
+    _raw, receipt = _retained_document(directory / 'retained_leg.json')
+    lock, _ = _retained_document(directory / 'experiment_lock.json')
+    _state_raw, state = _retained_document(directory / 'deployment_state.json')
+    expected = {
+        'kind': 'ContinuumRetainedLeg', 'schema_version': 1,
+        'run_id': str(UUID(str(run_id))),
+        'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest(),
+        'phase_completed': prepared.experiment.run.targets[-1],
+        'guests': 'intentionally-retained', 'temporary_resource_cleanup': 'verified',
+        'primary_failure_type': None, 'cleanup_failures': [], 'uncertain_resources': [],
+        'same_source_revision': 'operator-precondition',
+        'deployment_state': _state_snapshot_pin(directory),
+    }
+    if (lock != prepared.serialized or receipt != expected
+        or not is_int(receipt.get('schema_version'))
+        or state.get('kind') != 'ContinuumState' or not is_int(state.get('schema_version'))
+        or state.get('schema_version') != 3
+        or state.get('phase_completed') != expected['phase_completed']
+        or state.get('resume_fingerprint') != prepared.resume_fingerprint
+        or prepared.experiment.provider.config['delete_on_exit'] is not False):
+        raise ValueError('retained outcome, state snapshot, lock or cleanup differs')
+    deployment_id = state.get('deployment_id')
+    if not isinstance(deployment_id, str) or str(UUID(deployment_id)) != deployment_id:
+        raise ValueError('retained snapshot lacks a deployment identity')
+    if prepared.experiment.run.targets == ('infrastructure',):
+        if deployment_id != expected['run_id'] or not prepared.experiment.run.prepare_for_resume:
+            raise ValueError('retained infrastructure producer identity differs')
+    elif prepared.experiment.run.targets != ('software',):
+        raise ValueError('unsupported retained phase result')
+    return receipt
 
 
 def _admit_prior_software(experiment, prepared, state, admission, directory, images):
@@ -1377,8 +1447,8 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                 continue
             copies = {"software_leg.json": raw}
             if filename == "phase_leg.json":
-                network_required = bool(_fresh_network_artifacts(experiment))
-                network_fields = {"network_validation"} if network_required else set()
+                network_fields = {filename.removesuffix('.json')
+                                  for _role, filename in _fresh_network_artifacts(experiment)}
                 if (set(receipt) != set(expected) | {
                         "kind", "requested_targets", "deployment_teardown", "deployment_state"}
                         | network_fields
@@ -1396,24 +1466,30 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
                 }):
                     raise ValueError("fresh software predecessor snapshot differs")
                 copies["software_state.json"] = snapshot
-                if network_required:
-                    network_raw, network = _retained_document(source / "network_validation.json")
+                for role, filename in _fresh_network_artifacts(experiment):
+                    network_raw, network = _retained_document(source / filename)
                     if (not is_int(network.get("schema_version"))
                         or network["schema_version"] != 1 or network.get("status") != "complete"
-                        or receipt["network_validation"] != {
-                            "path": "network_validation.json", "size": len(network_raw),
+                        or role == 'infrastructure.replay_validation'
+                        and network.get('cleanup') != 'verified'
+                        or receipt[filename.removesuffix('.json')] != {
+                            "path": filename, "size": len(network_raw),
                             "sha256": sha(network_raw)}
-                        or network_raw != _private_bytes(root / "network_validation.json")):
+                        or network_raw != _private_bytes(root / filename)):
                         raise ValueError("fresh software network predecessor differs")
-                    copies["software_network_validation.json"] = network_raw
+                    copies['software_'+filename] = network_raw
             else:
                 if _fresh_network_artifacts(experiment):
                     raise ValueError("shaped benchmark continuation requires a fresh software seed")
                 _retained_plan(prior, prior_prepared, admission)
-                if (set(receipt) != set(expected) | {"kind", "same_source_revision"}
+                if (set(receipt) != set(expected) | {"kind", "same_source_revision", "deployment_state"}
                     or receipt["kind"] != "ContinuumRetainedLeg"
                     or receipt["same_source_revision"] != "operator-precondition"):
                     raise ValueError("software predecessor leg receipt differs")
+                snapshot = _private_bytes(source / 'deployment_state.json')
+                if snapshot != state_raw or receipt['deployment_state'] != _state_snapshot_pin(source):
+                    raise ValueError('retained software state snapshot differs')
+                copies['software_state.json'] = snapshot
                 started_raw, started = _retained_document(root / "phase_attempt.json")
                 completed_raw, completed = _retained_document(root / "phase_attempt_completed.json")
                 previous_lock = _private_bytes(source / "predecessor_lock.json")
@@ -1485,7 +1561,7 @@ def _retained_artifacts(directory, *, network_required=False):
 
 def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
                             run_benchmark=None, finalize_result=None, benchmark_success_type=None,
-                            run_id=None):
+                            run_id=None, expected_state_sha256=None):
     """Execute one software-to-benchmark continuation with independent guarded cleanup."""
     from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
     from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
@@ -1558,6 +1634,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                 on_guarded_exit=guarded_exit,
                 **_owner_options(admission),
             ) as (state, deployment):
+                _check_expected_state(admission, expected_state_sha256)
                 _snapshot_guest_trust(deployment, directory)
                 progress.deployment_entered, progress.phase = True, state.phase_completed
                 try:

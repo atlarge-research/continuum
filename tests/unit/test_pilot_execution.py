@@ -94,7 +94,8 @@ class PilotExecutionTests(unittest.TestCase):
             dispatch.assert_not_called()
 
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
-                               cli=False, produce_entries=False, network=False):
+                               cli=False, produce_entries=False, network=False,
+                               expected_state_sha256=None):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
         import base64
         import pwd
@@ -196,7 +197,10 @@ class PilotExecutionTests(unittest.TestCase):
             filename = "phase_leg.json"
         else:
             phase_attempt.complete_attempt(attempt, prepared, state)
-            leg.update(kind="ContinuumRetainedLeg", same_source_revision="operator-precondition")
+            write_private_receipt(directory / 'deployment_state.json',
+                                  (root / 'state.json').read_bytes(), 'state snapshot')
+            leg.update(kind="ContinuumRetainedLeg", same_source_revision="operator-precondition",
+                       deployment_state=pilot_execution._state_snapshot_pin(directory))
             filename = "retained_leg.json"
         write_private_receipt(directory / filename, canonical_json(leg) + b"\n", "leg")
         deployment.ssh_key.parent.mkdir(mode=0o700)
@@ -490,10 +494,22 @@ class PilotExecutionTests(unittest.TestCase):
             else:
                 result = run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
                     attest_sshd=attest, run_benchmark=execute, finalize_result=module.finalize_result,
-                    benchmark_success_type=BenchmarkExecution)
+                    benchmark_success_type=BenchmarkExecution,
+                    **({'expected_state_sha256': expected_state_sha256,
+                        'run_id': 'a0000000000040008000000000000001',
+                        'expected_lock_sha256': 'sha256:'+hashlib.sha256(
+                            prepare_lock(current).serialized).hexdigest()}
+                       if expected_state_sha256 is not None else {}))
         self.continuation = (events, root, original_state, directory)
         self.assertEqual(len(plan_experiment), 1)
         return result
+
+    def test_runner_predecessor_mismatch_fails_inside_guard_before_resumed_effects(self):
+        with patch.object(pilot_execution, '_admit_prior_software') as prior, \
+                self.assertRaisesRegex(ValueError, 'predecessor state differs'):
+            self.benchmark_continuation(expected_state_sha256='sha256:'+'f'*64)
+        prior.assert_not_called()
+        self.assertFalse((self.base / '.continuum/benchmark_attempt.json').exists())
 
     def test_shaped_benchmark_authenticates_seed_then_verifies_network_before_guest_effects(self):
         """Real coordination retains current and prior network proofs in the portable bundle."""

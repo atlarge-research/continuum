@@ -31,6 +31,25 @@ if [ ! -f "$REPO_ROOT/continuum.py" ] || [ ! -f "$REPO_ROOT/scripts/test/run_tes
 fi
 
 SCENARIO="${1:-infra_one_vm}"
+MANIFEST_PATH=""
+DELETE_REQUEST=""
+case "$SCENARIO" in
+  phase_smoke_matrix|operational_regression|infra_one_vm|software_k8s_two_vm|network_netperf_two_vm|benchmark_k8s_resume*)
+    if [ "$#" -gt 0 ]; then shift; fi
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        --manifest)
+          [ "$#" -ge 2 ] && [ -z "$MANIFEST_PATH" ] || { echo "Expected one --manifest FILE" >&2; exit 2; }
+          MANIFEST_PATH=$(realpath -- "$2")
+          shift 2
+          ;;
+        --delete-on-exit) DELETE_REQUEST=1; shift ;;
+        *) echo "Unsupported operational argument: $1" >&2; exit 2 ;;
+      esac
+    done
+    set -- "$SCENARIO"
+    ;;
+esac
 BASE_ROOT="${CONTINUUM_SMOKE_BASE_ROOT:-$HOME/continuum_smoke}"
 PYTHON_BIN="${CONTINUUM_SMOKE_PYTHON:-$HOME/venvs/continuum/bin/python3}"
 for path in "$BASE_ROOT" "$(dirname -- "$PYTHON_BIN")"; do
@@ -460,7 +479,11 @@ fi
 run_child_scenarios() {
   for child_scenario in "$@"; do
     printf '\n=== Running smoke scenario: %s ===\n' "$child_scenario"
-    sh "$0" "$child_scenario"
+    if [ -n "$MANIFEST_PATH" ]; then
+      sh "$0" "$child_scenario" --manifest "$MANIFEST_PATH"
+    else
+      sh "$0" "$child_scenario"
+    fi
   done
 }
 
@@ -476,7 +499,11 @@ case "$SCENARIO" in
   phase_smoke_matrix)
     for child_scenario in infra_one_vm software_k8s_two_vm network_netperf_two_vm; do
       printf '\n=== Running smoke scenario: %s ===\n' "$child_scenario"
-      sh "$0" "$child_scenario" --delete-on-exit
+      if [ -n "$MANIFEST_PATH" ]; then
+        sh "$0" "$child_scenario" --delete-on-exit --manifest "$MANIFEST_PATH"
+      else
+        sh "$0" "$child_scenario" --delete-on-exit
+      fi
     done
     exit 0
     ;;
@@ -660,13 +687,13 @@ esac
 
 CONTINUUM_HOME="$BASE_PATH/.continuum"
 TEST_RESULTS_DIR="$CONTINUUM_HOME/test_results"
-MPLCONFIGDIR_PATH="$CONTINUUM_HOME/mplconfig"
-ANSIBLE_LOCAL_TEMP_PATH="$CONTINUUM_HOME/ansible/tmp"
+MPLCONFIGDIR_PATH="$BASE_ROOT/.cache/$SCENARIO/mplconfig"
+ANSIBLE_LOCAL_TEMP_PATH="$BASE_ROOT/.cache/$SCENARIO/ansible/tmp"
 ANSIBLE_REMOTE_TMP_PATH="~/.continuum-ansible-$REMOTE_TMP_TAG/tmp"
-mkdir -p "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH" \
-  "$CONTINUUM_HOME/ansible" "$ANSIBLE_LOCAL_TEMP_PATH"
-chmod 0755 "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH" \
-  "$CONTINUUM_HOME/ansible" "$ANSIBLE_LOCAL_TEMP_PATH"
+mkdir -p "$MPLCONFIGDIR_PATH" "$ANSIBLE_LOCAL_TEMP_PATH"
+chmod 0750 "$MPLCONFIGDIR_PATH" "$ANSIBLE_LOCAL_TEMP_PATH"
+set --
+if [ -n "$MANIFEST_PATH" ]; then set -- --manifest "$MANIFEST_PATH"; fi
 
 cd "$REPO_ROOT"
 if [ "$RUN_MODE" = "suite" ]; then
@@ -686,17 +713,15 @@ if [ "$RUN_MODE" = "suite" ]; then
     ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
     "$PYTHON_BIN" scripts/test/run_tests.py \
       --suite "$SUITE" \
-      --base-path "$BASE_PATH"
+      --base-path "$BASE_PATH" "$@"
 fi
 
-case "$SCENARIO:${2:-}" in
-  infra_one_vm:--delete-on-exit|software_k8s_two_vm:--delete-on-exit|network_netperf_two_vm:--delete-on-exit)
-    set -- --delete-on-exit
-    ;;
-  *)
-    set --
-    ;;
-esac
+if [ -n "$DELETE_REQUEST" ]; then
+  case "$SCENARIO" in
+    infra_one_vm|software_k8s_two_vm|network_netperf_two_vm) set -- "$@" --delete-on-exit ;;
+    *) echo "--delete-on-exit requires a standalone fresh operational case" >&2; exit 2 ;;
+  esac
+fi
 
 exec env -i \
   HOME="$HOME" \

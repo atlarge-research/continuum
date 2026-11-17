@@ -5,6 +5,7 @@
 import argparse
 import tempfile
 import unittest
+import yaml
 from pathlib import Path
 from unittest import mock
 
@@ -54,6 +55,21 @@ class ExampleConfigTests(unittest.TestCase):
 
         for experiment_path in experiment_paths:
             with self.subTest(experiment=str(experiment_path.relative_to(root))):
+                if experiment_path.parent.name in ('smoke', 'benchmark_smoke'):
+                    with tempfile.TemporaryDirectory() as temporary:
+                        home = Path(temporary)
+                        profile = home / '.continuum/configs/profiles/software/operational-none.yaml'
+                        profile.parent.mkdir(parents=True)
+                        profile.write_text(yaml.safe_dump({'kind': 'ContinuumSoftware',
+                            'schema_version': 1, 'software': {'modules': []}}))
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=home):
+                            prepared = prepare_lock(resolve_experiment(experiment_path))
+                    self.assertEqual(prepared.experiment.provider.descriptor.name, 'qemu')
+                    if experiment_path.name.startswith('03_'):
+                        # Public selection is deliberately not executable without private A3 pins.
+                        with self.assertRaises((KeyError, ValueError)):
+                            load_benchmark_runtime(prepared, repo_root=root)
+                    continue
                 if experiment_path == test_empty_runtime.CASE:
                     # This shipped module case uses canonical syntax and explicit operator inputs.
                     with tempfile.TemporaryDirectory() as temporary:

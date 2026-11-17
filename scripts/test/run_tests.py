@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 from typing import Dict, List, Optional
 from uuid import uuid4
 
@@ -418,6 +419,8 @@ def _run_single_test(
     delete_on_exit: bool = False,
     timeout_minutes: int = 30,
     coordinator=None,
+    manifest=None,
+    predecessor_state_sha256=None,
 ) -> Dict:
     """Run one test using the runner's active signal coordinator.
 
@@ -449,23 +452,38 @@ def _run_single_test(
     }
     canonical = None
     admission_path = os.environ.get('CONTINUUM_PILOT_ADMISSION')
+    execution_path = config_path
 
     # Parse config to get base images
     try:
         if any(name in os.environ for name in (
             'CONTINUUM_PILOT_RUN_ID', 'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256',
+            'CONTINUUM_PILOT_EXPECTED_STATE_SHA256',
         )):
             raise ValueError('runner owns its child invocation handoff; remove inherited sidebands')
+        mapping = test_utils.canonical_case_mapping(config_path, manifest)
+        if test_utils.is_operational_case(config_path) and mapping is None:
+            raise ValueError('operational public cases require explicit --manifest admissions')
+        if mapping is not None:
+            if admission_path is not None:
+                raise ValueError('use per-entry manifest admission or environment admission, not both')
+            execution_path, admission_path = mapping['experiment'], mapping['admission']
+            result['case_binding'] = mapping
         if admission_path is not None:
             legacy_checks = ('require_network_validation_results', 'required_stdout_markers',
                              'required_stdout_metric_tables', 'required_benchmark_metric_artifacts')
             if any(test_config.get('success_detection', {}).get(key) for key in legacy_checks):
                 raise ValueError('canonical runner requires migrated evidence criteria')
             canonical = test_utils.prepare_canonical_case(
-                config_path, admission_path, uuid4().hex, base_path=base_path_override,
+                execution_path, admission_path, uuid4().hex, base_path=base_path_override,
                 middle_ip=middle_ip_override, middle_ip_base=middle_ip_base_override,
                 external_physical_machines=external_physical_machines_override,
                 delete_on_exit=delete_on_exit)
+            if (canonical['prepared'].experiment.run.required_prior_phase is not None
+                and predecessor_state_sha256 is not None):
+                if canonical.get('expected_state_sha256') != predecessor_state_sha256:
+                    raise ValueError('live retained state differs from preceding immutable leg')
+            canonical['success_detection'] = test_config.get('success_detection', {})
             if canonical['prepared'].plan.targets == ('infrastructure',):
                 criteria = test_config.get('success_detection', {}).get('infra_only_override', {})
                 if not isinstance(criteria, dict) or any(criteria.get(key) for key in legacy_checks):
@@ -492,7 +510,7 @@ def _run_single_test(
         return result
 
     # Create temporary config with overrides if needed
-    temp_config_path = config_path
+    temp_config_path = execution_path
     temp_file_created = False
     if canonical is None and (
         base_path_override
@@ -544,6 +562,11 @@ def _run_single_test(
                 'CONTINUUM_PILOT_RUN_ID': canonical['run_id'],
                 'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': canonical['lock_sha256'],
             }
+            if (canonical['prepared'].experiment.run.required_prior_phase is not None
+                and 'expected_state_sha256' in canonical):
+                child_environment['env']['CONTINUUM_PILOT_EXPECTED_STATE_SHA256'] = (
+                    canonical['expected_state_sha256'])
+                result['predecessor_state_sha256'] = canonical['expected_state_sha256']
         coordinator.raise_if_cancelled()
         try:
             process = subprocess.Popen(
@@ -651,6 +674,7 @@ def _run_tests(
     delete_on_exit: bool = False,
     stop_on_failure: bool = False,
     coordinator=None,
+    manifest=None,
 ) -> List[Dict]:
     """Run multiple test configurations.
 
@@ -667,10 +691,15 @@ def _run_tests(
         List of test result dictionaries
     """
     results = []
-    canonical = 'CONTINUUM_PILOT_ADMISSION' in os.environ
-    if canonical and len(config_files) != 1:
-        raise ValueError('canonical first packet requires one explicit case/admission')
+    canonical = ('CONTINUUM_PILOT_ADMISSION' in os.environ
+                 or bool(manifest and manifest.get('admissions')))
+    if 'CONTINUUM_PILOT_ADMISSION' in os.environ and len(config_files) != 1:
+        raise ValueError('multiple cases require explicit per-entry manifest admissions')
     timeout_minutes = test_config.get("test_timeout_minutes", 30)
+    if manifest and manifest.get('admissions'):
+        # Check every selection/copy before the first child can retain guests.
+        test_utils.validate_canonical_admissions(config_files, manifest)
+    predecessor_state_sha256 = None
 
     print_colored(f"\n{'='*80}", Colors.BOLD)
     print_colored(f"Running {len(config_files)} test(s)", Colors.BOLD)
@@ -724,10 +753,14 @@ def _run_tests(
             delete_on_exit=delete_on_exit,
             timeout_minutes=timeout_minutes,
             coordinator=coordinator,
+            manifest=manifest,
+            predecessor_state_sha256=predecessor_state_sha256,
         )
 
         # Historical artifact field: the runner no longer deletes or rebuilds cache files.
         result["base_images_rebuilt"] = []
+        if result.get('success') and result.get('deployment_state'):
+            predecessor_state_sha256 = result['deployment_state']['sha256']
         results.append(result)
 
         # Print result
@@ -752,7 +785,7 @@ def _run_tests(
                         print_colored(f"    {line}", Colors.RED)
 
         # Stop on failure if requested
-        if not result["success"] and stop_on_failure:
+        if not result["success"] and (stop_on_failure or canonical):
             print_colored("\nStopping on first failure (--stop-on-failure)", Colors.YELLOW)
             break
 
@@ -877,7 +910,7 @@ def main():
 
     args = parser.parse_args()
     if 'CONTINUUM_PILOT_ADMISSION' in os.environ and (not args.config or args.suite):
-        parser.error('canonical first packet requires one --config, not a suite')
+        parser.error('environment admission requires one --config; suites use --manifest')
     if args.delete_on_exit and (not args.config or not args.base_path or args.suite):
         parser.error("--delete-on-exit requires one --config and an explicit --base-path")
 
@@ -931,6 +964,15 @@ def main():
     stop_on_failure = test_config.get("stop_on_failure", False)
 
     # Determine which config files to test
+    manifest = None
+    if args.manifest:
+        try:
+            manifest_path = Path(args.manifest)
+            if not manifest_path.is_absolute() and not manifest_path.exists():
+                manifest_path = Path(project_root) / manifest_path
+            manifest = test_utils.load_test_manifest(str(manifest_path))
+        except (OSError, ValueError) as exc:
+            parser.error('invalid explicit manifest: '+str(exc))
     selected_suite_config = None
     if args.config:
         # Single config file
@@ -979,18 +1021,6 @@ def main():
         exclude_patterns = test_config.get("exclude_patterns", [])
 
         # Load manifest if provided
-        manifest = None
-        if args.manifest:
-            # Resolve manifest path
-            if not os.path.isabs(args.manifest):
-                manifest_path = os.path.join(project_root, args.manifest)
-                if not os.path.exists(manifest_path):
-                    manifest_path = args.manifest
-            else:
-                manifest_path = args.manifest
-            manifest = test_utils.load_test_manifest(manifest_path)
-            if manifest is None and os.path.exists(manifest_path):
-                print_colored(f"Warning: Could not load manifest: {manifest_path}", Colors.YELLOW)
 
         # Discover config files
         try:
@@ -1031,6 +1061,7 @@ def main():
         external_physical_machines_override=args.external_physical_machines,
         delete_on_exit=args.delete_on_exit,
         stop_on_failure=stop_on_failure,
+        manifest=manifest,
     )
 
     # Print summary

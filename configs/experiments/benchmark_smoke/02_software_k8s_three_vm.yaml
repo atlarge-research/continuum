@@ -3,6 +3,7 @@ schema_version: 1
 kind: ContinuumExperiment
 
 use:
+  # All three private legs share one admitted base root and compatible software profile.
   environment: local-qemu
   software: k8s-endpoint-runtime
 

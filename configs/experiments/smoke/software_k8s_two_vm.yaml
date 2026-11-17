@@ -3,6 +3,7 @@ schema_version: 1
 kind: ContinuumExperiment
 
 use:
+  # Operational execution requires an equivalent private experiment/admission in --manifest.
   environment: local-qemu
   software: k8s
 

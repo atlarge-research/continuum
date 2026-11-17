@@ -234,8 +234,12 @@ class PilotCLITests(unittest.TestCase):
                 '"guests":"intentionally-retained","temporary_resource_cleanup":"verified",'
                 '"primary_failure_type":null,"cleanup_failures":[],"uncertain_resources":[]}'
             )
-            with patch("builtins.print") as printed:
+            with patch("builtins.print") as printed, \
+                    patch('input.configuration.resolved_lock.load_lock', return_value=(None, None)), \
+                    patch('input.configuration.resolved_lock.prepare_lock'), \
+                    patch('modules.pilot_execution.read_retained_phase_result') as validate:
                 self.assertEqual(continuum._report_pilot_result(result), 0)
+                validate.assert_called_once()
             printed.assert_called_once_with(receipt)
             variants = (
                 replace(result, phase_completed=None), replace(result, cleanup="unverified"),

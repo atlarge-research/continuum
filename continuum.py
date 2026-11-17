@@ -280,6 +280,12 @@ def _report_pilot_result(result_path):
             or any(document.get(key) != value for key, value in expected.items())
         ):
             return 1
+        from input.configuration.resolved_lock import load_lock, prepare_lock
+        from modules.pilot_execution import read_retained_phase_result
+
+        experiment, _plan = load_lock(completion.directory / 'experiment_lock.json')
+        read_retained_phase_result(completion.directory, prepare_lock(experiment),
+                                   run_id=completion.run_id)
         print(result_path)
         return 0
     result = load_result_bundle(result_path.parent)
@@ -349,13 +355,18 @@ def cli(argv=None):
     admission_path = os.environ.get("CONTINUUM_PILOT_ADMISSION")
     run_id = os.environ.get('CONTINUUM_PILOT_RUN_ID')
     expected_lock = os.environ.get('CONTINUUM_PILOT_EXPECTED_LOCK_SHA256')
+    expected_state = os.environ.get('CONTINUUM_PILOT_EXPECTED_STATE_SHA256')
     handoff = {}
+    if expected_state is not None and (run_id is None or expected_lock is None):
+        parser_obj.error('predecessor state requires a paired runner handoff')
     if run_id is not None or expected_lock is not None:
         if admission_path is None or not admission_path:
             parser_obj.error('runner handoff requires CONTINUUM_PILOT_ADMISSION')
         if run_id is None or expected_lock is None:
             parser_obj.error('runner run ID and expected lock must be supplied together')
         handoff = {'run_id': run_id, 'expected_lock_sha256': expected_lock}
+        if expected_state is not None:
+            handoff['expected_state_sha256'] = expected_state
     if admission_path is None:
         parser_obj.add_argument(
             "config", type=lambda x: input.start(parser_obj, x), help="benchmark config file"

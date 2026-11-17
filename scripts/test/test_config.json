@@ -4,6 +4,7 @@
     "physical_machine_cores": 20,
     "external_physical_machine": "matthijs@node3",
     "success_detection": {
+        "canonical_network_validation": true,
         "require_ssh_output": true,
         "require_exit_code_zero": true,
         "check_log_files": false,
@@ -873,41 +874,7 @@
             "stop_on_failure": true,
             "success_detection": {
                 "require_teardown": true,
-                "required_stdout_markers": [
-                    "Benchmark has been finished, prepare results",
-                    "ENDPOINT OUTPUT",
-                    "latency_avg (ms)"
-                ],
-                "required_stdout_metric_tables": [
-                    {
-                        "label": "ENDPOINT OUTPUT",
-                        "columns": [
-                            "latency_avg (ms)"
-                        ],
-                        "min_rows": 1
-                    }
-                ],
-                "required_benchmark_metric_artifacts": [
-                    {
-                        "label": "ENDPOINT OUTPUT",
-                        "columns": [
-                            "latency_avg (ms)"
-                        ],
-                        "numeric_columns": [
-                            "latency_avg (ms)"
-                        ],
-                        "min_rows": 1,
-                        "stat_assertions": [
-                            {
-                                "column": "latency_avg (ms)",
-                                "min": 0.0,
-                                "max": 600000.0,
-                                "mean_min": 0.0,
-                                "mean_max": 600000.0
-                            }
-                        ]
-                    }
-                ]
+                "canonical_classification_latency_max_ms": 600000.0
             },
             "prerequisites": {
                 "summary": "Requires a local QEMU/libvirt host with SSH access for resumed benchmark smoke execution",

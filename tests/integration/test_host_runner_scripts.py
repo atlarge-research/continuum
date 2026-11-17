@@ -330,9 +330,12 @@ class HostRunnerScriptTests(unittest.TestCase):
             )
             fake_python.chmod(0o755)
             smoke_base_root = temp_root / "smoke-base"
+            manifest = temp_root / 'private-manifest.json'
+            manifest.write_text('{}')
 
             result = self._run_smoke_script(
                 "operational_regression",
+                '--manifest', str(manifest),
                 extra_env={
                     "HOME": str(runner_home),
                     "CONTINUUM_REPO_ROOT": str(self.repo_root),
@@ -368,8 +371,12 @@ class HostRunnerScriptTests(unittest.TestCase):
             )
             invocations = [line for line in result.stdout.splitlines() if line.startswith("PYARGS:")]
             self.assertEqual(len(invocations), 4)
+            self.assertTrue(all('--manifest '+str(manifest) in line for line in invocations))
             self.assertTrue(all(line.endswith(" --delete-on-exit") for line in invocations[:3]))
             self.assertNotIn("--delete-on-exit", invocations[3])
+            for name in ('infra_one_vm', 'software_k8s_two_vm', 'network_netperf_two_vm',
+                         'benchmark_k8s_resume'):
+                self.assertFalse((smoke_base_root / name / '.continuum').exists())
 
     def test_run_smoke_storage_report_does_not_require_runner_python(self):
         with tempfile.TemporaryDirectory() as tempdir:
