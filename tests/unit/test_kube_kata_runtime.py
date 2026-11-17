@@ -232,6 +232,63 @@ class KubeKataRuntimeTests(unittest.TestCase):
             self.assertNotIn("TASK [kata_containers : Extract", result.stdout)
             self.assertFalse(marker.exists())
 
+    def test_real_jaeger_guard_accepts_exact_absence_and_refuses_foreign_or_errors(self):
+        role = ROOT / "roles/resource_manager/kata_containers/tasks/canonical.yml"
+        block = yaml.safe_load(role.read_text())[2]["block"]
+        guard = next(task for task in block
+                     if task["name"] == "Refuse a conflicting Jaeger container")
+        name = "continuum-kata-00000000-0000-0000-0000-000000000002"
+        owner = "software.module:maintained-kata"
+        guest_uuid = "00000000-0000-0000-0000-000000000002"
+
+        def existing(observed_owner=owner, observed_uuid=guest_uuid):
+            return {"rc": 0, "stderr": "", "stdout": json.dumps([{"Config": {"Labels": {
+                "io.continuum.owner": observed_owner,
+                "io.continuum.guest_uuid": observed_uuid}}}])}
+
+        absence = {"rc": 1, "stdout": "[]\n", "stderr":
+                   "Error response from daemon: No such container: " + name + "\n"}
+        cases = [("docker26_absence", absence, True),
+                 ("legacy_container_absence", {**absence, "stderr":
+                  "Error: No such container: " + name + "\n"}, True),
+                 ("legacy_object_absence", {**absence, "stderr":
+                  "Error: No such object: " + name + "\n"}, True),
+                 ("owned_existing", existing(), True),
+                 ("foreign_owner", existing("software.module:foreign"), False),
+                 ("foreign_guest", existing(observed_uuid="foreign"), False),
+                 ("wrong_absence_name", {**absence, "stderr":
+                  absence["stderr"].replace(name, "another-container")}, False),
+                 ("daemon_error", {**absence, "stderr":
+                  "Cannot connect to the Docker daemon\n"}, False),
+                 ("mixed_error", {**absence, "stderr":
+                  absence["stderr"] + "unexpected daemon error\n"}, False),
+                 ("unexpected_stdout", {**absence, "stdout": "unexpected\n"}, False),
+                 ("other_status", {**absence, "rc": 2}, False)]
+        tasks = []
+        for label, record, accepted in cases:
+            tasks.extend([{**guard, "name": label, "vars": {
+                "rm_kata_containers_existing": record}, "register": "observed_guard",
+                "ignore_errors": True}, {"name": "Check " + label,
+                "ansible.builtin.assert": {"that": [
+                    "observed_guard.failed == " + str(not accepted).lower()]}}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            play = [{"hosts": "localhost", "connection": "local", "gather_facts": False,
+                     "become": False, "vars": {
+                         "rm_kata_containers_jaeger_container_name": name,
+                         "rm_kata_containers_owner": owner,
+                         "rm_kata_containers_guest_uuid": guest_uuid}, "tasks": tasks}]
+            path = root / "play.yml"
+            path.write_text(yaml.safe_dump(play, sort_keys=False))
+            environment = {**os.environ, "ANSIBLE_LOCAL_TEMP": str(root / "local"),
+                           "ANSIBLE_STDOUT_CALLBACK": "default", "ANSIBLE_NOCOLOR": "1"}
+            executable = Path(sys.executable).with_name("ansible-playbook")
+            result = subprocess.run([str(executable), "-i", "localhost,", str(path)],
+                                    env=environment, capture_output=True, text=True,
+                                    check=False, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("docker inspect rc=1; stderr=Cannot connect", result.stdout)
+
     def prepared_context(self, arm="kata-qemu"):
         descriptor, runtime = self.modules()
         fixture = test_scoped_software.ScopedSoftwareTests()

@@ -112,12 +112,16 @@
             (rm_kata_containers_existing.rc == 1
             and (rm_kata_containers_existing.stdout | trim) == '[]'
             and (rm_kata_containers_existing.stderr | trim) in [
+              'Error response from daemon: No such container: ' ~ rm_kata_containers_jaeger_container_name,
               'Error: No such container: ' ~ rm_kata_containers_jaeger_container_name,
               'Error: No such object: ' ~ rm_kata_containers_jaeger_container_name])
             or (rm_kata_containers_existing.rc == 0
             and (rm_kata_containers_existing.stdout | from_json | length) == 1
             and (rm_kata_containers_existing.stdout | from_json)[0].Config.Labels['io.continuum.owner'] == rm_kata_containers_owner
             and (rm_kata_containers_existing.stdout | from_json)[0].Config.Labels['io.continuum.guest_uuid'] == rm_kata_containers_guest_uuid)
+        fail_msg: >-
+          Refusing Jaeger container: docker inspect rc={{ rm_kata_containers_existing.rc }};
+          stderr={{ rm_kata_containers_existing.stderr[:1024] }}
 
     - name: Remove only this allocation previous owned Jaeger instance
       ansible.builtin.command:
