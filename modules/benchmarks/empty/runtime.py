@@ -298,8 +298,12 @@ class _Run:
         self.save(receipt+'.stderr', error)
         trace.require(status == 0, f'VM {guest.vm_id}: {args[:3]} exited {status}')
         if error:
-            kubectl = args[0] == '/usr/bin/kubectl' or args == ('python3', '-c', _APPLY)
-            trace.require(kubectl and kubecontrol.accept_kubectl_trace_stderr(error),
+            if args == ('python3', '-c', _APPLY):
+                accepted = kubecontrol.accept_kubectl_apply_stderr(error, self.name)
+            else:
+                accepted = (args[0] == '/usr/bin/kubectl'
+                            and kubecontrol.accept_kubectl_trace_stderr(error))
+            trace.require(accepted,
                           f'VM {guest.vm_id}: unexpected stderr from {args[:3]}')
         return output
 
@@ -689,11 +693,9 @@ class _Run:
         """Delete only the exact owned Job UID and verify its Pods disappear."""
         if not self.attempted:
             return
+        trace.require(self.job_uid is not None, 'Cleanup uncertain after unconfirmed apply')
         record = self.get_job()
-        trace.require(record is not None or self.job_uid is not None,
-                      'Cleanup uncertain after unconfirmed apply')
         if record is not None:
-            self.job_uid = record['metadata']['uid']
             uri = '/apis/batch/v1/namespaces/default/jobs/'+self.name
             self.kube('delete', '--raw', uri, '-f', '-',
                       payload=canonical_json(shared._delete_options(self.job_uid)))

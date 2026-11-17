@@ -37,6 +37,16 @@ KUBECTL_TRACE = (
     b'I1116 23:50:34.643012    8318 kubectl.go:38] '
     b'%!s(int64=1794869434642997569) [CONTINUUM] 0402\n'
 )
+APPLY_JOB = 'kata-73c2507165794d8e81e6ceedd760c0f0-warmup'
+KUBECTL_APPLY_TRACE = (
+    b'I1117 06:20:51.719112   15846 kubectl.go:32] '
+    b'%!s(int64=1794892851719092642) [CONTINUUM] 0400\n'
+    b'I1117 06:20:52.389466   15846 apply.go:678] '
+    b'%!s(int64=1794892852389445687) [CONTINUUM] 0401 job='
+    + APPLY_JOB.encode() + b'\n'
+    b'I1117 06:20:52.408003   15846 kubectl.go:38] '
+    b'%!s(int64=1794892852407988645) [CONTINUUM] 0402\n'
+)
 SPEC = importlib.util.spec_from_file_location("kubecontrol_check_node",
                                             ROLE / "files/check_node.py")
 CHECKER = importlib.util.module_from_spec(SPEC)
@@ -44,6 +54,27 @@ SPEC.loader.exec_module(CHECKER)
 
 
 class KubecontrolRuntimeTests(unittest.TestCase):
+    def test_kubectl_apply_policy_binds_only_complete_saved_job_records(self):
+        self.assertTrue(runtime.accept_kubectl_apply_stderr(KUBECTL_APPLY_TRACE, APPLY_JOB))
+        self.assertFalse(runtime.accept_kubectl_trace_stderr(KUBECTL_APPLY_TRACE))
+        lines = KUBECTL_APPLY_TRACE.splitlines(keepends=True)
+        for raw in (
+                KUBECTL_TRACE, KUBECTL_APPLY_TRACE[:-1],
+                KUBECTL_APPLY_TRACE+b'Error: unexpected\n',
+                KUBECTL_APPLY_TRACE.replace(b'job='+APPLY_JOB.encode(), b'job=foreign'),
+                KUBECTL_APPLY_TRACE.replace(b'apply.go:678', b'apply.go:679'),
+                KUBECTL_APPLY_TRACE.replace(b'0401', b'0400'),
+                KUBECTL_APPLY_TRACE.replace(b'52.389466   15846', b'52.389466   15847'),
+                KUBECTL_APPLY_TRACE.replace(b'1794892852389445687', b'1794892851719092641'),
+                KUBECTL_APPLY_TRACE.replace(b'1794892852407988645', b'9999999999999999999'),
+                KUBECTL_APPLY_TRACE.replace(b'I1117', b'W1117', 1),
+                KUBECTL_APPLY_TRACE.replace(b'I1117', b'I9999', 1),
+                lines[0]+lines[2]+lines[1]):
+            with self.subTest(raw=raw):
+                self.assertFalse(runtime.accept_kubectl_apply_stderr(raw, APPLY_JOB))
+        for name in ('foreign', '', APPLY_JOB+'\n', None):
+            self.assertFalse(runtime.accept_kubectl_apply_stderr(KUBECTL_APPLY_TRACE, name))
+
     def artifact(self):
         return NodeArtifact(Path("/private/node.tar.gz"), "a" * 64,
                             {"version": "KUBE_GIT_VERSION='v1.27.0-16+abc.r03corr1'\n"},

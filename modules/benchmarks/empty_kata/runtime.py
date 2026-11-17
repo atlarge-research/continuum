@@ -30,7 +30,9 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.software.kube_kata.artifact import verify_archive
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
-from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from modules.software.kubecontrol.runtime import (
+    accept_kubectl_apply_stderr, accept_kubectl_trace_stderr,
+)
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -226,8 +228,14 @@ class _Run:
                                          'argv': list(arguments), 'returncode': status})+b'\n')
         self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         trace.require(status == 0, 'One-pod native command failed')
-        trace.require(not error or arguments[0] == '/usr/bin/kubectl'
-                      and accept_kubectl_trace_stderr(error), 'Unexpected one-pod stderr')
+        if error:
+            if arguments == ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                             'apply', '-f', '-', '-o', 'json') and self.current is not None:
+                accepted = accept_kubectl_apply_stderr(error, self.current['name'])
+            else:
+                accepted = (arguments[0] == '/usr/bin/kubectl'
+                            and accept_kubectl_trace_stderr(error))
+            trace.require(accepted, 'Unexpected one-pod stderr')
         return output
 
     def kube(self, *arguments, payload=None):

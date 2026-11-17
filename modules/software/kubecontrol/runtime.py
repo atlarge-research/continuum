@@ -34,6 +34,37 @@ def accept_kubectl_trace_stderr(stderr: bytes) -> bool:
     return (first[2] == last[2] and 0 < int(first[3]) <= int(last[3]) <= 2**63 - 1)
 
 
+def accept_kubectl_apply_stderr(stderr: bytes, expected_job: str) -> bool:
+    """Recognize the pinned single-Job apply records after the caller checks exit status."""
+    if (not isinstance(expected_job, str)
+        or re.fullmatch(r'[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?', expected_job) is None
+        or not isinstance(stderr, bytes) or not stderr.endswith(b'\n') or b'\r' in stderr):
+        return False
+    lines = stderr.splitlines()
+    if len(lines) != 3:
+        return False
+    records = (
+        (b'kubectl.go:32', b'0400'),
+        (b'apply.go:678', b'0401 job='+expected_job.encode('ascii')),
+        (b'kubectl.go:38', b'0402'),
+    )
+    observations = []
+    for line, (location, event) in zip(lines, records):
+        match = re.fullmatch(
+            rb'I(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]) '
+            rb'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6}'
+            rb' +([1-9][0-9]*) '+re.escape(location)
+            + rb'\] %!s\(int64=([1-9][0-9]{18})\) \[CONTINUUM\] '
+            + re.escape(event), line,
+        )
+        if match is None:
+            return False
+        observations.append((match[1], int(match[2])))
+    return (len({pid for pid, _epoch in observations}) == 1
+            and 0 < observations[0][1] <= observations[1][1]
+            <= observations[2][1] <= 2**63 - 1)
+
+
 def source_version(source):
     """Keep the explicit version from either prepared source metadata representation."""
     version = source["version"]

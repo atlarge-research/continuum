@@ -25,7 +25,7 @@ from modules.benchmarks.empty_kata import runtime as kata_runtime, trace as kata
 from modules.benchmarks.empty_kata import descriptor as kata_descriptor
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit import test_kubecontrol_inputs
+from tests.unit import test_kubecontrol_inputs, test_kubecontrol_runtime
 
 TOKEN = 'a'*32
 UID = 'a0000000-0000-0000-0000-000000000001'
@@ -103,6 +103,93 @@ def pod_fixture():
 
 
 class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
+    def test_apply_stderr_real_capture_reaches_only_exact_job_consumers_after_receipts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            r03 = run_fixture(root)
+            transport = SimpleNamespace(known_hosts=root/'known_hosts', ssh_key=root/'key')
+            r03.deployment = transport
+            kata_root = root/'kata'
+            (kata_root/'benchmark').mkdir(parents=True)
+            kata = kata_runtime._Run(kata_root, transport, r03.controller, r03.worker,
+                REF, PIN['config_digest'], {}, REF, 'software.module:kata')
+            kata.current = {'name': test_kubecontrol_runtime.APPLY_JOB}
+            apply_argv = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                          'apply', '-f', '-', '-o', 'json')
+            for run, arguments, expected in (
+                    (r03, ('python3', '-c', runtime._APPLY), r03.name),
+                    (kata, apply_argv, test_kubecontrol_runtime.APPLY_JOB)):
+                raw = test_kubecontrol_runtime.KUBECTL_APPLY_TRACE.replace(
+                    test_kubecontrol_runtime.APPLY_JOB.encode(), expected.encode())
+                capture = runtime.execution.capture
+                def child(_argv, payload, timeout, error=raw, status=0, native_capture=capture):
+                    return native_capture([sys.executable, '-I', '-B', '-c',
+                        'import os;os.write(1,b"{}");os.write(2,'+repr(error)+');'
+                        'raise SystemExit('+str(status)+')'], payload, timeout)
+                with patch.object(runtime.execution, 'capture', side_effect=child):
+                    self.assertEqual(run.command(run.controller, arguments), b'{}')
+                if run is r03:
+                    retained = run.root/f'command.{run.command_index:04d}.stderr'
+                else:
+                    retained = kata_root/f'benchmark/command-{run.serial:04d}.stderr'
+                self.assertEqual(retained.read_bytes(), raw)
+                for status, args, error in (
+                        (7, arguments, raw), (0, arguments, raw+b'Error: mixed\n'),
+                        (0, arguments, raw.replace(expected.encode(), b'foreign')),
+                        (0, arguments, test_kubecontrol_runtime.KUBECTL_TRACE),
+                        (0, ('/usr/bin/kubectl', 'get', 'pods'), raw)):
+                    with patch.object(runtime.execution, 'capture',
+                                      side_effect=lambda a, p, t, e=error, s=status, c=child:
+                                      c(a, p, t, error=e, status=s)), \
+                            self.assertRaises(ValueError):
+                        run.command(run.controller, args)
+                with patch.object(runtime.kubecontrol, 'accept_kubectl_apply_stderr',
+                                  side_effect=AssertionError('nonzero must stay primary')), \
+                        patch.object(kata_runtime, 'accept_kubectl_apply_stderr',
+                                     side_effect=AssertionError('nonzero must stay primary')), \
+                        patch.object(runtime.execution, 'capture', return_value=(7, b'{}', raw)), \
+                        self.assertRaises(ValueError):
+                    run.command(run.controller, arguments)
+
+    def test_r03_attempted_unbound_cleanup_never_queries_or_adopts_a_uid(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.attempted = True
+            with patch.object(run, 'get_job', side_effect=AssertionError('must not query')), \
+                    patch.object(run, 'kube', side_effect=AssertionError('must not delete')), \
+                    self.assertRaisesRegex(ValueError, 'unconfirmed apply'):
+                run.cleanup()
+            self.assertIsNone(run.job_uid)
+
+    def test_r03_lost_apply_reply_preserves_primary_and_marks_cleanup_uncertain(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            scope = prepared(root)
+            run = run_fixture(root)
+            run.root.rmdir()  # The normal lifecycle creates this directory itself.
+            primary = RuntimeError('lost apply reply')
+            images = {'worker': (scope.plan.phases[-1].images[0], SimpleNamespace())}
+            with patch.object(runtime.shared, '_bound_images', return_value=(
+                    {1: run.controller, 2: run.worker}, images)), \
+                    patch.object(runtime, 'software_images', return_value={}), \
+                    patch.object(runtime, 'verify_node_artifact', return_value=SimpleNamespace(
+                        source={'patch_sha256': trace.PATCH_SHA256})), \
+                    patch.object(runtime, '_Run', return_value=run), \
+                    patch.object(run, 'prepare'), patch.object(run, 'collect', return_value=[]), \
+                    patch.object(run, 'annotate', return_value={'events': [], 'timings': []}), \
+                    patch.object(run, 'get_job', side_effect=[None]) as get_job, \
+                    patch.object(run, 'pods', return_value=[]), \
+                    patch.object(run, 'command', side_effect=primary), \
+                    self.assertRaises(BenchmarkFailure) as caught:
+                runtime.run_benchmark(scope.experiment, scope.plan, SimpleNamespace(), None,
+                                      (), SimpleNamespace(), run.directory)
+            self.assertIs(caught.exception.__cause__, primary)
+            self.assertEqual(caught.exception.evidence.detail, 'lost apply reply')
+            self.assertEqual(caught.exception.evidence.cleanup, 'failed')
+            self.assertIn('unconfirmed apply', caught.exception.evidence.cleanup_detail)
+            get_job.assert_called_once_with()
+            self.assertIsNone(run.job_uid)
+
     def test_kata_apply_uid_is_bound_before_reread_and_unconfirmed_cleanup_never_adopts(self):
         for mode in ('replacement', 'lost', 'invalid'):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
@@ -730,7 +817,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             run = run_fixture(Path(temporary))
             run.deployment = SimpleNamespace(known_hosts=Path(temporary)/'known_hosts',
                                              ssh_key=Path(temporary)/'id')
-            for args in (('/usr/bin/kubectl', 'get', 'pods'), ('python3', '-c', runtime._APPLY)):
+            for args in (('/usr/bin/kubectl', 'get', 'pods'),):
                 with patch.object(runtime.execution, 'capture', return_value=(0, b'{}', stderr)):
                     self.assertEqual(run.command(run.controller, args), b'{}')
                 name = f'command.{run.command_index:04d}'
