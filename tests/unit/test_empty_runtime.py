@@ -1,11 +1,14 @@
 """Offline R03 planning, native identity and failure-ordering checks."""
 
 # pylint: disable=protected-access,missing-function-docstring,missing-class-docstring
+# Native-shaped API fixtures intentionally spell out the complete service-account projection.
+# pylint: disable=duplicate-code
 
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
 import json
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -18,6 +21,8 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration import yaml_io
 from modules.benchmarks.empty import descriptor, runtime, trace
+from modules.benchmarks.empty_kata import runtime as kata_runtime, trace as kata_trace
+from modules.benchmarks.empty_kata import descriptor as kata_descriptor
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit import test_kubecontrol_inputs
@@ -97,7 +102,393 @@ def pod_fixture():
                                               'containerID': 'containerd://'+CID}]}}
 
 
-class EmptyRuntimeTests(unittest.TestCase):
+class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
+    def test_kata_apply_uid_is_bound_before_reread_and_unconfirmed_cleanup_never_adopts(self):
+        for mode in ('replacement', 'lost', 'invalid'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)/TOKEN
+                (root/'benchmark').mkdir(parents=True)
+                worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+                run = kata_runtime._Run(root, SimpleNamespace(), worker, worker, REF,
+                    PIN['config_digest'], {}, REF, 'software.module:kata')
+                calls, applied = [], [False]
+                primary = RuntimeError('apply response lost')
+                def kube(*args, native=(calls, applied, mode, primary, run), **_kwargs):
+                    api_calls, created, native_mode, apply_error, current_run = native
+                    api_calls.append(args)
+                    if args[:2] == ('get', 'pods'):
+                        return b'{"items":[]}'
+                    if args[0] == 'apply':
+                        created[0] = True
+                        if native_mode == 'lost':
+                            raise apply_error
+                        record = deepcopy(current_run.current['request'])
+                        record['metadata']['uid'] = 'invalid' if native_mode == 'invalid' else UID
+                        return json.dumps(record).encode()
+                    if args[:2] == ('get', 'job'):
+                        if not created[0]:
+                            return b''
+                        record = deepcopy(current_run.current['request'])
+                        record['metadata']['uid'] = POD
+                        return json.dumps(record).encode()
+                    raise AssertionError('No deletion may reach the API: '+repr(args))
+                with patch.object(run, 'kube', side_effect=kube):
+                    if mode == 'lost':
+                        with self.assertRaises(RuntimeError) as caught:
+                            run.execute(warmup=False)
+                        self.assertIs(caught.exception, primary)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'Foreign Job UID'):
+                            run.execute(warmup=False)
+                    before = len(calls)
+                    with self.assertRaisesRegex(ValueError,
+                            'Foreign Job UID' if mode == 'replacement' else 'Unconfirmed apply'):
+                        run.cleanup()
+                    self.assertEqual(run.current.get('uid'), UID if mode == 'replacement' else None)
+                    self.assertFalse(any(args[0] == 'delete' for args in calls))
+                    if mode != 'replacement':
+                        self.assertEqual(len(calls), before)
+
+    def test_kata_native_pod_admission_accepts_only_default_service_account_projection(self):
+        worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+        request = kata_runtime.job('measured', {'run': 'x'}, 'worker', REF)
+        token = {'name': 'kube-api-access-abc12', 'projected': {'defaultMode': 420, 'sources': [
+            {'serviceAccountToken': {'expirationSeconds': 3607, 'path': 'token'}},
+            {'configMap': {'name': 'kube-root-ca.crt',
+                           'items': [{'key': 'ca.crt', 'path': 'ca.crt'}]}},
+            {'downwardAPI': {'items': [{'path': 'namespace', 'fieldRef': {
+                'apiVersion': 'v1', 'fieldPath': 'metadata.namespace'}}]}}]}}
+        mount = {'name': token['name'], 'readOnly': True,
+                 'mountPath': '/var/run/secrets/kubernetes.io/serviceaccount'}
+        run = kata_runtime._Run(Path('/unused'), SimpleNamespace(), worker, worker, REF,
+            PIN['config_digest'], {}, REF, 'software.module:kata',
+            current={'uid': UID, 'labels': {'run': 'x'}, 'request': request})
+        for mode in ('absent', 'normal', 'unknown-volume', 'unknown-mount', 'source', 'writable'):
+            pod = {'metadata': {'name': 'empty-pod', 'uid': POD, 'labels': {'run': 'x'},
+                'ownerReferences': [{'kind': 'Job', 'uid': UID, 'controller': True}]},
+                'spec': deepcopy(request['spec']['template']['spec'])}
+            if mode != 'absent':
+                pod['spec'].update(serviceAccountName='default', volumes=[deepcopy(token)])
+                pod['spec']['containers'][0]['volumeMounts'] = [deepcopy(mount)]
+            if mode == 'unknown-volume':
+                pod['spec']['volumes'].append({'name': 'unknown', 'emptyDir': {}})
+            elif mode == 'unknown-mount':
+                pod['spec']['containers'][0]['volumeMounts'][0]['mountPath'] = '/unrelated'
+            elif mode == 'source':
+                pod['spec']['volumes'][0]['projected']['sources'][1]['configMap']['name'] = 'other'
+            elif mode == 'writable':
+                pod['spec']['containers'][0]['volumeMounts'][0]['readOnly'] = False
+            with self.subTest(mode=mode), patch.object(run, 'kube',
+                    return_value=json.dumps({'items': [pod]}).encode()):
+                if mode in ('absent', 'normal'):
+                    self.assertEqual(run.pods(), [pod])
+                else:
+                    with self.assertRaisesRegex(ValueError, 'Pod protocol'):
+                        run.pods()
+        self.assertNotIn('automountServiceAccountToken', request['spec']['template']['spec'])
+
+    def test_kata_lifecycle_order_and_real_portable_completion(self):
+        """Synthetic workload receipts exercise real orchestration and bundle schema together."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/TOKEN
+            root.mkdir(mode=0o700)
+            worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+            pin = kata_descriptor.IMAGE_PIN
+            reference = '127.0.0.1:15300/kata-empty-one@'+pin['source_ref'].partition('@')[2]
+            image = SimpleNamespace(immutable_ref=reference, identity=SimpleNamespace(
+                config_digest=pin['config_digest'],
+                manifest_digest=pin['source_ref'].partition('@')[2]))
+            declaration = SimpleNamespace(source_ref=pin['source_ref'])
+            events = []
+            run = SimpleNamespace(artifacts={}, worker=worker, controller=worker,
+                                  reference=reference, config_digest=pin['config_digest'],
+                                  proof=None)
+            def save(name, raw):
+                (root/'benchmark'/name).write_bytes(raw)
+                run.artifacts[name] = 'benchmark/'+name
+            run.save = save
+            run.nodes = lambda: events.append('nodes')
+            run.collector = lambda: events.append('collector')
+            def command(_guest, arguments, **_kwargs):
+                events.append(arguments[3])
+                if 'commands.jsonl' not in run.artifacts:
+                    save('commands.jsonl', b'{}\n')
+                return json.dumps({'status': {'id': pin['config_digest'],
+                                   'repoDigests': [reference]}}).encode()
+            run.command = command
+            def execute(*, warmup):
+                phase = 'warmup' if warmup else 'measured'
+                events.append(phase)
+                save(phase+'.completed.json', b'{}\n')
+                if not warmup:
+                    run.proof = {'synthetic': True}
+                    save('runtime-proof.json', b'{}\n')
+            run.execute = execute
+            run.cleanup = lambda: events.append('cleanup')
+            def traces():
+                events.append('trace-after-cleanup')
+                save('trace-proof.json', b'{}\n')
+            run.traces = traces
+            plan = SimpleNamespace(phases=[SimpleNamespace(phase='software', images=())])
+            forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority='127.0.0.1:15300'))
+            with (patch.object(kata_runtime, 'planned_scope', return_value=(
+                    'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {}}),
+                    {'worker': declaration})),
+                  patch.object(kata_runtime.shared, '_bound_images', return_value=(
+                      {1: worker, 2: worker}, {'worker': (declaration, image)})),
+                  patch.object(kata_runtime, 'verify_archive'),
+                  patch.object(kata_runtime, 'archive_hashes', return_value={}),
+                  patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
+                  patch.object(kata_runtime, '_Run', return_value=run),
+                  patch.object(kata_runtime.time, 'sleep',
+                               side_effect=lambda seconds: events.append(('settle', seconds)))):
+                evidence = kata_runtime.run_benchmark(None, plan, None, None, (), forwards, root)
+            self.assertEqual(events, ['nodes', 'collector', 'pull', 'inspecti', 'warmup',
+                'cleanup', ('settle', 10), 'measured', 'nodes', 'cleanup', 'trace-after-cleanup'])
+            lock = b'{"synthetic":true}\n'
+            (root/'experiment_lock.json').write_bytes(lock)
+            completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
+                directory=root, phase_completed='benchmark', cleanup='verified',
+                teardown_failure=None, delete_requested=True, run_id=TOKEN,
+                lock_sha256=hashlib.sha256(lock).hexdigest())
+            path = kata_runtime.finalize_result(completion)
+            result = json.loads(path.read_bytes())
+            self.assertTrue(result['acceptance']['passed'])
+            self.assertEqual(result['counts']['applications.completed'], 1)
+            self.assertFalse(any('seconds' in key for key in result['metrics']))
+
+    def test_kata_actual_bind_joins_cri_runtime_snapshot_and_live_process_records(self):
+        worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm'],
+            'shim_configuration': kata_runtime.CONFIG,
+            'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
+                    'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
+            'shim': {'pid': 100, 'start_ticks': 40, 'executable': kata_runtime.SHIM,
+                'executable_sha256': 'b'*64, 'argv': [kata_runtime.SHIM,
+                    '-namespace', 'k8s.io', '-id', SID,
+                    '-address', '/run/containerd/containerd.sock']}}
+        for fault in (None, 'attempt', 'snapshot', 'runtime', 'parent'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                (directory/'benchmark').mkdir()
+                run = kata_runtime._Run(directory, SimpleNamespace(), object(), worker, REF,
+                    PIN['config_digest'], {kata_runtime.QEMU: 'a'*64,
+                        kata_runtime.SHIM: 'b'*64}, REF, 'software.module:kata',
+                    current={'uid': UID}, boot=UID)
+                def command(_guest, args, native_fault=fault, **_kwargs):
+                    if args[2:4] == ('crictl', 'inspect'):
+                        value = {'info': {'sandboxID': SID}, 'status': {'id': CID,
+                            'metadata': {'name': 'empty',
+                                         'attempt': 1 if native_fault == 'attempt' else 0},
+                            'logPath': '/var/log/pods/default_empty-pod_'+POD+'/empty/0.log',
+                            'labels': {'io.kubernetes.pod.uid': POD}, 'imageRef': REF}}
+                    elif args[2:4] == ('crictl', 'inspectp'):
+                        value = {'status': {'id': SID, 'metadata': {'uid': POD,
+                            'name': 'empty-pod', 'namespace': 'default', 'attempt': 0}}}
+                    elif 'containers' in args:
+                        value = {'ID': args[-1], 'Image': REF, 'Runtime': {
+                            'Name': 'runc' if native_fault == 'runtime'
+                            else 'io.containerd.kata-qemu.v2'},
+                            'Snapshotter': 'overlayfs', 'SnapshotKey': args[-1]}
+                    elif 'snapshots' in args:
+                        value = {'Name': 'foreign' if native_fault == 'snapshot' else args[-1]}
+                    elif 'tasks' in args:
+                        return f'TASK PID STATUS\n{SID} 200 RUNNING\n{CID} 200 RUNNING\n'.encode()
+                    else:
+                        self.assertEqual(args, ('sudo', '-n', 'cat', kata_runtime.CONFIG))
+                        return ('[hypervisor.qemu]\npath="'+kata_runtime.QEMU+
+                                '"\n[runtime]\nenable_tracing=true\n').encode()
+                    return json.dumps(value).encode()
+                process = deepcopy(native)
+                if fault == 'parent':
+                    process['vmm']['ppid'] = 777
+                with patch.object(run, 'command', side_effect=command), \
+                        patch.object(run, 'native', return_value=process):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.bind(pod_fixture(), CID, True)
+                        self.assertFalse((directory/'benchmark/runtime-proof.json').exists())
+                    else:
+                        run.bind(pod_fixture(), CID, True)
+                        proof = json.loads((directory/'benchmark/runtime-proof.json').read_bytes())
+                        self.assertEqual(proof['current']['sandbox_id'], SID)
+                        self.assertEqual(proof['containerd'][CID]['snapshot']['Name'], CID)
+                        self.assertEqual(proof['processes']['vmm']['pid'], 200)
+
+    def test_kata_command_retains_real_child_streams_before_status_refusal(self):
+        compile(kata_trace.NATIVE, '<fixed Kata guest observation>', 'exec')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+            run = kata_runtime._Run(root, SimpleNamespace(ssh_key=root/'key',
+                known_hosts=root/'known_hosts'), worker, worker, REF, PIN['config_digest'],
+                {}, REF, 'software.module:kata')
+            capture = kata_runtime.execution.capture
+            def actual_child(_argv, payload, timeout):
+                return capture([sys.executable, '-I', '-B', '-c',
+                    'import os;os.write(1,b"raw native JSON");os.write(2,b"failure");'
+                    'raise SystemExit(7)'], payload, timeout)
+            with patch.object(kata_runtime.execution, 'capture', side_effect=actual_child), \
+                    self.assertRaisesRegex(ValueError, 'native command failed'):
+                run.command(worker, ('sudo', '-n', 'crictl', 'info'))
+            self.assertEqual((root/'benchmark/command-0001.stdout').read_bytes(),
+                             b'raw native JSON')
+            self.assertEqual((root/'benchmark/command-0001.stderr').read_bytes(), b'failure')
+            self.assertEqual(json.loads((root/'benchmark/commands.jsonl').read_bytes())[
+                'returncode'], 7)
+
+    def test_kata_protocol_keeps_warmup_and_measured_job_resources_separate(self):
+        warm = kata_runtime.job('warm', {'run': 'x'}, 'worker', REF, warmup=True)
+        measured = kata_runtime.job('measured', {'run': 'x'}, 'worker', REF)
+        for request, cpu, duration in ((warm, '4', '10'), (measured, '50m', '180')):
+            self.assertEqual(request['spec']['completions'], 1)
+            self.assertEqual(request['spec']['parallelism'], 1)
+            self.assertEqual(request['spec']['backoffLimit'], 0)
+            spec = request['spec']['template']['spec']
+            self.assertNotIn('nodeName', spec)
+            self.assertEqual(spec['runtimeClassName'], 'kata-qemu')
+            self.assertEqual(spec['restartPolicy'], 'Never')
+            container, = spec['containers']
+            self.assertEqual(container['resources'], {'requests': {'cpu': cpu, 'memory': '500Mi'}})
+            self.assertEqual(container['imagePullPolicy'], 'Never')
+            self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': duration}])
+
+    def test_kata_native_task_and_process_chain_rejects_foreign_or_reused_identity(self):
+        tasks = f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()
+        self.assertEqual(kata_trace.task_pid(tasks, CID, SID), 200)
+        for bad in (tasks.replace(b'200 RUNNING', b'201 RUNNING', 1),
+                    tasks.replace(b'RUNNING', b'STOPPED', 1), tasks+tasks.splitlines()[1]+b'\n'):
+            with self.assertRaises(ValueError):
+                kata_trace.task_pid(bad, CID, SID)
+        hashes = {kata_runtime.QEMU: 'a'*64, kata_runtime.SHIM: 'b'*64}
+        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm', 'anon_inode:kvm-vm'],
+                  'shim_configuration': kata_runtime.CONFIG,
+                  'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
+                          'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
+                  'shim': {'pid': 100, 'start_ticks': 40, 'executable': kata_runtime.SHIM,
+                           'executable_sha256': 'b'*64, 'argv': [kata_runtime.SHIM,
+                               '-namespace', 'k8s.io', '-id', SID,
+                               '-address', '/run/containerd/containerd.sock']}}
+        self.assertEqual(kata_runtime.process_identity(native, 200, SID, UID, hashes), native)
+        for fault in ('boot', 'parent', 'executable', 'hash', 'sid', 'configuration', 'kvm'):
+            bad = deepcopy(native)
+            if fault == 'boot':
+                bad['boot_id'] = POD
+            elif fault == 'parent':
+                bad['vmm']['ppid'] = 101
+            elif fault == 'executable':
+                bad['shim']['executable'] += ' (deleted)'
+            elif fault == 'hash':
+                bad['vmm']['executable_sha256'] = '0'*64
+            elif fault == 'sid':
+                bad['shim']['argv'][4] = CID
+            elif fault == 'configuration':
+                bad['shim_configuration'] = '/unrelated.toml'
+            else:
+                bad['kvm_fds'] = []
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                kata_runtime.process_identity(bad, 200, SID, UID, hashes)
+
+    def test_kata_trace_uses_current_tags_and_typed_refs_without_time_order(self):
+        tid, root, child = 'a'*32, '1'*16, '2'*16
+        tags = {'container_id': CID, 'sandbox_id': SID, 'source': 'runtime',
+                'package': 'katautils', 'subsystem': 'sandbox'}
+        anchor = {'traceID': tid, 'spanID': child, 'operationName': 'CreateContainer',
+                  'processID': 'trace-local-hash',
+                  'tags': [{'key': k, 'type': 'string', 'value': v} for k, v in tags.items()],
+                  'references': [{'refType': 'CHILD_OF', 'traceID': tid, 'spanID': root}]}
+        document = {'data': [{'traceID': tid, 'spans': [anchor, {'traceID': tid, 'spanID': root,
+            'operationName': 'rootSpan', 'tags': [], 'references': []}],
+            'processes': {'trace-local-hash': {'serviceName': 'kata'}}}]}
+        selected = kata_trace.anchor(document, CID, SID)
+        self.assertEqual((selected['trace_id'], selected['span_id']), (tid, child))
+        for fault in ('missing', 'duplicate', 'sid', 'tag_type', 'reference'):
+            bad = deepcopy(document)
+            span = bad['data'][0]['spans'][0]
+            if fault == 'missing':
+                bad['data'] = []
+            elif fault == 'duplicate':
+                bad['data'].append(deepcopy(bad['data'][0]))
+            elif fault == 'sid':
+                span['tags'][1]['value'] = CID
+            elif fault == 'tag_type':
+                span['tags'][0]['type'] = 'int64'
+            else:
+                span['references'][0]['spanID'] = '3'*16
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                kata_trace.anchor(bad, CID, SID)
+
+    def test_kata_failure_preserves_primary_and_attempts_uid_cleanup(self):
+        failure = RuntimeError('native current VMM evidence missing')
+        run = SimpleNamespace(artifacts={}, controller=object(), worker=object(), proof=None)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/TOKEN
+            root.mkdir()
+            image = SimpleNamespace(immutable_ref=REF,
+                identity=SimpleNamespace(config_digest=PIN['config_digest']))
+            with (patch.object(kata_runtime, 'planned_scope', return_value=(
+                    'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {}}), {})),
+                  patch.object(kata_runtime.shared, '_bound_images', return_value=(
+                      {1: object(), 2: object()}, {'worker': (None, image)})),
+                  patch.object(kata_runtime, 'verify_archive'),
+                  patch.object(kata_runtime, 'archive_hashes', return_value={}),
+                  patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
+                  patch.object(kata_runtime, '_Run', return_value=run)):
+                run.save = lambda *_args: None
+                run.nodes = lambda: (_ for _ in ()).throw(failure)
+                from unittest.mock import Mock  # pylint: disable=import-outside-toplevel
+                run.cleanup = Mock(side_effect=RuntimeError('cleanup uncertainty'))
+                with self.assertRaises(BenchmarkFailure) as caught:
+                    kata_runtime.run_benchmark(None, SimpleNamespace(phases=[
+                        SimpleNamespace(phase='software', images=())]), None, None, (),
+                        SimpleNamespace(registry=SimpleNamespace(
+                            guest_authority='127.0.0.1:15300')),
+                        root)
+                self.assertIs(caught.exception.__cause__, failure)
+                self.assertEqual(caught.exception.evidence.detail, str(failure))
+                self.assertEqual(caught.exception.evidence.cleanup, 'failed')
+                run.cleanup.assert_called_once()
+
+    def test_kata_one_pod_uses_real_resolver_lock_and_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            env = yaml.safe_load((root/'environment.yaml').read_text())
+            env['provider']['config'].update(guest_release='22.04', delete_on_exit=True)
+            soft = yaml.safe_load((root/'software.yaml').read_text())
+            selected = soft['software']['modules'][0]
+            selected['type'] = 'kube_kata'
+            selected['config'].update(runtime='kata-qemu', runtime_filesystem='overlayfs',
+                kata_artifact={'archive': '/operator/kata.tar.xz',
+                    'sha256': '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'})
+            selected['config']['image_pins']['jaeger'] = {
+                'source_ref': 'jaegertracing/all-in-one@sha256:'
+                    '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf',
+                'config_digest': 'sha256:'
+                    'fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6'}
+            experiment = yaml.safe_load((root/'experiment.yaml').read_text())
+            vm_spec = experiment['infrastructure']['clusters'][0]['resources']['vms']['spec']
+            vm_spec['memory_gb'] = 64
+            experiment['benchmark'].update(type='empty_kata', config={
+                'sleep_time': 180, 'applications_per_worker': 1,
+                'application_worker_cpu': .05, 'application_worker_memory': .5,
+                'worker_ready_timeout_seconds': 2400, 'image_pins': {'worker': {
+                    'source_ref': 'docker.io/ansk/empty@sha256:'
+                        '6181dfc23f99fb9e93371dc9d0c0b7435fad443841fac0e41015384a0ded2bcd',
+                    'config_digest': 'sha256:'
+                        'd9869655e7432b103950a9338d47741e998815a6f1b500a7eaca71ae9a559c69'}}})
+            for name, value in (('environment', env), ('software', soft),
+                                ('experiment', experiment)):
+                (root/(name+'.yaml')).write_text(yaml.safe_dump(value))
+            lock = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                             'empty_kata')
+            experiment['benchmark']['config']['applications_per_worker'] = 100
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            with self.assertRaisesRegex(ValueError, 'one-pod'):
+                resolve_experiment(root/'experiment.yaml')
+
     def test_shipped_case_resolves_actual_private_profiles_lock_and_trusted_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
             home, profiles = operator_profiles(Path(temporary))

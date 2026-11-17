@@ -1,0 +1,635 @@
+"""Finite one-pod Kata-QEMU runtime proof through the normal benchmark dispatcher."""
+
+# Existing benchmark primitives deliberately share exact guest/image/UID contracts.
+# pylint: disable=protected-access
+
+from dataclasses import dataclass, field
+import base64
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import tarfile
+import time
+import tomllib
+from urllib.parse import urlencode
+
+from infrastructure.ansible import scoped_ssh_options
+from infrastructure.orchestration_schema import guest_login_name
+from input.configuration.runtime_receipt import canonical_json
+from input.configuration.image_requirements import verified_image_ref
+from input.configuration.descriptor_discovery import ModuleKind
+from modules.benchmarks import execution
+from modules.benchmarks.empty import trace as raw_trace
+from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.empty_kata.descriptor import OPTIONS, _resolve_options
+from modules.benchmarks.image_classification import runtime as shared
+from modules.runtime_dispatch import BenchmarkRuntime
+from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.infrastructure.qemu.runtime import Deployment
+from modules.software.kube_kata.artifact import verify_archive
+from modules.software.kube_kata.descriptor import JAEGER_CONFIG
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from modules.software.kubernetes.runtime_assets import check_cri_image
+from resource_manager.owned_plan import ModuleInvocation
+
+CONFIG = '/opt/kata/share/defaults/kata-containers/configuration-qemu.toml'
+QEMU = '/opt/kata/bin/qemu-system-x86_64'
+SHIM = '/opt/kata/bin/containerd-shim-kata-v2'
+CONTAINERD = '/run/containerd/containerd.sock'
+ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
+         'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
+
+
+def planned_scope(experiment, plan):
+    """Reject unsupported counts/topologies before native effects."""
+    selection = experiment.benchmark
+    trace.require(selection is not None and selection.descriptor.name == 'empty_kata',
+                  'Expected one-pod empty_kata benchmark')
+    _resolve_options(selection.config, 'empty_kata', 'config')
+    provider = experiment.provider.config
+    trace.require(experiment.provider.descriptor.name == 'qemu'
+                  and provider.get('cpu_pin') is True and provider.get('delete_on_exit') is True
+                  and provider.get('guest_release') == '22.04'
+                  and not provider.get('netperf', False)
+                  and not experiment.infrastructure.network.emulation
+                  and experiment.run.required_prior_phase is None
+                  and not experiment.run.prepare_for_resume, 'Expected fresh pinned Jammy QEMU')
+    resources = experiment.infrastructure.resources
+    trace.require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == 8
+                  and vm.spec.memory_gb == 64 and vm.spec.cpu_quota == 1 for vm in resources),
+                  'One-pod proof requires two 8-core/64-GiB cloud guests')
+    controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
+    worker, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')
+    software, = experiment.software
+    trace.require(software.descriptor.name == 'kube_kata'
+                  and software.config['runtime'] == 'kata-qemu'
+                  and software.config['runtime_filesystem'] == 'overlayfs'
+                  and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
+                  == {controller, worker}, 'Expected exact Kata-QEMU/overlayfs assignments')
+    phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
+    action, = phase.actions
+    trace.require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
+                  and action.owner_type == 'empty_kata'
+                  and isinstance(action.action, ModuleInvocation)
+                  and action.action.participant_capability is None
+                  and set(action.action.vm_ids) == {controller, worker},
+                  'Unexpected one-pod invocation')
+    image, = phase.images
+    pin = selection.config['image_pins']['worker']
+    trace.require(image.owner == 'benchmark.stage:'+selection.id
+                  and image.role == 'worker' and image.target_vm_ids == (worker,)
+                  and image.platform == 'linux/amd64' and image.source_ref == pin['source_ref']
+                  and image.expected_config_digest == pin['config_digest'],
+                  'Unexpected one-pod image target')
+    return 'benchmark.stage:'+selection.id, controller, worker, software, {'worker': image}
+
+
+def preflight(prepared):
+    """Pure admission through the existing dispatch boundary."""
+    planned_scope(prepared.experiment, prepared.plan)
+
+
+def job(name, labels, worker, reference, *, warmup=False):
+    """Separate scheduler-managed warmup and measured Jobs, each exactly one Pod."""
+    return {'apiVersion': 'batch/v1', 'kind': 'Job',
+            'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
+            'spec': {'completions': 1, 'parallelism': 1, 'backoffLimit': 0,
+                     'activeDeadlineSeconds': OPTIONS['worker_ready_timeout_seconds'],
+                     'template': {'metadata': {'labels': labels}, 'spec': {
+                         'runtimeClassName': 'kata-qemu', 'restartPolicy': 'Never',
+                         'affinity': {'nodeAffinity': {
+                             'requiredDuringSchedulingIgnoredDuringExecution': {
+                                 'nodeSelectorTerms': [{'matchFields': [{
+                                     'key': 'metadata.name', 'operator': 'In',
+                                     'values': [worker]}]}]}}},
+                         'containers': [{'name': 'empty', 'image': reference,
+                             'imagePullPolicy': 'Never', 'resources': {'requests': {
+                                 'cpu': '4' if warmup else '50m', 'memory': '500Mi'}},
+                             'env': [{'name': 'SLEEP_TIME',
+                                      'value': '10' if warmup else '180'}]}]}}}}
+
+
+def service_account_projection(spec):
+    """Accept only the default service-account admission projection, without changing policy."""
+    volumes = spec.get('volumes', [])
+    mounts = spec['containers'][0].get('volumeMounts', [])
+    if not volumes and not mounts:
+        return True
+    if len(volumes) != 1 or len(mounts) != 1:
+        return False
+    name = volumes[0].get('name', '')
+    expected = {'name': name, 'projected': {'defaultMode': 420, 'sources': [
+        {'serviceAccountToken': {'expirationSeconds': 3607, 'path': 'token'}},
+        {'configMap': {'name': 'kube-root-ca.crt',
+                       'items': [{'key': 'ca.crt', 'path': 'ca.crt'}]}},
+        {'downwardAPI': {'items': [{'path': 'namespace', 'fieldRef': {
+            'apiVersion': 'v1', 'fieldPath': 'metadata.namespace'}}]}}]}}
+    return (re.fullmatch(r'kube-api-access-[a-z0-9]{5}', name) is not None
+            and spec.get('serviceAccountName', 'default') == 'default'
+            and volumes[0] == expected and mounts[0] == {
+                'name': name, 'readOnly': True,
+                'mountPath': '/var/run/secrets/kubernetes.io/serviceaccount'})
+
+
+def cri_identity(record, sandbox, pod, cid, reference, config_digest):
+    """Current UID and attempt-zero joins do not assume a host-visible application PID."""
+    # pylint: disable=too-many-positional-arguments
+    status, info = record['status'], record['info']
+    sid = info['sandboxID']
+    metadata = pod['metadata']
+    trace.require(trace.CID.fullmatch(cid) and trace.CID.fullmatch(sid)
+                  and status['id'] == cid and status['metadata'] == {'name': 'empty', 'attempt': 0}
+                  and status['labels'].get('io.kubernetes.pod.uid') == metadata['uid']
+                  and status['logPath'] == '/var/log/pods/default_'+metadata['name']+'_'+
+                  metadata['uid']+'/empty/0.log'
+                  and status['imageRef'] in (reference, config_digest),
+                  'Current CRI application identity differs')
+    state = sandbox['status']
+    trace.require(state['id'] == sid and state['metadata']['uid'] == metadata['uid']
+                  and state['metadata']['name'] == metadata['name']
+                  and state['metadata']['namespace'] == 'default'
+                  and state['metadata']['attempt'] == 0, 'Current CRI sandbox identity differs')
+    return {'pod_uid': metadata['uid'], 'container_id': cid, 'sandbox_id': sid,
+            'container_attempt': 0, 'sandbox_attempt': 0}
+
+
+def process_identity(native, pid, sid, boot, hashes):
+    """Accept only the source-supported direct VMM-parent-shim relationship observed now."""
+    # Bool is not a valid native start tick.
+    # pylint: disable=unidiomatic-typecheck
+    vmm, shim = native['vmm'], native['shim']
+    trace.require(native['boot_id'] == boot and vmm['pid'] == pid
+                  and vmm['ppid'] == shim['pid'] and native['kvm_fds'],
+                  'VMM/parent/KVM/boot identity differs')
+    for record, path in ((vmm, QEMU), (shim, SHIM)):
+        trace.require(record['executable'] == path
+                      and record['executable_sha256'] == hashes[path]
+                      and type(record['start_ticks']) is int and record['start_ticks'] > 0,
+                      'Pinned host executable/start identity differs')
+    args = shim['argv']
+    for flag, value in (('-namespace', 'k8s.io'), ('-id', sid),
+                        ('-address', CONTAINERD)):
+        trace.require(args.count(flag) == 1 and args.index(flag)+1 < len(args)
+                      and args[args.index(flag)+1] == value, 'Current shim argv differs')
+    trace.require(native['shim_configuration'] == CONFIG, 'Current shim configuration differs')
+    return native
+
+
+@dataclass
+class _Run:
+    directory: Path
+    deployment: Deployment
+    controller: GuestBinding
+    worker: GuestBinding
+    reference: str
+    config_digest: str
+    hashes: dict
+    jaeger_reference: str
+    software_owner: str
+    artifacts: dict = field(default_factory=dict)
+    current: dict | None = None
+    proof: dict | None = None
+    boot: str | None = None
+    serial: int = 0
+    collector_id: str | None = None
+    node_identities: dict = field(default_factory=dict)
+
+    def save(self, name, raw):
+        """Retain every receipt before interpreting it."""
+        trace.require(name not in self.artifacts, 'Duplicate one-pod receipt')
+        (self.directory/'benchmark'/name).write_bytes(raw)
+        self.artifacts[name] = 'benchmark/'+name
+        return raw
+
+    def command(self, guest, arguments, *, payload=None, timeout=30):
+        """Existing bounded transport and strict status/stderr policy, with raw receipts."""
+        self.serial += 1
+        trace.require(self.serial <= 4096, 'One-pod command bound exceeded')
+        name = f'command-{self.serial:04d}'
+        if payload is not None:
+            self.save(name+'.stdin', payload)
+        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
+                str(self.deployment.ssh_key), '--',
+                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+        try:
+            status, output, error = execution.capture(argv, payload, timeout)
+        except execution.CaptureFailure as failure:
+            self.save(name+'.stdout', failure.stdout)
+            self.save(name+'.stderr', failure.stderr)
+            raise
+        self.save(name+'.stdout', output)
+        self.save(name+'.stderr', error)
+        with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
+            stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
+                                         'argv': list(arguments), 'returncode': status})+b'\n')
+        self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
+        trace.require(status == 0, 'One-pod native command failed')
+        trace.require(not error or arguments[0] == '/usr/bin/kubectl'
+                      and accept_kubectl_trace_stderr(error), 'Unexpected one-pod stderr')
+        return output
+
+    def kube(self, *arguments, payload=None):
+        """Controller-only bounded API access."""
+        return self.command(self.controller, ('/usr/bin/kubectl', '--namespace=default',
+                            '--request-timeout=10s', *arguments), payload=payload)
+
+    def native(self, request):
+        """Only the fixed process observation, through the existing capture path."""
+        return json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.NATIVE),
+                                       payload=canonical_json(request)))
+
+    def application_log(self, pod, phase):
+        """Reuse the existing complete-CRI projection at the exact UID/attempt-zero path."""
+        path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
+        path += '/empty/0.log'
+        row = json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+            payload=canonical_json({'action': 'log', 'path': path})))
+        raw = base64.b64decode(row['data'], validate=True)
+        trace.require(row['boot_id'] == self.boot and row['path'] == path
+                      and row['bytes'] == len(raw)
+                      and row['sha256'] == hashlib.sha256(raw).hexdigest(),
+                      'Current CRI log identity/hash differs')
+        self.save(phase+'.application.cri', raw)
+        messages = raw_trace.cri_messages(raw)
+        self.save(phase+'.application.log', messages)
+        return messages.decode().splitlines()
+
+    def nodes(self):
+        """Bind Ready node boot/UID and the selected RuntimeClass before workload effects."""
+        rows = json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+        trace.require(len(rows) == 2, 'Expected exactly two Ready nodes')
+        for guest in (self.controller, self.worker):
+            node, = (row for row in rows if row['metadata']['name'] == shared._hostname(guest))
+            trace.require(shared._uid(node['metadata']['uid'])
+                          and [x['address'] for x in node['status']['addresses']
+                               if x['type'] == 'InternalIP'] == [guest.ip]
+                          and any(x['type'] == 'Ready' and x['status'] == 'True'
+                                  for x in node['status']['conditions']), 'Node not Ready/bound')
+            identity = {'node_uid': node['metadata']['uid'],
+                        'boot_id': node['status']['nodeInfo']['bootID']}
+            trace.require(self.node_identities.get(guest.vm_id) in (None, identity),
+                          'Node UID/boot changed')
+            self.node_identities[guest.vm_id] = identity
+            if guest == self.worker:
+                trace.require(self.boot in (None, node['status']['nodeInfo']['bootID']),
+                              'Worker rebooted')
+                self.boot = node['status']['nodeInfo']['bootID']
+        runtime_class = json.loads(self.kube('get', 'runtimeclass', 'kata-qemu', '-o', 'json'))
+        trace.require(runtime_class['handler'] == 'kata-qemu', 'RuntimeClass handler differs')
+
+    def collector(self):
+        """Bind the existing software-owned collector before and after workload cleanup."""
+        name = 'continuum-kata-'+self.worker.uuid
+        rows = json.loads(self.command(self.worker, ('sudo', '-n', 'docker', 'inspect', name)))
+        trace.require(len(rows) == 1, 'Missing exact Jaeger collector')
+        record, = rows
+        labels = record['Config']['Labels']
+        trace.require(trace.CID.fullmatch(record['Id'])
+                      and record['Name'] == '/'+name and record['State']['Running'] is True
+                      and labels.get('io.continuum.owner') == self.software_owner
+                      and labels.get('io.continuum.guest_uuid') == self.worker.uuid
+                      and record['Config']['Image'] == self.jaeger_reference
+                      and record['Image'] == JAEGER_CONFIG
+                      and self.collector_id in (None, record['Id']),
+                      'Software-owned Jaeger collector changed')
+        self.collector_id = record['Id']
+
+    def get_job(self):
+        """Read only the current unique name, retaining UID/spec checks even during cleanup."""
+        raw = self.kube('get', 'job', self.current['name'], '--ignore-not-found', '-o', 'json')
+        if not raw.strip():
+            return None
+        return self.check_job(json.loads(raw))
+
+    def check_job(self, record):
+        """Validate an apply response or reread against the same UID/spec contract."""
+        wanted = self.current['request']
+        metadata = record['metadata']
+        trace.require(shared._uid(metadata['uid']) and metadata['name'] == self.current['name']
+                      and shared._matches_labels(metadata, self.current['labels'])
+                      and self.current.get('uid') in (None, metadata['uid']), 'Foreign Job UID')
+        for key in ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds'):
+            trace.require(record['spec'][key] == wanted['spec'][key], 'Job protocol differs')
+        actual, expected = record['spec']['template']['spec'], wanted['spec']['template']['spec']
+        trace.require(not any(actual.get(key) for key in ('nodeName', 'initContainers', 'volumes'))
+                      and actual['runtimeClassName'] == 'kata-qemu'
+                      and actual['restartPolicy'] == 'Never'
+                      and actual['affinity'] == expected['affinity']
+                      and len(actual['containers']) == 1, 'Job scheduling differs')
+        container = actual['containers'][0]
+        trace.require(all(container.get(key) == value
+                          for key, value in expected['containers'][0].items())
+                      and not any(container.get(key) for key in ('command', 'args', 'envFrom',
+                                                                'lifecycle', 'volumeMounts')),
+                      'Job application differs')
+        return record
+
+    def pods(self):
+        """Select only invocation/phase labels and validate the exact owning UID."""
+        selector = ','.join(key+'='+value for key, value in sorted(self.current['labels'].items()))
+        rows = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
+        trace.require(len(rows) <= 1, 'Multiple one-pod attempts')
+        for pod in rows:
+            metadata = pod['metadata']
+            trace.require(shared._uid(metadata['uid'])
+                          and shared._matches_labels(metadata, self.current['labels'])
+                          and any(ref.get('kind') == 'Job' and ref.get('controller') is True
+                                  and ref.get('uid') == self.current.get('uid')
+                                  for ref in metadata.get('ownerReferences', [])),
+                          'Foreign Pod UID')
+            spec = pod['spec']
+            wanted = self.current['request']['spec']['template']['spec']
+            trace.require(spec.get('nodeName') in (None, shared._hostname(self.worker))
+                          and spec.get('runtimeClassName') == 'kata-qemu'
+                          and spec.get('restartPolicy') == 'Never'
+                          and spec.get('affinity') == wanted['affinity']
+                          and len(spec['containers']) == 1
+                          and not spec.get('initContainers')
+                          and service_account_projection(spec),
+                          'Current Pod protocol differs')
+            container = spec['containers'][0]
+            trace.require(all(container.get(key) == value
+                              for key, value in wanted['containers'][0].items())
+                          and not any(container.get(key) for key in ('command', 'args',
+                              'envFrom', 'lifecycle')), 'Current Pod image differs')
+        return rows
+
+    def bind(self, pod, cid, measured):
+        """Capture while the initial task still runs; never infer a nested application PID."""
+        record = json.loads(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))
+        sid = record['info']['sandboxID']
+        trace.require(trace.CID.fullmatch(sid), 'Invalid sandbox ID')
+        sandbox = json.loads(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
+        identity = cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
+        self.current['cri'] = identity
+        if not measured:
+            return
+        containers = {}
+        for identifier in (sid, cid):
+            info = json.loads(self.command(self.worker,
+                ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io',
+                 'containers', 'info', identifier)))
+            trace.require(info['ID'] == identifier
+                          and info['Runtime']['Name'] == 'io.containerd.kata-qemu.v2'
+                          and info['Snapshotter'] == 'overlayfs'
+                          and isinstance(info['SnapshotKey'], str) and info['SnapshotKey'],
+                          'Container runtime/snapshot binding differs')
+            if identifier == cid:
+                trace.require(info['Image'] == self.reference, 'Current container image differs')
+            snapshot = json.loads(self.command(self.worker,
+                ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io',
+                 'snapshots', '--snapshotter', 'overlayfs',
+                 'info', info['SnapshotKey'])))
+            trace.require(snapshot['Name'] == info['SnapshotKey'], 'Snapshot key differs')
+            containers[identifier] = {'container': info, 'snapshot': snapshot}
+        config_raw = self.command(self.worker, ('sudo', '-n', 'cat', CONFIG))
+        config = tomllib.loads(config_raw.decode())
+        trace.require(config['hypervisor']['qemu']['path'] == QEMU
+                      and config['runtime']['enable_tracing'] is True, 'QEMU config differs')
+        pid = trace.task_pid(self.command(self.worker,
+            ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')),
+            cid, sid)
+        native = process_identity(self.native({'pid': pid}), pid, sid, self.boot, self.hashes)
+        self.proof = {'current': identity, 'job_uid': self.current['uid'],
+                      'nodes': self.node_identities,
+                      'containerd': containers, 'processes': native,
+                      'configuration_sha256': hashlib.sha256(config_raw).hexdigest()}
+        self.save('runtime-proof.json', canonical_json(self.proof))
+
+    def execute(self, *, warmup):
+        """Apply once, bind the running initial attempt, and retain completion plus raw logs."""
+        phase = 'warmup' if warmup else 'measured'
+        name = 'kata-'+self.directory.name+'-'+phase
+        labels = {'continuum.io/run': self.directory.name, 'continuum.io/phase': phase}
+        request = job(name, labels, shared._hostname(self.worker), self.reference, warmup=warmup)
+        self.current = {'name': name, 'labels': labels, 'request': request, 'attempted': False}
+        trace.require(self.get_job() is None and not self.pods(), 'Workload already exists')
+        self.save(phase+'.request.json', canonical_json(request))
+        self.current['attempted'] = True
+        applied = self.check_job(json.loads(self.kube(
+            'apply', '-f', '-', '-o', 'json', payload=canonical_json(request))))
+        self.current['uid'] = applied['metadata']['uid']
+        created = self.get_job()
+        trace.require(created is not None, 'Applied Job is missing')
+        deadline = time.monotonic()+OPTIONS['worker_ready_timeout_seconds']
+        while time.monotonic() < deadline:
+            pods = self.pods()
+            if pods:
+                pod, = pods
+                trace.require(self.current.get('pod_uid') in (None, pod['metadata']['uid']),
+                              'Pod replaced')
+                self.current['pod_uid'] = pod['metadata']['uid']
+                trace.require(pod['status'].get('phase') != 'Failed', 'Pod failed')
+                statuses = pod['status'].get('containerStatuses', [])
+                if statuses:
+                    status, = statuses
+                    trace.require(status['name'] == 'empty' and status['restartCount'] == 0,
+                                  'Current application restarted')
+                    identity = status.get('containerID', '')
+                    if identity:
+                        trace.require(identity.startswith('containerd://')
+                                      and trace.CID.fullmatch(
+                                          identity.removeprefix('containerd://')),
+                                      'Current container runtime/ID differs')
+                    else:
+                        trace.require(status.get('state', {}).get('waiting', {}).get('reason')
+                                      in ('ContainerCreating', 'PodInitializing'),
+                                      'Application failed before creation')
+                    cid = identity.removeprefix('containerd://')
+                    if trace.CID.fullmatch(cid):
+                        trace.require(pod['spec']['nodeName'] == shared._hostname(self.worker)
+                                      and pod['spec']['runtimeClassName'] == 'kata-qemu',
+                                      'Pod placement/runtime differs')
+                        trace.require(self.current.get('pod_uid') in (None, pod['metadata']['uid']),
+                                      'Pod replaced')
+                        self.current['pod_uid'] = pod['metadata']['uid']
+                        if 'cri' not in self.current:
+                            trace.require('running' in status['state'],
+                                          'Missed while-running identity observation')
+                            self.bind(pod, cid, not warmup)
+                        trace.require(cid == self.current['cri']['container_id'],
+                                      'Container replaced')
+                        if 'terminated' in status['state']:
+                            completed = self.get_job()
+                            trace.require(status['state']['terminated']['exitCode'] == 0
+                                          and not completed.get('status', {}).get('failed'),
+                                          'Application/Job failed')
+                            if completed.get('status', {}).get('succeeded') == 1:
+                                logs = self.kube('logs', pod['metadata']['name'], '-c', 'empty',
+                                                 '--timestamps=true')
+                                api_lines = [line.partition(' ')[2]
+                                             for line in logs.decode().splitlines()]
+                                lines = self.application_log(pod, phase)
+                                trace.require(lines.count('Start the application') == 1
+                                              and lines.count('End the application') == 1
+                                              and lines.index('Start the application')
+                                              < lines.index('End the application')
+                                              and lines == api_lines,
+                                              'Start/End markers incomplete')
+                                self.save(phase+'.completed.json', canonical_json({
+                                    'job': completed, 'pod': pod, 'cri': self.current['cri']}))
+                                return
+            time.sleep(.5)
+        raise TimeoutError('One-pod Job did not complete within its bound')
+
+    def cleanup(self):
+        """Delete only the current Job UID, then require its Pod and sandbox to disappear."""
+        if self.current is None or not self.current['attempted']:
+            return
+        trace.require(self.current.get('uid') is not None, 'Unconfirmed apply cleanup')
+        record = self.get_job()
+        if record is not None:
+            uri = '/apis/batch/v1/namespaces/default/jobs/'+self.current['name']
+            self.kube('delete', '--raw', uri, '-f', '-',
+                      payload=canonical_json(shared._delete_options(self.current['uid'])))
+        deadline = time.monotonic()+30
+        while time.monotonic() < deadline:
+            remaining = self.get_job() is not None or bool(self.pods())
+            if not remaining:
+                cri = self.current.get('cri')
+                if cri:
+                    sandboxes = json.loads(self.command(self.worker,
+                        ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+                    remaining = any(row['id'] == cri['sandbox_id'] for row in sandboxes)
+                if not remaining:
+                    if self.proof:
+                        gone = self.native({'action': 'gone', 'processes': self.proof['processes']})
+                        if not gone['absent']:
+                            time.sleep(.5)
+                            continue
+                    self.current = None
+                    return
+            time.sleep(.5)
+        raise TimeoutError('Owned Job/Pod/sandbox/process cleanup is unverified')
+
+    def traces(self):
+        """Reread only the current CID/SID anchor after its sandbox/agent has exited."""
+        current = self.proof['current']
+        self.collector()
+        query = urlencode({'service': 'kata', 'operation': 'CreateContainer', 'limit': 100,
+                           'tags': json.dumps({'container_id': current['container_id'],
+                                               'sandbox_id': current['sandbox_id']})})
+        deadline = time.monotonic()+30
+        while time.monotonic() < deadline:
+            document = json.loads(self.command(self.worker, ('curl', '--fail', '--silent',
+                '--show-error', '--max-time', '10', 'http://127.0.0.1:16686/api/traces?'+query)))
+            if document['data']:
+                selected = trace.anchor(document, current['container_id'], current['sandbox_id'])
+                complete = json.loads(self.command(self.worker, ('curl', '--fail', '--silent',
+                    '--show-error', '--max-time', '10',
+                    'http://127.0.0.1:16686/api/traces/'+selected['trace_id'])))
+                final = trace.anchor(complete, current['container_id'], current['sandbox_id'])
+                trace.require(all(final[key] == selected[key]
+                                  for key in ('trace_id', 'span_id', 'container_id', 'sandbox_id')),
+                              'Current trace identity changed during exact-ID reread')
+                final['scope'] = 'current identity anchor only; no complete agent/timing claim'
+                self.save('trace-proof.json', canonical_json(final))
+                self.collector()
+                return
+            time.sleep(.5)
+        raise TimeoutError('Current Kata trace was not exported after owned agent exit')
+
+
+def archive_hashes(path):
+    """Hash the two actual executables from the already verified pinned release archive."""
+    hashes = {}
+    with tarfile.open(path) as archive:
+        for name in (QEMU, SHIM):
+            member = archive.getmember('.'+name)
+            trace.require(member.isfile() and 0 < member.size <= 256*1024*1024,
+                          'Pinned Kata executable archive member differs')
+            stream = archive.extractfile(member)
+            with stream:
+                hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+    return hashes
+
+
+def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
+    """Preserve primary failures and independent cleanup uncertainty in the standard bundle."""
+    # Established benchmark dispatcher interface.
+    # pylint: disable=too-many-positional-arguments
+    del runner
+    run, cause, detail = None, None, None
+    status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
+    images, placements = (), ()
+    try:
+        directory = Path(directory)
+        trace.require(re.fullmatch('[0-9a-f]{32}', directory.name), 'Invalid invocation token')
+        owner, controller, worker, software, declarations = planned_scope(experiment, plan)
+        guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
+                                             owner, declarations)
+        hashes = archive_hashes(verify_archive(software.config['kata_artifact']))
+        (directory/'benchmark').mkdir(mode=0o700)
+        image = bound['worker'][1]
+        phase, = (phase for phase in plan.phases if phase.phase == 'software')
+        software_owner = 'software.module:'+software.id
+        jaeger = verified_image_ref(phase.images, {item.local_name: item.immutable_ref
+            for item in staged}, forwards.registry.guest_authority, software_owner, 'jaeger')
+        run = _Run(directory, deployment, guests[controller], guests[worker],
+                   image.immutable_ref, image.identity.config_digest, hashes,
+                   jaeger, software_owner)
+        run.save('protocol.json', canonical_json({'kind': 'KataOnePodDevelopmentProof',
+            'options': OPTIONS,
+            'scope': 'one-pod-only; no R04-100/CSV/scientific timing acceptance'}))
+        status = 'launch_failed'
+        run.nodes()
+        run.collector()
+        run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
+        inspected = json.loads(run.command(run.worker,
+            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
+        check_cri_image(inspected, run.reference, run.config_digest)
+        images = ({'role': 'worker', 'vm_id': run.worker.vm_id,
+                   'source_ref': declarations['worker'].source_ref,
+                   'manifest_digest': image.identity.manifest_digest,
+                   'config_digest': image.identity.config_digest,
+                   'staged_ref': image.immutable_ref,
+                   'observed_image_id': inspected['status']['id']},)
+        placements = ({'role': 'worker', 'vm_id': run.worker.vm_id,
+                       'guest_name': run.worker.name,
+                       'runtime_node': shared._hostname(run.worker)},)
+        run.execute(warmup=True)
+        run.cleanup()
+        time.sleep(10)
+        status = 'execution_failed'
+        run.execute(warmup=False)
+        run.nodes()
+        run.cleanup()
+        cleanup = 'succeeded'
+        status = 'missing_required_data'
+        run.traces()
+        status = 'succeeded'
+    except BaseException as error:
+        cause, detail = error, str(error) or type(error).__name__
+    finally:
+        if run is not None and cleanup != 'succeeded':
+            try:
+                run.cleanup()
+                cleanup = 'succeeded'
+            except BaseException as error:
+                cleanup, cleanup_detail = 'failed', str(error)
+    evidence = execution.BenchmarkExecution('empty_kata', dict(OPTIONS), ROLES,
+        dict(run.artifacts) if run else {}, images, placements,
+        {'applications.requested': 1, 'applications.completed': int(
+            run is not None and 'measured.completed.json' in run.artifacts)},
+        {'runtime.bound_sandboxes': float(run is not None and run.proof is not None),
+         'trace.current_anchors': float(run is not None and 'trace-proof.json' in run.artifacts)},
+        status, detail, cleanup, cleanup_detail)
+    if cause is not None or cleanup != 'succeeded':
+        raise execution.BenchmarkFailure(evidence) from cause
+    return evidence
+
+
+def finalize_result(completion):
+    """Use the established portable result and deployment teardown receipt."""
+    return execution.publish_completion(completion, procedure_id='empty_kata',
+        expected_artifact_roles=ROLES, missing_detail='One-pod Kata proof is missing',
+        label='Kata one-pod development proof')
+
+
+RUNTIME = BenchmarkRuntime('empty_kata', preflight, run_benchmark, finalize_result)
