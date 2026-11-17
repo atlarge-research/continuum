@@ -191,7 +191,7 @@ def counters(raw, comment, targets, physical, tun):
 
 def _icmp_paths(physical, tun, exchanges, endpoint):
     """Bind each nonce-bearing physical packet to its exact queued and bypass TUN legs."""
-    expected = []
+    expected, used_physical, used_tun = [], set(), set()
     for exchange in exchanges:
         matches = [row for row in physical if row['protocol'] == 1 and row['type'] == 8
                    and row['bytes'] == exchange['size'] + 28
@@ -204,39 +204,58 @@ def _icmp_paths(physical, tun, exchanges, endpoint):
         require(len(payload) == exchange['size'] and payload[16:] ==
                 (pattern * ((len(payload) + len(pattern) - 1) // len(pattern)))[:len(payload)-16],
                 'probe nonce payload differs')
-        identity = (request['identifier'], request['sequence'], request['payload'])
+        identity = (request['sequence'], request['payload'])
+        namespace_identifier = None
         for kind in (8, 0):
             source, destination = exchange['request'] if kind == 8 else exchange['request'][::-1]
-            physical_match = [row for row in physical if row['protocol'] == 1
-                              and row['type'] == kind and row['source'] == source
+            physical_match = [(index, row) for index, row in enumerate(physical)
+                              if row['protocol'] == 1 and row['type'] == kind and row['code'] == 0
+                              and row['bytes'] == request['bytes'] and row['source'] == source
                               and row['destination'] == destination
-                              and (row['identifier'], row['sequence'], row['payload']) == identity]
-            tun_match = [row for row in tun if row['protocol'] == 1 and row['type'] == kind
-                         and (row['identifier'], row['sequence'], row['payload']) == identity]
-            require(len(physical_match) == 1 and len(tun_match) == 2,
-                    'ICMP request/reply identity is missing, duplicated or changed by replay')
-            outside = physical_match[0]
+                              and row['identifier'] == request['identifier']
+                              and (row['sequence'], row['payload']) == identity]
+            require(len(physical_match) == 1, 'missing/ambiguous physical request/reply identity')
+            outside_index, outside = physical_match[0]
             outward = source == endpoint
             peer = destination if outward else source
             queued_tuple = ('10.0.0.2', peer) if outward else (peer, '10.0.0.2')
             bypass_tuple = (('10.0.0.1', peer) if kind == 8 else ('10.0.0.1', '10.0.0.2')) \
                 if outward else (('10.0.0.2', '10.0.0.1') if kind == 8
                                   else (peer, '10.0.0.1'))
-            queued = [row for row in tun_match
+            # Determine legs by the fixed graph and full probe fields before examining IDs.
+            # A different ID must never make an otherwise ambiguous leg disappear.
+            tun_match = [(index, row) for index, row in enumerate(tun)
+                         if row['protocol'] == 1 and row['type'] == kind and row['code'] == 0
+                         and row['bytes'] == outside['bytes']
+                         and (row['sequence'], row['payload']) == identity]
+            queued = [(index, row) for index, row in tun_match
                       if (row['source'], row['destination']) == queued_tuple]
-            bypass = [row for row in tun_match
+            bypass = [(index, row) for index, row in tun_match
                       if (row['source'], row['destination']) == bypass_tuple]
-            require(len(queued) == len(bypass) == 1, 'unobserved NAT address translation')
-            require(all(row['bytes'] == outside['bytes'] for row in tun_match),
-                    'replay changed full IP packet size')
-            require((bypass[0]['time_ms'] <= queued[0]['time_ms'] <= outside['time_ms'])
+            require(len(tun_match) == 2 and len(queued) == len(bypass) == 1,
+                    'missing/ambiguous queued or namespace probe leg')
+            queued_index, queued = queued[0]
+            bypass_index, bypass = bypass[0]
+            require(outside_index not in used_physical and queued_index != bypass_index
+                    and not {queued_index, bypass_index}.intersection(used_tun),
+                    'probe capture row reused across packet bindings')
+            used_physical.add(outside_index)
+            used_tun.update((queued_index, bypass_index))
+            require(queued['identifier'] == outside['identifier'],
+                    'queue-facing identifier differs from the physical probe')
+            if namespace_identifier is None:
+                namespace_identifier = bypass['identifier']
+            require(bypass['identifier'] == namespace_identifier,
+                    'namespace request/reply identifier differs')
+            require((bypass['time_ms'] <= queued['time_ms'] <= outside['time_ms'])
                     if outward else
-                    (outside['time_ms'] <= queued[0]['time_ms'] <= bypass[0]['time_ms']),
+                    (outside['time_ms'] <= queued['time_ms'] <= bypass['time_ms']),
                     'TUN hairpin/physical packet order differs')
             direction = 'uplink' if outward else 'downlink'
-            expected.append((direction, outside, queued[0], bypass[0]))
+            expected.append((direction, outside, queued, bypass))
     require(sum(row['protocol'] == 1 for row in physical) == len(expected)
-            and len(tun) == 2 * len(expected), 'unexpected or duplicate data-plane packet')
+            and len(tun) == len(used_tun) == 2 * len(expected),
+            'unexpected or duplicate data-plane packet')
     return expected
 
 
@@ -384,7 +403,12 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
             'packet_bindings': [{
                 'direction': direction, 'icmp_type': outside['type'],
                 'identifier': outside['identifier'], 'sequence': outside['sequence'],
+                'queued_identifier': inside['identifier'],
+                'namespace_identifier': bypass['identifier'],
                 'payload_sha256': hashlib.sha256(bytes.fromhex(outside['payload'])).hexdigest(),
+                'physical_packet_sha256': outside['packet_sha256'],
+                'queued_tun_packet_sha256': inside['packet_sha256'],
+                'bypass_tun_packet_sha256': bypass['packet_sha256'],
                 'physical': [outside[key] for key in ('source', 'destination', 'time_ms')],
                 'queued_tun': [inside[key] for key in ('source', 'destination', 'time_ms')],
                 'bypass_tun': [bypass[key] for key in ('source', 'destination', 'time_ms')],

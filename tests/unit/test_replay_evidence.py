@@ -55,12 +55,12 @@ def ipv6_packet(hop_by_hop=False):
                        ipaddress.IPv6Address('ff02::2').packed) + body
 
 
-def fixture(extra_tun=()):
+def fixture(extra_tun=(), namespace_identifiers=(15, 16)):
     endpoint, peer, management = '172.20.1.8', '172.20.1.10', '172.20.1.1'
     physical, tun, exchanges = [], [], []
-    for reverse, size, nonce, identifier, times in (
+    for index, (reverse, size, nonce, identifier, times) in enumerate((
             (False, 73, '12' * 16, 15, (10, 14, 20, 24)),
-            (True, 90, '34' * 16, 16, (30, 34, 40, 44))):
+            (True, 90, '34' * 16, 16, (30, 34, 40, 44)))):
         request = [peer, endpoint] if reverse else [endpoint, peer]
         exchanges.append({'request': request, 'size': size, 'nonce': nonce})
         for kind, low, high in ((8, times[0], times[1]), (0, times[2], times[3])):
@@ -75,7 +75,7 @@ def fixture(extra_tun=()):
             tun.append((1000000 + (high - 1 if outward else low + 1),
                         ip_packet(*queued, kind, identifier, size, nonce)))
             tun.append((1000000 + (low if outward else high),
-                        ip_packet(*bypass, kind, identifier, size, nonce)))
+                        ip_packet(*bypass, kind, namespace_identifiers[index], size, nonce)))
     tcp = struct.pack('!HHIIBBHHH', 22, 40000, 0, 0, 0x50, 0x18, 0, 0, 0) + bytes(512)
     physical.append((1000060, struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20 + len(tcp), 0, 0,
                                          64, 6, 0, ipaddress.IPv4Address(endpoint).packed,
@@ -113,6 +113,97 @@ def fixture(extra_tun=()):
 
 
 class ReplayEvidenceTests(unittest.TestCase):
+    def test_observed_namespace_identifier_mapping_retains_each_leg_identity(self):
+        args = fixture(namespace_identifiers=(15, 44830))
+        proof = evidence.prove(*args)
+        self.assertEqual(proof['icmp_packets'], 4)
+        for index, binding in enumerate(proof['packet_bindings']):
+            self.assertEqual(binding['queued_identifier'], binding['identifier'])
+            self.assertEqual(binding['namespace_identifier'], 15 if index < 2 else 44830)
+            for leg in ('physical', 'queued_tun', 'bypass_tun'):
+                self.assertRegex(binding[leg + '_packet_sha256'], r'^[0-9a-f]{64}$')
+        self.assertNotEqual(proof['packet_bindings'][2]['physical_packet_sha256'],
+                            proof['packet_bindings'][2]['bypass_tun_packet_sha256'])
+
+    def test_two_target_packet_subchains_keep_distinct_observed_mapping(self):
+        # This private correlation test has no management/queue acceptance claim.
+        # pylint: disable=protected-access
+        endpoint, physical, tun, exchanges = '172.20.1.8', [], [], []
+        for index, (peer, reverse, size, nonce, identifier, namespace_id) in enumerate((
+                ('172.20.1.10', False, 73, '12' * 16, 1, 1),
+                ('172.20.1.10', True, 90, '34' * 16, 1, 1),
+                ('172.20.1.11', False, 107, '56' * 16, 2, 2),
+                ('172.20.1.11', True, 124, '78' * 16, 1, 44830))):
+            request = [peer, endpoint] if reverse else [endpoint, peer]
+            exchanges.append({'request': request, 'size': size, 'nonce': nonce})
+            for kind, low, high in ((8, index * 40 + 10, index * 40 + 14),
+                                    (0, index * 40 + 20, index * 40 + 24)):
+                source, destination = request if kind == 8 else request[::-1]
+                outward = source == endpoint
+                physical.append((high if outward else low,
+                    ip_packet(source, destination, kind, identifier, size, nonce)))
+                queued = ('10.0.0.2', peer) if outward else (peer, '10.0.0.2')
+                if reverse:
+                    bypass = ('10.0.0.2', '10.0.0.1') if kind == 8 else (
+                        '10.0.0.1', '10.0.0.2')
+                else:
+                    bypass = ('10.0.0.1', peer) if kind == 8 else (peer, '10.0.0.1')
+                tun.extend(((high - 1 if outward else low + 1,
+                             ip_packet(*queued, kind, identifier, size, nonce)),
+                            (low if outward else high,
+                             ip_packet(*bypass, kind, namespace_id, size, nonce))))
+        physical = evidence.packets(pcap(physical, True))
+        tun = evidence.packets(pcap(tun))
+        paths = evidence._icmp_paths(physical, tun, exchanges, endpoint)
+        self.assertEqual(len(paths), 8)
+        self.assertEqual([(outside['identifier'], queued['identifier'], bypass['identifier'])
+                          for _, outside, queued, bypass in paths],
+                         [(1, 1, 1)] * 4 + [(2, 2, 2)] * 2 + [(1, 1, 44830)] * 2)
+
+    def test_namespace_mapping_cannot_choose_by_identifier_or_cross_packet_fields(self):
+        # Mutate reconstructed native packets, retaining their complete capture records.
+        for mutation in ('physical_reply', 'queued_id', 'namespace_pair', 'cross_probe',
+                         'nonce', 'sequence', 'size', 'type', 'code', 'tuple',
+                         'ambiguous_leg', 'duplicate_exchange'):
+            args = fixture(namespace_identifiers=(15, 44830))
+            capture = 'physical.pcap' if mutation == 'physical_reply' else 'tun.pcap'
+            raw = bytearray(args[0][capture])
+            # Capture rows: first request bypass/queued, first reply queued/bypass,
+            # second request queued/bypass, second reply bypass/queued.
+            offsets, offset = [], 24
+            while offset < len(raw):
+                size = struct.unpack('<I', raw[offset+8:offset+12])[0]
+                offsets.append(offset + 16)
+                offset += 16 + size
+            if mutation == 'duplicate_exchange':
+                args[2].append(copy.deepcopy(args[2][0]))
+            elif mutation == 'ambiguous_leg':
+                # Same tuple/payload but a different ID must remain ambiguous.
+                duplicate = bytearray(ip_packet('10.0.0.2', '10.0.0.1', 8, 444, 90, '34'*16))
+                args[0]['tun.pcap'] += pcap([(1000045, bytes(duplicate))])[24:]
+            else:
+                packet = (offsets[3] + 14 if mutation == 'physical_reply' else
+                          offsets[4 if mutation == 'queued_id' else 5])
+                if mutation in ('physical_reply', 'queued_id', 'namespace_pair', 'cross_probe'):
+                    raw[packet+24:packet+26] = struct.pack('!H', 15 if mutation == 'cross_probe'
+                                                        else 123)
+                elif mutation == 'nonce':
+                    raw[packet+44] ^= 1
+                elif mutation == 'sequence':
+                    raw[packet+26:packet+28] = struct.pack('!H', 2)
+                elif mutation == 'size':
+                    length = struct.unpack('!H', raw[packet+2:packet+4])[0]
+                    raw[packet+2:packet+4] = struct.pack('!H', length-1)
+                elif mutation == 'code':
+                    raw[packet+21] = 1
+                elif mutation == 'type':
+                    raw[packet+20] = 0
+                else:
+                    raw[packet+12:packet+16] = ipaddress.IPv4Address('10.0.0.9').packed
+                args[0][capture] = bytes(raw)
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                evidence.prove(*args)
+
     def test_foreign_group_dhcp_is_unqualified_shared_link_context_only(self):
         args = fixture()
         args[0]['physical.pcap'] += pcap([(1000065, dhcp_packet())], True,
