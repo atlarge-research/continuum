@@ -1,0 +1,58 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: r14-local
+  software: ./software.yaml
+run:
+  targets:
+    - infrastructure
+    - software
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 2
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 1
+            memory_gb: 2
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g_us_verizon_mahimahi
+benchmark:
+  id: translate-en-nl
+  type: text_translation
+  assign_to:
+    match:
+      cluster: cloud-1
+      role: worker
+  tags: {}
+  config:
+    frequency: 1
+    duration: 530
+    applications_per_worker: 1
+    application_worker_cpu: 1.0
+    application_worker_memory: 2.0
+    application_endpoint_cpu: 0.5
+    application_endpoint_memory: 0.5
+    image_pins:
+      publisher:
+        source_ref: redplanet00/continuum-text-translation-publisher@sha256:502142b93182c63f1225165f44d0308537aac95ee75a99b6f0ba19e668f6f6bf
+        config_digest: sha256:5fab1472b1ba67c56b86dcb48c7d9aeee270604a42514f0edf6f853988f57cfe
+      subscriber:
+        source_ref: redplanet00/continuum-text-translation-subscriber@sha256:9aac61a0a1f0fe8938db7283b7f09ab9f9c5f84d95467fa267e9ca3220aabd26
+        config_digest: sha256:8973a8d27ba02c08b5dbbc43329a1c8f54c56a887945e3520cc10bab63167417

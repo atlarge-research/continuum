@@ -1,0 +1,69 @@
+{
+  "cases": [
+    {
+      "accepted": {
+        "files": {
+          "inventory.json": "ac38e361f7c77cc94a2c26d420ab10cb16e8a78d180740eebbe327f15933b519",
+          "native-result/experiment_lock.json": "adcac57559c7a6ea0e7400a1fae0c2e4275dfe0a43d587d27f2e2e98a79336f8",
+          "native-result/result.json": "7bb679421ae6dd2a530edaabd2af291db461f496a742b9b4aca38393482f938b",
+          "portable-reextract.json": "6ec0aa59700453ecac0cb1c1df3d92f06f01e9139e5de9f35a02820e3113e34d",
+          "source.tar": "054e6e90a4efcfb4358ca44418df07465bebf29fe63134b0d283b9c02174dae2"
+        },
+        "lock_sha256": "adcac57559c7a6ea0e7400a1fae0c2e4275dfe0a43d587d27f2e2e98a79336f8",
+        "preservation_file": "inventory.json",
+        "run_id": "b980fdc0-e31c-4993-93b2-0948fa486293",
+        "source_commit": "7dbec27e9773b616d0105a625232036038e31bb8"
+      },
+      "configuration": "r14-translation-standard.yaml",
+      "id": "r14-translation-standard",
+      "network_emulation": false,
+      "wireless_preset": "4g"
+    },
+    {
+      "accepted": {
+        "files": {
+          "evidence-preservation.json": "2e2d6c1045c5b4e6e92c05e03a12ba53a21e53b0194d5015737383d52503c559",
+          "native-result/experiment_lock.json": "e14abcec6901878db856471c41961930df3f0b6d52c02bec7bd39638ab3304d9",
+          "native-result/result.json": "a061c6a960ef8e79fef3d5795f893d304779ed4319637a972fef8d39d3c325fe",
+          "portable-reextract.json": "52d5ab6987fb5ddb4b50bae8e8f3e288cf240208b6cf45568bb6134b021b1b0f",
+          "source.tar": "e3f6554d2df8baf637987b856f15a951c9d87ae9bc917fc6d8e8caff91a2360a"
+        },
+        "lock_sha256": "e14abcec6901878db856471c41961930df3f0b6d52c02bec7bd39638ab3304d9",
+        "preservation_file": "evidence-preservation.json",
+        "run_id": "34e64c02-cdff-46c8-98d3-56a858299440",
+        "source_commit": "0897dbc689d3f8641e9637f54604b0185d89c3f3"
+      },
+      "configuration": "r14-translation-verizon-lte.yaml",
+      "id": "r14-translation-verizon-lte",
+      "network_emulation": true,
+      "wireless_preset": "4g_us_verizon_mahimahi"
+    }
+  ],
+  "replay_matrix": {
+    "cases": {
+      "custom": "Not supplied by these two translation runs; separate REPLAY qualification.",
+      "kpn-5g-clear": "Not supplied by these two translation runs; separate REPLAY qualification.",
+      "kpn-5g-obstructed": "Not supplied by these two translation runs; separate REPLAY qualification.",
+      "kpn-lte": "Not supplied by these two translation runs; separate REPLAY qualification.",
+      "verizon-evdo": "Not supplied by these two translation runs; separate REPLAY qualification.",
+      "verizon-lte": "Maintained workload functional arm accepted; wider platform checks separately tracked."
+    },
+    "contract": "docs/reproduction_inventory.md#cellular-trace-replay",
+    "required_coverage": "Bidirectional cloud and edge paths, independent core-delay profiles, management bypass, once-per-direction traversal, setup-failure cleanup and separately retained ordinary netperf."
+  },
+  "runnable_files": {
+    "r14-translation-standard.yaml": "438666b1b57de96b2058291d59174d660b82a1de30ea004aef0b5ce217a5302b",
+    "r14-translation-verizon-lte.yaml": "c3dc8a5f3bb099f502c03258081835144ae230c958e2178a876ac42633bc67d1",
+    "software.yaml": "77bb4595915ed95e2c0c7fbc115e1ac254c3c0dde06c1f2e6ff660106ac658ba"
+  },
+  "schema_version": 1,
+  "scope": "One accepted development invocation per arm; new runnable files are distinct from accepted historical source locks. Final frozen-source acceptance remains separate.",
+  "study": "R14 maintained translation",
+  "thesis": {
+    "author": "Gleb Mishchenko",
+    "selected_scope": "Maintained workload W2 worked comparison; original model/tokenizer and wider thesis matrix remain unproved.",
+    "title": "Network Simulation for AI in the Digital Continuum",
+    "url": "https://atlarge-research.com/pdfs/2025-gleb-network-simulation-bsc-thesis.pdf",
+    "year": 2025
+  }
+}
