@@ -64,6 +64,8 @@ It covers:
 3. software profile YAML,
 4. local runtime environment needed for provider/module loading.
 
+The planned [normal-CLI CUT increment](rework_kickoff.md#integration-and-release) will replace the current `CONTINUUM_PILOT_ADMISSION` mode switch and legacy fallback with ordinary canonical execution through the existing coordinator. It retains three-document composition, explicit provider allocation/placement/transports, observed and guarded host identities, consumed local tool/asset verification and internal registry limits. The chosen venv invocation path and resolved/hash executable identity remain distinct. Require a dedicated workspace and separate private CLI output, preserving lock/state, image and ownership checks. Cache-only reuse and locator-sensitive cache fingerprints remain unresolved CUT parity work. No fourth mandatory admission document or new runner is part of this increment; the implementation, focused tests and complete diff still require independent review.
+
 ### Outputs
 
 1. canonical `config` object,
