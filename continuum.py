@@ -289,7 +289,8 @@ def _report_pilot_result(result_path):
 
 def _report_fresh_phase_result(completion):
     """Check a saved phase-only result against its exact lock and confirmed state."""
-    from input.configuration.runtime_receipt import canonical_json, read_json_object
+    from input.configuration.resolved_lock import load_lock, prepare_lock
+    from modules.pilot_execution import read_fresh_phase_result
 
     if (completion.targets not in (("infrastructure",), ("infrastructure", "software"))
         or completion.phase_completed != completion.targets[-1]
@@ -302,55 +303,21 @@ def _report_fresh_phase_result(completion):
     if (completion.guests != ("deleted" if delete else "intentionally-retained")
         or completion.deployment_teardown != teardown):
         return 1
-    path = completion.directory / "phase_leg.json"
     try:
-        paths = (path, completion.directory / "experiment_lock.json",
-                 completion.directory / "deployment_state.json")
-        if any(item.is_symlink() or not item.is_file() for item in paths):
+        experiment, _plan = load_lock(completion.directory/'experiment_lock.json')
+        prepared = prepare_lock(experiment)
+        if ('sha256:'+hashlib.sha256(prepared.serialized).hexdigest() != completion.lock_sha256
+            or experiment.run.targets != completion.targets
+            or experiment.provider.config['delete_on_exit'] is not delete):
             return 1
-        receipt = read_json_object(path, "phase leg")
-        expected = {
-            "kind": "ContinuumPhaseLeg", "schema_version": 1,
-            "run_id": completion.run_id, "lock_sha256": completion.lock_sha256,
-            "requested_targets": list(completion.targets),
-            "phase_completed": completion.phase_completed, "guests": completion.guests,
-            "temporary_resource_cleanup": "verified", "primary_failure_type": None,
-            "cleanup_failures": [], "uncertain_resources": [],
-            "deployment_teardown": {"requested": delete, "status": teardown},
-        }
-        if (type(receipt.get("schema_version")) is not int
-            or type(receipt.get("deployment_teardown", {}).get("requested")) is not bool
-            or any(receipt.get(key) != value for key, value in expected.items())):
-            return 1
-        lock = read_json_object(paths[1], "lock")
-        payload = lock["payload"]
-        settings = payload["settings"]
-        state = read_json_object(paths[2], "state snapshot")
-        raw_state = paths[2].read_bytes()
-        if (receipt.get("deployment_state") != {
-                "path": "deployment_state.json", "size": len(raw_state),
-                "sha256": "sha256:" + hashlib.sha256(raw_state).hexdigest(),
-            }
-            or "sha256:" + hashlib.sha256(paths[1].read_bytes()).hexdigest()
-            != completion.lock_sha256
-            or lock["kind"] != "ContinuumExperimentLock" or lock["schema_version"] != 2
-            or lock["payload_sha256"] != hashlib.sha256(canonical_json(payload)).hexdigest()
-            or settings["run"]["targets"] != list(completion.targets)
-            or settings["run"]["prepare_for_resume"] is not False
-            or settings["run"]["required_prior_phase"] is not None
-            or settings["provider"]["config"]["delete_on_exit"] is not delete
-            or state["kind"] != "ContinuumState" or state["schema_version"] != 3
-            or state["deployment_id"] != completion.run_id
-            or state["phase_completed"] != completion.phase_completed
-            or state["resume_fingerprint"] != payload["resume_fingerprint"]):
-            return 1
+        read_fresh_phase_result(completion.directory, prepared, run_id=completion.run_id)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return 1
-    print(path)
+    print(completion.directory/'phase_leg.json')
     return 0
 
 
-def _run_admitted_pilot(source, admission_path, *, verbose):
+def _run_admitted_pilot(source, admission_path, *, verbose, handoff=None):
     # The admitted path is staged before the coordinated legacy cutover.
     from modules.infrastructure.qemu.sshd_admission import attest_sshd
     from modules.pilot_execution import PhaseLegFailure, run_pilot
@@ -360,6 +327,7 @@ def _run_admitted_pilot(source, admission_path, *, verbose):
         result_path = run_pilot(
             source, admission_path, repo_root=Path(__file__).resolve().parent,
             attest_sshd=attest_sshd,
+            **(handoff or {}),
         )
     except PhaseLegFailure as exc:
         receipt = exc.completion.directory / (
@@ -379,6 +347,15 @@ def cli(argv=None):
     )
 
     admission_path = os.environ.get("CONTINUUM_PILOT_ADMISSION")
+    run_id = os.environ.get('CONTINUUM_PILOT_RUN_ID')
+    expected_lock = os.environ.get('CONTINUUM_PILOT_EXPECTED_LOCK_SHA256')
+    handoff = {}
+    if run_id is not None or expected_lock is not None:
+        if admission_path is None or not admission_path:
+            parser_obj.error('runner handoff requires CONTINUUM_PILOT_ADMISSION')
+        if run_id is None or expected_lock is None:
+            parser_obj.error('runner run ID and expected lock must be supplied together')
+        handoff = {'run_id': run_id, 'expected_lock_sha256': expected_lock}
     if admission_path is None:
         parser_obj.add_argument(
             "config", type=lambda x: input.start(parser_obj, x), help="benchmark config file"
@@ -392,7 +369,8 @@ def cli(argv=None):
         try:
             if not admission_path:
                 raise ValueError("CONTINUUM_PILOT_ADMISSION requires a private receipt path")
-            return _run_admitted_pilot(arguments.config, admission_path, verbose=arguments.verbose)
+            return _run_admitted_pilot(arguments.config, admission_path, verbose=arguments.verbose,
+                                      **({'handoff': handoff} if handoff else {}))
         except Exception as exc:  # pylint: disable=broad-exception-caught
             logging.error("Continuum pilot failed: %s", exc, exc_info=arguments.verbose)
             return 1

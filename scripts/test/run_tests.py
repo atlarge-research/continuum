@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from typing import Dict, List, Optional
+from uuid import uuid4
 
 # Add project root to path to import test_utils
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -446,11 +447,36 @@ def _run_single_test(
         "parameter_overrides": {},
         "timed_out": False,
     }
+    canonical = None
+    admission_path = os.environ.get('CONTINUUM_PILOT_ADMISSION')
 
     # Parse config to get base images
     try:
-        config = test_utils.parse_config_simple(config_path, validate_run_keys=True)
-        base_path = base_path_override or config.get("infrastructure", {}).get("base_path", "~")
+        if any(name in os.environ for name in (
+            'CONTINUUM_PILOT_RUN_ID', 'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256',
+        )):
+            raise ValueError('runner owns its child invocation handoff; remove inherited sidebands')
+        if admission_path is not None:
+            legacy_checks = ('require_network_validation_results', 'required_stdout_markers',
+                             'required_stdout_metric_tables', 'required_benchmark_metric_artifacts')
+            if any(test_config.get('success_detection', {}).get(key) for key in legacy_checks):
+                raise ValueError('canonical runner requires migrated evidence criteria')
+            canonical = test_utils.prepare_canonical_case(
+                config_path, admission_path, uuid4().hex, base_path=base_path_override,
+                middle_ip=middle_ip_override, middle_ip_base=middle_ip_base_override,
+                external_physical_machines=external_physical_machines_override,
+                delete_on_exit=delete_on_exit)
+            if canonical['prepared'].plan.targets == ('infrastructure',):
+                criteria = test_config.get('success_detection', {}).get('infra_only_override', {})
+                if not isinstance(criteria, dict) or any(criteria.get(key) for key in legacy_checks):
+                    raise ValueError('canonical infra-only runner requires migrated evidence criteria')
+            config = {}
+            result.update(execution_contract='canonical-v2', run_id=canonical['run_id'],
+                          lock_sha256=canonical['lock_sha256'],
+                          invocation_directory=str(canonical['admission'].evidence_root
+                                                   /canonical['run_id']))
+        else:
+            config = test_utils.parse_config_simple(config_path, validate_run_keys=True)
         result["parameter_overrides"] = {
             "base_path": base_path_override,
             "middleIP": middle_ip_override,
@@ -468,7 +494,7 @@ def _run_single_test(
     # Create temporary config with overrides if needed
     temp_config_path = config_path
     temp_file_created = False
-    if (
+    if canonical is None and (
         base_path_override
         or middle_ip_override is not None
         or middle_ip_base_override is not None
@@ -511,6 +537,13 @@ def _run_single_test(
         continuum_script = os.path.join(project_root, "continuum.py")
 
         cmd = [sys.executable, continuum_script, temp_config_path]
+        child_environment = {}
+        if canonical is not None:
+            child_environment['env'] = {
+                **os.environ, 'CONTINUUM_PILOT_ADMISSION': admission_path,
+                'CONTINUUM_PILOT_RUN_ID': canonical['run_id'],
+                'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': canonical['lock_sha256'],
+            }
         coordinator.raise_if_cancelled()
         try:
             process = subprocess.Popen(
@@ -519,6 +552,7 @@ def _run_single_test(
                 stderr=subprocess.PIPE,
                 cwd=project_root,
                 start_new_session=True,
+                **child_environment,
             )
         except BaseException as exc:
             if coordinator.cancellation:
@@ -583,14 +617,15 @@ def _run_single_test(
         return result
 
     # Detect success
-    success_config = test_config.get("success_detection", {})
-    success, reason = test_utils.detect_success(
-        result["stdout"],
-        result["stderr"],
-        result["exit_code"],
-        config,
-        success_config,
-    )
+    if canonical is not None:
+        success, reason, binding = test_utils.detect_canonical_success(
+            result['stdout'], result['stderr'], result['exit_code'], canonical)
+        result.update(binding)
+    else:
+        success_config = test_config.get("success_detection", {})
+        success, reason = test_utils.detect_success(
+            result["stdout"], result["stderr"], result["exit_code"], config, success_config,
+        )
 
     result["success"] = success
     result["success_reason"] = reason
@@ -632,6 +667,9 @@ def _run_tests(
         List of test result dictionaries
     """
     results = []
+    canonical = 'CONTINUUM_PILOT_ADMISSION' in os.environ
+    if canonical and len(config_files) != 1:
+        raise ValueError('canonical first packet requires one explicit case/admission')
     timeout_minutes = test_config.get("test_timeout_minutes", 30)
 
     print_colored(f"\n{'='*80}", Colors.BOLD)
@@ -644,14 +682,15 @@ def _run_tests(
 
         # Parse only for host selection. QEMU owns validation of each host/profile cache.
         config = {}
-        try:
-            config = test_utils.parse_config_simple(config_path)
-        except Exception as e:
-            print_colored(f"  Warning: Could not parse config: {e}", Colors.YELLOW)
+        if not canonical:
+            try:
+                config = test_utils.parse_config_simple(config_path)
+            except Exception as e:
+                print_colored(f"  Warning: Could not parse config: {e}", Colors.YELLOW)
 
         # Determine if external physical machine is needed
         external_machines_override = external_physical_machines_override
-        if external_machines_override is None:
+        if external_machines_override is None and not canonical:
             # Check if config already has external_physical_machines set
             existing_external = config.get("infrastructure", {}).get("external_physical_machines")
             # Only auto-detect if not already set (or set to empty/None)
@@ -837,6 +876,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if 'CONTINUUM_PILOT_ADMISSION' in os.environ and (not args.config or args.suite):
+        parser.error('canonical first packet requires one --config, not a suite')
     if args.delete_on_exit and (not args.config or not args.base_path or args.suite):
         parser.error("--delete-on-exit requires one --config and an explicit --base-path")
 

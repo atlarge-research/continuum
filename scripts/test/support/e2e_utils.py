@@ -7,6 +7,7 @@ import argparse
 import csv
 from datetime import datetime
 import fnmatch
+import hashlib
 import importlib.util
 import json
 import math
@@ -15,6 +16,7 @@ import re
 import time
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from uuid import UUID
 
 import yaml
 
@@ -23,6 +25,114 @@ from input.configuration import resume_contract, run_schema_validation, validati
 
 _ORCHESTRATOR_MODULE_TYPES = ("none", "kubernetes", "kubeedge", "kubecontrol", "kube_kata", "mist")
 _VERIFY_NETWORK_PROFILES = None
+
+
+def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=None,
+                           middle_ip=None, middle_ip_base=None,
+                           external_physical_machines=None, delete_on_exit=False):
+    """Prepare one explicit fresh admitted case without rewriting operator inputs."""
+    # Preserve legacy import/initialization behavior until the admitted path is selected.
+    # pylint: disable=import-outside-toplevel
+    from input.configuration.resolve_experiment import resolve_experiment
+    from input.configuration.resolved_lock import prepare_lock
+    from modules.pilot_execution import load_admission
+
+    source = Path(config_path).expanduser().resolve(strict=True)
+    prepared = prepare_lock(resolve_experiment(source))
+    experiment = prepared.experiment
+    if experiment.run.required_prior_phase is not None or experiment.run.prepare_for_resume:
+        raise ValueError('canonical runner first packet requires a fresh case, not a retained leg')
+    if not re.fullmatch('[0-9a-f]{32}', run_id) or UUID(hex=run_id).version != 4:
+        raise ValueError('canonical runner requires a fresh UUID4')
+    options = experiment.provider.config
+    ip = options['ip']
+    assertions = (
+        (base_path is None or str(Path(base_path).expanduser()) == options['base_path']),
+        (middle_ip is None or middle_ip == ip['middle']),
+        (middle_ip_base is None or middle_ip_base == ip['middle_base']),
+        (not delete_on_exit or options['delete_on_exit'] is True),
+    )
+    if external_physical_machines is not None:
+        external = tuple(item.strip() for item in external_physical_machines.split(',')
+                         if item.strip())
+        assertions += (external == tuple(options['external_physical_machines']),)
+    if not all(assertions):
+        raise ValueError('canonical runner flags must equal admitted inputs; no overrides')
+    admission = load_admission(Path(admission_path))
+    if Path(options['base_path']) != admission.base_path:
+        raise ValueError('canonical case base path differs from operator admission')
+    if os.path.lexists(admission.evidence_root/run_id):
+        raise ValueError('canonical runner invocation evidence already exists')
+    return {'prepared': prepared, 'admission': admission, 'run_id': run_id,
+            'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+
+
+def detect_canonical_success(stdout, stderr, exit_code, context):
+    """Check only this child's explicit receipt, exact lock and portable evidence."""
+    # Only the admitted path needs the coordinator and portable receipt readers.
+    # pylint: disable=import-outside-toplevel
+    from input.configuration.resolved_lock import load_lock, prepare_lock
+    from modules.benchmarks.result_bundle import load_result_bundle
+    from modules.pilot_execution import read_fresh_phase_result
+    from modules.infrastructure.qemu.phase_attempt import _private_bytes
+
+    del stderr  # The actual exit code and structured receipts remain authoritative.
+    prepared = context['prepared']
+    benchmark = prepared.experiment.benchmark
+    basename = 'result.json' if 'benchmark' in prepared.plan.targets else 'phase_leg.json'
+    expected = context['admission'].evidence_root/context['run_id']/basename
+    binding = {'execution_contract': 'canonical-v2', 'run_id': context['run_id'],
+               'lock_sha256': context['lock_sha256'], 'receipt_path': str(expected)}
+    try:
+        if context['lock_sha256'] != 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest():
+            raise ValueError('canonical handoff lock differs from prepared inputs')
+        # The CLI's protocol is one bare explicit receipt path, not log-prefix extraction.
+        paths = [line for line in stdout.splitlines() if line.startswith('/')
+                 and Path(line).name in ('result.json', 'phase_leg.json', 'retained_leg.json')]
+        if paths != [str(expected)]:
+            raise ValueError('missing, ambiguous or wrong current-invocation receipt path')
+        if expected.resolve(strict=True) != expected:
+            raise ValueError('canonical receipt path contains a symlink')
+        root_info = expected.parent.stat()
+        if root_info.st_uid != os.geteuid() or root_info.st_mode & 0o777 != 0o700:
+            raise ValueError('canonical invocation directory is not owner-private')
+        raw = _private_bytes(expected)
+        binding['receipt_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
+        if exit_code != 0:
+            return False, f'Exit code {exit_code} (expected 0)', binding
+        if _stdout_has_fatal_ansible_failure(stdout):
+            return False, 'Ansible reported FAILED in stdout despite exit_code=0', binding
+        if basename == 'phase_leg.json':
+            read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
+        else:
+            receipt = load_result_bundle(expected.parent)
+            lock = receipt['artifacts'].get('experiment.lock', {})
+            if (lock.get('path') != 'experiment_lock.json'
+                or lock.get('sha256') != context['lock_sha256']):
+                raise ValueError('portable result lacks the exact expected lock artifact')
+            actual, _plan = load_lock(expected.parent/'experiment_lock.json')
+            if prepare_lock(actual).serialized != prepared.serialized:
+                raise ValueError('portable result lock differs from the prepared case')
+            delete = prepared.experiment.provider.config['delete_on_exit']
+            valid = (
+                receipt['run_id'] == str(UUID(hex=context['run_id'])),
+                receipt['lock_sha256'] == context['lock_sha256'],
+                benchmark is not None and receipt['procedure_id'] == benchmark.descriptor.name,
+                receipt['acceptance']['passed'] is True,
+                receipt['outcome']['status'] == 'succeeded',
+                receipt['workload_cleanup']['status'] == 'succeeded',
+                receipt['deployment_teardown']['requested'] is delete,
+                receipt['deployment_teardown']['status']
+                == ('succeeded' if delete else 'not_requested'),
+            )
+            if not all(valid):
+                raise ValueError('portable outcome, identity, artifacts or cleanup failed')
+        return True, 'Success: canonical invocation receipt and exact lock verified', binding
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        if exit_code != 0:
+            binding['evidence_error'] = str(error)
+            return False, f'Exit code {exit_code} (expected 0)', binding
+        return False, 'Canonical evidence failed: '+str(error), binding
 
 
 def _load_verify_network_profiles():

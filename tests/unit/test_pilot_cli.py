@@ -1,8 +1,11 @@
 """Offline routing checks for the staged normal Continuum CLI."""
 
 import argparse
+from contextlib import redirect_stdout
 from dataclasses import replace
 import json
+import hashlib
+import io
 import os
 from pathlib import Path
 import tempfile
@@ -12,9 +15,42 @@ from unittest.mock import patch
 import continuum
 from tests.unit import test_pilot_execution as coordinator_fixture
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_runner_handoff_rejects_unpaired_or_nonadmitted_fields_before_legacy_parse(self):
+        """Private handoff scalars cannot select the legacy executor or stand alone."""
+        fields = {'CONTINUUM_PILOT_RUN_ID': 'a0000000000040008000000000000001',
+                  'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': 'sha256:'+'a'*64}
+        for environment in (fields, {'CONTINUUM_PILOT_ADMISSION': '/admission',
+                                    'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}):
+            with self.subTest(environment=environment), patch.dict(os.environ, environment,
+                                                                   clear=True), \
+                    patch.object(continuum.input, 'start') as legacy, \
+                    self.assertRaises(SystemExit):
+                continuum.cli(['experiment.yaml'])
+            legacy.assert_not_called()
+
+    def test_runner_cli_handoff_publishes_exact_nonce_and_real_fresh_phase_receipt(self):
+        """The existing admitted CLI publishes the runner-selected invocation ID."""
+        fixture = coordinator_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=False, delete=True)
+        prepared = prepare_lock(resolve_experiment(source))
+        nonce = 'a0000000000040008000000000000001'
+        output = io.StringIO()
+        with patch.dict(os.environ, {'CONTINUUM_PILOT_RUN_ID': nonce,
+            'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256':
+                'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}), redirect_stdout(output):
+            self.assertEqual(fixture.invoke(installed_runtime=True, source=source, cli=True), 0)
+        expected = fixture.evidence/nonce/'phase_leg.json'
+        self.assertEqual(output.getvalue().strip(), str(expected))
+        self.assertEqual(json.loads(expected.read_bytes())['run_id'],
+                         'a0000000-0000-4000-8000-000000000001')
+
     def test_positional_retained_benchmark_reports_real_portable_acceptance(self):
         for delete in (False, True):
             with self.subTest(delete=delete):

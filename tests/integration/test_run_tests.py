@@ -1,6 +1,8 @@
 """Regression tests for the end-to-end test runner CLI."""
 
 import importlib.util
+from contextlib import redirect_stdout
+import io
 import json
 import os
 import signal
@@ -11,6 +13,8 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+
+from tests.unit import test_pilot_execution as pilot_fixture
 
 
 def _load_run_tests_module():
@@ -800,6 +804,73 @@ class RunTestsCliTests(unittest.TestCase):
 
 
 class RunSingleTestTests(unittest.TestCase):
+    def test_canonical_case_uses_same_popen_with_real_cli_nonce_receipt_and_no_overrides(self):
+        """Exercise real admission/CLI/receipts with only infrastructure effects mocked."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=False, delete=True)
+        def child(_argv, **kwargs):
+            output = io.StringIO()
+            with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
+                code = fixture.invoke(installed_runtime=True, source=source, cli=True)
+            return _mock_process(code, output.getvalue().encode(), b'')
+        with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+                mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child) as popen, \
+                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError), \
+                mock.patch.object(run_tests_module.test_utils, 'parse_config_simple') as legacy, \
+                mock.patch.object(run_tests_module.test_utils, 'override_config_parameters') as rewrite:
+            result = run_tests_module.run_single_test(str(source), {},
+                                                       base_path_override=str(fixture.base))
+        self.assertTrue(result['success'], result)
+        self.assertEqual(result['execution_contract'], 'canonical-v2')
+        self.assertIn(result['run_id'], result['receipt_path'])
+        self.assertTrue(popen.call_args.kwargs['start_new_session'])
+        self.assertEqual(popen.call_args.kwargs['env']['CONTINUUM_PILOT_RUN_ID'], result['run_id'])
+        self.assertEqual(popen.call_args.args[0][-1], str(source))
+        legacy.assert_not_called()
+        rewrite.assert_not_called()
+
+    def test_canonical_input_change_or_legacy_criteria_refuses_launch(self):
+        """Disallow silent input rewriting and legacy evidence-policy substitution."""
+        for kind in ('override', 'criteria', 'nested-network', 'nested-markers', 'malformed'):
+            with self.subTest(kind=kind):
+                fixture = pilot_fixture.PilotExecutionTests()
+                fixture.setUp()
+                self.addCleanup(fixture.doCleanups)
+                source = fixture.fresh_case(software=False, delete=True)
+                config = {'success_detection': {'required_stdout_markers': ['legacy']}}
+                if kind.startswith('nested'):
+                    nested = ({'require_network_validation_results': True}
+                              if kind == 'nested-network' else {'required_stdout_markers': ['legacy']})
+                    config = {'success_detection': {'infra_only_override': nested}}
+                elif kind == 'malformed':
+                    config = {'success_detection': {'infra_only_override': ['invalid']}}
+                with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+                        mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
+                    result = run_tests_module.run_single_test(str(source),
+                        config if kind != 'override' else {},
+                        base_path_override=str(fixture.root/'wrong') if kind == 'override' else None)
+                self.assertFalse(result['success'])
+                popen.assert_not_called()
+
+    def test_unused_infra_only_legacy_criteria_do_not_refuse_a_software_case(self):
+        """Only active infra-only overrides participate in the refusal policy."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=True)
+        config = {'success_detection': {'infra_only_override': {
+            'require_network_validation_results': True, 'required_stdout_markers': ['legacy']}}}
+        with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+                mock.patch.object(run_tests_module.subprocess, 'Popen',
+                                  return_value=_mock_process(7, b'', b'primary failure')) as popen, \
+                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError):
+            result = run_tests_module.run_single_test(str(source), config)
+        popen.assert_called_once()
+        self.assertFalse(result['success'])
+        self.assertIn('Exit code 7', result['success_reason'])
+
     def test_delete_on_exit_override_is_visible_in_temporary_qemu_lock(self):
         with tempfile.TemporaryDirectory() as tempdir:
             path = Path(tempdir) / "input.yaml"

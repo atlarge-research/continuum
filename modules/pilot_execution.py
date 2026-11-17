@@ -595,7 +595,8 @@ def _snapshot_final_replay(experiment, admission, directory, progress):
         raw = _private_bytes(source)
         write_private_receipt(directory/'replay_validation.json', raw, 'final replay snapshot')
         payload = json.loads(raw)
-        if not isinstance(payload, dict) or payload.get('schema_version') != 1:
+        if (not isinstance(payload, dict) or not is_int(payload.get('schema_version'))
+            or payload.get('schema_version') != 1):
             raise ValueError('invalid final replay evidence')
         if (payload.get('status') != 'complete' or payload.get('cleanup') != 'verified'):
             if progress.primary is None and not progress.cleanup_failures:
@@ -702,7 +703,7 @@ def _save_phase_state(state_args, state, directory, progress, *, snapshot):
 
 def run_pilot(
     source, admission_path, *, repo_root, attest_sshd, run_benchmark=None, finalize_result=None,
-    benchmark_success_type=None,
+    benchmark_success_type=None, run_id=None, expected_lock_sha256=None,
 ):
     """Run admitted fresh target phases or one supported retained preparation leg."""
     callbacks = (run_benchmark, finalize_result, benchmark_success_type)
@@ -712,20 +713,39 @@ def run_pilot(
         raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    handoff = {}
+    if run_id is not None or expected_lock_sha256 is not None:
+        if (not isinstance(run_id, str) or not re.fullmatch('[0-9a-f]{32}', run_id)
+            or UUID(hex=run_id).version != 4
+            or not isinstance(expected_lock_sha256, str)
+            or not re.fullmatch('sha256:[0-9a-f]{64}', expected_lock_sha256)):
+            raise ValueError('runner handoff requires a paired UUID4 and exact lock SHA-256')
+        actual = 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()
+        if actual != expected_lock_sha256:
+            raise ValueError('runner expected lock differs from the actual prepared lock')
+        run_id = UUID(hex=run_id)
+        admission = load_admission(admission_path,
+                                   retained=experiment.run.required_prior_phase is not None)
+        if os.path.lexists(admission.evidence_root/run_id.hex):
+            raise ValueError('runner invocation evidence already exists')
+        handoff['run_id'] = run_id
     if experiment.run.targets == ("benchmark",):
         return _run_retained_benchmark(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
             run_benchmark=run_benchmark, finalize_result=finalize_result,
             benchmark_success_type=benchmark_success_type,
+            **handoff,
         )
     if (experiment.run.targets == ("software",)
         or (experiment.run.targets == ("infrastructure",) and experiment.run.prepare_for_resume)):
         return _run_retained_experiment(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            **handoff,
         )
     if experiment.run.targets in (("infrastructure",), ("infrastructure", "software")):
         return _run_fresh_phase_experiment(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            **handoff,
         )
     if experiment.run.targets != _PHASES:
         raise ValueError("pilot does not support the requested retained benchmark phase route")
@@ -752,7 +772,7 @@ def run_pilot(
 
     progress = _Progress()
     directory = None
-    run_id = uuid4()
+    run_id = run_id or uuid4()
     with ExitStack() as stack:
         try:
             transport = _enter_owned(stack, RegctlTransport(admission.regctl), "regctl", progress)
@@ -877,7 +897,60 @@ def _leg_receipt(result):
     }
 
 
-def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd):
+def read_fresh_phase_result(directory, prepared, *, run_id):
+    """Read the exact saved fresh-phase receipt, lock and bound state without effects."""
+    directory = Path(directory)
+    if directory.resolve(strict=True) != directory:
+        raise ValueError('fresh phase result requires a canonical directory')
+    _receipt_raw, receipt = _retained_document(directory/'phase_leg.json')
+    lock_raw, _lock = _retained_document(directory/'experiment_lock.json')
+    state_raw, state = _retained_document(directory/'deployment_state.json')
+    if lock_raw != prepared.serialized:
+        raise ValueError('fresh phase result differs from the expected lock')
+    targets = prepared.experiment.run.targets
+    delete = prepared.experiment.provider.config['delete_on_exit']
+    teardown = 'succeeded' if delete else 'not_requested'
+    expected = {
+        'kind': 'ContinuumPhaseLeg', 'schema_version': 1, 'run_id': str(UUID(str(run_id))),
+        'lock_sha256': 'sha256:'+hashlib.sha256(lock_raw).hexdigest(),
+        'requested_targets': list(targets), 'phase_completed': targets[-1],
+        'guests': 'deleted' if delete else 'intentionally-retained',
+        'temporary_resource_cleanup': 'verified', 'primary_failure_type': None,
+        'cleanup_failures': [], 'uncertain_resources': [],
+        'deployment_teardown': {'requested': delete, 'status': teardown},
+        'deployment_state': {'path': 'deployment_state.json', 'size': len(state_raw),
+                             'sha256': 'sha256:'+hashlib.sha256(state_raw).hexdigest()},
+    }
+    valid = (
+        targets in (('infrastructure',), ('infrastructure', 'software')),
+        not prepared.experiment.run.prepare_for_resume,
+        prepared.experiment.run.required_prior_phase is None,
+        is_int(receipt.get('schema_version')),
+        isinstance(receipt.get('deployment_teardown', {}).get('requested'), bool),
+        all(receipt.get(key) == value for key, value in expected.items()),
+        state.get('kind') == 'ContinuumState', is_int(state.get('schema_version')),
+        state.get('schema_version') == 3, state.get('deployment_id') == expected['run_id'],
+        state.get('phase_completed') == targets[-1],
+        state.get('resume_fingerprint') == prepared.resume_fingerprint,
+    )
+    if not all(valid):
+        raise ValueError('fresh phase outcome, identity, state or cleanup differs')
+    for role, filename in _fresh_network_artifacts(prepared.experiment):
+        raw = _private_bytes(directory/filename)
+        pin = {'path': filename, 'size': len(raw),
+               'sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
+        native = json.loads(raw, object_pairs_hook=_strict_pairs)
+        if (receipt.get(filename.removesuffix('.json')) != pin or not isinstance(native, dict)
+            or not is_int(native.get('schema_version'))
+            or native.get('schema_version') != 1
+            or native.get('status') != 'complete'
+            or role == 'infrastructure.replay_validation' and native.get('cleanup') != 'verified'):
+            raise ValueError('fresh phase '+filename+' evidence differs')
+    return receipt
+
+
+def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+                                run_id=None):
     """Execute admitted fresh infrastructure and optional software without a benchmark."""
     admission = load_admission(admission_path)
     _validate_pilot(experiment, prepared, admission)
@@ -891,7 +964,7 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
     declarations = tuple(image for phase in prepared.plan.phases
                          if phase.phase in prepared.plan.targets for image in phase.images)
     progress = _Progress()
-    run_id, directory = uuid4(), None
+    run_id, directory = run_id or uuid4(), None
     with ExitStack() as resources:
         try:
             transport, batch = None, None
@@ -975,17 +1048,18 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
             "deployment_teardown": {"requested": delete, "status": result.deployment_teardown},
             "deployment_state": state,
         }
-        if _fresh_network_artifacts(experiment):
+        for _role, filename in _fresh_network_artifacts(experiment):
+            key = filename.removesuffix('.json')
             try:
-                raw = _private_bytes(directory / "network_validation.json")
+                raw = _private_bytes(directory / filename)
             except FileNotFoundError:
                 if result.primary_failure is None:
                     raise
-                receipt["network_validation"] = None
-                receipt["network_validation_missing"] = True
+                receipt[key] = None
+                receipt[key+"_missing"] = True
             else:
-                receipt["network_validation"] = {
-                    "path": "network_validation.json", "size": len(raw),
+                receipt[key] = {
+                    "path": filename, "size": len(raw),
                     "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
                 }
         write_private_receipt(directory / "phase_leg.json", canonical_json(receipt) + b"\n",
@@ -1120,7 +1194,8 @@ def run_retained_leg(source, admission_path, *, repo_root, attest_sshd):
     )
 
 
-def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd):
+def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+                             run_id=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
     admission = load_admission(admission_path, retained=software)
@@ -1134,7 +1209,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
     if producer:
         qemu_runtime.validate_request(experiment, base_recipes=recipes, repo_root=repo_root)
     progress = _Progress()
-    run_id, directory = uuid4(), None
+    run_id, directory = run_id or uuid4(), None
     with ExitStack() as outer:
         try:
             transport = _enter_owned(outer, RegctlTransport(admission.regctl), "regctl", progress)
@@ -1409,7 +1484,8 @@ def _retained_artifacts(directory, *, network_required=False):
 
 
 def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
-                            run_benchmark=None, finalize_result=None, benchmark_success_type=None):
+                            run_benchmark=None, finalize_result=None, benchmark_success_type=None,
+                            run_id=None):
     """Execute one software-to-benchmark continuation with independent guarded cleanup."""
     from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
     from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
@@ -1430,7 +1506,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
         raise ValueError("benchmark continuation requires exact retained software")
     bundle = python_bootstrap.prepare_bundle(admission.guest_python_bundle, admission.guest_python_manifest)
     flannel = _software_flannel(experiment, admission)
-    progress, run_id, directory = _Progress(), uuid4(), None
+    progress, run_id, directory = _Progress(), run_id or uuid4(), None
     delete = experiment.provider.config["delete_on_exit"]
     teardown_status = "not_started" if delete else "not_requested"
     attempt, completed_state = None, None

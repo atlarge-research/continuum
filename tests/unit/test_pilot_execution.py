@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
@@ -62,6 +63,36 @@ class SuccessfulBenchmark:
 
 
 class PilotExecutionTests(unittest.TestCase):
+    def test_runner_handoff_binds_source_and_nonce_before_any_phase_dispatch(self):
+        """Reject mismatched source or reused nonce before coordinator dispatch."""
+        source = self.fresh_case(software=False, delete=True)
+        prepared = prepare_lock(pilot_execution.resolve_experiment(source))
+        expected = 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()
+        nonce = 'a0000000000040008000000000000001'
+        with patch.object(pilot_execution, 'load_admission',
+                          return_value=SimpleNamespace(evidence_root=self.evidence)) as admission, \
+                patch.object(pilot_execution, '_run_fresh_phase_experiment',
+                             return_value='bound') as dispatch:
+            self.assertEqual(run_pilot(source, self.path,
+                repo_root=Path(__file__).resolve().parents[2],
+                attest_sshd=lambda **_kwargs: None, run_id=nonce,
+                expected_lock_sha256=expected), 'bound')
+            self.assertEqual(dispatch.call_args.kwargs['run_id'], UUID(hex=nonce))
+            admission.reset_mock()
+            dispatch.reset_mock()
+            with self.assertRaisesRegex(ValueError, 'lock'):
+                run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                    attest_sshd=lambda **_kwargs: None, run_id=nonce,
+                    expected_lock_sha256='sha256:'+'f'*64)
+            admission.assert_not_called()
+            dispatch.assert_not_called()
+            (self.evidence/nonce).mkdir()
+            with self.assertRaisesRegex(ValueError, 'already exists'):
+                run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                    attest_sshd=lambda **_kwargs: None, run_id=nonce,
+                    expected_lock_sha256=expected)
+            dispatch.assert_not_called()
+
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
                                cli=False, produce_entries=False, network=False):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
@@ -656,9 +687,10 @@ class PilotExecutionTests(unittest.TestCase):
                     events, _root, _state, _directory = case.continuation
                     self.assertEqual(events.count("destroy"), 1)
 
-    def fresh_case(self, *, software=False, delete=True, network=False):
+    def fresh_case(self, *, software=False, delete=True, network=False, replay=False):
         """Resolve actual positional YAML without a benchmark or legacy configuration."""
         from input.configuration.resolve_experiment import resolve_experiment
+        network = network or replay
         repo = Path(__file__).resolve().parents[2]
         environment = yaml.safe_load((repo / 'configs/profiles/environment/local-qemu.yaml')
                                      .read_bytes())
@@ -679,7 +711,8 @@ class PilotExecutionTests(unittest.TestCase):
                 'resources': {'vms': {'count': 1, 'spec': {'cores': 2, 'memory_gb': 2,
                                                          'cpu_quota': 1.0}}}}
                 for tier in ('cloud', 'edge', 'endpoint')],
-                'network': {'emulation': network, 'wireless_preset': '4g', 'overrides': {}}}}))
+                'network': {'emulation': network, 'wireless_preset':
+                    '4g_us_verizon_mahimahi' if replay else '4g', 'overrides': {}}}}))
         self.experiment = resolve_experiment(source)
         self.launch = qemu_runtime.plan(self.experiment, (HostCapacity('local', tuple(range(8))),),
                                        repo_root=repo, username='runner', base_recipes=self.recipes())
@@ -780,6 +813,57 @@ class PilotExecutionTests(unittest.TestCase):
         moved = self.root / 'moved-network-result'
         shutil.copytree(result.directory, moved)
         self.assertEqual((moved / artifact['path']).read_bytes(), self.network_capture_data)
+
+    def test_fresh_phase_binds_final_replay_and_rejects_missing_corrupt_or_failed_bytes(self):
+        """Only the finalized complete replay report with verified cleanup can pass readback."""
+        source = self.fresh_case(replay=True)
+        self.network_capture_data = canonical_json({'schema_version': 1, 'status': 'complete'})+b'\n'
+        self.replay_capture_data = canonical_json({
+            'schema_version': 1, 'status': 'complete', 'cleanup': 'verified', 'probes': []})+b'\n'
+        result = self.invoke(installed_runtime=True, source=source)
+        receipt_path = result.directory/'phase_leg.json'
+        receipt = json.loads(receipt_path.read_bytes())
+        replay = result.directory/'replay_validation.json'
+        expected = {'path': replay.name, 'size': len(self.replay_capture_data),
+                    'sha256': 'sha256:'+hashlib.sha256(self.replay_capture_data).hexdigest()}
+        self.assertEqual(receipt['replay_validation'], expected)
+        self.assertEqual(replay.read_bytes(), self.replay_capture_data)
+        prepared = self.selected_prepared
+        read = lambda: pilot_execution.read_fresh_phase_result(
+            result.directory, prepared, run_id=result.run_id)
+        self.assertEqual(read()['replay_validation'], expected)
+        replay.unlink()
+        with self.assertRaises(FileNotFoundError):
+            read()
+        write_private_receipt(replay, b'corrupt\n', 'synthetic corruption')
+        with self.assertRaises(ValueError):
+            read()
+        write_private_receipt(replay, json.dumps(json.loads(self.replay_capture_data), indent=2)
+                              .encode()+b'\n', 'synthetic unbound bytes')
+        with self.assertRaisesRegex(ValueError, 'replay_validation'):
+            read()
+        for changes in ({'cleanup': 'failed'}, {'status': 'failed'}, {'schema_version': True}):
+            with self.subTest(changes=changes):
+                raw = canonical_json({**json.loads(self.replay_capture_data), **changes})+b'\n'
+                write_private_receipt(replay, raw, 'synthetic invalid replay')
+                receipt['replay_validation'] = {
+                    'path': replay.name, 'size': len(raw),
+                    'sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
+                write_private_receipt(receipt_path, canonical_json(receipt)+b'\n',
+                                      'synthetic rebound receipt')
+                with self.assertRaisesRegex(ValueError, 'replay_validation'):
+                    read()
+
+    def test_missing_replay_on_primary_failure_keeps_original_failure_and_diagnostic(self):
+        """A failed launch can retain explicit missing replay evidence without replacing it."""
+        source = self.fresh_case(replay=True)
+        with self.assertRaises(pilot_execution.PhaseLegFailure) as raised:
+            self.invoke(installed_runtime=True, source=source, fail='launch')
+        result = raised.exception.completion
+        self.assertEqual(str(result.primary_failure), 'launch')
+        receipt = json.loads((result.directory/'phase_leg.json').read_bytes())
+        self.assertIsNone(receipt['replay_validation'])
+        self.assertTrue(receipt['replay_validation_missing'])
 
     def test_fresh_missing_network_capture_reaches_owned_rollback(self):
         source = self.fresh_case(network=True)
@@ -1757,6 +1841,10 @@ class PilotExecutionTests(unittest.TestCase):
                     capture.parent.mkdir(mode=0o700, exist_ok=True)
                     write_private_receipt(capture, self.network_capture_data, 'network fixture')
                     self.deployment = replace(self.deployment, network_validation_path=capture)
+                if hasattr(self, 'replay_capture_data'):
+                    write_private_receipt(self.base/'.continuum/replay_validation.json',
+                        canonical_json({'schema_version': 1, 'status': 'complete',
+                                        'cleanup': 'unverified'})+b'\n', 'pre-stop replay fixture')
                 yield self.deployment
             except BaseException as error:
                 self.rollback_primary = error
@@ -1769,6 +1857,9 @@ class PilotExecutionTests(unittest.TestCase):
                     and self.deployment.known_hosts.read_bytes() == b'public fixture pins\n'):
                     self.deployment.known_hosts.unlink()
             self.events.append("teardown")
+            if hasattr(self, 'replay_capture_data'):
+                write_private_receipt(self.base/'.continuum/replay_validation.json',
+                                      self.replay_capture_data, 'final replay fixture')
             if getattr(self, 'remove_network_snapshot', False):
                 for snapshot in self.evidence.glob('*/network_validation.json'):
                     snapshot.unlink()

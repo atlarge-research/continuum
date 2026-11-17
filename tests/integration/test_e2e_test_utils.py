@@ -1,18 +1,27 @@
 """Unit tests for YAML-only e2e test utility helpers."""
 
 import importlib.util
+import hashlib
 import json
 import os
 import tempfile
 import unittest
 from argparse import ArgumentParser
 from pathlib import Path
+import shutil
+from types import SimpleNamespace
 from unittest import mock
 
 import yaml
 
 from input.configuration import resume_contract, yaml_parser
 from infrastructure.qemu import qemu
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from tests.unit import test_pilot_execution as pilot_fixture
+from tests.unit import test_empty_runtime as empty_fixture
+from tests.unit import test_benchmark_result_bundle as bundle_fixture
+from modules.benchmarks.result_bundle import write_result_bundle
 
 
 def _load_test_utils_module():
@@ -25,6 +34,73 @@ def _load_test_utils_module():
 
 test_utils = _load_test_utils_module()
 NETWORK_RESULTS_TIMESTAMP = "2026-05-21_15:30:42"
+
+
+class CanonicalRunnerEvidenceTests(unittest.TestCase):
+    """Use real coordinator phase receipts to check the runner's offline evidence boundary."""
+
+    def test_current_phase_receipt_is_bound_to_exact_uuid_lock_and_teardown(self):
+        """A copied same-lock result cannot satisfy another child invocation."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=False, delete=True)
+        prepared = prepare_lock(resolve_experiment(source))
+        completed = fixture.invoke(installed_runtime=True, source=source)
+        context = {'prepared': prepared, 'admission': SimpleNamespace(evidence_root=fixture.evidence),
+                   'run_id': completed.directory.name,
+                   'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+        path = completed.directory/'phase_leg.json'
+        success, reason, binding = test_utils.detect_canonical_success(str(path)+'\n', '', 0, context)
+        self.assertTrue(success, reason)
+        self.assertEqual(binding['receipt_sha256'],
+                         'sha256:'+hashlib.sha256(path.read_bytes()).hexdigest())
+        nonce = 'a0000000000040008000000000000001'
+        copied = fixture.evidence/nonce
+        shutil.copytree(completed.directory, copied)
+        for output, changed in ((str(path)+'\n', {**context, 'run_id': nonce}),
+                                (str(copied/'phase_leg.json')+'\n', {**context, 'run_id': nonce}),
+                                (str(path)+'\n'+str(path)+'\n', context),
+                                (str(path)+'\n', {**context, 'lock_sha256': 'sha256:'+'f'*64})):
+            with self.subTest(output=output):
+                self.assertFalse(test_utils.detect_canonical_success(output, '', 0, changed)[0])
+        document = json.loads(path.read_bytes())
+        document['deployment_teardown']['status'] = 'failed'
+        path.write_text(json.dumps(document, sort_keys=True, separators=(',', ':'))+'\n')
+        self.assertFalse(test_utils.detect_canonical_success(str(path)+'\n', '', 0, context)[0])
+        failure = test_utils.detect_canonical_success('', 'primary error', 23, context)
+        self.assertFalse(failure[0])
+        self.assertIn('Exit code 23', failure[1])
+
+    def test_portable_bundle_replays_lock_and_rejects_held_or_corrupt_evidence(self):
+        """Generic bundle validation preserves held outcomes and raw artifact hashes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared = empty_fixture.prepared(root)
+            nonce = 'a0000000000040008000000000000001'
+            directory = root/nonce
+            directory.mkdir(mode=0o700)
+            (directory/'experiment_lock.json').write_bytes(prepared.serialized)
+            (directory/'native.log').write_bytes(b'synthetic observation\n')
+            result = bundle_fixture._result()
+            result.update(run_id='a0000000-0000-4000-8000-000000000001', procedure_id='empty',
+                          lock_sha256='sha256:'+hashlib.sha256(prepared.serialized).hexdigest())
+            result['deployment_teardown'] = {'requested': False, 'status': 'not_requested',
+                                               'detail': None}
+            paths = {'experiment.lock': 'experiment_lock.json', 'native.log': 'native.log'}
+            context = {'prepared': prepared, 'admission': SimpleNamespace(evidence_root=root),
+                       'run_id': nonce, 'lock_sha256': result['lock_sha256']}
+            path = write_result_bundle(directory, result=result,
+                                       expected_artifact_roles=tuple(paths), artifact_paths=paths)
+            args = (str(path)+'\n', '', 0, context)
+            self.assertTrue(test_utils.detect_canonical_success(*args)[0])
+            result['outcome'] = {'status': 'missing_required_data', 'detail': 'clock held'}
+            path.unlink()  # Replace this synthetic receipt to exercise held-outcome validation.
+            write_result_bundle(directory, result=result,
+                                expected_artifact_roles=tuple(paths), artifact_paths=paths)
+            self.assertFalse(test_utils.detect_canonical_success(*args)[0])
+            (directory/'native.log').write_bytes(b'changed bytes\n')
+            self.assertFalse(test_utils.detect_canonical_success(*args)[0])
 
 
 def _contract_section(details=None):
