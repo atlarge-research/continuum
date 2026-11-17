@@ -1,0 +1,186 @@
+---
+- name: Require the finite pinned canonical Kata input contract
+  ansible.builtin.assert:
+    that:
+      - rm_kata_containers_version == '3.1.3'
+      - rm_kata_containers_use_overlayfs | bool
+      - rm_kata_containers_archive is match('^/')
+      - rm_kata_containers_archive_sha256 == '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'
+      - rm_kata_containers_jaeger_image_ref is match('^127[.]0[.]0[.]1:[0-9]+/jaeger@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf$')
+      - rm_kata_containers_owner is match('^software[.]module:[A-Za-z0-9_-]+$')
+      - rm_kata_containers_guest_uuid is match('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
+      - rm_kata_containers_jaeger_container_name == 'continuum-kata-' ~ rm_kata_containers_guest_uuid
+
+- name: Allocate private Kata archive staging
+  ansible.builtin.tempfile:
+    state: directory
+    prefix: continuum-kata-
+  register: rm_kata_containers_stage
+
+- name: Install only after the guest copy matches the admitted public archive
+  block:
+    - name: Restrict this invocation staging directory
+      ansible.builtin.file:
+        path: "{{ rm_kata_containers_stage.path }}"
+        state: directory
+        mode: "0700"
+
+    - name: Copy the explicit controller archive into private staging
+      ansible.builtin.copy:
+        src: "{{ rm_kata_containers_archive }}"
+        dest: "{{ rm_kata_containers_stage.path }}/kata.tar.xz"
+        mode: "0600"
+
+    - name: Hash the exact staged archive without following links
+      ansible.builtin.stat:
+        path: "{{ rm_kata_containers_stage.path }}/kata.tar.xz"
+        follow: false
+        checksum_algorithm: sha256
+      register: rm_kata_containers_staged_archive
+
+    - name: Refuse changed release bytes before installation or service changes
+      ansible.builtin.assert:
+        that:
+          - rm_kata_containers_staged_archive.stat.isreg
+          - not rm_kata_containers_staged_archive.stat.islnk
+          - rm_kata_containers_staged_archive.stat.size == 149377196
+          - rm_kata_containers_staged_archive.stat.checksum == rm_kata_containers_archive_sha256
+
+    - name: Extract the hash verified public opt Kata release
+      ansible.builtin.unarchive:
+        src: "{{ rm_kata_containers_stage.path }}/kata.tar.xz"
+        dest: /
+        remote_src: true
+        owner: root
+        group: root
+
+    - name: Bind the known Kata runtime executable
+      ansible.builtin.file:
+        src: /opt/kata/bin/kata-runtime
+        dest: /usr/local/bin/kata-runtime
+        state: link
+
+    - name: Install the two explicit shim wrappers
+      ansible.builtin.copy:
+        dest: "/usr/local/bin/containerd-shim-kata-{{ item }}-v2"
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/configuration-{{ item }}.toml /opt/kata/bin/containerd-shim-kata-v2 "$@"
+      loop: [qemu, fc]
+
+    - name: Add Kata runtimes without replacing the admitted containerd settings
+      ansible.builtin.blockinfile:
+        path: /etc/containerd/config.toml
+        marker: "# {mark} CONTINUUM KATA {{ item | upper }}"
+        insertafter: '\[plugins\."io\.containerd\.grpc\.v1\.cri"\.containerd\.runtimes\]'
+        block: |
+          [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-{{ item }}]
+            runtime_type = "io.containerd.kata-{{ item }}.v2"
+      loop: [qemu, fc]
+
+    - name: Enable native Kata tracing in the selected release configurations
+      ansible.builtin.replace:
+        path: "/opt/kata/share/defaults/kata-containers/configuration-{{ item }}.toml"
+        regexp: '^#(enable_tracing = true)$'
+        replace: '\1'
+      loop: [qemu, fc]
+
+    - name: Reuse guest Docker setup for the owned tracing service
+      ansible.builtin.include_role:
+        name: docker_setup
+      vars:
+        rm_docker_setup_registry_ip: "{{ rm_kata_containers_registry_ip }}"
+        rm_docker_setup_username: "{{ rm_kata_containers_username }}"
+
+    - name: Pull only the verified immutable Jaeger image
+      ansible.builtin.command:
+        argv: [docker, pull, "{{ rm_kata_containers_jaeger_image_ref }}"]
+      changed_when: false
+
+    - name: Read only the exact allocated Jaeger container name
+      ansible.builtin.command:
+        argv: [docker, container, inspect, "{{ rm_kata_containers_jaeger_container_name }}"]
+      register: rm_kata_containers_existing
+      changed_when: false
+      failed_when: rm_kata_containers_existing.rc not in [0, 1]
+
+    - name: Refuse a conflicting Jaeger container
+      ansible.builtin.assert:
+        that:
+          - >-
+            (rm_kata_containers_existing.rc == 1
+            and (rm_kata_containers_existing.stdout | trim) == '[]'
+            and (rm_kata_containers_existing.stderr | trim) in [
+              'Error: No such container: ' ~ rm_kata_containers_jaeger_container_name,
+              'Error: No such object: ' ~ rm_kata_containers_jaeger_container_name])
+            or (rm_kata_containers_existing.rc == 0
+            and (rm_kata_containers_existing.stdout | from_json | length) == 1
+            and (rm_kata_containers_existing.stdout | from_json)[0].Config.Labels['io.continuum.owner'] == rm_kata_containers_owner
+            and (rm_kata_containers_existing.stdout | from_json)[0].Config.Labels['io.continuum.guest_uuid'] == rm_kata_containers_guest_uuid)
+
+    - name: Remove only this allocation previous owned Jaeger instance
+      ansible.builtin.command:
+        argv: [docker, rm, -f, "{{ rm_kata_containers_jaeger_container_name }}"]
+      when: rm_kata_containers_existing.rc == 0
+      changed_when: true
+
+    - name: Start the pinned owned Jaeger tracing service
+      ansible.builtin.command:
+        argv:
+          - docker
+          - run
+          - -d
+          - --name
+          - "{{ rm_kata_containers_jaeger_container_name }}"
+          - --label
+          - "io.continuum.owner={{ rm_kata_containers_owner }}"
+          - --label
+          - "io.continuum.guest_uuid={{ rm_kata_containers_guest_uuid }}"
+          - -e
+          - COLLECTOR_ZIPKIN_HOST_PORT=:9411
+          - -e
+          - COLLECTOR_OTLP_ENABLED=true
+          - -p
+          - 6831:6831/udp
+          - -p
+          - 6832:6832/udp
+          - -p
+          - "5778:5778"
+          - -p
+          - "16686:16686"
+          - -p
+          - "4317:4317"
+          - -p
+          - "4318:4318"
+          - -p
+          - "14250:14250"
+          - -p
+          - "14268:14268"
+          - -p
+          - "14269:14269"
+          - -p
+          - "9411:9411"
+          - "{{ rm_kata_containers_jaeger_image_ref }}"
+          - --query.max-clock-skew-adjustment=20s
+      changed_when: true
+
+    - name: Wait for the owned guest Jaeger query API
+      ansible.builtin.uri:
+        url: http://127.0.0.1:16686/api/services
+        status_code: 200
+      register: rm_kata_containers_canonical_api
+      retries: 20
+      delay: 3
+      until: rm_kata_containers_canonical_api.status == 200
+
+    - name: Restart containerd after installing the admitted Kata configuration
+      ansible.builtin.systemd:
+        name: containerd
+        state: restarted
+
+  always:
+    - name: Remove only this invocation private Kata archive staging
+      ansible.builtin.file:
+        path: "{{ rm_kata_containers_stage.path }}"
+        state: absent

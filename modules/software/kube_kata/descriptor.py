@@ -1,0 +1,73 @@
+"""Maintained instrumented Kubernetes with explicit runc or Kata-QEMU inputs.
+
+This changed instrumentation/build cohort makes no historical equivalence claim.
+"""
+
+from input.configuration import validation_utils
+from input.configuration.descriptor_discovery import (
+    ModuleDescriptor, ModuleKind, resolve_image_pins,
+)
+from input.configuration.image_requirements import ImageDeclaration
+from modules.software.kube_kata.artifact import resolve_option
+from modules.software.kubecontrol import descriptor as kubecontrol
+from modules.software.kubernetes import descriptor as kubernetes
+from modules.software.kubernetes.runtime_assets import KUBE_IMAGE_SLOTS
+from resource_manager.owned_plan import PlaybookAction
+
+JAEGER_SOURCE = ("jaegertracing/all-in-one@sha256:"
+                 "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf")
+JAEGER_CONFIG = "sha256:fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"
+KATA_PLAYBOOK = "modules/software/kube_kata/kata.yml"
+KUBE_ROLES = frozenset(slot[0] for slot in KUBE_IMAGE_SLOTS)
+
+
+def _resolve_options(options, path, key):
+    arm = options.get("runtime")
+    if arm not in ("runc", "kata-qemu") or options.get("runtime_filesystem") != "overlayfs":
+        validation_utils.fail(path, key,
+                              "first Kata runtime supports runc/kata-qemu overlayfs only")
+    extra = {"runtime", "runtime_filesystem", "kata_artifact"}
+    base = {name: value for name, value in options.items() if name not in extra}
+    roles = KUBE_ROLES | ({"jaeger"} if arm == "kata-qemu" else set())
+    pins = resolve_image_pins(options.get("image_pins"), path, f"{key}.image_pins", roles)
+    base["image_pins"] = {name: pin for name, pin in pins.items() if name != "jaeger"}
+    resolved = kubecontrol.DESCRIPTOR.resolve_options(base, path, key)
+    resolved.update(runtime=arm, runtime_filesystem="overlayfs")
+    if arm == "kata-qemu":
+        if pins["jaeger"] != {"source_ref": JAEGER_SOURCE, "config_digest": JAEGER_CONFIG}:
+            validation_utils.fail(path, f"{key}.image_pins.jaeger", "requires pinned Jaeger 1.47")
+        resolved["image_pins"] = pins
+        resolved["kata_artifact"] = resolve_option(options.get("kata_artifact"))
+    elif "kata_artifact" in options:
+        validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
+    return resolved
+
+
+def _placement_tags(resources, options):
+    if len(resources) < 2:
+        raise ValueError("Kata requires one cloud controller and at least one cloud worker")
+    return kubernetes.DESCRIPTOR.placement_tags(resources, options)
+
+
+def _plan_actions(selection, resources):
+    actions = kubernetes.DESCRIPTOR.plan_actions(selection, resources)
+    if selection.config["runtime"] == "kata-qemu":
+        actions += (PlaybookAction(KATA_PLAYBOOK, selection.assigned_vm_ids),)
+    return actions
+
+
+def _plan_images(selection, owner, resources, actions):
+    images = kubernetes.DESCRIPTOR.plan_images(selection, owner, resources, actions)
+    if selection.config["runtime"] == "kata-qemu":
+        workers = tuple(vm.vm_id for vm in resources if vm.tags.get("role") == "worker")
+        images += (ImageDeclaration(owner, "jaeger", JAEGER_SOURCE, "jaeger:1.47", workers,
+                                    "linux/amd64", JAEGER_CONFIG),)
+    return images
+
+
+DESCRIPTOR = ModuleDescriptor(
+    ModuleKind.SOFTWARE, "kube_kata", software_role="orchestrator",
+    provides=("orchestrator.kubernetes", "orchestrator.kube_kata", "capability.observability_host"),
+    resolve_options=_resolve_options, placement_tags=_placement_tags,
+    plan_actions=_plan_actions, plan_images=_plan_images,
+)

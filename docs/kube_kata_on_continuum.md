@@ -12,6 +12,29 @@ configuration/experiment_kata/1_startup_performance/strong_scalability/node_1_ka
 
 It is not evidence for every legacy Kata experiment, every runtime/filesystem combination, or broader resource-usage sweeps.
 
+## Canonical maintained software inputs
+
+The canonical `modules/software/kube_kata/` software path initially supports `runtime: runc` or `runtime: kata-qemu`, with explicit `runtime_filesystem: overlayfs`, one assigned cloud controller and at least one assigned cloud worker. It uses the corrected Columbo node archive and four local OCI component images through the same explicit `node_artifact` and seven-role `image_pins` contract as [kubecontrol](columbo_on_continuum.md#br23-instrumented-kubernetes). Remaining Kubernetes and Flannel images retain their pinned stock inputs. Supply these operator-owned paths and pins through the existing private software profile lookup and admitted normal CLI; no personal-path fallback is used. The legacy profile and experiment below retain historical schema and do not supply these canonical artifact inputs.
+
+This is a maintained experiment with changed instrumentation and build inputs. The historical shared node archive has SHA-256 `bbae85b5c1c7a5bc288adcc0289d13b2a8923b000031dfac0e0e65e5b487786d`, with nested instrumented source SHA-256 `8d2d2d4c5c8cd57a2ad5c4b47714abd5c1127d4c7543a092e4344eb9a0cd5a38`. The corrected cohort derives from recovered source `1b4ffff113e941f5197a7161b86e04f85ce40795` with the reviewed correlated instrumentation patch and new binaries; adopting it for matched runc, QEMU and future Firecracker arms does not establish historical binary or timing equivalence. Reuse its passive archive checks and guest native loader/relocation/version checks before node replacement. Kata qualification remains separate from Columbo's accepted software trial.
+
+For the QEMU arm, add the following fields to the complete software configuration. Acquire the [official Kata 3.1.3 static archive](https://github.com/kata-containers/kata-containers/releases/download/3.1.3/kata-static-3.1.3-x86_64.tar.xz) as an operator input and verify its 149,377,196 bytes and SHA-256 before use. This is a computed acquisition pin; the upstream release metadata exposes no publisher checksum asset. The annotated release tag resolves to source commit `ee57732fe08504773b1b5474f2248834ae1fbd66`. The local archive and upstream metadata are preserved under existing SCOPE `kata-3.1.3-jaeger1.47-inputs-20261117/`. The Jaeger pin below is the acquired Linux/amd64 leaf, separately verified against its image config; it does not prove that a historical run used identical bytes.
+
+```yaml
+runtime: kata-qemu
+runtime_filesystem: overlayfs
+kata_artifact:
+  archive: /absolute/operator/path/kata-static-3.1.3-x86_64.tar.xz
+  sha256: 266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26
+image_pins:
+  # Include all seven Kubernetes image roles alongside this additional worker input.
+  jaeger:
+    source_ref: jaegertracing/all-in-one@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf
+    config_digest: sha256:fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6
+```
+
+The runc arm omits `kata_artifact` and the Jaeger image role and starts neither Kata nor Jaeger. The QEMU arm installs the pinned release during the software phase through an explicit canonical role branch, verifies the guest copy before extraction, preserves the admitted containerd registry/pause settings and records installed version, shim/configuration, KVM, RuntimeClass handlers, node readiness and owned Jaeger image/query checks after restart. The default legacy role branch is retained. Canonical installation makes no retained-use or hypervisor-workload claim: `kata-fc` and `devmapper` are refused until their implementation is complete. Current-pod one-pod VMM/sandbox/snapshotter evidence, guest-owned devmapper retry/reboot restoration, QEMU/devmapper and Firecracker/devmapper pilots, exact 100-pod R04 trace/teardown evidence and the full matched thesis matrix below remain mandatory follow-ons. Native qualification of this source follows the reviewed source gate and fresh admission; this input recipe does not supply that evidence.
+
 ## Module Mapping
 
 | Legacy Concern | Rework Surface |

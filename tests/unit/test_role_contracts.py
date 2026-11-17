@@ -915,7 +915,12 @@ class KubernetesControlPlaneRoleTests(unittest.TestCase):
         defaults_path = repo_root / "roles/resource_manager/kata_containers/defaults/main.yml"
         task_path = repo_root / "roles/resource_manager/kata_containers/tasks/main.yml"
         defaults = yaml.safe_load(defaults_path.read_text(encoding="utf-8"))
-        tasks = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+        branches = yaml.safe_load(task_path.read_text(encoding="utf-8"))
+        legacy, = (task for task in branches
+                   if task.get("ansible.builtin.import_tasks") == "legacy.yml")
+        self.assertIs(defaults["rm_kata_containers_canonical"], False)
+        self.assertEqual(legacy["when"], "not (rm_kata_containers_canonical | bool)")
+        tasks = yaml.safe_load((task_path.parent / "legacy.yml").read_text(encoding="utf-8"))
 
         self.assertEqual(defaults["rm_kata_containers_jaeger_image"], "jaegertracing/all-in-one:1.47")
 

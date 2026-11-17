@@ -1,0 +1,12 @@
+---
+- name: Install the pinned maintained Kata runtime on assigned workers
+  hosts: clouds
+  become: true
+  roles:
+    - role: kata_containers
+
+- name: Register Kata runtime classes on the assigned controller
+  hosts: cloudcontroller
+  become: true
+  roles:
+    - role: kata_runtime_classes

@@ -1,0 +1,455 @@
+"""Canonical maintained Kata inputs, owner composition and inert native checks."""
+
+# pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
+# pylint: disable=import-outside-toplevel
+
+from dataclasses import replace
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import yaml
+
+from infrastructure.qemu import qemu
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.runtime_dispatch import SoftwareContext, load_software_runtimes, software_action_groups
+from modules.software.kubecontrol.node_artifact import NodeArtifact
+from tests.unit import test_kubecontrol_inputs, test_scoped_software
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+class KubeKataRuntimeTests(unittest.TestCase):
+    def modules(self):
+        from modules.software.kube_kata import descriptor, runtime
+        return descriptor, runtime
+
+    def options(self, runtime="kata-qemu"):
+        options = {**test_kubecontrol_inputs.KubecontrolInputTests().options(), "runtime": runtime,
+                   "runtime_filesystem": "overlayfs"}
+        if runtime == "kata-qemu":
+            options["kata_artifact"] = {"archive": "/private/kata.tar.xz", "sha256":
+                "266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26"}
+            options["image_pins"]["jaeger"] = {
+                "source_ref": "jaegertracing/all-in-one@sha256:"
+                              "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
+                "config_digest": "sha256:"
+                                 "fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"}
+        return options
+
+    def selection(self, runtime="kata-qemu"):
+        descriptor, _runtime = self.modules()
+        config = descriptor.DESCRIPTOR.resolve_options(self.options(runtime), "fixture", "config")
+        return SimpleNamespace(id="maintained-kata", config=config, assigned_vm_ids=(1, 2))
+
+    def test_first_runtime_has_exact_kubernetes_subset_and_worker_only_jaeger(self):
+        descriptor, _runtime = self.modules()
+        resources = (SimpleNamespace(vm_id=1, tier="cloud", tags={"role": "controller"}),
+                     SimpleNamespace(vm_id=2, tier="cloud", tags={"role": "worker"}))
+        for arm, count in (("runc", 9), ("kata-qemu", 10)):
+            selection = self.selection(arm)
+            actions = descriptor.DESCRIPTOR.plan_actions(selection, resources)
+            images = descriptor.DESCRIPTOR.plan_images(selection, "software.module:owned",
+                                                        resources, actions)
+            self.assertEqual(len(images), count)
+            self.assertEqual(len(actions), 2 if arm == "runc" else 3)
+            self.assertEqual(actions[0].vm_ids, (1, 2))
+            if arm == "kata-qemu":
+                jaeger, = (image for image in images if image.role == "jaeger")
+                self.assertEqual((jaeger.owner, jaeger.target_vm_ids),
+                                 ("software.module:owned", (2,)))
+
+    def test_unimplemented_arms_mutable_inputs_and_extra_roles_refused(self):
+        descriptor, _runtime = self.modules()
+        for update in ({"runtime": "kata-fc"}, {"runtime_filesystem": "devmapper"},
+                       {"kata_artifact": {"archive": "relative", "sha256": "a" * 64}}):
+            with self.subTest(update=update), self.assertRaises(ValueError):
+                descriptor.DESCRIPTOR.resolve_options({**self.options(), **update}, "x", "config")
+        options = self.options()
+        options["image_pins"]["jaeger"]["source_ref"] = "jaegertracing/all-in-one:1.47"
+        with self.assertRaises(ValueError):
+            descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
+        options = self.options("runc")
+        options["kata_artifact"] = self.options()["kata_artifact"]
+        with self.assertRaises(ValueError):
+            descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
+
+    def resolved(self, arm="kata-qemu"):
+        helper = test_kubecontrol_inputs.KubecontrolInputTests()
+        self.addCleanup(helper.doCleanups)
+        module, record, option = helper.fixture()
+        record["source"]["version"] = "KUBE_GIT_VERSION='v1.27.0'\n"
+        helper.save_manifest(module, record, option)
+        directory = Path(option["archive"]).parent
+        options = {**self.options(arm), "node_artifact": option}
+        documents = {
+            "environment": {"kind": "ContinuumEnvironment", "schema_version": 1,
+                            "provider": {"name": "qemu", "config": {
+                                "base_path": str(directory / "runtime")}}},
+            "software": {"kind": "ContinuumSoftware", "schema_version": 1,
+                         "software": {"modules": [{"id": "maintained-kata", "type": "kube_kata",
+                             "assign_to": {"match": {"tier": "cloud"}}, "config": options}]}},
+            "experiment": {"kind": "ContinuumExperiment", "schema_version": 1,
+                           "use": {"environment": "./environment.yaml",
+                                   "software": "./software.yaml"},
+                           "run": {"targets": ["infrastructure", "software"]},
+                           "infrastructure": {"clusters": [{"id": "cloud", "tier": "cloud",
+                               "resources": {"vms": {"count": 2, "spec": {
+                                   "cores": 2, "memory_gb": 4, "cpu_quota": 1.0}}}}]}},
+        }
+        for name, document in documents.items():
+            (directory / (name + ".yaml")).write_text(yaml.safe_dump(document))
+        experiment = resolve_experiment(directory / "experiment.yaml")
+        return experiment, prepare_lock(experiment)
+
+    def test_actual_frozen_dispatch_and_artifact_base_preserve_true_owner(self):
+        _descriptor, runtime = self.modules()
+        for arm in ("runc", "kata-qemu"):
+            experiment, lock = self.resolved(arm)
+            admitted = load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
+            owner, = admitted
+            self.assertEqual((owner.id, admitted[owner].module_type),
+                             ("maintained-kata", "kube_kata"))
+            selection, = experiment.software
+            actions = software_action_groups(experiment, lock.plan)[owner]
+            with mock.patch.object(runtime.artifact, "verify_archive") as archive:
+                recipe = runtime.base_recipe(selection, "127.0.0.1:5000")
+            self.assertEqual(recipe.playbooks[0], "modules/software/kubecontrol/base.yml")
+            self.assertEqual(recipe.variables["rm_k8s_binary_override_tarball_path"],
+                             selection.config["node_artifact"]["archive"])
+            closure = qemu.validate_base_recipe_sources({
+                "base": str(ROOT), "infrastructure": {"wireless_network_preset": ""},
+                "domains": {"software": {"modules": [{"id": selection.id,
+                    "type": "kube_kata", "config": {}}]}},
+            }, recipe)
+            self.assertIn(str(ROOT / "roles/resource_manager/kubecontrol_node/files/check_node.py"),
+                          closure)
+            kata_role = ROOT / "roles/resource_manager/kata_containers/tasks/canonical.yml"
+            self.assertNotIn(str(kata_role), closure)
+            if arm == "kata-qemu":
+                archive.assert_called_once_with(selection.config["kata_artifact"])
+            else:
+                archive.assert_not_called()
+            bad_action = replace(actions[0], action=replace(actions[0].action, vm_ids=(1,)))
+            with self.assertRaises(ValueError):
+                runtime.preflight(experiment, lock.plan, selection, (bad_action, *actions[1:]))
+
+    def test_corrupt_kata_archive_refused_before_kubernetes_queries_or_actions(self):
+        _descriptor, runtime = self.modules()
+        context = SimpleNamespace(selection=self.selection())
+        with mock.patch.object(runtime.artifact, "verify_archive",
+                               side_effect=ValueError("hash")), \
+                mock.patch.object(runtime.kubecontrol, "prepare") as backend:
+            with self.assertRaisesRegex(ValueError, "hash"):
+                runtime.prepare(context)
+            backend.assert_not_called()
+
+    def test_public_archive_reader_refuses_corruption_and_links(self):
+        from modules.software.kube_kata import artifact
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "kata.tar.xz"
+            raw = b"stand-in for the separately pinned public archive"
+            path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            with mock.patch.object(artifact, "RELEASE_BYTES", len(raw)), \
+                    mock.patch.object(artifact, "RELEASE_SHA256", digest):
+                self.assertEqual(artifact.verify_archive({"archive": str(path), "sha256": digest}),
+                                 path)
+                path.write_bytes(b"X" + raw[1:])
+                with self.assertRaisesRegex(ValueError, "hash"):
+                    artifact.verify_archive({"archive": str(path), "sha256": digest})
+                link = Path(directory) / "link"
+                link.symlink_to(path)
+                with self.assertRaisesRegex(ValueError, "canonical"):
+                    artifact.verify_archive({"archive": str(link), "sha256": digest})
+
+    def test_normal_pilot_requires_the_existing_admitted_flannel_for_kata(self):
+        from modules import pilot_execution
+        experiment, _lock = self.resolved("runc")
+        with self.assertRaisesRegex(ValueError, "flannel_manifest"):
+            pilot_execution._software_flannel(
+                experiment, SimpleNamespace(flannel_manifest=None))
+
+    def test_canonical_role_refuses_bad_bytes_before_extraction_and_cleans_stage(self):
+        role = ROOT / "roles/resource_manager/kata_containers/tasks/main.yml"
+        tasks = yaml.safe_load(role.read_text())
+        self.assertTrue(any(task.get("ansible.builtin.import_tasks") == "canonical.yml"
+                            for task in tasks), "explicit canonical role branch is missing")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role_root = root / "roles/kata_containers"
+            shutil.copytree(role.parent.parent, role_root)
+            canonical = role_root / "tasks/canonical.yml"
+            tasks = yaml.safe_load(canonical.read_text())
+            marker = root / "EXTRACTION-WAS-REACHED"
+            for task in tasks[2]["block"]:
+                if "ansible.builtin.unarchive" in task:
+                    del task["ansible.builtin.unarchive"]
+                    task["ansible.builtin.command"] = {"argv": [sys.executable, "-c",
+                        "from pathlib import Path; Path(" + repr(str(marker))
+                        + ").touch(); raise SystemExit(1)"]}
+            canonical.write_text(yaml.safe_dump(tasks, sort_keys=False))
+            archive = root / "wrong.tar.xz"
+            archive.write_bytes(b"wrong")
+            play = [{"hosts": "localhost", "connection": "local", "gather_facts": False,
+                     "become": False, "vars": {
+                         "ansible_python_interpreter": sys.executable,
+                         "ansible_remote_tmp": str(root / "remote"),
+                         "rm_kata_containers_canonical": True,
+                         "rm_kata_containers_use_overlayfs": True,
+                         "rm_kata_containers_archive": str(archive),
+                         "rm_kata_containers_archive_sha256":
+                             self.options()["kata_artifact"]["sha256"],
+                         "rm_kata_containers_jaeger_image_ref": "127.0.0.1:5000/jaeger@sha256:"
+                             "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
+                         "rm_kata_containers_owner": "software.module:owned",
+                         "rm_kata_containers_guest_uuid": "00000000-0000-0000-0000-000000000002",
+                         "rm_kata_containers_jaeger_container_name":
+                             "continuum-kata-00000000-0000-0000-0000-000000000002",
+                     }, "roles": ["kata_containers"]}]
+            path = root / "play.yml"
+            path.write_text(yaml.safe_dump(play))
+            environment = {**os.environ, "ANSIBLE_ROLES_PATH": str(root / "roles"),
+                           "ANSIBLE_LOCAL_TEMP": str(root / "local"),
+                           "ANSIBLE_STDOUT_CALLBACK": "default", "ANSIBLE_NOCOLOR": "1"}
+            executable = Path(sys.executable).with_name("ansible-playbook")
+            result = subprocess.run([str(executable), "-i", "localhost,", str(path)],
+                                    env=environment, capture_output=True, text=True,
+                                    check=False, timeout=60)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Refuse changed release bytes", result.stdout, result.stderr)
+            self.assertIn("Remove only this invocation private Kata archive staging", result.stdout)
+            self.assertNotIn("Download Kata static release archive", result.stdout)
+            self.assertNotIn("TASK [kata_containers : Extract", result.stdout)
+            self.assertFalse(marker.exists())
+
+    def prepared_context(self, arm="kata-qemu"):
+        descriptor, runtime = self.modules()
+        fixture = test_scoped_software.ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        options = descriptor.DESCRIPTOR.resolve_options(self.options(arm), "fixture", "config")
+        selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
+                            config=options)
+        resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
+                          if vm.vm_id in selection.assigned_vm_ids)
+        actions = tuple(SimpleNamespace(action=action) for action in
+                        descriptor.DESCRIPTOR.plan_actions(selection, resources))
+        images = descriptor.DESCRIPTOR.plan_images(selection, "software.module:" + selection.id,
+                                                   resources, actions)
+        staged = tuple(test_scoped_software.StagedImage(
+            image.local_name,
+            f"{fixture.authority}/{image.local_name.split(':')[0]}@{image.source_manifest_digest}",
+            test_scoped_software.ImageIdentity(test_scoped_software.LeafManifest(
+                image.source_manifest_digest,
+                test_scoped_software.BlobDescriptor(image.expected_config_digest, 1, "config"), ()),
+                "linux/amd64"), ((image.owner, image.role),)) for image in images)
+        fixture.images = {image.role: (f"{fixture.authority}/{record.local_name}",
+                                      record.immutable_ref, record.identity.config_digest)
+                          for image, record in zip(images, staged)}
+        context = SoftwareContext(
+            selection, actions, tuple((vm, guest) for vm in resources for guest in fixture.guests
+                                      if guest.vm_id == vm.vm_id),
+            fixture.runner, fixture.key, fixture.known_hosts, fixture.root, images, staged,
+            fixture.forwards, fixture.flannel_source, fixture.root,
+        )
+        return fixture, runtime, context
+
+    def native_query(self, fixture, context, _context, guest, arguments, **options):
+        # pylint: disable=too-many-return-statements
+        descriptor, _runtime = self.modules()
+        self.assertEqual(_context.selection.id, context.selection.id)
+        self.assertIn(guest, [binding for _resource, binding in context.targets])
+        if arguments[0] == "/usr/bin/kubectl":
+            self.assertIsNotNone(options["stderr_policy"])
+            return [json.dumps({"items": [{"metadata": {"name": name}, "handler": name}
+                                         for name in ("kata-qemu", "kata-fc", "runc")]})]
+        if arguments[0] == "/opt/kata/bin/kata-runtime":
+            return ["kata-runtime  : 3.1.3", "   OCI specs: 1.0.2-dev"]
+        if arguments[:4] == ["sudo", "-n", "/bin/sh", "-c"]:
+            return []
+        if arguments[0] == "cat":
+            hypervisor = "qemu" if "qemu" in arguments[1] else "fc"
+            return ["#!/bin/bash", "KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/"
+                    f"configuration-{hypervisor}.toml /opt/kata/bin/containerd-shim-kata-v2 \"$@\""]
+        if arguments[:3] == ["sudo", "-n", "cat"]:
+            if arguments[-1] == "/etc/containerd/config.toml":
+                return ['[plugins."io.containerd.grpc.v1.cri".containerd]',
+                        'snapshotter="overlayfs"', 'default_runtime_name="runc"',
+                        *[f'[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-{name}]\n'
+                          f'runtime_type="io.containerd.kata-{name}.v2"'
+                          for name in ("qemu", "fc")]]
+            return ['[runtime]', 'enable_tracing=true']
+        if arguments[:4] == ["sudo", "-n", "docker", "inspect"]:
+            return [json.dumps([{"State": {"Running": True}, "Image": descriptor.JAEGER_CONFIG,
+                "Config": {"Image": fixture.images["jaeger"][1], "Labels": {
+                    "io.continuum.owner": "software.module:" + context.selection.id,
+                    "io.continuum.guest_uuid": guest.uuid}}}])]
+        if arguments[:4] == ["sudo", "-n", "docker", "image"]:
+            return [json.dumps([{"Id": descriptor.JAEGER_CONFIG,
+                                 "RepoDigests": [fixture.images["jaeger"][1]]}])]
+        if arguments[0] == "curl":
+            return ['{"data": [], "errors": null}']
+        output, errors = fixture.command(["ssh", "--", guest.name + "@" + guest.ip, *arguments])
+        self.assertFalse(errors)
+        if arguments[-1] == "info":
+            result = json.loads(output[0])
+            result["config"]["containerd"] = {
+                "snapshotter": "overlayfs", "defaultRuntimeName": "runc",
+                "runtimes": {"kata-" + name: {"runtimeType": f"io.containerd.kata-{name}.v2"}
+                             for name in ("qemu", "fc")}}
+            return [json.dumps(result)]
+        return output
+
+    def test_real_kubernetes_prepare_and_three_inventories_keep_owner_and_worker_scope(self):
+        fixture, runtime, context = self.prepared_context()
+        node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
+        calls = []
+
+        def query(*args, **kwargs):
+            calls.append(args[2])
+            return self.native_query(fixture, context, *args, **kwargs)
+
+        with mock.patch.object(runtime.artifact, "verify_archive",
+                               return_value=Path("/kata.tar.xz")), \
+                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime, "retained_query", side_effect=query), \
+                mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
+                                  side_effect=query), \
+                mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(fixture.flannel_source).hexdigest()):
+            prepared = runtime.prepare(context)
+            self.assertEqual(len(prepared.inventories), 3)
+            workers = prepared.inventories[2]["all"]["children"]["clouds"]["children"]
+            worker = workers["kata_worker_2"]
+            self.assertEqual(worker["vars"]["rm_kata_containers_guest_uuid"],
+                             context.targets[1][1].uuid)
+            self.assertNotIn("rm_kata_containers_guest_uuid",
+                prepared.inventories[2]["all"]["children"]["cloudcontroller"]["hosts"]["vm_1"])
+            variables = prepared.inventories[2]["all"]["vars"]
+            self.assertEqual(variables["rm_kata_containers_jaeger_image_ref"],
+                             fixture.images["jaeger"][1])
+            for index in (0, 1, 2):
+                prepared.after_action(index)
+            with self.assertRaisesRegex(ValueError, "index"):
+                prepared.after_action(3)
+        self.assertTrue(any("runtimeclass" in arguments for arguments in calls))
+        self.assertTrue(any("/opt/kata/bin/kata-runtime" in arguments for arguments in calls))
+        self.assertIsNone(runtime.RUNTIME.verify_retained)
+
+    def test_foreign_jaeger_binding_is_refused_before_kubernetes_native_preparation(self):
+        _fixture, runtime, context = self.prepared_context()
+        staged = tuple(replace(image, bindings=(("software.module:foreign", "jaeger"),))
+                       if image.local_name == "jaeger:1.47" else image
+                       for image in context.staged_images)
+        with mock.patch.object(runtime.artifact, "verify_archive",
+                               return_value=Path("/kata.tar.xz")), \
+                mock.patch.object(runtime.kubecontrol, "prepare") as backend, \
+                mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(context.flannel_source).hexdigest()):
+            with self.assertRaisesRegex(ValueError, "Jaeger identity"):
+                runtime.prepare(replace(context, staged_images=staged))
+            backend.assert_not_called()
+
+    def test_runc_real_prepare_has_only_kubernetes_and_no_kata_or_jaeger(self):
+        fixture, runtime, context = self.prepared_context("runc")
+        node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
+        calls = []
+
+        def query(*args, **kwargs):
+            calls.append(args[2])
+            return self.native_query(fixture, context, *args, **kwargs)
+
+        with mock.patch.object(runtime.artifact, "verify_archive") as archive, \
+                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
+                                  side_effect=query), \
+                mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(fixture.flannel_source).hexdigest()):
+            prepared = runtime.prepare(context)
+            self.assertEqual(len(prepared.inventories), 2)
+            prepared.after_action(0)
+            prepared.after_action(1)
+            archive.assert_not_called()
+        self.assertFalse(any("docker" in arguments or "runtimeclass" in arguments
+                             or "curl" in arguments for arguments in calls))
+
+    def test_native_readback_rejects_unloaded_kata_handler_and_foreign_jaeger(self):
+        fixture, runtime, context = self.prepared_context()
+        node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
+        fault = [None]
+
+        def query(*args, **kwargs):
+            rows = self.native_query(fixture, context, *args, **kwargs)
+            if fault[0] == "runtime" and args[2][-1] == "info":
+                payload = json.loads(rows[0])
+                payload["config"]["containerd"]["runtimes"]["kata-qemu"]["runtimeType"] = "foreign"
+                return [json.dumps(payload)]
+            if fault[0] == "jaeger" and args[2][:4] == ["sudo", "-n", "docker", "inspect"]:
+                payload = json.loads(rows[0])
+                payload[0]["Config"]["Labels"]["io.continuum.guest_uuid"] = "foreign"
+                return [json.dumps(payload)]
+            return rows
+
+        with mock.patch.object(runtime.artifact, "verify_archive",
+                               return_value=Path("/kata.tar.xz")), \
+                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime, "retained_query", side_effect=query), \
+                mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
+                                  side_effect=query), \
+                mock.patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(fixture.flannel_source).hexdigest()):
+            prepared = runtime.prepare(context)
+            for value in ("runtime", "jaeger"):
+                fault[0] = value
+                with self.subTest(fault=value), self.assertRaises(ValueError):
+                    prepared.after_action(2)
+
+    def test_actual_execute_software_admits_all_inventories_before_running_owned_plays(self):
+        fixture, runtime, context = self.prepared_context()
+        resolved, _lock = self.resolved()
+        selection, = resolved.software
+        owner = "software.module:" + selection.id
+        staged = tuple(replace(image, bindings=((owner, declaration.role),))
+                       for image, declaration in zip(context.staged_images, context.images))
+        context = replace(context, selection=selection, staged_images=staged)
+        fixture.experiment = replace(fixture.experiment, software=(
+            context.selection, *fixture.experiment.software[1:]))
+        fixture.plan = test_scoped_software.build_plan(fixture.experiment)
+        fixture.staged = staged
+        node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
+
+        def query(*args, **kwargs):
+            return self.native_query(fixture, context, *args, **kwargs)
+
+        with mock.patch.object(runtime.artifact, "verify_archive",
+                               return_value=Path("/kata.tar.xz")), \
+                mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
+                mock.patch.object(runtime, "retained_query", side_effect=query), \
+                mock.patch("modules.software.phase_execution.retained_query", side_effect=query), \
+                mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
+                                  side_effect=query):
+            fixture.execute()
+        kata, = (row for row in fixture.inventories
+                 if row[0] == "modules/software/kube_kata/kata.yml")
+        self.assertEqual(kata[2], ("vm_1", "vm_2"))
+        workers = kata[1]["all"]["children"]["clouds"]
+        worker = workers["children"]["kata_worker_2"]
+        self.assertEqual(set(worker["hosts"]["vm_2"]), {
+            "ansible_host", "ansible_user", "ansible_ssh_private_key_file",
+            "ansible_python_interpreter"})
+        self.assertEqual(worker["vars"]["rm_kata_containers_guest_uuid"],
+                         context.targets[1][1].uuid)
+
+
+if __name__ == "__main__":
+    unittest.main()
