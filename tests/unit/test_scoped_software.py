@@ -4,6 +4,7 @@ from dataclasses import replace
 import hashlib
 import json
 import re
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -333,7 +334,18 @@ class ScopedSoftwareTests(unittest.TestCase):
             invocation_dir = Path(invocation.name)
         self.invocation_dir = invocation_dir
         digest = hashlib.sha256(self.flannel_source).hexdigest()
-        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256", digest):
+        popen = subprocess.Popen
+
+        def local_info(argv, **kwargs):
+            arguments = shlex.split(argv[-1])
+            self.assertEqual(arguments, ["sudo", "-n", "crictl", "info"])
+            output, errors = self.runner.run_command([*argv[:-1], *arguments])
+            program = "import os;os.write(1," + repr(("\n".join(output) + "\n").encode())
+            program += ");os.write(2," + repr("\n".join(errors).encode()) + ")"
+            return popen([sys.executable, "-I", "-B", "-c", program], **kwargs)
+
+        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256", digest), \
+                patch("modules.software.phase_execution.subprocess.Popen", side_effect=local_info):
             execute_software(
                 self.experiment, self.plan if plan is None else plan,
                 self.guests if guests is None else guests,
@@ -345,6 +357,69 @@ class ScopedSoftwareTests(unittest.TestCase):
                     else python_installations
                 ),
             )
+
+    def test_actual_after_action_retains_bad_native_info_before_validation(self):
+        """The ordinary prepare hook preserves exact loaded config and command failures."""
+        selection = self.experiment.software[0]
+        owner = "software.module:" + selection.id
+        actions = tuple(entry for entry in self.plan.phases[1].actions
+                        if entry.owner.id == selection.id)
+        targets = tuple((resource, guest) for resource in self.experiment.infrastructure.resources
+                        for guest in self.guests if resource.vm_id == guest.vm_id
+                        and resource.vm_id in selection.assigned_vm_ids)
+        popen = subprocess.Popen
+        for fault in ("mirror", "pause", "nonzero", "stderr"):
+            with self.subTest(fault=fault):
+                directory = self.root / fault
+                directory.mkdir()
+                payload = {"config": {"sandboxImage": self.images["pause"][1], "registry": {
+                    "mirrors": {self.authority: {"endpoint": ["http://" + self.authority]}}}}}
+                if fault == "mirror":
+                    payload["config"]["registry"]["mirrors"] = {}
+                if fault == "pause":
+                    payload["config"]["sandboxImage"] = "registry.k8s.io/pause:3.9"
+                raw = (json.dumps(payload, indent=2) + "\n").encode()
+                error = b"native command diagnostic\n" if fault == "stderr" else b""
+                status = 7 if fault == "nonzero" else 0
+                context = SimpleNamespace(
+                    selection=selection, actions=actions, targets=targets, runner=self.runner,
+                    ssh_key=self.key, known_hosts=self.known_hosts, scratch=directory,
+                    evidence_root=directory, staged_images=self.staged, forwards=self.forwards,
+                    images=tuple(image for image in self.plan.image_declarations
+                                 if image.owner == owner), flannel_source=self.flannel_source,
+                )
+
+                def legacy(arguments, native_output=raw.decode(),
+                           native_error=error.decode(), **kwargs):
+                    if arguments[-1] == "info":
+                        return native_output.splitlines(), native_error.splitlines()
+                    return self.command(arguments, **kwargs)
+
+                def local_info(argv, native_output=raw, native_error=error,
+                               native_status=status, **kwargs):
+                    self.assertEqual(argv[-1], "sudo -n crictl info")
+                    self.assertTrue(argv[-2].endswith("@" + targets[0][1].ip))
+                    self.assertEqual(kwargs["env"], {})
+                    program = "import os;os.write(1," + repr(native_output) + ");os.write(2,"
+                    program += repr(native_error) + ");raise SystemExit(" + str(native_status) + ")"
+                    return popen([sys.executable, "-I", "-B", "-c", program], **kwargs)
+
+                self.runner.run_command.side_effect = legacy
+                expected = "effective containerd config" if fault in ("mirror", "pause") \
+                    else "query failed"
+                with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                           hashlib.sha256(self.flannel_source).hexdigest()), \
+                        patch("modules.software.phase_execution.subprocess.Popen",
+                              side_effect=local_info), self.assertRaisesRegex(ValueError, expected):
+                    kubernetes_runtime.prepare(context).after_action(1)
+                self.assertEqual((directory / "query-0.stdout").read_bytes(), raw)
+                self.assertEqual((directory / "query-0.stderr").read_bytes(), error)
+                receipt = json.loads((directory / "query-0.json").read_bytes())
+                self.assertEqual(receipt["returncode"], status)
+                self.assertEqual(receipt["captured_sha256"], [
+                    hashlib.sha256(raw).hexdigest(), hashlib.sha256(error).hexdigest()])
+                self.assertFalse(receipt["partial"])
+                self.assertEqual(len(list(directory.glob("query-*.json"))), 1)
 
     def test_python_receipt_coverage_and_tamper_fail_before_any_module_command(self):
         proofs = dict(self.python_installations)

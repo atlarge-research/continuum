@@ -317,7 +317,7 @@ def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None
     def query(guest, arguments, *, timeout=30):
         if not any(guest == assigned for _resource, assigned in context.targets):
             raise ValueError("Kubernetes command is outside its admitted guest scope")
-        if modern:
+        if modern or tuple(arguments) == ("sudo", "-n", "crictl", "info"):
             return retained_query(context, guest, arguments, timeout=timeout)
         if kubectl_stderr_policy is not None and arguments[0] == 'kubectl':
             return retained_query(context, guest, arguments, timeout=timeout,

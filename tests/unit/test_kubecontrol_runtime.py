@@ -257,7 +257,8 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                     document['items'][0]['status']['conditions'][0]['status'] = 'False'
                     output = [json.dumps(document)]
             program = 'import os;os.write(1,' + repr(('\n'.join(output)+'\n').encode())
-            program += ');os.write(2,' + repr(KUBECTL_TRACE) + ')'
+            error = KUBECTL_TRACE if arguments[0] == 'kubectl' else b''
+            program += ');os.write(2,' + repr(error) + ')'
             return popen([sys.executable, '-I', '-B', '-c', program], **kwargs)
 
         with mock.patch.object(runtime, "verify_node_artifact", return_value=self.artifact()), \
@@ -272,7 +273,11 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         self.assertEqual(len(node_queries), 5)
         streams = list(fixture.root.glob('query-*.stderr'))
         self.assertGreaterEqual(len(streams), 6)
-        self.assertTrue(all(path.read_bytes() == KUBECTL_TRACE for path in streams))
+        self.assertTrue(all(path.read_bytes() in (KUBECTL_TRACE, b'') for path in streams))
+        info = [path for path in fixture.root.glob('query-*.json')
+                if json.loads(path.read_bytes())['argv'][-1] == 'sudo -n crictl info']
+        self.assertEqual(len(info), 4)
+        self.assertTrue(all(path.with_suffix('.stderr').read_bytes() == b'' for path in info))
         inventory = prepared.inventories[0]["all"]
         self.assertEqual(set(inventory["children"]), {"cloudcontroller", "clouds"})
         self.assertEqual(inventory["vars"]["rm_k8s_control_plane_image_repository"],
