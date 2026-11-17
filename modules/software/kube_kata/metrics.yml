@@ -1,0 +1,32 @@
+---
+- name: Apply only the verified optional Kata resource metrics manifest
+  hosts: cloudcontroller
+  become: true
+  tasks:
+    - name: Allocate a private rendered manifest
+      ansible.builtin.tempfile:
+        state: file
+        prefix: continuum-kata-metrics-
+      register: kata_metrics_manifest
+
+    - name: Install the pinned resource metrics objects
+      block:
+        - name: Copy the verified and minimally rendered upstream manifest
+          ansible.builtin.copy:
+            content: "{{ rm_kata_metrics_manifest }}"
+            dest: "{{ kata_metrics_manifest.path }}"
+            mode: "0600"
+
+        - name: Apply the exact resource metrics manifest
+          ansible.builtin.command:
+            argv: [/usr/bin/kubectl, apply, -f, "{{ kata_metrics_manifest.path }}"]
+          environment:
+            KUBECONFIG: /etc/kubernetes/admin.conf
+          register: kata_metrics_apply
+          changed_when: "'created' in kata_metrics_apply.stdout or 'configured' in kata_metrics_apply.stdout"
+
+      always:
+        - name: Remove only this invocation rendered manifest
+          ansible.builtin.file:
+            path: "{{ kata_metrics_manifest.path }}"
+            state: absent

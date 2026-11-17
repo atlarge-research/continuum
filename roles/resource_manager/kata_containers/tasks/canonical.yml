@@ -92,6 +92,10 @@
       vars:
         rm_docker_setup_registry_ip: "{{ rm_kata_containers_registry_ip }}"
         rm_docker_setup_username: "{{ rm_kata_containers_username }}"
+        rm_docker_setup_upstream_engine_packages:
+          - docker-ce=5:26.1.3-1~ubuntu.22.04~jammy
+          - docker-ce-cli=5:26.1.3-1~ubuntu.22.04~jammy
+          - containerd.io=1.7.27-1
 
     - name: Pull only the verified immutable Jaeger image
       ansible.builtin.command:

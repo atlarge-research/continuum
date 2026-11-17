@@ -9,6 +9,7 @@ from input.configuration.descriptor_discovery import (
 )
 from input.configuration.image_requirements import ImageDeclaration
 from modules.software.kube_kata.artifact import resolve_option
+from modules.software.kube_kata import metrics
 from modules.software.kubecontrol import descriptor as kubecontrol
 from modules.software.kubernetes import descriptor as kubernetes
 from modules.software.kubernetes.runtime_assets import KUBE_IMAGE_SLOTS
@@ -26,11 +27,15 @@ def _resolve_options(options, path, key):
     if arm not in ("runc", "kata-qemu") or options.get("runtime_filesystem") != "overlayfs":
         validation_utils.fail(path, key,
                               "first Kata runtime supports runc/kata-qemu overlayfs only")
-    extra = {"runtime", "runtime_filesystem", "kata_artifact"}
+    extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics"}
     base = {name: value for name, value in options.items() if name not in extra}
     roles = KUBE_ROLES | ({"jaeger"} if arm == "kata-qemu" else set())
+    metrics_option = metrics.resolve_option(options['resource_metrics']) \
+        if 'resource_metrics' in options else None
+    if metrics_option is not None:
+        roles |= {"metrics-server"}
     pins = resolve_image_pins(options.get("image_pins"), path, f"{key}.image_pins", roles)
-    base["image_pins"] = {name: pin for name, pin in pins.items() if name != "jaeger"}
+    base["image_pins"] = {name: pin for name, pin in pins.items() if name in KUBE_ROLES}
     resolved = kubecontrol.DESCRIPTOR.resolve_options(base, path, key)
     resolved.update(runtime=arm, runtime_filesystem="overlayfs")
     if arm == "kata-qemu":
@@ -40,6 +45,12 @@ def _resolve_options(options, path, key):
         resolved["kata_artifact"] = resolve_option(options.get("kata_artifact"))
     elif "kata_artifact" in options:
         validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
+    if metrics_option is not None:
+        if pins['metrics-server'] != {'source_ref': metrics.SOURCE,
+                                      'config_digest': metrics.CONFIG}:
+            validation_utils.fail(path, f'{key}.image_pins.metrics-server',
+                                  'requires pinned Metrics Server v0.7.2')
+        resolved.update(resource_metrics=metrics_option, image_pins=pins)
     return resolved
 
 
@@ -53,6 +64,9 @@ def _plan_actions(selection, resources):
     actions = kubernetes.DESCRIPTOR.plan_actions(selection, resources)
     if selection.config["runtime"] == "kata-qemu":
         actions += (PlaybookAction(KATA_PLAYBOOK, selection.assigned_vm_ids),)
+    if 'resource_metrics' in selection.config:
+        controllers = tuple(vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
+        actions += (PlaybookAction(metrics.PLAYBOOK, controllers),)
     return actions
 
 
@@ -62,6 +76,10 @@ def _plan_images(selection, owner, resources, actions):
         workers = tuple(vm.vm_id for vm in resources if vm.tags.get("role") == "worker")
         images += (ImageDeclaration(owner, "jaeger", JAEGER_SOURCE, "jaeger:1.47", workers,
                                     "linux/amd64", JAEGER_CONFIG),)
+    if 'resource_metrics' in selection.config:
+        nodes = tuple(vm.vm_id for vm in resources)
+        images += (ImageDeclaration(owner, 'metrics-server', metrics.SOURCE,
+                                    'metrics-server:v0.7.2', nodes, 'linux/amd64', metrics.CONFIG),)
     return images
 
 

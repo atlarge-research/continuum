@@ -28,12 +28,12 @@ from tests.unit import test_kubecontrol_inputs, test_scoped_software
 ROOT = Path(__file__).resolve().parents[2]
 
 
-class KubeKataRuntimeTests(unittest.TestCase):
+class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
     def modules(self):
         from modules.software.kube_kata import descriptor, runtime
         return descriptor, runtime
 
-    def options(self, runtime="kata-qemu"):
+    def options(self, runtime="kata-qemu", metrics=False):
         options = {**test_kubecontrol_inputs.KubecontrolInputTests().options(), "runtime": runtime,
                    "runtime_filesystem": "overlayfs"}
         if runtime == "kata-qemu":
@@ -44,6 +44,13 @@ class KubeKataRuntimeTests(unittest.TestCase):
                               "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
                 "config_digest": "sha256:"
                                  "fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"}
+        if metrics:
+            options["resource_metrics"] = {"kubelet_insecure_tls": True}
+            options["image_pins"]["metrics-server"] = {
+                "source_ref": "registry.k8s.io/metrics-server/metrics-server@sha256:"
+                              "78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a",
+                "config_digest": "sha256:"
+                                 "48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c"}
         return options
 
     def selection(self, runtime="kata-qemu"):
@@ -83,14 +90,14 @@ class KubeKataRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
 
-    def resolved(self, arm="kata-qemu"):
+    def resolved(self, arm="kata-qemu", metrics=False):
         helper = test_kubecontrol_inputs.KubecontrolInputTests()
         self.addCleanup(helper.doCleanups)
         module, record, option = helper.fixture()
         record["source"]["version"] = "KUBE_GIT_VERSION='v1.27.0'\n"
         helper.save_manifest(module, record, option)
         directory = Path(option["archive"]).parent
-        options = {**self.options(arm), "node_artifact": option}
+        options = {**self.options(arm, metrics), "node_artifact": option}
         documents = {
             "environment": {"kind": "ContinuumEnvironment", "schema_version": 1,
                             "provider": {"name": "qemu", "config": {
@@ -110,6 +117,31 @@ class KubeKataRuntimeTests(unittest.TestCase):
             (directory / (name + ".yaml")).write_text(yaml.safe_dump(document))
         experiment = resolve_experiment(directory / "experiment.yaml")
         return experiment, prepare_lock(experiment)
+
+    def test_optional_metrics_actual_frozen_dispatch_preserves_default_action_shapes(self):
+        descriptor, _runtime = self.modules()
+        for arm in ("runc", "kata-qemu"):
+            baseline, baseline_lock = self.resolved(arm)
+            experiment, lock = self.resolved(arm, metrics=True)
+            self.assertNotIn("resource_metrics", baseline.software[0].config)
+            admitted = load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
+            self.assertEqual(len(admitted), 1)
+            phase = next(item for item in lock.plan.phases if item.phase == "software")
+            original = next(item for item in baseline_lock.plan.phases
+                            if item.phase == "software")
+            self.assertEqual((len(phase.actions), len(phase.images)),
+                             (len(original.actions) + 1, len(original.images) + 1))
+            self.assertEqual(phase.actions[-1].action.vm_ids, (1,))
+            image, = (image for image in phase.images if image.role == "metrics-server")
+            self.assertEqual(image.target_vm_ids, (1, 2))
+            bad = self.options(arm, metrics=True)
+            for change in ({"kubelet_insecure_tls": 1}, {"unknown": True}, {}):
+                with self.subTest(arm=arm, option=change), self.assertRaises(ValueError):
+                    descriptor.DESCRIPTOR.resolve_options(
+                        {**bad, "resource_metrics": change}, "fixture", "config")
+            with self.assertRaises(ValueError):
+                descriptor.DESCRIPTOR.resolve_options(
+                    {**bad, "resource_metrics": None}, "fixture", "config")
 
     def test_actual_frozen_dispatch_and_artifact_base_preserve_true_owner(self):
         _descriptor, runtime = self.modules()
@@ -289,12 +321,13 @@ class KubeKataRuntimeTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("docker inspect rc=1; stderr=Cannot connect", result.stdout)
 
-    def prepared_context(self, arm="kata-qemu"):
+    def prepared_context(self, arm="kata-qemu", metrics=False):
         descriptor, runtime = self.modules()
         fixture = test_scoped_software.ScopedSoftwareTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        options = descriptor.DESCRIPTOR.resolve_options(self.options(arm), "fixture", "config")
+        options = descriptor.DESCRIPTOR.resolve_options(self.options(arm, metrics),
+                                                         "fixture", "config")
         selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
                             config=options)
         resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
@@ -326,6 +359,9 @@ class KubeKataRuntimeTests(unittest.TestCase):
         descriptor, _runtime = self.modules()
         self.assertEqual(_context.selection.id, context.selection.id)
         self.assertIn(guest, [binding for _resource, binding in context.targets])
+        if arguments[0] == '/usr/bin/dpkg-query':
+            return ['containerd.io=1.7.27-1', 'docker-ce=5:26.1.3-1~ubuntu.22.04~jammy',
+                    'docker-ce-cli=5:26.1.3-1~ubuntu.22.04~jammy']
         if arguments[0] == "/usr/bin/kubectl":
             self.assertIsNotNone(options["stderr_policy"])
             return [json.dumps({"items": [{"metadata": {"name": name}, "handler": name}
@@ -472,8 +508,16 @@ class KubeKataRuntimeTests(unittest.TestCase):
                     prepared.after_action(2)
 
     def test_actual_execute_software_admits_all_inventories_before_running_owned_plays(self):
-        fixture, runtime, context = self.prepared_context()
-        resolved, _lock = self.resolved()
+        self.execute_owned_case()
+
+    def test_optional_metrics_real_execute_preserves_controller_only_inventory(self):
+        for arm in ('runc', 'kata-qemu'):
+            with self.subTest(arm=arm):
+                self.execute_owned_case(arm, metrics=True)
+
+    def execute_owned_case(self, arm='kata-qemu', metrics=False):
+        fixture, runtime, context = self.prepared_context(arm, metrics)
+        resolved, _lock = self.resolved(arm, metrics)
         selection, = resolved.software
         owner = "software.module:" + selection.id
         staged = tuple(replace(image, bindings=((owner, declaration.role),))
@@ -484,8 +528,10 @@ class KubeKataRuntimeTests(unittest.TestCase):
         fixture.plan = test_scoped_software.build_plan(fixture.experiment)
         fixture.staged = staged
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
+        calls = []
 
         def query(*args, **kwargs):
+            calls.append(args[2])
             return self.native_query(fixture, context, *args, **kwargs)
 
         with mock.patch.object(runtime.artifact, "verify_archive",
@@ -494,8 +540,23 @@ class KubeKataRuntimeTests(unittest.TestCase):
                 mock.patch.object(runtime, "retained_query", side_effect=query), \
                 mock.patch("modules.software.phase_execution.retained_query", side_effect=query), \
                 mock.patch.object(runtime.kubecontrol.kubernetes, "retained_query",
-                                  side_effect=query):
+                                  side_effect=query), \
+                mock.patch.object(runtime.metrics, 'verify') as verify:
             fixture.execute()
+        if metrics:
+            verify.assert_called_once()
+            installed, = (row for row in fixture.inventories
+                          if row[0] == runtime.metrics.PLAYBOOK)
+            self.assertEqual(installed[2], ('vm_1',))
+            self.assertEqual(set(installed[1]['all']['children']), {'cloudcontroller'})
+            self.assertIn('--kubelet-insecure-tls',
+                          installed[1]['all']['vars']['rm_kata_metrics_manifest'])
+        else:
+            verify.assert_not_called()
+        if arm == 'runc':
+            self.assertFalse(any(args[0] == '/usr/bin/dpkg-query' for args in calls))
+            self.assertFalse(any(row[0].endswith('/kata.yml') for row in fixture.inventories))
+            return
         kata, = (row for row in fixture.inventories
                  if row[0] == "modules/software/kube_kata/kata.yml")
         self.assertEqual(kata[2], ("vm_1", "vm_2"))
@@ -506,6 +567,16 @@ class KubeKataRuntimeTests(unittest.TestCase):
             "ansible_python_interpreter"})
         self.assertEqual(worker["vars"]["rm_kata_containers_guest_uuid"],
                          context.targets[1][1].uuid)
+
+    def test_changed_metrics_manifest_fails_before_kubernetes_preparation_queries(self):
+        _fixture, runtime, context = self.prepared_context(metrics=True)
+        with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata')), \
+                mock.patch.object(runtime.metrics, 'render_manifest',
+                                  side_effect=ValueError('manifest checksum')), \
+                mock.patch.object(runtime.kubecontrol, 'prepare') as backend:
+            with self.assertRaisesRegex(ValueError, 'manifest checksum'):
+                runtime.prepare(context)
+            backend.assert_not_called()
 
 
 if __name__ == "__main__":

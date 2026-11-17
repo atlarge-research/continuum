@@ -10,7 +10,7 @@ import tomllib
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.image_requirements import verified_image_ref
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
-from modules.software.kube_kata import artifact, descriptor
+from modules.software.kube_kata import artifact, descriptor, metrics
 from modules.software.kubecontrol import runtime as kubecontrol
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, prepare_kubernetes_assets,
@@ -57,7 +57,8 @@ def base_recipe(selection, registry_authority):
 def _kubernetes_context(context):
     # The same owner, selection, targets and staged transport survive this finite projection.
     return replace(context, actions=context.actions[:2],
-                   images=tuple(image for image in context.images if image.role != "jaeger"))
+                   images=tuple(image for image in context.images
+                                if image.role not in ("jaeger", "metrics-server")))
 
 
 def _jaeger_reference(context, assets):
@@ -86,9 +87,22 @@ def _jaeger_reference(context, assets):
                               assets.authority, owner, "jaeger")
 
 
-def _query(context, guest, arguments):
+def _query(context, guest, arguments, *, timeout=30):
     policy = kubecontrol.accept_kubectl_trace_stderr if arguments[0] == "/usr/bin/kubectl" else None
-    return retained_query(context, guest, arguments, stderr_policy=policy)
+    return retained_query(context, guest, arguments, timeout=timeout, stderr_policy=policy)
+
+
+def _docker_package_readback(context):
+    """Retain exact worker package provenance before the delegated CRI configuration check."""
+    expected = sorted(('docker-ce=5:26.1.3-1~ubuntu.22.04~jammy',
+                       'docker-ce-cli=5:26.1.3-1~ubuntu.22.04~jammy', 'containerd.io=1.7.27-1'))
+    for resource, guest in context.targets:
+        if resource.tags.get('role') == 'worker':
+            observed = _query(context, guest, ['/usr/bin/dpkg-query', '--show',
+                '--showformat=${Package}=${Version}\\n', 'containerd.io', 'docker-ce',
+                'docker-ce-cli'])
+            _require(sorted(observed) == expected,
+                     'Installed canonical Docker/containerd package versions differ')
 
 
 def _postcheck(context, inventory, reference, assets):
@@ -165,6 +179,8 @@ def prepare(context):
     archive = None
     if context.selection.config["runtime"] == "kata-qemu":
         archive = artifact.verify_archive(context.selection.config["kata_artifact"])
+    resource_metrics = metrics.bind(context) if 'resource_metrics' in context.selection.config \
+        else None
     kubernetes_context = _kubernetes_context(context)
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, kubernetes_context.images, context.staged_images,
@@ -172,9 +188,43 @@ def prepare(context):
     )
     reference = _jaeger_reference(context, assets) if archive is not None else None
     prepared = kubecontrol.prepare(kubernetes_context)
-    if archive is None:
+    if archive is None and resource_metrics is None:
         return prepared
+    inventories = list(prepared.inventories)
     inventory = copy.deepcopy(prepared.inventories[-1])
+    if archive is not None:
+        _kata_inventory(context, archive, reference, assets, inventory)
+        inventories.append(inventory)
+    metrics_index = len(inventories)
+    if resource_metrics is not None:
+        controller_group = copy.deepcopy(inventory['all']['children']['cloudcontroller'])
+        inventories.append({'all': {'children': {'cloudcontroller': controller_group},
+                                    'vars': {'rm_kata_metrics_manifest': resource_metrics[1]}}})
+
+    def after_action(index):
+        if index in (0, 1):
+            prepared.after_action(index)
+        elif resource_metrics is not None and index == metrics_index:
+            context.forwards.assert_live()
+            controller, = (guest for resource, guest in context.targets
+                           if resource.tags.get('role') == 'controller')
+            metrics.verify(lambda guest, arguments, timeout: _query(
+                context, guest, arguments, timeout=timeout), controller,
+                tuple(guest for _resource, guest in context.targets), resource_metrics[0],
+                context.selection.config['resource_metrics'])
+        elif archive is not None and index == 2:
+            context.forwards.assert_live()
+            _docker_package_readback(context)
+            prepared.after_action(1)  # Readiness/images are rechecked after containerd restart.
+            _postcheck(context, inventory, reference, assets)
+        else:
+            raise ValueError("Kata action index is outside the owned sequence")
+
+    return PreparedSoftware(tuple(inventories), after_action)
+
+
+def _kata_inventory(context, archive, reference, assets, inventory):
+    """Add worker-local Kata values without widening the admitted SSH host fields."""
     inventory["all"]["vars"].update({
         "rm_kata_containers_canonical": True,
         "rm_kata_containers_archive": str(archive),
@@ -198,18 +248,5 @@ def prepare(context):
                     "rm_kata_containers_jaeger_container_name": "continuum-kata-" + guest.uuid,
                 },
             }
-
-    def after_action(index):
-        if index in (0, 1):
-            prepared.after_action(index)
-        elif index == 2:
-            context.forwards.assert_live()
-            prepared.after_action(1)  # Readiness/images are checked again after containerd restart.
-            _postcheck(context, inventory, reference, assets)
-        else:
-            raise ValueError("Kata action index is outside the owned sequence")
-
-    return PreparedSoftware((*prepared.inventories, inventory), after_action)
-
 
 RUNTIME = SoftwareRuntime("kube_kata", preflight, base_recipe, prepare)

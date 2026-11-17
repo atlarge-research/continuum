@@ -35,6 +35,24 @@ image_pins:
 
 The runc arm omits `kata_artifact` and the Jaeger image role and starts neither Kata nor Jaeger. The QEMU arm installs the pinned release during the software phase through an explicit canonical role branch, verifies the guest copy before extraction, preserves the admitted containerd registry/pause settings and records installed version, shim/configuration, KVM, RuntimeClass handlers, node readiness and owned Jaeger image/query checks after restart. The default legacy role branch is retained. Canonical installation makes no retained-use or hypervisor-workload claim: `kata-fc` and `devmapper` are refused until their implementation is complete. Current-pod one-pod VMM/sandbox/snapshotter evidence, guest-owned devmapper retry/reboot restoration, QEMU/devmapper and Firecracker/devmapper pilots, exact 100-pod R04 trace/teardown evidence and the full matched thesis matrix below remain mandatory follow-ons. Native qualification of this source follows the reviewed source gate and fresh admission; this input recipe does not supply that evidence.
 
+### Optional resource metrics for R04
+
+Resource metrics are an explicit software option for either maintained runc or Kata-QEMU/overlayfs. Omitting the option preserves the current two/three actions and nine/ten images. Selecting it adds one controller-only action and one image slot; it does not start a benchmark or qualify the one-pod or 100-pod workflows.
+
+```yaml
+resource_metrics:
+  kubelet_insecure_tls: true
+image_pins:
+  # Keep the complete existing Kubernetes/Jaeger roles for the selected arm.
+  metrics-server:
+    source_ref: registry.k8s.io/metrics-server/metrics-server@sha256:78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a
+    config_digest: sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c
+```
+
+The module includes the exact 4,307-byte [official v0.7.2 manifest](https://github.com/kubernetes-sigs/metrics-server/releases/download/v0.7.2/components.yaml), SHA-256 `f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441`, and its [Apache-2.0 license](../modules/software/kube_kata/metrics-server-v0.7.2.LICENSE). Upstream version source is `096960107da4a1b2e2ec83b2ac3424248cfc0ad5`; acquisition metadata and public image notices remain in existing SCOPE `kata-3.1.3-jaeger1.47-inputs-20261117/`. These are current maintained inputs, without historical image equivalence. The renderer substitutes only the verified loopback image reference and, when explicitly true, appends `--kubelet-insecure-tls`. It preserves upstream 100m/200Mi requests, probes, security settings, RBAC, ports and 15-second resolution.
+
+The example explicitly retains the legacy private test cohort's insecure kubelet-serving TLS choice; use `false` only with a kubelet certificate chain already trusted by Metrics Server. This is separate from the supplied APIService's `insecureSkipTLSVerify: true`, which applies to aggregation-server TLS and remains unchanged. Installation requires actual rollout, current Deployment/Pod/CRI/image binding, available `v1beta1.metrics.k8s.io`, metrics for all assigned nodes and control-plane components, and successful native `kubectl top nodes` and `kubectl top pods -n kube-system`. Readiness has one 600-second budget with individually bounded queries. These sampled values support the existing resource CSV workflow; they are not calibrated resource measurements. Native compatibility and the benchmark's four CSV families still require fresh qualification.
+
 ## Module Mapping
 
 | Legacy Concern | Rework Surface |
