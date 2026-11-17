@@ -14,10 +14,10 @@ Start the environment profile from [local-qemu-cpupin.yaml](../../configs/profil
 
 Start the private software profile from the [kubecontrol operator template](../../configs/profiles/software/kubecontrol.yaml), retaining its exact cloud assignment, `kube_version: v1.27.0`, `kube_deployment: call` and `cache_worker: true`. Complete `node_artifact` with exactly `archive`, `sha256`, `manifest` and `manifest_sha256`: the two paths are canonical absolute operator-owned file locators, and the hashes bind the prepared archive and its existing manifest. Supply `image_pins` for exactly `kube-apiserver`, `kube-controller-manager`, `kube-scheduler`, `kube-proxy`, `etcd`, `coredns` and `pause`. Each entry has `source_ref` and `config_digest`. The four instrumented roles require explicit `oci-archive:/absolute/archive@sha256:<leaf-digest>` references to admitted exports; retain the stock repositories for the other three roles and the module's fixed Flannel inputs. Use the existing [portable artifact preparation](#portable-artifact-preparation) and separately admitted builder/export workflow; read the actual runnable leaf/config pins from its verified output. No generator, guessed digest, source-directory search or personal-path fallback is provided.
 
-After the coordinator's source, host, artifact and allocation admission, run from the exact admitted checkout with the existing private admission receipt:
+After source, host, artifact and allocation checks, run from the exact checkout with the three composed documents and a separate private output directory:
 
 ```bash
-CONTINUUM_PILOT_ADMISSION=/absolute/operator/admission.json python3 continuum.py configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml
+python3 continuum.py configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml --output-dir /absolute/private/columbo-results
 ```
 
 The [collector](../../modules/benchmarks/empty/runtime.py) preserves current Job/Pod/Node/boot/CRI and process identities, complete bounded raw CRI/journal receipts, exact payload projections, and full command streams before UID-preconditioned workload cleanup. In the invocation directory reported by the CLI, the portable `result.json` binds these receipts together with `benchmark/manifest.json`, `benchmark/proof.json`, `benchmark/annotated.json` and `benchmark/timings.csv`. The six historical column labels also appear in `CLOUD OUTPUT`. Available partial evidence is retained on failure. Inspect workload cleanup and requested deployment teardown separately.

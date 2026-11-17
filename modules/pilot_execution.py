@@ -11,6 +11,7 @@ from ipaddress import IPv4Address
 import json
 import logging
 import os
+import pwd
 from pathlib import Path
 import re
 import stat
@@ -59,6 +60,8 @@ from modules.runtime_dispatch import (
 )
 
 _ADMISSION_LIMIT = 64 * 1024
+_REGISTRY_PORT = 5000
+_MAX_DECLARED_BLOB_BYTES = 8 * 1024**3
 _PHASES = ("infrastructure", "software", "benchmark")
 _BASE_PLAYBOOKS = {
     "kubernetes": "playbooks/resource_manager/k8s_base_install.yml",
@@ -82,11 +85,14 @@ class PilotAdmission:
     libvirt_uid: int
     registry_port: int
     max_declared_blob_bytes: int
-    regctl: Path
+    regctl: Path | None
     flannel_manifest: Path | None
     guest_python_bundle: Path
     guest_python_manifest: Path
     physical_hosts: tuple[qemu_runtime.OwnerAdmission, ...] = ()
+    local_host: qemu_runtime.OwnerAdmission | None = None
+    python_launcher: Path | None = None
+    python_sha256: str | None = None
 
 
 class PilotCleanupFailure(RuntimeError):
@@ -186,6 +192,13 @@ def _validate_host(admission: PilotAdmission) -> None:
         raise ValueError("pilot admission belongs to a different machine or numeric UID")
     if sys.version_info[:2] != (3, 12) or Path(sys.executable).resolve() != admission.python:
         raise ValueError("pilot admission requires the exact admitted Python 3.12 launcher")
+    if admission.python_launcher is not None:
+        if Path(sys.executable).absolute() != admission.python_launcher:
+            raise ValueError('Continuum venv invocation path changed')
+        with admission.python.open('rb') as stream:
+            digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if digest != admission.python_sha256:
+            raise ValueError('Continuum launcher executable bytes changed')
 
 
 def _trusted_ancestors(path: Path) -> None:
@@ -222,7 +235,148 @@ def _physical_hosts(payload):
 
 
 def _owner_options(admission):
-    return {'owner_admissions': admission.physical_hosts} if admission.physical_hosts else {}
+    options = {'owner_admissions': admission.physical_hosts} if admission.physical_hosts else {}
+    if admission.local_host is not None:
+        options['local_admission'] = admission.local_host
+    return options
+
+
+def output_root(experiment, output_dir=None):
+    """Validate an existing private output or its trusted parent without creating it."""
+    base = Path(experiment.provider.config['base_path'])
+    path = Path(output_dir) if output_dir is not None else base.with_name(base.name+'-results')
+    return _validate_output(base, path)
+
+
+def _validate_output(base, path):
+    """Check the ordinary output destination before and after invocation preparation."""
+    path = path.expanduser().absolute()
+    if (path == base or path in base.parents or base in path.parents
+        or path.parent.resolve(strict=True) != path.parent or path.is_symlink()):
+        raise ValueError('Continuum requires separate canonical workspace and private output')
+    _trusted_ancestors(path.parent)
+    if path.exists():
+        info = path.stat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o700):
+            raise ValueError('Continuum output must be an owner-private directory')
+    return path
+
+
+def consumed_tools(experiment, prepared=None):
+    """Verify exactly the locally supplied inputs consumed by selected phases."""
+    prepared = prepared or prepare_lock(experiment)
+    tools = experiment.provider.config.get('tools', {})
+    names = {'guest_python_bundle', 'guest_python_manifest'}
+    declarations = prepared.plan.image_declarations
+    if declarations:
+        names.add('regctl')
+    if any(module.descriptor.name in {'kubernetes', 'kubeedge', 'kubecontrol', 'kube_kata'}
+           for module in experiment.software):
+        names.add('flannel_manifest')
+    paths = {}
+    for name in sorted(names):
+        if name not in tools:
+            raise ValueError(f'provider.config.tools.{name} is required by selected phases')
+        paths[name] = _canonical_path(tools[name], name)
+        if not paths[name].is_file():
+            raise ValueError(f'provider.config.tools.{name} must name a regular file')
+    python_bootstrap.prepare_bundle(paths['guest_python_bundle'], paths['guest_python_manifest'])
+    if 'regctl' in paths:
+        with RegctlTransport(paths['regctl']):
+            pass
+    if 'flannel_manifest' in paths:
+        _read_flannel(paths['flannel_manifest'])
+    return paths
+
+
+def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None):
+    """Prepare ordinary three-document inputs and observed host facts without provisioning."""
+    prepared = prepared or prepare_lock(experiment)
+    if prepared.experiment is not experiment:
+        raise ValueError('Invocation preparation requires the same resolved experiment')
+    options = experiment.provider.config
+    base = validate_workspace(experiment, fresh=experiment.run.required_prior_phase is None)
+    account = pwd.getpwuid(os.geteuid())
+    evidence = output_root(experiment, output_dir)
+    paths = consumed_tools(experiment, prepared)
+    recipes = _base_recipes(experiment, prepared, None, repo_root=repo_root)
+    rows = qemu_runtime.observe_owners(experiment)
+    expected = ('local', *options['external_physical_machines'])
+    if tuple(row.owner_id for row in rows) != expected:
+        raise ValueError('Observed physical owners differ from configured transports')
+    local, *remote = rows
+    executable = Path(sys.executable).resolve(strict=True)
+    with executable.open('rb') as stream:
+        executable_sha = hashlib.file_digest(stream, 'sha256').hexdigest()
+    admission = PilotAdmission(
+        local.uid, local.machine_id, executable, base, evidence,
+        options.get('bridge', 'virbr0'), options.get('gateway', options['ip']['prefix']+'.'+
+                                                    str(options['ip']['middle'])+'.1'),
+        (), local.libvirt_uid, _REGISTRY_PORT, _MAX_DECLARED_BLOB_BYTES,
+        paths.get('regctl'), paths.get('flannel_manifest'), paths['guest_python_bundle'],
+        paths['guest_python_manifest'], tuple(remote), local,
+        Path(sys.executable).absolute(), executable_sha,
+    )
+    _validate_host(admission)
+    capacities = _admitted_capacities(experiment, admission)
+    if experiment.run.required_prior_phase is not None:
+        # Retained admission uses this same deterministic allocation helper. Fresh
+        # recipe planning deliberately rejects resume requests and cannot be reused.
+        launch = qemu_runtime._plan_guests(  # pylint: disable=protected-access
+            experiment, capacities, repo_root, account.pw_name)
+    else:
+        launch = qemu_runtime.plan(experiment, capacities, repo_root=repo_root,
+                                   username=account.pw_name, base_recipes=recipes,
+                                   owner_admissions=tuple(remote))
+    addresses = (launch.workload_addresses if experiment.run.required_prior_phase is not None
+                 else launch.addresses)
+    return replace(admission, reserved_ips=tuple(sorted(addresses)))
+
+
+def validate_workspace(experiment, *, fresh=False):
+    """Check the configured local workspace before any selected runner child starts."""
+    base = _canonical_path(experiment.provider.config['base_path'], 'base_path')
+    if (not base.is_dir() or base == Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+        or base.stat().st_uid != os.geteuid() or base.stat().st_mode & 0o022):
+        raise ValueError('Continuum requires a dedicated owned workspace')
+    _trusted_ancestors(base)
+    if fresh and any(base.iterdir()):
+        raise ValueError('Continuum fresh workspace must be empty')
+    return base
+
+
+def _invocation(admission, *, retained=False):
+    """Recheck prepared invocation inputs immediately before a phase route starts."""
+    if not isinstance(admission, PilotAdmission):
+        raise ValueError('Canonical execution requires prepared invocation inputs')
+    _validate_host(admission)
+    base = admission.base_path
+    if not retained and any(base.iterdir()):
+        raise ValueError('Continuum fresh workspace must be empty')
+    if not admission.evidence_root.exists():
+        admission.evidence_root.mkdir(mode=0o700)
+    # Reuse the same output trust policy before writing invocation evidence.
+    _validate_output(base, admission.evidence_root)
+    return admission
+
+
+def _record_invocation(directory, admission):
+    """Retain observed preparation facts alongside the existing lock and phase evidence."""
+    owners = tuple(row for row in (admission.local_host, *admission.physical_hosts)
+                   if row is not None)
+    document = {
+        'kind': 'ContinuumInvocation', 'schema_version': 1,
+        'workspace': str(admission.base_path), 'output_root': str(admission.evidence_root),
+        'python': {'invoked': str(admission.python_launcher or admission.python),
+                   'executable': str(admission.python), 'sha256': admission.python_sha256},
+        'owners': [{**asdict(row), 'real_root': str(row.real_root)} for row in owners],
+        'reserved_ips': list(admission.reserved_ips), 'bridge': admission.bridge,
+        'gateway': admission.gateway, 'registry_port': admission.registry_port,
+        'max_declared_blob_bytes': admission.max_declared_blob_bytes,
+    }
+    write_private_receipt(directory/'invocation.json', canonical_json(document)+b'\n',
+                          'invocation preparation')
 
 
 def _admitted_capacities(experiment, admission):
@@ -380,7 +534,7 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
     if prepared.experiment is not experiment:
         raise ValueError("base recipes require the exact prepared experiment")
     runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=repo_root)
-    authority = f"127.0.0.1:{admission.registry_port}"
+    authority = f"127.0.0.1:{admission.registry_port if admission else _REGISTRY_PORT}"
     selections = {module.id: module for module in experiment.software}
     recipes = {
         owner.id: runtime.base_recipe(selections[owner.id], authority)
@@ -619,8 +773,11 @@ def _snapshot_guest_trust(deployment, directory):
 
 
 def _trust_artifacts(directory, *, required=False):
-    return (('infrastructure.guest_known_hosts', 'guest_known_hosts'),) if (
+    trust = (('infrastructure.guest_known_hosts', 'guest_known_hosts'),) if (
         required or (directory / 'guest_known_hosts').exists()) else ()
+    invocation = (('infrastructure.invocation', 'invocation.json'),) if (
+        directory/'invocation.json').exists() else ()
+    return (*trust, *invocation)
 
 
 def _run_phases(
@@ -702,7 +859,8 @@ def _save_phase_state(state_args, state, directory, progress, *, snapshot):
 
 
 def run_pilot(
-    source, admission_path, *, repo_root, attest_sshd, run_benchmark=None, finalize_result=None,
+    source, admission_path=None, *, repo_root, attest_sshd, output_dir=None,
+    run_benchmark=None, finalize_result=None,
     benchmark_success_type=None, run_id=None, expected_lock_sha256=None,
     expected_state_sha256=None,
 ):
@@ -714,6 +872,14 @@ def run_pilot(
         raise ValueError("pilot benchmark callbacks must be all supplied or all omitted")
     experiment = resolve_experiment(source)
     prepared = prepare_lock(experiment)
+    if experiment.run.targets not in (('infrastructure',), ('software',), ('benchmark',),
+                                       ('infrastructure', 'software'), _PHASES):
+        raise ValueError('pilot does not support the requested retained benchmark phase route')
+    from modules.runtime_dispatch import load_benchmark_runtime
+
+    runtime = (load_benchmark_runtime(prepared, repo_root=repo_root)
+               if experiment.benchmark is not None and 'benchmark' in experiment.run.targets
+               else None)
     if expected_state_sha256 is not None:
         if (run_id is None or experiment.run.required_prior_phase is None
             or not isinstance(expected_state_sha256, str)
@@ -730,18 +896,23 @@ def run_pilot(
         if actual != expected_lock_sha256:
             raise ValueError('runner expected lock differs from the actual prepared lock')
         run_id = UUID(hex=run_id)
-        admission = load_admission(admission_path,
-                                   retained=experiment.run.required_prior_phase is not None)
+        admission = admission_path or prepare_invocation(
+            experiment, output_dir=output_dir, repo_root=repo_root, prepared=prepared)
         if os.path.lexists(admission.evidence_root/run_id.hex):
             raise ValueError('runner invocation evidence already exists')
         handoff['run_id'] = run_id
+        admission_path = admission
     if expected_state_sha256 is not None:
         handoff['expected_state_sha256'] = expected_state_sha256
+    if admission_path is None:
+        admission_path = prepare_invocation(experiment, output_dir=output_dir,
+                                             repo_root=repo_root, prepared=prepared)
     if experiment.run.targets == ("benchmark",):
         return _run_retained_benchmark(
             experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
             run_benchmark=run_benchmark, finalize_result=finalize_result,
             benchmark_success_type=benchmark_success_type,
+            benchmark_runtime=runtime,
             **handoff,
         )
     if (experiment.run.targets == ("software",)
@@ -757,16 +928,13 @@ def run_pilot(
         )
     if experiment.run.targets != _PHASES:
         raise ValueError("pilot does not support the requested retained benchmark phase route")
-    from modules.runtime_dispatch import load_benchmark_runtime
-
-    runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
     if run_benchmark is None:
         from modules.benchmarks.execution import BenchmarkExecution
 
         run_benchmark = runtime.run_benchmark
         finalize_result = runtime.finalize_result
         benchmark_success_type = BenchmarkExecution
-    admission = load_admission(admission_path)
+    admission = _invocation(admission_path)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -805,6 +973,7 @@ def run_pilot(
                 raise
             directory = candidate
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _record_invocation(directory, admission)
             _validate_host(admission)
             # RUN checks live host allocation again under its account guard before mutation.
             deployment = _enter_owned(
@@ -960,7 +1129,7 @@ def read_fresh_phase_result(directory, prepared, *, run_id):
 def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
                                 run_id=None):
     """Execute admitted fresh infrastructure and optional software without a benchmark."""
-    admission = load_admission(admission_path)
+    admission = _invocation(admission_path)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -999,6 +1168,7 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
                 raise
             directory = candidate
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _record_invocation(directory, admission)
             _validate_host(admission)
             with _producer_deployment(qemu_runtime.deploy(
                 launch, bridge=admission.bridge, gateway=admission.gateway,
@@ -1206,7 +1376,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                              run_id=None, expected_state_sha256=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
-    admission = load_admission(admission_path, retained=software)
+    admission = _invocation(admission_path, retained=software)
     producer, declarations = _retained_plan(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1238,6 +1408,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
             directory.mkdir(mode=0o700)
             validate_registry_invocation(directory, run_id.hex, admission.registry_port)
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _record_invocation(directory, admission)
             _validate_host(admission)
             if producer:
                 with _producer_deployment(
@@ -1561,20 +1732,20 @@ def _retained_artifacts(directory, *, network_required=False):
 
 def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
                             run_benchmark=None, finalize_result=None, benchmark_success_type=None,
-                            run_id=None, expected_state_sha256=None):
+                            run_id=None, expected_state_sha256=None, benchmark_runtime=None):
     """Execute one software-to-benchmark continuation with independent guarded cleanup."""
     from modules.runtime_dispatch import load_benchmark_runtime  # pylint: disable=import-outside-toplevel
     from modules.benchmarks.execution import BenchmarkExecution  # pylint: disable=import-outside-toplevel
 
     network_required = bool(_fresh_network_artifacts(experiment))
-    runtime = load_benchmark_runtime(prepared, repo_root=repo_root)
+    runtime = benchmark_runtime or load_benchmark_runtime(prepared, repo_root=repo_root)
     runtimes = retained_runtimes(experiment, prepared.plan, repo_root=repo_root)
     if run_benchmark is None:
         run_benchmark, finalize_result = runtime.run_benchmark, runtime.finalize_result
         benchmark_success_type = BenchmarkExecution
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
-    admission = load_admission(admission_path, retained=True)
+    admission = _invocation(admission_path, retained=True)
     qemu_runtime._validate_local_scope(experiment)
     if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase != "software"
         or Path(experiment.provider.config["base_path"]) != admission.base_path
@@ -1627,6 +1798,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
             directory.mkdir(mode=0o700)
             validate_registry_invocation(directory, run_id.hex, admission.registry_port)
             write_private_receipt(directory / "experiment_lock.json", prepared.serialized, "lock")
+            _record_invocation(directory, admission)
             _validate_host(admission)
             capacities = _admitted_capacities(experiment, admission)
             with qemu_runtime.admit_retained(

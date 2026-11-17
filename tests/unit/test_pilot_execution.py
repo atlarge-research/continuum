@@ -39,7 +39,7 @@ from modules.pilot_execution import (
     _base_recipes,
     _trusted_ancestors,
     load_admission,
-    run_pilot,
+    run_pilot as _run_pilot,
 )
 from modules import pilot_execution
 from modules.benchmarks.execution import BenchmarkExecution
@@ -62,18 +62,34 @@ class SuccessfulBenchmark:
     metric: str
 
 
+def run_pilot(source, admission_path, **kwargs):
+    # Historical receipt fixtures feed typed inputs to the ordinary coordinator.
+    if isinstance(admission_path, (str, Path)):
+        admission_path = pilot_execution.load_admission(admission_path, retained=True)
+    return _run_pilot(source, admission_path, **kwargs)
+
+
 class PilotExecutionTests(unittest.TestCase):
+    def test_ordinary_three_legs_derive_reservations_without_receipt_or_config_rewrite(self):
+        result = self.benchmark_continuation(producer='retained',
+                                             produce_entries=True, normal_inputs=True)
+        self.assertTrue(result.is_file())
+        self.assertEqual(self.normal_reservations[0], self.normal_reservations[1] |
+                         frozenset(self.normal_base_ips))
+        self.assertEqual(self.normal_reservations[1], self.normal_reservations[2])
+        self.assertEqual(len(self.normal_reservations), 3)
+
     def test_runner_handoff_binds_source_and_nonce_before_any_phase_dispatch(self):
         """Reject mismatched source or reused nonce before coordinator dispatch."""
         source = self.fresh_case(software=False, delete=True)
         prepared = prepare_lock(pilot_execution.resolve_experiment(source))
         expected = 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()
         nonce = 'a0000000000040008000000000000001'
-        with patch.object(pilot_execution, 'load_admission',
+        with patch.object(pilot_execution, 'prepare_invocation',
                           return_value=SimpleNamespace(evidence_root=self.evidence)) as admission, \
                 patch.object(pilot_execution, '_run_fresh_phase_experiment',
                              return_value='bound') as dispatch:
-            self.assertEqual(run_pilot(source, self.path,
+            self.assertEqual(run_pilot(source, None,
                 repo_root=Path(__file__).resolve().parents[2],
                 attest_sshd=lambda **_kwargs: None, run_id=nonce,
                 expected_lock_sha256=expected), 'bound')
@@ -81,21 +97,21 @@ class PilotExecutionTests(unittest.TestCase):
             admission.reset_mock()
             dispatch.reset_mock()
             with self.assertRaisesRegex(ValueError, 'lock'):
-                run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                run_pilot(source, None, repo_root=Path(__file__).resolve().parents[2],
                     attest_sshd=lambda **_kwargs: None, run_id=nonce,
                     expected_lock_sha256='sha256:'+'f'*64)
             admission.assert_not_called()
             dispatch.assert_not_called()
             (self.evidence/nonce).mkdir()
             with self.assertRaisesRegex(ValueError, 'already exists'):
-                run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                run_pilot(source, None, repo_root=Path(__file__).resolve().parents[2],
                     attest_sshd=lambda **_kwargs: None, run_id=nonce,
                     expected_lock_sha256=expected)
             dispatch.assert_not_called()
 
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
                                cli=False, produce_entries=False, network=False,
-                               expected_state_sha256=None):
+                               expected_state_sha256=None, normal_inputs=False):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
         import base64
         import pwd
@@ -120,6 +136,9 @@ class PilotExecutionTests(unittest.TestCase):
         profile = inputs / "software.yaml"
         profile.write_text(yaml.safe_dump(software))
         environment.update(kind="ContinuumEnvironment", schema_version=1)
+        if normal_inputs:
+            environment['provider']['config']['tools'] = {key: self.raw[key] for key in (
+                'regctl', 'guest_python_bundle', 'guest_python_manifest', 'flannel_manifest')}
         environment["provider"]["config"]["delete_on_exit"] = False
         prior_env = inputs / "prior-environment.yaml"
         prior_env.write_text(yaml.safe_dump(environment))
@@ -143,6 +162,8 @@ class PilotExecutionTests(unittest.TestCase):
         capacities = (HostCapacity("local", tuple(range(64))),)
         owner = pwd.getpwuid(os.geteuid()).pw_name
         launch = qemu_runtime._plan_guests(current, capacities, Path(__file__).resolve().parents[2], owner)
+        self.normal_base_ips = launch.owner.base_ips
+        self.normal_reservations = []
         domains = tuple(qemu_runtime.qemu._bound_domain(launch.config, launch.owner,
                         str(UUID(int=index)), guest.name)
                         for index, guest in enumerate(launch.guests, 1))
@@ -402,6 +423,22 @@ class PilotExecutionTests(unittest.TestCase):
             return output
         self.continuation = (events, root, original_state, directory)
         with ExitStack() as stack:
+            if normal_inputs:
+                from modules.infrastructure.qemu import host_transport
+                stack.enter_context(patch.object(host_transport, 'observe', return_value={
+                    'uid': os.geteuid(), 'machine_id': self.raw['machine_id'], 'login': owner,
+                    'root': str(self.base), 'real_root': str(self.base),
+                    'libvirt_uid': self.raw['libvirt_uid']}))
+                stack.enter_context(patch.object(pilot_execution, 'load_admission',
+                    side_effect=AssertionError('ordinary route must not load admission files')))
+                original_prepare = pilot_execution.prepare_invocation
+                def prepare(*args, **kwargs):
+                    result = original_prepare(*args, **kwargs)
+                    self.normal_reservations.append(frozenset(result.reserved_ips))
+                    return result
+                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation', prepare))
+            entry = pilot_execution.run_pilot if normal_inputs else run_pilot
+            entry_input = None if normal_inputs else self.path
             for target, effect in {
                 "modules.runtime_dispatch.load_benchmark_runtime": load,
                 "modules.pilot_execution.RegctlTransport": lambda _path: resource("regctl", object()),
@@ -461,7 +498,7 @@ class PilotExecutionTests(unittest.TestCase):
                 with patch.object(qemu_runtime, "prepare", return_value=producer_launch), \
                         patch.object(qemu_runtime, "deploy", side_effect=inert_deploy), \
                         patch.object(pilot_execution, "execute_software", Mock()):
-                    predecessor = run_pilot(producer_source, self.path,
+                    predecessor = entry(producer_source, entry_input, output_dir=self.evidence,
                         repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
                     self.assertEqual(predecessor.phase_completed,
                                      "infrastructure" if producer == "retained" else "software")
@@ -471,7 +508,7 @@ class PilotExecutionTests(unittest.TestCase):
                         prior_document["run"].update(targets=["software"], prepare_for_resume=False)
                         consumer_source = inputs / "actual-software.yaml"
                         consumer_source.write_text(yaml.safe_dump(prior_document))
-                        predecessor = run_pilot(consumer_source, self.path,
+                        predecessor = entry(consumer_source, entry_input, output_dir=self.evidence,
                             repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
                         self.assertEqual(predecessor.phase_completed, "software")
                 directory = predecessor.directory
@@ -489,10 +526,12 @@ class PilotExecutionTests(unittest.TestCase):
                     return BenchmarkRuntime(runtime.procedure_id, runtime.preflight, execute,
                                             runtime.finalize_result)
                 stack.enter_context(patch("modules.runtime_dispatch.load_benchmark_runtime", installed))
-                stack.enter_context(patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": str(self.path)}))
+                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
+                    side_effect=lambda *_args, **_kwargs: load_admission(self.path, retained=True)))
                 result = continuum.cli([str(source)])
             else:
-                result = run_pilot(source, self.path, repo_root=Path(__file__).resolve().parents[2],
+                result = entry(source, entry_input, output_dir=self.evidence,
+                    repo_root=Path(__file__).resolve().parents[2],
                     attest_sshd=attest, run_benchmark=execute, finalize_result=module.finalize_result,
                     benchmark_success_type=BenchmarkExecution,
                     **({'expected_state_sha256': expected_state_sha256,
@@ -712,6 +751,7 @@ class PilotExecutionTests(unittest.TestCase):
                                      .read_bytes())
         environment['provider']['config'].update(
             base_path=str(self.base), delete_on_exit=delete, netperf=network,
+            tools={key: self.raw[key] for key in ('guest_python_bundle', 'guest_python_manifest')},
         )
         environment_path = self.root / 'environment.yaml'
         environment_path.write_text(yaml.safe_dump(environment))
@@ -907,7 +947,8 @@ class PilotExecutionTests(unittest.TestCase):
         self.invoke(installed_runtime=True)
         self.assertEqual(self.record.retained_artifacts,
                          (('infrastructure.network_validation', 'network_validation.json'),
-                          ('infrastructure.guest_known_hosts', 'guest_known_hosts')))
+                          ('infrastructure.guest_known_hosts', 'guest_known_hosts'),
+                          ('infrastructure.invocation', 'invocation.json')))
         self.assertEqual((self.record.directory / 'network_validation.json').read_bytes(),
                          self.network_capture_data)
         self.assertEqual((self.record.directory / 'guest_known_hosts').read_bytes(),
@@ -936,7 +977,8 @@ class PilotExecutionTests(unittest.TestCase):
         self.invoke(installed_runtime=True)
         self.assertEqual(self.record.retained_artifacts,
                          (('infrastructure.network_validation', 'network_validation.json'),
-                          ('infrastructure.guest_known_hosts', 'guest_known_hosts')))
+                          ('infrastructure.guest_known_hosts', 'guest_known_hosts'),
+                          ('infrastructure.invocation', 'invocation.json')))
         self.assertFalse((self.record.directory / 'network_validation.json').exists())
 
     def test_fresh_network_capture_rejects_other_paths_and_failed_reports(self):
@@ -1219,7 +1261,7 @@ class PilotExecutionTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.base = self.root / "qemu"
         self.base.mkdir(mode=0o711)
-        self.evidence = self.root / "evidence"
+        self.evidence = self.base.with_name(self.base.name + '-results')
         self.evidence.mkdir(mode=0o700)
         fixture = test_owned_plan.OwnedPlanTests()
         fixture.setUp()
@@ -1407,7 +1449,7 @@ class PilotExecutionTests(unittest.TestCase):
                     continue
                 stack.enter_context(patch(prefix + name, effect))
             return pilot_execution.run_retained_leg(
-                "fixture.yaml", self.path, repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest,
+                "fixture.yaml", load_admission(self.path, retained=software), repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest,
             )
 
     def test_retained_producer_has_only_infrastructure_and_no_synthetic_benchmark(self):
@@ -1643,18 +1685,18 @@ class PilotExecutionTests(unittest.TestCase):
                     patch.object(pilot_execution, "prepare_lock", return_value=prepared) as prepare,
                     patch.object(pilot_execution, "_run_retained_experiment", create=True)
                     as retained,
-                    patch.object(pilot_execution, "load_admission") as admission,
+                    patch.object(pilot_execution, "prepare_invocation") as admission,
                     patch("modules.runtime_dispatch.load_benchmark_runtime") as load,
                 ):
-                    result = run_pilot(
-                        "case.yaml", "admission.json", repo_root=self.root,
+                    result = _run_pilot(
+                        "case.yaml", None, repo_root=self.root,
                         attest_sshd=Mock(),
                     )
                 self.assertIs(result, retained.return_value)
                 resolve.assert_called_once_with("case.yaml")
                 prepare.assert_called_once_with(experiment)
-                self.assertEqual(retained.call_args.args, (experiment, prepared, "admission.json"))
-                admission.assert_not_called()
+                self.assertEqual(retained.call_args.args, (experiment, prepared, admission.return_value))
+                admission.assert_called_once_with(experiment, output_dir=None, repo_root=self.root, prepared=prepared)
                 load.assert_not_called()
 
     def test_partial_callbacks_fail_before_resolution(self):
@@ -1665,8 +1707,8 @@ class PilotExecutionTests(unittest.TestCase):
                 patch.object(pilot_execution, "_run_retained_experiment") as retained,
                 self.assertRaisesRegex(ValueError, "callback"),
             ):
-                run_pilot(
-                    "case.yaml", "admission.json", repo_root=self.root,
+                _run_pilot(
+                    "case.yaml", None, repo_root=self.root,
                     attest_sshd=Mock(), **{callback: Mock()},
                 )
             resolve.assert_not_called()
@@ -1681,17 +1723,17 @@ class PilotExecutionTests(unittest.TestCase):
             patch.object(pilot_execution, "prepare_lock", return_value=prepared) as prepare,
             patch("modules.runtime_dispatch.load_benchmark_runtime", return_value=binding)
             as load,
-            patch.object(pilot_execution, "load_admission",
+            patch.object(pilot_execution, "prepare_invocation",
                          side_effect=ValueError("stop before host effects")) as admission,
             self.assertRaisesRegex(ValueError, "stop before host effects"),
         ):
-            run_pilot(
-                "case.yaml", "admission.json", repo_root=self.root, attest_sshd=Mock(),
+            _run_pilot(
+                "case.yaml", None, repo_root=self.root, attest_sshd=Mock(),
             )
         resolve.assert_called_once_with("case.yaml")
         prepare.assert_called_once_with(self.experiment)
         load.assert_called_once_with(prepared, repo_root=self.root)
-        admission.assert_called_once_with("admission.json")
+        admission.assert_called_once_with(self.experiment, output_dir=None, repo_root=self.root, prepared=prepared)
         self.assertEqual(self.events, [])
         self.assertEqual(list(self.evidence.iterdir()), [])
 
@@ -1700,11 +1742,11 @@ class PilotExecutionTests(unittest.TestCase):
             patch.object(pilot_execution, "resolve_experiment", return_value=self.experiment),
             patch("modules.runtime_dispatch.load_benchmark_runtime",
                   side_effect=ValueError("runtime preflight")),
-            patch.object(pilot_execution, "load_admission") as admission,
+            patch.object(pilot_execution, "prepare_invocation") as admission,
             self.assertRaisesRegex(ValueError, "runtime preflight"),
         ):
-            run_pilot(
-                "case.yaml", "admission.json", repo_root=self.root, attest_sshd=Mock(),
+            _run_pilot(
+                "case.yaml", None, repo_root=self.root, attest_sshd=Mock(),
             )
         admission.assert_not_called()
         self.assertEqual(self.events, [])
@@ -2033,9 +2075,8 @@ class PilotExecutionTests(unittest.TestCase):
                 stack.enter_context(patch(
                     "modules.infrastructure.qemu.sshd_admission.attest_sshd", side_effect=verify,
                 ))
-                stack.enter_context(patch.dict(os.environ, {
-                    "CONTINUUM_PILOT_ADMISSION": str(self.path),
-                }))
+                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
+                    side_effect=lambda *_args, **_kwargs: load_admission(self.path)))
                 return continuum.cli([str(source)])
             return run_pilot(
                 source or Path("experiment.yaml"), self.path,

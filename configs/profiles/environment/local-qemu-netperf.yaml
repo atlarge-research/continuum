@@ -5,7 +5,7 @@ kind: ContinuumEnvironment
 provider:
   name: qemu
   config:
-    base_path: "~"
+    base_path: "~/continuum-run"
     cpu_pin: false
     external_physical_machines: []
     ip:

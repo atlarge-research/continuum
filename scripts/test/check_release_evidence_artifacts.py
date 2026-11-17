@@ -895,13 +895,13 @@ def _check_network_emulation_evidence(
             if not retained_results:
                 continue
             canonical_results = [result for result in retained_results
-                                 if result.get('execution_contract') == 'canonical-v2']
+                                 if result.get('execution_contract') in ('canonical-v2', 'canonical-v3')]
             if canonical_results:
                 retained_results = canonical_results
 
             has_evidence = False
             for result in retained_results:
-                if result.get('execution_contract') == 'canonical-v2':
+                if result.get('execution_contract') in ('canonical-v2', 'canonical-v3'):
                     try:
                         entry = _read_canonical_result(root, result)
                         _check_canonical_network_claim(entry)
@@ -1375,7 +1375,7 @@ def _check_evidence_doc_cleanup_claims(
             if artifact.kind == 'test-results' and artifact.evidence_doc == evidence_doc:
                 try:
                     canonical.extend(result for result in _load_json(artifact.path)['results']
-                                     if result.get('execution_contract') == 'canonical-v2')
+                                     if result.get('execution_contract') in ('canonical-v2', 'canonical-v3'))
                 except (OSError, ValueError, KeyError, TypeError, AttributeError):
                     continue
         if canonical:
@@ -1960,7 +1960,7 @@ def _read_canonical_result(root, result):
     if (result.get('success') is not True or type(result.get('exit_code')) is not int
         or result['exit_code'] != 0 or result.get('timed_out') is not False):
         raise ValueError('canonical child failed, timed out or lacks an actual zero exit code')
-    if (result['execution_contract'] != 'canonical-v2'
+    if (result['execution_contract'] not in ('canonical-v2', 'canonical-v3')
         or not re.fullmatch('[0-9a-f]{32}', result['run_id'])
         or UUID(hex=result['run_id']).version != 4):
         raise ValueError('expected canonical contract and current UUID4')
@@ -1977,8 +1977,13 @@ def _read_canonical_result(root, result):
     selection = selection.resolve(strict=True)
     selection.relative_to(root.resolve())
     binding = result['case_binding']
-    expected_binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
-        str(selection): {key: binding[key] for key in ('experiment', 'admission')}}})
+    historical = result['execution_contract'] == 'canonical-v2'
+    expected_binding = e2e_utils.canonical_case_mapping(str(selection), {'experiments': {
+        str(selection): {'experiment': binding['experiment']}}}, historical=historical)
+    if historical:
+        # Preserve the old admitted-path record without giving it current execution
+        # authority. The old source/lock/native evidence checks still apply below.
+        expected_binding['admission'] = binding['admission']
     if binding != expected_binding:
         raise ValueError('public selection or private executed experiment identity changed')
     # Include every composed SourceIdentity, even when a changed profile preserves semantics.
@@ -2001,10 +2006,16 @@ def _read_canonical_result(root, result):
         if selection.parent.name == 'benchmark_smoke':
             criteria.update(config['test_suites']['benchmark_smoke']['success_detection'])
     context = {'prepared': prepared, 'run_id': result['run_id'],
-               'admission': SimpleNamespace(evidence_root=directory.parent),
+               'invocation': SimpleNamespace(evidence_root=directory.parent),
                'lock_sha256': result['lock_sha256'], 'success_detection': criteria}
     success, reason, observed = e2e_utils.detect_canonical_success(
         streams['stdout'], streams['stderr'], result['exit_code'], context)
+    if historical:
+        # The current detector verifies the same receipt/lock/native operands but
+        # reports its current runner version. Historical version identity was
+        # checked above and remains unchanged in the saved and returned record.
+        observed = {key: value for key, value in observed.items()
+                    if key != 'execution_contract'}
     if not success or any(result.get(key) != value for key, value in observed.items()):
         raise ValueError('canonical receipt binding failed: '+reason)
     if experiment.run.required_prior_phase is not None:
@@ -2305,6 +2316,7 @@ def _check_canonical_operational_passes(root, artifacts):
             if not any(path in OPERATIONAL_CASES for path in selected):
                 continue
             if (not results or any(path not in OPERATIONAL_CASES for path in selected)
+                or any(result.get('execution_contract') != 'canonical-v3' for result in results)
                 or any(type(payload.get(key)) is not int for key in ('total_tests', 'passed', 'failed'))
                 or payload['total_tests'] != len(results) or payload['passed'] != len(results)
                 or payload['failed'] != 0):
@@ -3180,7 +3192,7 @@ def _check_full_control_plane_trace_claims(
                 continue
             try:
                 for result in _load_json(artifact.path)['results']:
-                    if result.get('execution_contract') != 'canonical-v2':
+                    if result.get('execution_contract') not in ('canonical-v2', 'canonical-v3'):
                         continue
                     entry = _read_canonical_result(root, result)
                     if entry.prepared.experiment.benchmark is not None:

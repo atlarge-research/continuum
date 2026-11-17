@@ -43,9 +43,21 @@ def identity(request):
     account = pwd.getpwuid(os.geteuid())
     machine = Path('/etc/machine-id').read_text(encoding='ascii').strip()
     if (request['uid'] != os.geteuid() or request['login'] != account.pw_name
-        or request['machine_id'] != machine):
+        or request['machine_id'] != machine
+        or request['libvirt_uid'] != pwd.getpwnam('libvirt-qemu').pw_uid):
         raise ValueError('QEMU physical owner UID, login or machine identity differs')
     return {'uid': os.geteuid(), 'login': account.pw_name, 'machine_id': machine}
+
+
+def observe(root):
+    """Observe one configured owner through its authenticated foreground transport."""
+    account = pwd.getpwuid(os.geteuid())
+    request = {'uid': os.geteuid(), 'login': account.pw_name,
+               'machine_id': Path('/etc/machine-id').read_text(encoding='ascii').strip(),
+               'root': root, 'real_root': str(Path(root).resolve(strict=True)),
+               'libvirt_uid': pwd.getpwnam('libvirt-qemu').pw_uid}
+    inspect(request, fresh=False)
+    return request
 
 
 def inspect(request, *, fresh):
@@ -125,7 +137,11 @@ def guard(request):
 
 if __name__ == '__main__':
     operation, payload = sys.argv[1], json.loads(sys.argv[2])
-    if operation == 'guard':
+    if operation == 'observe':
+        if not isinstance(payload, dict) or set(payload) != {'root'}:
+            raise ValueError('Unexpected owner observation request')
+        print(json.dumps(observe(payload['root']), sort_keys=True, separators=(',', ':')))
+    elif operation == 'guard':
         guard(payload)
     elif operation in {'inspect', 'retained', 'create'}:
         result = create(payload) if operation == 'create' else inspect(

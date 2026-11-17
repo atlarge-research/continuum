@@ -24,7 +24,7 @@ class PilotCLITests(unittest.TestCase):
         """Private handoff scalars cannot select the legacy executor or stand alone."""
         fields = {'CONTINUUM_PILOT_RUN_ID': 'a0000000000040008000000000000001',
                   'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': 'sha256:'+'a'*64}
-        for environment in (fields, {'CONTINUUM_PILOT_ADMISSION': '/admission',
+        for environment in ({'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}, {'CONTINUUM_PILOT_ADMISSION': '/admission',
                                     'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}):
             with self.subTest(environment=environment), patch.dict(os.environ, environment,
                                                                    clear=True), \
@@ -154,58 +154,39 @@ class PilotCLITests(unittest.TestCase):
             patch.object(continuum, "_report_pilot_result", return_value=0),
         ):
             self.assertEqual(
-                continuum._run_admitted_pilot("case.yaml", "admission.json", verbose=False), 0,
+                continuum._run_canonical("case.yaml", verbose=False), 0,
             )
-        self.assertEqual(run.call_args.args, ("case.yaml", "admission.json"))
-        self.assertEqual(set(run.call_args.kwargs), {"repo_root", "attest_sshd"})
+        self.assertEqual(run.call_args.args, ("case.yaml",))
+        self.assertEqual(set(run.call_args.kwargs), {"repo_root", "attest_sshd", "output_dir"})
 
-    def test_admission_routes_before_legacy_config_and_logging(self):
+    def test_ordinary_cli_routes_before_legacy_config_and_logging(self):
         with (
-            patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": "/approved/admission.json"}),
-            patch.object(continuum, "_run_admitted_pilot", return_value=0) as pilot,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(continuum, "_run_canonical", return_value=0) as run,
             patch.object(continuum.input, "start") as legacy,
             patch.object(continuum, "set_logging") as legacy_logging,
         ):
             self.assertEqual(continuum.cli(["experiment.yml", "-v"]), 0)
-        pilot.assert_called_once_with("experiment.yml", "/approved/admission.json", verbose=True)
+        run.assert_called_once_with("experiment.yml", output_dir=None, verbose=True, handoff={})
         legacy.assert_not_called()
         legacy_logging.assert_not_called()
 
-    def test_empty_admission_cannot_fall_through_to_legacy(self):
-        with (
-            patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": ""}),
-            patch.object(continuum.input, "start") as legacy,
-            self.assertLogs(level="ERROR"),
-        ):
-            self.assertEqual(continuum.cli(["experiment.yml"]), 1)
-        legacy.assert_not_called()
+    def test_retired_admission_selector_rejects(self):
+        for value in ("", "/old/receipt.json"):
+            with patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": value}), \
+                    self.assertRaises(SystemExit):
+                continuum.cli(["experiment.yml"])
 
-    def test_pilot_failure_cannot_fall_through_to_legacy(self):
+    def test_canonical_failure_cannot_fall_through_to_legacy(self):
         with (
-            patch.dict(os.environ, {"CONTINUUM_PILOT_ADMISSION": "/approved/admission.json"}),
-            patch.object(continuum, "_run_admitted_pilot", side_effect=ValueError("bad admission")),
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(continuum, "_run_canonical", side_effect=ValueError("bad inputs")),
             patch.object(continuum.input, "start") as legacy,
             self.assertLogs(level="ERROR") as logs,
         ):
             self.assertEqual(continuum.cli(["experiment.yml"]), 1)
-        self.assertIn("bad admission", logs.output[0])
+        self.assertIn("bad inputs", logs.output[0])
         legacy.assert_not_called()
-
-    def test_absent_admission_keeps_legacy_entry(self):
-        config = {}
-        with (
-            patch.dict(os.environ, clear=True),
-            patch.object(continuum.input, "start", return_value=config) as legacy,
-            patch.object(continuum.input, "print_input") as print_input,
-            patch.object(continuum, "set_logging", return_value="timestamp"),
-            patch.object(continuum, "main") as main,
-        ):
-            self.assertEqual(continuum.cli(["experiment.yml", "--verbose"]), 0)
-        parser, source = legacy.call_args.args
-        self.assertIsInstance(parser, argparse.ArgumentParser)
-        self.assertEqual(source, "experiment.yml")
-        print_input.assert_called_once_with({"timestamp": "timestamp"})
-        main.assert_called_once_with(argparse.Namespace(config=config, verbose=True))
 
     def test_receipt_acceptance_controls_exit(self):
         result_path = Path("/evidence/result.json")
@@ -272,7 +253,7 @@ class PilotCLITests(unittest.TestCase):
                         patch.object(continuum.logging, "error") as log,
                         self.assertRaises(RetainedLegFailure),
                     ):
-                        continuum._run_admitted_pilot("case.yaml", "admission.json", verbose=False)
+                        continuum._run_canonical("case.yaml", verbose=False)
                     self.assertEqual(
                         any(str(receipt) in str(call) for call in log.call_args_list), saved,
                     )

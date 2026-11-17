@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import pwd
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -26,7 +27,9 @@ def workspace():
                    'login': pwd.getpwuid(os.geteuid()).pw_name,
                    'root': str(alias), 'real_root': str(root),
                    'libvirt_uid': os.geteuid() + 123}
-        yield root, alias, request
+        with patch.object(host_workspace.pwd, 'getpwnam',
+                          return_value=SimpleNamespace(pw_uid=request['libvirt_uid'])):
+            yield root, alias, request
 
 
 class QemuHostWorkspaceTests(unittest.TestCase):
@@ -47,7 +50,7 @@ class QemuHostWorkspaceTests(unittest.TestCase):
         """Each physical owner's identity and untouched allocation are independently checked."""
         with workspace() as (root, _alias, request):
             for key, value in (('uid', request['uid'] + 1), ('machine_id', '0' * 32),
-                               ('login', 'another-user')):
+                               ('login', 'another-user'), ('libvirt_uid', request['libvirt_uid']+1)):
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     host_workspace.inspect({**request, key: value}, fresh=True)
             (root / 'existing').write_text('preserve')

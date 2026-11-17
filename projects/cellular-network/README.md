@@ -13,8 +13,8 @@ The topology is one Kubernetes controller, one cloud worker and one endpoint. Ea
 The two canonical inputs are [r14-translation-standard.yaml](r14-translation-standard.yaml) and [r14-translation-verizon-lte.yaml](r14-translation-verizon-lte.yaml), with shared [software.yaml](software.yaml). Supply the ordinary operator environment profile named `r14-local` in the [existing profile lookup](../../docs/configuration_reference.md). No repository fallback for that name is shipped. Select an exclusive fresh runtime root, explicitly allocated addresses, `cpu_pin: true`, `netperf: false`, `delete_on_exit: true`, no external physical owners and `guest_release: '20.04'` to match the observed Focal workload cohort. Keep the Ubuntu 22.04 physical-host baseline distinct. Use a fresh admitted runtime root for each arm and follow the existing [normal-user host admission and cleanup workflow](../../docs/smoke_runner_isolation.md); these commands can create guests and are not offline checks.
 
 ```bash
-CONTINUUM_PILOT_ADMISSION="$STANDARD_ADMISSION" python3 continuum.py projects/cellular-network/r14-translation-standard.yaml
-CONTINUUM_PILOT_ADMISSION="$VERIZON_ADMISSION" python3 continuum.py projects/cellular-network/r14-translation-verizon-lte.yaml
+python3 continuum.py projects/cellular-network/r14-translation-standard.yaml --output-dir "$STANDARD_RESULTS"
+python3 continuum.py projects/cellular-network/r14-translation-verizon-lte.yaml --output-dir "$VERIZON_RESULTS"
 ```
 
 Before a new run, verify the resolved profile, matched image pins, requested resources and address ownership. Later runs have new source, lock and run identities and require their own review before updating the accepted catalog. The shipped catalog records the two reviewed observations only.

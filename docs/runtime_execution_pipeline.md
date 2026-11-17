@@ -4,7 +4,7 @@ Optional provider-owned CRI profile processing preserves the existing software b
 
 The stock `/etc/containerd/config.toml`, `/var/lib/containerd` and containerd.io 1.7.27 package stay intact when a profile selects its private config/root/state. Partial activation is preserved as uncertain with finite provider receipts. Automatic restoration, restart retries, path adoption and implicit repair are disabled. Read-only retained verification requires the complete matching committed receipt and current guest/base/file/link/service/socket/handler observations. The initially empty source approval list blocks real profiles pending independent native qualification, and offline tests confer no functional profile, named-handler, CPU-pinning, 400-pod or figure acceptance.
 
-The [rework plan](rework_kickoff.md) sets release scope and the [certification matrix](release_certification_matrix.md) records factual evidence. The current checkout uses infrastructure → software → application. The [agreed target](#br23-benchmark-procedure-and-results) calls the final phase benchmark. Both use the QEMU resume boundary of same revision, base path, topology and software contract. Cross-commit resume, arbitrary software replacement and concurrent shared-base-path runs are unsupported. Use one active Continuum invocation per Unix account per physical host, even across base paths. Same-application parameter sweeps remain candidate-only. Although the current schema uses a pipeline list, `input/configuration/benchmark_domain_validation.py` rejects more than one executable stage.
+The [rework plan](rework_kickoff.md) sets release scope and the [certification matrix](release_certification_matrix.md) records factual evidence. Ordinary execution uses infrastructure → software → benchmark, one installed benchmark procedure and three composed documents. QEMU resume requires the same revision, base path, topology and software contract. Cross-commit resume, arbitrary software replacement and concurrent shared-base-path runs are unsupported. Use one active Continuum invocation per Unix account per physical host, even across base paths. Same-application parameter sweeps remain candidate-only. The canonical coordinator is `modules/pilot_execution.py`, with QEMU execution in `modules/infrastructure/qemu/runtime.py`, software actions in `modules/software/phase_execution.py` and selected runtimes through `modules/runtime_dispatch.py`. Legacy call-trace references below remain prior implementation context pending the remaining CUT work; ordinary entry does not dispatch through them.
 
 This document describes the runtime execution pipeline that Continuum follows for YAML-driven runs, and ties each phase to the code that currently owns it.
 
@@ -49,13 +49,12 @@ It covers:
 
 ### Primary code surfaces
 
-1. `input/input.py`
-2. `input/configuration/yaml_parser.py`
-3. `input/configuration/profile_composition.py`
-4. `input/configuration/runtime_option_validation.py`
-5. `input/configuration/runtime_phase_targets.py`
-6. `resource_manager/plans.py`
-7. `input/configuration/experiment_lock_writer.py`
+1. `continuum.py`
+2. `input/configuration/resolve_experiment.py`
+3. `input/configuration/descriptor_discovery.py`
+4. `resource_manager/owned_plan.py`
+5. `input/configuration/resolved_lock.py`
+6. `modules/pilot_execution.py`
 
 ### Inputs
 
@@ -64,14 +63,14 @@ It covers:
 3. software profile YAML,
 4. local runtime environment needed for provider/module loading.
 
-The planned [normal-CLI CUT increment](rework_kickoff.md#integration-and-release) will replace the current `CONTINUUM_PILOT_ADMISSION` mode switch and legacy fallback with ordinary canonical execution through the existing coordinator. It retains three-document composition, explicit provider allocation/placement/transports, observed and guarded host identities, consumed local tool/asset verification and internal registry limits. The chosen venv invocation path and resolved/hash executable identity remain distinct. Require a dedicated workspace and separate private CLI output, preserving lock/state, image and ownership checks. Cache-only reuse and locator-sensitive cache fingerprints remain unresolved CUT parity work. No fourth mandatory admission document or new runner is part of this increment; the implementation, focused tests and complete diff still require independent review.
+Ordinary CLI execution now uses the canonical coordinator, resolved experiment and prepared lock without `CONTINUUM_PILOT_ADMISSION` or a legacy fallback. The [bounded CUT contract](rework_kickoff.md#integration-and-release) retains three-document composition, explicit provider allocation/placement/transports, observed and guarded host identities, consumed local tool/asset verification and internal registry limits. The venv invocation path remains separate from resolved/hash executable identity. Use a dedicated workspace and separate private `--output-dir`, preserving lock/state, image and ownership checks. Cache-only reuse and locator-sensitive cache fingerprints remain unresolved CUT parity work. Runner summaries use `canonical-v3` composed-input bindings; historical `canonical-v2` admitted-path evidence remains attributed to its original source and workflow. This implementation supplies no new physical or full CUT acceptance.
 
 ### Outputs
 
-1. canonical `config` object,
-2. `config["normalized"]`,
-3. `config["planner_snapshot"]`,
-4. resolved lock file at `<base_path>/.continuum/experiment_lock.yaml`, including `resume_contract` metadata.
+1. immutable `ResolvedExperiment`,
+2. ordered owned execution plan,
+3. canonical `PreparedLock` bytes and resume fingerprint,
+4. invocation-local `experiment_lock.json` and observed `invocation.json`; confirmed phase publication updates `<base_path>/.continuum/experiment_lock.json` and the separate deployment state.
 
 ### Failure classes
 
@@ -83,9 +82,9 @@ The planned [normal-CLI CUT increment](rework_kickoff.md#integration-and-release
 
 ### Operational success evidence
 
-1. config parses without `parser.error(...)`,
+1. composed configuration resolves successfully,
 2. lock file is written,
-3. planner snapshot exists and matches canonical config,
+3. the regenerated owned plan and canonical lock match the resolved inputs,
 4. resume contract is stable across compatible retained phases,
 5. runtime target resolution reports the expected executable phases.
 

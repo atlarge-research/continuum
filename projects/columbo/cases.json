@@ -97,7 +97,7 @@
     "environment_profile": "columbo-r03-local",
     "software_profile": "columbo-r03-local",
     "profile_source": "Existing private operator profile lookup; no repository fallback inputs.",
-    "admission": "CONTINUUM_PILOT_ADMISSION",
+    "output_option": "--output-dir",
     "result_manifest": "result.json",
     "trace_artifacts": {
       "manifest": "benchmark/manifest.json",

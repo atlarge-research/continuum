@@ -2,6 +2,7 @@
 
 import os
 import re
+from ipaddress import IPv4Address
 from pathlib import Path
 
 from input.configuration import provider_schema_validation, validation_utils
@@ -10,10 +11,33 @@ from input.configuration.runtime_option_contract import CORE_PROVIDER_CONFIG_KEY
 from resource_manager.owned_plan import ModuleInvocation
 from modules.infrastructure.qemu.guest_images import guest_image
 
+TOOL_KEYS = frozenset({'regctl', 'guest_python_bundle', 'guest_python_manifest',
+                       'flannel_manifest'})
+
 
 def _resolve_options(options, path, key):
     validation_utils.fail_unknown_keys(path, key, options,
-                                       CORE_PROVIDER_CONFIG_KEYS | {"guest_release", "placement"})
+                                       CORE_PROVIDER_CONFIG_KEYS | {"guest_release", "placement",
+                                                                    "bridge", "gateway", "tools"})
+    if 'bridge' in options and (not isinstance(options['bridge'], str)
+                               or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', options['bridge'])):
+        validation_utils.fail(path, key + '.bridge', 'requires an interface name')
+    if 'gateway' in options:
+        try:
+            if str(IPv4Address(options['gateway'])) != options['gateway']:
+                raise ValueError('noncanonical IPv4')
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f'{path}: {key}.gateway: requires canonical IPv4') from exc
+    if 'tools' in options:
+        tools = options['tools']
+        if not isinstance(tools, dict):
+            validation_utils.fail(path, key + '.tools', 'requires a mapping')
+        validation_utils.fail_unknown_keys(path, key + '.tools', tools, TOOL_KEYS)
+        for name, value in tools.items():
+            if (not isinstance(value, str) or '\0' in value or not Path(value).is_absolute()
+                or '..' in Path(value).parts or str(Path(value)) != value):
+                validation_utils.fail(path, key + '.tools.' + name,
+                                      'requires an absolute lexical local file path')
     if "guest_release" in options:
         guest_image(options["guest_release"])
     provider = {"name": "qemu", "config": options}

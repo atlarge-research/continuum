@@ -39,21 +39,41 @@ def is_operational_case(path):
     return Path(path).resolve() in {root / name for name in names}
 
 
-def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=None,
+def prepare_canonical_case(config_path, run_id, *, output_dir=None, base_path=None,
                            middle_ip=None, middle_ip_base=None,
                            external_physical_machines=None, delete_on_exit=False):
-    """Prepare one explicit admitted case without rewriting operator inputs."""
-    # Preserve legacy import/initialization behavior until the admitted path is selected.
+    """Prepare one ordinary composed case without rewriting operator inputs."""
     # pylint: disable=import-outside-toplevel
     from input.configuration.resolve_experiment import resolve_experiment
     from input.configuration.resolved_lock import prepare_lock
-    from modules.pilot_execution import load_admission
+    from modules.pilot_execution import prepare_invocation
 
     source = Path(config_path).expanduser().resolve(strict=True)
     prepared = prepare_lock(resolve_experiment(source))
     experiment = prepared.experiment
     if not re.fullmatch('[0-9a-f]{32}', run_id) or UUID(hex=run_id).version != 4:
         raise ValueError('canonical runner requires a fresh UUID4')
+    _assert_canonical_options(experiment, base_path=base_path, middle_ip=middle_ip,
+        middle_ip_base=middle_ip_base, external_physical_machines=external_physical_machines,
+        delete_on_exit=delete_on_exit)
+    admission = prepare_invocation(experiment, prepared=prepared, output_dir=output_dir,
+                                    repo_root=Path(__file__).resolve().parents[3])
+    if os.path.lexists(admission.evidence_root/run_id):
+        raise ValueError('canonical runner invocation evidence already exists')
+    context = {'prepared': prepared, 'invocation': admission, 'run_id': run_id,
+               'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+    if experiment.run.required_prior_phase is not None:
+        # The runtime compares these same bytes again inside its retained guest guard.
+        from modules.infrastructure.qemu.phase_attempt import _private_bytes
+        raw = _private_bytes(admission.base_path / '.continuum/state.json')
+        context['expected_state_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
+    return context
+
+
+def _assert_canonical_options(experiment, *, base_path=None, middle_ip=None,
+                              middle_ip_base=None, external_physical_machines=None,
+                              delete_on_exit=False):
+    """Treat runner flags as assertions on every selected composed input."""
     options = experiment.provider.config
     ip = options['ip']
     assertions = (
@@ -68,20 +88,6 @@ def prepare_canonical_case(config_path, admission_path, run_id, *, base_path=Non
         assertions += (external == tuple(options['external_physical_machines']),)
     if not all(assertions):
         raise ValueError('canonical runner flags must equal admitted inputs; no overrides')
-    admission = load_admission(Path(admission_path),
-                               retained=experiment.run.required_prior_phase is not None)
-    if Path(options['base_path']) != admission.base_path:
-        raise ValueError('canonical case base path differs from operator admission')
-    if os.path.lexists(admission.evidence_root/run_id):
-        raise ValueError('canonical runner invocation evidence already exists')
-    context = {'prepared': prepared, 'admission': admission, 'run_id': run_id,
-               'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
-    if experiment.run.required_prior_phase is not None:
-        # The runtime compares these same bytes again inside its retained guest guard.
-        from modules.infrastructure.qemu.phase_attempt import _private_bytes
-        raw = _private_bytes(admission.base_path / '.continuum/state.json')
-        context['expected_state_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
-    return context
 
 
 def detect_canonical_success(stdout, stderr, exit_code, context):
@@ -100,8 +106,8 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
     if (prepared.experiment.run.prepare_for_resume
         or prepared.experiment.run.targets == ('software',)):
         basename = 'retained_leg.json'
-    expected = context['admission'].evidence_root/context['run_id']/basename
-    binding = {'execution_contract': 'canonical-v2', 'run_id': context['run_id'],
+    expected = context['invocation'].evidence_root/context['run_id']/basename
+    binding = {'execution_contract': 'canonical-v3', 'run_id': context['run_id'],
                'lock_sha256': context['lock_sha256'], 'receipt_path': str(expected)}
     try:
         if context['lock_sha256'] != 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest():
@@ -336,7 +342,7 @@ def discover_config_files(
     if provider:
         filtered_files = []
         for config_file in config_files:
-            if manifest and manifest.get('admissions'):
+            if manifest and manifest.get('experiments'):
                 from input.configuration.resolve_experiment import resolve_experiment
 
                 mapping = canonical_case_mapping(config_file, manifest)
@@ -1591,34 +1597,36 @@ def load_test_manifest(manifest_path: str) -> Optional[Dict]:
 
     with open(manifest_path, encoding='utf-8') as stream:
         manifest = json.load(stream, object_pairs_hook=pairs)
-    if not isinstance(manifest, dict) or set(manifest) - {'include', 'exclude', 'admissions'}:
-        raise ValueError('manifest must contain only include, exclude and admissions')
+    if not isinstance(manifest, dict) or set(manifest) - {'include', 'exclude', 'experiments'}:
+        raise ValueError('manifest must contain only include, exclude and experiments')
     for name in ('include', 'exclude'):
         values = manifest.get(name, [])
         if not isinstance(values, list) or any(not isinstance(v, str) or not v for v in values):
             raise ValueError('manifest '+name+' must be a list of nonempty patterns')
-    admissions = manifest.get('admissions', {})
+    admissions = manifest.get('experiments', {})
     if not isinstance(admissions, dict):
-        raise ValueError('manifest admissions must be an explicit case mapping')
+        raise ValueError('manifest experiments must be an explicit case mapping')
     for selection, entry in admissions.items():
         if (not isinstance(selection, str) or not selection
-            or not isinstance(entry, dict) or set(entry) != {'experiment', 'admission'}
+            or not isinstance(entry, dict) or set(entry) != {'experiment'}
             or any(not isinstance(v, str) or not Path(v).is_absolute() for v in entry.values())):
-            raise ValueError('manifest admissions require exact experiment/admission absolute paths')
+            raise ValueError('manifest experiments require exact experiment absolute paths')
     return manifest
 
 
-def canonical_case_mapping(selection, manifest):
+def canonical_case_mapping(selection, manifest, *, historical=False):
     """Bind a selected public case to an equivalent explicit operator copy."""
     from input.configuration.yaml_io import load_yaml  # pylint: disable=import-outside-toplevel
 
-    entries = manifest.get('admissions', {}) if manifest else {}
+    entries = manifest.get('experiments', {}) if manifest else {}
     key = Path(selection).as_posix()
     entry = entries.get(key)
     if entry is None:
         if entries:
-            raise ValueError('manifest lacks the selected case admission: '+key)
-        return None
+            raise ValueError('manifest lacks the selected case experiment: '+key)
+        entry = {'experiment': str(Path(selection).resolve(strict=True))}
+    if set(entry) != {'experiment'}:
+        raise ValueError('canonical case mapping requires one composed experiment')
     public = load_yaml(Path(selection))
     private = load_yaml(Path(entry['experiment']))
     # Profiles carry host addresses, users, archive locators and platform software pins.
@@ -1647,8 +1655,19 @@ def canonical_case_mapping(selection, manifest):
         locators.add('delete_on_exit')
     def provider_policy(experiment):
         values = {key: value for key, value in experiment.provider.config.items()
-                  if key not in locators}
+                  if key not in locators | {'tools'}}
         values.setdefault('guest_release', '20.04')
+        if not historical:
+            # An unspecified public physical attachment is instantiated by the
+            # operator environment. Explicit public attachment constraints remain
+            # exact. Logical guest links, shaping and netperf never enter this set.
+            for name in ('bridge', 'gateway'):
+                if name not in selected.provider.config:
+                    values.pop(name, None)
+                else:
+                    values.setdefault(name, 'virbr0' if name == 'bridge' else
+                        experiment.provider.config['ip']['prefix']+'.'+
+                        str(experiment.provider.config['ip']['middle'])+'.1')
         return values
     if provider_policy(selected) != provider_policy(actual):
         raise ValueError('operator profile changes the selected provider/resource/teardown policy')
@@ -1667,7 +1686,8 @@ def canonical_case_mapping(selection, manifest):
     if (Path(selection).name in ('infra_one_vm.yaml', 'network_netperf_two_vm.yaml')
         and actual.software):
         raise ValueError('operational infrastructure-only cases require an empty software roster')
-    if selected.benchmark and selected.benchmark.descriptor.name == 'image_classification':
+    if (is_operational_case(selection) and selected.benchmark
+        and selected.benchmark.descriptor.name == 'image_classification'):
         pins = actual.benchmark.config.get('image_pins', {})
         identities = {
             'publisher': ('sha256:554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
@@ -1679,35 +1699,53 @@ def canonical_case_mapping(selection, manifest):
             (expected_source_manifest_digest(pins[role]['source_ref']),
              pins[role]['config_digest']) != identity for role, identity in identities.items())):
             raise ValueError('operational classification requires the accepted immutable A3 pair')
+    from modules.pilot_execution import consumed_tools
+
+    if selected.provider.config.get('tools') != actual.provider.config.get('tools'):
+        # Only closed consumed locator keys may vary. Fixed content admission proves
+        # equal identities; unconsumed locator differences receive no exemption.
+        actual_paths = consumed_tools(actual)
+        selected_tools = selected.provider.config.get('tools', {})
+        actual_tools = actual.provider.config.get('tools', {})
+        selected_paths = consumed_tools(selected) if selected_tools else actual_paths
+        names = set(selected_tools) | set(actual_tools)
+        if (set(selected_paths) != set(actual_paths) or any(
+            selected_tools.get(name) != actual_tools.get(name)
+            and name not in selected_paths for name in names)):
+            raise ValueError('operator profiles change unconsumed tool inputs')
     return {**entry, 'selection_path': str(Path(selection).resolve(strict=True)),
             'selection_sha256': 'sha256:'+hashlib.sha256(Path(selection).read_bytes()).hexdigest(),
             'experiment_sha256': 'sha256:'+hashlib.sha256(Path(entry['experiment']).read_bytes()).hexdigest(),
-            'equivalence_policy': 'profiles-and-immutable-workload-image-locators-only-v1'}
+            'equivalence_policy': ('profiles-and-immutable-workload-image-locators-only-v1'
+                                   if historical else 'composed-inputs-and-verified-locators-v2')}
 
 
-def validate_canonical_admissions(selections, manifest):
-    """Read every selected authority before a seed can retain guests; never probe hosts."""
+def validate_canonical_admissions(selections, manifest, **assertions):
+    """Validate every selected input/output and retained chain before the first child."""
     from input.configuration.resolve_experiment import resolve_experiment
     from input.configuration.resolved_lock import prepare_lock
-    from modules.pilot_execution import load_admission
-    from modules.infrastructure.qemu.runtime import validate_owner_admissions
+    from modules.pilot_execution import consumed_tools, output_root, validate_workspace
 
     retained_chain = None
     for selection in selections:
         mapping = canonical_case_mapping(selection, manifest)
         experiment = resolve_experiment(Path(mapping['experiment']))
-        # Future software/benchmark state does not exist until its predecessor completes.
-        # The child still performs full fresh/retained admission again before effects.
-        admission = load_admission(Path(mapping['admission']), retained=True)
-        if Path(experiment.provider.config['base_path']) != admission.base_path:
-            raise ValueError('selected admission base differs from its actual experiment')
-        validate_owner_admissions(admission.physical_hosts,
-                                  experiment.provider.config['external_physical_machines'])
-        if is_operational_case(selection) and Path(selection).parent.name == 'benchmark_smoke':
-            identity = (admission, prepare_lock(experiment).resume_fingerprint)
+        prepared = prepare_lock(experiment)
+        _assert_canonical_options(experiment, **assertions)
+        validate_workspace(experiment, fresh=experiment.run.required_prior_phase is None)
+        consumed_tools(experiment, prepared)
+        output = output_root(experiment)
+        chained = (experiment.run.prepare_for_resume
+                   or experiment.run.required_prior_phase is not None
+                   or experiment.run.targets == ('infrastructure', 'software')
+                   and not experiment.provider.config['delete_on_exit'])
+        if chained:
+            identity = (output, prepared.resume_fingerprint)
             if retained_chain is not None and identity != retained_chain:
                 raise ValueError('operational retained legs require one compatible base and admission')
             retained_chain = identity
+        else:
+            retained_chain = None
 
 
 def calculate_total_cores(config: Dict) -> int:

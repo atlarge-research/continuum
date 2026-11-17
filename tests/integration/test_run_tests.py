@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from tests.unit import test_pilot_execution as pilot_fixture
@@ -171,8 +172,23 @@ def _run_with_process(process, detection=(True, "ok"), **kwargs):
     return result, popen
 
 
+def _process_context(*_args, **_kwargs):
+    """Process-lifecycle tests isolate parsing and result semantics at their boundary."""
+    return {'prepared': SimpleNamespace(plan=SimpleNamespace(targets=('software',)),
+                experiment=SimpleNamespace(run=SimpleNamespace(required_prior_phase=None))),
+            'invocation': SimpleNamespace(evidence_root=Path('/tmp/process-test-results')),
+            'run_id': 'a0000000000040008000000000000001', 'lock_sha256': 'sha256:'+'a'*64}
+
+
+def _process_detection(stdout, stderr, code, _context):
+    passed, reason = run_tests_module.test_utils.detect_success(stdout, stderr, code, {}, {})
+    return passed, reason, {}
+
+
 class RunTestsCliTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(mock.patch.object(run_tests_module.test_utils,
+                                           'validate_canonical_admissions'))
         self.test_config_path = str(
             (Path(__file__).resolve().parents[2] / "scripts/test/test_config.json").resolve()
         )
@@ -804,6 +820,30 @@ class RunTestsCliTests(unittest.TestCase):
 
 
 class RunSingleTestTests(unittest.TestCase):
+    def setUp(self):
+        from modules.infrastructure.qemu import runtime
+        from modules import pilot_execution
+        from modules.infrastructure.qemu.placement import HostCapacity
+        def observations(experiment):
+            base = Path(experiment.provider.config['base_path'])
+            return (runtime.OwnerAdmission('local', os.geteuid(),
+                Path('/etc/machine-id').read_text().strip(), base, 1001),)
+        self.enterContext(mock.patch.object(runtime, 'observe_owners', side_effect=observations))
+        self.enterContext(mock.patch.object(runtime, 'admit_hosts',
+            return_value=(HostCapacity('local', tuple(range(64))),)))
+        self.enterContext(mock.patch.object(pilot_execution, '_trusted_ancestors'))
+        process_tests = ('direct_wrapper', 'normal_nonzero', 'child_inherits', 'timeout_result',
+                         'graceful_tree', 'sigterm_ignoring', 'real_tree', 'cancellation_during',
+                         'popen_failure', 'cancellation_between', 'unresolved_cleanup')
+        if any(self._testMethodName.startswith('test_'+name) for name in process_tests):
+            self.enterContext(mock.patch.object(run_tests_module.test_utils,
+                'canonical_case_mapping', return_value={'experiment': 'config.yaml'}))
+            self.enterContext(mock.patch.object(run_tests_module.test_utils,
+                'prepare_canonical_case', side_effect=_process_context))
+            self.enterContext(mock.patch.object(run_tests_module.test_utils,
+                'detect_canonical_success', side_effect=_process_detection))
+            self.enterContext(mock.patch.object(run_tests_module.test_utils,
+                'validate_canonical_admissions'))
     def test_canonical_case_uses_same_popen_with_real_cli_nonce_receipt_and_no_overrides(self):
         """Exercise real admission/CLI/receipts with only infrastructure effects mocked."""
         fixture = pilot_fixture.PilotExecutionTests()
@@ -815,7 +855,7 @@ class RunSingleTestTests(unittest.TestCase):
             with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
                 code = fixture.invoke(installed_runtime=True, source=source, cli=True)
             return _mock_process(code, output.getvalue().encode(), b'')
-        with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+        with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child) as popen, \
                 mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError), \
                 mock.patch.object(run_tests_module.test_utils, 'parse_config_simple') as legacy, \
@@ -823,11 +863,11 @@ class RunSingleTestTests(unittest.TestCase):
             result = run_tests_module.run_single_test(str(source), {},
                                                        base_path_override=str(fixture.base))
         self.assertTrue(result['success'], result)
-        self.assertEqual(result['execution_contract'], 'canonical-v2')
+        self.assertEqual(result['execution_contract'], 'canonical-v3')
         self.assertIn(result['run_id'], result['receipt_path'])
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertEqual(popen.call_args.kwargs['env']['CONTINUUM_PILOT_RUN_ID'], result['run_id'])
-        self.assertEqual(popen.call_args.args[0][-1], str(source))
+        self.assertEqual(popen.call_args.args[0][2], str(source))
         legacy.assert_not_called()
         rewrite.assert_not_called()
 
@@ -838,10 +878,9 @@ class RunSingleTestTests(unittest.TestCase):
         selection = fixture.fresh_case(software=False, delete=True)
         source = selection.with_name('operator-copy.yaml')
         source.write_bytes(selection.read_bytes())
-        manifest = {'admissions': {str(selection): {'experiment': str(source),
-                                                   'admission': str(fixture.path)}}}
+        manifest = {'experiments': {str(selection): {'experiment': str(source)}}}
         def child(argv, **kwargs):
-            self.assertEqual(argv[-1], str(source))
+            self.assertEqual(argv[2], str(source))
             output = io.StringIO()
             with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
                 code = fixture.invoke(installed_runtime=True, source=source, cli=True)
@@ -856,7 +895,7 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertNotEqual(result['case_binding']['selection_path'], str(source))
 
     def test_manifest_sequence_carries_immutable_snapshot_and_stops_on_any_failure(self):
-        manifest = {'admissions': {'one': {}, 'two': {}, 'three': {}}}
+        manifest = {'experiments': {'one': {}, 'two': {}, 'three': {}}}
         results = [{'success': True, 'execution_time': 0, 'success_reason': 'ok',
                     'deployment_state': {'sha256': 'sha256:'+'a'*64}},
                    {'success': False, 'execution_time': 0, 'error': 'cleanup uncertain'}]
@@ -877,18 +916,17 @@ class RunSingleTestTests(unittest.TestCase):
                 self.addCleanup(fixture.doCleanups)
                 source = fixture.fresh_case(software=False, delete=True)
                 fixtures[str(source)] = fixture
-                admissions[str(source)] = {'experiment': str(source),
-                                           'admission': str(fixture.path)}
+                admissions[str(source)] = {'experiment': str(source)}
             manifest = root / 'manifest.json'
-            manifest.write_text(json.dumps({'admissions': admissions}))
+            manifest.write_text(json.dumps({'experiments': admissions}))
             children = []
             def child(argv, **kwargs):
                 self.assertNotIn('CONTINUUM_PILOT_EXPECTED_STATE_SHA256', kwargs['env'])
-                children.append(argv[-1])
-                fixture = fixtures[argv[-1]]
+                children.append(argv[2])
+                fixture = fixtures[argv[2]]
                 output = io.StringIO()
                 with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
-                    code = fixture.invoke(installed_runtime=True, source=Path(argv[-1]), cli=True)
+                    code = fixture.invoke(installed_runtime=True, source=Path(argv[2]), cli=True)
                 return _mock_process(code, output.getvalue().encode(), b'')
             with mock.patch.dict(os.environ, {'CONTINUUM_TEST_RESULTS_DIR': str(root / 'reports')},
                                  clear=True), \
@@ -909,42 +947,36 @@ class RunSingleTestTests(unittest.TestCase):
             self.assertEqual((results['total_tests'], results['passed']), (3, 3))
             self.assertTrue(all('deployment_state' in item for item in results['results']))
 
-    def test_later_invalid_mapped_admission_refuses_every_child_before_seed(self):
-        for problem in ('missing', 'malformed', 'base', 'uid', 'remote-owner'):
+    def test_later_invalid_composed_input_refuses_every_child_before_seed(self):
+        import yaml
+        for problem in ("missing", "malformed", "base", "output", "owner-shape"):
             with self.subTest(problem=problem):
-                fixtures, admissions = {}, {}
+                selections, entries = [], {}
                 for _index in range(3):
                     fixture = pilot_fixture.PilotExecutionTests()
                     fixture.setUp()
                     self.addCleanup(fixture.doCleanups)
-                    source = fixture.fresh_case(software=False, delete=True)
-                    fixtures[str(source)] = fixture
-                    admissions[str(source)] = {'experiment': str(source),
-                                               'admission': str(fixture.path)}
-                last = fixture
-                if problem == 'missing':
-                    last.path.unlink()
-                elif problem == 'malformed':
-                    last.path.write_bytes(b'{broken')
-                elif problem == 'base':
-                    other = last.root / 'wrong-base'
-                    other.mkdir(mode=0o711)
-                    last.raw['base_path'] = str(other)
-                    last.write_admission()
-                elif problem == 'uid':
-                    last.raw['uid'] += 1
-                    last.write_admission()
+                    source = fixture.fresh_case()
+                    selections.append(str(source))
+                    entries[str(source)] = {"experiment": str(source)}
+                environment_path = fixture.root/"environment.yaml"
+                environment = yaml.safe_load(environment_path.read_bytes())
+                options = environment["provider"]["config"]
+                if problem == "missing":
+                    fixture.python_bundle.unlink()
+                elif problem == "malformed":
+                    options["tools"] = []
+                elif problem == "base":
+                    options["base_path"] = str(fixture.root/"absent")
+                elif problem == "output":
+                    fixture.evidence.chmod(0o755)
                 else:
-                    import yaml
-                    path = last.root / 'environment.yaml'
-                    environment = yaml.safe_load(path.read_bytes())
-                    environment['provider']['config']['external_physical_machines'] = ['owner@node.invalid']
-                    path.write_text(yaml.safe_dump(environment))
+                    options["external_physical_machines"] = [17]
+                environment_path.write_text(yaml.safe_dump(environment))
                 with mock.patch.dict(os.environ, {}, clear=True), \
-                        mock.patch.object(run_tests_module.subprocess, 'Popen') as popen, \
+                        mock.patch.object(run_tests_module.subprocess, "Popen") as popen, \
                         self.assertRaises((OSError, ValueError)):
-                    run_tests_module.run_tests(list(fixtures), {},
-                                              manifest={'admissions': admissions})
+                    run_tests_module.run_tests(selections, {}, manifest={"experiments": entries})
                 popen.assert_not_called()
 
     def test_public_operational_case_without_mapping_cannot_launch_legacy_path(self):
@@ -952,7 +984,7 @@ class RunSingleTestTests(unittest.TestCase):
         with mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
             result = run_tests_module.run_single_test(str(path), {})
         self.assertFalse(result['success'])
-        self.assertIn('--manifest', result['error'])
+        self.assertIn('operational-none', result['error'])
         popen.assert_not_called()
 
     def test_canonical_input_change_or_legacy_criteria_refuses_launch(self):
@@ -970,7 +1002,7 @@ class RunSingleTestTests(unittest.TestCase):
                     config = {'success_detection': {'infra_only_override': nested}}
                 elif kind == 'malformed':
                     config = {'success_detection': {'infra_only_override': ['invalid']}}
-                with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+                with mock.patch.dict(os.environ, {}), \
                         mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
                     result = run_tests_module.run_single_test(str(source),
                         config if kind != 'override' else {},
@@ -986,7 +1018,7 @@ class RunSingleTestTests(unittest.TestCase):
         source = fixture.fresh_case(software=True)
         config = {'success_detection': {'infra_only_override': {
             'require_network_validation_results': True, 'required_stdout_markers': ['legacy']}}}
-        with mock.patch.dict(os.environ, {'CONTINUUM_PILOT_ADMISSION': str(fixture.path)}), \
+        with mock.patch.dict(os.environ, {}), \
                 mock.patch.object(run_tests_module.subprocess, 'Popen',
                                   return_value=_mock_process(7, b'', b'primary failure')) as popen, \
                 mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError):
@@ -1036,7 +1068,7 @@ class RunSingleTestTests(unittest.TestCase):
                     base_path_override=tempdir,
                 )
             self.assertFalse(result["success"])
-            self.assertIn("run.dry_run: unexpected key", result["error"])
+            self.assertIn("normalized_config: unexpected key", result["error"])
             override.assert_not_called()
             popen.assert_not_called()
 
@@ -1060,8 +1092,8 @@ class RunSingleTestTests(unittest.TestCase):
             ):
                 result = run_tests_module.run_single_test(str(path), {}, base_path_override=tempdir)
             self.assertFalse(result["success"])
-            self.assertIn("run.clean: unexpected key", result["error"])
-            self.assertFalse(override.exists())
+            self.assertIn("normalized_config: unexpected key", result["error"])
+            self.assertTrue(override.exists())
             popen.assert_not_called()
 
     def test_direct_wrapper_preserves_success_temp_cleanup_and_session_launch(self):

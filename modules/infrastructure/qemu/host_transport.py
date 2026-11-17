@@ -8,9 +8,26 @@ import subprocess
 import time
 
 from infrastructure.machine import physical_ssh_arguments
+from modules.infrastructure.qemu import host_workspace
 
 
 _SOURCE = Path(__file__).with_name('host_workspace.py').read_text(encoding='utf-8')
+
+
+def observe(owner, config, root):
+    """Read the configured host's facts without a separately declared host map."""
+    if owner.is_local:
+        return host_workspace.observe(str(root))
+    [(output, errors)] = owner.process_on_owner(
+        config, arguments('observe', {'root': str(root)}), timeout_seconds=30,
+    )
+    if errors:
+        raise RuntimeError(f'QEMU owner observation failed on {owner.name}: {errors}')
+    observed = json.loads('\n'.join(output))
+    host_workspace._request(observed)  # pylint: disable=protected-access
+    if observed['root'] != str(root) or observed['login'] != owner.user:
+        raise ValueError('QEMU observed owner differs from the configured transport/root')
+    return observed
 
 
 def arguments(operation, request):

@@ -64,13 +64,13 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         completed = fixture.invoke(installed_runtime=True, source=private)
         prepared = prepare_lock(resolve_experiment(private))
         context = {'prepared': prepared, 'run_id': completed.directory.name,
-                   'admission': SimpleNamespace(evidence_root=fixture.evidence),
+                   'invocation': SimpleNamespace(evidence_root=fixture.evidence),
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
         stdout = str(completed.directory / 'phase_leg.json')+'\n'
         success, reason, observed = e2e_utils.detect_canonical_success(stdout, '', 0, context)
         self.assertTrue(success, reason)
-        binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
-            str(selection): {'experiment': str(private), 'admission': str(fixture.path)}}})
+        binding = e2e_utils.canonical_case_mapping(str(selection), {'experiments': {
+            str(selection): {'experiment': str(private)}}})
         result = {'config_path': selection.relative_to(fixture.root).as_posix(), 'success': True, 'exit_code': 0,
                   'success_reason': reason, 'start_time': '2026-11-17 04:00:00',
                   'execution_time': 1., 'timed_out': False, 'base_images_rebuilt': [],
@@ -243,6 +243,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     path = base / '.continuum/test_results/test_results_2026-11-17_04-00-00.json'
                     path.parent.mkdir(parents=True)
                     results = [{'config_path': case, 'run_id': uuid4().hex,
+                                'execution_contract': 'canonical-v3',
                                 'base': str(base), 'delete': delete}
                                for case, delete in zip(cases, policies)]
                     path.write_text(json.dumps({'results': results, 'total_tests': len(results),
@@ -263,6 +264,11 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     self.assertTrue(reader._check_canonical_operational_passes(source, subset))
                 last = artifacts[-1].path
                 original = last.read_bytes()
+                payload = json.loads(original)
+                payload['results'][0]['execution_contract'] = 'canonical-v2'
+                last.write_text(json.dumps(payload))
+                self.assertTrue(reader._check_canonical_operational_passes(source, artifacts))
+                last.write_bytes(original)
                 payload = json.loads(original)
                 payload['results'].reverse()
                 last.write_text(json.dumps(payload))
@@ -380,6 +386,12 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             reader._check_canonical_replay(report, required=True)
 
     def test_canonical_portable_classification_rejects_two_native_records_for_thirty(self):
+        self._classification_records(historical=False)
+
+    def test_genuine_v2_classification_remains_readable_with_exact_historical_binding(self):
+        self._classification_records(historical=True)
+
+    def _classification_records(self, *, historical):
         import yaml
         from input.configuration.resolve_experiment import resolve_experiment
         from input.configuration.resolved_lock import prepare_lock
@@ -458,12 +470,15 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     metrics={'publisher.3.latency_avg': _publisher_metrics(lines, raw_count)[1]['latency_avg']})
                 receipt = write_result_bundle(directory, result=result,
                                                expected_artifact_roles=tuple(paths), artifact_paths=paths)
-                binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
-                    str(selection): {'experiment': str(private), 'admission': '/private/admission.json'}}})
+                binding = e2e_utils.canonical_case_mapping(str(selection), {'experiments': {
+                    str(selection): {'experiment': str(private)}}}, historical=historical)
+                if historical:
+                    binding['admission'] = '/historical/admission.json'
                 test_config = root / 'scripts/test/test_config.json'
                 test_config.parent.mkdir(parents=True)
                 test_config.write_bytes((source_root / reader.TEST_CONFIG_PATH).read_bytes())
-                row = {'execution_contract': 'canonical-v2', 'run_id': directory.name,
+                row = {'execution_contract': 'canonical-v2' if historical else 'canonical-v3',
+                    'run_id': directory.name,
                     'lock_sha256': result['lock_sha256'], 'invocation_directory': str(directory),
                     'receipt_path': str(receipt), 'receipt_sha256': 'sha256:'+hashlib.sha256(receipt.read_bytes()).hexdigest(),
                     'case_binding': binding, 'config_path': str(selection), 'success': True,
@@ -473,7 +488,15 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     path.write_text(row[name])
                     row[name+'_artifact'] = str(path)
                 if raw_count == 30:
-                    reader._read_canonical_result(root, row)
+                    observed = reader._read_canonical_result(root, row)
+                    self.assertEqual(observed.result['execution_contract'], row['execution_contract'])
+                    if historical:
+                        for key in ('receipt_sha256', 'lock_sha256'):
+                            original = row[key]
+                            row[key] = 'sha256:'+'f'*64
+                            with self.subTest(key=key), self.assertRaises(ValueError):
+                                reader._read_canonical_result(root, row)
+                            row[key] = original
                 else:
                     with self.assertRaisesRegex(ValueError, 'configured raw count'):
                         reader._read_canonical_result(root, row)

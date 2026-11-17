@@ -62,6 +62,12 @@ class LaunchPlan:
     links: tuple[DirectedLink, ...] = ()
     workers: tuple[Machine, ...] = ()
     owner_admissions: tuple[OwnerAdmission, ...] = ()
+    local_admission: OwnerAdmission | None = None
+
+    @property
+    def workload_addresses(self) -> frozenset[str]:
+        """Only workload addresses are reserved by a retained consumer."""
+        return frozenset(guest.ip for guest in self.guests)
 
     @property
     def owners(self):
@@ -377,7 +383,8 @@ def validate_owner_admissions(owner_admissions, expected):
         raise ValueError('QEMU requires exact remote host admission before host probes')
 
 
-def prepare(experiment, *, repo_root, base_recipes=None, owner_admissions=()) -> LaunchPlan:
+def prepare(experiment, *, repo_root, base_recipes=None, owner_admissions=(),
+            local_admission=None) -> LaunchPlan:
     """Check the pilot scope, then probe the admitted allocation read-only."""
     validate_request(experiment, base_recipes=base_recipes, repo_root=repo_root)
     expected = experiment.provider.config['external_physical_machines']
@@ -387,10 +394,24 @@ def prepare(experiment, *, repo_root, base_recipes=None, owner_admissions=()) ->
     capacities = admit_hosts({}, machines)
     launch = plan(experiment, capacities, repo_root=repo_root, username=account.pw_name,
                   base_recipes=base_recipes, owner_admissions=owner_admissions)
+    launch = replace(launch, local_admission=local_admission)
     launch.config["physical_python_proofs"] = ansible.admit_physical_python(
         launch.config, launch.owners,
     )
     return launch
+
+
+def observe_owners(experiment):
+    """Bind configured physical transports to their current owner-local facts."""
+    root = Path(experiment.provider.config['base_path'])
+    machines = (Machine('local', True), *(Machine(name, False) for name in
+                                        experiment.provider.config['external_physical_machines']))
+    rows = []
+    for owner in machines:
+        observed = host_transport.observe(owner, {}, root)
+        rows.append(OwnerAdmission(owner.name, observed['uid'], observed['machine_id'],
+                                   Path(observed['real_root']), observed['libvirt_uid']))
+    return tuple(rows)
 
 
 def _owner_launch(launch, owner):
@@ -419,6 +440,14 @@ def _owner_guards(launch):
     """Hold every account lock and reject subsequent operations after SSH lock loss."""
     with ExitStack() as stack:
         stack.enter_context(account_guard())
+        if launch.local_admission is not None:
+            observed = host_transport.observe(launch.owner, launch.config,
+                                               launch.config['infrastructure']['base_path'])
+            expected = launch.local_admission
+            if (observed['uid'], observed['machine_id'], Path(observed['real_root']),
+                observed['libvirt_uid']) != (expected.uid, expected.machine_id,
+                                            expected.real_root, expected.libvirt_uid):
+                raise ValueError('QEMU local owner changed after invocation preparation')
         leases = {owner.name: stack.enter_context(host_transport.OwnerLease(
             owner, launch.config, _owner_request(launch, owner))) for owner in launch.workers}
 
@@ -755,7 +784,7 @@ def _load_retained_state(experiment, workspaces, allocations):
 
 @contextmanager
 def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None,
-                   on_guarded_exit=None, owner_admissions=()):
+                   on_guarded_exit=None, owner_admissions=(), local_admission=None):
     """Hold the UID guard through retained identity verification and the caller's body.
 
     The caller must use the same source revision and establish separate authority
@@ -776,10 +805,10 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
         raise ValueError("QEMU retained admission requires a retained resume leg")
     account = pwd.getpwuid(os.geteuid())
     launch = replace(_plan_guests(experiment, capacities, repo_root, account.pw_name),
-                     owner_admissions=tuple(owner_admissions))
+                     owner_admissions=tuple(owner_admissions), local_admission=local_admission)
     _record_owner_roots(launch)
     workspaces, allocations = _deployment_allocation(launch)
-    workload_ips = frozenset(guest.ip for guest in allocations)
+    workload_ips = launch.workload_addresses
     if workload_ips != frozenset(reserved_ips):
         raise ValueError("QEMU retained reservation must match the exact workload addresses")
     launch.config["ssh_pinned_host_keys"] = True

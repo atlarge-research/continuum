@@ -150,6 +150,8 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         authority = pilot_fixture.PilotExecutionTests()
         authority.setUp()
         self.addCleanup(authority.doCleanups)
+        self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
+        self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         with tempfile.TemporaryDirectory() as temporary:
             private = Path(temporary)
             none = private / '.continuum/configs/profiles/software/operational-none.yaml'
@@ -168,6 +170,11 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     environment = yaml.safe_load((root / 'configs/profiles/environment' /
                         (document['use']['environment']+'.yaml')).read_bytes())
                     environment['provider']['config']['base_path'] = str(authority.base)
+                    tool_names = ('guest_python_bundle', 'guest_python_manifest')
+                    if document['use']['software'] != 'operational-none':
+                        tool_names += ('regctl', 'flannel_manifest')
+                    environment['provider']['config']['tools'] = {
+                        key: authority.raw[key] for key in tool_names}
                     software_name = document['use']['software']
                     software = (yaml.safe_load(none.read_bytes()) if software_name == 'operational-none'
                                 else yaml.safe_load((root / 'configs/profiles/software' /
@@ -192,15 +199,15 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     copy.write_text(yaml.safe_dump(document))
                     original_copy = copy.read_bytes()
                     original_software = (private / f'{index}-software.yaml').read_bytes()
-                    manifest = {'admissions': {str(case): {'experiment': str(copy),
-                                                          'admission': str(authority.path)}}}
+                    manifest = {'experiments': {str(case): {'experiment': str(copy),
+                                                          }}}
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private):
                         binding = test_utils.canonical_case_mapping(str(case), manifest)
                     self.assertEqual(binding['selection_sha256'],
                                      'sha256:'+hashlib.sha256(case.read_bytes()).hexdigest())
                     prepared = prepare_lock(resolve_experiment(copy))
                     if case.parent.name == 'benchmark_smoke':
-                        chain.update(manifest['admissions'])
+                        chain.update(manifest['experiments'])
                         policies.append(prepared.experiment.provider.config['delete_on_exit'])
                         fingerprints.append(prepared.resume_fingerprint)
                     if 'benchmark' in document:
@@ -229,7 +236,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     (private / f'{index}-software.yaml').write_bytes(original_software)
             self.assertEqual(policies, [False, False, True])
             self.assertEqual(len(set(fingerprints)), 1)
-            test_utils.validate_canonical_admissions(list(chain), {'admissions': chain})
+            test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
             # A fully valid later admission for another empty base still cannot seed this chain.
             final = next(reversed(chain))
             copy = Path(chain[final]['experiment'])
@@ -243,9 +250,9 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             admission_path = authority.root / 'other-admission.json'
             admission_path.write_text(json.dumps({**authority.raw, 'base_path': str(other_base)}))
             admission_path.chmod(0o600)
-            chain[final]['admission'] = str(admission_path)
+            # The changed composed environment alone must reject this chain.
             with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
-                test_utils.validate_canonical_admissions(list(chain), {'admissions': chain})
+                test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
 
     def test_explicit_manifest_is_closed_and_never_falls_back(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -287,7 +294,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         source = fixture.fresh_case(software=False, delete=True)
         prepared = prepare_lock(resolve_experiment(source))
         completed = fixture.invoke(installed_runtime=True, source=source)
-        context = {'prepared': prepared, 'admission': SimpleNamespace(evidence_root=fixture.evidence),
+        context = {'prepared': prepared, 'invocation': SimpleNamespace(evidence_root=fixture.evidence),
                    'run_id': completed.directory.name,
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
         path = completed.directory/'phase_leg.json'
@@ -328,7 +335,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             result['deployment_teardown'] = {'requested': False, 'status': 'not_requested',
                                                'detail': None}
             paths = {'experiment.lock': 'experiment_lock.json', 'native.log': 'native.log'}
-            context = {'prepared': prepared, 'admission': SimpleNamespace(evidence_root=root),
+            context = {'prepared': prepared, 'invocation': SimpleNamespace(evidence_root=root),
                        'run_id': nonce, 'lock_sha256': result['lock_sha256']}
             path = write_result_bundle(directory, result=result,
                                        expected_artifact_roles=tuple(paths), artifact_paths=paths)

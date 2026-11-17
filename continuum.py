@@ -323,15 +323,15 @@ def _report_fresh_phase_result(completion):
     return 0
 
 
-def _run_admitted_pilot(source, admission_path, *, verbose, handoff=None):
-    # The admitted path is staged before the coordinated legacy cutover.
+def _run_canonical(source, *, output_dir=None, verbose=False, handoff=None):
+    # The ordinary entry uses the installed canonical module contracts.
     from modules.infrastructure.qemu.sshd_admission import attest_sshd
     from modules.pilot_execution import PhaseLegFailure, run_pilot
 
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
     try:
         result_path = run_pilot(
-            source, admission_path, repo_root=Path(__file__).resolve().parent,
+            source, output_dir=output_dir, repo_root=Path(__file__).resolve().parent,
             attest_sshd=attest_sshd,
             **(handoff or {}),
         )
@@ -347,52 +347,34 @@ def _run_admitted_pilot(source, admission_path, *, verbose, handoff=None):
 
 
 def cli(argv=None):
-    """Dispatch the positional experiment through the admitted pilot or existing runner."""
+    """Run a canonical composed experiment through the installed coordinator."""
     parser_obj = argparse.ArgumentParser(
         formatter_class=make_wide(argparse.HelpFormatter, w=120, h=500)
     )
-
-    admission_path = os.environ.get("CONTINUUM_PILOT_ADMISSION")
-    run_id = os.environ.get('CONTINUUM_PILOT_RUN_ID')
-    expected_lock = os.environ.get('CONTINUUM_PILOT_EXPECTED_LOCK_SHA256')
-    expected_state = os.environ.get('CONTINUUM_PILOT_EXPECTED_STATE_SHA256')
-    handoff = {}
-    if expected_state is not None and (run_id is None or expected_lock is None):
-        parser_obj.error('predecessor state requires a paired runner handoff')
-    if run_id is not None or expected_lock is not None:
-        if admission_path is None or not admission_path:
-            parser_obj.error('runner handoff requires CONTINUUM_PILOT_ADMISSION')
-        if run_id is None or expected_lock is None:
-            parser_obj.error('runner run ID and expected lock must be supplied together')
-        handoff = {'run_id': run_id, 'expected_lock_sha256': expected_lock}
-        if expected_state is not None:
-            handoff['expected_state_sha256'] = expected_state
-    if admission_path is None:
-        parser_obj.add_argument(
-            "config", type=lambda x: input.start(parser_obj, x), help="benchmark config file"
-        )
-    else:
-        parser_obj.add_argument("config", help="benchmark config file")
-    parser_obj.add_argument("-v", "--verbose", action="store_true", help="increase verbosity level")
-
+    parser_obj.add_argument("config", help="canonical experiment YAML")
+    parser_obj.add_argument("--output-dir", help="separate private invocation output root")
+    parser_obj.add_argument("-v", "--verbose", action="store_true")
     arguments = parser_obj.parse_args(argv)
-    if admission_path is not None:
-        try:
-            if not admission_path:
-                raise ValueError("CONTINUUM_PILOT_ADMISSION requires a private receipt path")
-            return _run_admitted_pilot(arguments.config, admission_path, verbose=arguments.verbose,
-                                      **({'handoff': handoff} if handoff else {}))
-        except Exception as exc:  # pylint: disable=broad-exception-caught
-            logging.error("Continuum pilot failed: %s", exc, exc_info=arguments.verbose)
-            return 1
-
-    timestamp = set_logging(arguments)
-    arguments.config["timestamp"] = timestamp
-
-    input.print_input(arguments.config)
-
-    main(arguments)
-    return 0
+    if "CONTINUUM_PILOT_ADMISSION" in os.environ:
+        parser_obj.error("CONTINUUM_PILOT_ADMISSION is retired; use the environment profile")
+    run_id = os.environ.get("CONTINUUM_PILOT_RUN_ID")
+    expected_lock = os.environ.get("CONTINUUM_PILOT_EXPECTED_LOCK_SHA256")
+    expected_state = os.environ.get("CONTINUUM_PILOT_EXPECTED_STATE_SHA256")
+    if (run_id is None) != (expected_lock is None):
+        parser_obj.error("runner run ID and expected lock must be supplied together")
+    if expected_state is not None and run_id is None:
+        parser_obj.error("predecessor state requires a paired runner handoff")
+    handoff = {}
+    if run_id is not None:
+        handoff = {"run_id": run_id, "expected_lock_sha256": expected_lock}
+        if expected_state is not None:
+            handoff["expected_state_sha256"] = expected_state
+    try:
+        return _run_canonical(arguments.config, output_dir=arguments.output_dir,
+                              verbose=arguments.verbose, handoff=handoff)
+    except Exception as exc:  # pylint: disable=broad-exception-caught
+        logging.error("Continuum failed: %s", exc, exc_info=arguments.verbose)
+        return 1
 
 
 if __name__ == "__main__":
