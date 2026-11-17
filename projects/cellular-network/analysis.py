@@ -1,4 +1,4 @@
-"""Offline worked comparison of two explicitly accepted maintained translation runs."""
+"""Offline worked comparison of hash-bound maintained translation observations."""
 
 import argparse
 import csv
@@ -7,6 +7,13 @@ import io
 import json
 import math
 from pathlib import Path
+import re
+import tarfile
+from uuid import UUID
+
+from input.configuration.resolve_experiment import resolve_documents
+from input.configuration.resolved_lock import load_lock, prepare_lock
+from input.configuration.yaml_io import load_yaml_source
 
 from modules.benchmarks.text_translation.runtime import reextract_result
 
@@ -60,12 +67,104 @@ def check_hash(root, name, digest):
     return raw
 
 
-def load_catalog():
+def _selection_json(raw):
+    """Reject ambiguous external JSON rather than choose a duplicate field."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            require(key not in result, 'Duplicate external catalog field: ' + key)
+            result[key] = value
+        return result
+    return json.loads(raw, object_pairs_hook=pairs)
+
+
+def _catalog_policy(catalog):
+    """Only the two ordered observation blocks are replaceable outside Git."""
+    require(isinstance(catalog, dict) and isinstance(catalog.get('cases'), list)
+            and all(isinstance(case, dict) for case in catalog['cases']),
+            'Invalid external catalog structure')
+    return {**catalog, 'cases': [{key: value for key, value in case.items() if key != 'accepted'}
+                                 for case in catalog['cases']]}
+
+
+def _candidate_pair(catalog):
+    """A candidate selection names two distinct canonical UUIDs at one explicit source."""
+    observations = []
+    for case in catalog['cases']:
+        accepted = case.get('accepted')
+        require(isinstance(accepted, dict) and set(accepted) == {
+            'files', 'lock_sha256', 'preservation_file', 'run_id', 'source_commit'},
+            'External observation fields differ')
+        require(isinstance(accepted['source_commit'], str)
+                and re.fullmatch(r'[0-9a-f]{40}', accepted['source_commit']),
+                'Candidate source requires an explicit 40-hex commit')
+        run_id = accepted['run_id']
+        require(isinstance(run_id, str) and str(UUID(run_id)) == run_id,
+                'Candidate run requires a canonical UUID')
+        preserved = accepted['preservation_file']
+        require(isinstance(preserved, str), 'Preservation filename must be explicit')
+        files = accepted['files']
+        required = {'native-result/result.json', 'native-result/experiment_lock.json',
+                    'source.tar', 'portable-reextract.json'}
+        require(preserved not in required and isinstance(files, dict)
+                and set(files) == required | {preserved}
+                and all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+                        for value in files.values())
+                and accepted['lock_sha256'] == files['native-result/experiment_lock.json'],
+                'External observation pins differ from the closed file contract')
+        observations.append(accepted)
+    require(len(observations) == 2
+            and len({row['run_id'] for row in observations}) == 2
+            and len({row['source_commit'] for row in observations}) == 1,
+            'Candidate pair requires distinct runs at the same explicit source')
+
+
+def load_catalog(catalog_path=None, catalog_sha256=None):
     """Verify runnable file identities separately from historical accepted locks."""
     catalog = json.loads((PROJECT / 'cases.json').read_bytes())
     for name, digest in catalog['runnable_files'].items():
         check_hash(PROJECT, name, digest)
-    return catalog
+    if catalog_path is None and catalog_sha256 is None:
+        return catalog
+    require(catalog_path is not None and isinstance(catalog_sha256, str)
+            and re.fullmatch(r'[0-9a-f]{64}', catalog_sha256),
+            'External catalog path and SHA-256 must be supplied together')
+    path = Path(catalog_path).absolute()
+    require(path.stat().st_size <= 1024**2, 'External catalog exceeds one MiB')
+    selected = _selection_json(check_hash(path.parent.resolve(strict=True), path.name,
+                                          catalog_sha256))
+    require(encode(_catalog_policy(selected)) == encode(_catalog_policy(catalog)),
+            'External catalog changes immutable case policy or runnable identities')
+    _candidate_pair(selected)
+    return selected
+
+
+def _candidate_policy(root, case):
+    """Compare a candidate's saved lock with canonical intent using public offline APIs."""
+    accepted = case['accepted']
+    raw = check_hash(root, 'native-result/experiment_lock.json', accepted['lock_sha256'])
+    actual, _ = load_lock(root / 'native-result/experiment_lock.json')
+    experiment, _ = load_yaml_source(PROJECT / case['configuration'])
+    software, _ = load_yaml_source(PROJECT / 'software.yaml')
+    environment = {'provider': {'name': 'qemu', 'config': {
+        'base_path': actual.provider.config['base_path'],
+        'ip': dict(actual.provider.config['ip']), 'cpu_pin': True, 'netperf': False,
+        'delete_on_exit': True, 'guest_release': '20.04', 'external_physical_machines': [],
+    }}}
+    expected = resolve_documents(experiment, environment, software, actual.sources)
+    require(prepare_lock(expected).serialized == raw, 'Candidate canonical native policy differs')
+    result = json.loads(read_file(root, 'native-result/result.json'))
+    options = dict(actual.benchmark.config)
+    options.pop('image_pins')
+    require(encode(result['resolved_inputs']) == encode(options),
+            'Candidate result differs from locked policy')
+    archive = check_hash(root, 'source.tar', accepted['files']['source.tar'])
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode='r:') as source:
+            comment = source.pax_headers.get('comment')
+    except tarfile.TarError as error:
+        raise ValueError('Candidate source archive has no readable Git commit comment') from error
+    require(comment == accepted['source_commit'], 'Candidate source archive commit claim differs')
 
 
 def read_case(case_id, root, accepted):
@@ -125,22 +224,29 @@ def read_case(case_id, root, accepted):
     return row
 
 
-def analyze(standard, verizon):
+def analyze(standard, verizon, *, catalog_path=None, catalog_sha256=None):
     """Compare the two catalog-bound observations, without loading a model or starting guests."""
-    catalog = load_catalog()
+    catalog = (load_catalog() if catalog_path is None and catalog_sha256 is None else
+               load_catalog(catalog_path, catalog_sha256))
     roots = (Path(standard).resolve(), Path(verizon).resolve())
     rows = [read_case(case['id'], root, case['accepted'])
             for case, root in zip(catalog['cases'], roots)]
+    if catalog_path is not None:
+        for case, root in zip(catalog['cases'], roots):
+            _candidate_policy(root, case)
     require(len({row['run_id'] for row in rows}) == 2, 'Case invocations must be distinct')
     for name in ('corpus.fixture.json', 'outputs.json', 'resources.requested.json'):
         relative = 'native-result/benchmark/' + name
         require(read_file(roots[0], relative) == read_file(roots[1], relative),
                 'Selected fixture/output/resource comparison differs: ' + name)
-    return {'schema_version': 1, 'study': 'R14 maintained worked comparison',
-            'metric_unit': 'milliseconds', 'aggregation': 'raw per-invocation means',
-            'cases': rows, 'limitations': LIMITATIONS,
-            'runnable_files': catalog['runnable_files'],
-            'replay_matrix': catalog['replay_matrix']}
+    report = {'schema_version': 1, 'study': 'R14 maintained worked comparison',
+              'metric_unit': 'milliseconds', 'aggregation': 'raw per-invocation means',
+              'cases': rows, 'limitations': LIMITATIONS,
+              'runnable_files': catalog['runnable_files'],
+              'replay_matrix': catalog['replay_matrix']}
+    if catalog_path is not None:
+        report['selection_sha256'] = catalog_sha256
+    return report
 
 
 def write_outputs(directory, report):
@@ -171,8 +277,13 @@ def main():
     parser.add_argument('standard', type=Path, help='Preserved standard evidence root')
     parser.add_argument('verizon', type=Path, help='Preserved Verizon evidence root')
     parser.add_argument('output', type=Path, help='New output directory')
+    parser.add_argument('--catalog', type=Path, help='External candidate catalog with new run pins')
+    parser.add_argument('--catalog-sha256', help='SHA-256 of the exact external catalog bytes')
     args = parser.parse_args()
-    write_outputs(args.output, analyze(args.standard, args.verizon))
+    if (args.catalog is None) != (args.catalog_sha256 is None):
+        parser.error('--catalog and --catalog-sha256 must be supplied together')
+    write_outputs(args.output, analyze(args.standard, args.verizon,
+        catalog_path=args.catalog, catalog_sha256=args.catalog_sha256))
 
 
 if __name__ == '__main__':
