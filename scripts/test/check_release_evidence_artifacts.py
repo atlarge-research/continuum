@@ -6,12 +6,18 @@
 from __future__ import annotations
 
 import csv
+import base64
 from dataclasses import dataclass
+import hashlib
 import json
+import math
 import os
 import re
 from pathlib import Path
 from typing import Optional
+from types import SimpleNamespace
+from uuid import UUID
+import zlib
 
 import yaml
 
@@ -119,6 +125,19 @@ CONTROL_PLANE_TRACE_COLUMNS = (
     "kubelet_pod_received (s)",
     "kubelet_applied_sandbox (s)",
     "started_application (s)",
+)
+OPERATIONAL_CASES = (
+    'configs/experiments/smoke/infra_one_vm.yaml',
+    'configs/experiments/smoke/software_k8s_two_vm.yaml',
+    'configs/experiments/smoke/network_netperf_two_vm.yaml',
+    'configs/experiments/benchmark_smoke/01_infra_k8s_three_vm.yaml',
+    'configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml',
+    'configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml',
+)
+CANONICAL_METADATA_FIELDS = (
+    'execution_contract', 'run_id', 'lock_sha256', 'invocation_directory', 'receipt_path',
+    'receipt_sha256', 'case_binding', 'deployment_state', 'predecessor_state_sha256',
+    'stdout', 'stderr',
 )
 CLOUD_AUDIT_PREREQ_STATUS_TITLE_BY_SUITE = {
     "smoke": "smoke suite prerequisites",
@@ -875,9 +894,23 @@ def _check_network_emulation_evidence(
             retained_results = results_by_doc.get(claim.evidence_doc, {}).get(config_path, [])
             if not retained_results:
                 continue
+            canonical_results = [result for result in retained_results
+                                 if result.get('execution_contract') == 'canonical-v2']
+            if canonical_results:
+                retained_results = canonical_results
 
             has_evidence = False
             for result in retained_results:
+                if result.get('execution_contract') == 'canonical-v2':
+                    try:
+                        entry = _read_canonical_result(root, result)
+                        _check_canonical_network_claim(entry)
+                        has_evidence = True
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                        pass  # Keep the missing native-evidence diagnostic below.
+                    if has_evidence:
+                        break
+                    continue
                 success_reason = result.get("success_reason", "")
                 if not isinstance(success_reason, str):
                     success_reason = ""
@@ -1337,6 +1370,27 @@ def _check_evidence_doc_cleanup_claims(
         runtime_targets = fields.get("Runtime targets", "")
         if not _runtime_targets_claim_cleanup(runtime_targets):
             continue
+        canonical = []
+        for artifact in artifacts:
+            if artifact.kind == 'test-results' and artifact.evidence_doc == evidence_doc:
+                try:
+                    canonical.extend(result for result in _load_json(artifact.path)['results']
+                                     if result.get('execution_contract') == 'canonical-v2')
+                except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+        if canonical:
+            try:
+                entries = [_read_canonical_result(root, result) for result in canonical]
+                deleted = [entry for entry in entries
+                           if entry.prepared.experiment.provider.config['delete_on_exit'] is True]
+                if deleted:
+                    continue  # The readers checked exact requested and successful teardown.
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+            issues.append(EvidenceArtifactIssue(
+                'evidence-doc-cleanup-claim-missing-teardown-evidence',
+                f'{evidence_doc} claims cleanup/teardown without verified canonical requested teardown'))
+            continue
         success_reasons = success_reasons_by_doc.get(evidence_doc, [])
         if any("teardown_verified" in success_reason for success_reason in success_reasons):
             continue
@@ -1635,6 +1689,9 @@ def _check_test_results(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssu
             )
         ]
 
+    if not isinstance(payload, dict):
+        return [EvidenceArtifactIssue('artifact-json-invalid',
+                                      f'{artifact.path}: expected a test-results mapping')]
     artifacts_dir_path = None
     timestamp = payload.get("timestamp")
     if not isinstance(timestamp, str) or not timestamp.strip():
@@ -1770,7 +1827,9 @@ def _check_test_results(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssu
                 )
             )
         execution_time = result.get("execution_time")
-        if not isinstance(execution_time, (int, float)) or execution_time < 0:
+        if (isinstance(execution_time, bool) or not isinstance(execution_time, (int, float))
+            or isinstance(execution_time, float) and not math.isfinite(execution_time)
+            or execution_time < 0):
             issues.append(
                 EvidenceArtifactIssue(
                     "test-results-entry-execution-time-invalid",
@@ -1841,6 +1900,13 @@ def _check_test_results(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssu
                 )
             )
         issues.extend(_check_test_result_metadata(artifact, index, result))
+        if 'execution_contract' in result:
+            try:
+                _read_canonical_result(_repo_root_for_artifact(artifact), result)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                issues.append(EvidenceArtifactIssue('canonical-result-invalid',
+                    f'{artifact.path} results[{index}]: {exc}'))
+            continue
         success_reason = result.get("success_reason")
         if not isinstance(success_reason, str) or not success_reason.strip():
             issues.append(
@@ -1881,6 +1947,416 @@ def _check_test_results(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssu
     return issues
 
 
+def _read_canonical_result(root, result):
+    """Re-read one current invocation, never interpreting a legacy success string as proof."""
+    # Keep the historical artifact-only path free of runtime module initialization.
+    # pylint: disable=import-outside-toplevel
+    from input.configuration.resolve_experiment import resolve_experiment
+    from input.configuration.resolved_lock import load_lock, prepare_lock
+    from modules.infrastructure.qemu.phase_attempt import _private_bytes
+    from modules.benchmarks.result_bundle import load_result_bundle
+    from scripts.test.support import e2e_utils
+
+    if (result.get('success') is not True or type(result.get('exit_code')) is not int
+        or result['exit_code'] != 0 or result.get('timed_out') is not False):
+        raise ValueError('canonical child failed, timed out or lacks an actual zero exit code')
+    if (result['execution_contract'] != 'canonical-v2'
+        or not re.fullmatch('[0-9a-f]{32}', result['run_id'])
+        or UUID(hex=result['run_id']).version != 4):
+        raise ValueError('expected canonical contract and current UUID4')
+    directory = Path(result['invocation_directory'])
+    if (not directory.is_absolute() or directory.resolve(strict=True) != directory
+        or directory.name != result['run_id']):
+        raise ValueError('invocation directory differs from current UUID')
+    lock = _private_bytes(directory / 'experiment_lock.json')
+    experiment, _plan = load_lock(directory / 'experiment_lock.json')
+    prepared = prepare_lock(experiment)
+    selection = Path(result['config_path'])
+    if not selection.is_absolute():
+        selection = root / selection
+    selection = selection.resolve(strict=True)
+    selection.relative_to(root.resolve())
+    binding = result['case_binding']
+    expected_binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
+        str(selection): {key: binding[key] for key in ('experiment', 'admission')}}})
+    if binding != expected_binding:
+        raise ValueError('public selection or private executed experiment identity changed')
+    # Include every composed SourceIdentity, even when a changed profile preserves semantics.
+    current = prepare_lock(resolve_experiment(Path(binding['experiment'])))
+    if prepared.serialized != lock or current.serialized != lock:
+        raise ValueError('complete composed prepared lock differs from saved invocation')
+    streams = {}
+    for name in ('stdout', 'stderr'):
+        path = Path(result[name+'_artifact'])
+        if path.resolve(strict=True) != path:
+            raise ValueError('canonical stream path contains a symlink')
+        streams[name] = path.read_text(encoding='utf-8')
+        if result.get(name) != streams[name]:
+            raise ValueError('canonical summary differs from captured '+name)
+    criteria = {}
+    config_path = root / TEST_CONFIG_PATH
+    if config_path.is_file():
+        config = _load_json(config_path)
+        criteria.update(config.get('success_detection', {}))
+        if selection.parent.name == 'benchmark_smoke':
+            criteria.update(config['test_suites']['benchmark_smoke']['success_detection'])
+    context = {'prepared': prepared, 'run_id': result['run_id'],
+               'admission': SimpleNamespace(evidence_root=directory.parent),
+               'lock_sha256': result['lock_sha256'], 'success_detection': criteria}
+    success, reason, observed = e2e_utils.detect_canonical_success(
+        streams['stdout'], streams['stderr'], result['exit_code'], context)
+    if not success or any(result.get(key) != value for key, value in observed.items()):
+        raise ValueError('canonical receipt binding failed: '+reason)
+    if experiment.run.required_prior_phase is not None:
+        predecessor = _private_bytes(directory / 'predecessor_state.json')
+        if result.get('predecessor_state_sha256') != _sha256(predecessor):
+            raise ValueError('canonical predecessor state handoff differs')
+    receipt_path = Path(result['receipt_path'])
+    receipt = _load_json(receipt_path)
+    if receipt_path.name == 'result.json':
+        receipt = load_result_bundle(directory)
+        if experiment.benchmark.descriptor.name == 'empty':
+            _check_canonical_trace(directory, receipt)
+    if experiment.infrastructure.network.trace_pair is not None:
+        pin = (receipt['artifacts']['infrastructure.replay_validation']
+               if receipt_path.name == 'result.json' else receipt['replay_validation'])
+        _check_canonical_replay(json.loads(_private_bytes(directory / pin['path'])),
+                                required=experiment.provider.config['netperf'])
+    return SimpleNamespace(prepared=prepared, directory=directory, receipt=receipt,
+                           result=result, selection=selection)
+
+
+def _check_canonical_network_claim(entry):
+    """Read the bound native link report; current claims never fall back to legacy NDJSON."""
+    from scripts.test.support import e2e_utils  # pylint: disable=import-outside-toplevel
+    from dataclasses import asdict
+    from infrastructure.directed_links import (
+        NetperfObservation, collect_observations, plan_netperf, plan_static_links, render_tc,
+    )
+    from modules.infrastructure.qemu.deployment_state import GuestAllocation
+    from modules.infrastructure.qemu.tc_policy import compare
+
+    if (entry.directory / 'deployment_state.json').is_file():
+        e2e_utils._canonical_network_result(entry.directory, entry.prepared)
+        return
+    # Full benchmark bundles retain the native guest bindings in the pinned report,
+    # while phase-only receipts additionally retain their deployment-state snapshot.
+    pin = entry.receipt['artifacts']['infrastructure.network_validation']
+    report = _load_json(entry.directory / pin['path'])
+    if (type(report.get('schema_version')) is not int or report['schema_version'] != 1
+        or report.get('status') != 'complete'):
+        raise ValueError('canonical network report is incomplete')
+    guests = tuple(GuestAllocation(**row) for row in report['allocations'])
+    infrastructure = entry.prepared.experiment.infrastructure
+    links = plan_static_links(infrastructure.network, infrastructure.resources, guests,
+                              endpoint_pairs=infrastructure.network.endpoint_pairs)
+    plain = lambda rows: json.loads(json.dumps([asdict(row) for row in rows], default=str))
+    if report['links'] != plain(links):
+        raise ValueError('canonical network report differs from its exact directed plan')
+    bindings = {row['vm_id']: row for row in report['bindings']}
+    if len(bindings) != len(guests) or any(
+        any(bindings[guest.vm_id][key] != getattr(guest, key) for key in ('owner_id', 'name', 'ip'))
+        for guest in guests):
+        raise ValueError('canonical network allocations and native bindings differ')
+    if any(bindings[row['vm_id']]['name'] != row['guest_name'] for row in entry.receipt['placements']):
+        raise ValueError('canonical network bindings differ from benchmark placement')
+    interfaces = {int(key): value for key, value in report['interfaces'].items()}
+    commands = render_tc(links, interfaces)
+    expected = 'passed_selected_policy_fields' if commands else 'not_applicable_no_shaped_links'
+    if report['effective_tc_comparison'] != expected:
+        raise ValueError('canonical native traffic-control policy is unverified')
+    for vm_id, argv in commands.items():
+        native = report['native_tc'][str(vm_id)]
+        observed = report['effective_tc'][str(vm_id)]
+        if (json.loads(native['raw']) != native['data'] or json.loads(json.dumps(compare(
+            argv, interfaces[vm_id], native['data'], observed['filter']['raw']))) !=
+                report['effective_tc_fields'][str(vm_id)]):
+            raise ValueError('canonical native traffic-control observations differ')
+    if entry.prepared.experiment.provider.config['netperf']:
+        probes = plan_netperf(links)
+        observations = tuple(NetperfObservation(**row) for row in report['observations'])
+        if report['probes'] != plain(probes) or report['measurements'] != plain(
+                collect_observations(probes, observations)):
+            raise ValueError('canonical netperf measurements differ from native observations')
+
+
+def _sha256(raw):
+    return 'sha256:'+hashlib.sha256(raw).hexdigest()
+
+
+def _check_canonical_replay(report, *, required):
+    """Verify finalized embedded native proof without original guest paths or captures."""
+    from infrastructure import replay as guest_replay, replay_evidence  # pylint: disable=import-outside-toplevel
+
+    if (report.get('status') != 'complete' or report.get('cleanup') != 'verified'
+        or not report.get('endpoints')
+        or any(entry.get('cleanup') != 'verified' for entry in report['endpoints'])):
+        raise ValueError('replay lacks finalized ordinary cleanup')
+    entries = report.get('finite_validation', [])
+    if not required and not entries:
+        return  # The ordinary unlogged default has no direct finite qualification claim.
+    if (not entries or {entry['vm_id'] for entry in entries} !=
+        {entry['vm_id'] for entry in report['endpoints']} or len(entries) != len(report['endpoints'])):
+        raise ValueError('replay finite proof does not cover its exact endpoints')
+    encoded = 0
+    for entry in entries:
+        if entry.get('cleanup') != 'verified' or entry['specification'].get('validation') is not True:
+            raise ValueError('replay finite invocation cleanup or scope differs')
+        context = guest_replay.Replay(entry['specification'])
+        ready, final = entry['observer_ready'], entry['observer_final']
+        if (ready.get('ready') is not True or ready.get('invocation_id') != context.invocation_id
+            or ready.get('spec_sha256') != context.digest or ready.get('lease_seconds') != 60
+            or final.get('status') != 'ok' or final.get('result', {}).get('stopped') is not True
+            or final['result'].get('spec_sha256') != context.digest):
+            raise ValueError('replay capture attachment or owned cleanup acknowledgement differs')
+        ordinary, = (row for row in report['endpoints'] if row['vm_id'] == entry['vm_id'])
+        comparable = lambda spec: {key: value for key, value in spec.items()
+                                   if key not in ('invocation_id', 'validation', 'traces')}
+        if (ordinary['specification'].get('validation', False) is not False
+            or comparable(ordinary['specification']) != comparable(entry['specification'])
+            or any(ordinary['specification']['traces'][direction]['sha256'] !=
+                   entry['specification']['traces'][direction]['sha256']
+                   for direction in ('uplink', 'downlink'))):
+            raise ValueError('finite replay build, traces or routes differ from ordinary replay')
+        files = entry['raw_files']
+        if set(files) != {'uplink.log', 'downlink.log', 'physical.pcap', 'tun.pcap',
+                          'physical.stderr', 'tun.stderr', 'observation.json'}:
+            raise ValueError('replay finalized native file set is incomplete')
+        raw = {}
+        for name, row in files.items():
+            encoded += len(row['gzip_base64'])
+            if encoded > 8 * 1024 * 1024:
+                raise ValueError('replay portable encoded byte cap')
+            decoder = zlib.decompressobj(31)
+            try:
+                body = decoder.decompress(base64.b64decode(row['gzip_base64'], validate=True),
+                                          replay_evidence.CAP)
+            except zlib.error as exc:
+                raise ValueError('invalid compressed native replay body') from exc
+            if (not decoder.eof or decoder.unused_data or decoder.unconsumed_tail
+                or type(row['bytes']) is not int or not 0 < len(body) == row['bytes'] < replay_evidence.CAP
+                or hashlib.sha256(body).hexdigest() != row['sha256']):
+                raise ValueError('replay native body is corrupt, partial or oversized')
+            raw[name] = body
+        for name in ('physical.stderr', 'tun.stderr'):
+            if re.findall(rb'^([0-9]+) packets dropped by kernel$', raw[name], re.MULTILINE) != [b'0']:
+                raise ValueError('replay native capture drop accounting is absent or nonzero')
+        observation = json.loads(raw['observation.json'])
+        observation.update(endpoint=str(context.address.ip),
+                           management=entry['specification']['management_destinations'],
+                           proof_start=entry['proof_start'], proof_end=entry['proof_end'])
+        def parsed(snapshot):
+            counters = replay_evidence.counters(snapshot['raw'], context.comment, context.targets,
+                                                context.interface, observation['tun'])
+            return {**snapshot, 'counters': counters}
+        for name in ('before', 'after', 'proof_start', 'proof_end'):
+            observation[name] = parsed(observation[name])
+        actual = replay_evidence.prove(raw, observation, entry['exchanges'], entry['management'],
+                                      parsed(entry['guard_before']), parsed(entry['guard_after']))
+        if json.loads(json.dumps(actual)) != entry['proof']:
+            raise ValueError('replay finite proof differs from exact finalized native inputs')
+
+
+def _check_canonical_trace(directory, receipt):
+    """Re-analyze exact R03 operands; clock-held collection cannot qualify strict timing."""
+    from projects.columbo import analysis  # pylint: disable=import-outside-toplevel
+
+    artifacts = receipt['artifacts']
+    manifest_path = directory / artifacts['manifest.json']['path']
+    def bounded(path, cap):
+        with path.open('rb') as stream:
+            raw = stream.read(cap + 1)
+        if len(raw) > cap:
+            raise ValueError('R03 analysis document exceeds its existing byte cap')
+        return analysis.decode(raw)
+    annotated = bounded(directory / artifacts['annotated.json']['path'], analysis.OUTPUT_CAP)
+    actual = analysis.analyze(bounded(manifest_path, analysis.PROOF_CAP), manifest_path.parent)
+    if (not actual.get('analysis_complete') or actual.get('holds') or actual != annotated
+        or len(actual.get('timings', [])) != 6):
+        raise ValueError('R03 trace analysis remains incomplete or held')
+    expected = {row['column']: row['offset_seconds'] for row in actual['timings']}
+    if (set(expected) != set(CONTROL_PLANE_TRACE_COLUMNS)
+        or any(isinstance(value, bool) or not isinstance(value, (int, float))
+               or not math.isfinite(value) or value < 0 for value in expected.values())):
+        raise ValueError('R03 requires six finite nonnegative offsets')
+    with (directory / artifacts['timings.csv']['path']).open(encoding='utf-8', newline='') as stream:
+        rows = list(csv.DictReader(stream))
+    if len(rows) != 1 or set(rows[0]) != set(expected):
+        raise ValueError('R03 timing CSV must contain its exact six-event row')
+    if any(not math.isfinite(float(rows[0][key])) or float(rows[0][key]) != value
+           for key, value in expected.items()):
+        raise ValueError('R03 timing CSV differs from exact native re-analysis')
+
+
+def _check_canonical_retained_chain(entries):
+    """Bind the three immutable phase observations and the final guarded transaction."""
+    from modules.pilot_execution import _retained_document  # pylint: disable=import-outside-toplevel
+    from modules.infrastructure.qemu.phase_attempt import _private_bytes
+
+    first, software, benchmark = entries
+    directories = [entry.directory for entry in entries]
+    locks = [_private_bytes(path / 'experiment_lock.json') for path in directories]
+    initial = _private_bytes(first.directory / 'deployment_state.json')
+    installed = _private_bytes(software.directory / 'deployment_state.json')
+    for entry, prior_state, prior_lock in ((software, initial, locks[0]),
+                                          (benchmark, installed, locks[1])):
+        if (_private_bytes(entry.directory / 'predecessor_state.json') != prior_state
+            or _private_bytes(entry.directory / 'predecessor_lock.json') != prior_lock
+            or entry.result.get('predecessor_state_sha256') != _sha256(prior_state)):
+            raise ValueError('retained predecessor differs from the preceding immutable leg')
+    states = [json.loads(raw) for raw in (initial, installed)]
+    deployment_id = str(UUID(hex=first.result['run_id']))
+    fingerprint = first.prepared.resume_fingerprint
+    if (any(state['deployment_id'] != deployment_id for state in states)
+        or states[0]['guests'] != states[1]['guests']
+        or any(entry.prepared.resume_fingerprint != fingerprint for entry in entries)
+        or any(entry.prepared.experiment.provider.config['base_path'] !=
+               first.prepared.experiment.provider.config['base_path'] for entry in entries)):
+        raise ValueError('retained deployment, guests, base or resume fingerprint changed')
+    retained = benchmark.directory / 'retained'
+    if (_private_bytes(retained / 'software_state.json') != installed
+        or _private_bytes(retained / 'software_leg.json') !=
+            _private_bytes(software.directory / 'retained_leg.json')):
+        raise ValueError('final bundle does not bind this retained software observation')
+    for phase, started_name, completed_name, prior_state, prior_lock, lock in (
+        ('software', 'software_attempt.json', 'software_attempt_completed.json', initial, locks[0], locks[1]),
+        ('benchmark', 'benchmark_attempt.json', 'benchmark_attempt_completed.json', installed, locks[1], locks[2]),
+    ):
+        started_raw, started = _retained_document(retained / started_name)
+        _completed_raw, completed = _retained_document(retained / completed_name)
+        expected_started = {
+            'kind': 'ContinuumPhaseAttempt', 'schema_version': 1, 'status': 'started',
+            'deployment_id': deployment_id, 'phase': phase, 'resume_fingerprint': fingerprint,
+            'predecessor_state_sha256': _sha256(prior_state),
+            'predecessor_lock_sha256': _sha256(prior_lock), 'intended_lock_sha256': _sha256(lock),
+            'same_source_revision': 'operator-precondition',
+        }
+        expected_completed = {
+            'kind': 'ContinuumPhaseAttemptCompletion', 'schema_version': 1, 'status': 'completed',
+            'started_sha256': _sha256(started_raw), 'deployment_id': deployment_id,
+            'phase': phase, 'resume_fingerprint': fingerprint, 'lock_sha256': _sha256(lock),
+        }
+        if (set(started) != set(expected_started) | {'attempt_id'}
+            or type(started.get('schema_version')) is not int
+            or type(completed.get('schema_version')) is not int
+            or str(UUID(started['attempt_id'])) != started['attempt_id']
+            or any(started.get(key) != value for key, value in expected_started.items())
+            or set(completed) != set(expected_completed) | {'state_sha256'}
+            or any(completed.get(key) != value for key, value in expected_completed.items())
+            or not re.fullmatch('sha256:[0-9a-f]{64}', completed['state_sha256'])
+            or phase == 'software' and completed['state_sha256'] != _sha256(installed)):
+            raise ValueError('retained guarded phase attempt or completion differs')
+    _raw, transaction = _retained_document(retained / 'transaction.json')
+    if transaction != {
+        'delete_requested': True, 'deployment_teardown': 'succeeded', 'attempt_armed': True,
+        'phase_completed': 'benchmark', 'primary_failure_type': None,
+        'cleanup_failures': [], 'uncertain_resources': [],
+    } or transaction.get('delete_requested') is not True or transaction.get('attempt_armed') is not True:
+        raise ValueError('final retained transaction lacks successful guarded teardown')
+
+
+def _canonical_live_source(root, artifact):
+    """Check the recorded live-checkout precondition, not a Git claim inferred from a lock."""
+    from scripts.test import check_release_pretag as pretag  # pylint: disable=import-outside-toplevel
+
+    fields = _evidence_table_fields(artifact.evidence_path.read_text(encoding='utf-8'))
+    recorded = fields.get('Git commit', '')
+    current = pretag._current_git_commit(root)  # pylint: disable=protected-access
+    status = pretag._git_status_porcelain(root)  # pylint: disable=protected-access
+    if (not re.fullmatch('[0-9a-f]{40}', recorded) or current is None or status is None
+        or status.strip() or Path(fields.get('Live checkout', '')) != root
+        or not pretag._is_clean_tree_state(fields.get('Tree state', ''))):
+        raise ValueError('frozen operational evidence requires recorded clean live-checkout Git context')
+    if recorded != current:
+        issue = pretag._source_commit_mismatch_issue(root, artifact.evidence_doc, recorded, current)
+        if issue is not None:
+            raise ValueError(issue.detail)
+    return recorded
+
+
+def _check_canonical_operational_passes(root, artifacts):
+    """Check two explicit four-summary/six-execution passes, without latest-file discovery."""
+    groups, sources, run_ids, issues = {}, set(), set(), []
+    active = False
+    for artifact in artifacts:
+        text = artifact.evidence_path.read_text(encoding='utf-8')
+        commands = [line.strip().strip('`') for line in text.splitlines()]
+        commands.extend(_normalize_field_value(cells[1]) for line in text.splitlines()
+                        if line.startswith('| ') and len(cells := _markdown_cells(line)) >= 2
+                        and cells[0] == 'Command')
+        if not any(re.match(r'(?:sh|/usr/bin/sh) scripts/test/run_smoke_host.sh operational_regression(?:\s|$)',
+                            value) for value in commands):
+            continue
+        command = _recorded_runner_command(artifact.evidence_doc, text,
+                                          'sh scripts/test/run_smoke_host.sh operational_regression')
+        if command.startswith('sudo '):
+            continue  # Exact frozen historical documents remain readable, never current passes.
+        active = True
+        if artifact.kind != 'test-results':
+            continue
+        try:
+            payload = _load_json(artifact.path)
+            results = payload['results']
+            selected = []
+            for result in results:
+                path = Path(result['config_path'])
+                selected.append(path.relative_to(root).as_posix() if path.is_absolute()
+                                else path.as_posix())
+            if not any(path in OPERATIONAL_CASES for path in selected):
+                continue
+            if (not results or any(path not in OPERATIONAL_CASES for path in selected)
+                or any(type(payload.get(key)) is not int for key in ('total_tests', 'passed', 'failed'))
+                or payload['total_tests'] != len(results) or payload['passed'] != len(results)
+                or payload['failed'] != 0):
+                raise ValueError('current operational summary has incorrect execution counts')
+            sources.add(_canonical_live_source(root, artifact))
+            if artifact.path.resolve(strict=True) != artifact.path:
+                raise ValueError('operational summary path contains a symlink')
+            if artifact.path.parent.name != 'test_results' or artifact.path.parent.parent.name != '.continuum':
+                raise ValueError('operational summary is outside its named scenario result directory')
+            scenario = artifact.path.parents[2]
+            expected = {
+                'infra_one_vm': OPERATIONAL_CASES[:1],
+                'software_k8s_two_vm': OPERATIONAL_CASES[1:2],
+                'network_netperf_two_vm': OPERATIONAL_CASES[2:3],
+                'benchmark_k8s_resume': OPERATIONAL_CASES[3:],
+            }
+            if tuple(selected) != expected.get(scenario.name):
+                raise ValueError('operational summary does not contain its exact ordered selected cases')
+            rows = []
+            for result in results:
+                entry = _read_canonical_result(root, result)
+                if (entry.result['run_id'] in run_ids
+                    or Path(entry.prepared.experiment.provider.config['base_path']) != scenario):
+                    raise ValueError('operational invocation reused or bound to another scenario root')
+                run_ids.add(entry.result['run_id'])
+                rows.append(entry)
+            group = groups.setdefault(scenario.parent, {})
+            if scenario.name in group:
+                raise ValueError('operational pass reuses a scenario summary')
+            group[scenario.name] = rows
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            issues.append(EvidenceArtifactIssue('canonical-operational-pass-invalid',
+                                               f'{artifact.path}: {exc}'))
+    if not active:
+        return []
+    if len(groups) != 2 or len(sources) != 1 or len(run_ids) != 12:
+        issues.append(EvidenceArtifactIssue('canonical-operational-pass-count',
+            'Require two distinct passes, four summaries/six executions each, one source and twelve UUIDs'))
+    for base, scenarios in groups.items():
+        try:
+            if len(scenarios) != 4:
+                raise ValueError('operational pass requires four distinct scenario summaries')
+            for scenario, entries in scenarios.items():
+                policies = [entry.prepared.experiment.provider.config['delete_on_exit'] for entry in entries]
+                if policies != ([False, False, True] if scenario == 'benchmark_k8s_resume' else [True]):
+                    raise ValueError('operational retained/final teardown policy differs')
+            _check_canonical_retained_chain(scenarios['benchmark_k8s_resume'])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            issues.append(EvidenceArtifactIssue('canonical-operational-chain-invalid', f'{base}: {exc}'))
+    return issues
+
+
 def _check_test_result_metadata(
     artifact: EvidenceArtifact,
     index: int,
@@ -1914,7 +2390,10 @@ def _check_test_result_metadata(
         ]
 
     issues = []
-    for field in REQUIRED_TEST_RESULT_METADATA_FIELDS:
+    fields = REQUIRED_TEST_RESULT_METADATA_FIELDS
+    if 'execution_contract' in result:
+        fields += CANONICAL_METADATA_FIELDS
+    for field in fields:
         if metadata.get(field) == result.get(field):
             continue
         issues.append(
@@ -2648,8 +3127,11 @@ def _csv_has_complete_control_plane_trace(table_path: Path) -> bool:
                         complete = False
                         break
                     try:
-                        float(value)
+                        number = float(value)
                     except ValueError:
+                        complete = False
+                        break
+                    if not math.isfinite(number):
                         complete = False
                         break
                 if complete:
@@ -2685,10 +3167,27 @@ def _check_full_control_plane_trace_claims(
         evidence_text = evidence_path.read_text(encoding="utf-8")
         if not _claims_full_control_plane_trace(evidence_text):
             continue
-        if any(
+        historical = _recorded_runner_command(evidence_doc, evidence_text,
+            'sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_trace_parity').startswith('sudo ')
+        if historical and any(
             _benchmark_manifest_has_complete_control_plane_trace(manifest)
             for manifest in manifests_by_doc.get(evidence_doc, [])
         ):
+            continue
+        current = False
+        for artifact in artifacts:
+            if artifact.evidence_doc != evidence_doc or artifact.kind != 'test-results':
+                continue
+            try:
+                for result in _load_json(artifact.path)['results']:
+                    if result.get('execution_contract') != 'canonical-v2':
+                        continue
+                    entry = _read_canonical_result(root, result)
+                    if entry.prepared.experiment.benchmark is not None:
+                        current |= entry.prepared.experiment.benchmark.descriptor.name == 'empty'
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+        if current:
             continue
         issues.append(
             EvidenceArtifactIssue(
@@ -3582,6 +4081,7 @@ def find_artifact_issues(root: Path = ROOT) -> list[EvidenceArtifactIssue]:
 
     for artifact in artifacts:
         issues.extend(check_artifact(artifact))
+    issues.extend(_check_canonical_operational_passes(root, artifacts))
     issues.extend(_check_evidence_doc_context(root))
     issues.extend(_check_evidence_doc_runner_context_fields(artifacts))
     issues.extend(_check_test_result_dates_match_evidence_docs(artifacts))
@@ -3628,6 +4128,7 @@ def main() -> int:
             print("FAIL %s %s" % (artifact.kind, artifact.path))
         else:
             print("OK %s %s" % (artifact.kind, artifact.path))
+    issues.extend(_check_canonical_operational_passes(ROOT, artifacts))
     issues.extend(_check_evidence_doc_context(ROOT))
     issues.extend(_check_evidence_doc_runner_context_fields(artifacts))
     issues.extend(_check_test_result_dates_match_evidence_docs(artifacts))

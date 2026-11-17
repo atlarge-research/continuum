@@ -4,15 +4,480 @@
 # pylint: disable=too-many-arguments,too-many-lines,too-many-public-methods
 
 import json
+import hashlib
+import io
 import re
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
+from uuid import UUID, uuid4
 
 from scripts.test import check_release_evidence_artifacts
 
 TEST_RESULT_PATH_RE = re.compile(r"(/[^`\s]+/\.continuum/test_results/test_results_[^`\s]+\.json)")
+
+
+class CanonicalReleaseEvidenceTests(unittest.TestCase):
+    """Exercise saved normal-producer receipts at the release-reader boundary."""
+
+    def phase(self, *, network=False):
+        from tests.unit.test_pilot_execution import PilotExecutionTests
+        from input.configuration.resolve_experiment import resolve_experiment
+        from input.configuration.resolved_lock import prepare_lock
+        from scripts.test.support import e2e_utils
+
+        fixture = PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        original = fixture.fresh_case(software=False, delete=True, network=network)
+        private = original.with_name('operator.yaml')
+        private.write_bytes(original.read_bytes())
+        import yaml
+        selection = fixture.root / 'configs/experiments/parity/qemu/01.yaml'
+        selection.parent.mkdir(parents=True)
+        public = yaml.safe_load(original.read_bytes())
+        for kind in ('environment', 'software'):
+            (selection.parent / ('fixture-'+kind+'.yaml')).write_bytes(
+                Path(public['use'][kind]).read_bytes())
+            public['use'][kind] = 'fixture-'+kind
+        selection.write_text(yaml.safe_dump(public))
+        if network:
+            from tests.unit.test_qemu_directed_links import QemuDirectedLinksTests
+            from modules.infrastructure.qemu import directed_links
+            transport_fixture = QemuDirectedLinksTests()
+            launch = SimpleNamespace(links=fixture.launch.links, owner=mock.Mock(), config={
+                'qemu_netperf': True, 'infrastructure': {'base_path': str(fixture.root / 'capture')}})
+            transport_fixture.transport(launch)
+            transport = launch.owner.process.side_effect
+            def probes(config, argv, **kwargs):
+                if argv[0] == 'netperf':
+                    return [(['1,90000,100000,1,2,3,4,5' if 'TCP_RR' in argv else '6.5'], [])]
+                return transport(config, argv, **kwargs)
+            launch.owner.process.side_effect = probes
+            with mock.patch.object(directed_links, '_Netserver'):
+                fixture.network_capture_data = directed_links.apply(launch, fixture.deployment).read_bytes()
+            config = fixture.root / 'scripts/test/test_config.json'
+            config.parent.mkdir(parents=True)
+            config.write_text(json.dumps({'success_detection': {'canonical_network_validation': True}}))
+        completed = fixture.invoke(installed_runtime=True, source=private)
+        prepared = prepare_lock(resolve_experiment(private))
+        context = {'prepared': prepared, 'run_id': completed.directory.name,
+                   'admission': SimpleNamespace(evidence_root=fixture.evidence),
+                   'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
+        stdout = str(completed.directory / 'phase_leg.json')+'\n'
+        success, reason, observed = e2e_utils.detect_canonical_success(stdout, '', 0, context)
+        self.assertTrue(success, reason)
+        binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
+            str(selection): {'experiment': str(private), 'admission': str(fixture.path)}}})
+        result = {'config_path': selection.relative_to(fixture.root).as_posix(), 'success': True, 'exit_code': 0,
+                  'success_reason': reason, 'start_time': '2026-11-17 04:00:00',
+                  'execution_time': 1., 'timed_out': False, 'base_images_rebuilt': [],
+                  'parameter_overrides': {}, 'stdout': stdout, 'stderr': '',
+                  'invocation_directory': str(completed.directory), 'case_binding': binding,
+                  **observed}
+        report = Path(e2e_utils.save_test_results([result], str(fixture.base / '.continuum/test_results')))
+        document = fixture.root / 'docs/release_evidence_current.md'
+        document.parent.mkdir()
+        document.write_text('| Command | inspect saved development receipt |\n')
+        artifact = check_release_evidence_artifacts.EvidenceArtifact(
+            'docs/release_evidence_current.md', document, report, 'test-results', 1)
+        return fixture, artifact
+
+    def test_actual_canonical_phase_summary_and_all_source_identities(self):
+        fixture, artifact = self.phase()
+        self.assertEqual(check_release_evidence_artifacts.check_artifact(artifact), [])
+        # A comment-only profile change preserves semantic equivalence but changes its source hash.
+        with (fixture.root / 'environment.yaml').open('a') as stream:
+            stream.write('\n# changed after execution\n')
+        issues = check_release_evidence_artifacts.check_artifact(artifact)
+        self.assertTrue(any('complete composed prepared lock' in issue.detail for issue in issues), issues)
+
+    def test_full_current_document_uses_canonical_network_and_cleanup_claims(self):
+        fixture, artifact = self.phase(network=True)
+        reader = check_release_evidence_artifacts
+        summary = json.loads(artifact.path.read_bytes())
+        result = summary['results'][0]
+        config = result['config_path']
+        (fixture.root / 'docs/release_certification_matrix.md').write_text(
+            '| ID | Config | Status | Certification Action |\n| --- | --- | --- | --- |\n'
+            f'| P-QEMU-01 | `{config}` | `certified` | netperf network-validation; '
+            f'Evidence: `{artifact.evidence_doc}`. |\n')
+        helper = CheckReleaseEvidenceArtifactsTests()
+        body = (f'| Result summary path | `{artifact.path}` |\n'
+                '| Provider profile | `fixture-environment` |\n'
+                '| Software profile | `fixture-software` |\n')
+        artifact.evidence_path.write_text(helper._evidence_text(
+            body, date=summary['timestamp'][:10], mentioned_config_path=config,
+            runtime_targets='`infrastructure`, cleanup'))
+        self.assertNotIn('teardown_verified', result['success_reason'])
+        self.assertNotIn('network_validation_results=', result['success_reason'])
+        self.assertEqual(reader.check_artifact(artifact), [])
+        self.assertEqual(reader.find_artifact_issues(fixture.root), [])
+        # A canonical failed native report cannot borrow an old NDJSON marker or cleanup token.
+        receipt = Path(result['receipt_path'])
+        payload = json.loads(receipt.read_bytes())
+        payload['temporary_resource_cleanup'] = 'failed'
+        from input.configuration.runtime_receipt import canonical_json
+        receipt.write_bytes(canonical_json(payload)+b'\n')
+        issues = reader.find_artifact_issues(fixture.root)
+        self.assertIn('canonical-result-invalid', {issue.kind for issue in issues})
+        self.assertIn('evidence-doc-cleanup-claim-missing-teardown-evidence',
+                      {issue.kind for issue in issues})
+
+    def test_canonical_bundle_network_claim_rechecks_actual_native_report(self):
+        fixture, artifact = self.phase(network=True)
+        reader = check_release_evidence_artifacts
+        result = json.loads(artifact.path.read_bytes())['results'][0]
+        entry = reader._read_canonical_result(fixture.root, result)
+        directory = fixture.root / 'bundle-native'
+        directory.mkdir()
+        raw = (entry.directory / 'network_validation.json').read_bytes()
+        (directory / 'network_validation.json').write_bytes(raw)
+        report = json.loads(raw)
+        receipt = {'artifacts': {'infrastructure.network_validation': {'path': 'network_validation.json'}},
+                   'placements': [{'vm_id': row['vm_id'], 'guest_name': row['name']}
+                                  for row in report['bindings']]}
+        bundle_entry = SimpleNamespace(directory=directory, prepared=entry.prepared, receipt=receipt)
+        reader._check_canonical_network_claim(bundle_entry)
+        report['measurements'] = []
+        (directory / 'network_validation.json').write_text(json.dumps(report))
+        with self.assertRaisesRegex(ValueError, 'netperf measurements'):
+            reader._check_canonical_network_claim(bundle_entry)
+
+    def test_canonical_metadata_stream_identity_and_cleanup_cannot_be_substituted(self):
+        for changed in ('metadata', 'stdout', 'run_id', 'lock_sha256', 'receipt_sha256', 'cleanup'):
+            with self.subTest(changed=changed):
+                _fixture, artifact = self.phase()
+                payload = json.loads(artifact.path.read_bytes())
+                result = payload['results'][0]
+                if changed == 'metadata':
+                    path = Path(result['metadata_artifact'])
+                    metadata = json.loads(path.read_bytes())
+                    metadata['case_binding']['experiment_sha256'] = 'sha256:'+'f'*64
+                    path.write_text(json.dumps(metadata))
+                elif changed == 'stdout':
+                    Path(result['stdout_artifact']).write_text(result['stdout']+'substituted\n')
+                elif changed == 'cleanup':
+                    path = Path(result['receipt_path'])
+                    receipt = json.loads(path.read_bytes())
+                    receipt['temporary_resource_cleanup'] = 'failed'
+                    from input.configuration.runtime_receipt import canonical_json
+                    path.write_bytes(canonical_json(receipt)+b'\n')
+                    result['receipt_sha256'] = 'sha256:'+hashlib.sha256(path.read_bytes()).hexdigest()
+                    artifact.path.write_text(json.dumps(payload))
+                else:
+                    result[changed] = ('a0000000000040008000000000000001' if changed == 'run_id'
+                                       else 'sha256:'+'f'*64)
+                    artifact.path.write_text(json.dumps(payload))
+                self.assertTrue(check_release_evidence_artifacts.check_artifact(artifact))
+
+    def test_corrupt_or_missing_canonical_summary_is_an_issue(self):
+        _fixture, artifact = self.phase()
+        for body in (b'{broken', b'[]'):
+            artifact.path.write_bytes(body)
+            self.assertTrue(check_release_evidence_artifacts.check_artifact(artifact))
+        artifact.path.unlink()
+        self.assertEqual(check_release_evidence_artifacts.check_artifact(artifact)[0].kind,
+                         'artifact-missing')
+
+    def test_actual_retained_chain_is_immutable_and_final_transaction_is_required(self):
+        from tests.unit.test_pilot_execution import PilotExecutionTests
+        from input.configuration.resolved_lock import load_lock, prepare_lock
+        from input.configuration.runtime_receipt import canonical_json
+        fixture = PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        result_path = fixture.benchmark_continuation(producer='retained', produce_entries=True)
+        entries = []
+        final = result_path.parent
+        software_lock = (final / 'predecessor_lock.json').read_bytes()
+        software = next(path for path in fixture.evidence.iterdir()
+                        if (path / 'retained_leg.json').exists()
+                        and (path / 'experiment_lock.json').read_bytes() == software_lock)
+        initial_lock = (software / 'predecessor_lock.json').read_bytes()
+        initial = next(path for path in fixture.evidence.iterdir()
+                       if (path / 'retained_leg.json').exists()
+                       and (path / 'experiment_lock.json').read_bytes() == initial_lock)
+        for path in (initial, software, final):
+            experiment, _ = load_lock(path / 'experiment_lock.json')
+            result = {'run_id': path.name}
+            if path != initial:
+                result['predecessor_state_sha256'] = 'sha256:'+hashlib.sha256(
+                    (path / 'predecessor_state.json').read_bytes()).hexdigest()
+            entries.append(SimpleNamespace(directory=path, prepared=prepare_lock(experiment), result=result))
+        check_release_evidence_artifacts._check_canonical_retained_chain(entries)
+        transaction = final / 'retained/transaction.json'
+        raw = transaction.read_bytes()
+        record = json.loads(raw)
+        record['deployment_teardown'] = 'failed'
+        transaction.write_bytes(canonical_json(record)+b'\n')
+        with self.assertRaisesRegex(ValueError, 'guarded teardown'):
+            check_release_evidence_artifacts._check_canonical_retained_chain(entries)
+        transaction.write_bytes(raw)
+        (final / 'predecessor_state.json').write_bytes(b'{}\n')
+        with self.assertRaisesRegex(ValueError, 'preceding immutable leg'):
+            check_release_evidence_artifacts._check_canonical_retained_chain(entries)
+
+    def test_two_pass_grouping_requires_four_summaries_six_cases_and_disjoint_uuids(self):
+        """Group already-validated child observations; receipt/chain readers have real fixtures above."""
+        from scripts.test import check_release_pretag
+        reader = check_release_evidence_artifacts
+        source = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            document = root / 'candidate.md'
+            document.write_text(f'sh scripts/test/run_smoke_host.sh operational_regression --manifest /private/manifest.json\n'
+                                f'| Live checkout | `{source}` |\n'
+                                '| Git commit | `'+'a'*40+'` |\n| Tree state | Clean |\n')
+            artifacts = []
+            for pass_number in range(2):
+                for scenario, cases, policies in (
+                    ('infra_one_vm', reader.OPERATIONAL_CASES[:1], [True]),
+                    ('software_k8s_two_vm', reader.OPERATIONAL_CASES[1:2], [True]),
+                    ('network_netperf_two_vm', reader.OPERATIONAL_CASES[2:3], [True]),
+                    ('benchmark_k8s_resume', reader.OPERATIONAL_CASES[3:], [False, False, True]),
+                ):
+                    base = root / str(pass_number) / scenario
+                    path = base / '.continuum/test_results/test_results_2026-11-17_04-00-00.json'
+                    path.parent.mkdir(parents=True)
+                    results = [{'config_path': case, 'run_id': uuid4().hex,
+                                'base': str(base), 'delete': delete}
+                               for case, delete in zip(cases, policies)]
+                    path.write_text(json.dumps({'results': results, 'total_tests': len(results),
+                                                'passed': len(results), 'failed': 0}))
+                    artifacts.append(reader.EvidenceArtifact('docs/current.md', document, path,
+                                                              'test-results', 1))
+            def validated(_root, result):
+                return SimpleNamespace(result=result, prepared=SimpleNamespace(experiment=
+                    SimpleNamespace(provider=SimpleNamespace(config={
+                        'base_path': result['base'], 'delete_on_exit': result['delete']}))))
+            with mock.patch.object(reader, '_read_canonical_result', side_effect=validated), \
+                    mock.patch.object(reader, '_check_canonical_retained_chain') as chain, \
+                    mock.patch.object(check_release_pretag, '_current_git_commit', return_value='a'*40), \
+                    mock.patch.object(check_release_pretag, '_git_status_porcelain', return_value=''):
+                self.assertEqual(reader._check_canonical_operational_passes(source, artifacts), [])
+                self.assertEqual(chain.call_count, 2)
+                for subset in (artifacts[:4], artifacts[:-1], artifacts+artifacts[:1]):
+                    self.assertTrue(reader._check_canonical_operational_passes(source, subset))
+                last = artifacts[-1].path
+                original = last.read_bytes()
+                payload = json.loads(original)
+                payload['results'].reverse()
+                last.write_text(json.dumps(payload))
+                self.assertTrue(reader._check_canonical_operational_passes(source, artifacts))
+                payload = json.loads(original)
+                payload['results'][0]['run_id'] = json.loads(artifacts[0].path.read_bytes())['results'][0]['run_id']
+                last.write_text(json.dumps(payload))
+                self.assertTrue(reader._check_canonical_operational_passes(source, artifacts))
+                last.write_bytes(original)
+                for status in (None, ' M continuum.py\n'):
+                    with mock.patch.object(check_release_pretag, '_git_status_porcelain', return_value=status):
+                        self.assertTrue(reader._check_canonical_operational_passes(source, artifacts))
+                with mock.patch.object(check_release_pretag, '_current_git_commit', return_value='b'*40), \
+                        mock.patch.object(check_release_pretag, '_source_commit_mismatch_issue',
+                                          return_value=SimpleNamespace(detail='runtime source changed')):
+                    self.assertTrue(reader._check_canonical_operational_passes(source, artifacts))
+
+    def test_strict_r03_uses_actual_analyzer_and_rejects_held_and_nonfinite_offsets(self):
+        import csv
+        from projects.columbo import analysis
+        from tests.unit.test_columbo_analysis import correlated_fixture
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, _proof, _records = correlated_fixture(root)
+            (root / 'manifest.json').write_bytes(analysis.encode(manifest))
+            annotated = analysis.analyze(manifest, root)
+            self.assertTrue(annotated['analysis_complete'], annotated['holds'])
+            (root / 'annotated.json').write_bytes(analysis.encode(annotated))
+            output = io.StringIO(newline='')
+            writer = csv.writer(output)
+            writer.writerow([item['column'] for item in annotated['timings']])
+            values = [item['offset_seconds'] for item in annotated['timings']]
+            writer.writerow(values)
+            (root / 'timings.csv').write_text(output.getvalue())
+            receipt = {'artifacts': {name: {'path': name} for name in
+                                    ('manifest.json', 'annotated.json', 'timings.csv')}}
+            check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+            for missing in ('', 'nan', 'inf'):
+                output = io.StringIO(newline='')
+                writer = csv.writer(output)
+                writer.writerow([item['column'] for item in annotated['timings']])
+                writer.writerow([missing, *values[1:]])
+                (root / 'timings.csv').write_text(output.getvalue())
+                with self.subTest(value=missing), self.assertRaises(ValueError):
+                    check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+            proof = json.loads((root / manifest['proof']['path']).read_bytes())
+            proof['clocks'] = {}
+            from tests.unit.test_columbo_analysis import save_proof
+            save_proof(root, manifest, proof)
+            (root / 'manifest.json').write_bytes(analysis.encode(manifest))
+            with self.assertRaisesRegex(ValueError, 'incomplete or held'):
+                check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+
+    def test_finalized_replay_reproves_bounded_embedded_native_inputs(self):
+        import base64
+        import copy
+        import gzip
+        from infrastructure import replay, replay_evidence
+        from tests.unit.test_replay_lifecycle import spec
+        from tests.unit.test_replay_evidence import fixture
+        raw, observation, exchanges, management, before, after = fixture()
+        specification = {**spec(), 'validation': True}
+        specification['targets'] = specification['targets'][:1]
+        context = replay.Replay(specification)
+        def snapshot(value, count, size):
+            text = ''.join(f'[{count}:{size}] -A FORWARD -s {source}/32 -d {target}/32 '
+                           f'-i {incoming} -o {outgoing} -m comment --comment {context.comment} -j ACCEPT\n'
+                           for source, target, incoming, outgoing in (
+                               ('10.0.0.2', '172.20.1.10', 'tun7', 'enp7s0'),
+                               ('172.20.1.10', '10.0.0.2', 'enp7s0', 'tun7')))
+            return {key: item for key, item in value.items() if key != 'counters'} | {'raw': text}
+        native = {key: observation[key] for key in ('physical_interface', 'queue_framing')}
+        native.update(tun='tun7', before=snapshot(observation['before'], 0, 0),
+                      after=snapshot(observation['after'], 2, 219))
+        raw['observation.json'] = json.dumps(native).encode()
+        raw.update({name: b'4 packets captured\n4 packets received by filter\n0 packets dropped by kernel\n'
+                    for name in ('physical.stderr', 'tun.stderr')})
+        entry = {'vm_id': 1, 'cleanup': 'verified', 'specification': specification,
+                 'proof_start': snapshot(observation['proof_start'], 0, 0),
+                 'proof_end': snapshot(observation['proof_end'], 2, 219),
+                 'guard_before': snapshot(before, 2, 219), 'guard_after': snapshot(after, 2, 219),
+                 'exchanges': exchanges, 'management': management,
+                 'observer_ready': {'ready': True, 'invocation_id': context.invocation_id,
+                                    'spec_sha256': context.digest, 'lease_seconds': 60},
+                 'observer_final': {'status': 'ok', 'result': {'stopped': True,
+                                                              'spec_sha256': context.digest}},
+                 'raw_files': {name: {'bytes': len(body), 'sha256': hashlib.sha256(body).hexdigest(),
+                                      'gzip_base64': base64.b64encode(gzip.compress(body)).decode()}
+                               for name, body in raw.items()},
+                 'proof': replay_evidence.prove(raw, observation, exchanges, management, before, after)}
+        ordinary = {key: value for key, value in specification.items() if key != 'validation'}
+        ordinary['invocation_id'] = str(uuid4())
+        report = {'status': 'complete', 'cleanup': 'verified', 'endpoints': [
+            {'vm_id': 1, 'cleanup': 'verified', 'specification': ordinary}], 'finite_validation': [entry]}
+        reader = check_release_evidence_artifacts
+        reader._check_canonical_replay(report, required=True)
+        for change in ('missing', 'corrupt', 'proof', 'cleanup', 'attach'):
+            changed = copy.deepcopy(report)
+            row = changed['finite_validation'][0]
+            if change == 'missing':
+                del row['raw_files']['uplink.log']
+            elif change == 'corrupt':
+                row['raw_files']['uplink.log']['sha256'] = 'f'*64
+            elif change == 'proof':
+                row['proof']['icmp_packets'] = 99
+            elif change == 'attach':
+                row['observer_ready']['ready'] = False
+            else:
+                row['cleanup'] = 'failed'
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                reader._check_canonical_replay(changed, required=True)
+        del report['finite_validation']
+        reader._check_canonical_replay(report, required=False)
+        with self.assertRaises(ValueError):
+            reader._check_canonical_replay(report, required=True)
+
+    def test_canonical_portable_classification_rejects_two_native_records_for_thirty(self):
+        import yaml
+        from input.configuration.resolve_experiment import resolve_experiment
+        from input.configuration.resolved_lock import prepare_lock
+        from input.configuration.runtime_receipt import write_private_receipt
+        from modules.benchmarks.result_bundle import write_result_bundle
+        from modules.benchmarks.image_classification.measurements import extract
+        from modules.benchmarks.image_classification.runtime import _publisher_metrics
+        from scripts.test.support import e2e_utils
+        from tests.unit.test_owned_plan import pilot_pin_fixture
+        from tests.unit.test_classification_measurements import component, worker
+        from tests.unit.test_scoped_image_classification import _publisher_logs
+        from tests.unit.test_benchmark_result_bundle import _result
+        reader = check_release_evidence_artifacts
+        source_root = Path(__file__).resolve().parents[2]
+        for raw_count in (30, 2):
+            with self.subTest(raw_count=raw_count), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                selection = root / reader.OPERATIONAL_CASES[-1]
+                selection.parent.mkdir(parents=True)
+                document = yaml.safe_load((source_root / reader.OPERATIONAL_CASES[-1]).read_bytes())
+                document['run']['targets'] = ['infrastructure', 'software', 'benchmark']
+                software = yaml.safe_load((source_root / 'configs/profiles/software/k8s-endpoint-runtime.yaml').read_bytes())
+                software['software']['modules'][0]['config']['image_pins'] = pilot_pin_fixture()[0]
+                (root / 'software.yaml').write_text(yaml.safe_dump(software))
+                (root / 'environment.yaml').write_text(yaml.safe_dump({
+                    'schema_version': 1, 'kind': 'ContinuumEnvironment',
+                    'provider': {'name': 'qemu', 'config': {'base_path': str(root / 'runtime'),
+                                                         'delete_on_exit': True}}}))
+                document['use'] = {'software': str(root / 'software.yaml'),
+                                   'environment': str(root / 'environment.yaml')}
+                selection.write_text(yaml.safe_dump(document))
+                document['benchmark']['config']['image_pins'] = {
+                    role: {'source_ref': 'oci-archive:/private/'+role+'.tar@sha256:'+leaf,
+                           'config_digest': 'sha256:'+config}
+                    for role, leaf, config in (
+                        ('publisher', '554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312',
+                         'c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f'),
+                        ('subscriber', '144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62',
+                         '683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359'))}
+                private = root / 'operator.yaml'
+                private.write_text(yaml.safe_dump(document))
+                prepared = prepare_lock(resolve_experiment(private))
+                directory = root / uuid4().hex
+                directory.mkdir(mode=0o700)
+                (directory / 'benchmark').mkdir()
+                write_private_receipt(directory / 'experiment_lock.json', prepared.serialized, 'lock')
+                lines = [line for line in _publisher_logs() if 'Finished,' not in line and 'images have' not in line]
+                lines = lines * (raw_count // 2) + [
+                    f'2026-11-07T00:00:00.000007Z Finished, sent {raw_count} images',
+                    f'2026-11-07T00:00:00.000008Z All {raw_count} images have been received back']
+                components = [component('subscriber', worker((100,)*raw_count), cri=True),
+                              component('publisher', ('\n'.join(lines)+'\n').encode(), vm_id=3)]
+                for item in components:
+                    pin = document['benchmark']['config']['image_pins'][item['role']]
+                    leaf = pin['source_ref'].partition('@')[2]
+                    item['image'].update(source_ref=pin['source_ref'], manifest_digest=leaf,
+                        config_digest=pin['config_digest'], observed_image_id=pin['config_digest'],
+                        staged_ref='127.0.0.1:15300/'+item['role']+'@'+leaf)
+                samples, measurement, _ = extract(components, {'subscriber': 30, 'publisher.3': 30},
+                    configured_demand={'frequency_hz_per_publisher': 1, 'duration_seconds': 30,
+                        'publisher_count': 1, 'kind': 'configured_nominal_demand_not_observed_offer_rate'})
+                paths = {'experiment.lock': 'experiment_lock.json', 'samples.csv': 'benchmark/samples.csv',
+                         'measurement.json': 'benchmark/measurement.json'}
+                (directory / paths['samples.csv']).write_bytes(samples)
+                (directory / paths['measurement.json']).write_text(json.dumps(measurement))
+                for item in components:
+                    (directory / item['artifact']).write_bytes(item['raw'])
+                    paths[item['role']+'.native'] = item['artifact']
+                result = _result()
+                result.update(run_id=str(UUID(hex=directory.name)), procedure_id='image_classification',
+                    lock_sha256='sha256:'+hashlib.sha256(prepared.serialized).hexdigest(),
+                    observed_images=[item['image'] for item in components],
+                    placements=[{'role': item['role'], 'vm_id': item['vm_id'],
+                                 'guest_name': f'guest{item["vm_id"]}', 'runtime_node': f'node{item["vm_id"]}'}
+                                for item in components],
+                    metrics={'publisher.3.latency_avg': _publisher_metrics(lines, raw_count)[1]['latency_avg']})
+                receipt = write_result_bundle(directory, result=result,
+                                               expected_artifact_roles=tuple(paths), artifact_paths=paths)
+                binding = e2e_utils.canonical_case_mapping(str(selection), {'admissions': {
+                    str(selection): {'experiment': str(private), 'admission': '/private/admission.json'}}})
+                test_config = root / 'scripts/test/test_config.json'
+                test_config.parent.mkdir(parents=True)
+                test_config.write_bytes((source_root / reader.TEST_CONFIG_PATH).read_bytes())
+                row = {'execution_contract': 'canonical-v2', 'run_id': directory.name,
+                    'lock_sha256': result['lock_sha256'], 'invocation_directory': str(directory),
+                    'receipt_path': str(receipt), 'receipt_sha256': 'sha256:'+hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                    'case_binding': binding, 'config_path': str(selection), 'success': True,
+                    'exit_code': 0, 'timed_out': False, 'stdout': str(receipt)+'\n', 'stderr': ''}
+                for name in ('stdout', 'stderr'):
+                    path = root / (name+'.txt')
+                    path.write_text(row[name])
+                    row[name+'_artifact'] = str(path)
+                if raw_count == 30:
+                    reader._read_canonical_result(root, row)
+                else:
+                    with self.assertRaisesRegex(ValueError, 'configured raw count'):
+                        reader._read_canonical_result(root, row)
+
 
 class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
     def test_command_validation_distinguishes_historical_and_current_runner(self):
@@ -930,7 +1395,7 @@ class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
                 ],
             )
 
-    def test_full_control_plane_trace_claim_accepts_complete_metric_row(self):
+    def test_legacy_complete_metric_row_cannot_qualify_current_trace_claim(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
             config_path = "configs/experiments/parity/qemu/01.yaml"
@@ -975,7 +1440,11 @@ class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            self.assertEqual(check_release_evidence_artifacts.find_artifact_issues(root), [])
+            issue, = check_release_evidence_artifacts.find_artifact_issues(root)
+            self.assertEqual(issue.kind, 'control-plane-trace-claim-unverified')
+            self.assertTrue(check_release_evidence_artifacts._benchmark_manifest_has_complete_control_plane_trace(
+                check_release_evidence_artifacts.EvidenceArtifact('', root / 'docs/example.md',
+                                                                manifest, 'benchmark-metrics-manifest', 1)))
 
     def test_control_plane_trace_limitation_is_not_treated_as_full_claim(self):
         with tempfile.TemporaryDirectory() as tempdir:
