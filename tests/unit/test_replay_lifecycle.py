@@ -23,6 +23,17 @@ from infrastructure import replay
 RUN_ID = '12345678-1234-4234-8234-123456789abc'
 
 
+def namespace_ready(context):
+    """The owned callback reports native interface/namespace and exact knob readbacks."""
+    main = os.stat('/proc/1/ns/net').st_ino
+    return {'spec_sha256': context.digest, 'router_discovery': {
+        'interface': {'name': 'ingress', 'ifindex': 3, 'address': replay.INNER,
+                      'netns_inode': main + 1, 'main_netns_inode': main},
+        'kernel_release': '5.4-fixture',
+        'before': {'router_solicitations': -1, 'accept_ra': 1},
+        'after': {'router_solicitations': 0, 'accept_ra': 0}, 'observations': []}}
+
+
 def spec():
     """Provider-supplied layout includes both direct and routed data peers."""
     return {
@@ -42,15 +53,197 @@ def spec():
     }
 
 
-class ReplayLifecycleTests(unittest.TestCase):
+class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
     """Exercise actual lifecycle logic with native process/network calls replaced by fixtures."""
 
     def setUp(self):
+        actual_stat = os.stat
+        def native_namespace(path, *args, **kwargs):
+            if path in ('/proc/self/ns/net', '/proc/1/ns/net'):
+                return SimpleNamespace(st_ino=400)
+            return actual_stat(path, *args, **kwargs)
+        self.enterContext(patch.object(replay.os, 'stat', side_effect=native_namespace))
         self.root = Path(self.enterContext(
             tempfile.TemporaryDirectory()))  # pylint: disable=consider-using-with
         self.enterContext(patch.object(replay, 'RUNTIME_ROOT', self.root))
         self.context = replay.Replay(spec())
         self.context.directory.mkdir(mode=0o700)
+
+    def test_router_discovery_controls_only_the_bound_tun_and_retains_native_reads(self):
+        """No physical, global or default knob is changed; negative kernel default is valid."""
+        # pylint: disable=protected-access
+        writes = []
+        def native(argv, check=True):
+            del check
+            if argv[0] == 'ip':
+                row = {'ifname': 'tun7', 'ifindex': 7,
+                       'linkinfo': {'info_kind': 'tun'},
+                       'addr_info': [{'local': replay.OUTER}]}
+                output = json.dumps([row])
+            elif argv[1] == '-w':
+                writes.append(argv[2])
+                output = argv[2] + '\n'
+            else:
+                key = argv[2].rsplit('.', 1)[1]
+                output = '0\n' if writes else '-1\n' if key == 'router_solicitations' else '1\n'
+            return subprocess.CompletedProcess(argv, 0, output, '')
+        with patch.object(replay, 'run', side_effect=native):
+            record = self.context._configure_router_discovery('tun7', replay.OUTER)
+        self.assertEqual(writes, ['net.ipv6.conf.tun7.router_solicitations=0',
+                                  'net.ipv6.conf.tun7.accept_ra=0'])
+        self.assertEqual(record['before'], {'router_solicitations': -1, 'accept_ra': 1})
+        self.assertEqual(record['after'], {'router_solicitations': 0, 'accept_ra': 0})
+        self.assertEqual(record['interface']['ifindex'], 7)
+        self.assertEqual(record['observations'], self.context.observations)
+        self.assertEqual(sum(row['argv'][:2] == ['sysctl', '-n']
+                             for row in record['observations']), 4)
+
+    def test_router_discovery_refuses_unbound_interface_and_failed_native_readback(self):
+        """Write errors, replaced interfaces and nonzero readbacks never grant readiness."""
+        # pylint: disable=protected-access
+        with patch.object(replay, 'run', side_effect=AssertionError('no native effects')):
+            with self.assertRaisesRegex(ValueError, 'TUN'):
+                self.context._configure_router_discovery(self.context.interface, replay.OUTER)
+        for fault in ('write', 'readback', 'identity'):
+            writes = []
+            def native(argv, check=True):
+                del check
+                if argv[0] == 'ip':
+                    output = json.dumps([{'ifname': 'tun7',
+                        'ifindex': 8 if writes and fault == 'identity' else 7,
+                        'linkinfo': {'info_kind': 'tun'},
+                        'addr_info': [{'local': replay.OUTER}]}])
+                elif argv[1] == '-w':
+                    writes.append(argv[2])
+                    if fault == 'write':
+                        return subprocess.CompletedProcess(argv, 1, '', 'denied')
+                    output = argv[2]
+                else:
+                    output = '1' if writes and fault == 'readback' else '0'
+                return subprocess.CompletedProcess(argv, 0, output, '')
+            with self.subTest(fault=fault), patch.object(replay, 'run', side_effect=native):
+                with self.assertRaises((RuntimeError, subprocess.CalledProcessError)):
+                    self.context._configure_router_discovery('tun7', replay.OUTER)
+
+    def test_namespace_readiness_requires_bounded_exact_native_record(self):
+        """Digest text, malformed shapes and absent control proof are never adopted."""
+        active = {'LoadState': 'loaded', 'Description': self.context.description,
+                  'ActiveState': 'active', 'MainPID': '22', 'ControlPID': '0'}
+        valid = namespace_ready(self.context)
+        bad = [self.context.digest, [], {**valid, 'spec_sha256': 1},
+               {**valid, 'extra': True}]
+        for field, value in (('after', {'accept_ra': 0, 'router_solicitations': 1}),
+                             ('kernel_release', ''), ('observations', 'not a list')):
+            changed = deepcopy(valid)
+            changed['router_discovery'][field] = value
+            bad.append(changed)
+        changed = deepcopy(valid)
+        changed['router_discovery']['interface']['ifindex'] = True
+        bad.append(changed)
+        for value in bad + [valid]:
+            self.context.ready_path.write_text(json.dumps(value))
+            self.context.ready_path.chmod(0o600)
+            with self.subTest(value=value), patch.object(self.context, 'service_properties',
+                                                        return_value=active):
+                if value == valid:
+                    self.assertEqual(self.context.wait_ready(), valid['router_discovery'])
+                else:
+                    with self.assertRaises((RuntimeError, ValueError)):
+                        self.context.wait_ready()
+        self.context.ready_path.write_bytes(b'x' * 65537)
+        with patch.object(self.context, 'service_properties', return_value=active):
+            with self.assertRaisesRegex(RuntimeError, 'readiness'):
+                self.context.wait_ready()
+
+    def test_inner_controls_precede_namespace_readiness_and_fail_closed(self):
+        """Only the bound inner callback can configure ingress or publish its readbacks."""
+        context = self.context
+        context.save_state(context.initial_state())
+        active = {'LoadState': 'loaded', 'Description': context.description,
+                  'ActiveState': 'active', 'MainPID': '22', 'ControlPID': '0'}
+        actual_stat = os.stat
+        def namespace_stat(path, *args, **kwargs):
+            if path in ('/proc/self/ns/net', '/proc/1/ns/net'):
+                return SimpleNamespace(st_ino=2 if path == '/proc/self/ns/net'
+                                       and fault != 'main-namespace' else 1)
+            return actual_stat(path, *args, **kwargs)
+        record = namespace_ready(context)['router_discovery']
+        actual_dump = json.dump
+        def publish(value, stream):
+            # Exercise the real waiter while the writer is open, before any buffered flush.
+            with (patch.object(replay.time, 'monotonic', side_effect=[0, .1, 2]),
+                  patch.object(replay.time, 'sleep')):
+                with self.assertRaisesRegex(RuntimeError, 'readiness timed out'):
+                    context.wait_ready(timeout=1)
+            actual_dump(value, stream)
+            self.assertFalse(context.ready_path.exists())
+        for fault in (None, 'controls', 'main-namespace', 'foreign-unit'):
+            context.ready_path.unlink(missing_ok=True)
+            with (self.subTest(fault=fault),
+                  patch.object(replay.os, 'stat', side_effect=namespace_stat),
+                  patch.object(context, 'service_properties', return_value={
+                      **active, 'Description': 'foreign' if fault == 'foreign-unit'
+                      else context.description}),
+                  patch.object(context, 'read_json', return_value=[{
+                      'ifname': 'ingress', 'addr_info': [{'local': replay.INNER}]}]),
+                  patch.object(context, '_configure_router_discovery', return_value=record,
+                               side_effect=RuntimeError('controls') if fault == 'controls'
+                               else None) as configure,
+                  patch.object(context, 'command') as command,
+                  patch.object(replay.json, 'dump', side_effect=publish),
+                  patch.object(replay.signal, 'pause', side_effect=StopIteration('fixture'))):
+                with self.assertRaises(RuntimeError if fault else StopIteration):
+                    context.namespace_setup()
+                if fault in ('main-namespace', 'foreign-unit'):
+                    configure.assert_not_called()
+                else:
+                    configure.assert_called_once_with('ingress', replay.INNER)
+                if fault:
+                    command.assert_not_called()
+                    self.assertFalse(context.ready_path.exists())
+                else:
+                    self.assertEqual(json.loads(context.ready_path.read_bytes()), {
+                        'spec_sha256': context.digest, 'router_discovery': record})
+            if fault is None:
+                with patch.object(context, 'service_properties', return_value=active):
+                    self.assertEqual(context.wait_ready(), record)
+
+    def test_outer_control_failure_stops_owned_unit_before_any_outer_routing(self):
+        """Actual start/stop retain the primary failure and never install target routes."""
+        context = self.context
+        active = {'LoadState': 'loaded', 'Description': context.description,
+                  'ActiveState': 'active', 'MainPID': '22', 'ControlPID': '0'}
+        user = SimpleNamespace(pw_uid=1001, pw_gid=1001, pw_name='endpoint')
+        primary = RuntimeError('owned TUN control readback failed')
+        seen = []
+        def native(argv, check=True):
+            del check
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, '', '')
+        with (patch.object(context, 'service_properties', side_effect=[
+                {'LoadState': 'not-found'}, active,
+                {**active, 'ActiveState': 'inactive', 'MainPID': '0'}]),
+              patch.object(context, 'preflight', return_value={}),
+              patch.object(context, 'check_build', return_value={}),
+              patch.object(context, 'wait_ready',
+                           return_value=namespace_ready(context)['router_discovery']),
+              patch.object(context, 'route', return_value={'prefsrc': replay.OUTER,
+                                                          'dev': 'tun7'}),
+              patch.object(context, '_configure_router_discovery', side_effect=primary)
+              as configure,
+              patch.object(context, 'apply_routing') as routing,
+              patch.object(context, 'read_json', return_value=[]),
+              patch.object(replay, 'validate_trace', side_effect=lambda path, _sha: {'path': path}),
+              patch.object(replay.pwd, 'getpwuid', return_value=user),
+              patch.dict(os.environ, {'SUDO_UID': '1001'}),
+              patch.object(replay, 'run', side_effect=native)):
+            with self.assertRaises(RuntimeError) as caught:
+                context.start()
+        self.assertIs(caught.exception, primary)
+        configure.assert_called_once_with('tun7', replay.OUTER)
+        routing.assert_not_called()
+        self.assertIn(['systemctl', 'stop', context.unit], seen)
+        self.assertFalse(context.state_path.exists())
 
     def test_route_pairs_use_provider_layout_and_exact_inverse_operations(self):
         """Use admitted routes rather than hardcoded guest devices or subnet assumptions."""
@@ -290,7 +483,7 @@ class ReplayLifecycleTests(unittest.TestCase):
             self.assertEqual(baseline['physical_routes']['203.0.113.20'], physical['203.0.113.20'])
             state = {**self.context.initial_state(), **baseline, 'tun': 'tun7',
                      'undo': [undo for _add, undo in self.context.routing_commands('tun7')]}
-            self.context.ready_path.write_text(self.context.digest+'\n')
+            self.context.ready_path.write_text(json.dumps(namespace_ready(self.context)))
             self.context.ready_path.chmod(0o600)
             live = True
             with patch.object(self.context, 'check_build', return_value={}):
@@ -385,7 +578,7 @@ class ReplayLifecycleTests(unittest.TestCase):
 
     def test_stale_readiness_cannot_complete_a_fresh_start(self):
         """A previous callback stamp must not satisfy a new service's readiness wait."""
-        self.context.ready_path.write_text(self.context.digest+'\n')
+        self.context.ready_path.write_text(json.dumps(namespace_ready(self.context)))
         self.context.ready_path.chmod(0o600)
         with (patch.object(self.context, 'service_properties', return_value={
             'LoadState': 'not-found'}), patch.object(self.context, 'preflight',
@@ -395,7 +588,7 @@ class ReplayLifecycleTests(unittest.TestCase):
 
     def test_activating_unit_waits_for_active_before_accepting_bound_readiness(self):
         """An expected startup transition is bounded waiting, not an immediate failure."""
-        self.context.ready_path.write_text(self.context.digest+'\n')
+        self.context.ready_path.write_text(json.dumps(namespace_ready(self.context)))
         self.context.ready_path.chmod(0o600)
         active = {'LoadState': 'loaded', 'Description': self.context.description,
                   'ActiveState': 'active', 'MainPID': '22', 'ControlPID': '0'}

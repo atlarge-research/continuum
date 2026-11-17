@@ -419,6 +419,99 @@ class Replay:  # pylint: disable=too-many-public-methods
             self.undo_routing(state)
             raise
 
+    def _tun_identity(self, interface, address):
+        """Bind a temporary TUN to its namespace, index and admitted IPv4 endpoint."""
+        # Closed native identities exclude bool, which is an int subclass in Python.
+        # pylint: disable=too-many-boolean-expressions,unidiomatic-typecheck
+        links = self.read_json(['ip', '-j', '-d', 'link', 'show', 'dev', interface])
+        addresses = self.read_json(['ip', '-j', '-4', 'address', 'show', 'dev', interface])
+        if (len(links) != 1 or len(addresses) != 1
+            or links[0].get('ifname') != interface
+            or type(links[0].get('ifindex')) is not int or links[0]['ifindex'] <= 0
+            or links[0].get('linkinfo', {}).get('info_kind') != 'tun'
+            or addresses[0].get('ifindex') != links[0]['ifindex']
+            or addresses[0].get('ifname') != interface
+            or [item['local'] for item in addresses[0].get('addr_info', [])] != [address]):
+            raise RuntimeError('owned replay TUN identity differs')
+        identity = {'name': interface, 'ifindex': links[0]['ifindex'], 'address': address,
+                    'netns_inode': os.stat('/proc/self/ns/net').st_ino,
+                    'main_netns_inode': os.stat('/proc/1/ns/net').st_ino}
+        if (identity['netns_inode'] != identity['main_netns_inode']) != (address == INNER):
+            raise RuntimeError('owned replay TUN namespace differs')
+        return identity
+
+    def _configure_router_discovery(self, interface, address):
+        """Configure kernel Router Discovery only on this invocation's IPv4 TUNs."""
+        if (not isinstance(interface, str) or not _INTERFACE.fullmatch(interface)
+            or interface == self.interface or address not in (INNER, OUTER)
+            or (interface == 'ingress') != (address == INNER)):
+            raise ValueError('invalid owned replay TUN for Router Discovery')
+        offset = len(self.observations)
+        identity = self._tun_identity(interface, address)
+        keys = ('router_solicitations', 'accept_ra')
+        def read():
+            return {key: int(self.command(
+                ['sysctl', '-n', 'net.ipv6.conf.'+interface+'.'+key]).stdout.strip())
+                    for key in keys}
+        before = read()
+        if (not -1 <= before['router_solicitations'] <= 2147483647
+            or before['accept_ra'] not in (0, 1, 2)):
+            raise RuntimeError('invalid native Router Discovery values')
+        for key in keys:
+            self.command(['sysctl', '-w', 'net.ipv6.conf.'+interface+'.'+key+'=0'])
+        after = read()
+        if after != dict.fromkeys(keys, 0) or self._tun_identity(interface, address) != identity:
+            raise RuntimeError('owned replay TUN Router Discovery readback differs')
+        return {'interface': identity, 'kernel_release': os.uname().release,
+                'before': before, 'after': after, 'observations': self.observations[offset:]}
+
+    def _namespace_readiness(self):
+        """Read the bounded, root-private callback receipt without adopting unknown fields."""
+        # A closed receipt rejects bool-as-int and malformed fields before adoption.
+        # pylint: disable=too-many-boolean-expressions,unidiomatic-typecheck
+        _protected_file(self.ready_path, owner=os.geteuid(), modes=(0o600,))
+        with self.ready_path.open('rb') as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            raise RuntimeError('namespace readiness exceeds its bound')
+        receipt = _json(raw)
+        if (not isinstance(receipt, dict)
+            or set(receipt) != {'spec_sha256', 'router_discovery'}
+            or receipt['spec_sha256'] != self.digest):
+            raise RuntimeError('namespace readiness belongs to another specification')
+        record = receipt['router_discovery']
+        if (not isinstance(record, dict) or set(record) != {
+                'interface', 'kernel_release', 'before', 'after', 'observations'}):
+            raise RuntimeError('namespace readiness lacks Router Discovery readbacks')
+        identity, before, after = record['interface'], record['before'], record['after']
+        if (not isinstance(identity, dict) or set(identity) != {
+                'name', 'ifindex', 'address', 'netns_inode', 'main_netns_inode'}
+            or identity['name'] != 'ingress' or identity['address'] != INNER
+            or any(type(identity[key]) is not int or identity[key] <= 0
+                   for key in ('ifindex', 'netns_inode', 'main_netns_inode'))
+            or identity['netns_inode'] == identity['main_netns_inode']
+            or identity['main_netns_inode'] != os.stat('/proc/1/ns/net').st_ino
+            or not isinstance(record['kernel_release'], str)
+            or not 0 < len(record['kernel_release']) <= 256
+            or not isinstance(before, dict)
+            or set(before) != {'router_solicitations', 'accept_ra'}
+            or any(type(value) is not int for value in before.values())
+            or not -1 <= before['router_solicitations'] <= 2147483647
+            or before['accept_ra'] not in (0, 1, 2)
+            or not isinstance(after, dict) or after != dict.fromkeys(before, 0)
+            or any(type(value) is not int for value in after.values())
+            or not isinstance(record['observations'], list)
+            or len(record['observations']) > 16):
+            raise RuntimeError('namespace readiness Router Discovery identity/readbacks differ')
+        for row in record['observations']:
+            if (not isinstance(row, dict) or set(row) != {'argv', 'returncode', 'stdout', 'stderr'}
+                or not isinstance(row['argv'], list) or not row['argv']
+                or any(not isinstance(arg, str) for arg in row['argv'])
+                or type(row['returncode']) is not int or row['returncode'] != 0
+                or any(not isinstance(row[key], str) for key in ('stdout', 'stderr'))):
+                raise RuntimeError('namespace readiness raw observation differs')
+        return record
+
     def wait_ready(self, timeout=20):
         """Require the owned active unit and invocation-bound namespace stamp."""
         deadline = time.monotonic()+timeout
@@ -428,10 +521,7 @@ class Replay:  # pylint: disable=too-many-public-methods
                 or properties.get('ActiveState') not in ('active', 'activating')):
                 raise RuntimeError('replay service exited before namespace readiness')
             if properties.get('ActiveState') == 'active' and self.ready_path.exists():
-                _protected_file(self.ready_path, owner=os.geteuid(), modes=(0o600,))
-                if self.ready_path.read_text().strip() != self.digest:
-                    raise RuntimeError('namespace readiness belongs to another specification')
-                return
+                return self._namespace_readiness()
             time.sleep(0.1)
         raise RuntimeError('replay namespace readiness timed out')
 
@@ -487,14 +577,24 @@ class Replay:  # pylint: disable=too-many-public-methods
         if not any(item['local'] == INNER for link in addresses
                    for item in link.get('addr_info', [])):
             raise RuntimeError('namespace address differs from selected replay cohort')
+        discovery = self._configure_router_discovery('ingress', INNER)
         self.command(['iptables', '-w', '-t', 'nat', '-A', 'PREROUTING', '-d', INNER,
                       '-j', 'DNAT', '--to-destination', OUTER])
         self.command(['iptables', '-w', '-t', 'nat', '-A', 'POSTROUTING',
                       '-o', 'ingress', '-j', 'MASQUERADE'])
-        descriptor = os.open(str(self.ready_path), os.O_WRONLY | os.O_CREAT |
+        temporary = self.directory/'namespace-ready.tmp'
+        descriptor = os.open(str(temporary), os.O_WRONLY | os.O_CREAT |
                              os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(descriptor, 'w') as stream:
-            stream.write(self.digest+'\n')
+        try:
+            with os.fdopen(descriptor, 'w') as stream:
+                json.dump({'spec_sha256': self.digest, 'router_discovery': discovery}, stream)
+            if temporary.stat().st_size > 65536:
+                raise RuntimeError('namespace readiness exceeds its bound')
+            if os.path.lexists(self.ready_path):
+                raise RuntimeError('namespace readiness already exists')
+            temporary.replace(self.ready_path)
+        finally:
+            temporary.unlink(missing_ok=True)
         while True:
             signal.pause()
 
@@ -534,11 +634,15 @@ class Replay:  # pylint: disable=too-many-public-methods
             ])
             state['service_started'] = True
             self.save_state(state)
-            self.wait_ready()
+            namespace_discovery = self.wait_ready()
             link = self.route(INNER)
             if link.get('prefsrc') != OUTER:
                 raise RuntimeError('replay outer address differs from selected cohort')
             state['tun'] = link['dev']
+            self.save_state(state)
+            state['router_discovery'] = {
+                'namespace': namespace_discovery,
+                'outer': self._configure_router_discovery(state['tun'], OUTER)}
             self.save_state(state)
             self.apply_routing(self.routing_commands(state['tun']), state)
             observed = self.check(state)
