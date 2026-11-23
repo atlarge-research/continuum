@@ -1,6 +1,7 @@
 """Owner-local workspace checks and account locks without remote provisioning."""
 
 from contextlib import contextmanager
+import json
 import os
 from pathlib import Path
 import pwd
@@ -73,6 +74,92 @@ class QemuHostWorkspaceTests(unittest.TestCase):
             self.assertEqual(run.call_args_list[0].args[0][:2], ['setfacl', '-k'])
             with self.assertRaisesRegex(ValueError, 'empty'):
                 host_workspace.create(request)
+
+    def _cache_fixture(self, root, request, *, backing=None, pinned=True):
+        """Use the actual workspace layout and stub only owner-native probes."""
+        source = 'ubuntu2204-20261020.qcow2' if pinned else 'ubuntu2004.qcow2'
+        base = 'base0_operator'
+        path = root / '.continuum'
+        path.mkdir()
+        path.chmod(0o710)
+        images = path / 'images'
+        images.mkdir()
+        images.chmod(0o755)
+        names = [source, f'.{source}_resized']
+        if pinned:
+            names.append(f'{source}.source.json')
+        if backing is not None:
+            names.extend((f'{base}.qcow2', f'{base}.meta.json'))
+        for name in names:
+            (images / name).touch(mode=0o600)
+
+        def native(argv, **_kwargs):
+            target = Path(argv[-1])
+            if argv[0] == 'getfacl':
+                if target.name == '.continuum':
+                    entries = host_workspace._workspace_acl(request['libvirt_uid'])
+                elif target.name == 'images':
+                    entries = ('user::rwx', 'group::r-x', 'other::r-x')
+                else:
+                    entries = ('user::rwx', 'group::---', 'other::---')
+                return SimpleNamespace(stdout='\n'.join(entries))
+            self.assertEqual(argv[:-1], ['qemu-img', 'info', '--output=json', '-f', 'qcow2'])
+            info = {'format': 'qcow2', 'format-specific': {'data': {}}}
+            if target.name == f'{base}.qcow2':
+                info.update({'backing-filename': backing, 'backing-filename-format': 'qcow2'})
+            return SimpleNamespace(stdout=json.dumps(info))
+
+        return images, {**request, 'cache': [source, pinned, [base]]}, native
+
+    def test_prepared_source_and_base_are_reused_through_owner_alias(self):
+        with workspace() as (root, _alias, request):
+            backing = str(root / '.continuum/images/ubuntu2204-20261020.qcow2')
+            images, request, native = self._cache_fixture(root, request, backing=backing)
+            identities = {path.name: path.stat().st_ino for path in images.iterdir()}
+            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                host_workspace.inspect(request, fresh=True)
+                host_workspace.create(request)
+                host_workspace.inspect(request, fresh=True)
+            self.assertEqual((images.parent / 'tmp').stat().st_mode & 0o777, 0o700)
+            self.assertEqual(identities, {path.name: path.stat().st_ino for path in images.iterdir()})
+
+    def test_focal_source_only_uses_legacy_file_and_resize_marker(self):
+        with workspace() as (root, _alias, request):
+            _images, request, native = self._cache_fixture(root, request, pinned=False)
+            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                host_workspace.inspect(request, fresh=True)
+
+    def test_cache_rejects_external_backing_without_creating_temporary_directory(self):
+        with workspace() as (root, _alias, request):
+            images, request, native = self._cache_fixture(root, request, backing='/other/os.qcow2')
+            with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                with self.assertRaisesRegex(ValueError, 'unexpected backing'):
+                    host_workspace.create(request)
+            self.assertFalse((images.parent / 'tmp').exists())
+
+    def test_partial_foreign_or_multiply_linked_cache_fails_before_creation(self):
+        for defect in ('orphan', 'overlay', 'wrong-slot', 'hard-link', 'symlink', 'foreign-acl'):
+            with self.subTest(defect=defect), workspace() as (root, _alias, request):
+                images, request, native = self._cache_fixture(root, request)
+                source = images / request['cache'][0]
+                if defect == 'orphan':
+                    (images / 'base0_operator.meta.json').touch()
+                elif defect == 'overlay':
+                    (images / 'cloud0_operator.qcow2').touch()
+                elif defect == 'wrong-slot':
+                    (images / 'base1_operator.qcow2').touch()
+                    (images / 'base1_operator.meta.json').touch()
+                elif defect == 'hard-link':
+                    os.link(source, root.parent / 'another-link')
+                elif defect == 'symlink':
+                    source.rename(root.parent / 'outside-source')
+                    source.symlink_to(root.parent / 'outside-source')
+                else:
+                    native = lambda *_args, **_kwargs: SimpleNamespace(stdout='user::rwx')
+                with patch.object(host_workspace.subprocess, 'run', side_effect=native):
+                    with self.assertRaisesRegex(ValueError, 'cache'):
+                        host_workspace.create(request)
+                self.assertFalse((images.parent / 'tmp').exists())
 
     def test_account_guard_has_same_private_file_policy_and_exclusion(self):
         """Normal completion releases the exact lock; unsafe existing files fail."""

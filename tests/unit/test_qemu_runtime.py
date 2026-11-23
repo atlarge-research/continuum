@@ -1613,7 +1613,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 account.return_value.pw_name = "operator"
                 account.return_value.pw_dir = str(parent)
                 with self.assertRaisesRegex(RuntimeError, "untrusted.*ancestor"):
-                    runtime._inspect_workspace(launch)
+                    runtime._inspect_workspace(launch, os.geteuid() + 1)
 
     def test_workspace_grants_traversal_only_to_configured_libvirt_uid(self):
         """Scope the ACL to the newly created private workspace."""
@@ -1622,15 +1622,16 @@ class QemuRuntimeTests(unittest.TestCase):
             launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
                                   repo_root=Path(__file__).resolve().parents[2], username="operator")
             qemu_uid = os.geteuid() + 1
-            with patch.object(runtime, "_owner_output") as command:
+            with patch.object(runtime.host_workspace.subprocess, "run") as command:
                 runtime._create_workspace(launch, qemu_uid)
             workspace = base / ".continuum"
             self.assertEqual(workspace.stat().st_mode & 0o777, 0o700)
             self.assertTrue((workspace / "images").is_dir())
             self.assertEqual(command.call_args_list, [
-                call(launch, ["setfacl", "-k", "--", str(workspace)], timeout_seconds=10),
-                call(launch, ["setfacl", "--set", f"u::rwx,u:{qemu_uid}:--x,g::---,m::--x,o::---",
-                              "--", str(workspace)], timeout_seconds=10),
+                call(["setfacl", "-k", "--", str(workspace)], check=True, timeout=10),
+                call(["setfacl", "--set",
+                      f"user::rwx,user:{qemu_uid}:--x,group::---,mask::--x,other::---",
+                      "--", str(workspace)], check=True, timeout=10),
             ])
 
     def test_guard_has_one_stable_inode_and_rejects_contention(self):

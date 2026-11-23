@@ -252,3 +252,14 @@ class QemuCleanupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Protected.*unrelated"):
                 qemu.cleanup_startup(self.config, [self.owner])
         self.assertFalse(any("destroy" in c.args[1] for c in process.call_args_list))
+
+    def test_protected_domain_backing_store_blocks_cache_reuse(self):
+        other_root = '/external/images'
+        xml = _domain(OTHER, 'unrelated', other_root).replace(
+            '<target dev="vda"/>', f'<backingStore type="file"><source '
+            f'file="{IMAGES}/base0_alice.qcow2"/></backingStore><target dev="vda"/>',
+        )
+        with self._inventory({OTHER: xml}, persistent=[OTHER]) as process:
+            with self.assertRaisesRegex(RuntimeError, 'Protected.*unrelated'):
+                qemu._cleanup_targets(self.config, self.owner, startup=True)
+        self.assertFalse(any('destroy' in call.args[1] for call in process.call_args_list))

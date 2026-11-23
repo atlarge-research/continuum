@@ -32,7 +32,7 @@ from modules.infrastructure.qemu.host_inventory import admit_hosts
 from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.guest_images import guest_image
-from modules.infrastructure.qemu import cpu_affinity, host_transport
+from modules.infrastructure.qemu import cpu_affinity, host_transport, host_workspace
 from modules.infrastructure.qemu.replay import prepare_inputs as prepare_replay_inputs
 from modules.infrastructure.qemu.replay import session as replay_session
 from modules.infrastructure.qemu.host_workspace import account_guard
@@ -486,7 +486,7 @@ def _inspect_owners(launch, checks):
         if owner.is_local:
             baselines[owner.name] = inspect(selected, **options)
         else:
-            request = _owner_request(launch, owner)
+            request = {**_owner_request(launch, owner), 'cache': _cache_slots(selected)}
             host_transport.query(owner, launch.config, 'inspect', request)
             _inspect_network(selected, options['bridge'], options['gateway'],
                              options['reserved_ips'], all_addresses=launch.addresses)
@@ -561,14 +561,24 @@ def _inspect_workspace_root(launch):
             raise RuntimeError(f"QEMU pilot run directory has an untrusted ancestor: {path}")
 
 
-def _inspect_workspace(launch):
+def _cache_slots(launch):
+    image = guest_image(launch.config['infrastructure'].get('guest_release', '20.04'))
+    return image.qcow2_name, image.sha256 is not None, launch.owner.base_names
+
+
+def inspect_workspace_cache(launch, libvirt_uid):
+    """Check the coordinator's exact prepared cache before a child or guest starts."""
+    base = Path(launch.config['infrastructure']['base_path'])
+    host_workspace.inspect_cache(base, libvirt_uid, _cache_slots(launch))
+
+
+def _inspect_workspace(launch, libvirt_uid):
     _inspect_workspace_root(launch)
     base = Path(launch.config["infrastructure"]["base_path"])
-    if any(base.iterdir()):
-        raise RuntimeError(f"QEMU pilot run directory must be empty: {base}")
     for path in (base, *base.parents):
         if not path.stat().st_mode & stat.S_IXOTH:
             raise RuntimeError(f"QEMU traversal must be pre-authorized on {path}")
+    inspect_workspace_cache(launch, libvirt_uid)
 
 
 def _owner_output(launch, args, **kwargs):
@@ -579,17 +589,8 @@ def _owner_output(launch, args, **kwargs):
 
 
 def _create_workspace(launch, libvirt_uid):
-    temporary = Path(launch.config["tmp_dir"])
-    workspace = temporary.parent
-    workspace.mkdir(mode=0o700)
-    # Replace inherited ACLs before creating anything beneath the private root.
-    _owner_output(launch, ["setfacl", "-k", "--", str(workspace)], timeout_seconds=10)
-    acl = f"u::rwx,u:{libvirt_uid}:--x,g::---,m::--x,o::---"
-    _owner_output(launch, ["setfacl", "--set", acl, "--", str(workspace)], timeout_seconds=10)
-    images = workspace / "images"
-    images.mkdir(mode=0o755)
-    images.chmod(0o755)
-    temporary.mkdir(mode=0o700)
+    base = Path(launch.config['infrastructure']['base_path'])
+    host_workspace.create_layout(base, libvirt_uid)
 
 
 def _ip_json(launch, *args):
@@ -661,7 +662,7 @@ def inspect(launch, *, bridge, gateway, reserved_ips, libvirt_uid, all_addresses
         or libvirt_uid <= 0 or libvirt_uid == os.geteuid()
     ):
         raise ValueError("QEMU pilot requires a distinct, non-root libvirt service UID")
-    _inspect_workspace(launch)
+    _inspect_workspace(launch, libvirt_uid)
     _inspect_network(launch, bridge, gateway, reserved_ips, all_addresses=all_addresses)
     required_vcpus = max((guest.placement.resource.spec.cores for guest in launch.guests),
                         default=1)
@@ -908,7 +909,9 @@ def deploy(launch, *, bridge, gateway, reserved_ips, libvirt_uid, base_installer
         _create_workspace(launch, libvirt_uid)
         for owner in launch.workers:
             check_guards()
-            host_transport.query(owner, config, 'create', _owner_request(launch, owner))
+            slots = _cache_slots(_owner_launch(launch, owner))
+            host_transport.query(owner, config, 'create',
+                                 {**_owner_request(launch, owner), 'cache': slots})
         config["ssh_pinned_host_keys"] = True
         bound = None
         try:

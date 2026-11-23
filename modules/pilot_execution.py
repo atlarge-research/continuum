@@ -41,7 +41,7 @@ from input.configuration.resolved_lock import prepare_lock, load_lock
 from input.configuration.runtime_receipt import canonical_json, write_private_receipt
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu import runtime as qemu_runtime
-from modules.infrastructure.qemu import python_bootstrap
+from modules.infrastructure.qemu import host_workspace, python_bootstrap
 from modules.infrastructure.qemu.directed_links import (
     verify_retained as verify_retained_links,
 )
@@ -329,6 +329,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
         launch = qemu_runtime.plan(experiment, capacities, repo_root=repo_root,
                                    username=account.pw_name, base_recipes=recipes,
                                    owner_admissions=tuple(remote))
+        qemu_runtime.inspect_workspace_cache(launch, local.libvirt_uid)
     addresses = (launch.workload_addresses if experiment.run.required_prior_phase is not None
                  else launch.addresses)
     return replace(admission, reserved_ips=tuple(sorted(addresses)))
@@ -341,8 +342,8 @@ def validate_workspace(experiment, *, fresh=False):
         or base.stat().st_uid != os.geteuid() or base.stat().st_mode & 0o022):
         raise ValueError('Continuum requires a dedicated owned workspace')
     _trusted_ancestors(base)
-    if fresh and any(base.iterdir()):
-        raise ValueError('Continuum fresh workspace must be empty')
+    if fresh:
+        host_workspace.fresh_layout(base)
     return base
 
 
@@ -352,8 +353,8 @@ def _invocation(admission, *, retained=False):
         raise ValueError('Canonical execution requires prepared invocation inputs')
     _validate_host(admission)
     base = admission.base_path
-    if not retained and any(base.iterdir()):
-        raise ValueError('Continuum fresh workspace must be empty')
+    if not retained:
+        host_workspace.fresh_layout(base)
     if not admission.evidence_root.exists():
         admission.evidence_root.mkdir(mode=0o700)
     # Reuse the same output trust policy before writing invocation evidence.
@@ -453,7 +454,7 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
     base, evidence = admission.base_path, admission.evidence_root
     if (
         not base.is_dir() or base.stat().st_uid != admission.uid
-        or base.stat().st_mode & 0o022 or (not retained and any(base.iterdir()))
+        or base.stat().st_mode & 0o022
         or not evidence.is_dir() or evidence.stat().st_uid != admission.uid
         or stat.S_IMODE(evidence.stat().st_mode) != 0o700
         or evidence == base or evidence in base.parents or base in evidence.parents
@@ -463,6 +464,8 @@ def load_admission(path: Path, *, retained=False) -> PilotAdmission:
         )
     _trusted_ancestors(base)
     _trusted_ancestors(evidence)
+    if not retained:
+        host_workspace.fresh_layout(base)
     if any(not paths[key].is_file() for key in (
         "python", "regctl", "guest_python_bundle", "guest_python_manifest",
     )):

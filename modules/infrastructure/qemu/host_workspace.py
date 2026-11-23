@@ -18,7 +18,7 @@ import sys
 
 def _request(request):
     keys = {'uid', 'machine_id', 'login', 'root', 'real_root', 'libvirt_uid'}
-    if not isinstance(request, dict) or set(request) != keys:
+    if not isinstance(request, dict) or set(request) not in (keys, keys | {'cache'}):
         raise ValueError('Unexpected QEMU owner request fields')
     # The wire boundary admits one exact normal-user and libvirt service identity.
     # pylint: disable-next=too-many-boolean-expressions
@@ -81,24 +81,127 @@ def inspect(request, *, fresh):
             or metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX
             or not metadata.st_mode & stat.S_IXOTH):
             raise ValueError(f'Untrusted or untraversable QEMU owner parent: {parent}')
-    if fresh and any(root.iterdir()):
-        raise ValueError('QEMU owner fresh root must be empty')
+    if fresh:
+        if 'cache' in request:
+            inspect_cache(root, request['libvirt_uid'], request['cache'])
+        elif any(root.iterdir()):
+            raise ValueError('QEMU owner fresh root must be empty')
     return {**observed, 'root': str(root), 'real_root': str(real),
             'device': info.st_dev, 'inode': info.st_ino, 'mode': stat.S_IMODE(info.st_mode)}
 
 
-def create(request):
-    """Create only fresh owner-local directories; the caller holds its account guard."""
-    observed = inspect(request, fresh=True)
-    workspace = Path(request['root']) / '.continuum'
+def fresh_layout(root):
+    """Read a dedicated root's cache layout without following any child symlinks."""
+    entries = {entry.name for entry in root.iterdir()}
+    if not entries:
+        return None
+    workspace = root / '.continuum'
+    if entries != {workspace.name}:
+        raise ValueError('QEMU fresh root must be empty or contain only an image cache')
+    _cache_directory(workspace, 0o710)
+    images, temporary = workspace / 'images', workspace / 'tmp'
+    if {entry.name for entry in workspace.iterdir()} not in ({'images'}, {'images', 'tmp'}):
+        raise ValueError('QEMU fresh workspace must contain only an image cache and empty tmp')
+    _cache_directory(images, 0o755)
+    if os.path.lexists(temporary):
+        _cache_directory(temporary, 0o700)
+        if any(temporary.iterdir()):
+            raise ValueError('QEMU cache workspace tmp directory must be empty')
+    return images
+
+
+def _cache_directory(path, mode):
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+        or stat.S_IMODE(info.st_mode) != mode):
+        raise ValueError(f'QEMU cache directory has unexpected ownership or mode: {path}')
+
+
+def _acl(path):
+    result = subprocess.run(['getfacl', '-c', '-n', '-p', '--', str(path)],
+                            check=True, capture_output=True, text=True, timeout=10)
+    return tuple(line for line in result.stdout.splitlines() if line)
+
+
+def _workspace_acl(libvirt_uid):
+    return ('user::rwx', f'user:{libvirt_uid}:--x', 'group::---', 'mask::--x', 'other::---')
+
+
+def _cache_files(images, cache):
+    source_name, pinned, bases = cache
+    source_files = {source_name, f'.{source_name}_resized'}
+    if pinned:
+        source_files.add(f'{source_name}.source.json')
+    base_files = [{f'{base}.qcow2', f'{base}.meta.json'} for base in bases]
+    entries = {entry.name for entry in images.iterdir()}
+    expected = source_files.union(*base_files)
+    if (not source_files <= entries <= expected
+        or any(pair & entries and not pair <= entries for pair in base_files)):
+        raise ValueError('QEMU workspace has unexpected or incomplete image cache files')
+    return entries
+
+
+def _inspect_qcow2(path, source):
+    result = subprocess.run(['qemu-img', 'info', '--output=json', '-f', 'qcow2', str(path)],
+                            check=True, capture_output=True, text=True, timeout=10)
+    info = json.loads(result.stdout)
+    data = info['format-specific']['data']
+    backing = info.get('backing-filename')
+    if (info.get('format') != 'qcow2' or 'data-file' in data
+        or (path == source and backing is not None)
+        or (path != source and (not isinstance(backing, str)
+            or Path(backing) not in {Path(source.name), source, source.resolve()}
+            or info.get('backing-filename-format') != 'qcow2'))):
+        raise ValueError(f'QEMU cache disk has an unexpected backing or data file: {path}')
+
+
+def inspect_cache(root, libvirt_uid, cache):
+    """Verify only exact owner-local cache slots before they enter the normal cache path."""
+    images = fresh_layout(root)
+    if images is None:
+        return
+    temporary = images.parent / 'tmp'
+    if (_acl(images.parent) != _workspace_acl(libvirt_uid)
+        or _acl(images) != ('user::rwx', 'group::r-x', 'other::r-x')
+        or (temporary.exists() and _acl(temporary) != ('user::rwx', 'group::---', 'other::---'))):
+        raise ValueError('QEMU cache workspace has unexpected access ACLs')
+    entries = _cache_files(images, cache)
+    source = images / cache[0]
+    disks = []
+    for name in sorted(entries):
+        path = images / name
+        info = path.lstat()
+        disk = path.suffix == '.qcow2'
+        allowed_owners = {os.geteuid(), libvirt_uid} if disk else {os.geteuid()}
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or info.st_uid not in allowed_owners or info.st_mode & (0o002 if disk else 0o022)):
+            raise ValueError(f'QEMU cache file has unexpected ownership or mode: {path}')
+        if disk:
+            disks.append(path)
+    for path in disks:
+        _inspect_qcow2(path, source)
+
+
+def create_layout(root, libvirt_uid):
+    """Prepare empty-run directories after the caller's guarded cache inspection."""
+    workspace = root / '.continuum'
+    if fresh_layout(root) is not None:
+        (workspace / 'tmp').mkdir(mode=0o700, exist_ok=True)
+        return
     workspace.mkdir(mode=0o700)
     subprocess.run(['setfacl', '-k', '--', str(workspace)], check=True, timeout=10)
-    acl = f"u::rwx,u:{request['libvirt_uid']}:--x,g::---,m::--x,o::---"
+    acl = ','.join(_workspace_acl(libvirt_uid))
     subprocess.run(['setfacl', '--set', acl, '--', str(workspace)], check=True, timeout=10)
     images = workspace / 'images'
     images.mkdir(mode=0o755)
     images.chmod(0o755)
     (workspace / 'tmp').mkdir(mode=0o700)
+
+
+def create(request):
+    """Prepare directories on the owner while its account guard is held."""
+    observed = inspect(request, fresh=True)
+    create_layout(Path(request['root']), request['libvirt_uid'])
     return {**observed, 'created': True}
 
 
