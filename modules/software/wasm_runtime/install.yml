@@ -19,6 +19,13 @@
           loop:
             - {name: crun, mode: "0755"}
             - {name: libiwasm.so, mode: "0644"}
+            - {name: libyajl.so.2, mode: "0644"}
+
+        - name: Copy the exact package ISC attribution alongside the private library
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/yajl.LICENSE"
+            dest: "{{ wasm_runtime_stage.path }}/yajl.LICENSE"
+            mode: "0644"
 
         - name: Copy the fixed native admission checker
           ansible.builtin.copy:

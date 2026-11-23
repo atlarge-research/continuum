@@ -10,6 +10,7 @@ from resource_manager.owned_plan import PlaybookAction
 
 CRUN_SHA256 = '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'
 LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
+YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 SOURCE = 'bd480d8e2415102292a6484f76b6ed17e744d683'
 PATCH = '86305508083912fd7434900e5385a49d5c050ab3008ebcef2b5ef3fc4e3e47dd'
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
@@ -18,10 +19,11 @@ PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
 
 def resolve_options(options, _path, _key):
     """Admit only the reviewed derivative and recovered library, at explicit locators."""
-    if not isinstance(options, Mapping) or set(options) != {'crun', 'libiwasm'}:
-        raise ValueError('wasm_runtime requires exactly crun and libiwasm artifacts')
+    if not isinstance(options, Mapping) or set(options) != {'crun', 'libiwasm', 'libyajl'}:
+        raise ValueError('wasm_runtime requires exactly crun, libiwasm and libyajl artifacts')
     result = {}
-    for name, digest in (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256)):
+    for name, digest in (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256),
+                         ('libyajl', YAJL_SHA256)):
         row = options[name]
         # One closed artifact record, with no user-selected executable or engine cohort.
         # pylint: disable-next=too-many-boolean-expressions

@@ -15,6 +15,8 @@ import tomllib
 
 CRUN_SHA256 = '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'
 LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
+YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
+YAJL_NOTICE_SHA256 = 'b0a3a849e4055062939df1de9d957c639a6171188b70b511a76b661771c76775'
 PREFIX = '/opt/continuum/wamr-863055080839'
 WRAPPER = PREFIX+'/bin/crun-wamr'
 HANDLER = {'runtime_type': 'io.containerd.runc.v2', 'pod_annotations': [],
@@ -71,6 +73,15 @@ def checked(argv, environment):
     return {'argv': argv, 'returncode': result.returncode, 'stdout': text}
 
 
+def private_yajl(text, path):
+    """Require clean relocation resolving the selected SONAME to the exact private file."""
+    require(not re.search(r'not found|undefined symbol|symbol lookup error|unresolved|'
+                          r'relocation error', text, re.I), 'WAMR relocation diagnostic')
+    selected = re.findall(r'^\s*libyajl\.so\.2\s+=>\s+(\S+)\s+\(0x[0-9a-f]+\)\s*$',
+                          text, re.MULTILINE)
+    require(selected == [str(path)], 'WAMR did not resolve its exact private YAJL library')
+
+
 def render(raw):
     """Preserve the complete prior document and admit exactly one new handler."""
     require(len(raw) <= 256*1024, 'containerd config bound')
@@ -99,11 +110,16 @@ def install(stage, config=Path('/etc/containerd/config.toml')):
     raw = config.read_bytes()
     rendered = render(raw)
     artifacts = {name: binary(stage/name, digest) for name, digest in (
-        ('crun', CRUN_SHA256), ('libiwasm.so', LIBRARY_SHA256))}
+        ('crun', CRUN_SHA256), ('libiwasm.so', LIBRARY_SHA256), ('libyajl.so.2', YAJL_SHA256))}
+    notice = stage/'yajl.LICENSE'
+    require(notice.lstat().st_size == 1197
+            and hashlib.sha256(notice.read_bytes()).hexdigest() == YAJL_NOTICE_SHA256,
+            'YAJL package attribution differs')
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'LD_BIND_NOW': '1',
                    'LD_LIBRARY_PATH': str(stage)}
     probes = [checked(['/usr/bin/ldd', '-r', str(stage/name)], environment)
-              for name in ('crun', 'libiwasm.so')]
+              for name in ('crun', 'libiwasm.so', 'libyajl.so.2')]
+    private_yajl(probes[0]['stdout'], stage/'libyajl.so.2')
     version = checked([str(stage/'crun'), '--version'], environment)
     require('+WASM:wamr' in version['stdout'] and 'bd480d8e2415' in version['stdout']
             and '863055080839' in version['stdout'], 'WAMR version/features differ')
@@ -127,14 +143,29 @@ def install(stage, config=Path('/etc/containerd/config.toml')):
     for directory in ('bin', 'lib'):
         (prefix/directory).mkdir(mode=0o755)
     for source, destination, mode in (('crun', 'bin/crun', 0o755),
-                                    ('libiwasm.so', 'lib/libiwasm.so', 0o644)):
+                                    ('libiwasm.so', 'lib/libiwasm.so', 0o644),
+                                    ('libyajl.so.2', 'lib/libyajl.so.2', 0o644),
+                                    ('yajl.LICENSE', 'lib/yajl.LICENSE', 0o644)):
         target = prefix/destination
         shutil.copyfile(stage/source, target)
         target.chmod(mode)
-        binary(target, artifacts[source]['sha256'])
+        if source != 'yajl.LICENSE':
+            binary(target, artifacts[source]['sha256'])
     (prefix/'bin/crun-wamr').write_bytes(WRAPPER_BYTES)
     (prefix/'bin/crun-wamr').chmod(0o755)
+    environment['LD_LIBRARY_PATH'] = str(prefix/'lib')
+    installed = checked(['/usr/bin/ldd', '-r', str(prefix/'bin/crun')], environment)
+    private_yajl(installed['stdout'], prefix/'lib/libyajl.so.2')
+    installed_version = checked([str(prefix/'bin/crun-wamr'), '--version'], environment)
+    require(installed_version['stdout'] == version['stdout'], 'Installed WAMR version differs')
     receipt = {'artifacts': artifacts, 'closure': probes, 'version': version,
+               'installed_closure': installed, 'installed_version': installed_version,
+               'yajl_provenance': {'source_package': 'yajl', 'binary_package': 'libyajl2',
+                   'version': '2.1.0-3ubuntu0.20.04.1', 'architecture': 'amd64',
+                   'package_sha256':
+                       '4851e77ae06f472224e71256a7a458be924acf60936f3018f17ffd5bf9a39005',
+                   'library_sha256': YAJL_SHA256, 'notice_sha256': YAJL_NOTICE_SHA256,
+                   'scope': 'private package member copy; not an installed guest package'},
                'before': raw.decode(), 'after': rendered.decode(),
                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(
                    encoding='ascii').strip()}

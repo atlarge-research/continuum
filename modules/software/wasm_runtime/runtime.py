@@ -34,7 +34,7 @@ def verify_artifacts(options):
     """Read bounded exact bytes before QEMU, registry or software effects."""
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
-    for name, expected_size in (('crun', 3499664), ('libiwasm', 599896)):
+    for name, expected_size in (('crun', 3499664), ('libiwasm', 599896), ('libyajl', 51528)):
         path = Path(options[name]['path'])
         with path.open('rb') as stream:
             metadata = os.fstat(stream.fileno())
@@ -99,7 +99,7 @@ def runtime_class(owner):
 def prepare(context):
     """Materialize bounded immutable inputs before any software playbook starts."""
     artifacts = verify_artifacts(context.selection.config)
-    for key, name in (('crun', 'crun'), ('libiwasm', 'libiwasm.so')):
+    for key, name in (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')):
         write_private_receipt(context.scratch/name, artifacts[key], 'WAMR prepared artifact')
     owner = 'software.module:'+context.selection.id
     controller, = (guest for resource, guest in context.targets
@@ -148,10 +148,15 @@ def prepare(context):
             require(tomllib.loads(raw) == tomllib.loads(receipt['after']),
                     'Installed WAMR config differs')
             for relative, digest in (('bin/crun', descriptor.CRUN_SHA256),
-                                     ('lib/libiwasm.so', descriptor.LIBRARY_SHA256)):
+                                     ('lib/libiwasm.so', descriptor.LIBRARY_SHA256),
+                                     ('lib/libyajl.so.2', descriptor.YAJL_SHA256)):
                 output = query(worker, ['sudo', '-n', 'sha256sum', PREFIX+'/'+relative])
                 require(len(output) == 1 and output[0].split() == [digest, PREFIX+'/'+relative],
                         'Installed WAMR hash differs')
+            closure = '\n'.join(query(worker, ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin',
+                'LANG=C', 'LC_ALL=C', 'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+PREFIX+'/lib',
+                '/usr/bin/ldd', '-r', PREFIX+'/bin/crun']))
+            check_runtime.private_yajl(closure, Path(PREFIX)/'lib/libyajl.so.2')
             live = json.loads('\n'.join(query(worker, ['sudo', '-n', 'crictl', 'info'])))
             check_containerd_config(live, authority, pause_ref)
             check_loaded(live)
