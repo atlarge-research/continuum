@@ -1,4 +1,4 @@
-"""Maintained instrumented Kubernetes with explicit runc or Kata-QEMU inputs.
+"""Maintained instrumented Kubernetes with explicit runc or Kata inputs.
 
 This changed instrumentation/build cohort makes no historical equivalence claim.
 """
@@ -26,13 +26,14 @@ POD_CAPACITY = {"max_pods": 500, "node_cidr_prefix": 22}
 def _resolve_options(options, path, key):
     arm = options.get("runtime")
     filesystem = options.get("runtime_filesystem")
-    if (arm not in ("runc", "kata-qemu") or filesystem not in ("overlayfs", "devmapper")
-            or arm == "runc" and filesystem != "overlayfs"):
+    if (arm, filesystem) not in (("runc", "overlayfs"), ("kata-qemu", "overlayfs"),
+                                 ("kata-qemu", "devmapper"), ("kata-fc", "devmapper")):
         validation_utils.fail(path, key,
-                              "supports runc/overlayfs or kata-qemu overlayfs/devmapper")
+                              "supports runc/overlayfs, kata-qemu overlayfs/devmapper, "
+                              "or kata-fc/devmapper")
     extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics", "pod_capacity"}
     base = {name: value for name, value in options.items() if name not in extra}
-    roles = KUBE_ROLES | ({"jaeger"} if arm == "kata-qemu" else set())
+    roles = KUBE_ROLES | ({"jaeger"} if arm != "runc" else set())
     metrics_option = metrics.resolve_option(options['resource_metrics']) \
         if 'resource_metrics' in options else None
     if metrics_option is not None:
@@ -47,7 +48,7 @@ def _resolve_options(options, path, key):
                 or any(not isinstance(value, int) for value in capacity.values())):
             validation_utils.fail(path, f"{key}.pod_capacity", "requires max_pods 500 and CIDR /22")
         resolved["pod_capacity"] = POD_CAPACITY.copy()
-    if arm == "kata-qemu":
+    if arm != "runc":
         if pins["jaeger"] != {"source_ref": JAEGER_SOURCE, "config_digest": JAEGER_CONFIG}:
             validation_utils.fail(path, f"{key}.image_pins.jaeger", "requires pinned Jaeger 1.47")
         resolved["image_pins"] = pins
@@ -71,7 +72,7 @@ def _placement_tags(resources, options):
 
 def _plan_actions(selection, resources):
     actions = kubernetes.DESCRIPTOR.plan_actions(selection, resources)
-    if selection.config["runtime"] == "kata-qemu":
+    if selection.config["runtime"] != "runc":
         actions += (PlaybookAction(KATA_PLAYBOOK, selection.assigned_vm_ids),)
     if 'resource_metrics' in selection.config:
         controllers = tuple(vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
@@ -81,7 +82,7 @@ def _plan_actions(selection, resources):
 
 def _plan_images(selection, owner, resources, actions):
     images = kubernetes.DESCRIPTOR.plan_images(selection, owner, resources, actions)
-    if selection.config["runtime"] == "kata-qemu":
+    if selection.config["runtime"] != "runc":
         workers = tuple(vm.vm_id for vm in resources if vm.tags.get("role") == "worker")
         images += (ImageDeclaration(owner, "jaeger", JAEGER_SOURCE, "jaeger:1.47", workers,
                                     "linux/amd64", JAEGER_CONFIG),)

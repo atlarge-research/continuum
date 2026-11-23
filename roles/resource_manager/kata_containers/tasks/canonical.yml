@@ -4,6 +4,8 @@
     that:
       - rm_kata_containers_version == '3.1.3'
       - rm_kata_containers_runtime_filesystem in ['overlayfs', 'devmapper']
+      - rm_kata_containers_runtime in ['kata-qemu', 'kata-fc']
+      - rm_kata_containers_runtime != 'kata-fc' or rm_kata_containers_runtime_filesystem == 'devmapper'
       - (rm_kata_containers_use_overlayfs | bool) == (rm_kata_containers_runtime_filesystem == 'overlayfs')
       - rm_kata_containers_archive is match('^/')
       - rm_kata_containers_archive_sha256 == '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'
@@ -82,7 +84,7 @@
         block: |
           [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-{{ item }}]
             runtime_type = "io.containerd.kata-{{ item }}.v2"
-          {% if item == 'qemu' and rm_kata_containers_runtime_filesystem == 'devmapper' %}
+          {% if 'kata-' ~ item == rm_kata_containers_runtime and rm_kata_containers_runtime_filesystem == 'devmapper' %}
             snapshotter = "devmapper"
           {% endif %}
       loop: [qemu, fc]

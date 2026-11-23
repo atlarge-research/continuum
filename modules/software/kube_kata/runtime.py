@@ -1,4 +1,4 @@
-"""Owned runc/Kata-QEMU software preparation, without workload qualification."""
+"""Owned runc/Kata software preparation, without workload qualification."""
 
 from collections.abc import Mapping
 import copy
@@ -24,6 +24,8 @@ from modules.software.phase_execution import retained_query
 POOL_HELPER = '/usr/local/libexec/continuum-kata-devmapper.py'
 PLUGIN_QUERY = ('sudo', '-n', 'ctr', '--address', '/run/containerd/containerd.sock',
                 'plugins', 'ls')
+FIRECRACKER_SHA256 = 'ae6adef23e7cf5ee46b8710f09c17f6e9c7d3a6f8e92c36b6ff30f44d5d2e6c6'
+JAILER_SHA256 = 'ff7bfa9621a3567f7f3425b12c4477d796657b9dba1568a745709faea97409cc'
 
 
 def _plugin_stderr(stderr):
@@ -57,6 +59,8 @@ def _require(value, message):
 def preflight(experiment, plan, selection, actions):
     """Validate the complete exact owner's actions and image obligations, without effects."""
     options = dict(selection.config)
+    _require(options['runtime'] != 'kata-fc' or 'benchmark' not in plan.targets,
+             'Kata Firecracker is admitted for software-only targets')
     if isinstance(options.get("image_pins"), Mapping):
         options["image_pins"] = {name: dict(pin) if isinstance(pin, Mapping) else pin
                                  for name, pin in options["image_pins"].items()}
@@ -80,7 +84,7 @@ def preflight(experiment, plan, selection, actions):
 
 def base_recipe(selection, registry_authority):
     """Admit the Kata archive before base effects; install it only in software."""
-    if selection.config["runtime"] == "kata-qemu":
+    if selection.config["runtime"] != "runc":
         artifact.verify_archive(selection.config["kata_artifact"])
     return kubecontrol.base_recipe(selection, registry_authority)
 
@@ -230,6 +234,21 @@ def _postcheck(context, inventory, reference, assets):
             config = tomllib.loads("\n".join(_query(context, guest, ["sudo", "-n", "cat",
                 f"/opt/kata/share/defaults/kata-containers/configuration-{hypervisor}.toml"])))
             _require(config["runtime"]["enable_tracing"] is True, "Kata tracing is disabled")
+            if context.selection.config['runtime'] == 'kata-fc' and hypervisor == 'fc':
+                firecracker = config['hypervisor']['firecracker']
+                _require(all(firecracker.get(key) == value for key, value in {
+                    'path': '/opt/kata/bin/firecracker', 'jailer_path': '/opt/kata/bin/jailer',
+                    'kernel': '/opt/kata/share/kata-containers/vmlinux.container',
+                    'image': '/opt/kata/share/kata-containers/kata-containers.img',
+                    'rootfs_type': 'ext4', 'block_device_driver': 'virtio-mmio'}.items()),
+                    'Installed Firecracker configuration differs')
+                _query(context, guest, ['sudo', '-n', '/bin/sh', '-c',
+                    'test -x /opt/kata/bin/firecracker && test -x /opt/kata/bin/jailer'])
+                hashes = _query(context, guest, ['sudo', '-n', 'sha256sum',
+                    '/opt/kata/bin/firecracker', '/opt/kata/bin/jailer'])
+                _require(hashes == [FIRECRACKER_SHA256+'  /opt/kata/bin/firecracker',
+                                    JAILER_SHA256+'  /opt/kata/bin/jailer'],
+                         'Installed Firecracker or jailer hash differs')
         config = tomllib.loads("\n".join(_query(context, guest, [
             "sudo", "-n", "cat", "/etc/containerd/config.toml"])))
         cri = config["plugins"]["io.containerd.grpc.v1.cri"]["containerd"]
@@ -238,8 +257,11 @@ def _postcheck(context, inventory, reference, assets):
                          == f"io.containerd.kata-{name}.v2" for name in ("qemu", "fc")),
                  "Kata containerd runtime or snapshotter differs")
         filesystem = context.selection.config['runtime_filesystem']
-        _require(cri['runtimes']['kata-qemu'].get('snapshotter', 'overlayfs') == filesystem,
-                 'Selected QEMU snapshotter differs')
+        selected = context.selection.config['runtime']
+        _require(all(cri['runtimes'].get(name, {}).get('snapshotter', 'overlayfs')
+                     == (filesystem if name == selected else 'overlayfs')
+                     for name in ('kata-qemu', 'kata-fc', 'runc')),
+                 'Selected Kata or ordinary handler snapshotter differs')
         live = json.loads("\n".join(_query(context, guest, ["sudo", "-n", "crictl", "info"])))
         check_containerd_config(live, assets.authority, assets.image("pause").immutable_ref)
         active = live["config"]["containerd"]
@@ -247,10 +269,11 @@ def _postcheck(context, inventory, reference, assets):
                  and all(active["runtimes"]["kata-" + name]["runtimeType"]
                          == f"io.containerd.kata-{name}.v2" for name in ("qemu", "fc")),
                  "Active Kata CRI handler or snapshotter differs")
-        _require(active['runtimes']['kata-qemu'].get('snapshotter', '')
-                 in (('', 'overlayfs') if filesystem == 'overlayfs' else ('devmapper',))
-                 and active['runtimes'].get('runc', {}).get('snapshotter', '') in ('', 'overlayfs'),
-                 'Active selected QEMU or ordinary runc snapshotter differs')
+        _require(all(active['runtimes'].get(name, {}).get('snapshotter', '')
+                     in (('devmapper',) if name == selected and filesystem == 'devmapper'
+                         else ('', 'overlayfs'))
+                     for name in ('kata-qemu', 'kata-fc', 'runc')),
+                 'Active selected Kata or ordinary handler snapshotter differs')
         if filesystem == 'devmapper':
             expected_root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
             plugin = config['plugins']['io.containerd.snapshotter.v1.devmapper']
@@ -284,7 +307,7 @@ def _postcheck(context, inventory, reference, assets):
 def prepare(context):
     """Prepare exact Kubernetes actions and the explicit owned Kata software action."""
     archive = None
-    if context.selection.config["runtime"] == "kata-qemu":
+    if context.selection.config["runtime"] != "runc":
         archive = artifact.verify_archive(context.selection.config["kata_artifact"])
     resource_metrics = metrics.bind(context) if 'resource_metrics' in context.selection.config \
         else None
@@ -341,6 +364,7 @@ def _kata_inventory(context, archive, reference, assets, inventory):
         "rm_kata_containers_use_overlayfs":
             context.selection.config['runtime_filesystem'] == 'overlayfs',
         "rm_kata_containers_runtime_filesystem": context.selection.config['runtime_filesystem'],
+        "rm_kata_containers_runtime": context.selection.config['runtime'],
         "rm_kata_containers_owner": "software.module:" + context.selection.id,
     })
     workers = inventory["all"]["children"]["clouds"]

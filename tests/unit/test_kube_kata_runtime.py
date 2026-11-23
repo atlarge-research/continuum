@@ -36,7 +36,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
     def options(self, runtime="kata-qemu", metrics=False):
         options = {**test_kubecontrol_inputs.KubecontrolInputTests().options(), "runtime": runtime,
                    "runtime_filesystem": "overlayfs"}
-        if runtime == "kata-qemu":
+        if runtime in ("kata-qemu", "kata-fc"):
             options["kata_artifact"] = {"archive": "/private/kata.tar.xz", "sha256":
                 "266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26"}
             options["image_pins"]["jaeger"] = {
@@ -44,6 +44,8 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                               "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
                 "config_digest": "sha256:"
                                  "fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"}
+        if runtime == 'kata-fc':
+            options['runtime_filesystem'] = 'devmapper'
         if metrics:
             options["resource_metrics"] = {"kubelet_insecure_tls": True}
             options["image_pins"]["metrics-server"] = {
@@ -62,7 +64,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         descriptor, _runtime = self.modules()
         resources = (SimpleNamespace(vm_id=1, tier="cloud", tags={"role": "controller"}),
                      SimpleNamespace(vm_id=2, tier="cloud", tags={"role": "worker"}))
-        for arm, count in (("runc", 9), ("kata-qemu", 10)):
+        for arm, count in (("runc", 9), ("kata-qemu", 10), ("kata-fc", 10)):
             selection = self.selection(arm)
             actions = descriptor.DESCRIPTOR.plan_actions(selection, resources)
             images = descriptor.DESCRIPTOR.plan_images(selection, "software.module:owned",
@@ -70,7 +72,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             self.assertEqual(len(images), count)
             self.assertEqual(len(actions), 2 if arm == "runc" else 3)
             self.assertEqual(actions[0].vm_ids, (1, 2))
-            if arm == "kata-qemu":
+            if arm != "runc":
                 jaeger, = (image for image in images if image.role == "jaeger")
                 self.assertEqual((jaeger.owner, jaeger.target_vm_ids),
                                  ("software.module:owned", (2,)))
@@ -97,10 +99,30 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertEqual(experiment.software[0].config['runtime_filesystem'], 'devmapper')
         software, = (phase for phase in lock.plan.phases if phase.phase == 'software')
         self.assertEqual(len(software.actions), 3)
+        fc, fc_lock = self.resolved('kata-fc')
+        self.assertEqual(len(load_software_runtimes(fc, fc_lock.plan, repo_root=ROOT)), 1)
+        self.assertEqual(fc.software[0].config['runtime'], 'kata-fc')
+        self.assertEqual(fc.software[0].config['runtime_filesystem'], 'devmapper')
         descriptor, _runtime = self.modules()
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options({**self.options('runc'),
                 'runtime_filesystem': 'devmapper'}, 'x', 'config')
+
+    def test_normal_software_dispatch_rejects_firecracker_benchmark_before_effects(self):
+        _descriptor, runtime = self.modules()
+        for arm in ('runc', 'kata-qemu', 'kata-fc'):
+            experiment, lock = self.resolved(arm)
+            plan = replace(lock.plan, targets=(*lock.plan.targets, 'benchmark'))
+            experiment = replace(experiment, run=replace(experiment.run, targets=plan.targets))
+            with self.subTest(arm=arm), mock.patch.object(runtime, 'prepare') as prepare:
+                if arm == 'kata-fc':
+                    with self.assertRaisesRegex(ValueError, 'software-only'):
+                        load_software_runtimes(experiment, plan, repo_root=ROOT)
+                else:
+                    self.assertEqual(len(load_software_runtimes(
+                        experiment, plan, repo_root=ROOT)), 1)
+                prepare.assert_not_called()
+
     def resolved(self, arm="kata-qemu", metrics=False, *, extra_options=None):
         helper = test_kubecontrol_inputs.KubecontrolInputTests()
         self.addCleanup(helper.doCleanups)
@@ -224,7 +246,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
 
     def test_actual_frozen_dispatch_and_artifact_base_preserve_true_owner(self):
         _descriptor, runtime = self.modules()
-        for arm in ("runc", "kata-qemu"):
+        for arm in ("runc", "kata-qemu", "kata-fc"):
             experiment, lock = self.resolved(arm)
             admitted = load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
             owner, = admitted
@@ -246,7 +268,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                           closure)
             kata_role = ROOT / "roles/resource_manager/kata_containers/tasks/canonical.yml"
             self.assertNotIn(str(kata_role), closure)
-            if arm == "kata-qemu":
+            if arm != "runc":
                 archive.assert_called_once_with(selection.config["kata_artifact"])
             else:
                 archive.assert_not_called()
@@ -590,18 +612,58 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             self.assertIs(query.call_args.kwargs['stderr_policy'], runtime._plugin_stderr)
 
     def test_devmapper_prepare_keeps_global_overlay_and_checks_worker_only_pool(self):
-        fixture, runtime, context = self.prepared_context()
+        self._devmapper_case('kata-qemu')
+
+    def test_firecracker_prepare_checks_native_assets_config_and_isolated_snapshotter(self):
+        self._devmapper_case('kata-fc')
+        for fault in ('firecracker', 'jailer', 'path', 'jailer_path', 'kernel', 'image',
+                      'rootfs_type', 'block_device_driver', 'written-selected',
+                      'written-other', 'written-runc', 'loaded-selected', 'loaded-other',
+                      'loaded-runc', 'not-executable'):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self._devmapper_case('kata-fc', fault)
+
+    def _devmapper_case(self, arm, fault=None):
+        fixture, runtime, context = self.prepared_context(arm)
         context = replace(context, selection=replace(context.selection,
             config={**context.selection.config, 'runtime_filesystem': 'devmapper'}))
         node = NodeArtifact(Path('/private/node.tar.gz'), 'a'*64, {'version': 'v1.27.0'}, {}, {})
 
         def query(*args, **kwargs):
-            output = self.native_query(fixture, context, *args, **kwargs)
             arguments = args[2]
+            if arguments[:3] == ['sudo', '-n', 'sha256sum']:
+                return [('a'*64 if fault == 'firecracker' else runtime.FIRECRACKER_SHA256)
+                        +'  /opt/kata/bin/firecracker',
+                        ('b'*64 if fault == 'jailer' else runtime.JAILER_SHA256)
+                        +'  /opt/kata/bin/jailer']
+            if fault == 'not-executable' and arguments[-1].startswith(
+                    'test -x /opt/kata/bin/firecracker'):
+                raise ValueError('native executable check failed')
+            output = self.native_query(fixture, context, *args, **kwargs)
+            if arm == 'kata-fc' and arguments[-1].endswith('/configuration-fc.toml'):
+                fields = {'path': '/opt/kata/bin/firecracker',
+                    'jailer_path': '/opt/kata/bin/jailer',
+                    'kernel': '/opt/kata/share/kata-containers/vmlinux.container',
+                    'image': '/opt/kata/share/kata-containers/kata-containers.img',
+                    'rootfs_type': 'ext4', 'block_device_driver': 'virtio-mmio'}
+                if fault in fields:
+                    fields[fault] = 'foreign'
+                output += ['[hypervisor.firecracker]',
+                           *[key+'='+json.dumps(value) for key, value in fields.items()]]
             if arguments[-1] == '/etc/containerd/config.toml':
-                output = [line.replace('runtime_type="io.containerd.kata-qemu.v2"',
-                    'runtime_type="io.containerd.kata-qemu.v2"\nsnapshotter="devmapper"')
+                output = [line.replace('runtime_type="io.containerd.'+arm+'.v2"',
+                    'runtime_type="io.containerd.'+arm+'.v2"\nsnapshotter="devmapper"')
                     for line in output]
+                if fault == 'written-selected':
+                    output = [line.replace('snapshotter="devmapper"', 'snapshotter="overlayfs"')
+                              for line in output]
+                if fault == 'written-other':
+                    output = [line.replace('runtime_type="io.containerd.kata-qemu.v2"',
+                        'runtime_type="io.containerd.kata-qemu.v2"\nsnapshotter="devmapper"')
+                        for line in output]
+                if fault == 'written-runc':
+                    output += ['[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]',
+                               'snapshotter="devmapper"']
                 guest = args[1]
                 output.extend(['[plugins."io.containerd.snapshotter.v1.devmapper"]',
                     'async_remove=false', 'base_image_size="10GB"', 'discard_blocks=true',
@@ -609,8 +671,14 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                     'root_path="/var/lib/continuum-kata-devmapper/'+guest.uuid+'"'])
             elif arguments == ['sudo', '-n', 'crictl', 'info']:
                 document = json.loads(output[0])
-                document['config']['containerd']['runtimes']['kata-qemu']['snapshotter'] = \
+                routes = document['config']['containerd']['runtimes']
+                routes[arm]['snapshotter'] = \
                     'devmapper'
+                if fault == 'loaded-selected':
+                    routes[arm]['snapshotter'] = 'overlayfs'
+                if fault in ('loaded-other', 'loaded-runc'):
+                    routes['kata-qemu' if fault == 'loaded-other' else 'runc'] = {
+                        'runtimeType': 'io.containerd.kata-qemu.v2', 'snapshotter': 'devmapper'}
                 output = [json.dumps(document)]
             return output
 
@@ -626,6 +694,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             variables = prepared.inventories[2]['all']['vars']
             self.assertFalse(variables['rm_kata_containers_use_overlayfs'])
             self.assertEqual(variables['rm_kata_containers_runtime_filesystem'], 'devmapper')
+            self.assertEqual(variables['rm_kata_containers_runtime'], arm)
             prepared.after_action(2)
             readback.assert_called_once_with(context, context.targets[1][1])
 

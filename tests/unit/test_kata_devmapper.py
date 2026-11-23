@@ -291,6 +291,11 @@ class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-
 
     def test_actual_role_changes_only_selected_tables_and_is_idempotent(self):
         """Execute only real fact/slurp/assert/replace/blockinfile tasks on a local fixture."""
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(arm=arm):
+                self._role_tables(arm)
+
+    def _role_tables(self, arm):
         role = ROOT/'roles/resource_manager/kata_containers'
         tasks = yaml.safe_load((role/'tasks/devmapper.yml').read_bytes())
         facts = copy.deepcopy(tasks[:2])
@@ -310,10 +315,12 @@ class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-
             if 'ansible.builtin.replace' in task:
                 task['ansible.builtin.replace']['path'] = str(path)
         handler['ansible.builtin.blockinfile']['path'] = str(path)
-        play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False, 'become': False,
+        play = [{'hosts': 'localhost', 'connection': 'local',
+            'gather_facts': False, 'become': False,
             'vars': {'ansible_python_interpreter': sys.executable,
                 'ansible_remote_tmp': str(self.root/'remote'), 'role_path': str(role),
                 'rm_kata_containers_owner': OWNER, 'rm_kata_containers_guest_uuid': GUEST,
+                'rm_kata_containers_runtime': arm,
                 'rm_kata_containers_runtime_filesystem': 'devmapper'},
             'tasks': facts+selected+[handler]}]
         play_path = self.root/'play.yml'
@@ -336,9 +343,11 @@ class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-
             'pool_name': self.pool, 'root_path': '/var/lib/continuum-kata-devmapper/'+GUEST,
             'discard_blocks': True})
         runtimes = after['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes']
-        self.assertEqual(runtimes.pop('kata-qemu'), {
-            'runtime_type': 'io.containerd.kata-qemu.v2', 'snapshotter': 'devmapper'})
-        self.assertEqual(runtimes.pop('kata-fc'), {'runtime_type': 'io.containerd.kata-fc.v2'})
+        for name in ('kata-qemu', 'kata-fc'):
+            expected = {'runtime_type': 'io.containerd.'+name+'.v2'}
+            if name == arm:
+                expected['snapshotter'] = 'devmapper'
+            self.assertEqual(runtimes.pop(name), expected)
         self.assertEqual(after, before)
         unknown = baseline.replace('base_image_size = ""',
                                    'base_image_size = ""\n    fs_type = "xfs"')
