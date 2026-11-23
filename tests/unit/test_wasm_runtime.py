@@ -248,7 +248,7 @@ class WasmRuntimeTests(unittest.TestCase):
                     addon.after_action(1 if fault == 'class' else 0)
         self.assertTrue((context.evidence_root/'runtime.json').is_file())
 
-    def test_closed_inputs_and_exact_container_only_annotation(self):
+    def test_closed_inputs_and_exact_pod_annotation_allowance(self):
         from modules.software.wasm_runtime import descriptor, runtime
         options = {'crun': {'path': '/private/crun', 'sha256': descriptor.CRUN_SHA256},
                    'libiwasm': {'path': '/private/libiwasm.so',
@@ -266,9 +266,9 @@ class WasmRuntimeTests(unittest.TestCase):
                 changed['enabled'] = True
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 descriptor.resolve_options(changed, 'fixture', 'config')
-        self.assertEqual(runtime.HANDLER['container_annotations'],
+        self.assertEqual(runtime.HANDLER['pod_annotations'],
                          ['module.wasm.image/variant'])
-        self.assertEqual(runtime.HANDLER['pod_annotations'], [])
+        self.assertEqual(runtime.HANDLER['container_annotations'], [])
         with self.assertRaisesRegex(ValueError, 'exactly'):
             descriptor.resolve_options({key: value for key, value in options.items()
                                         if key != 'libyajl'}, 'fixture', 'config')
@@ -331,7 +331,8 @@ class WasmRuntimeTests(unittest.TestCase):
                   'runtime_type="io.containerd.runc.v2"\n').encode()
         result = checker.render(source)
         self.assertTrue(result.startswith(source))
-        self.assertIn(b'pod_annotations = []', result)
+        self.assertIn(b'pod_annotations = ["module.wasm.image/variant"]', result)
+        self.assertIn(b'container_annotations = []', result)
         for bad in (result, source.replace(b'"runc"', b'"crun"'),
                     source.replace(b'overlayfs', b'devmapper')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
@@ -450,8 +451,8 @@ class WasmRuntimeTests(unittest.TestCase):
                     'endpoint': ['http://'+source.authority]}}}, 'containerd': {
                     'defaultRuntimeName': 'runc', 'snapshotter': 'overlayfs', 'runtimes': {
                         'crun-wamr': {'runtimeType': 'io.containerd.runc.v2',
-                            'PodAnnotations': [], 'ContainerAnnotations':
-                                ['module.wasm.image/variant'], 'options': {
+                            'PodAnnotations': ['module.wasm.image/variant'],
+                            'ContainerAnnotations': [], 'options': {
                                     'BinaryName': runtime.WRAPPER, 'SystemdCgroup': True}}}}}})]
         with patch.object(runtime, 'retained_query', side_effect=query):
             prepared_addon.after_action(0)

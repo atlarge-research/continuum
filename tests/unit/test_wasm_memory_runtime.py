@@ -193,7 +193,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         self.assertIsInstance(caught.exception.__cause__, ValueError)
                         native.assert_not_called()
 
-    def test_wamr_arm_uses_existing_benchmark_and_explicit_container_annotation(self):
+    def test_wamr_arm_uses_existing_benchmark_and_explicit_smart_pod_annotation(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'arm': 'crun-wamr',
                    'image_pins': {'worker': {
@@ -205,10 +205,23 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         requested = runtime.job('r12-owned', {}, 'worker', 'pinned', arm='crun-wamr')
         template = requested['spec']['template']
         self.assertEqual(template['metadata']['annotations'],
-                         {'module.wasm.image/variant': 'compat'})
+                         {'module.wasm.image/variant': 'compat-smart'})
         self.assertEqual(template['spec']['runtimeClassName'], 'crun-wamr')
         self.assertEqual(template['spec']['containers'][0]['env'],
                          [{'name': 'SLEEP_TIME', 'value': '60'}])
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.arm, run.uid = 'crun-wamr', UID
+            for annotations in ({}, {'module.wasm.image/variant': 'compat'},
+                    {'module.wasm.image/variant': 'compat-smart', 'run.oci.handler': 'wasm'}):
+                pod = pod_reply(run)
+                pod['metadata']['annotations'] = annotations
+                with self.subTest(annotations=annotations), self.assertRaises(ValueError):
+                    run.check_pods([pod])
+                record = job_reply(run)
+                record['spec']['template']['metadata']['annotations'] = annotations
+                with self.subTest(job_annotations=annotations), self.assertRaises(ValueError):
+                    run.check_job(record)
 
     def test_actual_resolver_lock_and_normal_runtime_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -828,7 +841,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
 
     def test_wamr_bind_joins_ten_current_cids_to_actual_engine_and_separate_pause_specs(self):
         self._bind_ten('crun-wamr')
-        for mutation in ('cid-annotation', 'sid-annotation', 'library', 'executable'):
+        for mutation in ('cid-annotation', 'sid-annotation', 'cid-compat', 'sid-compat',
+                         'competing-cid', 'competing-sid', 'cid-entrypoint', 'sid-entrypoint',
+                         'old-allowances', 'library', 'executable'):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self._bind_ten('crun-wamr', mutation)
 
@@ -852,8 +867,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}
                     if arm == 'crun-wamr':
                         live['config']['containerd']['runtimes']['crun-wamr'] = {
-                            'runtimeType': 'io.containerd.runc.v2', 'PodAnnotations': [],
-                            'ContainerAnnotations': ['module.wasm.image/variant'],
+                            'runtimeType': 'io.containerd.runc.v2',
+                            'PodAnnotations': ([] if mutation == 'old-allowances' else
+                                               ['module.wasm.image/variant']),
+                            'ContainerAnnotations': (['module.wasm.image/variant']
+                                                     if mutation == 'old-allowances' else []),
                             'options': {'BinaryName': runtime.wamr.WRAPPER, 'SystemdCgroup': True}}
                     return json.dumps(live).encode()
                 if argv[2:4] == ('crictl', 'inspect'):
@@ -880,15 +898,26 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     sandbox = argv[-1] in sids
                     annotations = {'io.kubernetes.cri.container-type':
                                    'sandbox' if sandbox else 'container'}
-                    if arm == 'crun-wamr' and not sandbox:
-                        annotations['module.wasm.image/variant'] = 'compat'
-                    if mutation == 'cid-annotation':
+                    if arm == 'crun-wamr':
+                        annotations['module.wasm.image/variant'] = 'compat-smart'
+                    if mutation == 'cid-annotation' and not sandbox:
                         annotations.pop('module.wasm.image/variant', None)
                     if mutation == 'sid-annotation' and sandbox:
+                        annotations.pop('module.wasm.image/variant', None)
+                    if (mutation == 'cid-compat' and not sandbox
+                        or mutation == 'sid-compat' and sandbox):
                         annotations['module.wasm.image/variant'] = 'compat'
+                    if (mutation == 'competing-cid' and not sandbox
+                        or mutation == 'competing-sid' and sandbox):
+                        annotations['run.oci.handler'] = 'wasm'
+                    entrypoint = '/pause' if sandbox else '/main.wasm'
+                    if (mutation == 'cid-entrypoint' and not sandbox
+                        or mutation == 'sid-entrypoint' and sandbox):
+                        entrypoint = '/main.wasm' if sandbox else '/pause'
                     return json.dumps({'ID': argv[-1], 'Runtime': {'Name': 'io.containerd.runc.v2'},
                         'Image': 'pinned-pause' if sandbox else REF,
-                        'Spec': {'annotations': annotations}, 'Snapshotter': 'overlayfs',
+                        'Spec': {'annotations': annotations, 'process': {'args': [entrypoint]}},
+                        'Snapshotter': 'overlayfs',
                         'SnapshotKey': argv[-1]}).encode()
                 request = json.loads(payload)
                 if request.get('action') == 'process':

@@ -19,14 +19,14 @@ YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 YAJL_NOTICE_SHA256 = 'b0a3a849e4055062939df1de9d957c639a6171188b70b511a76b661771c76775'
 PREFIX = '/opt/continuum/wamr-863055080839'
 WRAPPER = PREFIX+'/bin/crun-wamr'
-HANDLER = {'runtime_type': 'io.containerd.runc.v2', 'pod_annotations': [],
-           'container_annotations': ['module.wasm.image/variant'],
+HANDLER = {'runtime_type': 'io.containerd.runc.v2',
+           'pod_annotations': ['module.wasm.image/variant'], 'container_annotations': [],
            'options': {'BinaryName': WRAPPER, 'SystemdCgroup': True}}
 BLOCK = ('\n# Continuum reviewed WAMR derivative 863055080839\n'
          '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun-wamr]\n'
          '  runtime_type = "io.containerd.runc.v2"\n'
-         '  pod_annotations = []\n'
-         '  container_annotations = ["module.wasm.image/variant"]\n'
+         '  pod_annotations = ["module.wasm.image/variant"]\n'
+         '  container_annotations = []\n'
          '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun-wamr.options]\n'
          f'  BinaryName = "{WRAPPER}"\n  SystemdCgroup = true\n')
 WRAPPER_BYTES = (f'#!/bin/sh\nexport LD_LIBRARY_PATH={PREFIX}/lib\n'

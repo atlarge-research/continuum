@@ -222,8 +222,8 @@ def check_loaded(live, *, arm='crun-wamr'):
     route = cri['runtimes']['crun-wamr']
     require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
             and route['runtimeType'] == 'io.containerd.runc.v2'
-            and route.get('PodAnnotations', []) == []
-            and route['ContainerAnnotations'] == ['module.wasm.image/variant']
+            and route['PodAnnotations'] == ['module.wasm.image/variant']
+            and route.get('ContainerAnnotations', []) == []
             and route['options']['BinaryName'] == WRAPPER
             and route['options']['SystemdCgroup'] is True, 'Active WAMR handler differs')
 

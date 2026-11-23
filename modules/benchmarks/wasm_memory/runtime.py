@@ -249,7 +249,7 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
     require(arm in ('runc-python', 'crun-wamr'), 'unknown startup arm')
     if arm == 'crun-wamr':
         template = request['spec']['template']
-        template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat'}
+        template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat-smart'}
         template['spec']['runtimeClassName'] = 'crun-wamr'
     return request
 
@@ -461,7 +461,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(spec.get('nodeName') in (None, shared._hostname(self.worker))
                     and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
                     and metadata.get('annotations', {}).get('module.wasm.image/variant')
-                    == ('compat' if self.arm == 'crun-wamr' else None)
+                    == ('compat-smart' if self.arm == 'crun-wamr' else None)
+                    and (self.arm != 'crun-wamr'
+                         or 'run.oci.handler' not in metadata.get('annotations', {}))
                     and spec.get('restartPolicy') == 'Never'
                     and spec.get('affinity') == wanted['affinity'] and len(spec['containers']) == 1
                     and not spec.get('initContainers') and kata.service_account_projection(spec),
@@ -700,11 +702,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'actual container image differs')
                 if self.arm == 'crun-wamr':
                     annotations = info['Spec']['annotations']
+                    arguments = info['Spec'].get('process', {}).get('args', [])
                     require(annotations.get('module.wasm.image/variant')
-                            == (None if identifier == sid else 'compat')
+                            == 'compat-smart' and 'run.oci.handler' not in annotations
                             and annotations['io.kubernetes.cri.container-type']
-                            == ('sandbox' if identifier == sid else 'container'),
-                            'WAMR annotation is absent from CID or leaked into SID')
+                            == ('sandbox' if identifier == sid else 'container')
+                            and arguments and arguments[0]
+                            == ('/pause' if identifier == sid else '/main.wasm'),
+                            'WAMR smart routing annotation or entrypoint differs')
                     require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
                             'WAMR sandbox does not use the pinned native pause image')
                 containers[identifier] = info
