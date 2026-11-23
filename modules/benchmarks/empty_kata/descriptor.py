@@ -1,4 +1,4 @@
-"""One-pod Kata-QEMU development proof; the full R04 workflow remains separate."""
+"""Exact one-pod or hundred-pod Kata-QEMU functional development proofs."""
 
 from collections.abc import Mapping
 
@@ -22,8 +22,10 @@ def _resolve_options(options, path, key):
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     benchmark_stage_contract.validate_stage_config_contract(
         'empty_kata', values, path, key.removesuffix('.config'))
-    if values != OPTIONS:
-        raise ValueError('empty_kata currently admits only the exact one-pod development proof')
+    count = values.get('applications_per_worker')
+    if not isinstance(count, int) or isinstance(count, bool) or count not in (1, 100) or values != {
+            **OPTIONS, 'applications_per_worker': count}:
+        raise ValueError('empty_kata admits only the exact one-pod or hundred-pod proof')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin

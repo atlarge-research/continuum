@@ -8,6 +8,126 @@ from modules.benchmarks.empty.trace import require
 
 CID = re.compile(r'[0-9a-f]{64}')
 
+# Fixed local collector reads keep a hundred identity queries inside one SSH
+# deadline. Every response remains raw evidence for controller-side validation.
+TRACES = r'''
+import base64,json,re,sys,time,urllib.request
+q=json.load(sys.stdin)
+assert set(q)=={'paths'} and type(q['paths']) is list and 1<=len(q['paths'])<=100
+assert all(type(p)is str and len(p)<=2048 and re.fullmatch(
+ '/api/traces(?:/(?:[0-9a-f]{16}|[0-9a-f]{32})|\\?[A-Za-z0-9%_.~=&+-]+)',p) for p in q['paths'])
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+ def redirect_request(self,*args,**kwargs):return None
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+out={'responses':[]};deadline=time.monotonic()+25;remaining=16*1024*1024
+try:
+ for path in q['paths']:
+  budget=deadline-time.monotonic();assert budget>0,'trace read deadline'
+  response=None;primary=None;raw=b''
+  try:
+   response=opener.open('http://127.0.0.1:16686'+path,timeout=min(5,budget))
+   assert response.getcode()==200,'collector status differs'
+   raw=response.read(min(1024*1024,remaining)+1)
+   remaining-=len(raw)
+   assert len(raw)<=1024*1024 and remaining>=0,'trace read byte cap'
+  except BaseException as error:primary=error
+  finally:
+   out['responses'].append({'path':path,'body':base64.b64encode(raw).decode()})
+   if response is not None:
+    try:response.close()
+    except BaseException as error:
+     if primary is None:primary=error
+     else:primary.add_note('collector close: '+type(error).__name__)
+  if primary is not None:raise primary
+ assert time.monotonic()<deadline,'trace read deadline'
+except BaseException as error:out['error_type']=type(error).__name__
+print(json.dumps(out))
+'''
+
+# One finite read batch, run as the existing guest root observer. The caller still
+# validates every native response and retains this exact complete response.
+BINDINGS = r'''
+import base64,json,os,pathlib,re,selectors,subprocess,sys,time
+q=json.load(sys.stdin)
+assert set(q)=={'cids'} and type(q['cids']) is list and 1<=len(q['cids'])<=16
+assert len(set(q['cids']))==len(q['cids'])
+assert all(type(cid)is str and re.fullmatch('[0-9a-f]{64}',cid) for cid in q['cids'])
+out={'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+     'containers':[]}
+deadline=time.monotonic()+30
+remaining=4*1024*1024
+def read(args, record, json_result=True):
+ global remaining
+ record.update(argv=args,returncode=None,stdout='',stderr='')
+ buffers={'stdout':bytearray(),'stderr':bytearray()}
+ process=None; primary=None; selected=selectors.DefaultSelector()
+ try:
+  assert deadline>time.monotonic(), 'binding batch deadline'
+  process=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+  for name in buffers:
+   selected.register(getattr(process,name),selectors.EVENT_READ,name)
+  while selected.get_map():
+   budget=deadline-time.monotonic()
+   assert budget>0, 'binding batch deadline'
+   for key,_ in selected.select(min(budget,.2)):
+    raw=os.read(key.fileobj.fileno(),min(65536,remaining+1))
+    if not raw: selected.unregister(key.fileobj);continue
+    remaining-=len(raw)
+    assert remaining>=0, 'binding batch byte cap'
+    buffers[key.data].extend(raw)
+  record['returncode']=process.wait(timeout=max(.001,deadline-time.monotonic()))
+ except BaseException as error:
+  primary=error
+ finally:
+  errors=[]
+  if process is not None:
+   running=True
+   try:running=process.poll() is None
+   except BaseException as error:errors.append(('poll',error))
+   if running:
+    try: process.kill()
+    except BaseException as error:errors.append(('kill',error))
+    try: process.wait(timeout=5)
+    except BaseException as error:errors.append(('reap',error))
+   for name in buffers:
+    try:getattr(process,name).close()
+    except BaseException as error:errors.append((name+' close',error))
+  try:selected.close()
+  except BaseException as error:errors.append(('selector close',error))
+  for operation,error in errors:
+   record.setdefault('cleanup_errors',[]).append({'operation':operation,'type':type(error).__name__})
+   if primary is None:primary=error
+   elif error is not primary:primary.add_note(operation+': '+type(error).__name__)
+  record.update({name:base64.b64encode(raw).decode() for name,raw in buffers.items()})
+ if primary is not None:raise primary
+ assert record['returncode']==0, 'native binding command failed'
+ return json.loads(buffers['stdout']) if json_result else bytes(buffers['stdout'])
+try:
+ prefix=['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io']
+ out['tasks']={}
+ read(prefix+['tasks','list'],out['tasks'],False)
+ with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-qemu.toml').open('rb') as stream:
+  config=stream.read(65537)
+ assert len(config)<=65536, 'Kata configuration cap'
+ out['configuration']=base64.b64encode(config).decode()
+ for cid in q['cids']:
+  row={'cid':cid,'commands':[]};out['containers'].append(row)
+  def query(args):
+   record={};row['commands'].append(record);return read(args,record)
+  inspect=query(['crictl','inspect','-o','json',cid])
+  sid=inspect['info']['sandboxID'];assert re.fullmatch('[0-9a-f]{64}',sid)
+  row['sid']=sid
+  query(['crictl','inspectp','-o','json',sid])
+  for identifier in (sid,cid):
+   container=query(prefix+['containers','info',identifier])
+   key=container['SnapshotKey'];assert type(key)is str and 0<len(key)<=4096
+   query(prefix+['snapshots','--snapshotter','overlayfs','info',key])
+ assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==out['boot_id']
+except BaseException as error:
+ out['error_type']=type(error).__name__
+json.dump(out,sys.stdout,sort_keys=True)
+'''
+
 
 def task_pid(raw, cid, sid):
     """Kata State.Pid is the host VMM, including the application task row."""
@@ -81,44 +201,57 @@ NATIVE = r'''
 import hashlib,json,os,pathlib,sys
 q=json.load(sys.stdin)
 boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-if q.get('action')=='gone':
- assert boot==q['processes']['boot_id']
+if q.get('action') in ('gone','gone_many'):
+ records=q['processes'] if q['action']=='gone_many' else [q['processes']]
+ assert type(records)is list and 1<=len(records)<=100
  absent=True
- for role in ('vmm','shim'):
-  old=q['processes'][role];p=pathlib.Path('/proc')/str(old['pid'])/'stat'
-  try: raw=p.read_bytes()
-  except FileNotFoundError:continue
-  fields=raw[raw.rfind(b')')+2:].split()
-  if int(fields[19])==old['start_ticks']:absent=False
+ for record in records:
+  assert boot==record['boot_id']
+  for role in ('vmm','shim'):
+   old=record[role];p=pathlib.Path('/proc')/str(old['pid'])/'stat'
+   try: raw=p.read_bytes()
+   except FileNotFoundError:continue
+   fields=raw[raw.rfind(b')')+2:].split()
+   if int(fields[19])==old['start_ticks']:absent=False
  json.dump({'boot_id':boot,'absent':absent},sys.stdout)
  sys.exit(0)
+hashes={}
 def process(pid):
  assert type(pid) is int and pid>1
  p=pathlib.Path('/proc')/str(pid)
  raw=(p/'stat').read_bytes(); fields=raw[raw.rfind(b')')+2:].split()
  with (p/'exe').open('rb') as f:
   s=os.fstat(f.fileno());assert 0<s.st_size<=256*1024*1024
-  h=hashlib.sha256()
-  for chunk in iter(lambda:f.read(65536),b''):h.update(chunk)
-  e=os.fstat(f.fileno());assert (s.st_ino,s.st_dev,s.st_size,s.st_mtime_ns)==(e.st_ino,e.st_dev,e.st_size,e.st_mtime_ns)
+  key=(s.st_ino,s.st_dev,s.st_size,s.st_mtime_ns,s.st_ctime_ns)
+  if key not in hashes:
+   h=hashlib.sha256()
+   for chunk in iter(lambda:f.read(65536),b''):h.update(chunk)
+   hashes[key]=h.hexdigest()
+  e=os.fstat(f.fileno());assert key==(e.st_ino,e.st_dev,e.st_size,e.st_mtime_ns,e.st_ctime_ns)
  assert (p/'stat').read_bytes()[raw.rfind(b')')+2:].split()[19]==fields[19]
  args=(p/'cmdline').read_bytes();assert len(args)<=65536
  return {'pid':pid,'ppid':int(fields[1]),'start_ticks':int(fields[19]),
-         'executable':os.readlink(p/'exe'),'executable_sha256':h.hexdigest(),
+         'executable':os.readlink(p/'exe'),'executable_sha256':hashes[key],
          'argv':[a.decode() for a in args.rstrip(b'\0').split(b'\0')]}
-vmm=process(q['pid']);shim=process(vmm['ppid'])
-environment=(pathlib.Path('/proc')/str(shim['pid'])/'environ').read_bytes()
-assert len(environment)<=1024*1024
-configuration=[row.split(b'=',1)[1].decode() for row in environment.split(b'\0')
-               if row.startswith(b'KATA_CONF_FILE=')]
-assert len(configuration)==1
-fds=[]
-for f in (pathlib.Path('/proc')/str(vmm['pid'])/'fd').iterdir():
- try: value=os.readlink(f)
- except FileNotFoundError:continue
- if value=='/dev/kvm' or 'kvm-vm' in value or 'kvm-vcpu' in value:fds.append(value)
-assert process(vmm['pid'])==vmm and process(shim['pid'])==shim
+def observe(pid):
+ vmm=process(pid);shim=process(vmm['ppid'])
+ environment=(pathlib.Path('/proc')/str(shim['pid'])/'environ').read_bytes()
+ assert len(environment)<=1024*1024
+ configuration=[row.split(b'=',1)[1].decode() for row in environment.split(b'\0')
+                if row.startswith(b'KATA_CONF_FILE=')]
+ assert len(configuration)==1
+ fds=[]
+ for f in (pathlib.Path('/proc')/str(vmm['pid'])/'fd').iterdir():
+  try: value=os.readlink(f)
+  except FileNotFoundError:continue
+  if value=='/dev/kvm' or 'kvm-vm' in value or 'kvm-vcpu' in value:fds.append(value)
+ assert process(vmm['pid'])==vmm and process(shim['pid'])==shim
+ return {'boot_id':boot,'vmm':vmm,'shim':shim,'kvm_fds':fds,
+         'shim_configuration':configuration[0]}
+if 'pids' in q:
+ pids=q['pids'];assert type(pids)is list and 1<=len(pids)<=16 and len(set(pids))==len(pids)
+ result=[observe(pid) for pid in pids]
+else:result=observe(q['pid'])
 assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==boot
-json.dump({'boot_id':boot,'vmm':vmm,'shim':shim,'kvm_fds':fds,
-           'shim_configuration':configuration[0]},sys.stdout)
+json.dump(result,sys.stdout)
 '''

@@ -2,10 +2,16 @@
 
 # pylint: disable=protected-access,missing-function-docstring,missing-class-docstring
 # Native-shaped API fixtures intentionally spell out the complete service-account projection.
-# pylint: disable=duplicate-code
+# pylint: disable=duplicate-code,exec-used,too-many-lines
+# Every loop-local fake peer is consumed synchronously within its subtest.
+# pylint: disable=cell-var-from-loop
+# Fixture peers retain dynamically populated API state.
+# pylint: disable=unsubscriptable-object
 
 from copy import deepcopy
 from dataclasses import replace
+import io
+import base64
 import hashlib
 import json
 import sys
@@ -89,6 +95,30 @@ def operator_profiles(root):
     return home, paths
 
 
+def kata_operator_profiles(root):
+    """Explicit local Kata inputs keep the shipped hundred-pod case asset-free in tests."""
+    prepared(root)
+    environment = yaml.safe_load((root/'environment.yaml').read_text())
+    environment['provider']['config'].update(guest_release='22.04', delete_on_exit=True)
+    software = yaml.safe_load((root/'software.yaml').read_text())
+    selected = software['software']['modules'][0]
+    selected['type'] = 'kube_kata'
+    selected['config'].update(runtime='kata-qemu', runtime_filesystem='overlayfs',
+        kata_artifact={'archive': '/operator/kata.tar.xz',
+            'sha256': '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'})
+    selected['config']['image_pins']['jaeger'] = {
+        'source_ref': 'jaegertracing/all-in-one@sha256:'
+            '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf',
+        'config_digest': 'sha256:'
+            'fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6'}
+    home = root/'operator-home'
+    for kind, document in (('environment', environment), ('software', software)):
+        path = home/'.continuum/configs/profiles'/kind/'kata-r04-local.yaml'
+        path.parent.mkdir(parents=True)
+        path.write_text(yaml.safe_dump(document))
+    return home
+
+
 def run_fixture(root):
     directory = root/TOKEN
     (directory/'benchmark').mkdir(parents=True)
@@ -109,6 +139,543 @@ def pod_fixture():
 
 
 class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
+    def test_kata_hundred_atomic_create_cannot_adopt_job_created_after_absence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            run = kata_runtime._Run(root, None, None, SimpleNamespace(name='worker'),
+                REF, PIN['config_digest'], {}, REF, 'owner', applications=100)
+            calls = []
+            def kube(*args, payload=None):
+                calls.append(args)
+                if args[0] == 'create':
+                    raise FileExistsError('AlreadyExists')
+                if args[0] == 'apply':
+                    adopted = json.loads(payload)
+                    adopted['metadata']['uid'] = UID
+                    return json.dumps(adopted).encode()
+                if args[:2] == ('get', 'pods'):
+                    return b'{"items":[]}'
+                if len([row for row in calls if row[:2] == ('get', 'job')]) == 1:
+                    return b''
+                raise RuntimeError('foreign Job was adopted')
+            with patch.object(run, 'kube', side_effect=kube), self.assertRaises(FileExistsError):
+                run.execute(warmup=False)
+            self.assertNotIn('uid', run.current)
+            self.assertFalse(any(row[0] in ('apply', 'delete') for row in calls))
+            with self.assertRaisesRegex(ValueError, 'Unconfirmed apply cleanup'):
+                run.cleanup()
+
+    def test_kata_hundred_rejects_missed_running_restarts_foreign_placement_and_failed_exit(self):
+        for fault in ('missed_running', 'restart', 'node', 'exit', 'uid', 'cid'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root/'benchmark').mkdir()
+                run = kata_runtime._Run(root, None, None, SimpleNamespace(name='worker'),
+                    REF, PIN['config_digest'], {}, REF, 'owner', applications=100)
+                state = {'job': None, 'poll': 0}
+                def kube(*args, payload=None):
+                    if args[0] == 'create':
+                        state['job'] = json.loads(payload)
+                        state['job']['metadata']['uid'] = UID
+                        return json.dumps(state['job']).encode()
+                    if args[:2] == ('get', 'job'):
+                        return json.dumps(state['job']).encode() if state['job'] else b''
+                    self.assertEqual(args[:2], ('get', 'pods'))
+                    if state['job'] is None:
+                        return b'{"items":[]}'
+                    state['poll'] += 1
+                    pod = pod_fixture()
+                    pod['metadata']['labels'] = run.current['labels']
+                    pod['spec'] = deepcopy(run.current['request']['spec']['template']['spec'])
+                    pod['spec']['nodeName'] = 'worker'
+                    container = pod['status']['containerStatuses'][0]
+                    container['state'] = {'running': {}}
+                    pod['status']['phase'] = 'Running'
+                    if fault == 'restart':
+                        container['restartCount'] = 1
+                    if fault == 'node':
+                        pod['spec']['nodeName'] = 'foreign'
+                    if fault == 'missed_running' or state['poll'] > 1:
+                        container['state'] = {'terminated': {'exitCode': 1}}
+                    if fault == 'uid' and state['poll'] > 1:
+                        pod['metadata']['uid'] = UID
+                    if fault == 'cid' and state['poll'] > 1:
+                        container['containerID'] = 'containerd://'+'e'*64
+                    return json.dumps({'items': [pod]}).encode()
+                def bind(rows):
+                    for pod, cid in rows:
+                        uid = pod['metadata']['uid']
+                        run.current['records'][uid] = {'cri': {'container_id': cid}, 'pod': pod}
+                        run.proofs[uid] = {}
+                with (patch.object(run, 'kube', side_effect=kube),
+                      patch.object(run, 'bind_batch', side_effect=bind),
+                      patch.object(kata_runtime.time, 'sleep'), self.assertRaises(ValueError)):
+                    run.execute(warmup=False)
+                self.assertNotIn('measured.completed.json', run.artifacts)
+                self.assertIn('measured.snapshots.json', run.artifacts)
+                self.assertTrue(run.current['attempted'])
+
+    def test_kata_hundred_trace_joins_every_current_identity_and_exact_reread(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            run = kata_runtime._Run(root, None, None, object(), REF,
+                                   PIN['config_digest'], {}, REF, 'owner', applications=100)
+            documents = {}
+            for index in range(100):
+                cid, sid, tid = f'{index+1:064x}', f'{index+101:064x}', f'{index+1:032x}'
+                run.proofs[str(index)] = {'current': {'container_id': cid, 'sandbox_id': sid}}
+                span = {'traceID': tid, 'spanID': '2'*16, 'operationName': 'CreateContainer',
+                    'processID': 'local', 'tags': [{'key': key, 'type': 'string', 'value': value}
+                        for key, value in {'container_id': cid, 'sandbox_id': sid,
+                            'source': 'runtime', 'package': 'katautils',
+                            'subsystem': 'sandbox'}.items()],
+                    'references': [{'refType': 'CHILD_OF', 'traceID': tid, 'spanID': '1'*16}]}
+                documents[tid] = {'data': [{'traceID': tid, 'spans': [span,
+                    {'traceID': tid, 'spanID': '1'*16, 'operationName': 'rootSpan',
+                     'tags': [], 'references': []}],
+                    'processes': {'local': {'serviceName': 'kata'}}}]}
+            calls = []
+            def command(_guest, _argv, *, payload, timeout):
+                self.assertLessEqual(timeout, 30)
+                paths = json.loads(payload)['paths']
+                calls.append(paths)
+                rows = []
+                for index, path in enumerate(paths):
+                    tid = path.rsplit('/', 1)[-1] if '?' not in path else f'{index+1:032x}'
+                    rows.append({'path': path, 'body': base64.b64encode(
+                        json.dumps(documents[tid]).encode()).decode()})
+                return json.dumps({'responses': rows}).encode()
+            with patch.object(run, 'collector'), patch.object(run, 'command', side_effect=command):
+                run.traces()
+            proof = json.loads((root/'benchmark/trace-proof.json').read_bytes())
+            self.assertEqual(len(proof['pods']), 100)
+            self.assertEqual([len(paths) for paths in calls], [100, 100])
+            documents[f'{100:032x}']['data'][0]['spans'][0]['tags'][1]['value'] = CID
+            with (patch.object(run, 'collector'),
+                  patch.object(run, 'command', side_effect=command), self.assertRaises(ValueError)):
+                run.traces()
+            self.assertIsNone(run.phase_deadline)
+
+    def test_kata_hundred_capacity_requires_real_slots_cni_and_available_memory(self):
+        worker = SimpleNamespace(name='worker')
+        run = kata_runtime._Run(Path('/unused'), None, None, worker, REF,
+                               PIN['config_digest'], {}, REF, 'owner', applications=100)
+        node = {'metadata': {'name': 'worker'}, 'spec': {'podCIDR': '10.244.1.0/24'},
+                'status': {'allocatable': {'pods': '110', 'cpu': '8', 'memory': '64Gi'}}}
+        cni = {'metadata': {'name': 'flannel', 'labels': {'app': 'flannel'}},
+               'spec': {'nodeName': 'worker', 'containers': [{'resources': {}}]},
+               'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+        def kube(*args):
+            return json.dumps({'items': [node] if args[1] == 'nodes' else [cni]}).encode()
+        with (patch.object(run, 'kube', side_effect=kube),
+              patch.object(run, 'command', return_value=b'MemAvailable: 60000000 kB\n'),
+              patch.object(run, 'save')):
+            run.capacity()
+            for fault in ('slots', 'cni', 'memory', 'small_cidr', 'ipv6', 'invalid_cidr'):
+                with self.subTest(fault=fault):
+                    old_node, old_cni = deepcopy(node), deepcopy(cni)
+                    if fault == 'slots':
+                        node['status']['allocatable']['pods'] = '100'
+                    if fault == 'cni':
+                        cni['status']['phase'] = 'Pending'
+                    if fault == 'memory':
+                        node['status']['allocatable']['memory'] = '40Gi'
+                    if fault == 'small_cidr':
+                        node['spec']['podCIDR'] = '10.244.1.0/30'
+                    if fault == 'ipv6':
+                        node['spec']['podCIDR'] = 'fd00::/64'
+                    if fault == 'invalid_cidr':
+                        node['spec']['podCIDR'] = '10.244.1.1/24'
+                    with self.assertRaises(ValueError):
+                        run.capacity()
+                    node.clear()
+                    node.update(old_node)
+                    cni.clear()
+                    cni.update(old_cni)
+
+    def test_kata_hundred_trace_reads_are_fixed_loopback_and_bounded(self):
+        replies = []
+        class Response(io.BytesIO):
+            def getcode(self):
+                return 200
+        class Opener:  # pylint: disable=too-few-public-methods
+            def open(self, url, timeout):
+                replies.append((url, timeout))
+                return Response(b'{"data":[]}')
+        request = {'paths': ['/api/traces?service=kata', '/api/traces/'+'a'*32]}
+        output = io.StringIO()
+        with (patch('sys.stdin', io.StringIO(json.dumps(request))),
+              patch('sys.stdout', output),
+              patch('urllib.request.build_opener', return_value=Opener())):
+            exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+
+        observed = json.loads(output.getvalue())
+        self.assertEqual(len(observed['responses']), 2)
+        self.assertTrue(all(url.startswith('http://127.0.0.1:16686/api/traces')
+                            for url, _timeout in replies))
+        self.assertTrue(all(0 < timeout <= 5 for _url, timeout in replies))
+        self.assertNotIn('error_type', observed)
+        request['paths'] = ['//foreign.example/secret']
+        with (patch('sys.stdin', io.StringIO(json.dumps(request))),
+              patch('sys.stdout', io.StringIO()), self.assertRaises(AssertionError)):
+            exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+
+    def test_kata_hundred_cni_pool_charges_terminal_allocations_and_gateway(self):
+        run = kata_runtime._Run(Path('/unused'), None, None, SimpleNamespace(name='worker'),
+                               REF, PIN['config_digest'], {}, REF, 'owner', applications=100)
+        node = {'metadata': {'name': 'worker'}, 'spec': {'podCIDR': '10.244.1.0/25'},
+                'status': {'allocatable': {'pods': '200', 'cpu': '8', 'memory': '64Gi'}}}
+        cni = {'metadata': {'labels': {'app': 'flannel'}},
+               'spec': {'nodeName': 'worker', 'hostNetwork': True, 'containers': []},
+               'status': {'phase': 'Running', 'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+        terminal = {'metadata': {}, 'spec': {'nodeName': 'worker', 'containers': []},
+                    'status': {'phase': 'Succeeded', 'podIP': '10.244.1.2'}}
+        pods = [cni, *[deepcopy(terminal) for _ in range(25)]]
+        def kube(*args):
+            return json.dumps({'items': [node] if args[1] == 'nodes' else pods}).encode()
+        with (patch.object(run, 'kube', side_effect=kube),
+              patch.object(run, 'command', return_value=b'MemAvailable: 60000000 kB\n'),
+              patch.object(run, 'save')):
+            run.capacity()  # 128 minus network/broadcast/gateway and25allocations leaves100.
+            pods.append(deepcopy(terminal))
+            with self.assertRaisesRegex(ValueError, '100 free addresses'):
+                run.capacity()
+            pods.pop()
+            pods[-1]['status']['podIP'] = '10.244.2.2'
+            with self.assertRaisesRegex(ValueError, 'outside'):
+                run.capacity()
+    def test_kata_count_admission_keeps_only_one_and_exact_hundred(self):
+        options = {**kata_descriptor.OPTIONS, 'applications_per_worker': 100,
+                   'image_pins': {'worker': kata_descriptor.IMAGE_PIN}}
+        resolved = kata_descriptor._resolve_options(options, 'case.yaml', 'benchmark.config')
+        self.assertEqual(resolved['applications_per_worker'], 100)
+        for count in (0, 2, 99, 101, True):
+            with self.subTest(count=count), self.assertRaises(ValueError):
+                kata_descriptor._resolve_options(
+                    {**options, 'applications_per_worker': count}, 'case.yaml', 'benchmark.config')
+
+    def test_kata_hundred_job_guarantees_hundred_initial_completions(self):
+        request = kata_runtime.job('measured', {'run': 'x'}, 'worker', REF, applications=100)
+        self.assertEqual(request['spec']['parallelism'], 100)
+        self.assertEqual(request['spec']['completions'], 100)
+        self.assertEqual(request['spec']['backoffLimit'], 0)
+        self.assertEqual(request['spec']['template']['spec']['containers'][0]['env'],
+                         [{'name': 'SLEEP_TIME', 'value': '180'}])
+        warmup = kata_runtime.job('warm', {'run': 'x'}, 'worker', REF,
+                                  warmup=True, applications=100)
+        self.assertEqual((warmup['spec']['parallelism'], warmup['spec']['completions']), (1, 1))
+
+    def test_kata_hundred_pods_keep_exact_job_ownership_and_unique_identity(self):
+        request = kata_runtime.job('measured', {'run': 'x'}, 'worker', REF, applications=100)
+        run = kata_runtime._Run(Path('/unused'), SimpleNamespace(), object(),
+            SimpleNamespace(name='worker'), REF, PIN['config_digest'], {}, REF, 'software:kata',
+            current={'uid': UID, 'labels': {'run': 'x'}, 'request': request, 'count': 100})
+        pods = [{'metadata': {'name': f'empty-{i}',
+                    'uid': f'a0000000-0000-0000-0000-{i+1:012d}', 'labels': {'run': 'x'},
+                    'ownerReferences': [{'kind': 'Job', 'uid': UID, 'controller': True}]},
+                 'spec': deepcopy(request['spec']['template']['spec'])} for i in range(100)]
+        with patch.object(run, 'kube', return_value=json.dumps({'items': pods}).encode()):
+            self.assertEqual(len(run.pods()), 100)
+        for mode in ('extra', 'duplicate_uid', 'duplicate_name', 'foreign_owner'):
+            changed = deepcopy(pods)
+            if mode == 'extra':
+                changed.append(deepcopy(changed[0]))
+            elif mode == 'duplicate_uid':
+                changed[-1]['metadata']['uid'] = changed[0]['metadata']['uid']
+            elif mode == 'duplicate_name':
+                changed[-1]['metadata']['name'] = changed[0]['metadata']['name']
+            else:
+                changed[-1]['metadata']['ownerReferences'][0]['uid'] = POD
+            with self.subTest(mode=mode), patch.object(run, 'kube',
+                    return_value=json.dumps({'items': changed}).encode()), \
+                    self.assertRaises(ValueError):
+                run.pods()
+
+    def test_kata_fixed_binding_batch_preserves_exact_native_command_records(self):
+        """Exercise the actual guest program with only native CLI and proc reads replaced."""
+        import subprocess  # pylint: disable=import-outside-toplevel
+        actual_popen = subprocess.Popen
+        def native_command(arguments, **_kwargs):
+            if arguments == ['ctr', '--address', kata_runtime.CONTAINERD, '-n',
+                             'k8s.io', 'tasks', 'list']:
+                raw = f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()
+            elif arguments[:2] == ['crictl', 'inspect']:
+                raw = json.dumps({'info': {'sandboxID': SID}}).encode()
+            elif arguments[:2] == ['crictl', 'inspectp']:
+                raw = b'{"status":{}}'
+            elif arguments[5:7] == ['containers', 'info']:
+                raw = json.dumps({'SnapshotKey': arguments[-1]}).encode()
+            else:
+                self.assertEqual(arguments[5:9], ['snapshots', '--snapshotter',
+                                                  'overlayfs', 'info'])
+                raw = b'{}'
+            return SimpleNamespace(returncode=0, stdout=raw, stderr=b'')
+        def inert_child(arguments, **kwargs):
+            response = native_command(arguments)
+            return actual_popen([sys.executable, '-I', '-B', '-c',
+                'import os;os.write(1,'+repr(response.stdout)+')'], **kwargs)
+        output = io.StringIO()
+        with patch.object(sys, 'stdin', io.StringIO(json.dumps({'cids': [CID]}))), \
+                patch.object(sys, 'stdout', output), \
+                patch('subprocess.Popen', side_effect=inert_child), \
+                patch.object(Path, 'read_text', return_value=UID), \
+                patch.object(Path, 'open', side_effect=lambda *_a, **_k:
+                             io.BytesIO(b'[runtime]\nenable_tracing=true\n')):
+            exec(compile(kata_trace.BINDINGS, '<fixed Kata batch>', 'exec'), {})
+        observed = json.loads(output.getvalue())
+        self.assertEqual(observed['boot_id'], UID)
+        self.assertEqual(observed['containers'][0]['cid'], CID)
+        self.assertEqual(observed['containers'][0]['sid'], SID)
+        self.assertEqual(len(observed['containers'][0]['commands']), 6)
+        self.assertEqual(observed['tasks']['returncode'], 0)
+        self.assertNotIn('error_type', observed)
+
+    def test_kata_binding_batch_closes_both_pipes_when_process_status_read_fails(self):
+        import subprocess  # pylint: disable=import-outside-toplevel
+        actual_popen = subprocess.Popen
+        children = []
+        def inert_child(_arguments, **kwargs):
+            child = actual_popen([sys.executable, '-I', '-B', '-c',  # pylint: disable=consider-using-with
+                'print("TASK PID STATUS")'], **kwargs)
+            children.append(child)
+            return SimpleNamespace(stdout=child.stdout, stderr=child.stderr,
+                wait=child.wait, kill=child.kill,
+                poll=lambda: (_ for _ in ()).throw(ValueError('status fixture')))
+        output = io.StringIO()
+        try:
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps({'cids': [CID]}))), \
+                    patch.object(sys, 'stdout', output), \
+                    patch('subprocess.Popen', side_effect=inert_child), \
+                    patch.object(Path, 'read_text', return_value=UID):
+                exec(compile(kata_trace.BINDINGS, '<fixed Kata batch>', 'exec'), {})
+            self.assertEqual(json.loads(output.getvalue())['error_type'], 'ValueError')
+            self.assertTrue(children[0].stdout.closed)
+            self.assertTrue(children[0].stderr.closed)
+        finally:
+            for child in children:
+                child.wait(timeout=5)
+                child.stdout.close()
+                child.stderr.close()
+
+    def test_kata_process_batch_reuses_stable_executable_hashes_and_keeps_each_start(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            proc = Path(temporary)/'proc'
+            (proc/'sys/kernel/random').mkdir(parents=True)
+            (proc/'sys/kernel/random/boot_id').write_text(UID)
+            qemu, shim = Path(temporary)/'qemu', Path(temporary)/'shim'
+            qemu.write_bytes(b'fixture qemu bytes')
+            shim.write_bytes(b'fixture shim bytes')
+            for pid, parent, executable in ((200, 100, qemu), (201, 101, qemu),
+                                             (100, 1, shim), (101, 1, shim)):
+                root = proc/str(pid)
+                root.mkdir()
+                fields = ['S', str(parent), *(['0']*17), str(pid+10)]
+                (root/'stat').write_text(str(pid)+' (fixture) '+' '.join(fields))
+                (root/'exe').symlink_to(executable)
+                (root/'cmdline').write_bytes(b'fixture\0')
+                (root/'environ').write_bytes(('KATA_CONF_FILE='+kata_runtime.CONFIG+'\0').encode())
+                (root/'fd').mkdir()
+                (root/'fd/1').touch()
+            def fixture_path(value):
+                self.assertTrue(str(value).startswith('/proc'))
+                return proc/str(value).removeprefix('/proc/').removeprefix('/proc')
+            def link(path):
+                return ('/dev/kvm' if path.parent.name == 'fd' else kata_runtime.QEMU
+                        if path.parent.name in ('200', '201') else kata_runtime.SHIM)
+            output = io.StringIO()
+            actual_hash = hashlib.sha256
+            with patch.object(sys, 'stdin', io.StringIO('{"pids":[200,201]}')), \
+                    patch.object(sys, 'stdout', output), \
+                    patch('pathlib.Path', side_effect=fixture_path), \
+                    patch('os.readlink', side_effect=link), \
+                    patch('hashlib.sha256', wraps=actual_hash) as hash_calls:
+                exec(compile(kata_trace.NATIVE, '<fixed process batch>', 'exec'), {})
+            records = json.loads(output.getvalue())
+            self.assertEqual([row['vmm']['pid'] for row in records], [200, 201])
+            self.assertEqual([row['vmm']['start_ticks'] for row in records], [210, 211])
+            self.assertEqual([row['shim']['pid'] for row in records], [100, 101])
+            self.assertEqual(hash_calls.call_count, 2)
+
+    def test_kata_runtime_batch_rejects_foreign_snapshot_and_keeps_native_bindings(self):
+        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm'],
+            'shim_configuration': kata_runtime.CONFIG,
+            'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
+                'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
+            'shim': {'pid': 100, 'start_ticks': 40, 'executable': kata_runtime.SHIM,
+                'executable_sha256': 'b'*64, 'argv': [kata_runtime.SHIM,
+                    '-namespace', 'k8s.io', '-id', SID, '-address', kata_runtime.CONTAINERD]}}
+        def command(argv, value):
+            raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+            return {'argv': argv, 'returncode': 0,
+                    'stdout': base64.b64encode(raw).decode(), 'stderr': ''}
+        prefix = ['ctr', '--address', kata_runtime.CONTAINERD, '-n', 'k8s.io']
+        inspection = {'info': {'sandboxID': SID}, 'status': {'id': CID,
+            'metadata': {'name': 'empty', 'attempt': 0},
+            'logPath': '/var/log/pods/default_empty-pod_'+POD+'/empty/0.log',
+            'labels': {'io.kubernetes.pod.uid': POD}, 'imageRef': REF}}
+        commands = [command(['crictl', 'inspect', '-o', 'json', CID], inspection),
+            command(['crictl', 'inspectp', '-o', 'json', SID], {'status': {'id': SID,
+                'metadata': {'uid': POD, 'name': 'empty-pod',
+                             'namespace': 'default', 'attempt': 0}}})]
+        for identifier in (SID, CID):
+            commands.extend([command(prefix+['containers', 'info', identifier],
+                {'ID': identifier, 'Image': REF, 'Runtime': {'Name': 'io.containerd.kata-qemu.v2'},
+                 'Snapshotter': 'overlayfs', 'SnapshotKey': identifier}),
+                command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info', identifier],
+                        {'Name': identifier})])
+        document = {'boot_id': UID, 'tasks': command(prefix+['tasks', 'list'],
+            f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()),
+            'configuration': base64.b64encode(('[hypervisor.qemu]\npath="'+kata_runtime.QEMU+
+                '"\n[runtime]\nenable_tracing=true\n').encode()).decode(),
+            'containers': [{'cid': CID, 'sid': SID, 'commands': commands}]}
+        for fault in (None, 'snapshot', 'boot', 'extra', 'stderr', 'argv'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root/'benchmark').mkdir()
+                run = kata_runtime._Run(root, SimpleNamespace(), object(),
+                    SimpleNamespace(vm_id=2), REF, PIN['config_digest'],
+                    {kata_runtime.QEMU: 'a'*64, kata_runtime.SHIM: 'b'*64}, REF,
+                    'software:kata', current={'uid': UID}, boot=UID)
+                changed = deepcopy(document)
+                if fault == 'snapshot':
+                    changed['containers'][0]['commands'][-1]['stdout'] = \
+                        base64.b64encode(b'{"Name":"foreign"}').decode()
+                elif fault == 'boot':
+                    changed['boot_id'] = POD
+                elif fault == 'extra':
+                    changed['containers'].append(deepcopy(changed['containers'][0]))
+                elif fault == 'stderr':
+                    changed['containers'][0]['commands'][0]['stderr'] = 'Zm9yZWlnbg=='
+                elif fault == 'argv':
+                    changed['containers'][0]['commands'][0]['argv'][-1] = SID
+                with patch.object(run, 'command', return_value=json.dumps(changed).encode()), \
+                        patch.object(run, 'native', return_value=[deepcopy(native)]):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.bind_batch([(pod_fixture(), CID)])
+                    else:
+                        run.bind_batch([(pod_fixture(), CID)])
+                        self.assertEqual(run.proofs[POD]['current']['sandbox_id'], SID)
+                        self.assertEqual(run.proofs[POD]['processes']['vmm']['pid'], 200)
+                        self.assertTrue((root/'benchmark'/('runtime-pod-'+POD+'.json')).exists())
+
+    def test_kata_hundred_execution_tracks_staggered_initial_pods_to_exact_completion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/TOKEN
+            root.mkdir()
+            (root/'benchmark').mkdir()
+            worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+            run = kata_runtime._Run(root, SimpleNamespace(), worker, worker, REF,
+                PIN['config_digest'], {}, REF, 'software:kata', boot=UID, applications=100)
+            state = {'job': None, 'snapshot': 0}
+            raw = (b'2026-11-23T12:00:00Z stdout F Start the application\n'
+                   b'2026-11-23T12:03:00Z stdout F End the application\n')
+            def pods():
+                snapshot = state['snapshot']
+                rows = []
+                for i in range(100):
+                    uid = f'a0000000-0000-0000-0000-{i+1:012d}'
+                    pod = {'metadata': {'name': f'empty-{i}', 'uid': uid,
+                        'labels': dict(run.current['labels']), 'ownerReferences': [
+                            {'kind': 'Job', 'controller': True, 'uid': UID}]},
+                        'spec': deepcopy(run.current['request']['spec']['template']['spec'])}
+                    pod['spec']['nodeName'] = 'worker'
+                    if i < snapshot*20:
+                        status = ({'running': {'startedAt': '2026-11-23T12:00:00Z'}}
+                                  if i >= (snapshot-1)*20 else
+                                  {'terminated': {'exitCode': 0}})
+                        pod['status'] = {'phase': 'Running' if 'running' in status else 'Succeeded',
+                            'containerStatuses': [{'name': 'empty', 'restartCount': 0,
+                                'containerID': 'containerd://'+f'{i+1:064x}', 'state': status}]}
+                    else:
+                        pod['status'] = {'phase': 'Pending', 'containerStatuses': []}
+                    rows.append(pod)
+                return rows
+            def kube(*args, payload=None):
+                if args[0] == 'create':
+                    state['job'] = json.loads(payload)
+                    state['job']['metadata']['uid'] = UID
+                    return json.dumps(state['job']).encode()
+                if args[:2] == ('get', 'job'):
+                    if state['job'] is None:
+                        return b''
+                    row = deepcopy(state['job'])
+                    row['status'] = {'succeeded': 100 if state['snapshot'] >= 6 else 0}
+                    return json.dumps(row).encode()
+                if args[:2] == ('get', 'pods'):
+                    if state['job'] is None:
+                        return b'{"items":[]}'
+                    state['snapshot'] += 1
+                    return json.dumps({'items': pods()}).encode()
+                self.assertEqual(args[0], 'logs')
+                return (b'2026-11-23T12:00:00Z Start the application\n'
+                        b'2026-11-23T12:03:00Z End the application\n')
+            def bind(pending):
+                self.assertLessEqual(len(pending), 16)
+                for pod, cid in pending:
+                    uid = pod['metadata']['uid']
+                    identity = {'pod_uid': uid, 'container_id': cid,
+                                'sandbox_id': f'{int(cid,16)+1000:064x}'}
+                    run.proofs[uid] = {'current': identity, 'processes': {'synthetic': True}}
+                    run.current.setdefault('records', {})[uid] = {
+                        'pod': pod, 'cri': identity, 'seen_running': True}
+            def native_log(_guest, _arguments, *, payload, **_kwargs):
+                path = json.loads(payload)['path']
+                return json.dumps({'boot_id': UID, 'path': path, 'bytes': len(raw),
+                    'sha256': hashlib.sha256(raw).hexdigest(),
+                    'data': base64.b64encode(raw).decode()}).encode()
+            with patch.object(run, 'kube', side_effect=kube), \
+                    patch.object(run, 'bind_batch', side_effect=bind), \
+                    patch.object(run, 'command', side_effect=native_log), \
+                    patch.object(kata_runtime.time, 'sleep'):
+                run.execute(warmup=False)
+            completion = json.loads((root/'benchmark/measured.completed.json').read_bytes())
+            self.assertEqual(len(completion['pods']), 100)
+            self.assertEqual(len(run.completed_ids), 100)
+            self.assertEqual(completion['observed_peak_running'], 20)
+            self.assertEqual(state['job']['spec']['completions'], 100)
+            self.assertEqual(state['job']['spec']['parallelism'], 100)
+
+    def test_kata_hundred_cleanup_waits_for_every_owned_sandbox_and_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            worker = SimpleNamespace(vm_id=2)
+            proofs = {str(i): {'current': {'sandbox_id': f'{i+1:064x}'},
+                       'processes': {'boot_id': UID, 'vmm': {'pid': 1000+i, 'start_ticks': 10},
+                                     'shim': {'pid': 2000+i, 'start_ticks': 20}}}
+                      for i in range(100)}
+            run = kata_runtime._Run(root, SimpleNamespace(), worker, worker, REF,
+                PIN['config_digest'], {}, REF, 'software:kata', proofs=proofs, boot=UID,
+                current={'attempted': True, 'uid': UID, 'count': 100,
+                         'observed': {str(i): str(i) for i in range(100)}})
+            calls, elapsed = [], [0]
+            def command(_guest, _args, **_kwargs):
+                rows = [{'id': 'f'*64, 'metadata': {'uid': 'unrelated'}}]
+                if elapsed[0] < 35:
+                    rows.append({'id': f'{100:064x}', 'metadata': {'uid': '99'}})
+                return json.dumps({'items': rows}).encode()
+            def native(request):
+                calls.append(request)
+                return {'boot_id': UID, 'absent': True}
+            def sleep(seconds):
+                elapsed[0] += seconds
+            with patch.object(run, 'get_job', return_value=None), \
+                    patch.object(run, 'pods', return_value=[]), \
+                    patch.object(run, 'command', side_effect=command), \
+                    patch.object(run, 'native', side_effect=native), \
+                    patch.object(kata_runtime.time, 'monotonic', side_effect=lambda: elapsed[0]), \
+                    patch.object(kata_runtime.time, 'sleep', side_effect=sleep):
+                run.cleanup()
+            self.assertIsNone(run.current)
+            self.assertEqual(elapsed[0], 35)
+            self.assertEqual(calls[0]['action'], 'gone_many')
+            self.assertEqual(len(calls[0]['processes']), 100)
+            receipt = json.loads((root/'benchmark/measured.cleanup.json').read_bytes())
+            self.assertEqual(receipt['sandboxes_absent'], 100)
+
     def test_kata_ctr_saved_registry_warnings_are_complete_and_command_bound(self):
         self.assertEqual(len(CTR_WARNINGS), 492)
         self.assertEqual(hashlib.sha256(CTR_WARNINGS).hexdigest(),
@@ -446,7 +1013,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                   patch.object(kata_runtime, '_Run', return_value=run),
                   patch.object(kata_runtime.time, 'sleep',
                                side_effect=lambda seconds: events.append(('settle', seconds)))):
-                evidence = kata_runtime.run_benchmark(None, plan, None, None, (), forwards, root)
+                evidence = kata_runtime.run_benchmark(SimpleNamespace(benchmark=SimpleNamespace(
+                    config=kata_descriptor.OPTIONS)), plan, None, None, (), forwards, root)
             self.assertEqual(events, ['nodes', 'collector', 'pull', 'inspecti', 'warmup',
                 'cleanup', ('settle', 10), 'measured', 'nodes', 'cleanup', 'trace-after-cleanup'])
             lock = b'{"synthetic":true}\n'
@@ -644,7 +1212,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 from unittest.mock import Mock  # pylint: disable=import-outside-toplevel
                 run.cleanup = Mock(side_effect=RuntimeError('cleanup uncertainty'))
                 with self.assertRaises(BenchmarkFailure) as caught:
-                    kata_runtime.run_benchmark(None, SimpleNamespace(phases=[
+                    kata_runtime.run_benchmark(SimpleNamespace(benchmark=SimpleNamespace(
+                        config=kata_descriptor.OPTIONS)), SimpleNamespace(phases=[
                         SimpleNamespace(phase='software', images=())]), None, None, (),
                         SimpleNamespace(registry=SimpleNamespace(
                             guest_authority='127.0.0.1:15300')),
@@ -690,7 +1259,11 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                              'empty_kata')
             experiment['benchmark']['config']['applications_per_worker'] = 100
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
-            with self.assertRaisesRegex(ValueError, 'one-pod'):
+            self.assertEqual(resolve_experiment(root/'experiment.yaml').benchmark.config[
+                'applications_per_worker'], 100)
+            experiment['benchmark']['config']['applications_per_worker'] = 99
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            with self.assertRaisesRegex(ValueError, 'hundred-pod'):
                 resolve_experiment(root/'experiment.yaml')
 
     def test_shipped_case_resolves_actual_private_profiles_lock_and_trusted_dispatch(self):

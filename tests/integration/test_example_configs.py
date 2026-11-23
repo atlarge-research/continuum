@@ -81,6 +81,16 @@ class ExampleConfigTests(unittest.TestCase):
                         self.assertEqual({source.path for source in prepared.experiment.sources},
                                          {experiment_path, *profiles.values()})
                     continue
+                if experiment_path.parent.name == 'qemu_kube_kata_empty_startup':
+                    with tempfile.TemporaryDirectory() as temporary:
+                        home = test_empty_runtime.kata_operator_profiles(Path(temporary))
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=home):
+                            prepared = prepare_lock(resolve_experiment(experiment_path))
+                        self.assertEqual(load_benchmark_runtime(prepared,
+                            repo_root=root).procedure_id, 'empty_kata')
+                        self.assertEqual(prepared.experiment.benchmark.config[
+                            'applications_per_worker'], 100)
+                    continue
                 if experiment_path in (test_ops_serverless_retained.SEED,
                                        test_ops_serverless_retained.BENCHMARK):
                     # Required private locators are copied explicitly; never invent public images.
