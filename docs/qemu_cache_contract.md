@@ -22,6 +22,20 @@ Every selected base recipe is preflighted before any owner-cache check or marker
 
 For the reviewed common-only, stock Kubernetes 1.27 and stock Kubernetes 1.35 source footprints, relocating an otherwise identical checkout preserves the cache identity. The marker keeps the actual copied-file fingerprints and all other baked variables. Changed or unknown sources and templated recipe values retain the full checkout path. An existing marker using an absolute checkout path can still match at its original path.
 
+## Prepared classroom seed
+
+Use the [course import command](../projects/course/prepare_seed.py) with the ordinary composed two-cloud, stock Kubernetes 1.27 Focal course configuration, an empty owner-local workspace and separate private output. Supply the verified donor receipt and exact file paths. The selected seed comes from the sealed stock base. The importer verifies the portable backing relationship and disk contents and compares the destination’s effective recipe before writing its ready marker. The normal CLI subsequently creates the workload overlays and keys. Keep the import result, student login and Kubernetes readiness as separate observations. [Selected source evidence](rework_release_handoff.md#ordinary-cli-development-checks--november-23-2026)
+
+```bash
+python3 -m projects.course.prepare_seed /absolute/private/experiment.yaml \
+    --donor-receipt /absolute/private/donor/course-donor.json \
+    --donor-receipt-sha256 "$COURSE_DONOR_SHA256" \
+    --os-image /absolute/private/donor/ubuntu2004.qcow2 \
+    --base-image /absolute/private/donor/course-base.qcow2 \
+    --ready-marker /absolute/private/donor/original-ready.meta.json \
+    --output-dir /absolute/private/results
+```
+
 ## Limits
 
 This is a bounded recipe check, not a general Ansible interpreter or a bit-reproducibility guarantee. Literal included roles are followed conservatively; dynamic role names are unsupported. The existing Mahimahi and instrumented-binary conditions are handled explicitly. Unrelated benchmark frequency/duration, topology and Git revision are not baked inputs. The scoped canonical Kubernetes runtime pins kubeadm, kubelet and kubectl to `1.27.0-2.1` and containerd.io to `1.7.27-1`; those recipe variables enter the cache identity. Legacy callers using role defaults need separate installed-version evidence. Selecting another `kube_version` does not qualify a new cohort; Kubernetes 1.35 support remains prospective.
