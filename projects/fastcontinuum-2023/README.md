@@ -6,6 +6,16 @@ The project accounts for 80 selected workflows: four Figure 4 provider cases, ni
 
 The catalog binds retained configuration bytes at commit `6879a42630a9f1d4ea6904c3236d93b5febb3e9f` and their maintained counterparts. `cases.json` records the source catalog and approved measurement plan hashes. These bindings establish source continuity. Original 2023 binary, image and output provenance remains open. The literal declarations contain experiment settings, while the exact source hashes also bind historical host names and address selectors.
 
+## Figure 4 cloud development case
+
+Copy [the canonical cloud case](r01-f04-qemu-cloud.yaml) to a private input directory. Supply a qualified Jammy QEMU environment, the pinned stock Kubernetes 1.27 and endpoint runtime software profile, and the accepted flower publisher and subscriber OCI leaf and config pins under `benchmark.config.image_pins`. Point `use` at those private profiles. Reserve a fresh allocation for seven guests and 20 vCPUs/64 GiB before host overhead. Set `cpu_pin: false`, `delete_on_exit: true` and netperf in the private environment, and record one initial development deployment through the ordinary CLI. [Host workflow](../../docs/smoke_runner_isolation.md)
+
+```sh
+python3 continuum.py /path/to/private/r01-f04-qemu-cloud.yaml --output-dir /path/to/private/results
+```
+
+The case assigns two consecutive publishers to each worker. At 5 Hz for the historical application default of 300 seconds, the nominal demand is 1,500 images per publisher, 3,000 per worker and 6,000 overall. The 15.13671875 GiB worker allocation preserves the historical 15,500 MiB request bytes. The current Job sets matching requests and limits. The publisher's 2-CPU Docker budget is separate from its two-vCPU VM's half quota and the effective capacity needs native readback. The selected 7.5 Mbit/s cloud–endpoint link follows Figure 4. The legacy 4g default was 7.21 Mbit/s. Record the Jammy cohort, licensed flower inputs, native links and resource observations, achieved counts and rates, and teardown. The first native run and scientific qualification remain due.
+
 ## Run the offline reader
 
 From the repository root, with the qualified development dependencies present, run `PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json`. Choose a fresh output path. Exit status 2 means one or more catalog cases are missing or incomplete. The report accounts for all 80 cases. Empty selection `{"schema_version": 1, "cases": {}}` produces a complete inventory of missing cases. The CLI performs offline receipt verification and numerical analysis.
