@@ -398,10 +398,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         import subprocess  # pylint: disable=import-outside-toplevel
         actual_popen = subprocess.Popen
         def native_command(arguments, **_kwargs):
-            if arguments == ['ctr', '--address', kata_runtime.CONTAINERD, '-n',
-                             'k8s.io', 'tasks', 'list']:
-                raw = f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()
-            elif arguments[:2] == ['crictl', 'inspect']:
+            if arguments[:2] == ['crictl', 'inspect']:
                 raw = json.dumps({'info': {'sandboxID': SID}}).encode()
             elif arguments[:2] == ['crictl', 'inspectp']:
                 raw = b'{"status":{}}'
@@ -429,7 +426,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         self.assertEqual(observed['containers'][0]['cid'], CID)
         self.assertEqual(observed['containers'][0]['sid'], SID)
         self.assertEqual(len(observed['containers'][0]['commands']), 6)
-        self.assertEqual(observed['tasks']['returncode'], 0)
+        self.assertNotIn('tasks', observed)
         self.assertNotIn('error_type', observed)
 
     def test_kata_binding_batch_closes_both_pipes_when_process_status_read_fails(self):
@@ -448,9 +445,13 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             with patch.object(sys, 'stdin', io.StringIO(json.dumps({'cids': [CID]}))), \
                     patch.object(sys, 'stdout', output), \
                     patch('subprocess.Popen', side_effect=inert_child), \
-                    patch.object(Path, 'read_text', return_value=UID):
+                    patch.object(Path, 'read_text', return_value=UID), \
+                    patch.object(Path, 'open', side_effect=lambda *_a, **_k:
+                                 io.BytesIO(b'[runtime]\nenable_tracing=true\n')):
                 exec(compile(kata_trace.BINDINGS, '<fixed Kata batch>', 'exec'), {})
-            self.assertEqual(json.loads(output.getvalue())['error_type'], 'ValueError')
+            error = json.loads(output.getvalue())
+            self.assertEqual(error['error_type'], 'ValueError')
+            self.assertEqual(error['error_detail'], 'status fixture')
             self.assertTrue(children[0].stdout.closed)
             self.assertTrue(children[0].stderr.closed)
         finally:
@@ -511,26 +512,28 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             return {'argv': argv, 'returncode': 0,
                     'stdout': base64.b64encode(raw).decode(), 'stderr': ''}
         prefix = ['ctr', '--address', kata_runtime.CONTAINERD, '-n', 'k8s.io']
-        inspection = {'info': {'sandboxID': SID}, 'status': {'id': CID,
+        inspection = {'info': {'sandboxID': SID, 'pid': 200}, 'status': {'id': CID,
+            'state': 'CONTAINER_RUNNING',
             'metadata': {'name': 'empty', 'attempt': 0},
             'logPath': '/var/log/pods/default_empty-pod_'+POD+'/empty/0.log',
             'labels': {'io.kubernetes.pod.uid': POD}, 'imageRef': REF}}
+        sandbox = {'info': {'pid': 200}, 'status': {'id': SID, 'state': 'SANDBOX_READY',
+            'metadata': {'uid': POD, 'name': 'empty-pod',
+                         'namespace': 'default', 'attempt': 0}}}
         commands = [command(['crictl', 'inspect', '-o', 'json', CID], inspection),
-            command(['crictl', 'inspectp', '-o', 'json', SID], {'status': {'id': SID,
-                'metadata': {'uid': POD, 'name': 'empty-pod',
-                             'namespace': 'default', 'attempt': 0}}})]
+                    command(['crictl', 'inspectp', '-o', 'json', SID], sandbox)]
         for identifier in (SID, CID):
             commands.extend([command(prefix+['containers', 'info', identifier],
                 {'ID': identifier, 'Image': REF, 'Runtime': {'Name': 'io.containerd.kata-qemu.v2'},
                  'Snapshotter': 'overlayfs', 'SnapshotKey': identifier}),
                 command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info', identifier],
                         {'Name': identifier})])
-        document = {'boot_id': UID, 'tasks': command(prefix+['tasks', 'list'],
-            f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()),
+        document = {'boot_id': UID,
             'configuration': base64.b64encode(('[hypervisor.qemu]\npath="'+kata_runtime.QEMU+
                 '"\n[runtime]\nenable_tracing=true\n').encode()).decode(),
             'containers': [{'cid': CID, 'sid': SID, 'commands': commands}]}
-        for fault in (None, 'snapshot', 'boot', 'extra', 'stderr', 'argv'):
+        for fault in (None, 'snapshot', 'boot', 'extra', 'stderr', 'argv',
+                      'different-pid', 'stopped-sandbox'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root/'benchmark').mkdir()
@@ -550,6 +553,14 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     changed['containers'][0]['commands'][0]['stderr'] = 'Zm9yZWlnbg=='
                 elif fault == 'argv':
                     changed['containers'][0]['commands'][0]['argv'][-1] = SID
+                elif fault == 'different-pid':
+                    updated = {**sandbox, 'info': {'pid': 201}}
+                    changed['containers'][0]['commands'][1] = command(
+                        ['crictl', 'inspectp', '-o', 'json', SID], updated)
+                elif fault == 'stopped-sandbox':
+                    updated = {**sandbox, 'status': {**sandbox['status'], 'state': 'SANDBOX_NOTREADY'}}
+                    changed['containers'][0]['commands'][1] = command(
+                        ['crictl', 'inspectp', '-o', 'json', SID], updated)
                 with patch.object(run, 'command', return_value=json.dumps(changed).encode()), \
                         patch.object(run, 'native', return_value=[deepcopy(native)]):
                     if fault:

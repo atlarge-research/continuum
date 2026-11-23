@@ -56,7 +56,7 @@ out={'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip
      'containers':[]}
 deadline=time.monotonic()+30
 remaining=4*1024*1024
-def read(args, record, json_result=True):
+def read(args, record):
  global remaining
  record.update(argv=args,returncode=None,stdout='',stderr='')
  buffers={'stdout':bytearray(),'stderr':bytearray()}
@@ -101,11 +101,9 @@ def read(args, record, json_result=True):
   record.update({name:base64.b64encode(raw).decode() for name,raw in buffers.items()})
  if primary is not None:raise primary
  assert record['returncode']==0, 'native binding command failed'
- return json.loads(buffers['stdout']) if json_result else bytes(buffers['stdout'])
+ return json.loads(buffers['stdout'])
 try:
  prefix=['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io']
- out['tasks']={}
- read(prefix+['tasks','list'],out['tasks'],False)
  with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-qemu.toml').open('rb') as stream:
   config=stream.read(65537)
  assert len(config)<=65536, 'Kata configuration cap'
@@ -125,8 +123,20 @@ try:
  assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==out['boot_id']
 except BaseException as error:
  out['error_type']=type(error).__name__
+ out['error_detail']=str(error)[:256]
 json.dump(out,sys.stdout,sort_keys=True)
 '''
+
+
+def cri_vmm_pid(container, sandbox):
+    """Bind the two selected, live Kata CRI records to the same host VMM."""
+    pid = container['info'].get('pid')
+    sandbox_pid = sandbox['info'].get('pid')
+    require(container['status'].get('state') == 'CONTAINER_RUNNING'
+            and sandbox['status'].get('state') == 'SANDBOX_READY'
+            and type(pid) is int and type(sandbox_pid) is int and pid > 1
+            and sandbox_pid == pid, 'Current Kata CRI VMM task differs')
+    return pid
 
 
 def task_pid(raw, cid, sid):

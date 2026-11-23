@@ -547,8 +547,9 @@ class _Run:
         document = json.loads(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.BINDINGS),
             payload=canonical_json({'cids': cids}), timeout=45))
-        trace.require(document.get('boot_id') == self.boot and 'error_type' not in document,
-                      'Native Kata identity batch failed or rebooted')
+        trace.require(document.get('boot_id') == self.boot, 'Native Kata worker boot changed')
+        trace.require('error_type' not in document, 'Native Kata identity batch failed: '
+                      + str(document.get('error_detail', 'unknown failure'))[:256])
         rows = document['containers']
         trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
 
@@ -564,7 +565,6 @@ class _Run:
             return output
 
         prefix = ['ctr', '--address', CONTAINERD, '-n', 'k8s.io']
-        tasks = raw(document['tasks'], prefix+['tasks', 'list'])
         config_raw = base64.b64decode(document['configuration'], validate=True)
         trace.require(len(config_raw) <= 65536, 'Kata configuration exceeds its bound')
         config = tomllib.loads(config_raw.decode())
@@ -598,7 +598,7 @@ class _Run:
                     'snapshots', '--snapshotter', 'overlayfs', 'info', info['SnapshotKey']]))
                 trace.require(snapshot['Name'] == info['SnapshotKey'], 'Snapshot key differs')
                 containers[identifier] = {'container': info, 'snapshot': snapshot}
-            pids.append(trace.task_pid(tasks, cid, sid))
+            pids.append(trace.cri_vmm_pid(record, sandbox))
             parsed.append((pod, identity, containers))
             known_cids.add(cid)
             known_sids.add(sid)
