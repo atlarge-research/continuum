@@ -73,7 +73,7 @@ def pod_reply(run, index=0, *, phase='Running'):
             'spec': spec, 'status': status}
 
 
-def prepared(root):
+def prepared(root, *, arm='runc-python'):
     options = test_kube_kata_runtime.KubeKataRuntimeTests().options('runc', metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
     documents = {
@@ -94,12 +94,89 @@ def prepared(root):
                     'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60,
                     'image_pins': {'worker': PIN}}}},
     }
+    if arm == 'crun-wamr':
+        from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
+        from modules.software.wasm_runtime import descriptor
+        documents['software']['software']['modules'].append({
+            'id': 'wamr', 'type': 'wasm_runtime',
+            'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
+                name: {'path': str(root/name), 'sha256': digest}
+                for name, digest in (('crun', descriptor.CRUN_SHA256),
+                                     ('libiwasm', descriptor.LIBRARY_SHA256),
+                                     ('libyajl', descriptor.YAJL_SHA256))}})
+        documents['experiment']['benchmark']['config'].update(
+            arm=arm, image_pins={'worker': WAMR_PIN})
     for name, document in documents.items():
         (root/(name+'.yaml')).write_text(yaml.safe_dump(document))
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_actual_dispatch_binds_only_the_arm_declared_staged_platform(self):
+        """Reach the real shared binder before the native workload boundary."""
+        from modules.benchmarks.wasm_memory import runtime
+        for arm, platform in (('runc-python', 'linux/amd64'), ('crun-wamr', 'wasi/wasm')):
+            for fault in (None, 'platform', 'declaration', 'manifest', 'config', 'reference'):
+                with self.subTest(arm=arm, fault=fault), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    lock = prepared(root, arm=arm)
+                    self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                                     'wasm_memory')
+                    owner, _controller, _worker, declarations = runtime.planned_scope(
+                        lock.experiment, lock.plan)
+                    declaration = declarations['worker']
+                    guests = tuple(SimpleNamespace(vm_id=index, name='cloud_'+str(index),
+                                                   ip='192.0.2.'+str(index))
+                                   for index in (1, 2))
+                    deployment = SimpleNamespace(bindings=guests)
+                    authority = '127.0.0.1:15300'
+                    reference = (authority+'/'+declaration.local_name.partition(':')[0]
+                                 +'@'+declaration.source_manifest_digest)
+                    identity = SimpleNamespace(platform=platform,
+                        manifest_digest=declaration.source_manifest_digest,
+                        config_digest=declaration.expected_config_digest)
+                    image = SimpleNamespace(identity=identity, immutable_ref=reference,
+                        local_name=declaration.local_name, bindings=((owner, 'worker'),))
+                    forwards = SimpleNamespace(guests=(guests[1],),
+                                               registry=SimpleNamespace(guest_authority=authority))
+                    if fault == 'platform':
+                        identity.platform = 'foreign/architecture'
+                    elif fault == 'declaration':
+                        declarations['worker'] = replace(declaration,
+                            platform='linux/amd64' if arm == 'crun-wamr' else 'wasi/wasm')
+                    elif fault == 'manifest':
+                        identity.manifest_digest = 'sha256:'+'f'*64
+                    elif fault == 'config':
+                        identity.config_digest = 'sha256:'+'f'*64
+                    elif fault == 'reference':
+                        image.immutable_ref = authority+'/foreign@'+identity.manifest_digest
+                    if fault == 'declaration':
+                        with self.assertRaises(ValueError):
+                            runtime.shared._bound_images(lock.experiment, lock.plan, deployment,
+                                (image,), forwards, owner, declarations, expected_platform=platform)
+                        continue
+                    if fault is None:
+                        if arm == 'crun-wamr':
+                            with self.assertRaisesRegex(ValueError, 'Unexpected staged worker'):
+                                runtime.shared._bound_images(lock.experiment, lock.plan,
+                                    deployment, (image,), forwards, owner, declarations)
+                        else:
+                            runtime.shared._bound_images(lock.experiment, lock.plan, deployment,
+                                                        (image,), forwards, owner, declarations)
+                    directory = root/TOKEN
+                    directory.mkdir()
+                    boundary = RuntimeError('native workload boundary')
+                    with patch.object(runtime, '_Run', side_effect=boundary) as native, \
+                            self.assertRaises(BenchmarkFailure) as caught:
+                        runtime.run_benchmark(lock.experiment, lock.plan, deployment, None,
+                                              (image,), forwards, directory)
+                    if fault is None:
+                        self.assertIs(caught.exception.__cause__, boundary)
+                        native.assert_called_once()
+                    else:
+                        self.assertIsInstance(caught.exception.__cause__, ValueError)
+                        native.assert_not_called()
+
     def test_wamr_arm_uses_existing_benchmark_and_explicit_container_annotation(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'arm': 'crun-wamr',

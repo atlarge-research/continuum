@@ -759,7 +759,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         require(re.fullmatch('[0-9a-f]{32}', directory.name), 'invalid invocation token')
         owner, controller, worker, declarations = planned_scope(experiment, plan)
         guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
-                                             owner, declarations)
+            owner, declarations, expected_platform=(
+                'wasi/wasm' if experiment.benchmark.config['arm'] == 'crun-wamr'
+                else 'linux/amd64'))
         image = bound['worker'][1]
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],

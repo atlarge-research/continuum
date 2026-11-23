@@ -217,7 +217,8 @@ def _distributed_intent(experiment):
         for vm in experiment.infrastructure.resources) > 1
 
 
-def _bound_images(experiment, plan, deployment, staged, forwards, owner, declarations):
+def _bound_images(experiment, plan, deployment, staged, forwards, owner, declarations,
+                  *, expected_platform="linux/amd64"):
     """Bind exact admitted guests, forwarded consumers and verified staged images."""
     resources = {vm.vm_id: vm for vm in experiment.infrastructure.resources}
     guests = {guest.vm_id: guest for guest in deployment.bindings}
@@ -260,7 +261,8 @@ def _bound_images(experiment, plan, deployment, staged, forwards, owner, declara
             declaration.owner != owner or image.immutable_ref != ref
             or image.identity.manifest_digest != declaration.source_manifest_digest
             or image.identity.config_digest != declaration.expected_config_digest
-            or image.identity.platform != "linux/amd64"
+            or (declaration.platform, image.identity.platform)
+            != (expected_platform, expected_platform)
         ):
             raise ValueError(f"Unexpected staged {role} identity")
         images[role] = (declaration, image)
