@@ -1,0 +1,48 @@
+---
+apiVersion: kubeflow.org/v2beta1
+kind: MPIJob
+metadata:
+  name: teach-mpi-single-vm
+spec:
+  slotsPerWorker: 1
+  runPolicy:
+    cleanPodPolicy: None
+    backoffLimit: 0
+    activeDeadlineSeconds: 900
+  sshAuthMountPath: /home/mpiuser/.ssh
+  mpiReplicaSpecs:
+    Launcher:
+      replicas: 1
+      template:
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: MPI_SINGLE_NODE
+          tolerations: &classroomTolerations
+            - key: node-role.kubernetes.io/control-plane
+              operator: Exists
+              effect: NoSchedule
+          containers:
+            - name: mpi-launcher
+              image: MPI_LESSON_IMAGE
+              command: [/usr/local/bin/mpi-classroom-launch]
+              securityContext:
+                runAsUser: 1000
+              resources: &classroomResources
+                requests:
+                  cpu: "0.5"
+                  memory: 1024Mi
+    Worker:
+      replicas: 4
+      template:
+        spec:
+          nodeSelector:
+            kubernetes.io/hostname: MPI_SINGLE_NODE
+          tolerations: *classroomTolerations
+          containers:
+            - name: mpi-worker
+              image: MPI_LESSON_IMAGE
+              command: [/usr/sbin/sshd]
+              args: [-De, -f, /home/mpiuser/.sshd_config]
+              securityContext:
+                runAsUser: 1000
+              resources: *classroomResources
