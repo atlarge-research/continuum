@@ -1,4 +1,4 @@
-"""Install only the reviewed additive WAMR route on the exact assigned worker."""
+"""Install one closed additive Wasm route on the exact assigned worker."""
 
 import hashlib
 import json
@@ -34,26 +34,30 @@ def verify_artifacts(options):
     """Read bounded exact bytes before QEMU, registry or software effects."""
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
-    for name, expected_size in (('crun', 3499664), ('libiwasm', 599896), ('libyajl', 51528)):
+    inputs = ((('shim_wasmtime', descriptor.SHIM_BYTES),) if 'shim_wasmtime' in options else
+              (('crun', 3499664), ('libiwasm', 599896), ('libyajl', 51528)))
+    for name, expected_size in inputs:
         path = Path(options[name]['path'])
         with path.open('rb') as stream:
             metadata = os.fstat(stream.fileno())
             require(stat.S_ISREG(metadata.st_mode) and metadata.st_size == expected_size,
-                    'WAMR input is not a bounded regular file')
+                    'Wasm input is not a bounded regular file')
             raw = stream.read(expected_size+1)
             after = os.fstat(stream.fileno())
             require(all(getattr(after, key) == getattr(metadata, key) for key in (
                 'st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns')),
-                'WAMR input changed during admission')
+                'Wasm input changed during admission')
         require(len(raw) == expected_size
                 and hashlib.sha256(raw).hexdigest() == options[name]['sha256'],
-                'WAMR input bytes differ')
+                'Wasm input bytes differ')
         result[name] = raw
     return result
 
 
 def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
+    require('shim_wasmtime' not in selection.config or 'benchmark' not in plan.targets,
+            'Wasmtime shim is software-only; benchmark execution is not admitted')
     verify_artifacts(selection.config)
     owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
     binding, = (row for row in experiment.capability_bindings
@@ -71,15 +75,15 @@ def preflight(experiment, plan, selection, actions):
             and experiment.provider.config.get('guest_release') == '22.04'
             and experiment.run.required_prior_phase is None
             and not experiment.run.prepare_for_resume,
-            'WAMR requires one fresh maintained Jammy runc provider before its addon')
+            'Wasm requires one fresh maintained Jammy runc provider before its addon')
     resources = experiment.infrastructure.resources
     expected = descriptor.actions(selection, resources)
     require(tuple(entry.action for entry in actions) == expected
             and all(entry.owner == owner and entry.owner_type == 'wasm_runtime'
-                    for entry in actions), 'WAMR action ownership differs')
+                    for entry in actions), 'Wasm action ownership differs')
     phase, = (row for row in plan.phases if row.phase == 'software')
     require(not any(image.owner == 'software.module:'+selection.id for image in phase.images),
-            'WAMR addon declares no substitute images')
+            'Wasm addon declares no substitute images')
 
 
 def base_recipe(selection, _registry_authority):
@@ -88,8 +92,15 @@ def base_recipe(selection, _registry_authority):
     return BaseRecipe((), {})
 
 
-def runtime_class(owner):
+def runtime_class(owner, *, arm='crun-wamr'):
     """One explicit name, created rather than updating or adopting an existing object."""
+    if arm == 'shim-wasmtime':
+        return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
+                'metadata': {'name': 'wasmtime-rc', 'annotations': {'io.continuum.owner': owner,
+                    'io.continuum.artifact': descriptor.SHIM_SHA256,
+                    'io.continuum.engine-observation': 'wasmtime-17.0.2'}},
+                'handler': 'wasmtime'}
+    require(arm == 'crun-wamr', 'Unsupported Wasm runtime arm')
     return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
             'metadata': {'name': 'crun-wamr', 'annotations': {'io.continuum.owner': owner,
                 'io.continuum.source': descriptor.SOURCE, 'io.continuum.patch': descriptor.PATCH}},
@@ -99,15 +110,24 @@ def runtime_class(owner):
 def prepare(context):
     """Materialize bounded immutable inputs before any software playbook starts."""
     artifacts = verify_artifacts(context.selection.config)
-    for key, name in (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')):
-        write_private_receipt(context.scratch/name, artifacts[key], 'WAMR prepared artifact')
+    shim = 'shim_wasmtime' in context.selection.config
+    arm = 'shim-wasmtime' if shim else 'crun-wamr'
+    prefix = check_runtime.SHIM_PREFIX if shim else PREFIX
+    files = ((('shim_wasmtime', check_runtime.SHIM_NAME),) if shim else
+             (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')))
+    for key, name in files:
+        write_private_receipt(context.scratch/name, artifacts[key], 'Wasm prepared artifact')
     owner = 'software.module:'+context.selection.id
     controller, = (guest for resource, guest in context.targets
                    if resource.tags.get('role') == 'controller')
     worker, = (guest for resource, guest in context.targets
                if resource.tags.get('role') == 'worker')
     variables = {'wasm_runtime_source': str(context.scratch), 'wasm_runtime_owner': owner,
-                 'wasm_runtime_class': json.dumps(runtime_class(owner))}
+                 'wasm_runtime_class': json.dumps(runtime_class(owner, arm=arm)),
+                 'wasm_runtime_arm': arm,
+                 'wasm_runtime_files': [{'name': name,
+                     'mode': '0755' if key in ('crun', 'shim_wasmtime') else '0644'}
+                     for key, name in files]}
 
     def inventory(guest, group):
         return {'all': {'vars': variables, 'children': {group: {'hosts': {f'vm_{guest.vm_id}': {
@@ -119,7 +139,7 @@ def prepare(context):
             and context.forwards.registry.listener_nonce is not None
             and context.forwards.registry.guest_authority == context.forwards.registry.loopback
             and all(guest in context.forwards.guests for _resource, guest in context.targets),
-            'WAMR requires the existing exact owned registry forwards')
+            'Wasm requires the existing exact owned registry forwards')
     pause, = (image for image in context.images if image.role == 'pause')
     staged, = (image for image in context.staged_images
                if isinstance(image, StagedImage) and image.local_name == pause.local_name)
@@ -128,7 +148,7 @@ def prepare(context):
             and staged.identity.manifest_digest == pause.source_manifest_digest
             and staged.identity.config_digest == pause.expected_config_digest
             and staged.identity.platform == pause.platform == 'linux/amd64',
-            'WAMR provider pause image identity differs')
+            'Wasm provider pause image identity differs')
     authority = context.forwards.registry.loopback
     pause_ref = verified_image_ref(context.images, {staged.local_name: staged.immutable_ref},
                                    authority, pause.owner, 'pause')
@@ -141,45 +161,64 @@ def prepare(context):
         context.forwards.assert_live()
         if index == 0:
             receipt = json.loads('\n'.join(query(worker, ['sudo', '-n', 'cat',
-                                                           PREFIX+'/receipt.json'])))
-            require(check_runtime.render(receipt['before'].encode()).decode() == receipt['after'],
-                    'WAMR guest config receipt differs')
+                                                           prefix+'/receipt.json'])))
+            require(check_runtime.render(receipt['before'].encode(), arm=arm).decode()
+                    == receipt['after'],
+                    'Wasm guest config receipt differs')
             raw = '\n'.join(query(worker, ['sudo', '-n', 'cat', '/etc/containerd/config.toml']))
             require(tomllib.loads(raw) == tomllib.loads(receipt['after']),
-                    'Installed WAMR config differs')
-            for relative, digest in (('bin/crun', descriptor.CRUN_SHA256),
-                                     ('lib/libiwasm.so', descriptor.LIBRARY_SHA256),
-                                     ('lib/libyajl.so.2', descriptor.YAJL_SHA256)):
-                output = query(worker, ['sudo', '-n', 'sha256sum', PREFIX+'/'+relative])
-                require(len(output) == 1 and output[0].split() == [digest, PREFIX+'/'+relative],
-                        'Installed WAMR hash differs')
-            closure = '\n'.join(query(worker, ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin',
-                'LANG=C', 'LC_ALL=C', 'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+PREFIX+'/lib',
-                '/usr/bin/ldd', '-r', PREFIX+'/bin/crun']))
-            check_runtime.private_yajl(closure, Path(PREFIX)/'lib/libyajl.so.2')
+                    'Installed Wasm config differs')
+            hashes = ((('bin/'+check_runtime.SHIM_NAME, descriptor.SHIM_SHA256),) if shim else
+                      (('bin/crun', descriptor.CRUN_SHA256),
+                       ('lib/libiwasm.so', descriptor.LIBRARY_SHA256),
+                       ('lib/libyajl.so.2', descriptor.YAJL_SHA256)))
+            for relative, digest in hashes:
+                output = query(worker, ['sudo', '-n', 'sha256sum', prefix+'/'+relative])
+                require(len(output) == 1 and output[0].split() == [digest, prefix+'/'+relative],
+                        'Installed Wasm hash differs')
+            if shim:
+                require(query(worker, ['sudo', '-n', 'test', '-x', check_runtime.SHIM_PATH]) == [],
+                        'Installed Wasmtime shim is not executable')
+            else:
+                closure = '\n'.join(query(worker, ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin',
+                    'LANG=C', 'LC_ALL=C', 'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+PREFIX+'/lib',
+                    '/usr/bin/ldd', '-r', PREFIX+'/bin/crun']))
+                check_runtime.private_yajl(closure, Path(PREFIX)/'lib/libyajl.so.2')
             live = json.loads('\n'.join(query(worker, ['sudo', '-n', 'crictl', 'info'])))
             check_containerd_config(live, authority, pause_ref)
-            check_loaded(live)
+            check_loaded(live, arm=arm)
             write_private_receipt(context.evidence_root/'runtime.json', canonical_json(receipt),
-                                  'WAMR native receipt')
+                                  'Wasm native receipt')
         elif index == 1:
+            expected = runtime_class(owner, arm=arm)
             actual = json.loads('\n'.join(query(controller, ['/usr/bin/kubectl',
-                '--request-timeout=10s', 'get', 'runtimeclass', 'crun-wamr', '-o', 'json'])))
-            expected = runtime_class(owner)
+                '--request-timeout=10s', 'get', 'runtimeclass', expected['metadata']['name'],
+                '-o', 'json'])))
             require(actual['handler'] == expected['handler']
+                    and actual['metadata']['name'] == expected['metadata']['name']
                     and actual['metadata']['annotations'] == expected['metadata']['annotations']
                     and actual['metadata'].get('uid') and not actual.get('overhead')
-                    and not actual.get('scheduling'), 'WAMR RuntimeClass identity differs')
+                    and not actual.get('scheduling'), 'Wasm RuntimeClass identity differs')
         else:
-            raise ValueError('WAMR action index differs')
+            raise ValueError('Wasm action index differs')
 
     return PreparedSoftware((inventory(worker, 'wasm_workers'),
                              inventory(controller, 'cloudcontroller')), after_action)
 
 
-def check_loaded(live):
+def check_loaded(live, *, arm='crun-wamr'):
     """Compare effective fields without treating normal containerd defaults as extra changes."""
     cri = live['config']['containerd']
+    if arm == 'shim-wasmtime':
+        route = cri['runtimes']['wasmtime']
+        require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
+                and route['runtimeType'] == 'io.containerd.wasmtime.v1'
+                and route['runtimePath'] == check_runtime.SHIM_PATH
+                and route.get('PodAnnotations', []) == []
+                and route.get('ContainerAnnotations', []) == []
+                and route.get('options') in (None, {}), 'Active Wasmtime shim handler differs')
+        return
+    require(arm == 'crun-wamr', 'Unsupported Wasm runtime arm')
     route = cri['runtimes']['crun-wamr']
     require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
             and route['runtimeType'] == 'io.containerd.runc.v2'

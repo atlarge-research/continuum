@@ -1,4 +1,4 @@
-"""One additive, explicitly selected WAMR handler on the maintained runc cohort."""
+"""Closed WAMR or recovered Wasmtime shim inputs on the maintained runc cohort."""
 
 from collections.abc import Mapping
 from pathlib import Path
@@ -13,17 +13,24 @@ LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262f
 YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 SOURCE = 'bd480d8e2415102292a6484f76b6ed17e744d683'
 PATCH = '86305508083912fd7434900e5385a49d5c050ab3008ebcef2b5ef3fc4e3e47dd'
+SHIM_SHA256 = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
+SHIM_BYTES = 22964168
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
 
 def resolve_options(options, _path, _key):
-    """Admit only the reviewed derivative and recovered library, at explicit locators."""
-    if not isinstance(options, Mapping) or set(options) != {'crun', 'libiwasm', 'libyajl'}:
-        raise ValueError('wasm_runtime requires exactly crun, libiwasm and libyajl artifacts')
+    """Admit one exact artifact set at explicit private locators."""
+    if not isinstance(options, Mapping):
+        raise ValueError('wasm_runtime requires exact artifact records')
+    if set(options) == {'shim_wasmtime'}:
+        pins = (('shim_wasmtime', SHIM_SHA256),)
+    elif set(options) == {'crun', 'libiwasm', 'libyajl'}:
+        pins = (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
+    else:
+        raise ValueError('wasm_runtime requires exactly WAMR artifacts or the Wasmtime shim')
     result = {}
-    for name, digest in (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256),
-                         ('libyajl', YAJL_SHA256)):
+    for name, digest in pins:
         row = options[name]
         # One closed artifact record, with no user-selected executable or engine cohort.
         # pylint: disable-next=too-many-boolean-expressions

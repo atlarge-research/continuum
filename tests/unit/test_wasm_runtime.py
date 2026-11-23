@@ -1,4 +1,4 @@
-"""Closed WAMR addon inputs and additive runtime configuration."""
+"""Closed WAMR and Wasmtime shim inputs and additive runtime configuration."""
 
 # pylint: disable=missing-class-docstring,missing-function-docstring
 # pylint: disable=import-outside-toplevel
@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import tempfile
 import stat
+import struct
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -25,6 +26,228 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_software_only_shim_resolves_two_owned_actions_and_exact_artifact_size(self):
+        from modules.software.wasm_runtime import descriptor, runtime
+        from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            path = root/'shim'
+            raw = b'x'*22964168
+            path.write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            pins = {'shim_wasmtime': {'path': str(path), 'sha256': digest}}
+            software = yaml.safe_load((root/'software.yaml').read_text())
+            software['software']['modules'].append({'id': 'wasmtime', 'type': 'wasm_runtime',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
+            (root/'software.yaml').write_text(yaml.safe_dump(software))
+            experiment = yaml.safe_load((root/'experiment.yaml').read_text())
+            experiment['run']['targets'] = ['infrastructure', 'software']
+            benchmark = experiment.pop('benchmark')
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            descriptors = discover_modules()
+            namespace = descriptors[(ModuleKind.SOFTWARE,
+                                     'wasm_runtime')].resolve_options.__globals__
+            with patch.object(descriptor, 'SHIM_SHA256', digest), \
+                    patch.dict(namespace, {'SHIM_SHA256': digest}):
+                locked = prepare_lock(resolve_experiment(root/'experiment.yaml',
+                                                         descriptors=descriptors))
+                self.assertEqual(len(load_software_runtimes(
+                    locked.experiment, locked.plan, repo_root=ROOT)), 2)
+                self.assertIsNone(locked.experiment.benchmark)
+                actions = locked.plan.phases[1].actions[-2:]
+                self.assertEqual([entry.action.vm_ids for entry in actions], [(2,), (1,)])
+                self.assertEqual(runtime.verify_artifacts(pins), {'shim_wasmtime': raw})
+                experiment['run']['targets'].append('benchmark')
+                benchmark['config'].update(arm='crun-wamr', image_pins={'worker': WAMR_PIN})
+                experiment['benchmark'] = benchmark
+                (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                switched = prepare_lock(resolve_experiment(root/'experiment.yaml',
+                                                           descriptors=descriptors))
+                self.assertEqual(load_benchmark_runtime(switched, repo_root=ROOT).procedure_id,
+                                 'wasm_memory')
+                original_open = Path.open
+                def refuse_artifact_read(selected, *args, **kwargs):
+                    if selected == path:
+                        raise AssertionError('benchmark must reject before shim artifact reads')
+                    return original_open(selected, *args, **kwargs)
+                with patch.object(Path, 'open', refuse_artifact_read), \
+                        self.assertRaisesRegex(ValueError, 'software-only'):
+                    load_software_runtimes(switched.experiment, switched.plan, repo_root=ROOT)
+                for size in (22964167, 22964169):
+                    path.write_bytes(b'x'*size)
+                    with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'bounded'):
+                        runtime.verify_artifacts(pins)
+
+    def test_static_shim_elf_requires_exact_size_executable_and_no_dynamic_dependencies(self):
+        from modules.software.wasm_runtime import check_runtime as checker
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)/checker.SHIM_NAME
+            raw = bytearray(checker.SHIM_BYTES)
+            raw[:6] = b'\x7fELF\x02\x01'
+            struct.pack_into('<H', raw, 18, 62)
+            struct.pack_into('<Q', raw, 32, 64)
+            struct.pack_into('<HH', raw, 54, 56, 1)
+            struct.pack_into('<I', raw, 64, 1)
+            path.write_bytes(raw)
+            path.chmod(0o755)
+            checker.binary(path, hashlib.sha256(raw).hexdigest(),
+                           exact_size=checker.SHIM_BYTES, static=True)
+            for kind in ('interpreter', 'needed', 'not-executable', 'size'):
+                changed = bytearray(raw)
+                path.chmod(0o755)
+                if kind == 'interpreter':
+                    struct.pack_into('<I', changed, 64, 3)
+                elif kind == 'needed':
+                    struct.pack_into('<I', changed, 64, 2)
+                    struct.pack_into('<Q', changed, 72, 120)
+                    struct.pack_into('<Q', changed, 96, 32)
+                    struct.pack_into('<qQ', changed, 120, 1, 0)
+                elif kind == 'not-executable':
+                    path.chmod(0o644)
+                else:
+                    changed.pop()
+                path.write_bytes(changed)
+                with self.subTest(kind=kind), self.assertRaises(ValueError):
+                    checker.binary(path, hashlib.sha256(changed).hexdigest(),
+                                   exact_size=checker.SHIM_BYTES, static=True)
+
+    def test_wasmtime_shim_options_are_exact_and_exclude_wamr_artifacts(self):
+        from modules.software.wasm_runtime import descriptor
+        digest = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
+        options = {'shim_wasmtime': {'path': '/private/containerd-shim-wasmtime-v1',
+                                    'sha256': digest}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        for invalid in (
+            {'shim_wasmtime': {'path': 'relative', 'sha256': digest}},
+            {'shim_wasmtime': {'path': '/private/shim', 'sha256': 'a'*64}},
+            {**options, 'crun': {'path': '/private/crun', 'sha256': descriptor.CRUN_SHA256}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                descriptor.resolve_options(invalid, 'fixture', 'config')
+
+    def test_shim_installer_publishes_only_new_private_files_and_refuses_reuse(self):
+        from modules.software.wasm_runtime import check_runtime as checker
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root/'stage'
+            stage.mkdir()
+            (stage/checker.SHIM_NAME).write_bytes(b'synthetic checked executable')
+            prefix = root/'new-private-prefix'
+            config = root/'config.toml'
+            before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+            config.write_bytes(before)
+            original_stat = Path.lstat
+            def metadata(path):
+                info = original_stat(path)
+                if path == config or path in prefix.parents:
+                    return SimpleNamespace(st_mode=info.st_mode & ~0o022, st_nlink=info.st_nlink,
+                                           st_uid=0)
+                return info
+            artifact = {'sha256': checker.SHIM_SHA256, 'bytes': checker.SHIM_BYTES, 'mode': 0o755}
+            with patch.object(checker, 'SHIM_PREFIX', str(prefix)), \
+                    patch.object(checker.Path, 'lstat', metadata), \
+                    patch.object(checker, 'binary', return_value=artifact), \
+                    patch.object(checker.subprocess, 'run', side_effect=AssertionError(
+                        'the software-only installer must not execute the recovered shim')):
+                checker.install_shim(stage, config)
+                with self.assertRaisesRegex(ValueError, 'prefix already exists'):
+                    checker.install_shim(stage, config)
+            self.assertEqual((prefix/'bin'/checker.SHIM_NAME).read_bytes(),
+                             b'synthetic checked executable')
+            self.assertEqual((prefix/'bin'/checker.SHIM_NAME).stat().st_mode & 0o777, 0o755)
+            receipt = json.loads((prefix/'receipt.json').read_text())
+            self.assertEqual(receipt['before'], before.decode())
+            self.assertEqual(receipt['after'].encode(), config.read_bytes())
+            self.assertEqual(receipt['installed'], artifact)
+            self.assertFalse((prefix/'lib').exists())
+            self.assertFalse(config.with_name('.continuum-wasmtime-shim-config.tmp').exists())
+
+    def test_wasmtime_shim_adds_only_explicit_private_runtime_path(self):
+        import tomllib
+        from modules.software.wasm_runtime import check_runtime as checker, runtime
+        before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+        rendered = checker.render(before, arm='shim-wasmtime')
+        document = tomllib.loads(rendered.decode())
+        route = document['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes'].pop(
+            'wasmtime')
+        self.assertEqual(route, {
+            'runtime_type': 'io.containerd.wasmtime.v1',
+            'runtime_path': '/opt/continuum/wasmtime-shim-8445d5e4c8cc/bin/'
+                            'containerd-shim-wasmtime-v1',
+            'pod_annotations': [], 'container_annotations': [],
+        })
+        self.assertEqual(document, tomllib.loads(before.decode()))
+        with self.assertRaises(ValueError):
+            checker.render(rendered, arm='shim-wasmtime')
+        expected = runtime.runtime_class('software.module:wasmtime', arm='shim-wasmtime')
+        self.assertEqual((expected['metadata']['name'], expected['handler']),
+                         ('wasmtime-rc', 'wasmtime'))
+
+    def test_shim_after_actions_verify_file_loaded_path_pause_and_runtime_class(self):
+        from tests.unit.test_kube_kata_runtime import KubeKataRuntimeTests
+        from modules.software.wasm_runtime import descriptor, runtime, check_runtime
+        fixture = KubeKataRuntimeTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source, _backend, context = fixture.prepared_context('runc', metrics=True)
+        selection = replace(context.selection, id='wasmtime', descriptor=descriptor.DESCRIPTOR,
+                            config={'shim_wasmtime': {'path': '/private/shim',
+                                                     'sha256': descriptor.SHIM_SHA256}})
+        context = replace(context, selection=selection)
+        with patch.object(runtime, 'verify_artifacts', return_value={'shim_wasmtime': b'fixed'}):
+            addon = runtime.prepare(context)
+        variables = addon.inventories[0]['all']['vars']
+        self.assertEqual(variables['wasm_runtime_files'], [
+            {'name': check_runtime.SHIM_NAME, 'mode': '0755'}])
+        self.assertEqual(variables['wasm_runtime_arm'], 'shim-wasmtime')
+        before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+        after = check_runtime.render(before, arm='shim-wasmtime').decode()
+        mode = ['good']
+        def query(_context, guest, arguments, **_options):
+            if guest.vm_id == 1:
+                expected = runtime.runtime_class('software.module:wasmtime', arm='shim-wasmtime')
+                expected['metadata']['uid'] = 'a0000000-0000-0000-0000-000000000001'
+                if mode[0] == 'class':
+                    expected['handler'] = 'runc'
+                return [json.dumps(expected)]
+            self.assertEqual(guest.vm_id, 2)
+            if arguments[-1].endswith('/receipt.json'):
+                return [json.dumps({'before': before.decode(), 'after': after})]
+            if arguments[-1] == '/etc/containerd/config.toml':
+                return after.splitlines()
+            if arguments[:3] == ['sudo', '-n', 'sha256sum']:
+                digest = 'a'*64 if mode[0] == 'hash' else descriptor.SHIM_SHA256
+                return [digest+'  '+check_runtime.SHIM_PATH]
+            if arguments[:4] == ['sudo', '-n', 'test', '-x']:
+                if mode[0] == 'executable':
+                    raise ValueError('not executable')
+                return []
+            self.assertEqual(arguments, ['sudo', '-n', 'crictl', 'info'])
+            route = {'runtimeType': 'io.containerd.wasmtime.v1',
+                     'runtimePath': check_runtime.SHIM_PATH, 'options': {},
+                     'PodAnnotations': [], 'ContainerAnnotations': []}
+            if mode[0] == 'path':
+                route['runtimePath'] = '/usr/bin/foreign-shim'
+            elif mode[0] == 'options':
+                route['options'] = {'BinaryName': '/usr/bin/crun', 'SystemdCgroup': True}
+            elif mode[0] == 'annotation':
+                route['ContainerAnnotations'] = ['module.wasm.image/variant']
+            return [json.dumps({'config': {
+                'sandboxImage': 'wrong' if mode[0] == 'pause' else source.images['pause'][1],
+                'registry': {'mirrors': {source.authority: {
+                    'endpoint': ['http://'+source.authority]}}},
+                'containerd': {'defaultRuntimeName': 'runc', 'snapshotter': 'overlayfs',
+                               'runtimes': {'wasmtime': route}}}})]
+        with patch.object(runtime, 'retained_query', side_effect=query):
+            addon.after_action(0)
+            addon.after_action(1)
+            for fault in ('hash', 'executable', 'path', 'options', 'annotation', 'pause', 'class'):
+                mode[0] = fault
+                with self.subTest(fault=fault), self.assertRaises(ValueError):
+                    addon.after_action(1 if fault == 'class' else 0)
+        self.assertTrue((context.evidence_root/'runtime.json').is_file())
+
     def test_closed_inputs_and_exact_container_only_annotation(self):
         from modules.software.wasm_runtime import descriptor, runtime
         options = {'crun': {'path': '/private/crun', 'sha256': descriptor.CRUN_SHA256},

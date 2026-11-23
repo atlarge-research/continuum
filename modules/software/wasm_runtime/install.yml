@@ -1,31 +1,29 @@
 ---
-- name: Install only the reviewed worker WAMR handler
+- name: Install only the selected pinned worker Wasm handler
   hosts: wasm_workers
   become: true
   tasks:
-    - name: Allocate invocation-private WAMR staging
+    - name: Allocate invocation-private Wasm staging
       ansible.builtin.tempfile:
         state: directory
-        prefix: continuum-wamr-
+        prefix: continuum-wasm-
       register: wasm_runtime_stage
 
-    - name: Validate and activate the additive WAMR route
+    - name: Validate and activate the additive Wasm route
       block:
         - name: Copy the exact prepared runtime bytes
           ansible.builtin.copy:
             src: "{{ wasm_runtime_source }}/{{ item.name }}"
             dest: "{{ wasm_runtime_stage.path }}/{{ item.name }}"
             mode: "{{ item.mode }}"
-          loop:
-            - {name: crun, mode: "0755"}
-            - {name: libiwasm.so, mode: "0644"}
-            - {name: libyajl.so.2, mode: "0644"}
+          loop: "{{ wasm_runtime_files }}"
 
         - name: Copy the exact package ISC attribution alongside the private library
           ansible.builtin.copy:
             src: "{{ playbook_dir }}/yajl.LICENSE"
             dest: "{{ wasm_runtime_stage.path }}/yajl.LICENSE"
             mode: "0644"
+          when: wasm_runtime_arm == 'crun-wamr'
 
         - name: Copy the fixed native admission checker
           ansible.builtin.copy:
@@ -41,6 +39,7 @@
               - -B
               - "{{ wasm_runtime_stage.path }}/check_runtime.py"
               - "{{ wasm_runtime_stage.path }}"
+              - "{{ wasm_runtime_arm }}"
           changed_when: true
 
         - name: Restart the existing containerd service with its unchanged default runtime
@@ -49,7 +48,7 @@
             state: restarted
 
       always:
-        - name: Remove only this invocation WAMR staging
+        - name: Remove only this invocation Wasm staging
           ansible.builtin.file:
             path: "{{ wasm_runtime_stage.path }}"
             state: absent

@@ -1,5 +1,5 @@
 ---
-- name: Create the explicit WAMR RuntimeClass without adopting an existing object
+- name: Create the selected Wasm RuntimeClass without adopting an existing object
   hosts: cloudcontroller
   become: true
   tasks:

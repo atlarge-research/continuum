@@ -1,4 +1,4 @@
-"""Fixed guest-side WAMR admission and additive config publication; no package setup."""
+"""Pinned guest-side Wasm handler admission and additive publication; no package setup."""
 
 import ctypes
 import hashlib
@@ -31,6 +31,18 @@ BLOCK = ('\n# Continuum reviewed WAMR derivative 863055080839\n'
          f'  BinaryName = "{WRAPPER}"\n  SystemdCgroup = true\n')
 WRAPPER_BYTES = (f'#!/bin/sh\nexport LD_LIBRARY_PATH={PREFIX}/lib\n'
                  f'exec {PREFIX}/bin/crun "$@"\n').encode()
+SHIM_SHA256 = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
+SHIM_BYTES = 22964168
+SHIM_NAME = 'containerd-shim-wasmtime-v1'
+SHIM_PREFIX = '/opt/continuum/wasmtime-shim-8445d5e4c8cc'
+SHIM_PATH = SHIM_PREFIX+'/bin/'+SHIM_NAME
+SHIM_HANDLER = {'runtime_type': 'io.containerd.wasmtime.v1', 'runtime_path': SHIM_PATH,
+                'pod_annotations': [], 'container_annotations': []}
+SHIM_BLOCK = ('\n# Continuum recovered Wasmtime shim 8445d5e4c8cc\n'
+              '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.wasmtime]\n'
+              '  runtime_type = "io.containerd.wasmtime.v1"\n'
+              f'  runtime_path = "{SHIM_PATH}"\n'
+              '  pod_annotations = []\n  container_annotations = []\n')
 
 
 def require(value, message):
@@ -39,11 +51,13 @@ def require(value, message):
         raise ValueError(message)
 
 
-def binary(path, digest):
+def binary(path, digest, *, exact_size=None, static=False):
     """Admit finite regular x86-64 ELF bytes, including the declared interpreter."""
     metadata = path.lstat()
-    require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
-            and 0 < metadata.st_size <= 8*1024*1024, 'invalid WAMR artifact file')
+    bounded = (metadata.st_size == exact_size if exact_size is not None
+               else 0 < metadata.st_size <= 8*1024*1024)
+    require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1 and bounded,
+            'invalid runtime artifact file')
     raw = path.read_bytes()
     require(hashlib.sha256(raw).hexdigest() == digest, 'WAMR artifact hash differs')
     require(raw[:6] == b'\x7fELF\x02\x01' and struct.unpack_from('<H', raw, 18)[0] == 62,
@@ -54,11 +68,23 @@ def binary(path, digest):
             'invalid WAMR ELF program table')
     for index in range(count):
         entry = offset+size*index
-        if struct.unpack_from('<I', raw, entry)[0] == 3:
+        kind = struct.unpack_from('<I', raw, entry)[0]
+        require(not static or kind != 3, 'static shim has an ELF interpreter')
+        if kind == 3:
             start = struct.unpack_from('<Q', raw, entry+8)[0]
             length = struct.unpack_from('<Q', raw, entry+32)[0]
             require(raw[start:start+length] == b'/lib64/ld-linux-x86-64.so.2\0',
                     'WAMR ELF loader differs')
+        if static and kind == 2:
+            start = struct.unpack_from('<Q', raw, entry+8)[0]
+            length = struct.unpack_from('<Q', raw, entry+32)[0]
+            require(length % 16 == 0 and start+length <= len(raw), 'invalid ELF dynamic table')
+            for offset_dynamic in range(start, start+length, 16):
+                tag = struct.unpack_from('<q', raw, offset_dynamic)[0]
+                require(tag != 1, 'static shim has a shared library dependency')
+                if tag == 0:
+                    break
+    require(not static or metadata.st_mode & 0o111 == 0o111, 'shim is not executable')
     return {'sha256': digest, 'bytes': len(raw), 'mode': stat.S_IMODE(metadata.st_mode)}
 
 
@@ -82,19 +108,22 @@ def private_yajl(text, path):
     require(selected == [str(path)], 'WAMR did not resolve its exact private YAJL library')
 
 
-def render(raw):
+def render(raw, *, arm='crun-wamr'):
     """Preserve the complete prior document and admit exactly one new handler."""
     require(len(raw) <= 256*1024, 'containerd config bound')
     before = tomllib.loads(raw.decode())
+    require(arm in ('crun-wamr', 'shim-wasmtime'), 'unsupported runtime arm')
+    name, handler, block = (('wasmtime', SHIM_HANDLER, SHIM_BLOCK) if arm == 'shim-wasmtime'
+                            else ('crun-wamr', HANDLER, BLOCK))
     cri = before['plugins']['io.containerd.grpc.v1.cri']['containerd']
     require(before.get('version') == 2 and cri['default_runtime_name'] == 'runc'
             and cri['snapshotter'] == 'overlayfs'
             and cri['runtimes']['runc']['runtime_type'] == 'io.containerd.runc.v2'
-            and 'crun-wamr' not in cri['runtimes'], 'unsupported/preexisting WAMR route')
-    after_raw = raw+BLOCK.encode()
+            and name not in cri['runtimes'], 'unsupported/preexisting runtime route')
+    after_raw = raw+block.encode()
     after = tomllib.loads(after_raw.decode())
     actual = after['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes']
-    require(actual.pop('crun-wamr') == HANDLER and after == before,
+    require(actual.pop(name) == handler and after == before,
             'WAMR rendering changes another containerd setting')
     return after_raw
 
@@ -183,6 +212,53 @@ def install(stage, config=Path('/etc/containerd/config.toml')):
         temporary.unlink(missing_ok=True)
 
 
+def install_shim(stage, config=Path('/etc/containerd/config.toml')):
+    """Publish the recovered static shim at its fixed private path without executing it."""
+    prefix = Path(SHIM_PREFIX)
+    require(not os.path.lexists(prefix), 'Wasmtime shim prefix already exists')
+    metadata = config.lstat()
+    require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
+            and metadata.st_uid == 0 and not metadata.st_mode & 0o022,
+            'untrusted containerd configuration')
+    raw = config.read_bytes()
+    rendered = render(raw, arm='shim-wasmtime')
+    artifact = binary(stage/SHIM_NAME, SHIM_SHA256, exact_size=SHIM_BYTES, static=True)
+    for parent in (prefix.parent, *prefix.parent.parents):
+        if not os.path.lexists(parent):
+            continue
+        info = parent.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                and not info.st_mode & 0o022, 'untrusted Wasmtime shim prefix parent')
+    require(config.read_bytes() == raw, 'containerd config changed during shim admission')
+    prefix.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    prefix.mkdir(mode=0o755)
+    (prefix/'bin').mkdir(mode=0o755)
+    target = prefix/'bin'/SHIM_NAME
+    shutil.copyfile(stage/SHIM_NAME, target)
+    target.chmod(0o755)
+    installed = binary(target, SHIM_SHA256, exact_size=SHIM_BYTES, static=True)
+    receipt = {'artifacts': {SHIM_NAME: artifact}, 'installed': installed,
+               'engine_observation': 'Wasmtime 17.0.2 / wasi-common 17.0.0',
+               'scope': 'recovered binary identity; no handler or workload qualification',
+               'before': raw.decode(), 'after': rendered.decode(),
+               'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text(
+                   encoding='ascii').strip()}
+    (prefix/'receipt.json').write_text(json.dumps(receipt, sort_keys=True), encoding='utf-8')
+    (prefix/'receipt.json').chmod(0o600)
+    temporary = config.with_name('.continuum-wasmtime-shim-config.tmp')
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(descriptor, 'wb') as stream:
+            stream.write(rendered)
+        require(config.read_bytes() == raw, 'containerd config changed before publication')
+        temporary.chmod(stat.S_IMODE(metadata.st_mode))
+        os.replace(temporary, config)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 if __name__ == '__main__':
-    require(len(sys.argv) == 2, 'expected only the owned private staging directory')
-    install(Path(sys.argv[1]))
+    require(len(sys.argv) in (2, 3), 'expected the owned staging directory and optional arm')
+    cli_arm = sys.argv[2] if len(sys.argv) == 3 else 'crun-wamr'
+    require(cli_arm in ('crun-wamr', 'shim-wasmtime'), 'unsupported runtime arm')
+    (install_shim if cli_arm == 'shim-wasmtime' else install)(Path(sys.argv[1]))
