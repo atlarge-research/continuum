@@ -310,7 +310,7 @@ class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-
             if 'ansible.builtin.replace' in task:
                 task['ansible.builtin.replace']['path'] = str(path)
         handler['ansible.builtin.blockinfile']['path'] = str(path)
-        play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+        play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False, 'become': False,
             'vars': {'ansible_python_interpreter': sys.executable,
                 'ansible_remote_tmp': str(self.root/'remote'), 'role_path': str(role),
                 'rm_kata_containers_owner': OWNER, 'rm_kata_containers_guest_uuid': GUEST,

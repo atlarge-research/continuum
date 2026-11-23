@@ -557,6 +557,58 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     run.cleanup()
                 reread.assert_not_called()
 
+    def test_baseline_retries_missing_worker_and_retains_both_native_replies(self):
+        from modules.benchmarks.wasm_memory import runtime
+        empty = b'{"items":[]}'
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            worker = runtime.shared._hostname(run.worker)
+            node = {'metadata': {'name': worker}, 'timestamp': '2026-11-23T12:00:00Z',
+                    'window': '15s', 'usage': {'cpu': '1m', 'memory': '200Ki'}}
+            present = json.dumps({'items': [node]}).encode()
+            run.nodes = {run.worker.vm_id: {'name': worker}}
+            with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep') as sleep, \
+                    patch.object(runtime.execution, 'capture', side_effect=[
+                        (0, empty, b''), (0, present, b''), (0, empty, b''),
+                        (0, b'Mem: 1000 200 500 0 300 700\n', b''), (0, b'', b'')]) as capture:
+                run.snapshot('baseline')
+            sleep.assert_called_once()
+            self.assertLessEqual(capture.call_args_list[0].args[2], 20)
+            self.assertEqual((run.directory/'benchmark/command-0001.stdout').read_bytes(), empty)
+            self.assertEqual((run.directory/'benchmark/command-0002.stdout').read_bytes(), present)
+            observed = json.loads((run.directory/'benchmark/baseline.json').read_bytes())
+            self.assertEqual(observed['node_metrics'], node)
+
+    def test_snapshot_fails_closed_on_missing_loaded_worker_or_invalid_node_metrics(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for phase, code, kind in (('loaded', 0, 'missing'), ('baseline', 0, 'duplicate'),
+                                  ('baseline', 0, 'malformed'), ('baseline', 1, 'command')):
+            with self.subTest(phase=phase, kind=kind), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                worker = {'metadata': {'name': runtime.shared._hostname(run.worker)}}
+                rows = {'duplicate': [worker, worker], 'malformed': {}}.get(kind, [])
+                reply = json.dumps({'items': rows}).encode()
+                with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep'), \
+                        patch.object(runtime.execution, 'capture', return_value=(
+                            code, reply, b'')) as capture, self.assertRaises(ValueError):
+                    run.snapshot(phase)
+                capture.assert_called_once()
+                self.assertNotIn(phase+'.json', run.artifacts)
+
+    def test_baseline_worker_metrics_wait_expires_within_the_run_deadline(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.deadline = 103
+            with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep') as sleep, \
+                    patch.object(runtime.time, 'monotonic', side_effect=[100, 100, 102.5, 103]), \
+                    patch.object(run, 'kube', return_value=b'{"items":[]}') as query, \
+                    self.assertRaisesRegex(ValueError, 'acquisition deadline exceeded'):
+                run.snapshot('baseline')
+            query.assert_called_once_with('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
+                                          timeout=3)
+            sleep.assert_called_once_with(0.5)
+
     def test_discrete_resource_snapshot_binds_current_nodes_and_exact_loaded_names(self):
         from modules.benchmarks.wasm_memory import runtime
         node = {'metadata': {'name': 'worker'}, 'timestamp': '2026-11-23T12:00:00Z',
