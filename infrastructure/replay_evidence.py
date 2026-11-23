@@ -46,7 +46,7 @@ def _ipv6(frame, timestamp):
     return row
 
 
-def _ipv4(frame, timestamp):
+def _ipv4(frame, timestamp, *, physical_context=False):
     require(len(frame) >= 20, 'truncated IPv4 header')
     header = (frame[0] & 15) * 4
     length, fragment = struct.unpack('!H', frame[2:4])[0], struct.unpack('!H', frame[6:8])[0]
@@ -58,6 +58,8 @@ def _ipv4(frame, timestamp):
            'packet_sha256': hashlib.sha256(frame[:length]).hexdigest()}
     if header != 20 or fragment & 0x3fff:
         return row  # Retain options/fragments as unqualified context; reject them inside proof.
+    if physical_context:
+        row['plain_ipv4'] = not bool(fragment & 0x8000)
     if row['protocol'] == 1:
         require(len(body) >= 8, 'truncated ICMP header')
         row.update(type=body[0], code=body[1])
@@ -71,10 +73,16 @@ def _ipv4(frame, timestamp):
         row.update(source_port=struct.unpack('!H', body[:2])[0],
                    destination_port=struct.unpack('!H', body[2:4])[0],
                    data_bytes=len(body) - (body[12] >> 4) * 4, supported_probe=True)
+    elif physical_context and row['protocol'] == 17:
+        if len(body) < 8 or struct.unpack('!H', body[4:6])[0] != len(body):
+            row['plain_ipv4'] = False
+        else:
+            row.update(source_port=struct.unpack('!H', body[:2])[0],
+                       destination_port=struct.unpack('!H', body[2:4])[0])
     return row
 
 
-def packets(raw):
+def packets(raw, *, physical_context=False):
     """Decode complete classic-PCAP Ethernet/RAW L3 packets; preserve unsupported context."""
     require(24 <= len(raw) < CAP, 'capture size/termination cap')
     formats = {b'\xd4\xc3\xb2\xa1': ('<', 1000000), b'\xa1\xb2\xc3\xd4': ('>', 1000000),
@@ -112,7 +120,8 @@ def packets(raw):
             version = frame[0] >> 4
         require(frame and frame[0] >> 4 == version and version in (4, 6),
                 'captured L3 version differs')
-        row = _ipv4(frame, timestamp) if version == 4 else _ipv6(frame, timestamp)
+        row = (_ipv4(frame, timestamp, physical_context=physical_context)
+               if version == 4 else _ipv6(frame, timestamp))
         row['linktype'] = linktype
         if ethernet is not None:
             row['ethernet'] = ethernet
@@ -358,11 +367,62 @@ def _foreign_group_context(row, own_mac, bound_ips):
             and not bound_ips.intersection((row['source'], row['destination'])))
 
 
-def prove(raw_files, observation, exchanges, management, before_guard, after_guard):
+def _selected_targets(targets, observation, exchanges):
+    """Bind the configured route set to both initiators and the exact owned counter peers."""
+    require(isinstance(targets, (tuple, list)) and targets
+            and all(isinstance(value, str) for value in targets), 'missing selected route targets')
+    endpoint = observation['endpoint']
+    require(len(set(targets)) == len(targets) and all(
+        str(ipaddress.IPv4Address(value)) == value
+        and value not in {endpoint, '10.0.0.1', '10.0.0.2', *observation['management']}
+        for value in targets), 'invalid selected route targets')
+    expected = sorted((source, destination) for peer in targets
+                      for source, destination in ((endpoint, peer), (peer, endpoint)))
+    require(sorted(tuple(row['request']) for row in exchanges) == expected,
+            'selected routes differ from bidirectional probe coverage')
+    keys = observation['proof_start']['counters']
+    require(len(keys) == 2 * len(targets) and {
+        destination if source == '10.0.0.2' else source
+        for source, destination, _incoming, _outgoing in keys} == set(targets),
+        'selected routes differ from owned FORWARD peers')
+    return set(targets)
+
+
+def _offpath_context(row, identity, observation, targets):
+    """Identify only ordinary addressed IPv4 traffic on the owned physical interface."""
+    if (row['ip_version'] != 4 or not row.get('plain_ipv4')
+        or row['protocol'] not in (1, 6, 17) or row.get('ethernet') is None):
+        return False
+    endpoint = observation['endpoint']
+    addresses = {row['source'], row['destination']}
+    if endpoint not in addresses or len(addresses) != 2 or addresses & (
+            targets | {'10.0.0.1', '10.0.0.2'}):
+        return False
+    outward = row['source'] == endpoint
+    peer = row['destination'] if outward else row['source']
+    ip = ipaddress.IPv4Address(peer)
+    network = ipaddress.IPv4Network(observation['endpoint_network'])
+    require(ipaddress.IPv4Address(endpoint) in network, 'endpoint network differs')
+    if (ip.is_multicast or ip.is_unspecified or ip.is_reserved or ip.is_loopback
+        or ip in (network.network_address, network.broadcast_address)):
+        return False
+    ethernet = row['ethernet']
+    if (not _unicast_mac(ethernet['source']) or not _unicast_mac(ethernet['destination'])
+        or (ethernet['source'] if outward else ethernet['destination']) != identity['mac']
+        or (ethernet['destination'] if outward else ethernet['source']) == identity['mac']):
+        return False
+    # Preserve the existing endpoint SSH-server predicate, including the measured tuple.
+    return not (row['protocol'] == 6 and peer in observation['management']
+                and row['source_port' if outward else 'destination_port'] == 22)
+
+
+def prove(raw_files, observation, exchanges, management, before_guard, after_guard, *,
+          targets=None):
     """Prove only the finite observed ICMP exchanges and actual management SSH flow."""
     # Keep the three independently captured native domains explicit at this boundary.
     # pylint: disable=too-many-positional-arguments
-    physical, tun = packets(raw_files['physical.pcap']), packets(raw_files['tun.pcap'])
+    physical = packets(raw_files['physical.pcap'], physical_context=targets is not None)
+    tun = packets(raw_files['tun.pcap'])
     identity = _physical_identity(observation)
     require(observation.get('queue_framing') == QUEUE_FRAMING, 'unqualified native queue framing')
     window = observation['proof_start']['end_ms'], observation['proof_end']['end_ms']
@@ -382,13 +442,22 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
                    if _foreign_group_context(row, identity['mac'], bound_ips)]
     physical = [row for row in physical
                 if not _foreign_group_context(row, identity['mac'], bound_ips)]
+    offpath = []
+    if targets is not None:
+        selected = _selected_targets(targets, observation, exchanges)
+        require(all(row['ip_version'] == 4 and row.get('plain_ipv4') for row in physical),
+                'ambiguous physical IPv4 traffic inside selected-route window')
+        offpath = [row for row in physical
+                   if _offpath_context(row, identity, observation, selected)]
+        physical = [row for row in physical
+                    if not _offpath_context(row, identity, observation, selected)]
     require(all(row['ip_version'] == 4 and row['supported_probe'] for row in physical + tun),
             'unsupported or extra L3 traffic inside finite proof window')
     expected = _icmp_paths(physical, tun, exchanges, observation['endpoint'])
     context['queue'] = _queue_paths(raw_files, expected, before_guard, after_guard, window)
     flow = _management_flow(physical, observation, management, before_guard, after_guard)
     _forward_counts(observation, expected)
-    return {'scope': 'finite_observed_exchanges_and_management_flow_only',
+    result = {'scope': 'finite_observed_exchanges_and_management_flow_only',
             'window': {'start_ms': start, 'end_ms': end}, 'outside_window': context,
             'physical_interface': observation['physical_interface'],
             'shared_link_context': {
@@ -415,3 +484,13 @@ def prove(raw_files, observation, exchanges, management, before_guard, after_gua
             } for direction, outside, inside, bypass in expected],
             'raw_sha256': {name: hashlib.sha256(raw).hexdigest()
                            for name, raw in raw_files.items()}}
+    if targets is not None:
+        result['physical_scope'] = {'policy': 'selected-routes-v1', 'targets': sorted(selected)}
+        result['offpath_physical_context'] = {
+            'scope': 'unqualified_offpath_physical_context',
+            'physical': [{key: value for key, value in row.items() if key != 'payload'}
+                         for row in offpath],
+            'limits': 'Observed L2/IP route scope only; no process attribution, authentication, '
+                      'absence-of-effects, clock or network-exclusivity proof.',
+        }
+    return result

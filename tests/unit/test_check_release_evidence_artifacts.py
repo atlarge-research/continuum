@@ -365,6 +365,26 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             {'vm_id': 1, 'cleanup': 'verified', 'specification': ordinary}], 'finite_validation': [entry]}
         reader = check_release_evidence_artifacts
         reader._check_canonical_replay(report, required=True)
+        # Historical output remains exact; only an explicitly selected current policy
+        # invokes the new scope, and that scope is reconstructed from the same spec.
+        historical = copy.deepcopy(entry['proof'])
+        current = copy.deepcopy(report)
+        current['finite_validation'][0]['proof'] = replay_evidence.prove(
+            raw, {**observation, 'endpoint_network': str(context.address.network)},
+            exchanges, management, before, after, targets=tuple(context.targets))
+        reader._check_canonical_replay(current, required=True)
+        for scope in (None, {'policy': 'other', 'targets': sorted(context.targets)},
+                      {'policy': 'selected-routes-v1', 'targets': ['172.20.1.11']}):
+            changed = copy.deepcopy(current)
+            changed['finite_validation'][0]['proof']['physical_scope'] = scope
+            with self.subTest(scope=scope), self.assertRaises(ValueError):
+                reader._check_canonical_replay(changed, required=True)
+        changed = copy.deepcopy(current)
+        del changed['finite_validation'][0]['proof']['physical_scope']
+        with self.assertRaises(ValueError):
+            reader._check_canonical_replay(changed, required=True)
+        self.assertEqual(replay_evidence.prove(raw, observation, exchanges, management,
+                                             before, after), historical)
         for change in ('missing', 'corrupt', 'proof', 'cleanup', 'attach'):
             changed = copy.deepcopy(report)
             row = changed['finite_validation'][0]

@@ -434,6 +434,7 @@ def _finite_validation(deployment, command, vm_id, specification, entry, *, repo
     entry['raw_files'] = references
     observation = json.loads(raw['observation.json'])
     observation.update(endpoint=guest.ip, management=specification['management_destinations'],
+                       endpoint_network=str(context.address.network),
                        proof_start=start, proof_end=after)
     def parsed(snapshot):
         native = replay_evidence.counters(snapshot['raw'], context.comment, context.targets,
@@ -443,7 +444,8 @@ def _finite_validation(deployment, command, vm_id, specification, entry, *, repo
                                                   parsed(observation['after']))
     observation['proof_start'], observation['proof_end'] = parsed(start), parsed(after)
     before, after = parsed(before), parsed(after)
-    entry['proof'] = replay_evidence.prove(raw, observation, exchanges, management, before, after)
+    entry['proof'] = replay_evidence.prove(raw, observation, exchanges, management, before, after,
+                                         targets=tuple(context.targets))
 
 
 def _stage(deployment, guest, prepared, specification, report, *, helper):

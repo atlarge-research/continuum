@@ -460,7 +460,7 @@ class QemuReplayTests(unittest.TestCase):
                 entry = {'cleanup': 'unverified', 'observer_ready': {'tun': 'tun7'}}
                 expected = (self.assertRaises((RuntimeError, ValueError, TimeoutError))
                             if failure else nullcontext())
-                with (patch.object(replay, '_Observer', return_value=observer),
+                with (expected, patch.object(replay, '_Observer', return_value=observer),
                       patch.object(replay, '_settle', return_value=start,
                                    side_effect=TimeoutError('settle budget')
                                    if failure == 'settle' else None),
@@ -475,11 +475,16 @@ class QemuReplayTests(unittest.TestCase):
                                    if failure == 'collect' else None) as collect,
                       patch.object(replay.replay_evidence, 'prove',
                                    side_effect=ValueError('proof failure') if failure == 'proof'
-                                   else replay.replay_evidence.prove), expected):
+                                   else replay.replay_evidence.prove) as prove):
                     replay._finite_validation(deployment, command, 1, values, entry,
                                               report={'commands': []},
                                               path=root/'replay_validation.json')
                 observer.close.assert_called_once()
+                if not failure:
+                    self.assertEqual(prove.call_args.kwargs['targets'],
+                                     tuple(replay.guest_replay.Replay(values).targets))
+                    self.assertEqual(entry['proof']['physical_scope'], {
+                        'policy': 'selected-routes-v1', 'targets': ['172.20.1.10']})
                 if failure in ('settle', 'budget', 'probe', 'quiet', 'management', 'observer'):
                     stop.assert_not_called()
                     collect.assert_not_called()

@@ -91,7 +91,8 @@ def fixture(extra_tun=(), namespace_identifiers=(15, 16)):
         files[direction + '.log'] = raw.encode()
     keys = {('10.0.0.2', peer, 'tun7', 'enp7s0'): (2, 219),
             (peer, '10.0.0.2', 'enp7s0', 'tun7'): (2, 219)}
-    observation = {'endpoint': endpoint, 'management': [management],
+    observation = {'endpoint': endpoint, 'endpoint_network': '172.20.1.0/24',
+                   'management': [management],
                    'physical_interface': {
                        side: {'ifname': 'enp7s0', 'ifindex': 2, 'mac': OWN_MAC}
                        for side in ('before', 'after')},
@@ -113,6 +114,72 @@ def fixture(extra_tun=(), namespace_identifiers=(15, 16)):
 
 
 class ReplayEvidenceTests(unittest.TestCase):
+    def test_selected_routes_keep_owned_offpath_udp_and_tcp_as_context(self):
+        for protocol, peer, port in ((17, '185.125.190.58', 123),
+                                     (17, '172.20.1.1', 53), (6, '172.20.1.1', 443)):
+            for incoming in (False, True):
+                args = fixture()
+                source, destination = (peer, args[1]['endpoint']) if incoming else (
+                    args[1]['endpoint'], peer)
+                body = (struct.pack('!HHHH', 60173, port, 56, 0) + b'\x23' + bytes(47)
+                        if protocol == 17 else
+                        struct.pack('!HHIIBBHHH', 60173, port, 0, 0, 0x50, 0, 0, 0, 0))
+                packet = struct.pack('!BBHHHBBH4s4s', 0x45, 0, 20+len(body), 0, 0,
+                    64, protocol, 0, ipaddress.IPv4Address(source).packed,
+                    ipaddress.IPv4Address(destination).packed) + body
+                args[0]['physical.pcap'] += pcap([(1000065, packet)], True,
+                    source_mac=PEER_MAC if incoming else OWN_MAC,
+                    destination_mac=OWN_MAC if incoming else PEER_MAC)[24:]
+                with self.assertRaises(ValueError):
+                    evidence.prove(*args)
+                proof = evidence.prove(*args, targets=('172.20.1.10',))
+                self.assertEqual(len(proof['offpath_physical_context']['physical']), 1)
+                self.assertEqual(proof['icmp_packets'], 4)
+                self.assertEqual(proof['management_physical_packets'], 1)
+                self.assertEqual(proof['physical_scope']['targets'], ['172.20.1.10'])
+
+    def test_selected_routes_bind_targets_and_never_exempt_ambiguous_traffic(self):
+        for targets in ((), ('172.20.1.11',), ('172.20.1.10', '172.20.1.11'),
+                        ('172.20.1.10', '172.20.1.10')):
+            with self.subTest(targets=targets), self.assertRaises(ValueError):
+                evidence.prove(*fixture(), targets=targets)
+        for peer in ('172.20.1.10', '10.0.0.1', '10.0.0.2', '255.255.255.255'):
+            args = fixture()
+            args[0]['physical.pcap'] += pcap([(1000065, dhcp_packet(
+                args[1]['endpoint'], peer))], True)[24:]
+            with self.subTest(peer=peer), self.assertRaises(ValueError):
+                evidence.prove(*args, targets=('172.20.1.10',))
+        for mutation in ('fragment', 'options', 'udp_length', 'udp_truncated', 'mac', 'tun',
+                         'queue', 'forward', 'management', 'counter_peer', 'raw'):
+            args = fixture()
+            packet = bytearray(dhcp_packet(args[1]['endpoint'], '185.125.190.58'))
+            if mutation == 'fragment':
+                packet[6:8] = struct.pack('!H', 0x2000)
+            elif mutation == 'options':
+                packet[0] = 0x46
+            elif mutation == 'udp_length':
+                packet[24:26] = struct.pack('!H', 7)
+            elif mutation == 'udp_truncated':
+                packet = packet[:24]
+                packet[2:4] = struct.pack('!H', len(packet))
+            args[0]['physical.pcap'] += pcap([(1000065, bytes(packet))], True,
+                source_mac=FOREIGN_MAC if mutation == 'mac' else OWN_MAC)[24:]
+            if mutation == 'tun':
+                args[0]['tun.pcap'] += pcap([(1000065, bytes(packet))])[24:]
+            elif mutation == 'queue':
+                args[0]['uplink.log'] += b'65 + 100\n66 - 100 1\n'
+            elif mutation == 'forward':
+                key = next(iter(args[1]['proof_end']['counters']))
+                args[1]['proof_end']['counters'][key] = (3, 300)
+            elif mutation == 'management':
+                args[3]['bytes'] = 513
+            elif mutation == 'counter_peer':
+                args[1]['proof_start']['counters'] = {}
+            elif mutation == 'raw':
+                args[0]['physical.pcap'] = pcap([(1000065, bytes(packet))])
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                evidence.prove(*args, targets=('172.20.1.10',))
+
     def test_observed_namespace_identifier_mapping_retains_each_leg_identity(self):
         args = fixture(namespace_identifiers=(15, 44830))
         proof = evidence.prove(*args)
@@ -361,7 +428,9 @@ class ReplayEvidenceTests(unittest.TestCase):
     def test_bounded_ipv6_identification_and_unqualified_startup_context(self):
         raw = ipv6_packet(True)
         args = fixture(extra_tun=[(1000001, raw)])
-        row, = evidence.packets(pcap([(1000001, raw)]))
+        rows = evidence.packets(pcap([(1000001, raw)]))
+        self.assertEqual(len(rows), 1)
+        row = rows[0]
         self.assertEqual((row['ip_version'], row['protocol'], row['icmpv6_type']), (6, 58, 143))
         self.assertEqual(row['extension_headers'], [0])
         self.assertEqual(row['bytes'], 76)

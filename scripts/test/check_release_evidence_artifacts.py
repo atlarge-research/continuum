@@ -2162,8 +2162,16 @@ def _check_canonical_replay(report, *, required):
             return {**snapshot, 'counters': counters}
         for name in ('before', 'after', 'proof_start', 'proof_end'):
             observation[name] = parsed(observation[name])
+        scope = entry['proof'].get('physical_scope')
+        policy = {}
+        if 'physical_scope' in entry['proof']:
+            if scope != {'policy': 'selected-routes-v1', 'targets': sorted(context.targets)}:
+                raise ValueError('replay physical scope differs from configured routes')
+            observation['endpoint_network'] = str(context.address.network)
+            policy['targets'] = tuple(context.targets)
         actual = replay_evidence.prove(raw, observation, entry['exchanges'], entry['management'],
-                                      parsed(entry['guard_before']), parsed(entry['guard_after']))
+                                      parsed(entry['guard_before']), parsed(entry['guard_after']),
+                                      **policy)
         if json.loads(json.dumps(actual)) != entry['proof']:
             raise ValueError('replay finite proof differs from exact finalized native inputs')
 
