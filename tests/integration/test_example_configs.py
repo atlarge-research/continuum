@@ -14,7 +14,7 @@ from input.configuration import yaml_io, yaml_parser
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit import test_empty_runtime
+from tests.unit import test_empty_runtime, test_ops_serverless_retained
 
 
 class ExampleConfigTests(unittest.TestCase):
@@ -81,6 +81,20 @@ class ExampleConfigTests(unittest.TestCase):
                         self.assertEqual({source.path for source in prepared.experiment.sources},
                                          {experiment_path, *profiles.values()})
                     continue
+                if experiment_path in (test_ops_serverless_retained.SEED,
+                                       test_ops_serverless_retained.BENCHMARK):
+                    # Required private locators are copied explicitly; never invent public images.
+                    with tempfile.TemporaryDirectory() as temporary:
+                        home, copies = test_ops_serverless_retained.operator_cases(Path(temporary))
+                        selected = copies[0 if experiment_path == test_ops_serverless_retained.SEED
+                                          else 1]
+                        with mock.patch.object(yaml_io.Path, 'home', return_value=home):
+                            prepared = prepare_lock(resolve_experiment(selected))
+                        self.assertFalse(prepared.experiment.provider.config['delete_on_exit'])
+                        if prepared.experiment.benchmark is not None:
+                            runtime = load_benchmark_runtime(prepared, repo_root=root)
+                            self.assertEqual(runtime.procedure_id, 'knative_image_classification')
+                    continue
                 parser = argparse.ArgumentParser(prog="example-config-test")
                 cfg = input_module.start(parser, str(experiment_path))
                 self.assertEqual(cfg["config_format"], "yaml")
@@ -138,5 +152,14 @@ class ExampleConfigTests(unittest.TestCase):
 
         for profile_path in profile_paths:
             with self.subTest(profile=str(profile_path.relative_to(root))):
+                if profile_path == test_ops_serverless_retained.PROFILE:
+                    with tempfile.TemporaryDirectory() as temporary:
+                        _copies, (seed, _bench) = test_ops_serverless_retained.resolved(
+                            Path(temporary))
+                        self.assertEqual({module.descriptor.name
+                                          for module in seed.experiment.software},
+                                         {'kubernetes', 'knative', 'endpoint_runtime'})
+                        self.assertIsNone(seed.experiment.benchmark)
+                    continue
                 payload = yaml_io.load_yaml(profile_path)
                 yaml_parser._validate_software_profile(payload, profile_path)

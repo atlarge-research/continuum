@@ -1,0 +1,37 @@
+---
+# Retained software seed; copy with the consumer and supply the same private environment.
+# Final node4-to-node3 release execution remains held; see docs/configuration_reference.md.
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: ops-serverless-retained-env
+  software: k8s-knative135
+run:
+  targets:
+    - infrastructure
+    - software
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 3
+          spec:
+            cores: 6
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 4
+          spec:
+            cores: 2
+            memory_gb: 2
+            cpu_quota: 0.5
+  network:
+    emulation: false
+    wireless_preset: 4g
+    overrides: {}

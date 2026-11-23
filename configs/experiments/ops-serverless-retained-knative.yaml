@@ -1,0 +1,60 @@
+---
+# Operator-copy template: replace both private OCI locators; supply the named private environment.
+# Final node4-to-node3 release execution remains held; see docs/configuration_reference.md.
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: ops-serverless-retained-env
+  software: k8s-knative135
+run:
+  targets:
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 3
+          spec:
+            cores: 6
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 4
+          spec:
+            cores: 2
+            memory_gb: 2
+            cpu_quota: 0.5
+  network:
+    emulation: false
+    wireless_preset: 4g
+    overrides: {}
+benchmark:
+  id: ops-serverless-retained-knative
+  type: knative_image_classification
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    count: 150
+    frequency_hz: 5
+    timeout_seconds: 900
+    threads: 1
+    min_scale: 1
+    max_scale: 1
+    application_worker_cpu: 1
+    application_worker_memory: 1
+    application_endpoint_cpu: 1
+    application_endpoint_memory: 1
+    image_pins:
+      function:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/function-305dec5.oci.tar@sha256:81338afaf8c749a006f07cf525db45e2613af0a897e3c3cc429c721d522ceb9c
+        config_digest: sha256:2484ccabc3da6443b51dd5197080d6e2886835d839827ac9f803e323f8d99c83
+      publisher:
+        source_ref: oci-archive:/REPLACE_WITH_PRIVATE_INPUT/publisher-612b790.oci.tar@sha256:ce7c90e00367203c653f8ef05f9345b67f0bfe017852d86a38024d3f7f8a40cc
+        config_digest: sha256:63096830f26700821999af80e37a54217d4c0c12521e3fecd8a47d19ab3d7249
