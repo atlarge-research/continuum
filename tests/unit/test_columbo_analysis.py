@@ -144,6 +144,70 @@ def rewrite_correlated(root, manifest, proof, records):
 
 
 class ColumboAnalysisTests(unittest.TestCase):
+    def test_causal_current_chain_keeps_83800ns_raw_delta_without_false_absolute_precision(self):
+        from tests.unit.test_empty_clock import causal_fixture
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, proof = causal_fixture(root)
+            row = next(row for row in manifest['files'] if row['component'] == 'controller-manager')
+            raw = (root/row['path']).read_bytes().replace(b'3000000000', b'2000083800')
+            (root/row['path']).write_bytes(raw)
+            row.update(bytes=len(raw), sha256=digest(raw))
+            for association in proof['associations']:
+                if association['file'] == row['path']:
+                    association['raw_sha256'] = digest(raw.splitlines()[association['line']-1])
+            save_proof(root, manifest, proof)
+            result = analysis.analyze(manifest, root)
+            self.assertTrue(result['analysis_complete'], result['holds'])
+            first, second = result['timings'][:2]
+            self.assertEqual(second['same_clock_raw_delta_ns'], 83800)
+            self.assertGreater(first['absolute_upper_ns'], second['absolute_lower_ns'])
+            self.assertGreater(second['elapsed_upper_ns']-second['elapsed_lower_ns'], 83800)
+            self.assertFalse(result['qualified'])
+
+    def test_causal_cross_node_11649us_gap_requires_nonoverlapping_transport_bounds(self):
+        from tests.unit.test_empty_clock import causal_fixture
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            manifest, proof = causal_fixture(root)
+            row = next(row for row in manifest['files'] if row['component'] == 'kubelet')
+            raw = (root/row['path']).read_bytes().replace(b'5000000000', b'4011649000')
+            (root/row['path']).write_bytes(raw)
+            row.update(bytes=len(raw), sha256=digest(raw))
+            for association in proof['associations']:
+                if association['file'] == row['path']:
+                    association['raw_sha256'] = digest(raw.splitlines()[association['line']-1])
+            save_proof(root, manifest, proof)
+            result = analysis.analyze(manifest, root)
+            self.assertFalse(result['analysis_complete'])
+            self.assertIn('overlapping causal order 0500', ' '.join(result['holds']))
+            clock = json.loads((root/'worker.json').read_bytes())
+            walls = ([index*1000000000 for index in range(5)]
+                     +[4000000000+index*1000000 for index in range(1, 21)]
+                     +[index*1000000000 for index in range(5, 10)])
+            clock['samples'] = [{'request': json.dumps({'action': 'sample', 'id': index})+'\n',
+                'response': json.dumps({'type': 'sample', 'id': index, 'wall_ns': wall,
+                                       'boot_id': 'worker-boot'})+'\n',
+                'before_ns': wall+100, 'after_ns': wall+100000}
+                for index, wall in enumerate(walls)]
+            clock['final'].update(id=len(walls), samples=len(walls))
+            clock['final_raw'] = json.dumps(clock['final'])+'\n'
+            clock['stop_request'] = json.dumps({'action': 'stop', 'id': len(walls)})+'\n'
+            raw = analysis.encode(clock)
+            (root/'worker.json').write_bytes(raw)
+            proof['clock_files']['worker'].update(bytes=len(raw), sha256=digest(raw))
+            controller = json.loads((root/'clock.json').read_bytes())
+            for sample in controller['samples']:
+                sample['after_ns'] = sample['before_ns']+100000
+            raw = analysis.encode(controller)
+            (root/'clock.json').write_bytes(raw)
+            proof['clock_files']['clock'].update(bytes=len(raw), sha256=digest(raw))
+            save_proof(root, manifest, proof)
+            result = analysis.analyze(manifest, root)
+            self.assertTrue(result['analysis_complete'], result['holds'])
+            self.assertLess(result['timings'][2]['absolute_upper_ns'],
+                            result['timings'][3]['absolute_lower_ns'])
+
     def canonical_hunk_sections(self, raw):
         """Check this artifact's three-line context and real-change hunk contract."""
         sections = {}

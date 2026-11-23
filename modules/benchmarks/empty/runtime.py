@@ -1,8 +1,8 @@
 """Normal-CLI collection for the finite kubecontrol R03 call_1 trace.
 
-Raw functional collection is usable before clock qualification. This collector
-supplies no clock offsets, so a native run remains missing_required_data until
-the separately reviewed clock-evidence contract is implemented.
+Raw functional collection preserves its current UID/source joins. Versioned native
+clock handshakes supply conservative causal bounds. Missing coverage or overlapping
+cross-domain intervals keep timing held.
 """
 
 # Concrete siblings share the existing transport/image and UID primitives only.
@@ -26,6 +26,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution
 from modules.benchmarks.empty.descriptor import OPTIONS, _resolve_options
 from modules.benchmarks.empty import trace
+from modules.benchmarks.empty import clock
 from modules.benchmarks.image_classification import runtime as shared
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
@@ -235,7 +236,7 @@ def _component_pod_uids(pod, node, component):
 
 @dataclass
 # pylint: disable-next=too-many-public-methods
-class _Run:
+class _Run:  # pylint: disable=too-many-instance-attributes
     directory: Path
     deployment: Deployment
     forwards: RegistryForwards
@@ -258,6 +259,10 @@ class _Run:
     observed_images: list = field(default_factory=list)
     placements: list = field(default_factory=list)
     command_index: int = 0
+    clock_window: clock.Window | None = None
+    clock_start: dict | None = None
+    clock_holds: list = field(default_factory=list)
+    clock_start_attempts: int = 0
 
     @property
     def root(self):
@@ -326,10 +331,11 @@ class _Run:
                           f'VM {guest.vm_id}: unexpected stderr from {args[:3]}')
         return output
 
-    def native(self, guest, request, receipt):
+    def native(self, guest, request, receipt, *, timeout=30):
         """Execute only the fixed domain-specific stdlib observation helper."""
         return json.loads(self.command(guest, ('sudo', '-n', 'python3', '-c', trace.NATIVE),
-                                       payload=canonical_json(request), receipt=receipt))
+                                       payload=canonical_json(request), receipt=receipt,
+                                       timeout=timeout))
 
     def kube(self, *args, payload=None, receipt=None):
         """Issue a finite API command through the admitted controller."""
@@ -352,9 +358,11 @@ class _Run:
         else:
             self.processes[component] = identity
 
-    def read_log(self, component, guest, path, suffix):
+    def read_log(self, component, guest, path, suffix, *, timeout=None):
         """Read a bounded regular unrotated CRI file through its owned native path."""
-        row = self.native(guest, {'action': 'log', 'path': path}, component+'.log.'+suffix+'.json')
+        options = {} if timeout is None else {'timeout': timeout}
+        row = self.native(guest, {'action': 'log', 'path': path},
+                          component+'.log.'+suffix+'.json', **options)
         trace.require(row['boot_id'] == self.node(guest)['status']['nodeInfo']['bootID'],
                       'log boot changed')
         raw = base64.b64decode(row['data'], validate=True)
@@ -534,6 +542,64 @@ class _Run:
         return json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
 
     def execute(self):
+        """Watch the finite event window without interrupting a launched workload on timing loss."""
+        self.clock_window = clock.Window(self.deployment,
+            ((guest, self.node(guest)) for guest in (self.controller, self.worker)),
+            self.directory.name, self.save)
+        primary = None
+        try:
+            self.clock_window.start()
+            self._execute_workload()
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            try:
+                self.clock_window.finish()
+            except Exception as error:
+                self.clock_holds.append('clock finalization: '+type(error).__name__+': '+str(error))
+                if primary is not None:
+                    primary.add_note(self.clock_holds[-1])
+            except BaseException as error:
+                if primary is None:
+                    raise
+                primary.add_note('clock finalization: '+type(error).__name__)
+
+    def clock_application_start(self, deadline):
+        """Confirm the actual owned CRI Start before requesting the final samples."""
+        if self.clock_window.closed:
+            return
+        self.clock_start_attempts += 1
+        try:
+            remaining = deadline-time.monotonic()
+            trace.require(remaining > 0, 'current CRI Start capture deadline exhausted')
+            before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            suffix = 'clock-start-'+str(self.clock_start_attempts)
+            _read, raw = self.read_log('application', self.worker, self.app['path'], suffix,
+                                      timeout=min(30, remaining))
+            after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            starts = [line for line in raw.decode().splitlines()
+                      if 'Start the application' in line]
+            if starts:
+                trace.require(len(starts) == 1 and analysis.parse_event(starts[0])['event']
+                              == 'application', 'Current CRI Start is ambiguous')
+                name = 'application.'+suffix+'.cri'
+                self.save(name, raw)
+                self.clock_start = {'log': trace.pin(name, raw),
+                    'read': trace.pin('application.log.'+suffix+'.json',
+                        (self.root/('application.log.'+suffix+'.json')).read_bytes()),
+                    'owner_before_ns': before, 'owner_after_ns': after}
+                self.clock_window.finish()
+            elif self.clock_start_attempts >= 8:
+                raise ValueError('finite current CRI Start capture exhausted')
+        except Exception as error:
+            self.clock_holds.append('clock Start: '+type(error).__name__+': '+str(error))
+            try:
+                self.clock_window.finish()
+            except Exception as secondary:
+                self.clock_holds.append('clock stop: '+type(secondary).__name__+': '+str(secondary))
+
+    def _execute_workload(self):
         """Apply once, bind the initial running container, and await finite completion."""
         trace.require(self.get_job() is None and not self.pods(), 'Workload already exists')
         self.save('job.request.json', canonical_json(self.expected_job))
@@ -570,6 +636,7 @@ class _Run:
                     if self.app is None:
                         self.bind_application(cid)
                     trace.require(cid == self.app['cid'], 'Current container replaced')
+                    self.clock_application_start(deadline)
                     if 'terminated' in state:
                         trace.require(state['terminated']['exitCode'] == 0, 'Empty workload failed')
                         completed = self.get_job()
@@ -603,7 +670,7 @@ class _Run:
 
     def collect(self):
         """Attempt all independent native collections before cleanup, preserving failures."""
-        errors = []
+        errors = list(self.clock_holds)
         actions = [('nodes', lambda: self.ready_nodes('after'))]
         actions.extend((role+' raw', lambda role=role: self.collect_component_log(role))
                        for role in ('controller-manager', 'scheduler')
@@ -694,7 +761,9 @@ class _Run:
             current_cri=self.app['current_cri'] if self.app else {},
             origin={'timestamp_ns': self.origin['wall_ns'],
                     'clock_id': 'node-'+str(self.controller.vm_id)} if self.origin else {},
-            streams=self.streams, processes=self.processes)
+            streams=self.streams, processes=self.processes,
+            clock_files=self.clock_window.files if self.clock_window is not None else None,
+            clock_start=self.clock_start)
         for name in _FILES:
             if (self.root/name).is_file():
                 self.artifacts[name] = 'benchmark/'+name
@@ -802,10 +871,16 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 metrics = {'trace.'+row['event']+'.offset_seconds': row['offset_seconds']
                            for row in result['timings']
                            if row['offset_seconds'] is not None}
+                for row in result['timings']:
+                    if 'elapsed_lower_ns' in row:
+                        metrics['trace.'+row['event']+'.elapsed_lower_seconds'] = (
+                            row['elapsed_lower_ns']/1000000000)
+                        metrics['trace.'+row['event']+'.elapsed_upper_seconds'] = (
+                            row['elapsed_upper_ns']/1000000000)
                 if cause is None:
                     trace.require(not secondary and result['analysis_complete'],
                                   'R03 trace held: '+'; '.join([*secondary, *result['holds']]))
-                    # The native collector never invents the clock proof needed to reach here.
+                    # Timing acceptance is replayed from the pinned proof operands.
                     status = 'succeeded'
             except Exception as error:
                 if cause is None:

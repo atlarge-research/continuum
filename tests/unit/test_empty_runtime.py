@@ -832,6 +832,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     patch.object(runtime, 'verify_node_artifact', return_value=SimpleNamespace(
                         source={'patch_sha256': trace.PATCH_SHA256})), \
                     patch.object(runtime, '_Run', return_value=run), \
+                    patch.object(runtime.clock, 'Window'), \
                     patch.object(run, 'prepare'), patch.object(run, 'collect', return_value=[]), \
                     patch.object(run, 'annotate', return_value={'events': [], 'timings': []}), \
                     patch.object(run, 'get_job', side_effect=[None]) as get_job, \
@@ -1495,6 +1496,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 bound.append(cid)
                 run.app = {'cid': cid}
             with patch.object(run, 'command', side_effect=transport), \
+                    patch.object(runtime.clock, 'Window'), \
                     patch.object(run, 'bind_application', side_effect=bind), \
                     patch.object(runtime.time, 'sleep'):
                 run.execute()

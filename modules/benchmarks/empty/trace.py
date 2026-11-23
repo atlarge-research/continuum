@@ -1,7 +1,7 @@
 """Bounded R03 native receipts and adapter to the existing Columbo analyzer.
 
-This module never supplies a clock offset. Raw functional correlation and timing
-qualification are separate: absent clock evidence leaves every timing held.
+Raw functional correlation and timing qualification remain separate. Versioned
+causal clock files are explicit pinned inputs. Absent clock evidence keeps timing held.
 """
 
 import csv
@@ -146,11 +146,13 @@ def annotate(directory, manifest, proof):
     return result
 
 
-def assemble(directory, *, run_id, source, current, current_cri, origin, streams, processes):
+def assemble(directory, *, run_id, source, current, current_cri, origin, streams, processes,
+             clock_files=None, clock_start=None):
     """Select through actual parser result IDs, never a chronological/name-only join.
 
     `streams` identify already persisted native or exactly derived raw files. The
-    collector supplies no clock calibration; all live offsets remain null/held.
+    Historical callers retain their explicit offset proof path. Native callers
+    provide separately pinned causal observations without a guessed calibration.
     """
     require(source['patch_sha256'] == PATCH_SHA256, 'unrecognized instrumentation source')
     require(set(streams) <= set(COMPONENTS), 'unknown component stream')
@@ -161,6 +163,9 @@ def assemble(directory, *, run_id, source, current, current_cri, origin, streams
              'instrumentation_patch_sha256': PATCH_SHA256, 'current': dict(current),
              'current_cri': current_cri, 'origin': origin, 'clocks': {},
              'processes': {}, 'source_artifacts': {}, 'associations': []}
+    if clock_files is not None:
+        proof.update(clock_protocol='r03-causal-envelope-v1', clock_files=clock_files,
+                     clock_start=clock_start)
     for component, row in streams.items():
         name = row['path']
         raw = (directory/name).read_bytes()

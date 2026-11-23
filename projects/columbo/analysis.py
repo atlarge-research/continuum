@@ -1,5 +1,6 @@
 """Bounded offline R03 observations, with explicit input associations and clock holds."""
 import argparse
+import base64
 import calendar
 from datetime import datetime
 import hashlib
@@ -15,6 +16,7 @@ import time
 FILE_CAP, TOTAL_CAP, LINE_CAP = 16, 33554432, 65536
 EVENT_CAP, OUTPUT_CAP, PROOF_CAP = 100000, 4194304, 1048576
 MAX_NS = 9223372036854775807
+CAUSAL_OBSERVER_SHA256 = 'dd4cca2827617bfeae40a6c9a4d3bd5a328219cea9326113d0e9d4ec16006bc4'
 FIELDS = (
     ("0028", "controller_read_workload (s)", "controller-manager"),
     ("0277", "controller_unpacked_workload (s)", "controller-manager"),
@@ -188,6 +190,178 @@ def mapped_time(value, clock_id, node, boot, proof):
             "clock observation window missing")
     uncertainty = integer(clock["uncertainty_ns"])
     return integer(value + integer(clock["offset_ns"], signed=True)), uncertainty
+
+
+def validate_causal_clock(record, run_id, clock_id):
+    """Replay explicit clock handshakes without interpolation or a guessed clock rate."""
+    # JSON scalar types are exact so booleans cannot impersonate integer operands.
+    # pylint: disable=unidiomatic-typecheck
+    require(type(record) is dict and record['protocol'] == 'r03-causal-envelope-v1'
+            and record['run_id'] == run_id and record['clock_id'] == clock_id,
+            'causal clock protocol/run differs')
+    for key in ('node_uid', 'boot_id'):
+        require(type(record[key]) is str and record[key], 'causal clock identity missing')
+    require(digest(record['observer_source_sha256']) == CAUSAL_OBSERVER_SHA256,
+            'causal observer source differs')
+    reference = record['reference']
+    require(type(reference) is dict and reference['clock'] == 'CLOCK_MONOTONIC_RAW'
+            and type(reference['boot_id']) is str and reference['boot_id']
+            and record['owner_boot_id_after'] == reference['boot_id'],
+            'causal reference clock/boot differs')
+    require(type(record['returncode']) is int and record['returncode'] == 0
+            and record['stderr'] == '' and record['errors'] == []
+            and record['partial_stdout_b64'] == ''
+            and record['remote_exit'] == 'normal_foreground_stop',
+            'causal observer did not complete cleanly')
+    ready, final, rows = record['ready'], record['final'], record['samples']
+    require(type(ready) is dict and type(final) is dict and all(
+        type(record[key]) is str and len(record[key]) <= 1024
+        for key in ('ready_raw', 'final_raw', 'stop_request')), 'causal terminal framing type')
+    require(decode(record['ready_raw'].encode()) == ready
+            and decode(record['final_raw'].encode()) == final,
+            'causal observer framing differs')
+    require(ready['type'] == 'ready' and ready['armed'] is True
+            and ready['boot_id'] == record['boot_id'], 'causal step watch was not armed')
+    require(type(rows) is list and 2 <= len(rows) <= 20000,
+            'causal sample count outside finite window')
+    require(final['type'] == 'stopped' and final['step_free'] is True
+            and final['boot_id'] == record['boot_id']
+            and type(final['id']) is int and final['id'] == len(rows)
+            and type(final['samples']) is int and final['samples'] == len(rows)
+            and decode(record['stop_request'].encode()) == {'action': 'stop', 'id': len(rows)},
+            'causal terminal step/window proof missing')
+    previous_wall, previous_after, samples = -1, -1, []
+    for index, row in enumerate(rows):
+        require(type(row) is dict and type(row['request']) is str
+                and type(row['response']) is str
+                and len(row['request']) <= 128 and len(row['response']) <= 1024,
+                'causal sample line cap')
+        require(row['request'].endswith('\n') and row['response'].endswith('\n')
+                and decode(row['request'].encode()) == {'action': 'sample', 'id': index},
+                'causal sample request ID differs')
+        reply = decode(row['response'].encode())
+        require(set(reply) == {'type', 'id', 'wall_ns', 'boot_id'}
+                and reply['type'] == 'sample' and type(reply['id']) is int
+                and reply['id'] == index and reply['boot_id'] == record['boot_id'],
+                'causal sample response ID/boot differs')
+        before, after, wall = (integer(row['before_ns']), integer(row['after_ns']),
+                               integer(reply['wall_ns']))
+        require(previous_after <= before <= after and wall > previous_wall,
+                'causal clock or owner sample order differs')
+        samples.append({'wall_ns': wall, 'before_ns': before, 'after_ns': after})
+        previous_wall, previous_after = wall, after
+    require(integer(ready['wall_ns']) <= samples[0]['wall_ns']
+            and integer(final['wall_ns']) >= samples[-1]['wall_ns'],
+            'causal armed/terminal window differs')
+    return {**record, 'samples': samples}
+
+
+def causal_event(value, clock):
+    """Enclose an event with outer request/response bounds of adjacent guest samples."""
+    value = integer(value)
+    for row in clock['samples']:
+        if row['wall_ns'] == value:
+            return {'raw_ns': value, 'lower_ns': row['before_ns'], 'upper_ns': row['after_ns']}
+    for before, after in zip(clock['samples'], clock['samples'][1:]):
+        if before['wall_ns'] <= value <= after['wall_ns']:
+            return {'raw_ns': value, 'lower_ns': before['before_ns'],
+                    'upper_ns': after['after_ns']}
+    raise ValueError('event outside causal clock window')
+
+
+def causal_order(before, after, *, same_clock):
+    """Use correlated raw order in one watched domain and strict envelopes across domains."""
+    return (before['raw_ns'] < after['raw_ns'] if same_clock
+            else before['upper_ns'] < after['lower_ns'])
+
+
+def causal_timings(result, selected, proof, manifest, root, used):
+    """Consume separately pinned raw samples under the existing aggregate input budget."""
+    # Keep the complete finite proof projection together for independent replay.
+    # pylint: disable=too-many-locals,too-many-positional-arguments,unidiomatic-typecheck
+    require(proof['clock_protocol'] == 'r03-causal-envelope-v1', 'unknown clock protocol')
+    clocks, pins = {}, proof['clock_files']
+    require(type(pins) is dict and len(pins) == 2, 'two current guest clock proofs required')
+    names = {row['path'] for row in manifest['files']} | {manifest['proof']['path']}
+    reference = None
+    for clock_id, pin in pins.items():
+        require(pin['path'] not in names, 'duplicate causal clock input')
+        names.add(pin['path'])
+        size = integer(pin['bytes'])
+        require(size <= 4*1024*1024 and size+1 <= TOTAL_CAP-used, 'causal clock byte cap')
+        used += size+1
+        result['input_bytes_reserved'] = used
+        raw = read_input(root, pin, size, 4*1024*1024)
+        clock = validate_causal_clock(decode(raw), manifest['run_id'], clock_id)
+        require(reference in (None, clock['reference']), 'causal owner reference differs')
+        reference = clock['reference']
+        clocks[clock_id] = clock
+        result['sources'].append(pin)
+        result['declared_inputs'].append(pin)
+    expected = {row['clock_id'] for row in manifest['files']} | {proof['origin']['clock_id']}
+    require(set(clocks) == expected, 'causal clock source domains differ')
+    start_files = {}
+    for role in ('log', 'read'):
+        pin = proof['clock_start'][role]
+        require(pin['path'] not in names, 'duplicate causal Start input')
+        names.add(pin['path'])
+        size = integer(pin['bytes'])
+        require(size <= 4*1024*1024 and size+1 <= TOTAL_CAP-used, 'causal Start byte cap')
+        used += size+1
+        result['input_bytes_reserved'] = used
+        start_files[role] = read_input(root, pin, size, 4*1024*1024)
+        result['sources'].append(pin)
+        result['declared_inputs'].append(pin)
+    require(len(names) <= FILE_CAP, 'causal input count cap')
+    read_before = integer(proof['clock_start']['owner_before_ns'])
+    read_after = integer(proof['clock_start']['owner_after_ns'])
+    require(read_before <= read_after and all(
+        clock['samples'][-1]['before_ns'] >= read_after for clock in clocks.values()),
+        'causal observers ended before confirmed CRI Start')
+    read = decode(start_files['read'])
+    app = selected['application']
+    current, cri = proof['current'], proof['current_cri']
+    expected_path = ('/var/log/pods/'+current['namespace']+'_'+current['pod']+'_'
+                     +current['pod_uid']+'/'+cri['container_name']+'/0.log')
+    require(read['boot_id'] == app['boot_id'] and read['path'] == expected_path
+            and integer(read['bytes']) == len(start_files['log'])
+            and digest(read['sha256']) == sha(start_files['log'])
+            and base64.b64decode(read['data'], validate=True) == start_files['log']
+            and integer(read['device']) > 0 and integer(read['inode']) > 0
+            and start_files['log'].endswith(b'\n')
+            and start_files['log'].splitlines().count(app['raw'].encode()) == 1,
+            'causal Start is not the exact current CRI observation')
+    origin = proof['origin']
+    start = causal_event(origin['timestamp_ns'], clocks[origin['clock_id']])
+    previous, previous_clock = start, origin['clock_id']
+    for timing, (code, _field, component) in zip(result['timings'], FIELDS):
+        event = selected[code]
+        require(event['component'] == component, 'wrong component '+code)
+        association(event, proof)
+        clock_id = event['clock_id']
+        clock = clocks[clock_id]
+        require((event['node_uid'], event['boot_id']) == (clock['node_uid'], clock['boot_id']),
+                'causal event Node/boot differs')
+        current = causal_event(event['timestamp_ns'], clock)
+        same = clock_id == previous_clock
+        require(causal_order(previous, current, same_clock=same),
+                'backwards/overlapping causal order '+code)
+        lower = max(0, current['lower_ns']-start['upper_ns'])
+        upper = current['upper_ns']-start['lower_ns']
+        require(0 <= lower <= upper, 'negative causal elapsed interval')
+        nominal = (lower+upper)//2
+        timing.update(offset_ns=nominal, offset_seconds=nominal/1000000000,
+            nominal_basis='causal interval midpoint', elapsed_lower_ns=lower,
+            elapsed_upper_ns=upper, absolute_lower_ns=current['lower_ns'],
+            absolute_upper_ns=current['upper_ns'], raw_timestamp_ns=current['raw_ns'],
+            clock_id=clock_id, same_clock_raw_delta_ns=(current['raw_ns']-previous['raw_ns']
+                                                       if same else None),
+            event_ref={'file': event['file'], 'line': event['line'],
+                       'raw_sha256': sha(event['raw'].encode())})
+        previous, previous_clock = current, clock_id
+    result['clock_protocol'] = proof['clock_protocol']
+    result['clock_reference'] = reference
+    return used
 
 
 def association(event, proof):
@@ -436,31 +610,36 @@ def analyze(manifest, directory):
         else:
             require(not any("structured" in e for e in events),
                     "structured instrumentation needs explicit protocol")
-        origin = proof["origin"]
-        clock = proof["clocks"][origin["clock_id"]]
-        start, start_error = mapped_time(integer(origin["timestamp_ns"]), origin["clock_id"],
-                                         clock["node_uid"], clock["boot_id"], proof)
-        previous_upper = 0
-        for timing, (code, _field, component) in zip(result["timings"], FIELDS):
-            try:
-                matches = ([selected[code]] if selected is not None else
-                           [e for e in events if e.get("event") == code])
-                require(len(matches) == 1, "missing/duplicate required event " + code)
-                event = matches[0]
-                require(event["component"] == component, "wrong component " + code)
-                association(event, proof)
-                value, error = mapped_time(event["timestamp_ns"], event["clock_id"],
-                                           event["node_uid"], event["boot_id"], proof)
-                offset, uncertainty = value - start, error + start_error
-                require(offset >= 0 and offset - uncertainty >= previous_upper,
-                        "negative/backwards/uncertain clock order " + code)
-                previous_upper = offset + uncertainty
-                timing.update(offset_ns=offset, offset_seconds=offset / 1000000000,
-                              uncertainty_ns=uncertainty, event_ref={"file": event["file"],
-                              "line": event["line"], "raw_sha256": sha(event["raw"].encode())})
-            except (ValueError, KeyError, TypeError) as error:
-                timing["hold"] = str(error)
-                holds.append(str(error))
+        if "clock_protocol" in proof:
+            require(protocol == "r03-correlated-v1" and selected is not None,
+                    "causal clocks require the current correlated protocol")
+            used = causal_timings(result, selected, proof, manifest, root, used)
+        else:
+            origin = proof["origin"]
+            clock = proof["clocks"][origin["clock_id"]]
+            start, start_error = mapped_time(integer(origin["timestamp_ns"]), origin["clock_id"],
+                                             clock["node_uid"], clock["boot_id"], proof)
+            previous_upper = 0
+            for timing, (code, _field, component) in zip(result["timings"], FIELDS):
+                try:
+                    matches = ([selected[code]] if selected is not None else
+                               [e for e in events if e.get("event") == code])
+                    require(len(matches) == 1, "missing/duplicate required event " + code)
+                    event = matches[0]
+                    require(event["component"] == component, "wrong component " + code)
+                    association(event, proof)
+                    value, error = mapped_time(event["timestamp_ns"], event["clock_id"],
+                                               event["node_uid"], event["boot_id"], proof)
+                    offset, uncertainty = value - start, error + start_error
+                    require(offset >= 0 and offset - uncertainty >= previous_upper,
+                            "negative/backwards/uncertain clock order " + code)
+                    previous_upper = offset + uncertainty
+                    timing.update(offset_ns=offset, offset_seconds=offset / 1000000000,
+                                  uncertainty_ns=uncertainty, event_ref={"file": event["file"],
+                                  "line": event["line"], "raw_sha256": sha(event["raw"].encode())})
+                except (ValueError, KeyError, TypeError) as error:
+                    timing["hold"] = str(error)
+                    holds.append(str(error))
         result["analysis_complete"] = not holds
         result["input_bytes_reserved"] = used
         result["run_id"] = manifest["run_id"]
