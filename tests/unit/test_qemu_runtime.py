@@ -10,6 +10,7 @@ from pathlib import Path
 import pwd
 import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 from uuid import UUID
@@ -32,6 +33,7 @@ from modules.infrastructure.qemu.descriptor import DESCRIPTOR
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
+from modules.software.kubernetes.runtime import base_recipe as kubernetes_base_recipe
 from modules.software.observability.descriptor import DESCRIPTOR as OBSERVABILITY
 
 
@@ -1417,6 +1419,68 @@ class QemuRuntimeTests(unittest.TestCase):
             (owner, name, owner.base_ips[0], launch.config["qemu_base_recipes"][name]),
         ])
 
+    def test_reviewed_base_cache_identity_ignores_only_the_controller_checkout(self):
+        source = Path(__file__).resolve().parents[2]
+        qemu = runtime.qemu
+        name = 'base0_operator'
+        owner = runtime.Machine('local', True)
+        for version in ('none', 'v1.27.0', 'v1.35.0'):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                orchestrator = 'none' if version == 'none' else 'kubernetes'
+                config = {'base': str(source), 'username': 'operator',
+                          'infrastructure': {'guest_release': '22.04', 'base_path': '/allocation'},
+                          'domains': {'software': {'modules': [
+                              {'id': orchestrator, 'type': orchestrator, 'config': {}}]}}}
+                if version == 'none':
+                    recipe = runtime._common_recipe('22.04')
+                else:
+                    selection = SimpleNamespace(config={'kube_version': version, 'image_pins': {
+                        'pause': {'source_ref': 'registry.k8s.io/pause@sha256:'+'1'*64}}})
+                    recipe = kubernetes_base_recipe(selection, '127.0.0.1:5000')
+
+                def expected(root, selected=recipe):
+                    current = {**config, 'base': str(root)}
+                    current['qemu_base_recipes'] = {name: runtime._bind_recipe(
+                        current, name, selected)}
+                    metadata = qemu._expected_base_image_metadata(
+                        current, (owner,), name, timezone='Etc/UTC')
+                    return current, metadata
+
+                original, ready = expected(source)
+                inputs = ready['base_recipe_inputs']
+                variables = inputs['canonical_variables']
+                self.assertEqual(variables['continuum_repo_root'], '.')
+                self.assertEqual(original['qemu_base_recipes'][name].variables['continuum_repo_root'],
+                                 str(source))
+                target = Path(directory)
+                for row in ready['base_install_fingerprints']:
+                    path = target / row['path']
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source / row['path'], path)
+                relocated, equivalent = expected(target)
+                self.assertEqual(equivalent, ready)
+
+                old = {**ready, 'base_recipe_inputs': {**inputs, 'canonical_variables': {
+                    **variables, 'continuum_repo_root': str(source)}}}
+                response = {'status': 'ok', 'metadata_b64': base64.b64encode(
+                    json.dumps(old).encode()).decode()}
+                with patch.object(qemu, '_host_cache_operation', return_value=response):
+                    self.assertIsNone(qemu._base_image_cache_invalid_reason(
+                        original, (owner,), name, owner, expected=ready))
+                    self.assertEqual(qemu._base_image_cache_invalid_reason(
+                        relocated, (owner,), name, owner, expected=equivalent),
+                        'metadata base_recipe_inputs mismatch')
+
+                dynamic = qemu.BaseRecipe(recipe.playbooks, {
+                    **recipe.variables, 'marker': '{{ continuum_repo_root }}'})
+                _, dynamic_metadata = expected(target, dynamic)
+                self.assertEqual(dynamic_metadata['base_recipe_inputs']['canonical_variables'][
+                    'continuum_repo_root'], str(target))
+                with (target / _COMMON).open('a', encoding='utf-8') as stream:
+                    stream.write('\n# changed recipe source\n')
+                _, changed = expected(target)
+                self.assertEqual(changed['base_recipe_inputs']['canonical_variables'][
+                    'continuum_repo_root'], str(target))
     def test_endpoint_base_does_not_inherit_cloud_recipe(self):
         """Distinct slots retain the reviewed recipe for their own assigned guests."""
         experiment = _with_kubernetes(_experiment(Path("/allocation")))

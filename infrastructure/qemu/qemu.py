@@ -41,6 +41,13 @@ _CACHE_PROTOCOL = host_cache_helper.PROTOCOL
 _SYNTHETIC_NONZERO_MARKER = "Command exited with non-zero return code"
 _BASE_SHUTDOWN_ATTEMPTS = 12
 _BASE_SHUTDOWN_INTERVAL_SECONDS = 5
+# Relative file fingerprints for the reviewed common and stock Kubernetes recipes.
+# In these source sets, continuum_repo_root only locates controller-side files.
+_RELOCATABLE_BASE_SOURCES = frozenset({
+    "0e8f20cbfba1d98e5c3cbe20b77bfd51254901555fc59fe16da79086962b7022",  # common only
+    "864a27756c4098d0d04c105b2a111470d765a99afb2633a8a2d456e85fd42019",  # Kubernetes 1.27
+    "f0dd2310753a40221bf9c68ad2f950170802f6b66f0dd2da0c25cb55cb1ed782",  # Kubernetes 1.35
+})
 
 
 def _load_host_cache_helper_source():
@@ -1053,6 +1060,18 @@ def _canonical_base_recipe(config, raw_base_name):
     return recipe
 
 
+def _base_cache_variables(config, variables, fingerprints):
+    """Project only the reviewed controller repository locator out of cache identity."""
+    if (variables.get("continuum_repo_root") != config["base"]
+        or any(isinstance(value, str) and any(token in value for token in ("{{", "{%", "{#"))
+               for value in variables.values())):
+        return variables
+    source_digest = hashlib.sha256(canonical_json(fingerprints)).hexdigest()
+    if source_digest not in _RELOCATABLE_BASE_SOURCES:
+        return variables
+    return {**variables, "continuum_repo_root": "."}
+
+
 def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None):
     """Return the expected ready-marker payload for one base image."""
     recipe = _canonical_base_recipe(config, raw_base_name)
@@ -1071,8 +1090,6 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     image = guest_image(config["infrastructure"].get("guest_release", "20.04"))
     if image.release != "20.04":
         recipe_inputs["guest_image"] = image.identity()
-    if variables is not None:
-        recipe_inputs["canonical_variables"] = variables
     if config.get("ssh_pinned_host_keys"):
         recipe_inputs["pinned_guest_seed_policy"] = 1
     source_files = []
@@ -1097,14 +1114,16 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
         image_registry.qemu_base_preload_identities(config, machines, raw_base_name)
         if recipe is None else []
     )
+    fingerprints = _base_install_fingerprints(
+        config, fingerprint_playbooks, additional_files=source_files, roles=roles)
+    if variables is not None:
+        recipe_inputs["canonical_variables"] = _base_cache_variables(config, variables, fingerprints)
     return {
         "schema_version": 1,
         "status": "ready",
         "guest_user": orchestration_schema.guest_login_name(raw_base_name),
         "base_install_playbooks": playbooks,
-        "base_install_fingerprints": _base_install_fingerprints(
-            config, fingerprint_playbooks, additional_files=source_files, roles=roles
-        ),
+        "base_install_fingerprints": fingerprints,
         "base_recipe_inputs": recipe_inputs,
     }
 
@@ -1151,6 +1170,16 @@ def _base_image_cache_invalid_reason(config, machines, raw_base_name, machine=No
         or schema_version != expected["schema_version"]
     ):
         return "metadata schema_version mismatch"
+    inputs = expected.get("base_recipe_inputs", {})
+    variables = inputs.get("canonical_variables", {})
+    if variables.get("continuum_repo_root") == ".":
+        # Old ready markers are valid at their original locator with all old fields intact.
+        recipe = _canonical_base_recipe(config, raw_base_name)
+        if recipe is not None and recipe.variables.get("continuum_repo_root") == config["base"]:
+            original = {**variables, "continuum_repo_root": config["base"]}
+            old_inputs = {**inputs, "canonical_variables": original}
+            if payload == {**expected, "base_recipe_inputs": old_inputs}:
+                return None
     for key, value in expected.items():
         if key == "schema_version":
             continue
