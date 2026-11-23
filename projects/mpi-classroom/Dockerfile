@@ -21,4 +21,3 @@ RUN mpicc -O2 -o /home/mpiuser/mpi_array /usr/local/share/doc/mpi-classroom/mpi_
     chmod 0755 /usr/local/bin/mpi-classroom-launch
 
 USER mpiuser
-WORKDIR /home/mpiuser
