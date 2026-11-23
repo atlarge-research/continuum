@@ -37,6 +37,8 @@ The user-visible execution flow consists of **infrastructure deployment**, **sof
 ## Who Uses Continuum
 The Continuum framework has been used for scientific research, leading to (i) publications, (ii) Bachelor and Master of Science projects and theses, (iii) has been the topic of multiple demos, and (iv) has been awarded artifact reproducibility badges. More information on the Continuum project and its contributors can be found [here](https://atlarge-research.com/continuum/).
 
+The [project index](projects/README.md) links the paper, thesis and teaching cases to their inputs and analysis.
+
 ### Citation
 When using Continuum for research, please cite the work as follows:
 ```
