@@ -2189,7 +2189,12 @@ def _check_canonical_trace(directory, receipt):
             raise ValueError('R03 analysis document exceeds its existing byte cap')
         return analysis.decode(raw)
     annotated = bounded(directory / artifacts['annotated.json']['path'], analysis.OUTPUT_CAP)
+    collection = bounded(directory / artifacts['collection.json']['path'], analysis.PROOF_CAP)
+    if (not isinstance(collection, dict) or set(collection) != {'errors', 'complete'}
+            or collection['complete'] is not True or collection['errors'] != []):
+        raise ValueError('R03 native collection is incomplete or held')
     actual = analysis.analyze(bounded(manifest_path, analysis.PROOF_CAP), manifest_path.parent)
+    actual['native_collection_holds'] = collection['errors']
     if (not actual.get('analysis_complete') or actual.get('holds') or actual != annotated
         or len(actual.get('timings', [])) != 6):
         raise ValueError('R03 trace analysis remains incomplete or held')

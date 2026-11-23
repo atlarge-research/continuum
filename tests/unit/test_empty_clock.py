@@ -160,9 +160,12 @@ class EmptyClockTests(unittest.TestCase):
             with self.subTest(causal=causal), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 manifest, proof = causal_fixture(root) if causal else fixture(root)
-                trace.annotate(root, manifest, proof)
+                annotated = trace.annotate(root, manifest, proof)
+                annotated['native_collection_holds'] = []
+                (root/'annotated.json').write_bytes(analysis.encode(annotated))
+                (root/'collection.json').write_bytes(analysis.encode({'complete': True, 'errors': []}))
                 receipt = {'artifacts': {name: {'path': name} for name in (
-                    'manifest.json', 'annotated.json', 'timings.csv')}}
+                    'manifest.json', 'annotated.json', 'timings.csv', 'collection.json')}}
                 _check_canonical_trace(root, receipt)
                 if causal:
                     raw = json.loads((root/'worker.json').read_bytes())

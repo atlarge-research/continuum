@@ -296,7 +296,11 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             (root / 'manifest.json').write_bytes(analysis.encode(manifest))
             annotated = analysis.analyze(manifest, root)
             self.assertTrue(annotated['analysis_complete'], annotated['holds'])
+            annotated['native_collection_holds'] = []
             (root / 'annotated.json').write_bytes(analysis.encode(annotated))
+            collection = root / 'collection.json'
+            complete = analysis.encode({'complete': True, 'errors': []})
+            collection.write_bytes(complete)
             output = io.StringIO(newline='')
             writer = csv.writer(output)
             writer.writerow([item['column'] for item in annotated['timings']])
@@ -304,8 +308,22 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             writer.writerow(values)
             (root / 'timings.csv').write_text(output.getvalue())
             receipt = {'artifacts': {name: {'path': name} for name in
-                                    ('manifest.json', 'annotated.json', 'timings.csv')}}
+                                    ('manifest.json', 'annotated.json', 'timings.csv',
+                                     'collection.json')}}
             check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+            for partial in ({'complete': False, 'errors': []},
+                            {'complete': 1, 'errors': []},
+                            {'complete': True, 'errors': ['missing scheduler stream']}):
+                collection.write_bytes(analysis.encode(partial))
+                with self.subTest(collection=partial), self.assertRaisesRegex(
+                        ValueError, 'native collection is incomplete or held'):
+                    check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+            collection.write_bytes(complete)
+            forged = {**annotated, 'native_collection_holds': ['unexpected hold']}
+            (root / 'annotated.json').write_bytes(analysis.encode(forged))
+            with self.assertRaisesRegex(ValueError, 'trace analysis remains incomplete or held'):
+                check_release_evidence_artifacts._check_canonical_trace(root, receipt)
+            (root / 'annotated.json').write_bytes(analysis.encode(annotated))
             for missing in ('', 'nan', 'inf'):
                 output = io.StringIO(newline='')
                 writer = csv.writer(output)
