@@ -10,6 +10,7 @@ OUTPUT_CAP = 16 * 1024**2
 MAX_NS = 9223372036854775807
 SOURCE_COMMIT = "2e1d6ed1022b660beb5b859fb8d21e327d8e97c7"
 PROVENANCE_SHA256 = "40eff6940bb80a16f7f7ebb49ba7700a433a2ce3ca3ad39bb9564d2ea0c255d7"
+PLOT_RECOVERY_PROVENANCE_SHA256 = "e158d846357bd72ec5ceebbf4ca9b615f0dc78a299b29a715468d53e5ffd465e"
 ARMS = ("crun-wamr", "crun-wasmtime", "crun-wasmer", "crun-wasmedge",
         "shim-wasmtime", "shim-wasmer", "shim-wasmedge", "crun-python", "runc-python")
 SHAPE = {"provider": "qemu", "cloud_nodes": 2, "controller_nodes": 1, "worker_nodes": 1,
@@ -56,8 +57,12 @@ def load_catalog(value):
         expected = [{"id": f"r12-{arm}-pods{pods:03d}", "arm": arm, "pods": pods}
                     for arm in ARMS for pods in (10, 100, 400)]
         require(encode(value["cases"]) == encode(expected), "exact 27-case matrix required")
-        require(sha(encode(value["provenance"])) == PROVENANCE_SHA256,
-                "recovered provenance differs")
+        require(
+            sha(encode(value["provenance"])) in {
+                PROVENANCE_SHA256, PLOT_RECOVERY_PROVENANCE_SHA256,
+            },
+            "recovered provenance differs",
+        )
         require(encode(value["qualification"]) == encode({"qualified": False, "runtime_ready": False,
                                                          "scientific_qualified": False}),
                 "catalog qualification")

@@ -138,7 +138,7 @@
   ],
   "figures": "Preserve Figures3\u201310 mappings from inventory. Figures3\u20134 embedded-engine memory,5 shim comparison,6\u20137 Python comparison,8\u20139 submission-to-last-start at10/400,10 both memory sources at all densities. No plotting or aggregation in this packet.",
   "open_gates": [
-    "Published plot repository exactcommit/data/helper/plot source and aggregation/repetition/figure semantics must be recovered and independently reviewed before statistics or figures. Current old plan records unsuccessful raw helper acquisition. No replacement assumptions.",
+    "The published plotting code and aggregate data are recovered. Per-run CSVs, repetition counts and current measurement coverage remain open. Review the prospective run-level aggregation before statistics or figures. Historical zero placeholders cannot substitute for required current observations.",
     "WASM-RT input composition/provider CRI handoff, actual native/shim library selection, WAMRwamr_support-versus-wamr2 discrepancy, WasmEdge shim native version, workload original build/license closure remain independent open gates.",
     "Root-owned cpu_pin support and actual placement proof, current managed guest/interpreter/package qualification and exact stock/control-plane/WASI pull execution precede normal runs. No falsecpu_pin workaround.",
     "First normal slice precedes expanded live study. Nine ten-Pod pilots prove selected engines and hold behavior, followed by400worker memory/podslots/CNI/cache isolation qualification. Require full27cases and fresh Figures3\u201310 beforemerge or bring blocked cases to release decision."
@@ -233,7 +233,8 @@
     ],
     "paper": "Memory Efficient WebAssembly Containers, Intel4EC 2025",
     "paper_url": "https://atlarge-research.com/pdfs/mjansen-wasm-2025.pdf",
-    "plot_commit_and_helpers": "OPEN",
+    "plot_acquisition_receipt_sha256": "849b947d5fffe1b8553a3c702fd4b0989fc9ec2d383debf14f0adbbbf7b4619b",
+    "plot_commit_and_helpers": "e2dc2ef1f0678703e1c1eb92076f15cf36a03f5d",
     "plot_repository": "https://github.com/atlarge-research/2025-wasm-plots",
     "python_app_sha256": "878171f2fb6410773df05e7ea82372cb8ff800bd6290d0fc504052dd816ec2e5",
     "qualification": "Recovered artifact identity and separately attributed derivative static builds. Actual engine/library selection, guest ABI/runtime execution, current observations and scientific qualification remain open.",
