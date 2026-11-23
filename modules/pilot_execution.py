@@ -518,8 +518,9 @@ def _validate_stock_topology(experiment):
         vm.vm_id for vm in resources if vm.tier == "cloud" and vm.tags.get("role") == "worker"
     }
     endpoints = {vm.vm_id for vm in resources if vm.tier == "endpoint"}
-    if len(resources) != 4 or tuple(map(len, (controllers, workers, endpoints))) != (1, 1, 2):
-        raise ValueError("pilot requires one controller, one worker and two endpoints")
+    if (len(controllers) != 1 or len(workers) != 1 or len(endpoints) not in (1, 2)
+        or len(resources) != 2 + len(endpoints)):
+        raise ValueError("pilot requires one controller, one worker and one or two endpoints")
     assignments = {
         module.descriptor.name: set(module.assigned_vm_ids) for module in experiment.software
     }

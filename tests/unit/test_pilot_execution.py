@@ -79,6 +79,13 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertEqual(self.normal_reservations[1], self.normal_reservations[2])
         self.assertEqual(len(self.normal_reservations), 3)
 
+    def test_ordinary_three_legs_support_the_single_endpoint_smoke_topology(self):
+        result = self.benchmark_continuation(producer='retained', produce_entries=True,
+                                             normal_inputs=True, endpoint_count=1)
+        self.assertTrue(result.is_file())
+        self.assertEqual(len(self.normal_reservations[1]), 3)
+        self.assertEqual(self.normal_reservations[1], self.normal_reservations[2])
+
     def test_runner_handoff_binds_source_and_nonce_before_any_phase_dispatch(self):
         """Reject mismatched source or reused nonce before coordinator dispatch."""
         source = self.fresh_case(software=False, delete=True)
@@ -111,7 +118,8 @@ class PilotExecutionTests(unittest.TestCase):
 
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
                                cli=False, produce_entries=False, network=False,
-                               expected_state_sha256=None, normal_inputs=False):
+                               expected_state_sha256=None, normal_inputs=False,
+                               endpoint_count=None):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
         import base64
         import pwd
@@ -130,6 +138,10 @@ class PilotExecutionTests(unittest.TestCase):
                     self.experiment.infrastructure.network, emulation=True)))
         settings = json.loads(prepare_lock(self.experiment).serialized)["payload"]["settings"]
         document, environment, software = _intent(settings)
+        if endpoint_count is not None:
+            endpoint, = (cluster for cluster in document['infrastructure']['clusters']
+                         if cluster['tier'] == 'endpoint')
+            endpoint['resources']['vms']['count'] = endpoint_count
         inputs = self.root / "inputs"
         inputs.mkdir()
         software.update(kind="ContinuumSoftware", schema_version=1)
@@ -1625,9 +1637,11 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertNotIn("final identity", self.events)
 
     def test_retained_wrong_topology_fails_before_transport_or_evidence(self):
+        resources = self.experiment.infrastructure.resources
+        endpoint = next(vm for vm in resources if vm.tier == 'endpoint')
         self.experiment = replace(self.experiment, infrastructure=replace(
             self.experiment.infrastructure,
-            resources=self.experiment.infrastructure.resources[:-1],
+            resources=(*resources, replace(endpoint, vm_id=max(vm.vm_id for vm in resources) + 1)),
         ))
         with self.assertRaisesRegex(ValueError, "one controller"):
             self.invoke_retained()
