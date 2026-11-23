@@ -81,13 +81,14 @@ def _planned_groups(experiment, plan, *, procedure_id="image_classification"):
                if vm.tier == ("edge" if edges else "cloud")
                and vm.tags.get("role") == "worker"}
     endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
-    if edges and (len(edges) != 1 or len(endpoints) != 1):
-        raise ValueError('First classification slice for KubeEdge requires one edge and endpoint')
+    if edges and (len(edges), len(endpoints)) not in {(1, 1), (2, 2)}:
+        raise ValueError('First classification slice for KubeEdge requires one or two '
+                         'edge/endpoint pairs')
     if edges and (experiment.provider.config.get('guest_release') != '22.04'
                   or plan.targets != ('infrastructure', 'software', 'benchmark')
                   or experiment.run.required_prior_phase is not None):
-        raise ValueError('First classification slice for KubeEdge requires one fresh Jammy edge '
-                         'and one endpoint')
+        raise ValueError('First classification slice for KubeEdge requires a fresh '
+                         'Jammy deployment')
     if len(workers) == 1 and not 1 <= len(endpoints) <= 8:
         raise ValueError("First classification slice requires one controller, one worker "
                          "and one through eight endpoints")
@@ -213,7 +214,7 @@ def _endpoint_intent(experiment):
 
 def _distributed_intent(experiment):
     return experiment is not None and sum(
-        vm.tier == 'cloud' and vm.tags.get('role') == 'worker'
+        vm.tier in {'cloud', 'edge'} and vm.tags.get('role') == 'worker'
         for vm in experiment.infrastructure.resources) > 1
 
 
