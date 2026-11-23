@@ -28,6 +28,18 @@ The ordinary managed runtime derives subscriber/publisher groups `2→4` and `3�
 python3 continuum.py /path/to/private/r01-f04-qemu-edge.yaml --output-dir /path/to/private/results
 ```
 
+## Figure 4 Mist development case
+
+Copy [the canonical Mist case](r01-f04-qemu-mist.yaml) to private inputs and replace its `use` references. Select four fresh Jammy endpoint VMs: two 2-vCPU/8-GiB processing workers at full quota and two 2-vCPU/4-GiB publishers at half quota, totaling 8 vCPUs/24 GiB before host overhead. Use `cpu_pin: false`, `delete_on_exit: true`, `netperf: true`, an exclusive runtime root and separately admitted addresses. The private software profile contains only `endpoint_runtime`, assigned to all endpoint VMs; do not select Kubernetes or the legacy Mist software module. Supply the accepted A3 subscriber and publisher pins below in the private experiment.
+
+The resolved workers are VM 1 and VM 2, explicitly paired with publishers VM 3 and VM 4. Each direction selects 7.5 ±2.5 ms at the archived 4g rate of 7.21 Mbit/s. This follows the agreed Figure 4 two-sender interpretation rather than the archived four senders, retaining the larger worker sizing represented by the historical edge slots as endpoint processing VMs. At 3 Hz for the recovered 300-second default, nominal demand is 900 images per pair and 1,800 overall. Each subscriber has a Docker limit of 1.5 CPUs/7.5 GiB, preserving the historical `--cpus=1.5 --memory=7.5g`; publishers use 2 CPUs/4 GiB, separately from their VM half quota. This Docker memory encoding differs from the Edge Job's 7,500-MiB request.
+
+`application_worker_processes: 2` preserves the historical subscriber multiprocessing/TFLite process count passed through `CPU_THREADS=edge_cores`. It changes no CPU limit. This optional positive integer is supported only by direct paired classification, cannot exceed any selected worker VM's core count, and feeds both launch and readiness. Omission retains the existing CPU-derived count. Native inspect verifies the configured environment; FAST analysis binds an explicitly selected total `worker_processes: 4` to the authenticated paired lock. Effective process/resource/link evidence, producer provenance, achieved counts/rates and teardown remain necessary; this input supplies no native or scientific qualification.
+
+```sh
+python3 continuum.py /path/to/private/r01-f04-qemu-mist.yaml --output-dir /path/to/private/results
+```
+
 ## Figure 4 endpoint-local development case
 
 Copy [the canonical endpoint-local case](r01-f04-qemu-endpoint.yaml) to a private input directory. Its private QEMU environment selects one fresh 2-vCPU/4-GiB Jammy guest at quota 0.5, `cpu_pin: false`, `delete_on_exit: true` and `netperf: false`. Network emulation is disabled. The private software profile contains only the endpoint runtime module; the broader endpoint software profile's extra `none` module does not belong to this one-module local contract.
@@ -61,7 +73,7 @@ Use the accepted A3 publisher/subscriber exports and the separately accepted com
 | A3 subscriber | `144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62` | `683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359` |
 | Combined A | `2c35ee400d07d2962341d1c4d7f31fa99fd4543b04742e49b69064deb4de3378` | `b93916b6bca601a38ffebb289aea651bd28a6aae470055d0bd3b9632cf526654` |
 
-The exact OCI archive SHA-256 values are publisher `fd6e5c1eeb91ab5ad2e83572eb41e4d87708460ca2392f718ccc73e69cf0b983`, subscriber `2b05dc9648fe5f73bad59fa8f3ffb39964fa51ee6dfba89f3435cc7a20a0efcc` and combined `ddb0fda4bbf8f3edeec93d7e1991b7bfaef4d6bd45e6d53badc89205e9acc2ba`. The combined archive is preserved under `combined-image-6ebfda8`; it is not one of the two A3 MQTT builds. These identities retain the accepted cached input cohort without claiming another cold build, historical input equivalence or publication rights. Both new Figure 4 examples still require their own normal native deployment and independent evidence review.
+The exact OCI archive SHA-256 values are publisher `fd6e5c1eeb91ab5ad2e83572eb41e4d87708460ca2392f718ccc73e69cf0b983`, subscriber `2b05dc9648fe5f73bad59fa8f3ffb39964fa51ee6dfba89f3435cc7a20a0efcc` and combined `ddb0fda4bbf8f3edeec93d7e1991b7bfaef4d6bd45e6d53badc89205e9acc2ba`. The combined archive is preserved under `combined-image-6ebfda8`; it is not one of the two A3 MQTT builds. These identities retain the accepted cached input cohort without claiming another cold build, historical input equivalence or publication rights. All four Figure 4 examples still require their own normal native deployment and independent evidence review.
 
 ## Run the offline reader
 

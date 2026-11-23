@@ -107,7 +107,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 paired._Container('subscriber', guests[worker],
                     f'classification-{directory.name}-subscriber-{worker}',
                     {'MQTT_LOCAL_IP': guests[worker].ip, 'MQTT_LOGS': 'True',
-                     'CPU_THREADS': max(1, int(options['application_worker_cpu'])),
+                     'CPU_THREADS': paired.worker_processes(options),
                      'ENDPOINT_CONNECTED': 1}),
                 paired._Container('publisher', guests[publisher],
                     f'classification-{directory.name}-{publisher}',

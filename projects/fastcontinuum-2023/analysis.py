@@ -20,7 +20,9 @@ from input.configuration.resolved_lock import load_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
-from modules.benchmarks.image_classification import local_measurements, local_runtime, resources
+from modules.benchmarks.image_classification import (
+    local_measurements, local_runtime, paired_runtime, resources,
+)
 from modules.benchmarks.knative_image_classification import contract as http_contract
 from modules.benchmarks.knative_image_classification import measurements as http_measurements
 from modules.benchmarks.result_bundle import load_result_bundle
@@ -756,6 +758,25 @@ def _run(root, selection, protocol, metrics, case):
         or result["resolved_inputs"].get("frequency") != frequency
         or result["resolved_inputs"].get("duration") != duration):
         raise ValueError("Source case topology/frequency/duration differs")
+    authenticated = None
+    if 'experiment.lock' in result['artifacts']:
+        lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
+        if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
+            raise ValueError('Case lock SHA-256 differs')
+        authenticated = load_lock(lock)
+        experiment, plan = authenticated
+        options = experiment.benchmark.config
+        field = 'application_worker_processes'
+        if field in options or field in result['resolved_inputs']:
+            _, pairs, _, _ = paired_runtime.planned_pairs(experiment, plan)
+            if (field not in options or type(result['resolved_inputs'].get(field)) is not int
+                or result['resolved_inputs'][field] != options[field]
+                or type(protocol.get('worker_processes')) is not int
+                or protocol['worker_processes'] != len(pairs) *
+                    paired_runtime.worker_processes(options)):
+                raise ValueError('Explicit paired worker process total differs from closed lock')
+    elif 'application_worker_processes' in result['resolved_inputs']:
+        raise ValueError('Explicit paired worker processes require an authenticated closed lock')
     count = frequency * duration
     worker_counts = {'subscriber': count * len(publishers)}
     if len(workers) > 1:
@@ -768,14 +789,15 @@ def _run(root, selection, protocol, metrics, case):
         exact_groups = [{'worker_vm_id': vm_id,
                          'publisher_vm_ids': publisher_ids[index * per_worker:(index + 1) * per_worker]}
                         for index, vm_id in enumerate(worker_ids)]
-        lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
-        if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
-            raise ValueError('Grouped case lock SHA-256 differs')
-        experiment, plan = load_lock(lock)
+        if authenticated is None:
+            lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
+            if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
+                raise ValueError('Grouped case lock SHA-256 differs')
+            authenticated = load_lock(lock)
+        experiment, plan = authenticated
         paired = any(vm.tier == 'endpoint' and vm.vm_id in experiment.benchmark.assigned_vm_ids
                      for vm in experiment.infrastructure.resources)
         if paired:
-            from modules.benchmarks.image_classification import paired_runtime
             if groups.get('backend') != 'paired_endpoint_docker':
                 raise ValueError('Paired native backend differs from the closed lock')
             _, pairs, declarations, _ = paired_runtime.planned_pairs(experiment, plan)

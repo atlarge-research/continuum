@@ -22,7 +22,8 @@ _IMAGE_ALIASES = {
 
 
 def _resolve_options(options, path, key):
-    resolved = {name: value for name, value in options.items() if name != "image_pins"}
+    resolved = {name: value for name, value in options.items()
+                if name not in ("image_pins", "application_worker_processes")}
     benchmark_stage_contract.validate_stage_config_contract(
         "image_classification", resolved, path, key.removesuffix(".config")
     )
@@ -30,6 +31,12 @@ def _resolve_options(options, path, key):
         allocations(resolved)
     except ValueError as exc:
         raise ValueError(f"{path}: {key}: {exc}") from exc
+    if 'application_worker_processes' in options:
+        processes = options['application_worker_processes']
+        if type(processes) is not int or processes < 1:  # pylint: disable=unidiomatic-typecheck
+            raise ValueError(f'{path}: {key}.application_worker_processes: '
+                             'requires a positive builtin integer')
+        resolved['application_worker_processes'] = processes
     if "image_pins" in options:
         supplied = options["image_pins"]
         roles = {"combined"} if isinstance(supplied, Mapping) and set(supplied) == {
@@ -51,6 +58,8 @@ def _plan_images(selection, owner, resources, actions):
     if pins is None:
         return ()
     if set(pins) == {"combined"}:
+        if 'application_worker_processes' in selection.config:
+            raise ValueError(f'{owner}: explicit worker processes require direct paired hosts')
         if (len(resources) != 1 or resources[0].tier != "endpoint"
             or selection.assigned_vm_ids != (resources[0].vm_id,)):
             raise ValueError(f"{owner}: combined image requires exactly one assigned endpoint")
@@ -66,6 +75,8 @@ def _plan_images(selection, owner, resources, actions):
         vm.vm_id for vm in selected if vm.tags.get("role") == "worker"
     )
     paired = bool(selected) and all(vm.tier == "endpoint" for vm in selected)
+    if 'application_worker_processes' in selection.config and not paired:
+        raise ValueError(f'{owner}: explicit worker processes require direct paired hosts')
     if paired:
         workers = tuple(vm.vm_id for vm in selected)
     endpoints = tuple(

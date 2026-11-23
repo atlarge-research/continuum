@@ -34,6 +34,15 @@ if TYPE_CHECKING:
 # pylint: disable=protected-access,too-many-boolean-expressions
 
 
+def worker_processes(options):
+    """Keep the historical paired process count separate from its Docker CPU limit."""
+    count = options.get('application_worker_processes',
+                        max(1, int(options['application_worker_cpu'])))
+    if type(count) is not int or count < 1:  # pylint: disable=unidiomatic-typecheck
+        raise ValueError('Paired worker processes require a positive builtin integer')
+    return count
+
+
 def pair_assignments(workers, publishers, pairs):
     """Resolve disjoint explicit edges without guessing sorted publisher assignments."""
     workers, publishers = set(workers), set(publishers)
@@ -109,6 +118,10 @@ def planned_pairs(experiment, plan):
             raise ValueError(f"Paired {role} declaration differs from its resolved inputs")
     options = {key: value for key, value in benchmark.config.items() if key != "image_pins"}
     resources.paired_allocations(options)
+    if 'application_worker_processes' in options:
+        count = worker_processes(options)
+        if any(count > vm.spec.cores for vm in guests if vm.vm_id in workers):
+            raise ValueError('Paired worker processes exceed a selected worker VM core count')
     if options["applications_per_worker"] != 1:
         raise ValueError("Paired classification requires one subscriber")
     return owner, groups, declarations, options
@@ -403,7 +416,7 @@ class _Run:
             if state["Status"] != "running" or state["OOMKilled"] or state["Error"]:
                 raise RuntimeError("Paired subscriber failed before readiness")
             raw = self.docker(subscriber, "container", "logs", "--timestamps", subscriber.cid)
-            threads = max(1, int(self.options["application_worker_cpu"]))
+            threads = worker_processes(self.options)
             if (b"Subscribed to topic" in raw
                 and len(set(re.findall(rb"\[(ForkPoolWorker-[0-9]+)\] Preparations finished",
                                        raw))) >= threads):
@@ -561,7 +574,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         containers = (
             _Container("subscriber", guests[worker], f"classification-{directory.name}-subscriber",
                        {"MQTT_LOCAL_IP": guests[worker].ip, "MQTT_LOGS": "True",
-                        "CPU_THREADS": max(1, int(options["application_worker_cpu"])),
+                        "CPU_THREADS": worker_processes(options),
                         "ENDPOINT_CONNECTED": 1}),
             _Container("publisher", guests[publisher],
                        f"classification-{directory.name}-{publisher}",

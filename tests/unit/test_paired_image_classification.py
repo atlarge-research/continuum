@@ -15,17 +15,21 @@ from unittest import mock
 import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
-from input.configuration.resolved_lock import prepare_lock
+from input.configuration.resolved_lock import _intent, prepare_lock
 from modules.benchmarks.image_classification import runtime, resources
 from modules.benchmarks.image_classification import paired_runtime as paired
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.benchmarks.result_bundle import load_result_bundle
+from modules.benchmarks.text_translation import descriptor as translation
+from modules.runtime_dispatch import load_benchmark_runtime
 from resource_manager.owned_plan import build_plan
 from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.test_distributed_classification import prepared_case
+from tests.unit.test_fastcontinuum_analysis import load_project
 from tests.unit.test_scoped_image_classification import _worker_logs, _publisher_logs
 
 
-def prepared_pair(*, local=False, pairs=1):
+def prepared_pair(*, local=False, pairs=1, config=None):
     """Resolve the public three-document shape without host-specific inputs."""
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
@@ -80,6 +84,7 @@ def prepared_pair(*, local=False, pairs=1):
             experiment["benchmark"]["assign_to"] = {"match": {"tier": "endpoint"}}
             experiment["benchmark"]["config"]["image_pins"] = {
                 "combined": pilot_pin_fixture()[1]["subscriber"]}
+        experiment['benchmark']['config'].update(config or {})
         for name, value in (("environment", environment), ("software", software),
                             ("experiment", experiment)):
             (root / f"{name}.yaml").write_text(yaml.safe_dump(value), encoding="utf-8")
@@ -98,6 +103,68 @@ class PairedAdmissionTests(unittest.TestCase):
                 _, groups, _, _ = paired.planned_pairs(prepared.experiment, prepared.plan)
                 self.assertEqual(groups, tuple((vm + count, vm)
                                                for vm in range(1, count + 1)))
+
+    def test_explicit_processes_resolve_and_bind_each_worker_core_budget(self):
+        """The explicit process count remains separate from its fractional CPU limit."""
+        for count in (1, 2):
+            prepared = prepared_pair(pairs=count, config={
+                'application_worker_cpu': 1.5, 'application_worker_processes': 2})
+            self.assertIsNone(runtime.preflight(prepared))
+            _, _, _, options = paired.planned_pairs(prepared.experiment, prepared.plan)
+            self.assertEqual(paired.worker_processes(options), 2)
+        self.assertEqual(paired.worker_processes({'application_worker_cpu': 1.5}), 1)
+        for invalid in (0, -1, True, 2.0, '2', None, 3):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                prepared = prepared_pair(config={'application_worker_processes': invalid})
+                runtime.preflight(prepared)
+        with self.assertRaises(ValueError):
+            prepared_pair(local=True, config={'application_worker_processes': 1})
+
+    def test_explicit_processes_reject_cloud_and_other_benchmark_stages(self):
+        """Only the direct paired image procedure can consume this optional field."""
+        prepared = prepared_case(2, 4)
+        changed = replace(prepared.experiment, benchmark=replace(prepared.experiment.benchmark,
+            config={**prepared.experiment.benchmark.config, 'application_worker_processes': 2}))
+        with self.assertRaisesRegex(ValueError, 'direct paired'):
+            prepare_lock(changed)
+        with self.assertRaisesRegex(ValueError, 'unexpected key'):
+            translation.DESCRIPTOR.resolve_options(dict(changed.benchmark.config),
+                                                  Path('fixture'), 'benchmark.config')
+
+    def test_figure4_mist_case_uses_actual_resolver_lock_and_dispatch(self):
+        """Project only private profiles and pins into the tracked four-VM recipe."""
+        root = Path(__file__).resolve().parents[2]
+        original = prepared_pair(pairs=2)
+        _, environment, software = _intent(json.loads(original.serialized)['payload']['settings'])
+        environment.update(schema_version=1, kind='ContinuumEnvironment')
+        software.update(schema_version=1, kind='ContinuumSoftware')
+        document = yaml.safe_load((root/'projects/fastcontinuum-2023/r01-f04-qemu-mist.yaml')
+                                  .read_bytes())
+        document['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+        document['benchmark']['config']['image_pins'] = pilot_pin_fixture()[1]
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary)
+            for name, value in (('experiment', document), ('environment', environment),
+                                ('software', software)):
+                (path/(name+'.yaml')).write_text(yaml.safe_dump(value), encoding='utf-8')
+            prepared = prepare_lock(resolve_experiment(path/'experiment.yaml'))
+            selected = load_benchmark_runtime(prepared, repo_root=root)
+        self.assertEqual(selected.procedure_id, 'image_classification')
+        _, pairs, images, options = paired.planned_pairs(prepared.experiment, prepared.plan)
+        self.assertEqual(pairs, ((1, 3), (2, 4)))
+        self.assertEqual(images['subscriber'].target_vm_ids, (1, 2))
+        self.assertEqual(images['publisher'].target_vm_ids, (3, 4))
+        self.assertEqual(paired.worker_processes(options), 2)
+        self.assertEqual([(pair.first_vm_id, pair.second_vm_id)
+                          for pair in prepared.experiment.infrastructure.network.endpoint_pairs],
+                         [(1, 3), (2, 4)])
+        for pair in prepared.experiment.infrastructure.network.endpoint_pairs:
+            for profile in (pair.forward, pair.reverse):
+                self.assertEqual((profile.delay_ms, profile.jitter_ms, profile.rate_mbps),
+                                 (7.5, 2.5, 7.21))
+        self.assertEqual([(vm.spec.cores, vm.spec.memory_gb, vm.spec.cpu_quota)
+                          for vm in prepared.experiment.infrastructure.resources],
+                         [(2, 8, 1.0), (2, 8, 1.0), (2, 4, 0.5), (2, 4, 0.5)])
 
     def test_pair_assignment_preserves_cross_order_and_rejects_overlap(self):
         """Explicit network edges determine publishers; sorted zipping is unsafe."""
@@ -290,8 +357,13 @@ class DockerTranscript:
                     logs.extend((f"{stamp} Finished, sent 60 images",
                                  f"{stamp} All 60 images have been received back"))
             if role == 'subscriber' and self.failure != "readiness":
+                environment = dict(item.split('=', 1) for item in self.records[vm]['Config']['Env'])
+                processes = int(environment['CPU_THREADS'])
+                if self.failure == 'processes':
+                    processes = 1
                 logs = ["2026-11-07T00:00:00Z Subscribed to topic",
-                        "2026-11-07T00:00:00Z [ForkPoolWorker-1] Preparations finished", *logs]
+                        *[f'2026-11-07T00:00:00Z [ForkPoolWorker-{index}] Preparations finished'
+                          for index in range(1, processes+1)], *logs]
             if self.failure == "counts" and vm == 2:
                 logs = [line for line in logs if "Processing (ns): 2000" not in line]
             return 0, ("\n".join(logs) + "\n").encode(), b""
@@ -304,9 +376,9 @@ class DockerTranscript:
 class PairedLifecycleTests(unittest.TestCase):
     """Exercise lifecycle and portable results against native command responses."""
 
-    def run_case(self, failure=None, count=2, *, guest_release=None):
+    def run_case(self, failure=None, count=2, *, guest_release=None, config=None):
         """Run the actual executor with one admitted fake transport and private output."""
-        prepared = prepared_pair()
+        prepared = prepared_pair(config=config)
         options = dict(prepared.experiment.benchmark.config)
         options.update(frequency=5 if count == 60 else 2, duration=12 if count == 60 else 1)
         experiment = replace(prepared.experiment,
@@ -320,7 +392,7 @@ class PairedLifecycleTests(unittest.TestCase):
         directory = Path(temporary.name) / ("a" * 32)
         directory.mkdir(mode=0o700)
         transcript = DockerTranscript(staged, failure=failure, count=count)
-        clock = iter(range(0, 10000, 100)) if failure == "readiness" else None
+        clock = iter(range(0, 10000, 100)) if failure in ('readiness', 'processes') else None
         with ExitStack() as stack:
             stack.enter_context(mock.patch.object(paired, "capture",
                                                    side_effect=transcript.capture))
@@ -334,12 +406,63 @@ class PairedLifecycleTests(unittest.TestCase):
                 evidence = exc.evidence
         return directory, evidence, transcript, prepared
 
+    def test_explicit_processes_drive_single_pair_environment_and_readiness(self):
+        """Two subscriber processes do not require changing the 1.5 CPU Docker limit."""
+        options = {'application_worker_processes': 2, 'application_worker_cpu': 1.5,
+                   'frequency': 2, 'duration': 1}
+        _, evidence, transcript, _ = self.run_case(config=options)
+        self.assertEqual(evidence.status, 'succeeded', evidence.detail)
+        creates = [args for _vm, args in transcript.commands
+                   if args[1:3] == ['container', 'create']]
+        self.assertTrue(any('--env=CPU_THREADS=2' in args and '--cpus=1.500' in args
+                            for args in creates))
+        _, evidence, transcript, _ = self.run_case('processes', config=options)
+        self.assertEqual(evidence.status, 'readiness_timeout', evidence.detail)
+        self.assertEqual(evidence.cleanup, 'succeeded')
+        self.assertEqual(transcript.records, {})
+
+    def test_single_pair_explicit_process_total_is_bound_to_closed_lock(self):
+        """The FAST reader checks explicit totals even without a grouped artifact."""
+        # pylint: disable=protected-access
+        directory, evidence, _, prepared = self.run_case(config={
+            'application_worker_processes': 2, 'application_worker_cpu': 1.5,
+            'frequency': 2, 'duration': 1})
+        (directory/'experiment_lock.json').write_bytes(prepared.serialized)
+        runtime.finalize_result(SimpleNamespace(run_id='pair-processes', directory=directory,
+            lock_sha256=hashlib.sha256(prepared.serialized).hexdigest(),
+            phase_completed='benchmark', benchmark=evidence, cleanup='verified',
+            primary_failure=None, teardown_failure=None))
+        result = load_result_bundle(directory)
+        analysis = load_project('fastcontinuum-2023')
+        _, metadata, _ = analysis.read_measurements(directory)
+        protocol = {key: result[key] for key in
+                    ('resolved_inputs', 'placements', 'observed_images')}
+        protocol.update({key: metadata[key] for key in
+                         ('expected_component_counts', 'configured_demand')})
+        protocol['worker_processes'] = 2
+        selected = {'directory': directory.name, 'run_id': result['run_id'], 'producers': {},
+            'result_sha256': hashlib.sha256((directory/'result.json').read_bytes()).hexdigest(),
+            'evidence': {}}
+        bound = {'run_id': result['run_id'], 'result_sha256': selected['result_sha256'],
+                 'lock_sha256': result['lock_sha256'], 'protocol': protocol}
+        case = {'target': {'frequency_hz': 2, 'publishers': 1, 'workers': 1}}
+        with mock.patch.object(analysis, 'pinned_json', return_value=bound), \
+                mock.patch.object(analysis, 'producer_binding', return_value={}):
+            self.assertEqual(analysis._run(directory.parent, selected, protocol, [], case)
+                             ['series'], metadata['series'])
+            for invalid in (1, True, 2.0):
+                protocol['worker_processes'] = invalid
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'process'):
+                    analysis._run(directory.parent, selected, protocol, [], case)
+
     def test_multiple_pairs_start_before_wait_and_collect_native_measurements(self):
         """The real executor preserves each configured pair and all native artifacts."""
         from modules.benchmarks.image_classification import paired_group_runtime
         for count in (2, 4, 10):
             with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
-                prepared = prepared_pair(pairs=count)
+                prepared = prepared_pair(pairs=count, config={
+                    'application_worker_processes': 2, 'application_worker_cpu': 1.5}
+                    if count == 2 else None)
                 network = prepared.experiment.infrastructure.network
                 changed = replace(prepared.experiment, infrastructure=replace(
                     prepared.experiment.infrastructure, network=replace(network, endpoint_pairs=tuple(
@@ -385,7 +508,6 @@ class PairedLifecycleTests(unittest.TestCase):
                 shutil.copytree(directory, moved)
                 result = load_result_bundle(moved)
                 self.assertTrue(result['acceptance']['passed'])
-                from tests.unit.test_fastcontinuum_analysis import load_project
                 analysis = load_project('fastcontinuum-2023')
                 _, replayed, rows = analysis.read_measurements(moved)
                 self.assertEqual(len(rows), 10 * count)
@@ -393,6 +515,8 @@ class PairedLifecycleTests(unittest.TestCase):
                             ('resolved_inputs', 'placements', 'observed_images')}
                 protocol.update({key: replayed[key] for key in
                                  ('expected_component_counts', 'configured_demand')})
+                if count == 2:
+                    protocol['worker_processes'] = 4
                 selected = {'directory': 'moved', 'run_id': result['run_id'], 'producers': {},
                             'result_sha256': hashlib.sha256((moved / 'result.json').read_bytes())
                             .hexdigest(), 'evidence': {}}
@@ -402,6 +526,13 @@ class PairedLifecycleTests(unittest.TestCase):
                      mock.patch.object(analysis, 'producer_binding', return_value={}):
                     observed = analysis._run(moved.parent, selected, protocol, [], {
                         'target': {'frequency_hz': 2, 'publishers': count, 'workers': count}})
+                    if count == 2:
+                        protocol['worker_processes'] = 2
+                        with self.assertRaisesRegex(ValueError, 'process'):
+                            analysis._run(moved.parent, selected, protocol, [], {
+                                'target': {'frequency_hz': 2, 'publishers': count,
+                                           'workers': count}})
+                        protocol['worker_processes'] = 4
                 self.assertEqual(observed['series'], replayed['series'])
                 if count == 2:
                     group_path = moved / evidence.artifacts['groups.json']
