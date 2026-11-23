@@ -238,10 +238,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(accepted, 'unexpected native stderr')
         return output
 
-    def kube(self, *arguments, payload=None):
+    def kube(self, *arguments, payload=None, timeout=30):
         """Use only the exact bound controller and namespace."""
         return self.command(self.controller, ('/usr/bin/kubectl', '--namespace=default',
-            '--request-timeout=10s', *arguments), payload=payload)
+            '--request-timeout=10s', *arguments), payload=payload, timeout=timeout)
 
     def check_job(self, record):
         """Validate the successful create reply before binding its UID."""
@@ -335,8 +335,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         rows = self.pods() if self.uid else []
         names = {row['metadata']['name']: row['metadata']['uid'] for row in rows}
-        node = json.loads(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes/'+
-                                   shared._hostname(self.worker)))
+        node = control.worker_metrics(self.kube, shared._hostname(self.worker),
+            min(self.deadline, time.monotonic()+20), baseline=phase == 'baseline')
         pods = json.loads(self.kube('get', '--raw',
                                   '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
         if self.uid:

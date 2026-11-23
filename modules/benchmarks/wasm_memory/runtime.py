@@ -151,6 +151,28 @@ def require(condition, message):
         raise ValueError('R12 control: '+message)
 
 
+def worker_metrics(kube, exact_worker, deadline, *, baseline):
+    """Select one unique worker metric, waiting only for an absent baseline scrape."""
+    while True:
+        remaining = deadline-time.monotonic()
+        require(remaining > 0, 'Node metrics acquisition deadline exceeded')
+        nodes = json.loads(kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
+                                timeout=remaining))
+        require(isinstance(nodes['items'], list), 'invalid Node metrics list')
+        samples = {}
+        for row in nodes['items']:
+            name = row['metadata']['name']
+            require(isinstance(name, str) and name and name not in samples,
+                    'invalid or duplicate Node metrics name')
+            samples[name] = row
+        remaining = deadline-time.monotonic()
+        require(remaining > 0, 'Node metrics acquisition deadline exceeded')
+        if exact_worker in samples:
+            return samples[exact_worker]
+        require(baseline, 'current worker metrics missing')
+        time.sleep(min(1, remaining))
+
+
 def planned_scope(experiment, plan):
     """Admit the reviewed first control before deployment or workload effects."""
     selection = experiment.benchmark
@@ -686,24 +708,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         names = set(self.pod_uids) if phase == 'loaded' else set()
         worker = shared._hostname(self.worker)
         deadline = min(self.deadline, time.monotonic()+20)
-        while True:
-            remaining = deadline-time.monotonic()
-            require(remaining > 0, 'Node metrics acquisition deadline exceeded')
-            nodes = json.loads(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
-                                         timeout=remaining))
-            require(isinstance(nodes['items'], list), 'invalid Node metrics list')
-            samples = {}
-            for row in nodes['items']:
-                name = row['metadata']['name']
-                require(isinstance(name, str) and name and name not in samples,
-                        'invalid or duplicate Node metrics name')
-                samples[name] = row
-            remaining = deadline-time.monotonic()
-            require(remaining > 0, 'Node metrics acquisition deadline exceeded')
-            if worker in samples:
-                break
-            require(phase == 'baseline', 'current worker metrics missing')
-            time.sleep(min(1, remaining))
+        node = worker_metrics(self.kube, worker, deadline, baseline=phase == 'baseline')
         while True:
             pods = json.loads(self.kube('get', '--raw',
                                        '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
@@ -718,7 +723,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             time.sleep(1)
         free = self.command(self.worker, ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
         self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
-        observation = resource_observation(samples[worker], pods, free, worker, names)
+        observation = resource_observation(node, pods, free, worker, names)
         observation.update(phase=phase, node=self.nodes[self.worker.vm_id],
                            pod_uids=dict(self.pod_uids) if phase == 'loaded' else {})
         self.node_identities()

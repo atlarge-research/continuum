@@ -140,9 +140,9 @@ class StressRuntimeTests(unittest.TestCase):
         from modules.benchmarks.stress import runtime
         with tempfile.TemporaryDirectory() as tmp:
             run = run_fixture(Path(tmp))
-            state = {'created': False, 'deleted': False, 'polls': 0}
+            state = {'created': False, 'deleted': False, 'polls': 0, 'node_queries': 0}
             calls = []
-            def kube(*args, payload=None):  # pylint: disable=too-many-return-statements
+            def kube(*args, payload=None, timeout=30):  # pylint: disable=too-many-return-statements
                 calls.append((args, payload))
                 if args[0] == 'create':
                     state['created'] = True
@@ -173,8 +173,12 @@ class StressRuntimeTests(unittest.TestCase):
                         pod_reply(run, i, 'Succeeded' if state['polls'] >= 2 else 'Running')
                         for i in range(8)]
                     return json.dumps({'items': rows}).encode()
-                if '/nodes/' in args[-1]:
-                    return json.dumps(metric('worker')).encode()
+                if args[-1] == '/apis/metrics.k8s.io/v1beta1/nodes':
+                    self.assertGreater(timeout, 0)
+                    self.assertLessEqual(timeout, 20)
+                    state['node_queries'] += 1
+                    return json.dumps({'items': [] if state['node_queries'] == 1
+                                       else [metric('controller'), metric('worker')]}).encode()
                 if args[-1].endswith('/pods'):
                     return json.dumps({'items': [metric('stress-pod-'+str(i), pod=True)
                                                 for i in range(8)]}).encode()
@@ -195,7 +199,8 @@ class StressRuntimeTests(unittest.TestCase):
                     patch.object(run, 'bind', side_effect=bind), \
                     patch.object(run, 'runc_identity', side_effect=runc), \
                     patch.object(run, 'collect_log') as logs, \
-                    patch.object(run, 'command', side_effect=command):
+                    patch.object(run, 'command', side_effect=command), \
+                    patch.object(runtime.time, 'sleep') as sleep:
                 run.execute()
                 run.cleanup()
             self.assertEqual(run.completed, 8)
@@ -209,6 +214,8 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertGreater(completed['timing']['observed_elapsed_ns'], 0)
             self.assertFalse(completed['timing']['cpu_clock_equivalence'])
             self.assertEqual(sum(args[0] == 'create' for args, _ in calls), 1)
+            self.assertEqual(state['node_queries'], 4)
+            sleep.assert_called_once()
             self.assertIn('cleanup.json', run.artifacts)
             for role, body in (('protocol.json', {'synthetic_fixture': True}),
                                ('runtime-proof.json', {'pods': run.cri}),
@@ -234,6 +241,30 @@ class StressRuntimeTests(unittest.TestCase):
             bundle = load_result_bundle(run.directory)
             self.assertEqual(bundle['counts']['applications.completed'], 8)
             self.assertTrue(bundle['acceptance']['passed'])
+
+    def test_worker_metrics_failures_never_retry_and_preserve_native_responses(self):
+        from modules.benchmarks.stress import runtime
+        node = metric('worker')
+        for phase, rows, code in (
+            ('running', [], 0), ('baseline', [node, node], 0),
+            ('baseline', {}, 0), ('baseline', [], 1),
+        ):
+            with self.subTest(phase=phase, rows=rows, code=code), \
+                    tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                output = json.dumps({'items': rows}).encode()
+                error = b'actual native failure' if code else b''
+                with patch.object(runtime.execution, 'capture',
+                                  return_value=(code, output, error)) as native_capture, \
+                        patch.object(runtime.time, 'sleep') as sleep, \
+                        self.assertRaises(ValueError):
+                    run.sample(phase)
+                native_capture.assert_called_once()
+                sleep.assert_not_called()
+                saved = run.directory/'benchmark'
+                self.assertEqual((saved/'command-0001.stdout').read_bytes(), output)
+                self.assertEqual((saved/'command-0001.stderr').read_bytes(), error)
+                self.assertEqual(run.samples, [])
 
     def test_cpu_scrapes_preserve_gaps_duplicates_missing_and_reject_mutations(self):
         from modules.benchmarks.stress.runtime import cpu_observation
