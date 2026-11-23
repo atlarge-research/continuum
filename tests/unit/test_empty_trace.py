@@ -1,4 +1,4 @@
-"""R03 adapter tests use synthetic parser fixtures, never native evidence."""
+"""R03 collection and trace checks with lightweight synthetic fixtures."""
 
 # pylint: disable=missing-class-docstring,missing-function-docstring
 
@@ -9,10 +9,81 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 from tests.unit.test_columbo_analysis import correlated_fixture
-from modules.benchmarks.empty import trace
+from modules.benchmarks.empty import runtime, trace
+
+
+class R03ComponentIdentityTests(unittest.TestCase):
+    def setUp(self):
+        api_uid = '11111111-1111-4111-8111-111111111111'
+        self.native_uid = 'a' * 32
+        self.node_uid = '22222222-2222-4222-8222-222222222222'
+        self.cid = 'b' * 64
+        self.node = {'metadata': {'name': 'cloudcontroller', 'uid': self.node_uid}}
+        self.component = 'kube-apiserver'
+        image = 'registry:5000/kube-apiserver@sha256:' + 'c' * 64
+        self.pod = {
+            'metadata': {
+                'uid': api_uid, 'namespace': 'kube-system',
+                'name': self.component + '-cloudcontroller',
+                'labels': {'component': self.component},
+                'ownerReferences': [{'kind': 'Node', 'name': 'cloudcontroller',
+                                     'uid': self.node_uid, 'controller': True}],
+                'annotations': {'kubernetes.io/config.mirror': self.native_uid,
+                                'kubernetes.io/config.hash': self.native_uid,
+                                'kubernetes.io/config.source': 'file'},
+            },
+            'spec': {'nodeName': 'cloudcontroller', 'containers': [{'image': image}]},
+            'status': {'containerStatuses': [{'containerID': 'containerd://' + self.cid,
+                                              'restartCount': 0, 'ready': True}]},
+        }
+        self.native = {'status': {'id': self.cid, 'imageRef': image, 'logPath': '/native/log',
+                                  'labels': {'io.kubernetes.pod.uid': self.native_uid},
+                                  'metadata': {'attempt': 0}}, 'info': {'pid': 42}}
+        guest = SimpleNamespace(name='cloud_controller', vm_id=1)
+        staged = SimpleNamespace(immutable_ref=image, identity=SimpleNamespace(
+            config_digest='sha256:' + 'd' * 64, manifest_digest='sha256:' + 'c' * 64))
+        declaration = SimpleNamespace(local_name=image.split('/', 1)[1], source_ref='input')
+        self.run = runtime._Run(  # pylint: disable=protected-access
+            Path('/unused'), None, SimpleNamespace(registry=SimpleNamespace(
+                guest_authority='registry:5000')), guest, None, {},
+            {'apiserver': (declaration, staged)}, None, nodes={1: self.node})
+
+    def observe(self, suffix):
+        pods = json.dumps({'items': [self.pod]})
+        with (patch.object(self.run, 'kube', return_value=pods),
+              patch.object(self.run, 'inspect', return_value=self.native)):
+            self.run.control_plane(suffix, only_role='apiserver')
+
+    def test_static_pod_binds_distinct_api_and_native_uids_across_observations(self):
+        self.observe('before')
+        self.observe('after')
+        self.pod['metadata']['uid'] = '33333333-3333-4333-8333-333333333333'
+        with self.assertRaisesRegex(ValueError, 'Component identity changed'):
+            self.observe('after')
+
+    def test_static_pod_rejects_api_uid_used_as_its_cri_uid(self):
+        self.native['status']['labels']['io.kubernetes.pod.uid'] = self.pod['metadata']['uid']
+        with self.assertRaisesRegex(ValueError, 'CRI component identity differs'):
+            self.observe('before')
+
+    def test_static_pod_rejects_foreign_node_or_inconsistent_file_hash(self):
+        self.pod['metadata']['ownerReferences'][0]['uid'] = 'another-node'
+        with self.assertRaisesRegex(ValueError, 'Static Pod owner differs'):
+            self.observe('before')
+        self.pod['metadata']['ownerReferences'][0]['uid'] = self.node_uid
+        self.pod['metadata']['annotations']['kubernetes.io/config.hash'] = 'f' * 32
+        with self.assertRaisesRegex(ValueError, 'Static mirror Pod identity differs'):
+            self.observe('before')
+
+    def test_proxy_uses_the_api_uid(self):
+        api_uid = self.pod['metadata']['uid']
+        self.assertEqual(runtime._component_pod_uids(  # pylint: disable=protected-access
+            self.pod, self.node, 'kube-proxy'), (api_uid, api_uid))
 
 
 class EmptyTraceTests(unittest.TestCase):

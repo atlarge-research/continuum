@@ -14,6 +14,7 @@ from modules.software.kubeedge.runtime_assets import EDGECORE_SHA256, prepare_as
 from modules.software.kubernetes.runtime import base_recipe as stock_base_recipe
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, check_cri_image, check_pause_container, ready_sandbox_ids,
+    static_mirror_native_uid,
 )
 from modules.software.phase_execution import retained_query
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes, wait_for_scoped_cluster
@@ -233,13 +234,7 @@ def _verify_namespace_pods(query, controller, names, assets, namespace, *, node_
                            if pod['metadata']['name'] == role+'-'+owner['name']), None)
             if static is None:
                 raise ValueError('Unexpected KubeEdge static Pod component')
-            annotations = pod['metadata'].get('annotations', {})
-            mirror = annotations.get('kubernetes.io/config.mirror', '')
-            if (not isinstance(mirror, str) or not re.fullmatch('[0-9a-f]{32}', mirror)
-                or annotations.get('kubernetes.io/config.hash') != mirror
-                or annotations.get('kubernetes.io/config.source') != 'file'):
-                raise ValueError('KubeEdge static mirror Pod identity differs')
-            native_pod_uid = mirror
+            native_pod_uid = static_mirror_native_uid(pod['metadata'].get('annotations', {}))
             expected_components = {'containers': {static: static}}
         elif (owner['kind'] not in {'DaemonSet', 'ReplicaSet'}
               or owners.get(owner['uid']) != (owner['kind'], owner['name'])):

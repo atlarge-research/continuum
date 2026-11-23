@@ -57,6 +57,16 @@ FLANNEL_CONTAINERS = {
 }
 
 
+def static_mirror_native_uid(annotations):
+    """Return the file-defined Pod UID exposed by CRI for a verified mirror object."""
+    mirror = annotations.get('kubernetes.io/config.mirror', '')
+    if (not isinstance(mirror, str) or not re.fullmatch('[0-9a-f]{32}', mirror)
+        or annotations.get('kubernetes.io/config.hash') != mirror
+        or annotations.get('kubernetes.io/config.source') != 'file'):
+        raise ValueError('Static mirror Pod identity differs')
+    return mirror
+
+
 @dataclass(frozen=True)
 class RuntimeImage:
     """Staged image identity and the guests authorized to pull it."""

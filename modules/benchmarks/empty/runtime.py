@@ -32,7 +32,7 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.software.kubecontrol import runtime as kubecontrol
 from modules.software.kubecontrol.node_artifact import verify_node_artifact, NodeArtifact
-from modules.software.kubernetes.runtime_assets import check_cri_image
+from modules.software.kubernetes.runtime_assets import check_cri_image, static_mirror_native_uid
 from projects.columbo import analysis
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -212,6 +212,25 @@ def cri_identity(record, sandbox, pod, cid, reference, config_digest):
             'sandbox_id': sandbox_id, 'sandbox_attempt': 0,
             'container_inspect_sha256': analysis.sha(canonical_json(record)),
             'sandbox_inspect_sha256': analysis.sha(canonical_json(sandbox))}
+
+
+def _component_pod_uids(pod, node, component):
+    """Identify both the API Pod and the file-defined UID used by native CRI."""
+    metadata = pod['metadata']
+    api_uid = metadata['uid']
+    trace.require(metadata['namespace'] == 'kube-system' and shared._uid(api_uid),
+                  'Invalid system Pod API identity')
+    if component == 'kube-proxy':
+        return api_uid, api_uid
+    node_name = node['metadata']['name']
+    owners = metadata.get('ownerReferences', ())
+    trace.require(len(owners) == 1 and metadata['name'] == component+'-'+node_name,
+                  'Unexpected static Pod component or owner')
+    owner, = owners
+    trace.require(owner.get('kind') == 'Node' and owner.get('controller') is True
+                  and owner.get('name') == node_name
+                  and owner.get('uid') == node['metadata']['uid'], 'Static Pod owner differs')
+    return api_uid, static_mirror_native_uid(metadata.get('annotations', {}))
 
 
 @dataclass
@@ -411,16 +430,16 @@ class _Run:
                               == self.forwards.registry.guest_authority+'/'+declaration.local_name,
                               'Unpinned/restarted '+component)
                 tag = role+'.'+str(guest.vm_id)
+                api_uid, native_uid = _component_pod_uids(pod, self.node(guest), component)
                 record = self.inspect(guest, cid, tag+'.inspect.'+suffix+'.json')
                 observed = record['status']
                 trace.require(observed['id'] == cid
-                              and observed['labels']['io.kubernetes.pod.uid']
-                              == pod['metadata']['uid']
+                              and observed['labels']['io.kubernetes.pod.uid'] == native_uid
                               and observed['metadata']['attempt'] == 0
                               and observed['imageRef'] in (staged.immutable_ref,
                                                            staged.identity.config_digest),
                               'CRI component identity differs')
-                identity = (pod['metadata']['uid'], cid, record['info']['pid'], observed['logPath'])
+                identity = (api_uid, cid, record['info']['pid'], observed['logPath'], native_uid)
                 if suffix == 'after':
                     trace.require(identity == self.components[tag]['identity'],
                                   'Component identity changed')
