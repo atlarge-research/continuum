@@ -90,14 +90,14 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
 
-    def resolved(self, arm="kata-qemu", metrics=False):
+    def resolved(self, arm="kata-qemu", metrics=False, *, extra_options=None):
         helper = test_kubecontrol_inputs.KubecontrolInputTests()
         self.addCleanup(helper.doCleanups)
         module, record, option = helper.fixture()
         record["source"]["version"] = "KUBE_GIT_VERSION='v1.27.0'\n"
         helper.save_manifest(module, record, option)
         directory = Path(option["archive"]).parent
-        options = {**self.options(arm, metrics), "node_artifact": option}
+        options = {**self.options(arm, metrics), "node_artifact": option, **(extra_options or {})}
         documents = {
             "environment": {"kind": "ContinuumEnvironment", "schema_version": 1,
                             "provider": {"name": "qemu", "config": {
@@ -117,6 +117,74 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             (directory / (name + ".yaml")).write_text(yaml.safe_dump(document))
         experiment = resolve_experiment(directory / "experiment.yaml")
         return experiment, prepare_lock(experiment)
+
+    def test_dense_pod_capacity_uses_scoped_kubeadm_configuration(self):
+        capacity = {'max_pods': 500, 'node_cidr_prefix': 22}
+        experiment, lock = self.resolved('runc', extra_options={'pod_capacity': capacity})
+        load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
+        self.assertEqual(experiment.software[0].config['pod_capacity'], capacity)
+        descriptor, runtime = self.modules()
+        for invalid in ({'max_pods': 110, 'node_cidr_prefix': 22}, {'max_pods': 500},
+                        {'max_pods': 500.0, 'node_cidr_prefix': 22},
+                        {**capacity, 'controller_args': {}}, None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'pod_capacity'):
+                descriptor.DESCRIPTOR.resolve_options(
+                    {**self.options('runc'), 'pod_capacity': invalid}, 'fixture', 'config')
+        fixture, _runtime, context = self.prepared_context('runc')
+        kube = runtime.kubecontrol.kubernetes
+        assets = SimpleNamespace(authority=fixture.authority, flannel_manifest='',
+                                 image=lambda _role: SimpleNamespace(immutable_ref='pause'))
+        join = '/run/continuum-kubeadm-' + '1'*32 + '.sh'
+        normal, controller, _names = kube._inventory(context, assets, join)
+        self.assertNotIn('continuum_scoped_kubeadm_init', normal['all']['vars'])
+        context = replace(context, selection=experiment.software[0])
+        dense, _controller, _names = kube._inventory(context, assets, join)
+        variables = dense['all']['vars']
+        self.assertEqual(variables['continuum_scoped_kubeadm_init_path'], join[:-3]+'-init.yml')
+        init, cluster, kubelet = yaml.safe_load_all(variables['continuum_scoped_kubeadm_init'])
+        self.assertEqual(init['nodeRegistration']['name'], controller.name.replace('_', ''))
+        self.assertEqual(init['localAPIEndpoint']['advertiseAddress'], controller.ip)
+        self.assertEqual(cluster['apiServer']['certSANs'], [controller.ip])
+        self.assertEqual(cluster['imageRepository'], fixture.authority)
+        self.assertEqual(cluster['networking']['podSubnet'], '10.244.0.0/16')
+        self.assertEqual(cluster['controllerManager']['extraArgs'], {'node-cidr-mask-size': '22'})
+        self.assertEqual(kubelet, {'apiVersion': 'kubelet.config.k8s.io/v1beta1',
+                                  'kind': 'KubeletConfiguration', 'maxPods': 500})
+
+    def test_dense_readback_checks_node_capacity_and_each_flannel_assignment(self):
+        _fixture, runtime, context = self.prepared_context('runc')
+        kube = runtime.kubecontrol.kubernetes
+        controller = context.targets[0][1]
+        names = {guest.name.replace('_', ''): guest.ip for _vm, guest in context.targets}
+        nodes = {'items': []}
+        subnets = {}
+        for index, (name, address) in enumerate(names.items()):
+            cidr = f'10.244.{4 * index}.0/22'
+            nodes['items'].append({'metadata': {'name': name},
+                'spec': {'podCIDR': cidr, 'podCIDRs': [cidr]}, 'status': {
+                    'allocatable': {'pods': '500'},
+                    'addresses': [{'type': 'InternalIP', 'address': address}],
+                    'conditions': [{'type': 'Ready', 'status': 'True'}]}})
+            subnets[name] = f'10.244.{4 * index}.1/22'
+
+        def query(guest, args):
+            if args[0] == 'kubectl':
+                self.assertEqual(guest, controller)
+                return [json.dumps(nodes)]
+            self.assertEqual(args, ('sudo', '-n', 'cat', '/run/flannel/subnet.env'))
+            return ['FLANNEL_NETWORK=10.244.0.0/16',
+                    'FLANNEL_SUBNET='+subnets[guest.name.replace('_', '')]]
+
+        expected = {'max_pods': 500, 'node_cidr_prefix': 22}
+        kube._check_pod_capacity(query, controller, names, context.targets, expected)
+        capacity = nodes['items'][1]['status']['allocatable']
+        capacity['pods'] = '110'
+        with self.assertRaisesRegex(ValueError, 'unexpected pod capacity or CIDR'):
+            kube._check_pod_capacity(query, controller, names, context.targets, expected)
+        capacity['pods'] = '500'
+        subnets[nodes['items'][1]['metadata']['name']] = '10.244.0.1/22'
+        with self.assertRaisesRegex(ValueError, 'Flannel subnet differs'):
+            kube._check_pod_capacity(query, controller, names, context.targets, expected)
 
     def test_optional_metrics_actual_frozen_dispatch_preserves_default_action_shapes(self):
         descriptor, _runtime = self.modules()

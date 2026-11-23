@@ -20,6 +20,7 @@ JAEGER_SOURCE = ("jaegertracing/all-in-one@sha256:"
 JAEGER_CONFIG = "sha256:fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"
 KATA_PLAYBOOK = "modules/software/kube_kata/kata.yml"
 KUBE_ROLES = frozenset(slot[0] for slot in KUBE_IMAGE_SLOTS)
+POD_CAPACITY = {"max_pods": 500, "node_cidr_prefix": 22}
 
 
 def _resolve_options(options, path, key):
@@ -27,7 +28,7 @@ def _resolve_options(options, path, key):
     if arm not in ("runc", "kata-qemu") or options.get("runtime_filesystem") != "overlayfs":
         validation_utils.fail(path, key,
                               "first Kata runtime supports runc/kata-qemu overlayfs only")
-    extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics"}
+    extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics", "pod_capacity"}
     base = {name: value for name, value in options.items() if name not in extra}
     roles = KUBE_ROLES | ({"jaeger"} if arm == "kata-qemu" else set())
     metrics_option = metrics.resolve_option(options['resource_metrics']) \
@@ -38,6 +39,12 @@ def _resolve_options(options, path, key):
     base["image_pins"] = {name: pin for name, pin in pins.items() if name in KUBE_ROLES}
     resolved = kubecontrol.DESCRIPTOR.resolve_options(base, path, key)
     resolved.update(runtime=arm, runtime_filesystem="overlayfs")
+    if "pod_capacity" in options:
+        capacity = options["pod_capacity"]
+        if (capacity != POD_CAPACITY
+                or any(not isinstance(value, int) for value in capacity.values())):
+            validation_utils.fail(path, f"{key}.pod_capacity", "requires max_pods 500 and CIDR /22")
+        resolved["pod_capacity"] = POD_CAPACITY.copy()
     if arm == "kata-qemu":
         if pins["jaeger"] != {"source_ref": JAEGER_SOURCE, "config_digest": JAEGER_CONFIG}:
             validation_utils.fail(path, f"{key}.image_pins.jaeger", "requires pinned Jaeger 1.47")

@@ -68,7 +68,31 @@
       - not rm_k8s_control_plane_admin_conf.stat.exists
       - rm_k8s_control_plane_kubeadm_config_file | length == 0
       - rm_k8s_control_plane_image_repository is match('^127[.]0[.]0[.]1:[0-9]+$')
+      - >-
+        continuum_scoped_kubeadm_init is not defined or
+        continuum_scoped_kubeadm_init_path is match('^/run/continuum-kubeadm-[0-9a-f]{32}-init[.]yml$')
   when: continuum_scoped_kubernetes | default(false) | bool
+
+- name: Initialize the scoped cluster with its planned pod capacity
+  when:
+    - continuum_scoped_kubernetes | default(false) | bool
+    - continuum_scoped_kubeadm_init is defined
+  block:
+    - name: Write the invocation's rendered kubeadm configuration
+      ansible.builtin.copy:
+        dest: "{{ continuum_scoped_kubeadm_init_path }}"
+        mode: "0600"
+        content: "{{ continuum_scoped_kubeadm_init }}"
+
+    - name: Initialize Kubernetes with the rendered configuration
+      ansible.builtin.command:
+        argv: [kubeadm, init, --config, "{{ continuum_scoped_kubeadm_init_path }}"]
+        creates: /etc/kubernetes/admin.conf
+  always:
+    - name: Remove the invocation's kubeadm configuration
+      ansible.builtin.file:
+        path: "{{ continuum_scoped_kubeadm_init_path }}"
+        state: absent
 
 - name: Initialize Kubernetes cluster with kubeadm config file
   ansible.builtin.command: >-
@@ -98,6 +122,7 @@
   when:
     - not rm_k8s_control_plane_admin_conf.stat.exists
     - rm_k8s_control_plane_kubeadm_config_file | length == 0
+    - not (continuum_scoped_kubernetes | default(false) | bool and continuum_scoped_kubeadm_init is defined)
 
 - name: Ensure user kubeconfig directory exists
   ansible.builtin.file:

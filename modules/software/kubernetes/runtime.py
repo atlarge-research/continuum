@@ -1,11 +1,13 @@
 """Own stock Kubernetes software admission, inventories and authenticated readiness."""
 
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, IPv4Interface, IPv4Network
 import json
 from pathlib import Path
 import re
 import time
 from uuid import uuid4
+
+import yaml
 
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
@@ -19,7 +21,7 @@ from modules.software.kubernetes.runtime_assets import (
 )
 from modules.software.phase_execution import retained_query
 from modules.software.kubernetes import cri_profile
-from resource_manager.kubernetes.kubernetes import wait_for_scoped_cluster
+from resource_manager.kubernetes.kubernetes import check_scoped_nodes, wait_for_scoped_cluster
 
 _KUBE_PLAYBOOK = "playbooks/resource_manager/k8s_cluster.yml"
 _KUBE_REGISTRY = "playbooks/resource_manager/k8s_registry.yml"
@@ -27,6 +29,7 @@ _MODERN_KUBE_REGISTRY = "modules/software/kubernetes/modern_registry.yml"
 _READINESS_COMMAND_TIMEOUT = 30
 STOCK_K8S_PACKAGE_VERSION = "1.27.0-2.1"
 STOCK_CONTAINERD_PACKAGE_VERSION = "1.7.27-1"
+_POD_SUBNET = "10.244.0.0/16"
 
 
 def preflight(experiment, plan, selection, actions):
@@ -157,6 +160,23 @@ def _inventory(context, assets, join_file):
             "rm_modern_containerd_registry_authority": assets.authority,
             "rm_modern_containerd_pause_image": assets.image("pause").immutable_ref,
         })
+    capacity = context.selection.config.get("pod_capacity")
+    if capacity is not None:
+        init_path = join_file.removesuffix(".sh") + "-init.yml"
+        variables["continuum_scoped_kubeadm_init_path"] = init_path
+        variables["continuum_scoped_kubeadm_init"] = yaml.safe_dump_all((
+            {"apiVersion": "kubeadm.k8s.io/v1beta3", "kind": "InitConfiguration",
+             "localAPIEndpoint": {"advertiseAddress": controller.ip},
+             "nodeRegistration": {"name": controller.name.replace("_", "")}},
+            {"apiVersion": "kubeadm.k8s.io/v1beta3", "kind": "ClusterConfiguration",
+             "apiServer": {"certSANs": [controller.ip]}, "imageRepository": assets.authority,
+             "kubernetesVersion": context.selection.config["kube_version"],
+             "networking": {"podSubnet": _POD_SUBNET},
+             "controllerManager": {"extraArgs": {
+                 "node-cidr-mask-size": str(capacity["node_cidr_prefix"])}}},
+            {"apiVersion": "kubelet.config.k8s.io/v1beta1", "kind": "KubeletConfiguration",
+             "maxPods": capacity["max_pods"]},
+        ), sort_keys=False)
     return {"all": {"children": groups, "vars": variables}}, controller, names
 
 
@@ -232,6 +252,32 @@ def _preflight_kubeadm(query, controller, version, assets, *, expected_binary_ve
 
 def _json(query, guest, arguments):
     return json.loads("\n".join(query(guest, arguments)))
+
+
+def _check_pod_capacity(query, controller, names, targets, capacity):
+    """Bind the selected cluster capacity to Ready nodes and native Flannel assignments."""
+    nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes",
+                                      "-o", "json"))
+    check_scoped_nodes(nodes, names)
+    cluster = IPv4Network(_POD_SUBNET)
+    networks = {}
+    for node in nodes["items"]:
+        name = node["metadata"]["name"]
+        cidr = node["spec"]["podCIDR"]
+        network = IPv4Network(cidr)
+        if (node["status"]["allocatable"]["pods"] != str(capacity["max_pods"])
+                or node["spec"]["podCIDRs"] != [cidr]
+                or network.prefixlen != capacity["node_cidr_prefix"]
+                or not network.subnet_of(cluster) or network in networks.values()):
+            raise ValueError(f"assigned Kubernetes node {name} has unexpected pod capacity or CIDR")
+        networks[name] = network
+    for _resource, guest in targets:
+        output = query(guest, ("sudo", "-n", "cat", "/run/flannel/subnet.env"))
+        subnets = [line.partition("=")[2] for line in output if line.startswith("FLANNEL_SUBNET=")]
+        network = networks[guest.name.replace("_", "")]
+        if (len(subnets) != 1 or IPv4Interface(subnets[0]).network != network
+                or f"FLANNEL_NETWORK={_POD_SUBNET}" not in output):
+            raise ValueError(f"VM {guest.vm_id} Flannel subnet differs from its assigned PodCIDR")
 
 
 def _check_guest_images(query, targets, assets, *, pull=False, modern=False):
@@ -343,6 +389,9 @@ def prepare(context, *, expected_binary_version=None, kubectl_stderr_policy=None
                        query=query if kubectl_stderr_policy is not None else None, attempts=5)
             _check_guest_images(query, context.targets, assets, modern=modern)
             _check_installed_pods(query, controller, names, context.targets, assets)
+            if "pod_capacity" in context.selection.config:
+                _check_pod_capacity(query, controller, names, context.targets,
+                                    context.selection.config["pod_capacity"])
 
     return PreparedSoftware(tuple(inventory for _action in context.actions), after_action)
 
