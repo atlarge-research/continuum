@@ -20,6 +20,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -220,7 +221,9 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root/'benchmark').mkdir()
-            run = kata_runtime._Run(root, None, None, object(), REF,
+            deployment = SimpleNamespace(known_hosts=root/'known_hosts', ssh_key=root/'key')
+            worker = SimpleNamespace(vm_id=2, name='worker_user', ip='192.0.2.2')
+            run = kata_runtime._Run(root, deployment, None, worker, REF,
                                    PIN['config_digest'], {}, REF, 'owner', applications=100)
             documents = {}
             for index in range(100):
@@ -232,31 +235,128 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                             'source': 'runtime', 'package': 'katautils',
                             'subsystem': 'sandbox'}.items()],
                     'references': [{'refType': 'CHILD_OF', 'traceID': tid, 'spanID': '1'*16}]}
-                documents[tid] = {'data': [{'traceID': tid, 'spans': [span,
+                documents[tid] = {'padding': 'x'*185000, 'data': [{'traceID': tid, 'spans': [span,
                     {'traceID': tid, 'spanID': '1'*16, 'operationName': 'rootSpan',
                      'tags': [], 'references': []}],
                     'processes': {'local': {'serviceName': 'kata'}}}]}
             calls = []
-            def command(_guest, _argv, *, payload, timeout):
+            class Response(io.BytesIO):
+                def getcode(self):
+                    return 200
+            class Opener:  # pylint: disable=too-few-public-methods
+                def open(self, url, timeout):
+                    self_test.assertLessEqual(timeout, 5)
+                    parsed = urlsplit(url)
+                    if parsed.query:
+                        tags = json.loads(parse_qs(parsed.query)['tags'][0])
+                        tid = f'{int(tags["container_id"], 16):032x}'
+                    else:
+                        tid = parsed.path.rsplit('/', 1)[-1]
+                    return Response(json.dumps(documents[tid]).encode())
+            self_test = self
+            def capture(_argv, payload, timeout):
                 self.assertLessEqual(timeout, 30)
                 paths = json.loads(payload)['paths']
                 calls.append(paths)
-                rows = []
-                for index, path in enumerate(paths):
-                    tid = path.rsplit('/', 1)[-1] if '?' not in path else f'{index+1:032x}'
-                    rows.append({'path': path, 'body': base64.b64encode(
-                        json.dumps(documents[tid]).encode()).decode()})
-                return json.dumps({'responses': rows}).encode()
-            with patch.object(run, 'collector'), patch.object(run, 'command', side_effect=command):
+                output = io.StringIO()
+                with (patch('sys.stdin', io.StringIO(payload.decode())),
+                      patch('sys.stdout', output),
+                      patch('urllib.request.build_opener', return_value=Opener())):
+                    exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+                return 0, output.getvalue().encode(), b''
+            with (patch.object(run, 'collector'),
+                  patch.object(kata_runtime.execution, 'capture', side_effect=capture)):
                 run.traces()
             proof = json.loads((root/'benchmark/trace-proof.json').read_bytes())
             self.assertEqual(len(proof['pods']), 100)
-            self.assertEqual([len(paths) for paths in calls], [100, 100])
+            self.assertGreater(sum(len(json.dumps(value).encode())
+                                   for value in documents.values()), 16*1024*1024)
+            self.assertEqual([len(paths) for paths in calls], [16]*6+[4]+[16]*6+[4])
+            self.assertEqual(len(list((root/'benchmark').glob('command-*.stdout'))), 14)
             documents[f'{100:032x}']['data'][0]['spans'][0]['tags'][1]['value'] = CID
             with (patch.object(run, 'collector'),
-                  patch.object(run, 'command', side_effect=command), self.assertRaises(ValueError)):
+                  patch.object(kata_runtime.execution, 'capture', side_effect=capture),
+                  self.assertRaises(ValueError)):
                 run.traces()
             self.assertIsNone(run.phase_deadline)
+
+    def test_kata_collector_chunks_preserve_failed_raw_responses(self):
+        for fault in ('missing', 'out_of_order', 'oversize'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root/'benchmark').mkdir()
+                deployment = SimpleNamespace(known_hosts=root/'known_hosts', ssh_key=root/'key')
+                worker = SimpleNamespace(vm_id=2, name='worker_user', ip='192.0.2.2')
+                run = kata_runtime._Run(root, deployment, None, worker, REF,
+                                       PIN['config_digest'], {}, REF, 'owner', applications=100)
+                paths = ['/api/traces/'+f'{index+1:032x}' for index in range(20)]
+                captured = []
+                def capture(_argv, payload, _timeout):
+                    requested = json.loads(payload)['paths']
+                    captured.append(requested)
+                    rows = [{'path': path, 'body': base64.b64encode(b'{}').decode()}
+                            for path in requested]
+                    if fault == 'missing':
+                        value = {'responses': rows[:-1]}
+                    elif fault == 'out_of_order':
+                        value = {'responses': [rows[1], rows[0], *rows[2:]]}
+                    else:
+                        class Response(io.BytesIO):
+                            def getcode(self):
+                                return 200
+                        opener = SimpleNamespace(open=lambda *_args, **_kwargs:
+                                                 Response(b'x'*(1024*1024+1)))
+                        output = io.StringIO()
+                        with (patch('sys.stdin', io.StringIO(payload.decode())),
+                              patch('sys.stdout', output),
+                              patch('urllib.request.build_opener', return_value=opener)):
+                            exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+                        value = json.loads(output.getvalue())
+                        self.assertEqual(value['error_type'], 'AssertionError')
+                        self.assertEqual(len(base64.b64decode(value['responses'][0]['body'])),
+                                         1024*1024+1)
+                    return 0, json.dumps(value).encode(), b''
+                with (patch.object(kata_runtime.execution, 'capture', side_effect=capture),
+                      self.assertRaises(ValueError)):
+                    run.trace_documents(paths)
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(len(captured[0]), 16)
+                self.assertIn('command-0001.stdout', run.artifacts)
+                self.assertIn('command-0001.stdin', run.artifacts)
+                self.assertNotIn('trace-proof.json', run.artifacts)
+
+    def test_kata_collector_chunks_keep_the_existing_common_deadline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root/'benchmark').mkdir()
+            deployment = SimpleNamespace(known_hosts=root/'known_hosts', ssh_key=root/'key')
+            worker = SimpleNamespace(vm_id=2, name='worker_user', ip='192.0.2.2')
+            run = kata_runtime._Run(root, deployment, None, worker, REF,
+                                   PIN['config_digest'], {}, REF, 'owner', applications=100)
+            paths = ['/api/traces/'+f'{index+1:032x}' for index in range(20)]
+            run.phase_deadline = kata_runtime.time.monotonic()+30
+            def capture(_argv, payload, timeout):
+                self.assertLessEqual(timeout, 30)
+                run.phase_deadline = 0
+                rows = [{'path': path, 'body': base64.b64encode(b'{}').decode()}
+                        for path in json.loads(payload)['paths']]
+                return 0, json.dumps({'responses': rows}).encode(), b''
+            with (patch.object(kata_runtime.execution, 'capture', side_effect=capture) as peer,
+                  self.assertRaisesRegex(TimeoutError, 'deadline exhausted')):
+                run.trace_documents(paths)
+            self.assertEqual(peer.call_count, 1)
+            self.assertEqual(run.serial, 1)
+            self.assertIn('command-0001.stdout', run.artifacts)
+            self.assertNotIn('command-0002.stdin', run.artifacts)
+
+    def test_kata_collector_chunks_keep_the_total_request_count_bound(self):
+        run = kata_runtime._Run(Path('/unused'), None, None, None, REF,
+                               PIN['config_digest'], {}, REF, 'owner', applications=100)
+        for count in (0, 101):
+            with (self.subTest(count=count), patch.object(run, 'command') as peer,
+                  self.assertRaisesRegex(ValueError, 'collector path count')):
+                run.trace_documents(['/api/traces/'+f'{index+1:032x}' for index in range(count)])
+            peer.assert_not_called()
 
     def test_kata_hundred_capacity_requires_real_slots_cni_and_available_memory(self):
         worker = SimpleNamespace(name='worker')

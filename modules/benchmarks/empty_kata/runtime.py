@@ -916,15 +916,18 @@ class _Run:
 
     def trace_documents(self, paths):
         """Read a finite set of exact local collector paths with retained raw responses."""
-        value = json.loads(self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.TRACES),
-            payload=canonical_json({'paths': paths}), timeout=30))
-        trace.require('error_type' not in value and len(value['responses']) == len(paths),
-                      'Current collector batch failed or is incomplete')
+        trace.require(1 <= len(paths) <= 100, 'Current collector path count differs')
         documents = []
-        for expected, row in zip(paths, value['responses']):
-            trace.require(row['path'] == expected, 'Current collector path differs')
-            documents.append(json.loads(base64.b64decode(row['body'], validate=True)))
+        for start in range(0, len(paths), 16):
+            batch = paths[start:start+16]
+            value = json.loads(self.command(self.worker,
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.TRACES),
+                payload=canonical_json({'paths': batch}), timeout=30))
+            trace.require('error_type' not in value and len(value['responses']) == len(batch),
+                          'Current collector batch failed or is incomplete')
+            for expected, row in zip(batch, value['responses']):
+                trace.require(row['path'] == expected, 'Current collector path differs')
+                documents.append(json.loads(base64.b64decode(row['body'], validate=True)))
         return documents
 
     def traces_hundred(self):
