@@ -1,0 +1,717 @@
+"""Finite R12 Python/runc control; no clock, memory-window or scientific qualification."""
+
+# Concrete benchmark siblings share their established identity/transport primitives.
+# pylint: disable=protected-access
+import base64
+from dataclasses import dataclass, field
+import hashlib
+import json
+from pathlib import Path
+import re
+import shlex
+import time
+
+from infrastructure.ansible import scoped_ssh_options
+from infrastructure.orchestration_schema import guest_login_name
+from input.configuration.runtime_receipt import canonical_json
+from input.configuration.descriptor_discovery import ModuleKind
+from modules.benchmarks import execution
+from modules.benchmarks.empty import trace as raw_trace
+from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.image_classification import runtime as shared
+
+from modules.benchmarks.wasm_memory.descriptor import OPTIONS, resolve_options
+from modules.runtime_dispatch import BenchmarkRuntime
+from modules.infrastructure.qemu.runtime import Deployment
+from modules.infrastructure.qemu.deployment_state import GuestBinding
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from modules.software.kubernetes.runtime_assets import check_cri_image
+from resource_manager.owned_plan import ModuleInvocation
+
+CONTAINERD = '/run/containerd/containerd.sock'
+ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json', 'loaded.json',
+         'running.json', 'runtime-proof.json', 'completed.json', 'cleanup.json')
+
+# Fixed, read-only guest observation. No package/configuration changes or persistent observer.
+NATIVE = r'''
+import hashlib,json,os,pathlib,re,shutil,subprocess,sys
+q=json.load(sys.stdin)
+boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+def ticks(pid):
+    raw=(pathlib.Path('/proc')/str(pid)/'stat').read_bytes()
+    return int(raw[raw.rfind(b')')+2:].split()[19])
+def process(pid):
+    base=pathlib.Path('/proc')/str(pid)
+    start=ticks(pid)
+    with (base/'exe').open('rb') as stream:
+        before=os.fstat(stream.fileno())
+        assert 0 < before.st_size <= 256*1024*1024
+        h=hashlib.sha256()
+        for chunk in iter(lambda:stream.read(65536),b''): h.update(chunk)
+        digest=h.hexdigest()
+        after=os.fstat(stream.fileno())
+        assert (before.st_dev,before.st_ino,before.st_size,before.st_mtime_ns)==(
+            after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns)
+    argv=(base/'cmdline').read_bytes()
+    assert len(argv)<=16384
+    result=dict(pid=pid,start_ticks=start,executable=os.readlink(base/'exe'),sha256=digest,
+                argv=[x.decode() for x in argv.split(b'\0') if x])
+    assert ticks(pid)==start
+    return result
+if q['action']=='gone':
+    assert len(q['processes'])<=30
+    alive=[]
+    for row in q['processes']:
+        assert type(row['pid']) is int and row['pid']>0
+        try:
+            if ticks(row['pid'])==row['start_ticks']: alive.append(row['pid'])
+        except FileNotFoundError: pass
+    json.dump(dict(boot_id=boot,absent=not alive,alive=alive),sys.stdout)
+else:
+    assert q['action']=='runtime' and len(q['sandboxes'])==10
+    assert len(set(q['sandboxes']))==10
+    assert all(re.fullmatch('[0-9a-f]{64}',x) for x in q['sandboxes'])
+    paths=list(pathlib.Path('/proc').iterdir());assert len(paths)<=16384
+    daemons=[];shims={}
+    for base in paths:
+        if not base.name.isdecimal(): continue
+        try:
+            comm=(base/'comm').read_text().strip()
+            if comm=='containerd': daemons.append(process(int(base.name)))
+            elif comm.startswith('containerd-shim'):
+                argv=(base/'cmdline').read_bytes().split(b'\0')
+                if b'-id' not in argv: continue
+                sid=argv[argv.index(b'-id')+1].decode()
+                if sid not in q['sandboxes']: continue
+                assert sid not in shims
+                shims[sid]=process(int(base.name))
+        except FileNotFoundError: continue
+    assert len(daemons)==1 and set(shims)==set(q['sandboxes'])
+    daemon=daemons[0]
+    environment=(pathlib.Path('/proc')/str(daemon['pid'])/'environ').read_bytes()
+    assert len(environment)<=65536
+    path=next(x[5:].decode() for x in environment.split(b'\0') if x.startswith(b'PATH='))
+    binary=q['binary']
+    assert binary in ('','runc','/usr/bin/runc','/usr/local/sbin/runc')
+    resolved=shutil.which(binary or 'runc',path=path);assert resolved
+    resolved=os.path.realpath(resolved)
+    with open(resolved,'rb') as stream:
+        assert 0<os.fstat(stream.fileno()).st_size<=256*1024*1024
+        h=hashlib.sha256()
+        for chunk in iter(lambda:stream.read(65536),b''): h.update(chunk)
+        digest=h.hexdigest()
+    version=subprocess.run([resolved,'--version'],capture_output=True,timeout=5,
+                           env={'PATH':path,'LANG':'C','LC_ALL':'C'},check=False)
+    assert version.returncode==0 and not version.stderr and len(version.stdout)<=4096
+    assert ticks(daemon['pid'])==daemon['start_ticks']
+    json.dump(dict(boot_id=boot,containerd=daemon,shims=shims,runc=dict(path=resolved,
+        sha256=digest,version=version.stdout.decode(),configured_binary=binary,
+        service_path=path,scope='configured command resolution; not transient exec tracing')),
+        sys.stdout,sort_keys=True)
+'''
+
+
+def require(condition, message):
+    """Fail closed while retaining raw native evidence through the caller."""
+    if not condition:
+        raise ValueError('R12 control: '+message)
+
+
+def planned_scope(experiment, plan):
+    """Admit the reviewed first control before deployment or workload effects."""
+    selection = experiment.benchmark
+    require(selection is not None and selection.descriptor.name == 'wasm_memory',
+            'expected wasm_memory benchmark')
+    resolve_options(selection.config, 'wasm_memory', 'config')
+    provider = experiment.provider.config
+    require(experiment.provider.descriptor.name == 'qemu' and provider.get('cpu_pin') is True
+            and provider.get('delete_on_exit') is True and provider.get('guest_release') == '22.04'
+            and not provider.get('netperf', False)
+            and not experiment.infrastructure.network.emulation
+            and experiment.run.required_prior_phase is None
+            and not experiment.run.prepare_for_resume,
+            'requires fresh pinned Jammy QEMU without emulation/netperf')
+    resources = experiment.infrastructure.resources
+    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == 8
+            and vm.spec.memory_gb == 100 and vm.spec.cpu_quota == 1 for vm in resources),
+            'requires two 8-core/100-GiB cloud guests')
+    controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
+    worker, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')
+    software, = experiment.software
+    require(software.descriptor.name == 'kube_kata' and software.config['runtime'] == 'runc'
+            and software.config['runtime_filesystem'] == 'overlayfs'
+            and software.config['kube_version'] == 'v1.27.0'
+            and software.config['kube_deployment'] == 'pod'
+            and software.config['cache_worker'] is True
+            and 'resource_metrics' in software.config
+            and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
+            == {controller, worker},
+            'requires the maintained runc/overlayfs cohort and explicit resource metrics')
+    phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
+    entry, = phase.actions
+    require(plan.targets == experiment.run.targets and 'benchmark' in plan.targets
+            and entry.owner.kind == ModuleKind.BENCHMARK and entry.owner.id == selection.id
+            and entry.owner_type == 'wasm_memory'
+            and isinstance(entry.action, ModuleInvocation)
+            and entry.action.participant_capability is None
+            and set(entry.action.vm_ids) == {controller, worker}, 'unexpected invocation ownership')
+    image, = phase.images
+    owner = 'benchmark.stage:'+selection.id
+    pin = selection.config['image_pins']['worker']
+    require(image.owner == owner and image.role == 'worker' and image.target_vm_ids == (worker,)
+            and image.platform == 'linux/amd64' and image.source_ref == pin['source_ref']
+            and image.expected_config_digest == pin['config_digest'], 'unexpected image binding')
+    return owner, controller, worker, {'worker': image}
+
+
+def preflight(prepared):
+    """Use the normal trusted runtime dispatcher."""
+    planned_scope(prepared.experiment, prepared.plan)
+
+
+def job(name, labels, worker, reference):
+    """Preserve the startup requests/hold; bound the maintained exact-count Job."""
+    return {'apiVersion': 'batch/v1', 'kind': 'Job',
+        'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
+        'spec': {'parallelism': 10, 'completions': 10, 'backoffLimit': 0,
+            'activeDeadlineSeconds': 300, 'template': {'metadata': {'labels': labels}, 'spec': {
+                'restartPolicy': 'Never', 'affinity': {'nodeAffinity': {
+                    'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [{
+                        'matchFields': [{'key': 'metadata.name', 'operator': 'In',
+                                         'values': [worker]}]}]}}},
+                'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
+                    'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
+                    'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
+
+
+def check_runtime(record, boot, sandboxes):
+    """Bind the current shim group and configured runc route without inventing exec history."""
+    require(record['boot_id'] == boot and set(record['shims']) == sandboxes,
+            'runtime boot/sandbox set differs')
+    require(Path(record['runc']['path']).is_absolute()
+            and re.fullmatch('[0-9a-f]{64}', record['runc']['sha256'])
+            and record['runc']['version'].startswith('runc version '), 'runc binary differs')
+    processes = [record['containerd'], *record['shims'].values()]
+    require(len({row['pid'] for row in processes}) == len(processes), 'duplicate runtime PID')
+    for row in processes:
+        require(isinstance(row['pid'], int) and not isinstance(row['pid'], bool) and row['pid'] > 0
+                and isinstance(row['start_ticks'], int) and not isinstance(row['start_ticks'], bool)
+                and row['start_ticks'] > 0
+                and re.fullmatch('[0-9a-f]{64}', row['sha256']), 'invalid runtime process')
+    require(Path(record['containerd']['executable']).name == 'containerd', 'containerd differs')
+    for sid, shim in record['shims'].items():
+        argv = shim['argv']
+        require(Path(shim['executable']).name == 'containerd-shim-runc-v2'
+                and argv.count('-id') == 1 and argv.count('-namespace') == 1
+                and argv[argv.index('-id')+1] == sid
+                and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
+
+
+def resource_observation(node, pods, free, worker, names):
+    """Preserve quantity strings and scrape windows; these are discrete query observations."""
+    require(node['metadata']['name'] == worker, 'metrics worker differs')
+    selected = {}
+    def usage(record):
+        values = record['usage']
+        require(set(values) == {'cpu', 'memory'}
+                and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?(?:n|u|m)?', values['cpu'])
+                and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?(?:Ki|Mi|Gi|Ti|K|M|G|T)?',
+                                 values['memory']), 'invalid native metrics quantity')
+    usage(node)
+    require(isinstance(node['timestamp'], str) and bool(node['timestamp'])
+            and isinstance(node['window'], str) and bool(node['window']), 'metrics window missing')
+    for row in pods['items']:
+        name = row['metadata']['name']
+        if name not in names:
+            continue
+        require(name not in selected and row['metadata']['namespace'] == 'default'
+                and bool(row['timestamp']) and bool(row['window']), 'duplicate/invalid Pod metrics')
+        container, = row['containers']
+        require(container['name'] == 'empty', 'metrics container differs')
+        usage(container)
+        selected[name] = row
+    require(set(selected) == names, 'current Pod metrics coverage missing')
+    memory, = (line.split()[1:] for line in free.decode('ascii').splitlines()
+               if line.startswith('Mem:'))
+    require(len(memory) == 6 and all(value.isdecimal() for value in memory),
+            'invalid free byte output')
+    return {'node_metrics': node, 'pod_metrics': selected, 'free_memory_bytes': int(memory[2]),
+            'continuous_coverage': False, 'clock_qualified': False,
+            'scope': ('discrete queries; scrape windows may precede collection; '
+                      'no per-Pod memory claim')}
+
+
+@dataclass
+class _Run:  # pylint: disable=too-many-instance-attributes
+    directory: Path
+    deployment: Deployment
+    controller: GuestBinding
+    worker: GuestBinding
+    reference: str
+    config_digest: str
+    artifacts: dict = field(default_factory=dict)
+    uid: str | None = None
+    attempted: bool = False
+    pod_uids: dict = field(default_factory=dict)
+    cri: dict = field(default_factory=dict)
+    nodes: dict = field(default_factory=dict)
+    proof: dict | None = None
+    serial: int = 0
+    completed: int = 0
+    native_bytes: int = 0
+    deadline: float = field(default_factory=lambda: time.monotonic()+600)
+
+    @property
+    def name(self):
+        """One invocation, one exact Job name."""
+        return 'r12-'+self.directory.name
+
+    @property
+    def labels(self):
+        """Select only the unique invocation, never a latest/name-prefix scan."""
+        return {'io.continuum.run': self.directory.name, 'io.continuum.procedure': 'wasm-memory'}
+
+    @property
+    def request(self):
+        """Use the same immutable request for apply and every continuity check."""
+        return job(self.name, self.labels, shared._hostname(self.worker), self.reference)
+
+    def save(self, name, raw):
+        """Retain bounded original bytes before interpreting native responses."""
+        require(name not in self.artifacts and len(raw) <= 2*1024*1024
+                and self.native_bytes+len(raw) <= 32*1024*1024, 'native receipt bound exceeded')
+        self.native_bytes += len(raw)
+        (self.directory/'benchmark'/name).write_bytes(raw)
+        self.artifacts[name] = 'benchmark/'+name
+        return raw
+
+    def command(self, guest, arguments, *, payload=None, timeout=30):
+        """Use existing capture and preserve raw streams/status before strict validation."""
+        self.serial += 1
+        require(self.serial <= 512, 'command count exceeded')
+        remaining = self.deadline-time.monotonic()
+        require(remaining > 0, 'native work deadline expired')
+        name = f'command-{self.serial:04d}'
+        if payload is not None:
+            self.save(name+'.stdin', payload)
+        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
+                str(self.deployment.ssh_key), '--',
+                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+        try:
+            code, output, error = execution.capture(argv, payload, min(timeout, remaining))
+        except execution.CaptureFailure as failure:
+            self.save(name+'.stdout', failure.stdout)
+            self.save(name+'.stderr', failure.stderr)
+            raise
+        self.save(name+'.stdout', output)
+        self.save(name+'.stderr', error)
+        with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
+            stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
+                                         'argv': list(arguments), 'returncode': code})+b'\n')
+        self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
+        require(code == 0, 'native command failed')
+        if error:
+            if guest.vm_id == self.controller.vm_id and arguments[0] == '/usr/bin/kubectl':
+                accepted = accept_kubectl_trace_stderr(error)
+            else:
+                accepted = guest.vm_id == self.worker.vm_id and kata._ctr_registry_warnings(
+                    arguments, error)
+            require(accepted, 'unexpected native stderr')
+        return output
+
+    def kube(self, *arguments, payload=None):
+        """Controller API calls share the current guest binding and bounded capture."""
+        return self.command(self.controller, ('/usr/bin/kubectl', '--namespace=default',
+                            '--request-timeout=10s', *arguments), payload=payload)
+
+    def check_job(self, record):
+        """Bind the successful create UID before accepting any readback or deletion."""
+        metadata, wanted = record['metadata'], self.request['spec']
+        require(shared._uid(metadata.get('uid')) and metadata['name'] == self.name
+                and metadata.get('namespace') == 'default'
+                and shared._matches_labels(metadata, self.labels)
+                and self.uid in (None, metadata['uid']), 'foreign Job UID')
+        require(all(record['spec'].get(key) == wanted[key] for key in
+                    ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds')),
+                'Job protocol differs')
+        actual, expected = record['spec']['template']['spec'], wanted['template']['spec']
+        require(not any(actual.get(key) for key in ('nodeName', 'runtimeClassName',
+                    'initContainers', 'volumes', 'hostNetwork', 'hostPID', 'hostIPC'))
+                and not actual.get('securityContext') and actual['restartPolicy'] == 'Never'
+                and actual['affinity'] == expected['affinity'] and len(actual['containers']) == 1,
+                'Job scheduling differs')
+        container = actual['containers'][0]
+        require(all(container.get(key) == value for key, value in expected['containers'][0].items())
+                and not any(container.get(key) for key in
+                            ('command', 'args', 'envFrom', 'lifecycle', 'volumeMounts',
+                             'securityContext')),
+                'Job workload differs')
+        return record
+
+    def get_job(self):
+        """Read only this exact name and refuse replacement."""
+        raw = self.kube('get', 'job', self.name, '--ignore-not-found', '-o', 'json')
+        return self.check_job(json.loads(raw)) if raw.strip() else None
+
+    def check_pods(self, rows, *, deleting=False):
+        """Retain all first-observed UIDs and reject replacement or additional attempts."""
+        require(len(rows) <= 10 and self.uid is not None, 'unexpected Pod set')
+        observed = {}
+        wanted = self.request['spec']['template']['spec']
+        for pod in rows:
+            metadata, spec = pod['metadata'], pod['spec']
+            name, uid = metadata['name'], metadata['uid']
+            require(shared._uid(uid) and uid not in observed.values()
+                    and name not in observed and shared._matches_labels(metadata, self.labels)
+                    and any(ref.get('kind') == 'Job' and ref.get('controller') is True
+                            and ref.get('uid') == self.uid
+                            for ref in metadata.get('ownerReferences', []))
+                    and self.pod_uids.get(name) in (None, uid), 'foreign/replaced Pod UID')
+            require(spec.get('nodeName') in (None, shared._hostname(self.worker))
+                    and not spec.get('runtimeClassName') and spec.get('restartPolicy') == 'Never'
+                    and spec.get('affinity') == wanted['affinity'] and len(spec['containers']) == 1
+                    and not spec.get('initContainers') and kata.service_account_projection(spec),
+                    'Pod scheduling differs')
+            require(not any(spec.get(key) for key in
+                            ('hostNetwork', 'hostPID', 'hostIPC', 'securityContext')),
+                    'Pod isolation differs')
+            container = spec['containers'][0]
+            require(all(container.get(key) == value
+                        for key, value in wanted['containers'][0].items())
+                    and not any(container.get(key) for key in ('command', 'args', 'envFrom',
+                                     'lifecycle', 'securityContext')), 'Pod workload differs')
+            states = pod.get('status', {}).get('containerStatuses', [])
+            require(len(states) <= 1, 'extra container status')
+            if states:
+                state, = states
+                require(state['name'] == 'empty' and state['restartCount'] == 0,
+                        'container restart or name differs')
+                waiting = state.get('state', {}).get('waiting')
+                require(not waiting or waiting.get('reason') in
+                        ('ContainerCreating', 'PodInitializing'), 'container waiting error')
+                bound = self.cri.get(uid)
+                require(bound is None or state.get('containerID') ==
+                        'containerd://'+bound['container_id'], 'current container ID changed')
+            if not deleting:
+                require(pod.get('status', {}).get('phase') in ('Pending', 'Running', 'Succeeded'),
+                        'Pod failed or unknown')
+            observed[name] = uid
+        if not deleting:
+            require(set(self.pod_uids.items()) <= set(observed.items()), 'owned Pod disappeared')
+            require(len(set(self.pod_uids) | set(observed)) <= 10, 'additional Pod attempts')
+        self.pod_uids.update(observed)
+        return rows
+
+    def pods(self, *, deleting=False):
+        """The label query is followed by exact ownership/spec/attempt checks."""
+        selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
+        rows = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
+        return self.check_pods(rows, deleting=deleting)
+
+    def application_log(self, pod, *, stage='completed'):
+        """Read the exact current UID/attempt-zero CRI log, preserving its framing."""
+        path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
+        path += '/empty/0.log'
+        row = json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+            payload=canonical_json({'action': 'log', 'path': path})))
+        raw = base64.b64decode(row['data'], validate=True)
+        require(row['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'] and row['path'] == path
+                and row['bytes'] == len(raw) and row['sha256'] == hashlib.sha256(raw).hexdigest(),
+                'application CRI log identity differs')
+        self.save(pod['metadata']['uid']+'.'+stage+'.application.cri', raw)
+        messages = raw_trace.cri_messages(raw)
+        self.save(pod['metadata']['uid']+'.'+stage+'.application.log', messages)
+        return messages.decode().splitlines()
+
+    def execute(self):
+        """Require all ten current containers concurrently Running before native binding."""
+        require(self.get_job() is None, 'Job already exists')
+        selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
+        prior = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
+        require(not prior['items'], 'preexisting labelled Pods')
+        self.attempted = True
+        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+                                                     payload=canonical_json(self.request))))
+        self.uid = created['metadata']['uid']
+        self.deadline = min(self.deadline, time.monotonic()+300)
+        deadline = self.deadline
+        while time.monotonic() < deadline:
+            require(self.get_job() is not None, 'owned Job disappeared')
+            rows = self.pods()
+            if len(rows) == 10 and all(pod['status']['phase'] == 'Running' for pod in rows):
+                break
+            require(not any(pod['status']['phase'] == 'Succeeded' for pod in rows),
+                    'container finished before ten concurrent Running Pods')
+            time.sleep(1)
+        else:
+            raise TimeoutError('Ten concurrent Running Pods were not observed')
+        self.save('running.json', canonical_json(rows))
+        self.bind(rows)
+        loaded = self.pods()
+        require(len(loaded) == 10 and all(row['status']['phase'] == 'Running' for row in loaded),
+                'loaded Pod membership/concurrency differs')
+        self.snapshot('loaded')
+        loaded = self.pods()
+        require(len(loaded) == 10 and all(row['status']['phase'] == 'Running' for row in loaded),
+                'loaded observation straddled container completion')
+        while time.monotonic() < deadline:
+            record = self.get_job()
+            state = record.get('status', {}) if record is not None else {}
+            require(record is not None and not state.get('failed')
+                    and not any(row['type'] == 'Failed' and row['status'] == 'True'
+                                for row in state.get('conditions', [])),
+                    'owned Job failed/disappeared')
+            rows = self.pods()
+            require(state.get('succeeded', 0) <= 10, 'extra Job completions')
+            if (len(rows) == 10 and all(pod['status']['phase'] == 'Succeeded' for pod in rows)
+                and state.get('succeeded') == 10):
+                break
+            time.sleep(1)
+        else:
+            raise TimeoutError('Ten initial containers did not complete')
+        for pod in rows:
+            state, = pod['status']['containerStatuses']
+            terminated = state.get('state', {}).get('terminated', {})
+            require(terminated.get('exitCode') == 0 and state.get('containerID') ==
+                    'containerd://'+self.cri[pod['metadata']['uid']]['container_id'],
+                    'initial container completion differs')
+            require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
+                                                 'Goodbye, World!'], 'Python markers differ')
+        self.pods()
+        self.completed = 10
+        self.save('completed.json', canonical_json({'job': record, 'pods': rows}))
+
+    def node_identities(self):
+        """Bind the two actual Ready nodes, worker pod capacity, UID and boot continuity."""
+        rows = json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+        require(len(rows) == 2, 'expected two Kubernetes nodes')
+        for guest in (self.controller, self.worker):
+            node, = (row for row in rows if row['metadata']['name'] == shared._hostname(guest))
+            require(shared._uid(node['metadata']['uid'])
+                    and [row['address'] for row in node['status']['addresses']
+                         if row['type'] == 'InternalIP'] == [guest.ip]
+                    and any(row['type'] == 'Ready' and row['status'] == 'True'
+                            for row in node['status']['conditions']), 'node not Ready/bound')
+            identity = {'node_uid': node['metadata']['uid'],
+                        'boot_id': node['status']['nodeInfo']['bootID']}
+            require(shared._uid(identity['boot_id'])
+                    and self.nodes.get(guest.vm_id) in (None, identity), 'node UID/boot changed')
+            self.nodes[guest.vm_id] = identity
+            if guest.vm_id == self.worker.vm_id:
+                require(int(node['status']['allocatable']['pods']) >= 10,
+                        'worker lacks ten pod slots')
+        return rows
+
+    def bind(self, rows):
+        """Join current API UIDs through CRI/ctr to the runc shim and live Python process."""
+        boot = self.nodes[self.worker.vm_id]['boot_id']
+        processes, containers = {}, {}
+        config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
+        containerd = config['config']['containerd']
+        runtime = containerd['runtimes']['runc']
+        require(containerd['defaultRuntimeName'] == 'runc'
+                and containerd['snapshotter'] == 'overlayfs'
+                and runtime['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
+        for pod in rows:
+            state, = pod['status']['containerStatuses']
+            require('running' in state['state'], 'application is not Running')
+            cid = state['containerID'].removeprefix('containerd://')
+            require(re.fullmatch('[0-9a-f]{64}', cid), 'invalid current container ID')
+            record = json.loads(self.command(self.worker,
+                ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))
+            sid = record['info']['sandboxID']
+            require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid current sandbox ID')
+            sandbox = json.loads(self.command(self.worker,
+                ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
+            identity = kata.cri_identity(record, sandbox, pod, cid, self.reference,
+                                         self.config_digest)
+            require(record['status']['state'] == 'CONTAINER_RUNNING'
+                    and sandbox['status']['state'] == 'SANDBOX_READY', 'CRI is not Running/Ready')
+            self.cri[pod['metadata']['uid']] = identity
+            for identifier in (sid, cid):
+                info = json.loads(self.command(self.worker, ('sudo', '-n', 'ctr', '--address',
+                    CONTAINERD, '-n', 'k8s.io', 'containers', 'info', identifier)))
+                require(info['ID'] == identifier
+                        and info['Runtime']['Name'] == 'io.containerd.runc.v2'
+                        and info['Snapshotter'] == 'overlayfs' and bool(info['SnapshotKey']),
+                        'actual containerd runtime/snapshot differs')
+                require(identifier == sid or info['Image'] == self.reference,
+                        'actual container image differs')
+                containers[identifier] = info
+            pid = record['info']['pid']
+            require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
+                    'invalid application host PID')
+            native = json.loads(self.command(self.worker,
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+                payload=canonical_json({'action': 'process', 'pid': pid})))
+            process = raw_trace.process_identity(native, boot=boot, container_id=cid)
+            require(process['host_pid'] == pid and process['namespace_pid'] == 1
+                    and Path(process['executable']).name.startswith('python3'),
+                    'Python process identity differs')
+            processes[cid] = process
+            require(self.application_log(pod, stage='started') == [
+                'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
+        require(len(self.cri) == 10 and len({row['sandbox_id'] for row in self.cri.values()}) == 10
+                and len({row['host_pid'] for row in processes.values()}) == 10,
+                'duplicate or incomplete sandbox/application set')
+        tasks = self.command(self.worker, ('sudo', '-n', 'ctr', '--address', CONTAINERD,
+                                          '-n', 'k8s.io', 'tasks', 'list')).decode().splitlines()
+        require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS'], 'task list header differs')
+        task_rows = [row.split() for row in tasks[1:] if row.strip()]
+        for cid, process in processes.items():
+            task, = (row for row in task_rows if row[0] == cid)
+            require(len(task) == 3 and task[1] == str(process['host_pid']) and task[2] == 'RUNNING',
+                    'current containerd task PID differs')
+        sandboxes = {row['sandbox_id'] for row in self.cri.values()}
+        native = json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
+            payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
+                                   'binary': runtime.get('options', {}).get('BinaryName', '')})))
+        check_runtime(native, boot, sandboxes)
+        self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
+                      'application_processes': processes, 'runtime': native,
+                      'containerd': containers, 'loaded_configuration': config}
+        self.save('runtime-proof.json', canonical_json(self.proof))
+
+    def snapshot(self, phase):
+        """Capture native resource responses between exact current-set readbacks."""
+        require(phase in ('baseline', 'loaded'), 'unknown resource phase')
+        self.node_identities()
+        names = set(self.pod_uids) if phase == 'loaded' else set()
+        node = json.loads(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes/'+
+                                   shared._hostname(self.worker)))
+        deadline = min(self.deadline, time.monotonic()+20)
+        while True:
+            pods = json.loads(self.kube('get', '--raw',
+                                       '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
+            if names <= {row['metadata']['name'] for row in pods['items']}:
+                break
+            require(phase == 'loaded' and time.monotonic() < deadline,
+                    'current Pod metrics coverage missing')
+            current = self.pods()
+            require(len(current) == 10 and all(row['status']['phase'] == 'Running'
+                                             for row in current),
+                    'Pod metrics unavailable during concurrent Running interval')
+            time.sleep(1)
+        free = self.command(self.worker, ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
+        self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
+        observation = resource_observation(node, pods, free, shared._hostname(self.worker), names)
+        observation.update(phase=phase, node=self.nodes[self.worker.vm_id],
+                           pod_uids=dict(self.pod_uids) if phase == 'loaded' else {})
+        self.node_identities()
+        self.save(phase+'.json', canonical_json(observation))
+
+    def cleanup(self):
+        """Delete only a bound Job UID; then require all exact owned sandboxes absent."""
+        if not self.attempted:
+            return
+        require(self.uid is not None, 'Unconfirmed create cleanup')
+        self.deadline = time.monotonic()+120
+        if self.get_job() is not None:
+            uri = '/apis/batch/v1/namespaces/default/jobs/'+self.name
+            self.kube('delete', '--raw', uri, '-f', '-',
+                      payload=canonical_json(shared._delete_options(self.uid)))
+        deadline = time.monotonic()+120
+        while time.monotonic() < deadline:
+            api_gone = self.get_job() is None and not self.pods(deleting=True)
+            if api_gone:
+                rows = json.loads(self.command(self.worker,
+                    ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+                owned = {row['sandbox_id'] for row in self.cri.values()}
+                if not any(row['id'] in owned or row.get('metadata', {}).get('uid') in
+                           self.pod_uids.values() for row in rows):
+                    if self.proof:
+                        process_rows = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
+                            for row in self.proof['application_processes'].values()]
+                        process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
+                            for row in self.proof['runtime']['shims'].values()]
+                        gone = json.loads(self.command(self.worker,
+                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
+                            payload=canonical_json({'action': 'gone', 'processes': process_rows})))
+                        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
+                                'cleanup boot changed')
+                        if not gone['absent']:
+                            time.sleep(.5)
+                            continue
+                    self.save('cleanup.json', canonical_json({'job_uid': self.uid,
+                        'pod_uids': self.pod_uids, 'sandbox_ids': sorted(owned), 'absent': True}))
+                    return
+            time.sleep(.5)
+        raise TimeoutError('Owned Job/Pod/sandbox cleanup is unverified')
+
+
+def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
+    """Run the first maintained control using the existing normal benchmark boundary."""
+    # Established dispatcher interface.
+    # pylint: disable=too-many-positional-arguments
+    del runner
+    run, cause, detail = None, None, None
+    status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
+    images, placements = (), ()
+    try:
+        directory = Path(directory)
+        require(re.fullmatch('[0-9a-f]{32}', directory.name), 'invalid invocation token')
+        owner, controller, worker, declarations = planned_scope(experiment, plan)
+        guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
+                                             owner, declarations)
+        image = bound['worker'][1]
+        (directory/'benchmark').mkdir(mode=0o700)
+        run = _Run(directory, deployment, guests[controller], guests[worker],
+                   image.immutable_ref, image.identity.config_digest)
+        run.save('protocol.json', canonical_json({'kind': 'R12PythonRuncStartupControl',
+            'options': OPTIONS, 'preparation': 'verified pre-pull only; no warmup workload',
+            'job_change': ('explicit completions=10/backoffLimit=0; '
+                           'no historical workqueue equivalence'),
+            'cohort': ('maintained corrected Kubernetes derivative; '
+                       'not historical runtime binaries')}))
+        run.save('qualification.json', canonical_json({'functional_control_only': True,
+            'clock_qualified': False, 'scientific_qualified': False, 'matrix_qualified': False,
+            'memory_window_qualified': False, 'historical_equivalence': False}))
+        status = 'launch_failed'
+        run.node_identities()
+        run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
+        inspected = json.loads(run.command(run.worker,
+            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
+        check_cri_image(inspected, run.reference, run.config_digest)
+        images = ({'role': 'worker', 'vm_id': worker,
+            'source_ref': declarations['worker'].source_ref,
+            'manifest_digest': image.identity.manifest_digest,
+            'config_digest': image.identity.config_digest, 'staged_ref': image.immutable_ref,
+            'observed_image_id': inspected['status']['id']},)
+        placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': run.worker.name,
+                       'runtime_node': shared._hostname(run.worker)},)
+        run.snapshot('baseline')
+        status = 'execution_failed'
+        run.execute()
+        run.node_identities()
+        run.cleanup()
+        cleanup, status = 'succeeded', 'succeeded'
+    except BaseException as error:
+        cause, detail = error, str(error) or type(error).__name__
+    finally:
+        if run is not None and cleanup != 'succeeded':
+            try:
+                run.cleanup()
+                cleanup = 'succeeded'
+            except BaseException as error:
+                cleanup, cleanup_detail = 'failed', str(error)
+    evidence = execution.BenchmarkExecution('wasm_memory', dict(OPTIONS), ROLES,
+        dict(run.artifacts) if run else {}, images, placements,
+        {'applications.requested': 10, 'applications.completed': run.completed if run else 0,
+         'runtime.bound_sandboxes': len(run.cri) if run else 0},
+        {'runtime.bound_sandboxes': float(len(run.cri) if run else 0)},
+        status, detail, cleanup, cleanup_detail)
+    if cause is not None or cleanup != 'succeeded':
+        raise execution.BenchmarkFailure(evidence) from cause
+    return evidence
+
+
+def finalize_result(completion):
+    """Publish functional observations and independent cleanup through the portable bundle."""
+    return execution.publish_completion(completion, procedure_id='wasm_memory',
+        expected_artifact_roles=ROLES, missing_detail='R12 control evidence is missing',
+        label='R12 ten-Pod Python/runc startup control')
+
+
+RUNTIME = BenchmarkRuntime('wasm_memory', preflight, run_benchmark, finalize_result)

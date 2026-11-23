@@ -1,0 +1,614 @@
+"""Finite R12 Python/runc control planning and current native identity checks."""
+
+# pylint: disable=missing-function-docstring,missing-class-docstring,protected-access
+# pylint: disable=import-outside-toplevel
+from copy import deepcopy
+from dataclasses import replace
+import json
+import hashlib
+import base64
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+import sys
+from unittest.mock import patch
+
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from input.configuration import yaml_io
+from modules.benchmarks.execution import BenchmarkFailure
+from modules.benchmarks.result_bundle import load_result_bundle
+from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
+from tests.unit import test_kube_kata_runtime
+
+ROOT = Path(__file__).resolve().parents[2]
+PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
+       'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
+       'config_digest': 'sha256:'
+       '965f6590cfe70f8493822da7a2dbe8dc6633497f1d8edcf50e54ca8844646b70'}
+TOKEN = 'a'*32
+UID = 'a0000000-0000-0000-0000-000000000001'
+REF = '127.0.0.1:15300/r12-python-control@'+PIN['source_ref'].partition('@')[2]
+
+
+def run_fixture(root):
+    from modules.benchmarks.wasm_memory import runtime
+    directory = root/TOKEN
+    directory.mkdir(mode=0o700)
+    (directory/'benchmark').mkdir(mode=0o700)
+    return runtime._Run(directory, SimpleNamespace(ssh_key=root/'key', known_hosts=root/'known'),
+        SimpleNamespace(vm_id=1, name='controller', ip='192.0.2.1'),
+        SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2'), REF, PIN['config_digest'])
+
+
+def job_reply(run):
+    record = deepcopy(run.request)
+    record['metadata']['uid'] = UID
+    return record
+
+
+def pod_reply(run, index=0, *, phase='Running'):
+    identifier = f'{index+10:064x}'
+    uid = f'a0000000-0000-0000-0000-{index+10:012d}'
+    spec = deepcopy(run.request['spec']['template']['spec'])
+    if phase != 'Pending':
+        spec['nodeName'] = 'worker'
+    status = {'phase': phase}
+    if phase == 'Running':
+        status['containerStatuses'] = [{'name': 'empty', 'restartCount': 0,
+            'containerID': 'containerd://'+identifier, 'state': {'running': {'startedAt': 'now'}}}]
+    if phase == 'Succeeded':
+        status['containerStatuses'] = [{'name': 'empty', 'restartCount': 0,
+            'containerID': 'containerd://'+identifier,
+            'state': {'terminated': {'exitCode': 0, 'reason': 'Completed'}}}]
+    return {'metadata': {'uid': uid, 'name': 'r12-pod-'+str(index), 'labels': run.labels,
+                        'ownerReferences': [{'kind': 'Job', 'controller': True, 'uid': UID}]},
+            'spec': spec, 'status': status}
+
+
+def prepared(root):
+    options = test_kube_kata_runtime.KubeKataRuntimeTests().options('runc', metrics=True)
+    options.update(kube_deployment='pod', cache_worker=True)
+    documents = {
+        'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
+            'provider': {'name': 'qemu', 'config': {'base_path': str(root/'runtime'),
+                'cpu_pin': True, 'delete_on_exit': True, 'guest_release': '22.04'}}},
+        'software': {'kind': 'ContinuumSoftware', 'schema_version': 1,
+            'software': {'modules': [{'id': 'control', 'type': 'kube_kata',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': options}]}},
+        'experiment': {'kind': 'ContinuumExperiment', 'schema_version': 1,
+            'use': {'environment': './environment.yaml', 'software': './software.yaml'},
+            'run': {'targets': ['infrastructure', 'software', 'benchmark']},
+            'infrastructure': {'clusters': [{'id': 'cloud', 'tier': 'cloud',
+                'resources': {'vms': {'count': 2, 'spec': {
+                    'cores': 8, 'memory_gb': 100, 'cpu_quota': 1.0}}}}]},
+            'benchmark': {'id': 'r12', 'type': 'wasm_memory',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
+                    'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60,
+                    'image_pins': {'worker': PIN}}}},
+    }
+    for name, document in documents.items():
+        (root/(name+'.yaml')).write_text(yaml.safe_dump(document))
+    return prepare_lock(resolve_experiment(root/'experiment.yaml'))
+
+
+class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_actual_resolver_lock_and_normal_runtime_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            lock = prepared(Path(temporary))
+            runtime = load_benchmark_runtime(lock, repo_root=ROOT)
+            self.assertEqual(runtime.procedure_id, 'wasm_memory')
+            self.assertEqual(len(load_software_runtimes(
+                lock.experiment, lock.plan, repo_root=ROOT)), 1)
+            software, benchmark = lock.plan.phases[1:]
+            self.assertEqual((len(software.images), len(software.actions)), (10, 3))
+            self.assertEqual((len(benchmark.images), len(benchmark.actions)), (1, 1))
+            self.assertEqual(benchmark.images[0].target_vm_ids, (2,))
+            for change in ({'pods': 100}, {'pass': 'memory'}, {'arm': 'crun-wamr'},
+                           {'sleep_time': 6000}):
+                experiment = lock.experiment
+                selection = replace(experiment.benchmark,
+                    config={**experiment.benchmark.config, **change})
+                changed = prepare_lock(replace(experiment, benchmark=selection))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    load_benchmark_runtime(changed, repo_root=ROOT)
+
+    def test_exact_scheduler_managed_python_control_job(self):
+        from modules.benchmarks.wasm_memory.runtime import job
+        record = job('r12-owned', {'owned': 'yes'}, 'worker', 'image@sha256:'+'a'*64)
+        self.assertEqual(record['spec']['completions'], 10)
+        self.assertEqual(record['spec']['parallelism'], 10)
+        spec = record['spec']['template']['spec']
+        self.assertNotIn('nodeName', spec)
+        self.assertNotIn('runtimeClassName', spec)
+        container, = spec['containers']
+        self.assertEqual(container['resources'], {'requests': {'cpu': '15m', 'memory': '200Mi'}})
+        self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '60'}])
+        self.assertEqual(container['imagePullPolicy'], 'Never')
+        self.assertNotIn('command', container)
+        self.assertNotIn('args', container)
+
+    def test_shipped_project_case_uses_normal_private_profiles_and_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            home = root/'operator-home'
+            for kind in ('environment', 'software'):
+                path = home/'.continuum/configs/profiles'/kind/'wasm-r12-local.yaml'
+                path.parent.mkdir(parents=True)
+                path.write_bytes((root/(kind+'.yaml')).read_bytes())
+            with patch.object(yaml_io.Path, 'home', return_value=home):
+                lock = prepare_lock(resolve_experiment(
+                    ROOT/'projects/wasm-memory/r12-runc-python-pods010.yaml'))
+            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            self.assertEqual(lock.experiment.benchmark.config['pods'], 10)
+            for change in ({'cpu_pin': False}, {'delete_on_exit': False},
+                           {'guest_release': '20.04'}):
+                experiment = lock.experiment
+                provider = replace(experiment.provider,
+                                   config={**experiment.provider.config, **change})
+                changed = prepare_lock(replace(experiment, provider=provider))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    load_benchmark_runtime(changed, repo_root=ROOT)
+
+    def test_cleanup_uses_uid_precondition_and_waits_for_all_owned_sandboxes(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid, run.attempted = UID, True
+            run.pod_uids = {'current': UID}
+            run.cri = {UID: {'sandbox_id': 'a'*64}}
+            seen = []
+            def command(_guest, argv, **_kwargs):
+                seen.append(argv)
+                return json.dumps({'items': [] if len(seen) > 1 else [
+                    {'id': 'a'*64, 'metadata': {'uid': UID}}]}).encode()
+            with patch.object(runtime._Run, 'get_job', side_effect=[job_reply(run), None, None]), \
+                    patch.object(runtime._Run, 'pods', return_value=[]), \
+                    patch.object(runtime._Run, 'kube') as delete, \
+                    patch.object(runtime._Run, 'command', side_effect=command), \
+                    patch.object(runtime.time, 'sleep'):
+                run.cleanup()
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(json.loads(delete.call_args.kwargs['payload'])['preconditions'],
+                             {'uid': UID})
+            self.assertIn('cleanup.json', run.artifacts)
+
+    def test_primary_failure_and_cleanup_uncertainty_are_independent(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = prepared(root)
+            run = run_fixture(root)
+            (run.directory/'benchmark').rmdir()
+            image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+                config_digest=PIN['config_digest'],
+                manifest_digest=PIN['source_ref'].split('@')[1]))
+            primary = RuntimeError('lost create reply')
+            def execute():
+                run.attempted = True
+                raise primary
+            with patch.object(runtime.shared, '_bound_images', return_value=(
+                    {1: run.controller, 2: run.worker}, {'worker': (None, image)})), \
+                    patch.object(runtime, '_Run', return_value=run), \
+                    patch.object(run, 'node_identities'), patch.object(run, 'snapshot'), \
+                    patch.object(run, 'command', return_value=b'{"status":{"id":"native"}}'), \
+                    patch.object(runtime, 'check_cri_image'), \
+                    patch.object(run, 'execute', side_effect=execute), \
+                    self.assertRaises(BenchmarkFailure) as caught:
+                runtime.run_benchmark(lock.experiment, lock.plan, None, None,
+                                      (), None, run.directory)
+            self.assertIs(caught.exception.__cause__, primary)
+            self.assertEqual(caught.exception.evidence.detail, 'lost create reply')
+            self.assertEqual(caught.exception.evidence.cleanup, 'failed')
+            self.assertIn('Unconfirmed create', caught.exception.evidence.cleanup_detail)
+            self.assertEqual(caught.exception.evidence.metrics, {'runtime.bound_sandboxes': 0.0})
+
+    def test_normal_completion_publishes_portable_counts_without_timing_metrics(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            lock = prepared(root)
+            run = run_fixture(root)
+            (run.directory/'benchmark').rmdir()
+            declaration = lock.plan.phases[-1].images[0]
+            image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+                config_digest=PIN['config_digest'],
+                manifest_digest=PIN['source_ref'].partition('@')[2]))
+            events = []
+            def command(_guest, argv, **_kwargs):
+                events.append(argv[3])
+                if 'commands.jsonl' not in run.artifacts:
+                    run.save('commands.jsonl', b'{}\n')
+                return json.dumps({'status': {'id': PIN['config_digest'],
+                                              'repoDigests': [REF]}}).encode()
+            def snapshot(phase):
+                events.append(phase)
+                run.save(phase+'.json', b'{"synthetic":true}\n')
+            def execute():
+                events.append('execute')
+                snapshot('loaded')
+                run.completed = 10
+                run.cri = {str(index): {} for index in range(10)}
+                for role in ('running.json', 'runtime-proof.json', 'completed.json'):
+                    run.save(role, b'{"synthetic":true}\n')
+            def cleanup():
+                events.append('cleanup')
+                run.save('cleanup.json', b'{"synthetic":true}\n')
+            with patch.object(runtime.shared, '_bound_images', return_value=(
+                    {1: run.controller, 2: run.worker}, {'worker': (declaration, image)})), \
+                    patch.object(runtime, '_Run', return_value=run), \
+                    patch.object(run, 'node_identities'), \
+                    patch.object(run, 'snapshot', side_effect=snapshot), \
+                    patch.object(run, 'command', side_effect=command), \
+                    patch.object(run, 'execute', side_effect=execute), \
+                    patch.object(run, 'cleanup', side_effect=cleanup):
+                evidence = runtime.run_benchmark(lock.experiment, lock.plan, None, None,
+                                                 (), None, run.directory)
+            self.assertEqual(events,
+                             ['pull', 'inspecti', 'baseline', 'execute', 'loaded', 'cleanup'])
+            (run.directory/'experiment_lock.json').write_bytes(lock.serialized)
+            completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
+                directory=run.directory, phase_completed='benchmark', cleanup='verified',
+                teardown_failure=None, delete_requested=True, run_id=TOKEN,
+                lock_sha256=hashlib.sha256(lock.serialized).hexdigest())
+            runtime.finalize_result(completion)
+            bundle = load_result_bundle(run.directory)
+            result = json.loads((run.directory/'result.json').read_bytes())
+            self.assertTrue(result['acceptance']['passed'])
+            self.assertEqual(result['counts']['applications.completed'], 10)
+            self.assertEqual(result['metrics'], {'runtime.bound_sandboxes': 10.0})
+            self.assertFalse(any('seconds' in key for key in result['metrics']))
+            self.assertTrue(bundle)
+            qualification = json.loads((run.directory/'benchmark/qualification.json').read_bytes())
+            self.assertFalse(qualification['scientific_qualified'])
+            self.assertFalse(qualification['memory_window_qualified'])
+
+    def test_fixed_native_process_exit_check_uses_start_ticks_not_pid_reuse(self):
+        from modules.benchmarks.wasm_memory import runtime
+        raw = Path('/proc/self/stat').read_bytes()
+        ticks = int(raw[raw.rfind(b')')+2:].split()[19])
+        for expected, absent in ((ticks, False), (ticks+1, True)):
+            status, output, error = runtime.execution.capture(
+                [sys.executable, '-I', '-B', '-c', runtime.NATIVE],
+                json.dumps({'action': 'gone', 'processes': [
+                    {'pid': os.getpid(), 'start_ticks': expected}]}).encode(), 5)
+            self.assertEqual((status, error), (0, b''))
+            self.assertEqual(json.loads(output)['absent'], absent)
+
+    def test_current_pods_refuse_replacement_restarts_and_injected_workloads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            rows = [pod_reply(run, index) for index in range(10)]
+            run.check_pods(rows)
+            for mutation in ('uid', 'restart', 'node', 'image', 'extra', 'init'):
+                bad = deepcopy(rows)
+                if mutation == 'uid':
+                    bad[0]['metadata']['uid'] = 'b0000000-0000-0000-0000-000000000001'
+                elif mutation == 'restart':
+                    bad[0]['status']['containerStatuses'][0]['restartCount'] = 1
+                elif mutation == 'node':
+                    bad[0]['spec']['nodeName'] = 'foreign'
+                elif mutation == 'image':
+                    bad[0]['spec']['containers'][0]['image'] = 'foreign:latest'
+                elif mutation == 'extra':
+                    bad.append(pod_reply(run, 10))
+                else:
+                    bad[0]['spec']['initContainers'] = [{'name': 'foreign'}]
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    run.check_pods(bad)
+            self.assertEqual(len(run.pod_uids), 10)
+
+    def test_create_uid_is_bound_before_any_reread_and_unbound_cleanup_refuses_adoption(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            def reread():
+                if not run.attempted:
+                    self.assertIsNone(run.uid)
+                    return None
+                self.assertEqual(run.uid, UID)
+                replacement = job_reply(run)
+                replacement['metadata']['uid'] = 'b0000000-0000-0000-0000-000000000001'
+                return run.check_job(replacement)
+            reply = json.dumps(job_reply(run)).encode()
+            with patch.object(runtime._Run, 'kube', side_effect=[b'{"items":[]}', reply]), \
+                    patch.object(runtime._Run, 'get_job', side_effect=reread):
+                with self.assertRaisesRegex(ValueError, 'Job UID'):
+                    run.execute()
+            run.uid = None
+            with patch.object(runtime._Run, 'get_job') as query:
+                with self.assertRaisesRegex(ValueError, 'Unconfirmed create'):
+                    run.cleanup()
+                query.assert_not_called()
+
+    def test_execute_waits_for_job_accounting_after_exact_ten_pods_complete(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            pending = [pod_reply(run, 0, phase='Pending')]
+            running = [pod_reply(run, index) for index in range(10)]
+            completed = [pod_reply(run, index, phase='Succeeded') for index in range(10)]
+            record = job_reply(run)
+            record['status'] = {'succeeded': 10}
+            lagged = deepcopy(record)
+            lagged['status']['succeeded'] = 0
+            def pods():
+                return run.check_pods(next(observations))
+            def bind(rows):
+                run.cri = {pod['metadata']['uid']: {'container_id':
+                    pod['status']['containerStatuses'][0]['containerID'].partition('://')[2]}
+                    for pod in rows}
+            observations = iter([pending, running, running, running,
+                                 completed, completed, completed])
+            replies = [b'{"items":[]}', json.dumps(record).encode()]
+            with patch.object(runtime._Run, 'kube', side_effect=replies) as api, \
+                    patch.object(runtime._Run, 'get_job',
+                                 side_effect=[None, record, record, lagged, record]), \
+                    patch.object(runtime._Run, 'pods', side_effect=pods), \
+                    patch.object(runtime._Run, 'bind', side_effect=bind) as bound, \
+                    patch.object(runtime._Run, 'snapshot') as snapshot, \
+                    patch.object(runtime._Run, 'application_log', return_value=[
+                        'Hello, World!', 'Sleeping for 60 seconds', 'Goodbye, World!']), \
+                    patch.object(runtime.time, 'sleep'):
+                run.execute()
+            self.assertEqual(bound.call_count, 1)
+            self.assertEqual(snapshot.call_args.args[0], 'loaded')
+            self.assertEqual(run.completed, 10)
+            self.assertEqual(len(run.pod_uids), 10)
+            self.assertIn('completed.json', run.artifacts)
+            self.assertEqual(api.call_args_list[1].args, ('create', '-f', '-', '-o', 'json'))
+
+    def test_partial_running_set_never_becomes_a_successful_control(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.deadline = 1000
+            record = job_reply(run)
+            partial = [pod_reply(run, index) for index in range(9)]
+            with patch.object(runtime._Run, 'kube', side_effect=[
+                    b'{"items":[]}', json.dumps(record).encode()]), \
+                    patch.object(runtime._Run, 'get_job', side_effect=[None, record]), \
+                    patch.object(runtime._Run, 'pods', return_value=partial), \
+                    patch.object(runtime._Run, 'bind') as bind, \
+                    patch.object(runtime.time, 'monotonic', side_effect=[0, 0, 301]), \
+                    patch.object(runtime.time, 'sleep'), self.assertRaises(TimeoutError):
+                run.execute()
+            bind.assert_not_called()
+            self.assertEqual(run.completed, 0)
+            self.assertEqual(run.uid, UID)
+
+    def test_cleanup_refuses_replaced_job_without_sending_delete(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid, run.attempted = UID, True
+            record = job_reply(run)
+            record['metadata']['uid'] = 'b0000000-0000-0000-0000-000000000001'
+            reply = json.dumps(record).encode()
+            with patch.object(runtime._Run, 'kube', return_value=reply) as api:
+                with self.assertRaisesRegex(ValueError, 'Job UID'):
+                    run.cleanup()
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(api.call_args.args[:2], ('get', 'job'))
+
+    def test_existing_job_or_labelled_pods_are_refused_before_any_create(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            with patch.object(runtime._Run, 'get_job', return_value=job_reply(run)), \
+                    patch.object(runtime._Run, 'kube') as api, \
+                    self.assertRaisesRegex(ValueError, 'already exists'):
+                run.execute()
+            api.assert_not_called()
+            self.assertFalse(run.attempted)
+            with patch.object(runtime._Run, 'get_job', return_value=None), \
+                    patch.object(runtime._Run, 'kube', return_value=b'{"items":[{}]}') as api, \
+                    self.assertRaisesRegex(ValueError, 'labelled Pods'):
+                run.execute()
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(api.call_args.args[:2], ('get', 'pods'))
+            self.assertFalse(run.attempted)
+            self.assertIsNone(run.uid)
+
+    def test_current_create_uses_existing_two_record_policy_after_zero_status(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            lines = []
+            for index, (source, code) in enumerate((('kubectl.go:32', '0400'),
+                                                   ('kubectl.go:38', '0402'))):
+                lines.append(f'I1123 19:00:00.123456    1234 {source}] '
+                    f'%!s(int64={1795460400000000000+index}) [CONTINUUM] {code}\n')
+            stderr = ''.join(lines).encode()
+            with patch.object(runtime.execution, 'capture', return_value=(0, b'{}', stderr)):
+                self.assertEqual(run.kube('create', '-f', '-', '-o', 'json',
+                    payload=json.dumps(run.request).encode()), b'{}')
+            self.assertEqual((run.directory/'benchmark/command-0001.stderr').read_bytes(), stderr)
+            for code, wrong in ((1, stderr), (0, stderr.replace(b'0402', b'0401 job=foreign')),
+                                (0, stderr+b'warning\n')):
+                result = (code, b'{}', wrong)
+                with self.subTest(code=code, wrong=wrong), \
+                        patch.object(runtime.execution, 'capture', return_value=result), \
+                        self.assertRaises(ValueError):
+                    run.kube('create', '-f', '-', '-o', 'json',
+                             payload=json.dumps(run.request).encode())
+
+    def test_create_conflict_or_lost_reply_never_adopts_a_readback_uid(self):
+        from modules.benchmarks.wasm_memory import runtime
+        replies = ((1, b'', b'Error from server (AlreadyExists): jobs.batch already exists\n'),
+                   (0, b'invalid JSON', b''),
+                   runtime.execution.CaptureFailure(RuntimeError('lost reply'), b'partial', b''))
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                with patch.object(runtime.execution, 'capture', side_effect=[
+                        (0, b'', b''), (0, b'{"items":[]}', b''), reply]), \
+                        self.assertRaises(Exception):
+                    run.execute()
+                self.assertTrue(run.attempted)
+                self.assertIsNone(run.uid)
+                self.assertIn('command-0003.stdout', run.artifacts)
+                with patch.object(runtime._Run, 'get_job') as reread, \
+                        self.assertRaisesRegex(ValueError, 'Unconfirmed create'):
+                    run.cleanup()
+                reread.assert_not_called()
+
+    def test_discrete_resource_snapshot_binds_current_nodes_and_exact_loaded_names(self):
+        from modules.benchmarks.wasm_memory import runtime
+        node = {'metadata': {'name': 'worker'}, 'timestamp': '2026-11-23T12:00:00Z',
+                'window': '15s', 'usage': {'cpu': '100000n', 'memory': '200000Ki'}}
+        pods = {'items': [{'metadata': {'name': 'pod-'+str(index), 'namespace': 'default'},
+            'timestamp': node['timestamp'], 'window': '15s', 'containers': [{'name': 'empty',
+                'usage': {'cpu': '1m', 'memory': '12Mi'}}]} for index in range(10)]}
+        raw = (b'              total used free shared buff/cache available\n'
+               b'Mem: 1000 200 500 0 300 700\nSwap: 0 0 0\n')
+        result = runtime.resource_observation(node, pods, raw, 'worker',
+                                              {'pod-'+str(i) for i in range(10)})
+        self.assertEqual(result['free_memory_bytes'], 500)
+        self.assertEqual(len(result['pod_metrics']), 10)
+        self.assertFalse(result['continuous_coverage'])
+        for mutation in ('unit', 'missing', 'duplicate', 'foreign', 'negative'):
+            changed = deepcopy(pods)
+            if mutation == 'unit':
+                changed['items'][0]['containers'][0]['usage']['memory'] = '12unknown'
+            elif mutation == 'missing':
+                changed['items'].pop()
+            elif mutation == 'duplicate':
+                changed['items'][1] = changed['items'][0]
+            elif mutation == 'foreign':
+                changed['items'][0]['containers'][0]['name'] = 'foreign'
+            else:
+                changed['items'][0]['containers'][0]['usage']['cpu'] = '-1m'
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                runtime.resource_observation(node, changed, raw, 'worker',
+                                              {'pod-'+str(i) for i in range(10)})
+
+    def test_local_archive_pin_preserves_exact_python_leaf_and_rejects_wrong_identity(self):
+        from modules.benchmarks.wasm_memory import descriptor
+        options = {**descriptor.OPTIONS, 'image_pins': {'worker': {
+            **PIN, 'source_ref': 'oci-archive:/private/python.oci.tar@'+
+            PIN['source_ref'].partition('@')[2]}}}
+        descriptor.resolve_options(options, 'fixture', 'config')
+        for change in ({'pods': 10.0}, {'pods': True}, {'unexpected': 1}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+        options['image_pins']['worker']['source_ref'] = 'docker.io/foreign/python@'+ \
+            PIN['source_ref'].partition('@')[2]
+        with self.assertRaises(ValueError):
+            descriptor.resolve_options(options, 'fixture', 'config')
+
+    def test_real_capture_retains_nonzero_and_unexpected_stderr_before_refusal(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            capture = runtime.execution.capture
+            for code, stderr in ((1, b''), (0, b'unknown warning\n')):
+                def child(_argv, payload, timeout, code=code, stderr=stderr):
+                    return capture([sys.executable, '-c',
+                        'import os;os.write(1,b"native");os.write(2,'+repr(stderr)+
+                        ');raise SystemExit('+str(code)+')'], payload, timeout)
+                with patch.object(runtime.execution, 'capture', side_effect=child), \
+                        self.assertRaises(ValueError):
+                    run.command(run.worker, ('/usr/bin/true',))
+                self.assertEqual((run.directory/f'benchmark/command-{run.serial:04d}.stdout')
+                                 .read_bytes(), b'native')
+                self.assertEqual(json.loads((run.directory/'benchmark/commands.jsonl')
+                    .read_bytes().splitlines()[-1])['returncode'], code)
+
+    def test_bind_joins_ten_current_cri_ctr_process_and_runc_records(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
+            pods = run.check_pods([pod_reply(run, i) for i in range(10)])
+            cids = [f'{i+10:064x}' for i in range(10)]
+            sids = [f'{i+100:064x}' for i in range(10)]
+            def command(_guest, argv, *, payload=None, **_kwargs):
+                # Native-shaped replies cover the fixed command matrix, not an execution mock API.
+                # pylint: disable=too-many-return-statements
+                if argv[-1] == 'info' and argv[2] == 'crictl':
+                    return json.dumps({'config': {'containerd': {'defaultRuntimeName': 'runc',
+                        'snapshotter': 'overlayfs', 'runtimes': {'runc': {
+                            'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}).encode()
+                if argv[2:4] == ('crictl', 'inspect'):
+                    cid = argv[-1]
+                    index = cids.index(cid)
+                    pod = pods[index]
+                    return json.dumps({'status': {'id': cid, 'metadata': {'name': 'empty',
+                        'attempt': 0}, 'state': 'CONTAINER_RUNNING',
+                        'imageRef': PIN['config_digest'],
+                        'labels': {'io.kubernetes.pod.uid': pod['metadata']['uid']},
+                        'logPath': '/var/log/pods/default_'+pod['metadata']['name']+'_'+
+                            pod['metadata']['uid']+'/empty/0.log'},
+                        'info': {'sandboxID': sids[index], 'pid': 1000+index}}).encode()
+                if argv[2:4] == ('crictl', 'inspectp'):
+                    index = sids.index(argv[-1])
+                    pod = pods[index]
+                    return json.dumps({'status': {'id': argv[-1], 'state': 'SANDBOX_READY',
+                        'metadata': {'uid': pod['metadata']['uid'], 'name': pod['metadata']['name'],
+                                     'namespace': 'default', 'attempt': 0}}}).encode()
+                if argv[-2:] == ('tasks', 'list'):
+                    return ('TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
+                        for i, cid in enumerate(cids))).encode()
+                if 'containers' in argv:
+                    return json.dumps({'ID': argv[-1], 'Runtime': {'Name': 'io.containerd.runc.v2'},
+                        'Image': REF, 'Snapshotter': 'overlayfs', 'SnapshotKey': argv[-1]}).encode()
+                request = json.loads(payload)
+                if request['action'] == 'process':
+                    index = request['pid']-1000
+                    return json.dumps({'boot_id': UID, 'host_pid': request['pid'],
+                        'namespace_pid': 1,
+                        'start_ticks': 10+index, 'executable': '/usr/local/bin/python3.9',
+                        'executable_sha256': 'a'*64, 'cmdline_sha256': 'b'*64,
+                        'cgroup': '0::/kubepods/'+cids[index]}).encode()
+                if request['action'] == 'log':
+                    raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
+                           b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n')
+                    return json.dumps({'boot_id': UID, 'path': request['path'], 'bytes': len(raw),
+                        'sha256': hashlib.sha256(raw).hexdigest(),
+                        'data': base64.b64encode(raw).decode()}).encode()
+                return json.dumps({'boot_id': UID, 'containerd': {'pid': 100, 'start_ticks': 10,
+                    'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
+                    'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'},
+                    'shims': {sid: {'pid': 200+i, 'start_ticks': 20+i, 'sha256': 'c'*64,
+                        'executable': '/usr/bin/containerd-shim-runc-v2',
+                        'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
+                        for i, sid in enumerate(sids)}}).encode()
+            with patch.object(runtime._Run, 'command', side_effect=command):
+                run.bind(pods)
+            self.assertEqual(len(run.cri), 10)
+            self.assertEqual(len(run.proof['application_processes']), 10)
+            self.assertEqual(len(run.proof['containerd']), 20)
+            self.assertIn('runtime-proof.json', run.artifacts)
+            compile(runtime.NATIVE, '<fixed-native>', 'exec')
+
+    def test_native_runc_proof_requires_exact_shim_sid_process_and_boot(self):
+        from modules.benchmarks.wasm_memory import runtime
+        proof = {'boot_id': UID, 'runc': {'path': '/usr/bin/runc', 'sha256': 'a'*64,
+            'version': 'runc version 1.1.12\n'}, 'containerd': {'pid': 100,
+            'start_ticks': 10, 'executable': '/usr/bin/containerd', 'sha256': 'b'*64},
+            'shims': {'c'*64: {'pid': 200, 'start_ticks': 20,
+                'executable': '/usr/bin/containerd-shim-runc-v2', 'sha256': 'd'*64,
+                'argv': ['/usr/bin/containerd-shim-runc-v2', '-namespace', 'k8s.io',
+                         '-id', 'c'*64, '-address', '/run/containerd/containerd.sock']}}}
+        runtime.check_runtime(proof, UID, {'c'*64})
+        for field in ('boot', 'sid', 'runtime', 'hash'):
+            changed = deepcopy(proof)
+            if field == 'boot':
+                changed['boot_id'] = 'other'
+            elif field == 'sid':
+                changed['shims']['c'*64]['argv'][4] = 'e'*64
+            elif field == 'runtime':
+                changed['shims']['c'*64]['executable'] = '/usr/bin/kata-shim'
+            else:
+                changed['runc']['sha256'] = 'bad'
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                runtime.check_runtime(changed, UID, {'c'*64})
