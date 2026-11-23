@@ -26,6 +26,7 @@ from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.empty_kata import timing_inputs
 from modules.benchmarks.empty_kata.descriptor import OPTIONS, _resolve_options
 from modules.benchmarks.image_classification import runtime as shared
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -45,7 +46,8 @@ SHIM = '/opt/kata/bin/containerd-shim-kata-v2'
 CONTAINERD = '/run/containerd/containerd.sock'
 ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
-HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json')
+HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json',
+                      'timing-inputs.json')
 
 
 def _ctr_registry_warnings(arguments, stderr):
@@ -248,11 +250,12 @@ class _Run:
     peak_running: int = 0
     phase_deadline: float | None = None
 
-    def save(self, name, raw):
+    def save(self, name, raw, *, artifact_role=None):
         """Retain every receipt before interpreting it."""
-        trace.require(name not in self.artifacts, 'Duplicate one-pod receipt')
+        role = name if artifact_role is None else artifact_role
+        trace.require(role not in self.artifacts, 'Duplicate one-pod receipt')
         (self.directory/'benchmark'/name).write_bytes(raw)
-        self.artifacts[name] = 'benchmark/'+name
+        self.artifacts[role] = 'benchmark/'+name
         return raw
 
     def command(self, guest, arguments, *, payload=None, timeout=30):
@@ -1040,8 +1043,25 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         run.cleanup()
         time.sleep(10)
         status = 'execution_failed'
-        run.execute(warmup=False)
-        run.nodes()
+        capture = timing_inputs.Capture(run, software, phase, staged, forwards) \
+            if run.applications == 100 else None
+        primary = None
+        try:
+            if capture is not None:
+                capture.begin()
+            run.execute(warmup=False)
+            run.nodes()
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            if capture is not None and capture.started:
+                try:
+                    capture.finish()
+                except BaseException as error:
+                    if primary is None:
+                        raise
+                    primary.add_note('R04 raw timing collection: '+str(error))
         run.cleanup()
         cleanup = 'succeeded'
         status = 'missing_required_data'
