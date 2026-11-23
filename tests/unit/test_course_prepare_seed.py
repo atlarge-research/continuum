@@ -1,0 +1,341 @@
+"""Offline course admission, normal planning and guarded cache publication."""
+
+# Fixtures intentionally exercise the adapter's private, non-public seams.
+# pylint: disable=protected-access
+from contextlib import contextmanager, ExitStack
+from copy import deepcopy
+import hashlib
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from input.configuration.runtime_receipt import canonical_json
+from modules.infrastructure.qemu.placement import HostCapacity
+from projects.course import prepare_seed as seed
+from tests.unit.test_owned_plan import pilot_pin_fixture
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _metadata():
+    return {'schema_version': 1, 'status': 'ready', 'guest_user': 'new_login',
+            'base_install_playbooks': ['stock'], 'base_install_fingerprints': [],
+            'base_recipe_inputs': {'registry': '127.0.0.1:5000', 'canonical_variables': {
+                'username': 'new_login', 'continuum_username': 'student',
+                'continuum_repo_root': '.', 'package': '1.27.0-2.1'}}}
+
+
+def _hash(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+@contextmanager
+def _guard(_launch):
+    yield lambda: None
+
+
+class CoursePrepareSeedTests(unittest.TestCase):
+    """Keep native host commands inert while exercising actual files and planners."""
+
+    def setUp(self):
+        # pylint: disable-next=consider-using-with
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.donor = self.root/'donor'
+        self.donor.mkdir()
+        self.workspace = self.root/'workspace'
+        self.workspace.mkdir(mode=0o755)
+        self.evidence = self.root/'results'
+        self.evidence.mkdir(mode=0o700)
+        self.expected = _metadata()
+        original = deepcopy(self.expected)
+        original['guest_user'] = 'old_login'
+        original['base_recipe_inputs']['canonical_variables'].update(
+            username='old_login', continuum_username='instructor', continuum_repo_root='/old')
+        payloads = {'os': b'fixed OS', 'base': b'portable base',
+                    'marker': canonical_json(original)+b'\n'}
+        self.paths = {}
+        for role, raw in payloads.items():
+            path = self.donor/seed._NAMES[role]
+            path.write_bytes(raw)
+            path.chmod(0o600)
+            self.paths[role] = path
+        self.original = {**seed.ORIGINAL, 'os_sha256': _hash(payloads['os']),
+                         'ready_marker_sha256': _hash(payloads['marker'])}
+        self.document = {
+            'kind': 'ContinuumCoursePortableSeed', 'schema_version': 1,
+            'original': self.original,
+            'files': {role: {'name': self.paths[role].name, 'bytes': len(raw),
+                             'sha256': _hash(raw)} for role, raw in payloads.items()},
+            'backing': 'ubuntu2004.qcow2', 'sealing_proof_sha256': seed.SEALING_PROOF_SHA256,
+            'comparison': {'tool': 'qemu-img compare',
+                           'original_sha256': self.original['base_sha256'],
+                           'portable_sha256': _hash(payloads['base']), 'returncode': 0,
+                           'stdout': 'Images are identical.\n', 'stderr': ''},
+        }
+        self.receipt = self.donor/'course-donor.json'
+        self._receipt()
+        self.options = {'receipt': self.receipt, 'receipt_sha256': self.receipt_sha,
+                        'os_image': self.paths['os'], 'base_image': self.paths['base'],
+                        'ready_marker': self.paths['marker']}
+        self.commands = []
+        self.backing = 'ubuntu2004.qcow2'
+        self.extra_data = False
+
+    def _receipt(self):
+        self.receipt.write_bytes(canonical_json(self.document)+b'\n')
+        self.receipt.chmod(0o600)
+        self.receipt_sha = _hash(self.receipt.read_bytes())
+
+    def _native(self, arguments, **_kwargs):
+        self.commands.append(arguments)
+        stdout = ''
+        if arguments[0] == 'qemu-img':
+            if arguments[1] == 'info':
+                info = {'format': 'qcow2', 'format-specific': {'data': {}}}
+                if Path(arguments[-1]).name != 'ubuntu2004.qcow2':
+                    info.update({'backing-filename': self.backing,
+                                 'backing-filename-format': 'qcow2'})
+                if self.extra_data:
+                    info['format-specific']['data']['data-file'] = 'foreign'
+                stdout = json.dumps(info)
+            else:
+                self.assertEqual(Path(arguments[-1]).read_bytes(),
+                                 Path(arguments[-2]).read_bytes())
+                stdout = 'Images are identical.\n'
+        elif arguments[0] == 'setfacl':
+            if '--set' in arguments:
+                Path(arguments[-1]).chmod(0o710)
+        elif arguments[0] == 'getfacl':
+            name = Path(arguments[-1]).name
+            acl = {'images': ('user::rwx', 'group::r-x', 'other::r-x'),
+                   'tmp': ('user::rwx', 'group::---', 'other::---')}.get(
+                       name, ('user::rwx', 'user:999:--x', 'group::---',
+                              'mask::--x', 'other::---'))
+            stdout = '\n'.join(acl)+'\n'
+        else:
+            self.fail(f'Unexpected native command: {arguments}')
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr='')
+
+    @contextmanager
+    def _patches(self):
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(seed, 'ORIGINAL', self.original))
+            stack.enter_context(patch.object(seed, '_source_digest',
+                                             return_value=seed.STOCK_SOURCE_SHA256))
+            stack.enter_context(patch.object(seed.subprocess, 'run', side_effect=self._native))
+            yield stack
+
+    def _admit(self):
+        return seed.donor_inputs(**self.options)
+
+    @contextmanager
+    def _import(self):
+        with self._patches() as stack:
+            admission = SimpleNamespace(base_path=self.workspace, evidence_root=self.evidence,
+                                        libvirt_uid=999)
+            resource = SimpleNamespace(spec=SimpleNamespace(cores=2))
+            guest = SimpleNamespace(placement=SimpleNamespace(resource=resource))
+            launch = SimpleNamespace(owner=SimpleNamespace(), config={}, guests=(guest,))
+            stack.enter_context(patch.object(seed, '_destination', return_value=(
+                SimpleNamespace(serialized=b'normal lock'), admission, launch,
+                'base', self.expected)))
+            stack.enter_context(patch.object(seed.runtime, '_owner_guards', _guard))
+            stack.enter_context(patch.object(seed.pilot, '_invocation'))
+            stack.enter_context(patch.object(seed.pilot, '_validate_host'))
+            stack.enter_context(patch.object(seed.pilot, '_record_invocation'))
+            inventory = stack.enter_context(patch.object(
+                seed.qemu, 'inspect_fresh_start', return_value=frozenset({'protected'})))
+            stack.enter_context(patch.object(seed.qemu, '_expected_base_image_metadata',
+                                             return_value=self.expected))
+            yield inventory
+
+    def test_only_four_reviewed_transport_fields_can_change(self):
+        """Projection cannot hide packages, extra scalars, templates or bool/int aliases."""
+        original = json.loads(self.paths['marker'].read_bytes())
+        with self._patches():
+            seed.compatible_metadata(original, self.expected)
+            for field, value in (('package', 'different'), ('extra', False), ('username', '{{x}}')):
+                bad = deepcopy(self.expected)
+                bad['base_recipe_inputs']['canonical_variables'][field] = value
+                with self.subTest(field=field), self.assertRaises(ValueError):
+                    seed.compatible_metadata(original, bad)
+            bad = deepcopy(self.expected)
+            bad['schema_version'] = True
+            with self.assertRaises(ValueError):
+                seed.compatible_metadata(original, bad)
+
+    def test_unknown_stock_footprint_is_refused(self):
+        """Arbitrary matching JSON cannot replace the closed stock source cohort."""
+        with self.assertRaisesRegex(ValueError, 'source footprint'):
+            seed.compatible_metadata(self.expected, self.expected)
+
+    def test_donor_pins_and_duplicate_or_unknown_fields_are_strict(self):
+        """Caller hash, original provenance and exact receipt shape are required."""
+        with self._patches():
+            self._admit()
+            for mutate in (lambda d: d.update(extra=1),
+                           lambda d: d.update(schema_version=True),
+                           lambda d: d.update(sealing_proof_sha256='0'*64),
+                           lambda d: d['comparison'].update(returncode=False),
+                           lambda d: d['files']['base'].update(bytes=True)):
+                before = deepcopy(self.document)
+                mutate(self.document)
+                self._receipt()
+                self.options['receipt_sha256'] = self.receipt_sha
+                with self.assertRaises(ValueError):
+                    self._admit()
+                self.document = before
+            self.receipt.write_text('{"kind":1,"kind":2}')
+            self.options['receipt_sha256'] = _hash(self.receipt.read_bytes())
+            with self.assertRaisesRegex(ValueError, 'Duplicate'):
+                self._admit()
+
+    def test_changed_file_symlink_and_foreign_backing_are_refused(self):
+        """External data, absolute backing and final symlinks cannot enter the cache."""
+        with self._patches():
+            for backing in ('/foreign/ubuntu2004.qcow2', '../ubuntu2004.qcow2'):
+                self.backing = backing
+                with self.assertRaisesRegex(ValueError, 'backing'):
+                    self._admit()
+            self.backing = 'ubuntu2004.qcow2'
+            self.extra_data = True
+            with self.assertRaisesRegex(ValueError, 'format'):
+                self._admit()
+            self.extra_data = False
+            self.paths['base'].write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'bytes differ'):
+                self._admit()
+            self.paths['base'].unlink()
+            self.paths['base'].symlink_to(self.paths['os'])
+            with self.assertRaises(OSError):
+                self._admit()
+
+    def test_import_preserves_donor_and_publishes_normal_cache_only(self):
+        """Full filesystem path retains donor bytes and builds a destination ready marker."""
+        before = {path: path.read_bytes() for path in (*self.paths.values(), self.receipt)}
+        with self._import():
+            result_path = seed.import_seed('fixture', **self.options)
+        result = json.loads(result_path.read_bytes())
+        self.assertEqual(result['status'], 'cache_published')
+        self.assertFalse(result['deployment_completed'])
+        self.assertFalse(result['guest_login_verified'])
+        images = self.workspace/'.continuum/images'
+        self.assertEqual(json.loads((images/'base.meta.json').read_bytes()), self.expected)
+        self.assertEqual((images/'base.qcow2').read_bytes(), before[self.paths['base']])
+        self.assertEqual({path: path.read_bytes() for path in before}, before)
+        self.assertEqual(list(self.workspace.iterdir()), [self.workspace/'.continuum'])
+        self.assertFalse(list(self.evidence.rglob('phase_leg.json')))
+        self.assertFalse(list(self.root.glob('.course-seed-*')))
+
+    def test_inventory_drift_refuses_publication_and_preserves_failure(self):
+        """Changed inventory stops the import without reclaim or a partial cache."""
+        with self._import() as inventory:
+            inventory.side_effect = [frozenset({'protected'}), frozenset({'other'})]
+            with self.assertRaisesRegex(ValueError, 'inventory changed'):
+                seed.import_seed('fixture', **self.options)
+        self.assertFalse(list(self.workspace.iterdir()))
+        failure = json.loads(next(self.evidence.rglob('course-import-failure.json')).read_bytes())
+        self.assertFalse(failure['cache_published'])
+
+    def test_comparison_failure_and_unexpected_stderr_never_publish(self):
+        """Only the exact successful native comparison admits the staged copy."""
+        native = self._native
+
+        def fail_compare(arguments, **kwargs):
+            if arguments[:2] == ['qemu-img', 'compare']:
+                return SimpleNamespace(returncode=0, stdout='Images are identical.\n',
+                                       stderr='unexpected warning')
+            return native(arguments, **kwargs)
+
+        with self._import(), patch.object(seed.subprocess, 'run', side_effect=fail_compare):
+            with self.assertRaisesRegex(ValueError, 'command failed'):
+                seed.import_seed('fixture', **self.options)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+    def test_existing_cache_is_never_overwritten(self):
+        """Import only creates a new cache and has no repair or replacement mode."""
+        existing = self.workspace/'.continuum'
+        existing.mkdir()
+        sentinel = existing/'unrelated'
+        sentinel.write_bytes(b'preserve')
+        with self._import(), self.assertRaisesRegex(ValueError, 'must be empty'):
+            seed.import_seed('fixture', **self.options)
+        self.assertEqual(sentinel.read_bytes(), b'preserve')
+
+    def test_destination_recipe_change_before_publication_is_refused(self):
+        """Rehash the actual source closure again after copying the donor disks."""
+        changed = deepcopy(self.expected)
+        changed['base_recipe_inputs']['canonical_variables']['package'] = 'changed'
+        with self._import(), patch.object(seed.qemu, '_expected_base_image_metadata',
+                                         return_value=changed):
+            with self.assertRaisesRegex(ValueError, 'recipe changed'):
+                seed.import_seed('fixture', **self.options)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+    def test_no_replace_publication_preserves_raced_destination(self):
+        """Even an empty directory appearing at publication cannot be overwritten."""
+        source, destination = self.root/'stage', self.root/'raced'
+        source.mkdir()
+        destination.mkdir()
+        with self.assertRaises(FileExistsError):
+            seed._publish(source, destination)
+        self.assertTrue(source.is_dir())
+        self.assertTrue(destination.is_dir())
+
+    def test_failed_final_receipt_preserves_cache_and_reports_publication(self):
+        """Post-publication evidence failure cannot claim rollback or delete the cache."""
+        write = seed.write_private_receipt
+
+        def fail_result(path, raw, label):
+            if path.name == 'course-import.json':
+                raise OSError('simulated evidence failure')
+            return write(path, raw, label)
+
+        with self._import(), patch.object(seed, 'write_private_receipt', side_effect=fail_result):
+            with self.assertRaisesRegex(OSError, 'evidence failure'):
+                seed.import_seed('fixture', **self.options)
+        self.assertTrue((self.workspace/'.continuum/images/base.meta.json').is_file())
+        failure = json.loads(next(self.evidence.rglob('course-import-failure.json')).read_bytes())
+        self.assertTrue(failure['cache_published'])
+
+    def test_actual_resolver_lock_dispatch_and_plan_compute_destination_marker(self):
+        """Only native preparation is stubbed through the real composed input path."""
+        environment = yaml.safe_load((_ROOT/'configs/profiles/environment/local-qemu.yaml')
+                                     .read_bytes())
+        environment['provider']['config']['base_path'] = str(self.workspace)
+        software = yaml.safe_load((_ROOT/'configs/profiles/software/k8s.yaml').read_bytes())
+        software['software']['modules'][0]['config']['image_pins'] = pilot_pin_fixture()[0]
+        experiment = {'schema_version': 1, 'kind': 'ContinuumExperiment',
+                      'use': {'environment': str(self.root/'environment.yaml'),
+                              'software': str(self.root/'software.yaml')},
+                      'run': {'targets': ['infrastructure', 'software'],
+                              'registry_refresh': 'missing'},
+                      'infrastructure': {'clusters': [{
+                          'id': 'cloud-1', 'tier': 'cloud', 'resources': {'vms': {
+                              'count': 2, 'spec': {'cores': 2, 'memory_gb': 4,
+                                                  'cpu_quota': 1.0}}}}],
+                          'network': {'emulation': False, 'wireless_preset': '4g',
+                                      'overrides': {}}}}
+        for name, value in (('environment', environment), ('software', software),
+                            ('experiment', experiment)):
+            (self.root/(name+'.yaml')).write_text(yaml.safe_dump(value))
+        admission = SimpleNamespace(registry_port=5000, local_host=None, physical_hosts=())
+        with patch.object(seed.pilot, 'prepare_invocation', return_value=admission), \
+                patch.object(seed.pilot, '_admitted_capacities',
+                             return_value=(HostCapacity('local', tuple(range(8))),)):
+            prepared, _admission, launch, name, marker = seed._destination(
+                self.root/'experiment.yaml', self.evidence, _ROOT)
+        self.assertEqual(len(launch.guests), 2)
+        self.assertEqual(len(launch.owner.base_names), 1)
+        self.assertEqual(prepared.experiment.software[0].descriptor.name, 'kubernetes')
+        self.assertEqual(marker['guest_user'],
+                         seed.qemu.orchestration_schema.guest_login_name(name))
+        self.assertEqual(seed._source_digest(marker), seed.STOCK_SOURCE_SHA256)
