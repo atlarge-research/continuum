@@ -1,0 +1,70 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+
+use:
+  environment: fast-figure4-qemu-edge-local
+  software: fast-figure4-kubeedge-local
+
+run:
+  targets: [infrastructure, software, benchmark]
+  registry_refresh: missing
+
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 4
+            memory_gb: 16
+            cpu_quota: 1.0
+    - id: edge-1
+      tier: edge
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 2
+            memory_gb: 8
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 2
+            memory_gb: 4
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g
+    overrides:
+      edge_endpoint_latency_avg: 7.5
+      edge_endpoint_latency_var: 2.5
+      edge_endpoint_throughput: 7.21
+      cloud_endpoint_latency_avg: 45
+      cloud_endpoint_latency_var: 5
+      cloud_endpoint_throughput: 7.5
+
+benchmark:
+  id: r01-f04-qemu-edge
+  type: image_classification
+  assign_to:
+    match:
+      cluster: edge-1
+  tags:
+    benchmark.role: classify
+    legacy.config: qemu_edge
+  config:
+    frequency: 3
+    duration: 300
+    applications_per_worker: 1
+    application_worker_cpu: 1.5
+    application_worker_memory: 7.32421875
+    application_endpoint_cpu: 2
+    application_endpoint_memory: 4
+    # The private experiment supplies the exact accepted A3 publisher/subscriber image pins.

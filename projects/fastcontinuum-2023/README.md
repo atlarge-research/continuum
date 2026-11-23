@@ -16,6 +16,53 @@ python3 continuum.py /path/to/private/r01-f04-qemu-cloud.yaml --output-dir /path
 
 The case assigns two consecutive publishers to each worker. At 5 Hz for the historical application default of 300 seconds, the nominal demand is 1,500 images per publisher, 3,000 per worker and 6,000 overall. The 15.13671875 GiB worker allocation preserves the historical 15,500 MiB request bytes. The current Job sets matching requests and limits. The publisher's 2-CPU Docker budget is separate from its two-vCPU VM's half quota and the effective capacity needs native readback. The selected 7.5 Mbit/s cloud–endpoint link follows Figure 4. The legacy 4g default was 7.21 Mbit/s. Record the Jammy cohort, licensed flower inputs, native links and resource observations, achieved counts and rates, and teardown. The first native run and scientific qualification remain due.
 
+## Figure 4 edge development case
+
+Copy [the canonical edge case](r01-f04-qemu-edge.yaml) to a private input directory and replace its `use` references with private profiles, following the cloud workflow above. Reserve five fresh Jammy guests: one 4-vCPU/16-GiB controller, two 2-vCPU/8-GiB edge workers at full quota and two 2-vCPU/4-GiB endpoints at half quota, totaling 12 vCPUs/40 GiB before host overhead. The private QEMU environment must select `guest_release: "22.04"`, `cpu_pin: false`, `delete_on_exit: true` and `netperf: true`, with an exclusive runtime root and separately admitted address blocks.
+
+Start the private software profile from [KubeEdge with endpoint runtime](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml). Supply the exact seven stock Kubernetes v1.27.0 image pins and the Flannel manifest hash from the accepted stock profile. The current [KubeEdge module](../../modules/software/kubeedge/runtime_assets.py) adds four pinned v1.22.0/provider images to the seven stock and two Flannel images, for thirteen software images; endpoint runtime adds no orchestrator images. This selects the maintained KubeEdge implementation rather than the historical binary cohort. Put the accepted A3 `publisher` and `subscriber` pins below in the private experiment's `benchmark.config.image_pins`.
+
+The ordinary managed runtime derives subscriber/publisher groups `2→4` and `3→5` from VM order. Do not add direct `endpoint_pairs`: those belong to the separate endpoint-pair backend. This selects two publishers, one per worker, following Figure 4 rather than the archive's four publishers. At 3 Hz for 300 seconds, nominal demand is 900 images per publisher and worker, 1,800 overall. Each worker Job has matching requests and limits of 1.5 CPUs and 7.32421875 GiB, preserving 7,500 MiB. Each publisher Docker budget is 2 CPUs/4 GiB, separately from the endpoint VM's half quota. Edge–endpoint shaping selects 7.5 ±2.5 ms at 7.21 Mbit/s; cloud–endpoint shaping selects 45 ±5 ms at 7.5 Mbit/s. The other directed profiles retain the 4g preset. Record native resources, links, actual counts/rates and teardown; these static inputs establish no effective-policy or scientific qualification.
+
+```sh
+python3 continuum.py /path/to/private/r01-f04-qemu-edge.yaml --output-dir /path/to/private/results
+```
+
+## Figure 4 endpoint-local development case
+
+Copy [the canonical endpoint-local case](r01-f04-qemu-endpoint.yaml) to a private input directory. Its private QEMU environment selects one fresh 2-vCPU/4-GiB Jammy guest at quota 0.5, `cpu_pin: false`, `delete_on_exit: true` and `netperf: false`. Network emulation is disabled. The private software profile contains only the endpoint runtime module; the broader endpoint software profile's extra `none` module does not belong to this one-module local contract.
+
+```yaml
+schema_version: 1
+kind: ContinuumSoftware
+software:
+  modules:
+    - id: endpoint-runtime
+      type: endpoint_runtime
+      assign_to:
+        match:
+          cluster: endpoint-1
+      config: {}
+```
+
+Supply only the accepted `combined` pin below under the private experiment's `benchmark.config.image_pins`. The current local runtime selects one combined container on VM 1, uses the 2-CPU/4-GiB endpoint allocation, sets `CPU_THREADS=2` and Docker network mode `none`, and selects 900 local records at 3 Hz for 300 seconds. The 2-CPU/4-GiB worker options are required shared-schema placeholders, with no separate subscriber allocation. The VM's half quota remains separate from the application budget. This retains local processing/latency measurements without inventing MQTT peers or network probes; it does not qualify the whole historical case.
+
+```sh
+python3 continuum.py /path/to/private/r01-f04-qemu-endpoint.yaml --output-dir /path/to/private/results
+```
+
+### Private cached classification inputs
+
+Use the accepted A3 publisher/subscriber exports and the separately accepted combined A export from the same private classification cache. [The development handoff](../../docs/rework_release_handoff.md#cold-comparison-and-packet-continuation--november-15-2026) records their evidence and limits. Materialize each preserved OCI archive in the executor's private image cache, verify its archive SHA-256, and set `source_ref` to `oci-archive:/absolute/private/cache/image.oci.tar@sha256:<runnable-leaf>` with the corresponding `config_digest: sha256:<config>` below. The path is an operator-supplied existing file, not a public download location. Keep private profiles, archives and host allocation details out of Git. The workload pins consume preserved exports without requiring another workload-image build.
+
+| Role | Runnable leaf SHA-256 | Config SHA-256 |
+| --- | --- | --- |
+| A3 publisher | `554ba1575dca03269db21dd9fceaff82ec33a590e4f2e3f6977773bb0cf44312` | `c3cd6df128cb39a3b1e0037b2e4084bfc05bb52b10de9f52e1f0ea07811d4d7f` |
+| A3 subscriber | `144b42bc19b0a33b0b4718e901b9ea59bde451f65a9b43d05d1da94cea1e0d62` | `683376a55bf0f91731e17e12f99775b257bf4ec290548395c7339714a25f8359` |
+| Combined A | `2c35ee400d07d2962341d1c4d7f31fa99fd4543b04742e49b69064deb4de3378` | `b93916b6bca601a38ffebb289aea651bd28a6aae470055d0bd3b9632cf526654` |
+
+The exact OCI archive SHA-256 values are publisher `fd6e5c1eeb91ab5ad2e83572eb41e4d87708460ca2392f718ccc73e69cf0b983`, subscriber `2b05dc9648fe5f73bad59fa8f3ffb39964fa51ee6dfba89f3435cc7a20a0efcc` and combined `ddb0fda4bbf8f3edeec93d7e1991b7bfaef4d6bd45e6d53badc89205e9acc2ba`. The combined archive is preserved under `combined-image-6ebfda8`; it is not one of the two A3 MQTT builds. These identities retain the accepted cached input cohort without claiming another cold build, historical input equivalence or publication rights. Both new Figure 4 examples still require their own normal native deployment and independent evidence review.
+
 ## Run the offline reader
 
 From the repository root, with the qualified development dependencies present, run `PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json`. Choose a fresh output path. Exit status 2 means one or more catalog cases are missing or incomplete. The report accounts for all 80 cases. Empty selection `{"schema_version": 1, "cases": {}}` produces a complete inventory of missing cases. The CLI performs offline receipt verification and numerical analysis.

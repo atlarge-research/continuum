@@ -1,0 +1,47 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+
+use:
+  environment: fast-figure4-qemu-endpoint-local
+  software: fast-figure4-endpoint-runtime-local
+
+run:
+  targets: [infrastructure, software, benchmark]
+  registry_refresh: missing
+
+infrastructure:
+  clusters:
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 2
+            memory_gb: 4
+            cpu_quota: 0.5
+  network:
+    emulation: false
+    wireless_preset: 4g
+    overrides: {}
+
+benchmark:
+  id: r01-f04-qemu-endpoint
+  type: image_classification
+  assign_to:
+    match:
+      cluster: endpoint-1
+  tags:
+    benchmark.role: classify
+    legacy.config: qemu_endpoint
+  config:
+    frequency: 3
+    duration: 300
+    applications_per_worker: 1
+    # Required shared-schema placeholders; the local container uses the endpoint allocation.
+    application_worker_cpu: 2
+    application_worker_memory: 4
+    application_endpoint_cpu: 2
+    application_endpoint_memory: 4
+    # The private experiment supplies only the exact accepted combined A image pin.
