@@ -315,6 +315,44 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     if mode != 'replacement':
                         self.assertEqual(len(calls), before)
 
+    def test_kata_cleanup_waits_for_exact_sandbox_absence_past_thirty_seconds(self):
+        worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+        def exercise(disappears_at):
+            with self.subTest(disappears_at=disappears_at):
+                clock = [0.0]
+                run = kata_runtime._Run(Path('/unused'), SimpleNamespace(), worker, worker, REF,
+                    PIN['config_digest'], {}, REF, 'software.module:kata',
+                    current={'attempted': True, 'uid': UID, 'cri': {'sandbox_id': SID}})
+
+                def pods(*_args):
+                    rows = [{'id': 'f' * 64, 'state': 'SANDBOX_READY'}]
+                    if clock[0] < disappears_at:
+                        rows.append({'id': SID, 'state': 'SANDBOX_NOTREADY'})
+                    return json.dumps({'items': rows}).encode()
+
+                def monotonic():
+                    return clock[0]
+
+                def sleep(seconds):
+                    clock[0] += seconds
+
+                with patch.object(run, 'get_job', return_value=None), \
+                        patch.object(run, 'pods', return_value=[]), \
+                        patch.object(run, 'command', side_effect=pods), \
+                        patch.object(kata_runtime.time, 'monotonic', side_effect=monotonic), \
+                        patch.object(kata_runtime.time, 'sleep', side_effect=sleep):
+                    if disappears_at == 35:
+                        run.cleanup()
+                        self.assertIsNone(run.current)
+                    else:
+                        with self.assertRaisesRegex(TimeoutError, 'cleanup is unverified'):
+                            run.cleanup()
+                        self.assertIsNotNone(run.current)
+                self.assertEqual(clock[0], min(disappears_at, 90))
+
+        exercise(35)
+        exercise(95)
+
     def test_kata_native_pod_admission_accepts_only_default_service_account_projection(self):
         worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
         request = kata_runtime.job('measured', {'run': 'x'}, 'worker', REF)

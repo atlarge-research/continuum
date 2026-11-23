@@ -536,7 +536,8 @@ class _Run:
             uri = '/apis/batch/v1/namespaces/default/jobs/'+self.current['name']
             self.kube('delete', '--raw', uri, '-f', '-',
                       payload=canonical_json(shared._delete_options(self.current['uid'])))
-        deadline = time.monotonic()+30
+        # The API objects can disappear before the runtime removes their sandbox.
+        deadline = time.monotonic()+90
         while time.monotonic() < deadline:
             remaining = self.get_job() is not None or bool(self.pods())
             if not remaining:
