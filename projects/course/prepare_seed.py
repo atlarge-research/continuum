@@ -222,6 +222,8 @@ def _destination(config, output_dir, repo_root):
     if launch.workers or not launch.owner.is_local or len(launch.owner.base_names) != 1:
         raise ValueError('Course import requires exactly one local owner and one cache slot')
     launch = replace(launch, local_admission=admission.local_host)
+    # Normal deploy sets this core-owned policy immediately before qemu.start.
+    launch.config['ssh_pinned_host_keys'] = True
     name = launch.owner.base_names[0]
     expected = qemu._expected_base_image_metadata(launch.config, [launch.owner], name)
     return prepared, admission, launch, name, expected
