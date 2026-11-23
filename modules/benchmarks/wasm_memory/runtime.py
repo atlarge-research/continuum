@@ -69,8 +69,8 @@ if q['action']=='gone':
         except FileNotFoundError: pass
     json.dump(dict(boot_id=boot,absent=not alive,alive=alive),sys.stdout)
 else:
-    assert q['action']=='runtime' and len(q['sandboxes'])==10
-    assert len(set(q['sandboxes']))==10
+    assert q['action']=='runtime' and 1<=len(q['sandboxes'])<=10
+    assert len(set(q['sandboxes']))==len(q['sandboxes'])
     assert all(re.fullmatch('[0-9a-f]{64}',x) for x in q['sandboxes'])
     paths=list(pathlib.Path('/proc').iterdir());assert len(paths)<=16384
     daemons=[];shims={}

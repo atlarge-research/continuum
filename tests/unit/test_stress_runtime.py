@@ -1,0 +1,482 @@
+"""Offline contracts for the first exact eight-Pod CPU stress procedure."""
+# pylint: disable=missing-function-docstring,import-outside-toplevel,protected-access
+
+from copy import deepcopy
+import io
+import hashlib
+import json
+import sys
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+from modules.runtime_dispatch import load_benchmark_runtime
+from modules.benchmarks.execution import (
+    BenchmarkExecution, BenchmarkFailure, CaptureFailure, capture,
+)
+from modules.benchmarks.result_bundle import load_result_bundle
+from tests.unit import test_kube_kata_runtime
+
+
+ROOT = Path(__file__).resolve().parents[2]
+TOKEN = 'a'*32
+UID = 'a0000000-0000-0000-0000-000000000001'
+PIN = {'source_ref': 'docker.io/ansk/empty@sha256:'
+       '77279690bb0e6163ac4065317a655649dbffc2f1961a4b1408e61cadd592fa9f',
+       'config_digest': 'sha256:'
+       '22248140fcc5a027cb8c041179b401f1ccf635a1c8e6744e47dfc3ebadcf8c87'}
+
+
+def prepared(root):
+    """Resolve real composed documents and the maintained runc/metrics provider."""
+    options = test_kube_kata_runtime.KubeKataRuntimeTests().options('runc', metrics=True)
+    options.update(kube_deployment='pod', cache_worker=True)
+    documents = {
+        'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
+            'provider': {'name': 'qemu', 'config': {'base_path': str(root/'runtime'),
+                'cpu_pin': True, 'delete_on_exit': True, 'guest_release': '22.04'}}},
+        'software': {'kind': 'ContinuumSoftware', 'schema_version': 1,
+            'software': {'modules': [{'id': 'stock', 'type': 'kube_kata',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': options}]}},
+        'experiment': {'kind': 'ContinuumExperiment', 'schema_version': 1,
+            'use': {'environment': './environment.yaml', 'software': './software.yaml'},
+            'run': {'targets': ['infrastructure', 'software', 'benchmark']},
+            'infrastructure': {'clusters': [{'id': 'cloud', 'tier': 'cloud',
+                'resources': {'vms': {'count': 2, 'spec': {
+                    'cores': 2, 'memory_gb': 16, 'cpu_quota': 1.0}}}}]},
+            'benchmark': {'id': 'cpu', 'type': 'stress',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
+                    'runtime': 'runc', 'pods': 8, 'stress_app_timeout': 60,
+                    'image_pins': {'worker': PIN}}}},
+    }
+    for name, document in documents.items():
+        (root/(name+'.yaml')).write_text(yaml.safe_dump(document))
+    return prepare_lock(resolve_experiment(root/'experiment.yaml'))
+
+
+def run_fixture(root):
+    """Create only private local output paths, with inert admitted guest identities."""
+    from modules.benchmarks.stress import runtime
+    directory = root/TOKEN
+    directory.mkdir(mode=0o700)
+    (directory/'benchmark').mkdir(mode=0o700)
+    return runtime._Run(directory, SimpleNamespace(ssh_key=root/'key', known_hosts=root/'known'),
+        SimpleNamespace(vm_id=1, name='controller', ip='192.0.2.1'),
+        SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2'),
+        '127.0.0.1:5000/r07-stress@'+PIN['source_ref'].partition('@')[2], PIN['config_digest'])
+
+
+def pod_reply(run, index, phase='Running'):
+    """Model the native API defaults and initial container identity."""
+    spec = deepcopy(run.request['spec']['template']['spec'])
+    spec['nodeName'] = 'worker'
+    uid = f'a0000000-0000-0000-0000-{index+10:012d}'
+    return {'metadata': {'name': 'stress-pod-'+str(index), 'namespace': 'default', 'uid': uid,
+        'labels': run.labels, 'ownerReferences': [{'kind': 'Job', 'controller': True,
+            'uid': UID, 'name': run.name}]}, 'spec': spec, 'status': {'phase': phase,
+        'containerStatuses': [{'name': 'empty', 'restartCount': 0,
+            'containerID': 'containerd://'+f'{index+10:064x}', 'state': {
+                'running': {'startedAt': 'now'}} if phase == 'Running' else {
+                'terminated': {'exitCode': 0}}}]}}
+
+
+def metric(name, *, pod=False, timestamp='2026-11-23T12:00:00Z', window='15s'):
+    """Metrics API times are raw scrape operands, not the controller clock."""
+    result = {'metadata': {'name': name, 'namespace': 'default'},
+              'timestamp': timestamp, 'window': window}
+    usage = {'cpu': '123456n', 'memory': '1234Ki'}
+    result.update(containers=[{'name': 'empty', 'usage': usage}] if pod else [], usage=usage)
+    return result
+
+
+class StressRuntimeTests(unittest.TestCase):
+    """Native effects stay inert while normal resolution and lifecycle code run."""
+
+    def test_actual_resolver_and_normal_dispatch_admit_only_first_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = prepared(root)
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id, 'stress')
+            declaration, = locked.plan.phases[-1].images
+            self.assertEqual(declaration.platform, 'linux/amd64')
+            self.assertEqual(declaration.target_vm_ids, (2,))
+            from modules.benchmarks.stress.descriptor import resolve_options
+            for mutation in ({'pods': 4}, {'stress_app_timeout': True},
+                             {'runtime': 'kata-qemu'}, {'limits': {'cpu': 1}}):
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    resolve_options({**locked.experiment.benchmark.config, **mutation}, 'x', 'y')
+
+    def test_request_preserves_baked_command_timeout_and_absent_resources(self):
+        from modules.benchmarks.stress import runtime
+        request = runtime.job('owned', {'run': TOKEN}, 'worker', 'pinned')
+        self.assertEqual(request['spec']['parallelism'], 8)
+        self.assertEqual(request['spec']['completions'], 8)
+        spec = request['spec']['template']['spec']
+        self.assertNotIn('nodeName', spec)
+        self.assertNotIn('runtimeClassName', spec)
+        container, = spec['containers']
+        self.assertEqual(container['env'], [{'name': 'TIMEOUT', 'value': '60s'}])
+        for key in ('command', 'args', 'resources'):
+            self.assertNotIn(key, container)
+
+    def test_shipped_case_is_the_same_normal_resolved_recipe(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepared(root)
+            document = yaml.safe_load((ROOT/'projects/kata-isolation/r07-cpu-runc-w1-p8.yaml')
+                                      .read_bytes())
+            document['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            (root/'experiment.yaml').write_text(yaml.safe_dump(document))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id, 'stress')
+
+    def test_real_job_execution_samples_baseline_through_eight_completions_and_cleans(self):
+        from modules.benchmarks.stress import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            state = {'created': False, 'deleted': False, 'polls': 0}
+            calls = []
+            def kube(*args, payload=None):  # pylint: disable=too-many-return-statements
+                calls.append((args, payload))
+                if args[0] == 'create':
+                    state['created'] = True
+                    record = json.loads(payload)
+                    record['metadata']['uid'] = UID
+                    return json.dumps(record).encode()
+                if args[0] == 'delete':
+                    self.assertEqual(json.loads(payload)['preconditions'], {'uid': UID})
+                    state['deleted'] = True
+                    return b'{}'
+                if args[:2] == ('get', 'nodes'):
+                    return json.dumps({'items': [{'metadata': {'name': guest.name, 'uid': UID},
+                        'status': {'nodeInfo': {'bootID': UID},
+                            'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
+                            'conditions': [{'type': 'Ready', 'status': 'True'}],
+                            'allocatable': {'pods': '110'}}}
+                        for guest in (run.controller, run.worker)]}).encode()
+                if args[:2] == ('get', 'job'):
+                    if not state['created'] or state['deleted']:
+                        return b''
+                    state['polls'] += 1
+                    record = deepcopy(run.request)
+                    record['metadata']['uid'] = UID
+                    record['status'] = {'succeeded': 8} if state['polls'] >= 2 else {'active': 8}
+                    return json.dumps(record).encode()
+                if args[:2] == ('get', 'pods'):
+                    rows = [] if not state['created'] or state['deleted'] else [
+                        pod_reply(run, i, 'Succeeded' if state['polls'] >= 2 else 'Running')
+                        for i in range(8)]
+                    return json.dumps({'items': rows}).encode()
+                if '/nodes/' in args[-1]:
+                    return json.dumps(metric('worker')).encode()
+                if args[-1].endswith('/pods'):
+                    return json.dumps({'items': [metric('stress-pod-'+str(i), pod=True)
+                                                for i in range(8)]}).encode()
+                raise AssertionError(args)
+            def bind(pod):
+                uid = pod['metadata']['uid']
+                cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
+                run.cri[uid] = {'container_id': cid, 'sandbox_id': f'{100+len(run.cri):064x}'}
+                run.processes[uid] = {'host_pid': 1000+len(run.cri), 'start_ticks': 50}
+            def runc(_phase):
+                self.assertEqual(len(run.cri), 8)
+                run.runc = {'shims': {}}
+            def command(_guest, arguments, **_kwargs):
+                if arguments[:4] == ('sudo', '-n', 'crictl', 'pods'):
+                    return b'{"items":[]}'
+                return json.dumps({'boot_id': UID, 'absent': True}).encode()
+            with patch.object(run, 'kube', side_effect=kube), \
+                    patch.object(run, 'bind', side_effect=bind), \
+                    patch.object(run, 'runc_identity', side_effect=runc), \
+                    patch.object(run, 'collect_log') as logs, \
+                    patch.object(run, 'command', side_effect=command):
+                run.execute()
+                run.cleanup()
+            self.assertEqual(run.completed, 8)
+            self.assertEqual(run.uid, UID)
+            self.assertEqual(logs.call_count, 8)
+            self.assertEqual([row['phase'] for row in run.samples],
+                             ['baseline', 'running', 'terminal'])
+            self.assertEqual(len(run.cpu_seen), 8)
+            self.assertTrue(run.samples[-1]['records']['node']['duplicate'])
+            completed = json.loads((run.directory/'benchmark/completed.json').read_bytes())
+            self.assertGreater(completed['timing']['observed_elapsed_ns'], 0)
+            self.assertFalse(completed['timing']['cpu_clock_equivalence'])
+            self.assertEqual(sum(args[0] == 'create' for args, _ in calls), 1)
+            self.assertIn('cleanup.json', run.artifacts)
+            for role, body in (('protocol.json', {'synthetic_fixture': True}),
+                               ('runtime-proof.json', {'pods': run.cri}),
+                               ('cpu-samples.json', {'samples': run.samples})):
+                run.save(role, json.dumps(body).encode())
+            run.save('commands.jsonl', b'{"synthetic_transport":true}\n')
+            locked = prepared(Path(tmp))
+            (run.directory/'experiment_lock.json').write_bytes(locked.serialized)
+            evidence = BenchmarkExecution('stress', dict(runtime.OPTIONS), runtime.ROLES,
+                run.artifacts, ({'role': 'worker', 'vm_id': 2, 'source_ref': PIN['source_ref'],
+                    'staged_ref': run.reference, 'manifest_digest': PIN['source_ref'].split('@')[1],
+                    'config_digest': PIN['config_digest'],
+                    'observed_image_id': PIN['config_digest']},),
+                ({'role': 'worker', 'vm_id': 2, 'guest_name': 'worker', 'runtime_node': 'worker'},),
+                {'applications.requested': 8, 'applications.completed': 8},
+                {'stress.submission_to_observed_completion_seconds': run.observed_elapsed_ns/1e9},
+                'succeeded', None, 'succeeded', None)
+            completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
+                directory=run.directory, phase_completed='benchmark', cleanup='verified',
+                teardown_failure=None, delete_requested=True, run_id=TOKEN,
+                lock_sha256=hashlib.sha256(locked.serialized).hexdigest())
+            runtime.finalize_result(completion)
+            bundle = load_result_bundle(run.directory)
+            self.assertEqual(bundle['counts']['applications.completed'], 8)
+            self.assertTrue(bundle['acceptance']['passed'])
+
+    def test_cpu_scrapes_preserve_gaps_duplicates_missing_and_reject_mutations(self):
+        from modules.benchmarks.stress.runtime import cpu_observation
+        previous = {}
+        names = {'current': UID, 'pending': 'other'}
+        node, pods = metric('worker'), {'items': [metric('current', pod=True)]}
+        first = cpu_observation(node, pods, 'worker', names, previous)
+        self.assertEqual(first['missing_pods'], ['pending'])
+        duplicate = cpu_observation(node, pods, 'worker', names, previous)
+        self.assertTrue(duplicate['records']['current']['duplicate'])
+        late = metric('worker', timestamp='2026-11-23T12:00:30Z', window='5s')
+        self.assertTrue(cpu_observation(late, pods, 'worker', names, previous)['gaps'])
+        for mutation in ('duplicate', 'changed', 'backwards', 'quantity', 'window'):
+            altered = deepcopy(pods)
+            if mutation == 'duplicate':
+                altered['items'].append(deepcopy(altered['items'][0]))
+            elif mutation == 'changed':
+                altered['items'][0]['containers'][0]['usage']['cpu'] = '999n'
+            elif mutation == 'backwards':
+                altered['items'][0]['timestamp'] = '2026-11-23T11:59:00Z'
+            elif mutation == 'quantity':
+                altered['items'][0]['containers'][0]['usage']['cpu'] = '-2'
+            else:
+                altered['items'][0]['window'] = 'not-time'
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                cpu_observation(late, altered, 'worker', names, deepcopy(previous))
+
+    def test_lost_or_invalid_create_reply_never_adopts_cleanup_uid(self):
+        for reply in ('lost', 'invalid'):
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                primary = OSError('lost create reply')
+                def kube(*args, selected=reply, failure=primary, **_kwargs):
+                    if args[0] == 'create':
+                        if selected == 'lost':
+                            raise failure
+                        return b'not JSON'
+                    return b'{"items":[]}' if args[:2] == ('get', 'pods') else b''
+                with patch.object(run, 'kube', side_effect=kube) as api, \
+                        patch.object(run, 'ready'), patch.object(run, 'sample'):
+                    with self.assertRaises((OSError, ValueError)) as caught:
+                        run.execute()
+                    if reply == 'lost':
+                        self.assertIs(caught.exception, primary)
+                    self.assertTrue(run.attempted)
+                    self.assertIsNone(run.uid)
+                    count = api.call_count
+                    with self.assertRaisesRegex(ValueError, 'unconfirmed'):
+                        run.cleanup()
+                    self.assertEqual(api.call_count, count)
+
+    def test_replacement_uid_and_injected_resources_never_become_owned(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            created = deepcopy(run.request)
+            created['metadata']['uid'] = UID
+            run.check_job(created)
+            run.uid = UID
+            replaced = deepcopy(created)
+            replaced['metadata']['uid'] = 'b0000000-0000-0000-0000-000000000001'
+            with self.assertRaisesRegex(ValueError, 'foreign Job'):
+                run.check_job(replaced)
+            for key, value in (('resources', {'limits': {'cpu': '1'}}), ('command', ['other'])):
+                changed = deepcopy(created)
+                changed['spec']['template']['spec']['containers'][0][key] = value
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    run.check_job(changed)
+
+    def test_reused_native_observer_bounds_and_stress_exact_eight_membership(self):
+        from modules.benchmarks.stress import runtime
+        for count in (0, 7, 10):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.cri = {str(i): {'sandbox_id': f'{i:064x}'} for i in range(count)}
+                run.processes = {str(i): {} for i in range(count)}
+                with patch.object(run, 'command') as native, self.assertRaises(ValueError):
+                    run.runc_identity('before')
+                native.assert_not_called()
+        reached = RuntimeError('native process enumeration reached')
+        for count in (0, 8, 10, 11):
+            request = {'action': 'runtime', 'sandboxes': [f'{i:064x}' for i in range(count)],
+                       'binary': ''}
+            with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
+                    patch.object(Path, 'read_text', return_value=UID), \
+                    patch.object(Path, 'iterdir', side_effect=reached):
+                with self.subTest(observer_count=count), self.assertRaises(
+                        RuntimeError if count in (8, 10) else AssertionError):
+                    # Execute only the fixed observer with inert filesystem boundaries.
+                    # pylint: disable-next=exec-used
+                    exec(compile(runtime.control.NATIVE, '<existing native>', 'exec'), {})
+
+    def test_actual_eight_member_runc_group_keeps_exact_live_identity_before_after(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            run.nodes = {2: {'boot_id': UID}}
+            sids = [f'{i+100:064x}' for i in range(8)]
+            run.cri = {str(i): {'sandbox_id': sid} for i, sid in enumerate(sids)}
+            run.processes = {str(i): {} for i in range(8)}
+            loaded = {'config': {'containerd': {'defaultRuntimeName': 'runc',
+                'snapshotter': 'overlayfs', 'runtimes': {'runc': {
+                    'runtimeType': 'io.containerd.runc.v2'}}}}}
+            native = {'boot_id': UID, 'runc': {'path': '/usr/bin/runc', 'sha256': 'a'*64,
+                'version': 'runc version 1.1.12\n'}, 'containerd': {'pid': 100,
+                    'start_ticks': 10, 'executable': '/usr/bin/containerd', 'sha256': 'b'*64},
+                'shims': {sid: {'pid': i+200, 'start_ticks': 20,
+                    'executable': '/usr/bin/containerd-shim-runc-v2', 'sha256': 'c'*64,
+                    'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
+                    for i, sid in enumerate(sids)}}
+            requests = []
+            def command(_guest, argv, *, payload=None):
+                if argv[-1] == 'info':
+                    return json.dumps(loaded).encode()
+                requests.append(json.loads(payload))
+                return json.dumps(native).encode()
+            with patch.object(run, 'command', side_effect=command):
+                run.runc_identity('before')
+                run.runc_identity('after')
+                self.assertEqual(requests[0]['sandboxes'], sorted(sids))
+                self.assertEqual(len(requests[1]['sandboxes']), 8)
+                native['shims'][sids[0]]['pid'] = 999
+                with self.assertRaisesRegex(ValueError, 'identities changed'):
+                    run.runc_identity('changed')
+
+    def test_real_initial_cri_binding_rejects_image_boot_attempt_and_resource_faults(self):
+        for fault in (None, 'image', 'boot', 'attempt', 'runtime'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.nodes = {2: {'boot_id': UID}}
+                pod = pod_reply(run, 0)
+                uid = pod['metadata']['uid']
+                cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
+                sid = 'c'*64
+                record = {'status': {'id': cid, 'state': 'CONTAINER_RUNNING',
+                    'metadata': {'name': 'empty', 'attempt': 0},
+                    'labels': {'io.kubernetes.pod.uid': uid}, 'imageRef': run.reference,
+                    'logPath': '/var/log/pods/default_stress-pod-0_'+uid+'/empty/0.log'},
+                    'info': {'sandboxID': sid, 'pid': 500}}
+                sandbox = {'status': {'id': sid, 'state': 'SANDBOX_READY',
+                    'metadata': {'uid': uid, 'name': 'stress-pod-0', 'namespace': 'default',
+                                 'attempt': 0}}}
+                native = {'boot_id': UID, 'host_pid': 500, 'namespace_pid': 1, 'start_ticks': 55,
+                    'executable': '/bin/busybox', 'executable_sha256': 'a'*64,
+                    'cmdline_sha256': 'b'*64, 'cgroup': '0::/kubepods/'+cid}
+                if fault == 'image':
+                    record['status']['imageRef'] = 'foreign'
+                elif fault == 'boot':
+                    native['boot_id'] = 'foreign'
+                elif fault == 'attempt':
+                    record['status']['metadata']['attempt'] = 1
+                def command(_guest, argv, records=(record, sandbox, run, fault, native), **_kwargs):
+                    current, pause, binding, selected, process = records
+                    if argv[2:4] == ('crictl', 'inspect'):
+                        result = current
+                    elif argv[2:4] == ('crictl', 'inspectp'):
+                        result = pause
+                    elif 'containers' in argv:
+                        result = {'ID': argv[-1], 'Image': binding.reference,
+                            'Snapshotter': 'overlayfs',
+                            'SnapshotKey': argv[-1], 'Runtime': {'Name': 'foreign' if selected ==
+                                'runtime' else 'io.containerd.runc.v2'}}
+                    else:
+                        result = process
+                    return json.dumps(result).encode()
+                with patch.object(run, 'command', side_effect=command):
+                    if fault is None:
+                        run.bind(pod)
+                        self.assertEqual(run.cri[uid]['container_id'], cid)
+                        self.assertEqual(run.processes[uid]['host_pid'], 500)
+                    else:
+                        with self.assertRaises(ValueError):
+                            run.bind(pod)
+
+    def test_actual_capture_retains_streams_and_nonzero_status_before_validation(self):
+        for code in (0, 7):
+            with self.subTest(code=code), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                child = ('import sys; print("native output"); '
+                         +(f'print("native error",file=sys.stderr); sys.exit({code})'
+                           if code else ''))
+                def transport(_argv, payload, timeout, child=child):
+                    return capture([sys.executable, '-I', '-B', '-c', child], payload, timeout)
+                with patch('modules.benchmarks.stress.runtime.execution.capture',
+                           side_effect=transport):
+                    if code:
+                        with self.assertRaisesRegex(ValueError, 'native command failed'):
+                            run.command(run.worker, ('fixed',))
+                    else:
+                        self.assertEqual(run.command(run.worker, ('fixed',)), b'native output\n')
+                directory = run.directory/'benchmark'
+                self.assertEqual((directory/'command-0001.stdout').read_bytes(), b'native output\n')
+                self.assertEqual((directory/'command-0001.stderr').read_bytes(),
+                                 b'native error\n' if code else b'')
+                self.assertEqual(json.loads((directory/'commands.jsonl').read_text())['returncode'],
+                                 code)
+
+    def test_capture_failure_keeps_same_primary_if_receipt_writes_also_fail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            primary = CaptureFailure(TimeoutError('bounded timeout'), b'partial', b'error')
+            with patch('modules.benchmarks.stress.runtime.execution.capture',
+                       side_effect=primary), patch.object(run, 'save', side_effect=OSError('disk')):
+                with self.assertRaises(CaptureFailure) as caught:
+                    run.command(run.worker, ('fixed',))
+            self.assertIs(caught.exception, primary)
+            self.assertIn('disk', ' '.join(getattr(primary, '__notes__')))
+
+    def test_normal_consumer_preserves_lost_create_and_cleanup_uncertainty(self):
+        from modules.benchmarks.stress import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            locked = prepared(root)
+            run = run_fixture(root)
+            (run.directory/'benchmark').rmdir()
+            primary = OSError('lost create reply')
+            calls = []
+            def kube(*args, **_kwargs):
+                calls.append(args)
+                if args[0] == 'create':
+                    raise primary
+                return b'{"items":[]}' if args[:2] == ('get', 'pods') else b''
+            def command(_guest, argv, **_kwargs):
+                return b'' if argv[3] == 'pull' else json.dumps({'status': {
+                    'id': PIN['config_digest'], 'repoDigests': [run.reference]}}).encode()
+            declaration = locked.plan.phases[-1].images[0]
+            image = SimpleNamespace(immutable_ref=run.reference, identity=SimpleNamespace(
+                manifest_digest=PIN['source_ref'].partition('@')[2],
+                config_digest=PIN['config_digest']))
+            with patch.object(runtime.shared, '_bound_images', return_value=(
+                    {1: run.controller, 2: run.worker}, {'worker': (declaration, image)})), \
+                    patch.object(runtime, '_Run', return_value=run), \
+                    patch.object(run, 'kube', side_effect=kube), \
+                    patch.object(run, 'command', side_effect=command), \
+                    patch.object(run, 'ready'), patch.object(run, 'sample'), \
+                    self.assertRaises(BenchmarkFailure) as caught:
+                runtime.run_benchmark(locked.experiment, locked.plan, None, None, (), None,
+                                      run.directory)
+            self.assertIs(caught.exception.__cause__, primary)
+            self.assertEqual(caught.exception.evidence.detail, 'lost create reply')
+            self.assertEqual(caught.exception.evidence.cleanup, 'failed')
+            self.assertIn('unconfirmed', caught.exception.evidence.cleanup_detail)
+            self.assertEqual(calls[-1][0], 'create')
+            self.assertIn('cpu-samples.json', run.artifacts)
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1,0 +1,35 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: kata-study-local
+  software: kata-study-runc-local
+run:
+  targets: [infrastructure, software, benchmark]
+infrastructure:
+  clusters:
+    - id: cloud
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 2
+            memory_gb: 16
+            cpu_quota: 1.0
+  network:
+    emulation: false
+benchmark:
+  id: cpu-runc
+  type: stress
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    runtime: runc
+    pods: 8
+    stress_app_timeout: 60
+    image_pins:
+      worker:
+        source_ref: docker.io/ansk/empty@sha256:77279690bb0e6163ac4065317a655649dbffc2f1961a4b1408e61cadd592fa9f
+        config_digest: sha256:22248140fcc5a027cb8c041179b401f1ccf635a1c8e6744e47dfc3ebadcf8c87
