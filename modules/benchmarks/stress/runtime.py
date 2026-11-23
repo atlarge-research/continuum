@@ -30,7 +30,9 @@ from modules.software.kubernetes.runtime_assets import check_cri_image
 from resource_manager.owned_plan import ModuleInvocation
 
 ROLES = ('protocol.json', 'commands.jsonl', 'request.json', 'created.json', 'runtime-proof.json',
-         'cpu-samples.json', 'completed.json', 'cleanup.json')
+         'cpu-samples.json', 'completed.json', 'cleanup.json', 'warmup-request.json',
+         'warmup-created.json', 'warmup-completed.json', 'warmup-runtime-proof.json',
+         'warmup-cleanup.json', 'warmup-settled.json')
 SOCKET = '/run/containerd/containerd.sock'
 
 
@@ -92,18 +94,19 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
-def job(name, labels, worker, reference):
+def job(name, labels, worker, reference, *, warmup=False):
     """Keep baked CMD and intentionally absent requests/limits; correct explicit completions."""
     return {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
-        'spec': {'parallelism': 8, 'completions': 8, 'backoffLimit': 0,
+        'spec': {'parallelism': 1 if warmup else 8, 'completions': 1 if warmup else 8,
+            'backoffLimit': 0,
             'activeDeadlineSeconds': 300, 'template': {'metadata': {'labels': labels}, 'spec': {
                 'restartPolicy': 'Never', 'affinity': {'nodeAffinity': {
                     'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [{
                         'matchFields': [{'key': 'metadata.name', 'operator': 'In',
                                          'values': [worker]}]}]}}},
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
-                    'env': [{'name': 'TIMEOUT', 'value': '60s'}]}]}}}}
+                    'env': [{'name': 'TIMEOUT', 'value': '10' if warmup else '60s'}]}]}}}}
 
 
 def _timestamp(value):
@@ -176,25 +179,35 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     observed_elapsed_ns: int | None = None
     serial: int = 0
     native_bytes: int = 0
+    warming: bool = False
     deadline: float = field(default_factory=lambda: time.monotonic()+420)
 
     @property
     def name(self):
         """Names and labels are fresh invocation-owned selectors."""
-        return 'stress-'+self.directory.name
+        return ('stress-warmup-' if self.warming else 'stress-')+self.directory.name
 
     @property
     def labels(self):
         """Labels never substitute for current UID ownership."""
-        return {'continuum.io/run': self.directory.name, 'continuum.io/procedure': 'stress'}
+        return {'continuum.io/run': self.directory.name+('-warmup' if self.warming else ''),
+                'continuum.io/procedure': 'stress'}
+
+    @property
+    def count(self):
+        """The historical cache phase has one Pod; measurement has eight."""
+        return 1 if self.warming else 8
 
     @property
     def request(self):
         """Return the single immutable admitted request."""
-        return job(self.name, self.labels, shared._hostname(self.worker), self.reference)
+        return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
+                   warmup=self.warming)
 
     def save(self, name, raw):
         """Bound and retain original bytes before interpreting them."""
+        if self.warming and name != 'cpu-samples.json':
+            name = 'warmup-'+name
         require(name not in self.artifacts and len(raw) <= 2*1024**2
                 and self.native_bytes+len(raw) <= 32*1024**2, 'receipt byte cap')
         self.native_bytes += len(raw)
@@ -227,7 +240,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.save(name+'.stdout', output)
         self.save(name+'.stderr', error)
         with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
-            stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
+            stream.write(canonical_json({'receipt': ('warmup-' if self.warming else '')+name,
+                                         'vm_id': guest.vm_id,
                                          'argv': list(arguments), 'returncode': code})+b'\n')
         self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         require(code == 0, 'native command failed')
@@ -281,11 +295,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         return record
 
     def pods(self, *, deleting=False):
-        """Bind current eight Pod UIDs and refuse replacement or foreign ancestry."""
-        raw = json.loads(self.kube('get', 'pods', '-l', 'continuum.io/run='+self.directory.name,
+        """Bind the phase's exact Pod set and refuse replacement or foreign ancestry."""
+        raw = json.loads(self.kube('get', 'pods', '-l',
+                                   'continuum.io/run='+self.labels['continuum.io/run'],
                                    '-o', 'json'))
         rows, names, uids = raw['items'], set(), set()
-        require(len(rows) <= 8, 'extra Pods')
+        require(len(rows) <= self.count, 'extra Pods')
         for row in rows:
             metadata = row['metadata']
             name, uid = metadata['name'], metadata['uid']
@@ -393,10 +408,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             'sandbox': sandbox, 'containerd': containers, 'process': process}))
 
     def runc_identity(self, phase):
-        """Reuse the existing finite observer with this caller's exact eight sandbox set."""
+        """Reuse the existing finite observer with this phase's exact sandbox set."""
         sandboxes = {row['sandbox_id'] for row in self.cri.values()}
-        require(len(self.cri) == len(self.processes) == len(sandboxes) == 8,
-                'runc observation requires all eight current bindings')
+        require(len(self.cri) == len(self.processes) == len(sandboxes) == self.count,
+                'runc observation requires all current bindings')
         config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
         loaded = config['config']['containerd']
         route = loaded['runtimes']['runc']
@@ -408,7 +423,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                                     'binary': route.get('options', {}).get('BinaryName', '')})))
         control.check_runtime(native, self.nodes[self.worker.vm_id]['boot_id'], sandboxes)
         require(not self.runc or native == self.runc, 'runc/daemon/shim identities changed')
-        require(len(sandboxes) == 8, 'runc membership changed')
+        require(len(sandboxes) == self.count, 'runc membership changed')
         self.runc = native
         self.save('runc-'+phase+'.json', canonical_json({'native': native, 'loaded': config}))
 
@@ -432,9 +447,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         """Create once, sample baseline through owned completion and preserve partial progress."""
         require(self.get_job() is None and not self.pods(), 'workload already exists')
         self.ready()
-        self.sample('baseline')
+        if not self.warming:
+            self.sample('baseline')
         self.save('request.json', canonical_json(self.request))
-        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) if not self.warming else None
         self.attempted = True
         raw = self.kube('create', '-f', '-', '-o', 'json', payload=canonical_json(self.request))
         self.save('created.json', raw)
@@ -455,30 +471,36 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     self.bind(pod)
                 require(pod['status']['phase'] != 'Succeeded' or uid in self.cri,
                         'Pod completed before live runtime binding')
-            if len(self.cri) == 8 and not self.runc:
+            if len(self.cri) == self.count and not self.runc:
                 self.runc_identity('before')
-            self.sample('running')
-            poll_before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            if not self.warming:
+                self.sample('running')
+            poll_before = (time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+                           if not self.warming else None)
             final = self.get_job()
             final_rows = self.pods()
-            poll_after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-            if (len(final_rows) == 8 and final is not None
-                and final.get('status', {}).get('succeeded') == 8
+            poll_after = (time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+                          if not self.warming else None)
+            if (len(final_rows) == self.count and final is not None
+                and final.get('status', {}).get('succeeded') == self.count
                 and all(pod['status']['phase'] == 'Succeeded' for pod in final_rows)):
                 for pod in final_rows:
                     status, = pod['status']['containerStatuses']
                     require(status['state']['terminated']['exitCode'] == 0
                         and pod['metadata']['uid'] in self.cri, 'completion differs')
                     self.collect_log(pod)
-                self.sample('terminal')
-                require(len(self.cri) == 8 and set(self.pod_uids) <= self.cpu_seen,
+                if not self.warming:
+                    self.sample('terminal')
+                require(len(self.cri) == self.count
+                        and (self.warming or set(self.pod_uids) <= self.cpu_seen),
                         'incomplete current runtime or CPU Pod coverage')
-                self.completed = 8
-                self.observed_elapsed_ns = poll_after-before
+                self.completed = self.count
+                self.observed_elapsed_ns = poll_after-before if not self.warming else None
                 self.ready()
                 self.runc_identity('after')
                 self.save('completed.json', canonical_json({'job': final, 'pods': final_rows,
-                    'timing': {'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
+                    'timing': None if self.warming else {
+                        'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
                         'scope': 'submission until observed current Job+Pod completion',
                         'submission_before_ns': before, 'terminal_before_ns': poll_before,
                         'terminal_after_ns': poll_after,
@@ -488,10 +510,34 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 return
             last_incomplete = poll_before
             time.sleep(1)
-        raise TimeoutError('Owned eight-Pod stress completion expired')
+        raise TimeoutError('Owned stress completion expired')
+
+    def warmup(self):
+        """Run and remove the separate historical cache Job before the measured baseline."""
+        self.warming = True
+        self.execute()
+        self.save('runtime-proof.json', canonical_json({'job_uid': self.uid,
+            'nodes': self.nodes, 'pods': self.cri, 'processes': self.processes, 'runc': self.runc}))
+        self.cleanup()
+        require(time.monotonic()+10 < self.deadline, 'settling budget expired')
+        time.sleep(10)
+        self.save('settled.json', canonical_json({'deleted': True, 'settle_seconds': 10}))
+        self.warming, self.uid, self.attempted = False, None, False
+        self.pod_uids, self.cri, self.processes, self.runc = {}, {}, {}, {}
+        self.completed = 0
 
     def cleanup(self):
         """Never adopt a lost create reply; delete only the confirmed Job UID."""
+        remaining = self.deadline
+        try:
+            self._cleanup()
+        finally:
+            self.deadline = remaining
+
+    def _cleanup(self):
+        """Allow a separate bounded teardown without extending the overall run deadline."""
+        if ('warmup-' if self.warming else '')+'cleanup.json' in self.artifacts:
+            return
         if not self.attempted:
             return
         require(self.uid is not None, 'unconfirmed create cleanup')
@@ -546,7 +592,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    image.immutable_ref, image.identity.config_digest)
         run.save('protocol.json', canonical_json({'options': OPTIONS,
             'resources': 'absent requests/limits; baked CMD unchanged; TIMEOUT=60s',
-            'preparation': 'verified pre-pull only; historical stress warmup not executed',
+            'preparation': 'verified pre-pull; one TIMEOUT=10 cache Pod; delete; settle 10s',
             'producer_change': 'explicit completions=parallelism=8/backoffLimit=0',
             'scope': 'maintained one-worker development control; no full R07/scientific claim'}))
         status = 'launch_failed'
@@ -562,6 +608,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': run.worker.name,
                        'runtime_node': shared._hostname(run.worker)},)
         status = 'execution_failed'
+        run.warmup()
         run.execute()
         run.save('runtime-proof.json', canonical_json({'job_uid': run.uid,
             'nodes': run.nodes, 'pods': run.cri, 'processes': run.processes, 'runc': run.runc}))
@@ -586,7 +633,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup, cleanup_detail = 'failed', str(error)
     evidence = execution.BenchmarkExecution('stress', dict(OPTIONS), ROLES,
         dict(run.artifacts) if run else {}, images, placements,
-        {'applications.requested': 8, 'applications.completed': run.completed if run else 0},
+        {'applications.requested': 8,
+         'applications.completed': run.completed if run and not run.warming else 0},
         ({'stress.submission_to_observed_completion_seconds': run.observed_elapsed_ns/1e9}
          if run and run.observed_elapsed_ns is not None else {}),
         status, detail, cleanup, cleanup_detail)
