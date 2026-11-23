@@ -3,7 +3,11 @@
 from collections.abc import Mapping
 import copy
 from dataclasses import replace
+from datetime import datetime
+import hashlib
 import json
+import os
+from pathlib import Path
 import re
 import tomllib
 
@@ -16,6 +20,33 @@ from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, prepare_kubernetes_assets,
 )
 from modules.software.phase_execution import retained_query
+
+POOL_HELPER = '/usr/local/libexec/continuum-kata-devmapper.py'
+PLUGIN_QUERY = ('sudo', '-n', 'ctr', '--address', '/run/containerd/containerd.sock',
+                'plugins', 'ls')
+
+
+def _plugin_stderr(stderr):
+    """Only the pinned client's two exact registry warnings on the plugin query."""
+    if not stderr.endswith(b'\n') or b'\r' in stderr or len(stderr.splitlines()) != 2:
+        return False
+    messages = {json.dumps('DEPRECATION: The `'+name+'` property of '
+        '`[plugins."io.containerd.grpc.v1.cri".registry]` is deprecated since containerd '
+        'v1.5 and will be removed in containerd v2.1. Use `config_path` instead.').encode()
+        for name in ('configs', 'mirrors')}
+    for line in stderr.splitlines():
+        match = re.fullmatch(
+            rb'time="([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+            rb'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9]))" '
+            rb'level=warning msg=(.+)', line)
+        if match is None or match[2] not in messages:
+            return False
+        try:
+            datetime.fromisoformat(match[1].decode('ascii'))
+        except ValueError:
+            return False
+        messages.remove(match[2])
+    return not messages
 
 
 def _require(value, message):
@@ -89,7 +120,68 @@ def _jaeger_reference(context, assets):
 
 def _query(context, guest, arguments, *, timeout=30):
     policy = kubecontrol.accept_kubectl_trace_stderr if arguments[0] == "/usr/bin/kubectl" else None
+    if tuple(arguments) == PLUGIN_QUERY and any(
+            resource.tags.get('role') == 'worker' and binding == guest
+            for resource, binding in context.targets):
+        policy = _plugin_stderr
     return retained_query(context, guest, arguments, timeout=timeout, stderr_policy=policy)
+
+
+def _pool_readback(context, guest):
+    """Retain actual worker pool and service state, including physical allocation counters."""
+    owner = 'software.module:'+context.selection.id
+    output = _query(context, guest, ['sudo', '-n', '/usr/bin/python3', POOL_HELPER, 'inspect',
+                                    '--owner', owner, '--guest-uuid', guest.uuid], timeout=60)
+    observed = json.loads('\n'.join(output))
+    pool = 'continuum-kata-'+guest.uuid.replace('-', '')
+    root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
+    source = (Path(__file__).resolve().parents[3]
+              /'roles/resource_manager/kata_containers/files/devmapper.py')
+    _require(observed['status_result'] == 'verified' and observed['owner'] == owner
+             and observed['guest_uuid'] == guest.uuid and observed['pool_name'] == pool
+             and observed['root_path'] == root
+             and observed['source_sha256'] == hashlib.sha256(source.read_bytes()).hexdigest(),
+             'Devmapper helper, guest or pool identity differs')
+    receipt = observed['receipt']
+    _require(isinstance(receipt['uid'], int) and not isinstance(receipt['uid'], bool)
+             and receipt['uid'] == 0 and receipt['schema_version'] == 1
+             and receipt['pool_name'] == pool
+             and receipt['owner'] == owner and receipt['guest_uuid'] == guest.uuid
+             and set(receipt['files']) == {'data', 'meta'}, 'Devmapper root receipt differs')
+    for name, size in (('data', 20*1024**3), ('meta', 10*1024**3)):
+        _require(receipt['files'][name]['name'] == name
+                 and receipt['files'][name]['bytes'] == size
+                 and observed['loops'][name]['bytes'] == size
+                 and observed['loops'][name]['backing'] == root+'/'+name
+                 and observed['loops'][name]['backing_inode'] == receipt['files'][name]['inode']
+                 and observed['loops'][name]['backing_device'] == (
+                     f"{os.major(receipt['files'][name]['device'])}:"
+                     f"{os.minor(receipt['files'][name]['device'])}")
+                 and re.fullmatch(r'[0-9]+:[0-9]+', observed['loops'][name]['device'])
+                 and all(isinstance(receipt['files'][name][key], int)
+                         and not isinstance(receipt['files'][name][key], bool)
+                         and receipt['files'][name][key] > 0 for key in ('device', 'inode')),
+                 'Devmapper backing identity or logical shape differs')
+    physical = observed['physical']
+    values = [physical[key] for key in ('filesystem_available_before_bytes',
+                                      'filesystem_available_bytes')]
+    values.extend(physical['backing_allocated_bytes'][key] for key in ('data', 'meta'))
+    _require(all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
+                 for value in values), 'Devmapper physical allocation observation differs')
+    service = dict(line.split('=', 1) for line in _query(context, guest,
+        ['systemctl', 'show', 'continuum-kata-devmapper.service', '--property=ActiveState',
+         '--property=Result', '--property=ExecMainStatus']))
+    _require(service == {'ActiveState': 'active', 'Result': 'success', 'ExecMainStatus': '0'},
+             'Owned devmapper restore service is not active/successful')
+    ordering = dict(line.split('=', 1) for line in _query(context, guest,
+        ['systemctl', 'show', 'containerd.service', '--property=Requires', '--property=After']))
+    _require(all('continuum-kata-devmapper.service' in ordering[key].split()
+                 for key in ('Requires', 'After')), 'Containerd restore ordering differs')
+    plugins = _query(context, guest, list(PLUGIN_QUERY))
+    selected = [line.split() for line in plugins
+                if line.split()[:2] == ['io.containerd.snapshotter.v1', 'devmapper']]
+    _require(selected == [['io.containerd.snapshotter.v1', 'devmapper', 'linux/amd64', 'ok']],
+             'Devmapper snapshotter plugin is not loaded')
 
 
 def _docker_package_readback(context):
@@ -145,6 +237,9 @@ def _postcheck(context, inventory, reference, assets):
                  and all(cri["runtimes"]["kata-" + name]["runtime_type"]
                          == f"io.containerd.kata-{name}.v2" for name in ("qemu", "fc")),
                  "Kata containerd runtime or snapshotter differs")
+        filesystem = context.selection.config['runtime_filesystem']
+        _require(cri['runtimes']['kata-qemu'].get('snapshotter', 'overlayfs') == filesystem,
+                 'Selected QEMU snapshotter differs')
         live = json.loads("\n".join(_query(context, guest, ["sudo", "-n", "crictl", "info"])))
         check_containerd_config(live, assets.authority, assets.image("pause").immutable_ref)
         active = live["config"]["containerd"]
@@ -152,6 +247,18 @@ def _postcheck(context, inventory, reference, assets):
                  and all(active["runtimes"]["kata-" + name]["runtimeType"]
                          == f"io.containerd.kata-{name}.v2" for name in ("qemu", "fc")),
                  "Active Kata CRI handler or snapshotter differs")
+        _require(active['runtimes']['kata-qemu'].get('snapshotter', '')
+                 in (('', 'overlayfs') if filesystem == 'overlayfs' else ('devmapper',))
+                 and active['runtimes'].get('runc', {}).get('snapshotter', '') in ('', 'overlayfs'),
+                 'Active selected QEMU or ordinary runc snapshotter differs')
+        if filesystem == 'devmapper':
+            expected_root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
+            plugin = config['plugins']['io.containerd.snapshotter.v1.devmapper']
+            _require(plugin == {'async_remove': False, 'base_image_size': '10GB',
+                'pool_name': 'continuum-kata-'+guest.uuid.replace('-', ''),
+                'root_path': expected_root, 'discard_blocks': True},
+                'Selected devmapper plugin configuration differs')
+            _pool_readback(context, guest)
         name = variables["rm_kata_containers_jaeger_container_name"]
         containers = json.loads("\n".join(_query(context, guest,
                                                ["sudo", "-n", "docker", "inspect", name])))
@@ -231,7 +338,9 @@ def _kata_inventory(context, archive, reference, assets, inventory):
         "rm_kata_containers_archive_sha256": artifact.RELEASE_SHA256,
         "rm_kata_containers_jaeger_image_ref": reference,
         "rm_kata_containers_registry_ip": assets.authority,
-        "rm_kata_containers_use_overlayfs": True,
+        "rm_kata_containers_use_overlayfs":
+            context.selection.config['runtime_filesystem'] == 'overlayfs',
+        "rm_kata_containers_runtime_filesystem": context.selection.config['runtime_filesystem'],
         "rm_kata_containers_owner": "software.module:" + context.selection.id,
     })
     workers = inventory["all"]["children"]["clouds"]

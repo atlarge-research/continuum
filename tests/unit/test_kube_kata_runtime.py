@@ -77,7 +77,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
 
     def test_unimplemented_arms_mutable_inputs_and_extra_roles_refused(self):
         descriptor, _runtime = self.modules()
-        for update in ({"runtime": "kata-fc"}, {"runtime_filesystem": "devmapper"},
+        for update in ({"runtime": "kata-fc"}, {"runtime_filesystem": "foreign"},
                        {"kata_artifact": {"archive": "relative", "sha256": "a" * 64}}):
             with self.subTest(update=update), self.assertRaises(ValueError):
                 descriptor.DESCRIPTOR.resolve_options({**self.options(), **update}, "x", "config")
@@ -90,6 +90,17 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
 
+    def test_actual_devmapper_software_dispatch_keeps_the_same_actions_and_worker_scope(self):
+        experiment, lock = self.resolved(extra_options={'runtime_filesystem': 'devmapper'})
+        loaded = load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
+        self.assertEqual(len(loaded), 1)
+        self.assertEqual(experiment.software[0].config['runtime_filesystem'], 'devmapper')
+        software, = (phase for phase in lock.plan.phases if phase.phase == 'software')
+        self.assertEqual(len(software.actions), 3)
+        descriptor, _runtime = self.modules()
+        with self.assertRaises(ValueError):
+            descriptor.DESCRIPTOR.resolve_options({**self.options('runc'),
+                'runtime_filesystem': 'devmapper'}, 'x', 'config')
     def resolved(self, arm="kata-qemu", metrics=False, *, extra_options=None):
         helper = test_kubecontrol_inputs.KubecontrolInputTests()
         self.addCleanup(helper.doCleanups)
@@ -506,6 +517,117 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertTrue(any("runtimeclass" in arguments for arguments in calls))
         self.assertTrue(any("/opt/kata/bin/kata-runtime" in arguments for arguments in calls))
         self.assertIsNone(runtime.RUNTIME.verify_retained)
+
+    def test_devmapper_native_readback_requires_owned_pool_service_and_loaded_plugin(self):
+        _fixture, runtime, context = self.prepared_context()
+        guest = context.targets[1][1]
+        root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
+        owner = 'software.module:'+context.selection.id
+        pool = 'continuum-kata-'+guest.uuid.replace('-', '')
+        source_hash = hashlib.sha256((ROOT/
+            'roles/resource_manager/kata_containers/files/devmapper.py').read_bytes()).hexdigest()
+        observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': guest.uuid,
+            'pool_name': pool, 'root_path': root,
+            'source_sha256': source_hash,
+            'receipt': {'uid': 0, 'schema_version': 1, 'pool_name': pool, 'owner': owner,
+                'guest_uuid': guest.uuid, 'files': {}}, 'loops': {},
+            'physical': {'filesystem_available_before_bytes': 8*1024**3,
+                'filesystem_available_bytes': 8*1024**3-4096,
+                'backing_allocated_bytes': {'data': 4096, 'meta': 8192}}}
+        for index, (name, size) in enumerate((('data', 20*1024**3), ('meta', 10*1024**3))):
+            observed['receipt']['files'][name] = {
+                'name': name, 'bytes': size, 'device': 42, 'inode': index+100}
+            observed['loops'][name] = {'backing': root+'/'+name, 'bytes': size,
+                'device': '7:'+str(index), 'backing_inode': index+100,
+                'backing_device': f'{os.major(42)}:{os.minor(42)}'}
+        output = [[json.dumps(observed)],
+                  ['ActiveState=active', 'Result=success', 'ExecMainStatus=0'],
+                  ['Requires=continuum-kata-devmapper.service',
+                   'After=local-fs.target continuum-kata-devmapper.service'],
+                  ['io.containerd.snapshotter.v1 devmapper linux/amd64 ok']]
+        with mock.patch.object(runtime, 'retained_query', side_effect=output) as query:
+            runtime._pool_readback(context, guest)
+        self.assertTrue(all(call.args[1] == guest for call in query.call_args_list))
+        self.assertEqual(query.call_args_list[0].kwargs['timeout'], 60)
+        self.assertIs(query.call_args_list[-1].kwargs['stderr_policy'], runtime._plugin_stderr)
+        for kind in ('owner', 'service', 'ordering', 'plugin'):
+            values = [list(lines) for lines in output]
+            if kind == 'owner':
+                changed = json.loads(values[0][0])
+                changed['receipt']['owner'] = 'software.module:foreign'
+                values[0] = [json.dumps(changed)]
+            elif kind == 'service':
+                values[1][0] = 'ActiveState=failed'
+            elif kind == 'ordering':
+                values[2][0] = 'Requires=local-fs.target'
+            else:
+                values[3][0] = 'io.containerd.snapshotter.v1 devmapper linux/amd64 error'
+            with self.subTest(kind=kind), \
+                    mock.patch.object(runtime, 'retained_query', side_effect=values), \
+                    self.assertRaises(ValueError):
+                runtime._pool_readback(context, guest)
+
+    def test_plugin_warning_policy_is_exact_worker_query_only(self):
+        _fixture, runtime, context = self.prepared_context()
+        warnings = b''.join((
+            b'time="2026-11-23T12:01:02Z" level=warning msg='+json.dumps(
+                'DEPRECATION: The `'+name+'` property of '
+                '`[plugins."io.containerd.grpc.v1.cri".registry]` is deprecated since containerd '
+                'v1.5 and will be removed in containerd v2.1. Use `config_path` instead.'
+            ).encode()+b'\n') for name in ('configs', 'mirrors'))
+        self.assertTrue(runtime._plugin_stderr(warnings))
+        for invalid in (warnings+ b'error\n', warnings[:-1], warnings+warnings,
+                        warnings.replace(b'level=warning', b'level=error'),
+                        warnings.replace(b'12:01:02Z', b'12:01:02+01:99'),
+                        warnings.replace(b'2026-11-23', b'2026-13-23')):
+            self.assertFalse(runtime._plugin_stderr(invalid))
+        with mock.patch.object(runtime, 'retained_query', return_value=[]) as query:
+            runtime._query(context, context.targets[0][1], list(runtime.PLUGIN_QUERY))
+            self.assertIsNone(query.call_args.kwargs['stderr_policy'])
+            runtime._query(context, context.targets[1][1], [*runtime.PLUGIN_QUERY, '--extra'])
+            self.assertIsNone(query.call_args.kwargs['stderr_policy'])
+            runtime._query(context, context.targets[1][1], list(runtime.PLUGIN_QUERY))
+            self.assertIs(query.call_args.kwargs['stderr_policy'], runtime._plugin_stderr)
+
+    def test_devmapper_prepare_keeps_global_overlay_and_checks_worker_only_pool(self):
+        fixture, runtime, context = self.prepared_context()
+        context = replace(context, selection=replace(context.selection,
+            config={**context.selection.config, 'runtime_filesystem': 'devmapper'}))
+        node = NodeArtifact(Path('/private/node.tar.gz'), 'a'*64, {'version': 'v1.27.0'}, {}, {})
+
+        def query(*args, **kwargs):
+            output = self.native_query(fixture, context, *args, **kwargs)
+            arguments = args[2]
+            if arguments[-1] == '/etc/containerd/config.toml':
+                output = [line.replace('runtime_type="io.containerd.kata-qemu.v2"',
+                    'runtime_type="io.containerd.kata-qemu.v2"\nsnapshotter="devmapper"')
+                    for line in output]
+                guest = args[1]
+                output.extend(['[plugins."io.containerd.snapshotter.v1.devmapper"]',
+                    'async_remove=false', 'base_image_size="10GB"', 'discard_blocks=true',
+                    'pool_name="continuum-kata-'+guest.uuid.replace('-', '')+'"',
+                    'root_path="/var/lib/continuum-kata-devmapper/'+guest.uuid+'"'])
+            elif arguments == ['sudo', '-n', 'crictl', 'info']:
+                document = json.loads(output[0])
+                document['config']['containerd']['runtimes']['kata-qemu']['snapshotter'] = \
+                    'devmapper'
+                output = [json.dumps(document)]
+            return output
+
+        with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata.xz')), \
+                mock.patch.object(runtime.kubecontrol, 'verify_node_artifact', return_value=node), \
+                mock.patch.object(runtime, 'retained_query', side_effect=query), \
+                mock.patch.object(runtime.kubecontrol.kubernetes, 'retained_query',
+                                  side_effect=query), \
+                mock.patch.object(runtime, '_pool_readback') as readback, \
+                mock.patch('modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256',
+                           hashlib.sha256(fixture.flannel_source).hexdigest()):
+            prepared = runtime.prepare(context)
+            variables = prepared.inventories[2]['all']['vars']
+            self.assertFalse(variables['rm_kata_containers_use_overlayfs'])
+            self.assertEqual(variables['rm_kata_containers_runtime_filesystem'], 'devmapper')
+            prepared.after_action(2)
+            readback.assert_called_once_with(context, context.targets[1][1])
 
     def test_foreign_jaeger_binding_is_refused_before_kubernetes_native_preparation(self):
         _fixture, runtime, context = self.prepared_context()

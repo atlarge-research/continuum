@@ -3,7 +3,8 @@
   ansible.builtin.assert:
     that:
       - rm_kata_containers_version == '3.1.3'
-      - rm_kata_containers_use_overlayfs | bool
+      - rm_kata_containers_runtime_filesystem in ['overlayfs', 'devmapper']
+      - (rm_kata_containers_use_overlayfs | bool) == (rm_kata_containers_runtime_filesystem == 'overlayfs')
       - rm_kata_containers_archive is match('^/')
       - rm_kata_containers_archive_sha256 == '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'
       - rm_kata_containers_jaeger_image_ref is match('^127[.]0[.]0[.]1:[0-9]+/jaeger@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf$')
@@ -69,6 +70,10 @@
           KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/configuration-{{ item }}.toml /opt/kata/bin/containerd-shim-kata-v2 "$@"
       loop: [qemu, fc]
 
+    - name: Prepare only the selected worker owned devmapper pool and boot ordering
+      ansible.builtin.include_tasks: devmapper.yml
+      when: rm_kata_containers_runtime_filesystem == 'devmapper'
+
     - name: Add Kata runtimes without replacing the admitted containerd settings
       ansible.builtin.blockinfile:
         path: /etc/containerd/config.toml
@@ -77,6 +82,9 @@
         block: |
           [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-{{ item }}]
             runtime_type = "io.containerd.kata-{{ item }}.v2"
+          {% if item == 'qemu' and rm_kata_containers_runtime_filesystem == 'devmapper' %}
+            snapshotter = "devmapper"
+          {% endif %}
       loop: [qemu, fc]
 
     - name: Enable native Kata tracing in the selected release configurations

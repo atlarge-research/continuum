@@ -25,9 +25,11 @@ POD_CAPACITY = {"max_pods": 500, "node_cidr_prefix": 22}
 
 def _resolve_options(options, path, key):
     arm = options.get("runtime")
-    if arm not in ("runc", "kata-qemu") or options.get("runtime_filesystem") != "overlayfs":
+    filesystem = options.get("runtime_filesystem")
+    if (arm not in ("runc", "kata-qemu") or filesystem not in ("overlayfs", "devmapper")
+            or arm == "runc" and filesystem != "overlayfs"):
         validation_utils.fail(path, key,
-                              "first Kata runtime supports runc/kata-qemu overlayfs only")
+                              "supports runc/overlayfs or kata-qemu overlayfs/devmapper")
     extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics", "pod_capacity"}
     base = {name: value for name, value in options.items() if name not in extra}
     roles = KUBE_ROLES | ({"jaeger"} if arm == "kata-qemu" else set())
@@ -38,7 +40,7 @@ def _resolve_options(options, path, key):
     pins = resolve_image_pins(options.get("image_pins"), path, f"{key}.image_pins", roles)
     base["image_pins"] = {name: pin for name, pin in pins.items() if name in KUBE_ROLES}
     resolved = kubecontrol.DESCRIPTOR.resolve_options(base, path, key)
-    resolved.update(runtime=arm, runtime_filesystem="overlayfs")
+    resolved.update(runtime=arm, runtime_filesystem=filesystem)
     if "pod_capacity" in options:
         capacity = options["pod_capacity"]
         if (capacity != POD_CAPACITY

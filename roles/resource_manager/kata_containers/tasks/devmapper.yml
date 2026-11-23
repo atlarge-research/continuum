@@ -1,0 +1,129 @@
+---
+- name: Define the exact guest owned devmapper files and service text
+  ansible.builtin.set_fact:
+    rm_kata_containers_pool_root: "/var/lib/continuum-kata-devmapper/{{ rm_kata_containers_guest_uuid }}"
+    rm_kata_containers_pool_name: "continuum-kata-{{ rm_kata_containers_guest_uuid | replace('-', '') }}"
+    rm_kata_containers_pool_unit: |
+      [Unit]
+      Description=Restore this guest owned Kata thin pool
+      After=local-fs.target
+      Before=containerd.service
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      ExecStart=/usr/bin/python3 /usr/local/libexec/continuum-kata-devmapper.py ensure \
+          --owner {{ rm_kata_containers_owner }} \
+          --guest-uuid {{ rm_kata_containers_guest_uuid }}
+      [Install]
+      WantedBy=multi-user.target
+    rm_kata_containers_pool_dropin: |
+      [Unit]
+      Requires=continuum-kata-devmapper.service
+      After=continuum-kata-devmapper.service
+      [Service]
+      ExecStartPre=/usr/bin/python3 /usr/local/libexec/continuum-kata-devmapper.py ensure \
+          --owner {{ rm_kata_containers_owner }} \
+          --guest-uuid {{ rm_kata_containers_guest_uuid }}
+    rm_kata_containers_pool_original: |2
+        [plugins."io.containerd.snapshotter.v1.devmapper"]
+          async_remove = false
+          base_image_size = ""
+          pool_name = ""
+          root_path = ""
+
+- name: Define the exact selected devmapper plugin table
+  ansible.builtin.set_fact:
+    rm_kata_containers_pool_table: |2
+        [plugins."io.containerd.snapshotter.v1.devmapper"]
+          async_remove = false
+          base_image_size = "10GB"
+          pool_name = "{{ rm_kata_containers_pool_name }}"
+          root_path = "{{ rm_kata_containers_pool_root }}"
+          discard_blocks = true
+    rm_kata_containers_pool_files:
+      - path: /usr/local/libexec/continuum-kata-devmapper.py
+        content: "{{ lookup('ansible.builtin.file', role_path ~ '/files/devmapper.py', rstrip=False) }}"
+        mode: "0755"
+      - path: /etc/systemd/system/continuum-kata-devmapper.service
+        content: "{{ rm_kata_containers_pool_unit }}"
+        mode: "0644"
+      - path: /etc/systemd/system/containerd.service.d/continuum-kata-devmapper.conf
+        content: "{{ rm_kata_containers_pool_dropin }}"
+        mode: "0644"
+
+- name: Inspect the exact helper and service files without following links
+  ansible.builtin.stat:
+    path: "{{ item.path }}"
+    follow: false
+    checksum_algorithm: sha256
+  loop: "{{ rm_kata_containers_pool_files }}"
+  register: rm_kata_containers_pool_existing
+
+- name: Read current containerd text before any pool or service effects
+  ansible.builtin.slurp:
+    src: /etc/containerd/config.toml
+  register: rm_kata_containers_pool_containerd
+
+- name: Refuse an unknown devmapper configuration instead of overwriting it
+  ansible.builtin.assert:
+    that:
+      - >-
+        ((rm_kata_containers_pool_containerd.content | b64decode) |
+        regex_findall('(?m)^\s*\[plugins\."io\.containerd\.snapshotter\.v1\.devmapper"\]\s*$') | length) == 1
+      - >-
+        (((rm_kata_containers_pool_containerd.content | b64decode) |
+        regex_search('(?ms)^  \[plugins\."io\.containerd\.snapshotter\.v1\.devmapper"\]\n.*?(?=^  \[|\Z)')) | default('', true) | trim)
+        in [rm_kata_containers_pool_original | trim, rm_kata_containers_pool_table | trim]
+
+- name: Refuse foreign helper or restore service files
+  ansible.builtin.assert:
+    that:
+      - >-
+        not item.stat.exists or
+        (item.stat.isreg and not item.stat.islnk and item.stat.uid == 0 and
+        item.stat.mode == item.item.mode and
+        item.stat.checksum == (item.item.content | hash('sha256')))
+  loop: "{{ rm_kata_containers_pool_existing.results }}"
+
+- name: Create the guest helper and containerd dropin directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: [/usr/local/libexec, /etc/systemd/system/containerd.service.d]
+
+- name: Install only the exact helper and restore service files
+  ansible.builtin.copy:
+    dest: "{{ item.path }}"
+    content: "{{ item.content }}"
+    mode: "{{ item.mode }}"
+  loop: "{{ rm_kata_containers_pool_files }}"
+
+- name: Enable ordered restore without starting or restarting containerd
+  ansible.builtin.systemd:
+    name: continuum-kata-devmapper.service
+    enabled: true
+    daemon_reload: true
+
+- name: Admit or restore the exact owned sparse pool before changing containerd
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - /usr/local/libexec/continuum-kata-devmapper.py
+      - ensure
+      - --owner
+      - "{{ rm_kata_containers_owner }}"
+      - --guest-uuid
+      - "{{ rm_kata_containers_guest_uuid }}"
+  changed_when: false
+
+- name: Verify the restored pool through its ordered boot service
+  ansible.builtin.systemd:
+    name: continuum-kata-devmapper.service
+    state: started
+
+- name: Change only the exact unused devmapper plugin table
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: "{{ rm_kata_containers_pool_original | regex_escape }}"
+    replace: "{{ rm_kata_containers_pool_table }}"
