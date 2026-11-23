@@ -476,7 +476,8 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 paths = {'experiment.lock': 'experiment_lock.json', 'samples.csv': 'benchmark/samples.csv',
                          'measurement.json': 'benchmark/measurement.json'}
                 (directory / paths['samples.csv']).write_bytes(samples)
-                (directory / paths['measurement.json']).write_text(json.dumps(measurement))
+                (directory / paths['measurement.json']).write_text(
+                    json.dumps(measurement, sort_keys=True))
                 for item in components:
                     (directory / item['artifact']).write_bytes(item['raw'])
                     paths[item['role']+'.native'] = item['artifact']

@@ -230,8 +230,8 @@ def _canonical_classification_metrics(directory, prepared, receipt, maximum):
     metadata = json.loads(artifact('measurement.json').read_bytes())
     options = prepared.experiment.benchmark.config
     expected = options['frequency'] * options['duration']
-    publishers = [vm.vm_id for vm in prepared.experiment.infrastructure.resources
-                  if vm.tier == 'endpoint']
+    publishers = sorted(vm.vm_id for vm in prepared.experiment.infrastructure.resources
+                        if vm.tier == 'endpoint')
     counts = {'subscriber': expected * len(publishers),
               **{f'publisher.{vm}': expected for vm in publishers}}
     demand = {'frequency_hz_per_publisher': options['frequency'],
@@ -239,7 +239,10 @@ def _canonical_classification_metrics(directory, prepared, receipt, maximum):
               'kind': 'configured_nominal_demand_not_observed_offer_rate'}
     components = []
     paths = {value['path'] for value in artifacts.values()}
-    for item in metadata['components'].values():
+    # Reproduce the writer's subscriber-first, numeric-publisher order. JSON
+    # sorts the component keys, but the CSV preserves the writer's row order.
+    for name in counts:
+        item = metadata['components'][name]
         if item['artifact'] not in paths or item['image'] not in receipt['observed_images']:
             raise ValueError('measurement native stream or image is not bundle-bound')
         components.append({key: item[key] for key in

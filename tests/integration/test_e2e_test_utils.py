@@ -70,7 +70,8 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             receipt = {'observed_images': [c['image'] for c in components],
                        'metrics': {f'publisher.{vm}.latency_avg': .0015 for vm in publishers},
                        'artifacts': {}}
-            for role, data in [('samples.csv', samples), ('measurement.json', json.dumps(metadata).encode()),
+            for role, data in [('samples.csv', samples),
+                               ('measurement.json', json.dumps(metadata, sort_keys=True).encode()),
                                *((c['artifact'], c['raw']) for c in components)]:
                 path = role if role.startswith('benchmark/') else 'benchmark/'+role
                 (directory / path).write_bytes(data)
