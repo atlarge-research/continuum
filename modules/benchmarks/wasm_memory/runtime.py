@@ -486,15 +486,73 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 bound = self.cri.get(uid)
                 require(bound is None or state.get('containerID') ==
                         'containerd://'+bound['container_id'], 'current container ID changed')
-            if not deleting:
-                require(pod.get('status', {}).get('phase') in ('Pending', 'Running', 'Succeeded'),
-                        'Pod failed or unknown')
             observed[name] = uid
         if not deleting:
             require(set(self.pod_uids.items()) <= set(observed.items()), 'owned Pod disappeared')
             require(len(set(self.pod_uids) | set(observed)) <= 10, 'additional Pod attempts')
         self.pod_uids.update(observed)
+        if not deleting and any(pod.get('status', {}).get('phase') not in
+                                ('Pending', 'Running', 'Succeeded') for pod in rows):
+            primary = ValueError('R12 control: Pod failed or unknown')
+            try:
+                self.failed_pod_diagnostics(rows)
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                primary.add_note('Failed Pod diagnostic persistence: '+str(error)[:1024])
+            raise primary
         return rows
+
+    def failed_pod_diagnostics(self, rows):
+        """Observe one admitted failed attempt; each outcome stays independent of the fatal."""
+        if 'failed-pod-diagnostics.json' in self.artifacts:
+            return
+        selected = None
+        for pod in sorted(rows, key=lambda row: (row['metadata']['name'], row['metadata']['uid'])):
+            states = pod.get('status', {}).get('containerStatuses', [])
+            if (pod['status'].get('phase') != 'Failed' or len(states) != 1
+                or pod['spec'].get('nodeName') != shared._hostname(self.worker)):
+                continue
+            state, = states
+            cid = state.get('containerID')
+            terminal = state.get('state', {}).get('terminated')
+            if (isinstance(cid, str) and re.fullmatch('containerd://[0-9a-f]{64}', cid)
+                and isinstance(terminal, dict) and terminal
+                and terminal.get('containerID', cid) == cid):
+                selected = pod, cid.removeprefix('containerd://')
+                break
+        if selected is None:
+            return
+        pod, cid = selected
+        uid, name = pod['metadata']['uid'], pod['metadata']['name']
+        path = '/var/log/pods/default_'+name+'_'+uid+'/empty/0.log'
+        diagnostic = {'pod_uid': uid, 'pod_name': name, 'api_container_id': cid,
+                      'inspect': {'verified': False},
+                      'log': {'captured': False, 'path': path,
+                              'binding': 'worker boot, admitted Pod UID and attempt-zero path'}}
+        deadline = self.deadline
+        self.deadline = min(deadline, time.monotonic()+12)
+        try:
+            try:
+                record = json.loads(self.command(self.worker,
+                    ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))['status']
+                require(record['id'] == cid and record['state'] == 'CONTAINER_EXITED'
+                        and record['metadata'] == {'name': 'empty', 'attempt': 0}
+                        and isinstance(record['metadata']['attempt'], int)
+                        and not isinstance(record['metadata']['attempt'], bool)
+                        and record['labels'].get('io.kubernetes.pod.uid') == uid
+                        and record['labels'].get('io.kubernetes.pod.namespace') == 'default'
+                        and record['imageRef'] in (self.reference, self.config_digest)
+                        and record['logPath'] == path, 'failed CRI application identity differs')
+                diagnostic['inspect']['verified'] = True
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                diagnostic['inspect']['error'] = type(error).__name__+': '+str(error)[:1024]
+            try:
+                self.application_log(pod, stage='failed')
+                diagnostic['log']['captured'] = True
+            except Exception as error:  # pylint: disable=broad-exception-caught
+                diagnostic['log']['error'] = type(error).__name__+': '+str(error)[:1024]
+        finally:
+            self.deadline = deadline
+        self.save('failed-pod-diagnostics.json', canonical_json(diagnostic))
 
     def pods(self, *, deleting=False):
         """The label query is followed by exact ownership/spec/attempt checks."""

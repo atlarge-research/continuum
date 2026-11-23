@@ -14,6 +14,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 import sys
+import shlex
 from unittest.mock import patch
 
 import yaml
@@ -62,15 +63,30 @@ def pod_reply(run, index=0, *, phase='Running'):
     if phase == 'Running':
         status['containerStatuses'] = [{'name': 'empty', 'restartCount': 0,
             'containerID': 'containerd://'+identifier, 'state': {'running': {'startedAt': 'now'}}}]
-    if phase == 'Succeeded':
+    if phase in ('Succeeded', 'Failed'):
         status['containerStatuses'] = [{'name': 'empty', 'restartCount': 0,
             'containerID': 'containerd://'+identifier,
-            'state': {'terminated': {'exitCode': 0, 'reason': 'Completed'}}}]
+            'state': {'terminated': {'exitCode': 0 if phase == 'Succeeded' else 1,
+                                     'reason': 'Completed' if phase == 'Succeeded' else 'Error'}}}]
     return {'metadata': {'uid': uid, 'name': 'r12-pod-'+str(index), 'labels': run.labels,
                         'annotations': run.request['spec']['template']['metadata'].get(
                             'annotations', {}),
                         'ownerReferences': [{'kind': 'Job', 'controller': True, 'uid': UID}]},
             'spec': spec, 'status': status}
+
+
+def failed_native_replies(run, pod):
+    """Exact failed attempt metadata and independently UID-bound raw CRI log bytes."""
+    uid = pod['metadata']['uid']
+    path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+uid+'/empty/0.log'
+    cid = pod['status']['containerStatuses'][0]['containerID'].removeprefix('containerd://')
+    inspect = {'status': {'id': cid, 'metadata': {'name': 'empty', 'attempt': 0},
+        'state': 'CONTAINER_EXITED', 'imageRef': run.config_digest, 'logPath': path,
+        'labels': {'io.kubernetes.pod.uid': uid, 'io.kubernetes.pod.namespace': 'default'}}}
+    raw = b'2026-11-24T00:00:00Z stderr F original runtime failure\n'
+    log = {'boot_id': UID, 'path': path, 'bytes': len(raw),
+           'sha256': hashlib.sha256(raw).hexdigest(), 'data': base64.b64encode(raw).decode()}
+    return json.dumps(inspect).encode(), json.dumps(log).encode(), raw
 
 
 def prepared(root, *, arm='runc-python'):
@@ -383,7 +399,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             run = run_fixture(Path(temporary))
             run.uid = UID
             rows = [pod_reply(run, index) for index in range(10)]
-            run.check_pods(rows)
+            with patch.object(run, 'command') as native:
+                run.check_pods(rows)
+            native.assert_not_called()
             for mutation in ('uid', 'restart', 'node', 'image', 'extra', 'init'):
                 bad = deepcopy(rows)
                 if mutation == 'uid':
@@ -401,6 +419,140 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     run.check_pods(bad)
             self.assertEqual(len(run.pod_uids), 10)
+
+    def test_failed_pod_diagnostics_wait_for_admission_of_the_entire_batch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            rows = [pod_reply(run, phase='Failed'), pod_reply(run, 1)]
+            rows[1]['metadata']['ownerReferences'][0]['uid'] = 'foreign'
+            with patch.object(run, 'command') as native, \
+                    self.assertRaisesRegex(ValueError, 'foreign/replaced Pod UID'):
+                run.check_pods(rows)
+            native.assert_not_called()
+            self.assertEqual(run.pod_uids, {})
+
+    def test_owned_failed_pod_inspect_and_uid_log_precede_unchanged_cleanup(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid, run.attempted = UID, True
+            run.nodes = {run.worker.vm_id: {'boot_id': UID}}
+            first = pod_reply(run, phase='Failed')
+            rows = [pod_reply(run, 1, phase='Failed'), first]
+            inspect, log, raw = failed_native_replies(run, first)
+            events, limits = [], []
+            original_deadline = run.deadline
+            def capture(argv, _payload, timeout):
+                arguments = shlex.split(argv[-1])
+                if arguments[2:4] == ['crictl', 'inspect']:
+                    self.assertEqual(arguments[-1], '0'*63+'a')
+                    events.append('inspect')
+                    limits.append(timeout)
+                    return 0, inspect, b''
+                if arguments[2:4] == ['crictl', 'pods']:
+                    events.append('cleanup-pods')
+                    return 0, b'{"items":[]}', b''
+                events.append('log')
+                limits.append(timeout)
+                return 0, log, b''
+            with patch.object(runtime.execution, 'capture', side_effect=capture):
+                with self.assertRaisesRegex(ValueError, 'R12 control: Pod failed or unknown'):
+                    run.check_pods(rows)
+                self.assertEqual(run.deadline, original_deadline)
+                with patch.object(run, 'get_job', side_effect=[job_reply(run), None]), \
+                        patch.object(run, 'pods', return_value=[]), \
+                        patch.object(run, 'kube', side_effect=lambda *_args, **_kwargs:
+                                     events.append('delete') or b'{}'):
+                    run.cleanup()
+            self.assertEqual(events, ['inspect', 'log', 'delete', 'cleanup-pods'])
+            self.assertTrue(0 < limits[1] <= limits[0] <= 12)
+            self.assertEqual((run.directory/'benchmark'/(
+                first['metadata']['uid']+'.failed.application.cri')).read_bytes(), raw)
+            diagnostic = json.loads((run.directory/'benchmark/failed-pod-diagnostics.json')
+                                    .read_bytes())
+            self.assertTrue(diagnostic['inspect']['verified'])
+            self.assertTrue(diagnostic['log']['captured'])
+            self.assertEqual(run.cri, {})
+            self.assertIn('cleanup.json', run.artifacts)
+
+    def test_failed_diagnostics_preserve_primary_and_independent_missing_or_timeout_results(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for fault in ('inspect-missing', 'inspect-timeout', 'log-missing'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.uid = UID
+                run.nodes = {run.worker.vm_id: {'boot_id': UID}}
+                pod = pod_reply(run, phase='Failed')
+                inspect, log, _raw = failed_native_replies(run, pod)
+                replies = [(0, inspect, b''), (0, log, b'')]
+                if fault == 'inspect-missing':
+                    replies[0] = (1, b'', b'container no longer exists')
+                elif fault == 'inspect-timeout':
+                    replies[0] = runtime.execution.CaptureFailure(
+                        TimeoutError('inspect timed out'), b'partial', b'timeout diagnostic')
+                else:
+                    replies[1] = (1, b'', b'log missing')
+                deadline = run.deadline
+                with patch.object(runtime.execution, 'capture', side_effect=replies) as native, \
+                        self.assertRaisesRegex(ValueError, '^R12 control: Pod failed or unknown$'):
+                    run.check_pods([pod])
+                self.assertEqual(native.call_count, 2)
+                self.assertEqual(run.deadline, deadline)
+                diagnostic = json.loads((run.directory/'benchmark/failed-pod-diagnostics.json')
+                                        .read_bytes())
+                self.assertEqual(diagnostic['inspect']['verified'], fault == 'log-missing')
+                self.assertEqual(diagnostic['log']['captured'], fault != 'log-missing')
+                self.assertIn('command-0001.stderr', run.artifacts)
+                self.assertIn('command-0002.stderr', run.artifacts)
+
+    def test_failed_inspect_identity_is_not_inferred_from_the_independent_pod_log(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for field in ('id', 'uid', 'namespace', 'image', 'attempt', 'logPath'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.uid = UID
+                run.nodes = {run.worker.vm_id: {'boot_id': UID}}
+                pod = pod_reply(run, phase='Failed')
+                inspect, log, _raw = failed_native_replies(run, pod)
+                record = json.loads(inspect)
+                status = record['status']
+                if field in ('uid', 'namespace'):
+                    status['labels']['io.kubernetes.pod.'+field] = 'foreign'
+                elif field == 'attempt':
+                    status['metadata']['attempt'] = 1
+                else:
+                    status['imageRef' if field == 'image' else field] = 'foreign'
+                with patch.object(runtime.execution, 'capture', side_effect=[
+                    (0, json.dumps(record).encode(), b''), (0, log, b'')]), \
+                        self.assertRaisesRegex(ValueError, '^R12 control: Pod failed or unknown$'):
+                    run.check_pods([pod])
+                diagnostic = json.loads((run.directory/'benchmark/failed-pod-diagnostics.json')
+                                        .read_bytes())
+                self.assertFalse(diagnostic['inspect']['verified'])
+                self.assertTrue(diagnostic['log']['captured'])
+
+    def test_failed_diagnostics_share_the_remaining_deadline_and_restore_it(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            run.deadline = 105
+            now = [100]
+            def expired(_argv, _payload, timeout):
+                self.assertEqual(timeout, 5)
+                now[0] = 105
+                raise runtime.execution.CaptureFailure(TimeoutError('elapsed'), b'partial', b'')
+            with patch.object(runtime.time, 'monotonic', side_effect=lambda: now[0]), \
+                    patch.object(runtime.execution, 'capture', side_effect=expired) as native, \
+                    self.assertRaisesRegex(ValueError, '^R12 control: Pod failed or unknown$'):
+                run.check_pods([pod_reply(run, phase='Failed')])
+            native.assert_called_once()
+            self.assertEqual(run.deadline, 105)
+            diagnostic = json.loads((run.directory/'benchmark/failed-pod-diagnostics.json')
+                                    .read_bytes())
+            self.assertIn('elapsed', diagnostic['inspect']['error'])
+            self.assertIn('deadline expired', diagnostic['log']['error'])
 
     def test_create_uid_is_bound_before_any_reread_and_unbound_cleanup_refuses_adoption(self):
         from modules.benchmarks.wasm_memory import runtime
