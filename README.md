@@ -3,7 +3,7 @@ Continuum is a deployment and benchmarking framework for the edge-cloud compute 
 
 1. Continuum automates the creation of a cluster of cloud, edge, and endpoint virtual machines to emulate a compute continuum environment.
 2. Users configure experiments with YAML experiment files plus reusable environment and software profiles.
-3. Continuum automatically installs operating services, resource managers, and applications inside the emulated cluster based on the user's preference. Available modules include MQTT, Kubernetes, KubeEdge, OpenFaaS, and machine learning application examples; listing a module does not certify an application workflow. Consult `docs/release_certification_matrix.md` for exact release-supported combinations.
+3. Continuum installs operating services, resource managers and applications inside the emulated cluster. The rework selects Kubernetes, KubeEdge, Knative, MQTT and machine learning workloads. Consult the [release certification matrix](docs/release_certification_matrix.md) for individual workflow evidence.
 4. Continuum can automatically benchmark the resource managers and applications installed in the emulated cluster, and report metrics and logs back to the user.
 5. Continuum is easily extendable, allowing users to add support for more infrastructure providers, operating services, resource managers, and applications.
 
@@ -14,7 +14,7 @@ Continuum's public feature surface includes the following software families. For
 
 1. **Infrastructure**: Virtual machine provisioning through QEMU/KVM on local bare-metal devices.
 2. **Operating Services**: Continuum can set up an MQTT broker on edge device for lightweight communication to endpoint users.
-3. **Resource Manager**: Continuum contains module paths for Kubernetes, KubeEdge, Mist, KubeControl, Kata, endpoint runtime, observability, and OpenFaaS. Only the combinations marked `certified` in the release matrix should be described as release-supported on this branch.
+3. **Resource Manager**: The selected modules include Kubernetes, KubeEdge, KubeControl, Kata, endpoint runtime and observability. The selected serverless backend is Knative.
 4. **Applications and application back-ends**: Continuum can run benchmark stages implemented as VM, container, or serverless workloads. The rework branch currently certifies only the exact application rows named in the release matrix.
 
 ## How it works
@@ -104,6 +104,13 @@ for over 100 students and researchers in total. Specifically, it has been demoed
 The Continuum framework has been awarded the IEEE reproducibility badges for Open Research Objects (ORO) and Reusable/Research Objects Reviewed (ROR). These badges have been awarded by independent reviewers as part of the CCGRID 2023 Artifact Track. For more information on these badges, see [here](https://ccgrid2023.iisc.ac.in/call-for-artifacts/). The code and instructions for this artifact are available on GitHub [here](https://github.com/atlarge-research/continuum/tree/CCGRID2023-Artifact-Evaluation).
 
 ## Demo
+
+Use the [developer walkthrough](docs/developer_walkthrough.md) for the ordinary CLI on the Ubuntu 22.04 physical-host baseline. It covers offline checks, a small QEMU run and the saved results.
+
+### Historical Ubuntu 20.04 demo
+
+The following tutorial records the earlier launcher, host setup and workflow.
+
 Historically, Continuum has supported multiple virtual machine infrastructure deployment platforms, most notably QEMU for execution on local hardware and Google Cloud for execution in the cloud. On the rework branch, this demo is limited to local QEMU/KVM. Exact provider certification status is tracked in `docs/release_certification_matrix.md`. Google Cloud instructions from the CCGRID 2023 artifact remain available in the historical README [here](https://github.com/atlarge-research/continuum/tree/CCGRID2023-Artifact-Evaluation), but they are not release-certified on this branch yet.
 
 This demo requires a single machine and a Linux operating system that supports QEMU/KVM and Libvirt. We recommend running the demo on an Ubuntu 20.04 machine but have also tested on Ubuntu 22.04. If you don't have access to such a machine, see the Appendix for tips on how to install this in a VM. We recommend installing the framework bare-metal for more reliable performance metrics.
