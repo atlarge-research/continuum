@@ -1,0 +1,48 @@
+---
+- name: Install only the reviewed worker WAMR handler
+  hosts: wasm_workers
+  become: true
+  tasks:
+    - name: Allocate invocation-private WAMR staging
+      ansible.builtin.tempfile:
+        state: directory
+        prefix: continuum-wamr-
+      register: wasm_runtime_stage
+
+    - name: Validate and activate the additive WAMR route
+      block:
+        - name: Copy the exact prepared runtime bytes
+          ansible.builtin.copy:
+            src: "{{ wasm_runtime_source }}/{{ item.name }}"
+            dest: "{{ wasm_runtime_stage.path }}/{{ item.name }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - {name: crun, mode: "0755"}
+            - {name: libiwasm.so, mode: "0644"}
+
+        - name: Copy the fixed native admission checker
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/check_runtime.py"
+            dest: "{{ wasm_runtime_stage.path }}/check_runtime.py"
+            mode: "0600"
+
+        - name: Validate guest closure before publishing the additive handler
+          ansible.builtin.command:
+            argv:
+              - "{{ ansible_python_interpreter }}"
+              - -I
+              - -B
+              - "{{ wasm_runtime_stage.path }}/check_runtime.py"
+              - "{{ wasm_runtime_stage.path }}"
+          changed_when: true
+
+        - name: Restart the existing containerd service with its unchanged default runtime
+          ansible.builtin.systemd:
+            name: containerd
+            state: restarted
+
+      always:
+        - name: Remove only this invocation WAMR staging
+          ansible.builtin.file:
+            path: "{{ wasm_runtime_stage.path }}"
+            state: absent

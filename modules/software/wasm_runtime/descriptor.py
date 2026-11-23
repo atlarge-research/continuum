@@ -1,0 +1,52 @@
+"""One additive, explicitly selected WAMR handler on the maintained runc cohort."""
+
+from collections.abc import Mapping
+from pathlib import Path
+
+from input.configuration.descriptor_discovery import (
+    CapabilityRequirement, ModuleDescriptor, ModuleKind,
+)
+from resource_manager.owned_plan import PlaybookAction
+
+CRUN_SHA256 = '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'
+LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
+SOURCE = 'bd480d8e2415102292a6484f76b6ed17e744d683'
+PATCH = '86305508083912fd7434900e5385a49d5c050ab3008ebcef2b5ef3fc4e3e47dd'
+PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
+             'modules/software/wasm_runtime/runtimeclass.yml')
+
+
+def resolve_options(options, _path, _key):
+    """Admit only the reviewed derivative and recovered library, at explicit locators."""
+    if not isinstance(options, Mapping) or set(options) != {'crun', 'libiwasm'}:
+        raise ValueError('wasm_runtime requires exactly crun and libiwasm artifacts')
+    result = {}
+    for name, digest in (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256)):
+        row = options[name]
+        # One closed artifact record, with no user-selected executable or engine cohort.
+        # pylint: disable-next=too-many-boolean-expressions
+        if (not isinstance(row, Mapping) or set(row) != {'path', 'sha256'}
+            or row['sha256'] != digest or not isinstance(row['path'], str)
+            or '\0' in row['path'] or not Path(row['path']).is_absolute()
+            or str(Path(row['path'])) != row['path'] or '..' in Path(row['path']).parts):
+            raise ValueError('wasm_runtime requires exact pinned absolute artifact locators')
+        result[name] = dict(row)
+    return result
+
+
+def actions(selection, resources):
+    """Keep worker service changes and controller API writes under their actual owner."""
+    selected = tuple(vm for vm in resources if vm.vm_id in selection.assigned_vm_ids)
+    controller = tuple(vm.vm_id for vm in selected if vm.tags.get('role') == 'controller')
+    worker = tuple(vm.vm_id for vm in selected if vm.tags.get('role') == 'worker')
+    if (len(selected) != 2 or len(controller) != 1 or len(worker) != 1
+        or any(vm.tier != 'cloud' for vm in selected)):
+        raise ValueError('wasm_runtime requires exactly one cloud controller and worker')
+    return (PlaybookAction(PLAYBOOKS[0], worker), PlaybookAction(PLAYBOOKS[1], controller))
+
+
+DESCRIPTOR = ModuleDescriptor(
+    ModuleKind.SOFTWARE, 'wasm_runtime', software_role='addon',
+    requires=(CapabilityRequirement('orchestrator.kubernetes', 'assignment'),),
+    resolve_options=resolve_options, plan_actions=actions,
+)

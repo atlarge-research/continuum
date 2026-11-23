@@ -2,6 +2,7 @@
 
 # pylint: disable=missing-function-docstring,missing-class-docstring,protected-access
 # pylint: disable=import-outside-toplevel
+# pylint: disable=too-many-public-methods
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -66,6 +67,8 @@ def pod_reply(run, index=0, *, phase='Running'):
             'containerID': 'containerd://'+identifier,
             'state': {'terminated': {'exitCode': 0, 'reason': 'Completed'}}}]
     return {'metadata': {'uid': uid, 'name': 'r12-pod-'+str(index), 'labels': run.labels,
+                        'annotations': run.request['spec']['template']['metadata'].get(
+                            'annotations', {}),
                         'ownerReferences': [{'kind': 'Job', 'controller': True, 'uid': UID}]},
             'spec': spec, 'status': status}
 
@@ -97,6 +100,23 @@ def prepared(root):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_wamr_arm_uses_existing_benchmark_and_explicit_container_annotation(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+        options = {**descriptor.OPTIONS, 'arm': 'crun-wamr',
+                   'image_pins': {'worker': {
+                       'source_ref': 'docker.io/macko99vu/wasmrust@sha256:'
+                           '84bad8b4bd4b606fa9b959e94ab0ecdb6fee17d9d6eba5fc5ff218feb5c05ba0',
+                       'config_digest': 'sha256:'
+                           'ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398'}}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        requested = runtime.job('r12-owned', {}, 'worker', 'pinned', arm='crun-wamr')
+        template = requested['spec']['template']
+        self.assertEqual(template['metadata']['annotations'],
+                         {'module.wasm.image/variant': 'compat'})
+        self.assertEqual(template['spec']['runtimeClassName'], 'crun-wamr')
+        self.assertEqual(template['spec']['containers'][0]['env'],
+                         [{'name': 'SLEEP_TIME', 'value': '60'}])
+
     def test_actual_resolver_lock_and_normal_runtime_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
             lock = prepared(Path(temporary))
@@ -523,9 +543,19 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     .read_bytes().splitlines()[-1])['returncode'], code)
 
     def test_bind_joins_ten_current_cri_ctr_process_and_runc_records(self):
+        self._bind_ten('runc-python')
+
+    def test_wamr_bind_joins_ten_current_cids_to_actual_engine_and_separate_pause_specs(self):
+        self._bind_ten('crun-wamr')
+        for mutation in ('cid-annotation', 'sid-annotation', 'library', 'executable'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('crun-wamr', mutation)
+
+    def _bind_ten(self, arm, mutation=None):
         from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
+            run.arm = arm
             run.uid = UID
             run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
             pods = run.check_pods([pod_reply(run, i) for i in range(10)])
@@ -535,9 +565,16 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
                 if argv[-1] == 'info' and argv[2] == 'crictl':
-                    return json.dumps({'config': {'containerd': {'defaultRuntimeName': 'runc',
+                    live = {'config': {'sandboxImage': 'pinned-pause',
+                        'containerd': {'defaultRuntimeName': 'runc',
                         'snapshotter': 'overlayfs', 'runtimes': {'runc': {
-                            'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}).encode()
+                            'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}
+                    if arm == 'crun-wamr':
+                        live['config']['containerd']['runtimes']['crun-wamr'] = {
+                            'runtimeType': 'io.containerd.runc.v2', 'PodAnnotations': [],
+                            'ContainerAnnotations': ['module.wasm.image/variant'],
+                            'options': {'BinaryName': runtime.wamr.WRAPPER, 'SystemdCgroup': True}}
+                    return json.dumps(live).encode()
                 if argv[2:4] == ('crictl', 'inspect'):
                     cid = argv[-1]
                     index = cids.index(cid)
@@ -559,22 +596,45 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     return ('TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
                         for i, cid in enumerate(cids))).encode()
                 if 'containers' in argv:
+                    sandbox = argv[-1] in sids
+                    annotations = {'io.kubernetes.cri.container-type':
+                                   'sandbox' if sandbox else 'container'}
+                    if arm == 'crun-wamr' and not sandbox:
+                        annotations['module.wasm.image/variant'] = 'compat'
+                    if mutation == 'cid-annotation':
+                        annotations.pop('module.wasm.image/variant', None)
+                    if mutation == 'sid-annotation' and sandbox:
+                        annotations['module.wasm.image/variant'] = 'compat'
                     return json.dumps({'ID': argv[-1], 'Runtime': {'Name': 'io.containerd.runc.v2'},
-                        'Image': REF, 'Snapshotter': 'overlayfs', 'SnapshotKey': argv[-1]}).encode()
+                        'Image': 'pinned-pause' if sandbox else REF,
+                        'Spec': {'annotations': annotations}, 'Snapshotter': 'overlayfs',
+                        'SnapshotKey': argv[-1]}).encode()
                 request = json.loads(payload)
-                if request['action'] == 'process':
+                if request.get('action') == 'process':
                     index = request['pid']-1000
+                    path = runtime.wamr.PREFIX+'/bin/crun' if arm == 'crun-wamr' \
+                        else '/usr/local/bin/python3.9'
+                    digest = runtime.wamr_descriptor.CRUN_SHA256 if arm == 'crun-wamr' else 'a'*64
+                    if mutation == 'executable':
+                        digest = 'a'*64
                     return json.dumps({'boot_id': UID, 'host_pid': request['pid'],
                         'namespace_pid': 1,
-                        'start_ticks': 10+index, 'executable': '/usr/local/bin/python3.9',
-                        'executable_sha256': 'a'*64, 'cmdline_sha256': 'b'*64,
+                        'start_ticks': 10+index, 'executable': path,
+                        'executable_sha256': digest, 'cmdline_sha256': 'b'*64,
                         'cgroup': '0::/kubepods/'+cids[index]}).encode()
-                if request['action'] == 'log':
+                if request.get('action') == 'log':
                     raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
                            b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n')
                     return json.dumps({'boot_id': UID, 'path': request['path'], 'bytes': len(raw),
                         'sha256': hashlib.sha256(raw).hexdigest(),
                         'data': base64.b64encode(raw).decode()}).encode()
+                if 'processes' in request:
+                    return json.dumps({'boot_id': UID, 'processes': {cid: {**row,
+                        'library_sha256': runtime.wamr_descriptor.LIBRARY_SHA256
+                            if mutation != 'library' else 'f'*64,
+                        'library_path': runtime.wamr.PREFIX+'/lib/libiwasm.so',
+                        'mapped_inode': 100, 'mapped_device': 8, 'maps': 'native maps'}
+                        for cid, row in request['processes'].items()}}).encode()
                 return json.dumps({'boot_id': UID, 'containerd': {'pid': 100, 'start_ticks': 10,
                     'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
                     'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'},
@@ -582,13 +642,16 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'executable': '/usr/bin/containerd-shim-runc-v2',
                         'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
                         for i, sid in enumerate(sids)}}).encode()
-            with patch.object(runtime._Run, 'command', side_effect=command):
+            api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
+            with patch.object(runtime._Run, 'command', side_effect=command), \
+                    patch.object(runtime._Run, 'kube', return_value=json.dumps(api).encode()):
                 run.bind(pods)
             self.assertEqual(len(run.cri), 10)
             self.assertEqual(len(run.proof['application_processes']), 10)
             self.assertEqual(len(run.proof['containerd']), 20)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')
+            compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
 
     def test_native_runc_proof_requires_exact_shim_sid_process_and_boot(self):
         from modules.benchmarks.wasm_memory import runtime

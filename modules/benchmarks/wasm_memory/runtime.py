@@ -26,6 +26,7 @@ from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.kubernetes.runtime_assets import check_cri_image
+from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
 from resource_manager.owned_plan import ModuleInvocation
 
 CONTAINERD = '/run/containerd/containerd.sock'
@@ -110,6 +111,39 @@ else:
         sys.stdout,sort_keys=True)
 '''
 
+# Read actual mapped inodes through procfs, rather than hashing a similarly named library.
+WAMR_PROCESS = r'''
+import hashlib,json,os,pathlib,sys
+q=json.load(sys.stdin)
+assert set(q)=={'processes'} and len(q['processes'])==10
+def ticks(base):
+    raw=(base/'stat').read_bytes()
+    return int(raw[raw.rfind(b')')+2:].split()[19])
+result={}
+for cid,row in q['processes'].items():
+    assert len(cid)==64 and type(row['pid']) is int and row['pid']>0
+    base=pathlib.Path('/proc')/str(row['pid'])
+    assert ticks(base)==row['start_ticks']
+    maps=(base/'maps').read_text();assert len(maps)<=1024*1024
+    selected=[line.split(maxsplit=5) for line in maps.splitlines()
+              if len(line.split(maxsplit=5))==6 and 'libiwasm.so' in line]
+    assert selected and all(line[5]=='/opt/continuum/wamr-863055080839/lib/libiwasm.so'
+                            for line in selected)
+    assert len({(line[3],line[4]) for line in selected})==1
+    line=selected[0]
+    with (base/'map_files'/line[0]).open('rb') as stream:
+        info=os.fstat(stream.fileno());assert 0<info.st_size<=8*1024*1024
+        assert info.st_ino==int(line[4])
+        assert (os.major(info.st_dev),os.minor(info.st_dev))==tuple(
+            int(part,16) for part in line[3].split(':'))
+        digest=hashlib.sha256(stream.read(8*1024*1024+1)).hexdigest()
+    assert ticks(base)==row['start_ticks']
+    result[cid]=dict(pid=row['pid'],start_ticks=row['start_ticks'],library_sha256=digest,
+        library_path=line[5],mapped_inode=info.st_ino,mapped_device=info.st_dev,maps=maps)
+json.dump(dict(boot_id=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+               processes=result),sys.stdout,sort_keys=True)
+'''
+
 
 def require(condition, message):
     """Fail closed while retaining raw native evidence through the caller."""
@@ -137,7 +171,14 @@ def planned_scope(experiment, plan):
             'requires two 8-core/100-GiB cloud guests')
     controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
     worker, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')
-    software, = experiment.software
+    software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
+    wamr_arm = selection.config['arm'] == 'crun-wamr'
+    addons = tuple(row for row in experiment.software if row.descriptor.name == 'wasm_runtime')
+    require(len(experiment.software) == (2 if wamr_arm else 1)
+            and len(addons) == (1 if wamr_arm else 0), 'selected runtime addon differs')
+    if wamr_arm:
+        require(addons[0].assigned_vm_ids == software.assigned_vm_ids,
+                'WAMR addon does not cover the exact provider')
     require(software.descriptor.name == 'kube_kata' and software.config['runtime'] == 'runc'
             and software.config['runtime_filesystem'] == 'overlayfs'
             and software.config['kube_version'] == 'v1.27.0'
@@ -159,7 +200,8 @@ def planned_scope(experiment, plan):
     owner = 'benchmark.stage:'+selection.id
     pin = selection.config['image_pins']['worker']
     require(image.owner == owner and image.role == 'worker' and image.target_vm_ids == (worker,)
-            and image.platform == 'linux/amd64' and image.source_ref == pin['source_ref']
+            and image.platform == ('wasi/wasm' if wamr_arm else 'linux/amd64')
+            and image.source_ref == pin['source_ref']
             and image.expected_config_digest == pin['config_digest'], 'unexpected image binding')
     return owner, controller, worker, {'worker': image}
 
@@ -169,9 +211,9 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
-def job(name, labels, worker, reference):
+def job(name, labels, worker, reference, *, arm='runc-python'):
     """Preserve the startup requests/hold; bound the maintained exact-count Job."""
-    return {'apiVersion': 'batch/v1', 'kind': 'Job',
+    request = {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
         'spec': {'parallelism': 10, 'completions': 10, 'backoffLimit': 0,
             'activeDeadlineSeconds': 300, 'template': {'metadata': {'labels': labels}, 'spec': {
@@ -182,6 +224,12 @@ def job(name, labels, worker, reference):
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
+    require(arm in ('runc-python', 'crun-wamr'), 'unknown startup arm')
+    if arm == 'crun-wamr':
+        template = request['spec']['template']
+        template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat'}
+        template['spec']['runtimeClassName'] = 'crun-wamr'
+    return request
 
 
 def check_runtime(record, boot, sandboxes):
@@ -205,6 +253,22 @@ def check_runtime(record, boot, sandboxes):
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
+
+
+def check_wamr_processes(record, processes, boot):
+    """Require the pinned engine inode for every exact live workload process."""
+    require(record['boot_id'] == boot and set(record['processes']) == set(processes),
+            'WAMR mapped process set/boot differs')
+    for cid, row in record['processes'].items():
+        process = processes[cid]
+        require(row['pid'] == process['host_pid'] and row['start_ticks'] == process['start_ticks']
+                and row['library_sha256'] == wamr_descriptor.LIBRARY_SHA256
+                and row['library_path'] == wamr.PREFIX+'/lib/libiwasm.so'
+                and isinstance(row['mapped_inode'], int)
+                and not isinstance(row['mapped_inode'], bool) and row['mapped_inode'] > 0
+                and isinstance(row['mapped_device'], int)
+                and not isinstance(row['mapped_device'], bool) and row['mapped_device'] >= 0,
+                'WAMR mapped library/process identity differs')
 
 
 def resource_observation(node, pods, free, worker, names):
@@ -249,6 +313,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     worker: GuestBinding
     reference: str
     config_digest: str
+    arm: str = 'runc-python'
     artifacts: dict = field(default_factory=dict)
     uid: str | None = None
     attempted: bool = False
@@ -274,7 +339,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     @property
     def request(self):
         """Use the same immutable request for apply and every continuity check."""
-        return job(self.name, self.labels, shared._hostname(self.worker), self.reference)
+        return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
+                   arm=self.arm)
 
     def save(self, name, raw):
         """Retain bounded original bytes before interpreting native responses."""
@@ -335,8 +401,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds')),
                 'Job protocol differs')
         actual, expected = record['spec']['template']['spec'], wanted['template']['spec']
-        require(not any(actual.get(key) for key in ('nodeName', 'runtimeClassName',
+        require(not any(actual.get(key) for key in ('nodeName',
                     'initContainers', 'volumes', 'hostNetwork', 'hostPID', 'hostIPC'))
+                and actual.get('runtimeClassName') == expected.get('runtimeClassName')
+                and record['spec']['template']['metadata'].get('annotations', {})
+                == self.request['spec']['template']['metadata'].get('annotations', {})
                 and not actual.get('securityContext') and actual['restartPolicy'] == 'Never'
                 and actual['affinity'] == expected['affinity'] and len(actual['containers']) == 1,
                 'Job scheduling differs')
@@ -368,7 +437,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                             for ref in metadata.get('ownerReferences', []))
                     and self.pod_uids.get(name) in (None, uid), 'foreign/replaced Pod UID')
             require(spec.get('nodeName') in (None, shared._hostname(self.worker))
-                    and not spec.get('runtimeClassName') and spec.get('restartPolicy') == 'Never'
+                    and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
+                    and metadata.get('annotations', {}).get('module.wasm.image/variant')
+                    == ('compat' if self.arm == 'crun-wamr' else None)
+                    and spec.get('restartPolicy') == 'Never'
                     and spec.get('affinity') == wanted['affinity'] and len(spec['containers']) == 1
                     and not spec.get('initContainers') and kata.service_account_projection(spec),
                     'Pod scheduling differs')
@@ -476,8 +548,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(terminated.get('exitCode') == 0 and state.get('containerID') ==
                     'containerd://'+self.cri[pod['metadata']['uid']]['container_id'],
                     'initial container completion differs')
+            goodbye = 'Goodbye, World! #WASM-RUST' if self.arm == 'crun-wamr' else 'Goodbye, World!'
             require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
-                                                 'Goodbye, World!'], 'Python markers differ')
+                                                 goodbye], 'application markers differ')
         self.pods()
         self.completed = 10
         self.save('completed.json', canonical_json({'job': record, 'pods': rows}))
@@ -513,6 +586,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         require(containerd['defaultRuntimeName'] == 'runc'
                 and containerd['snapshotter'] == 'overlayfs'
                 and runtime['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
+        if self.arm == 'crun-wamr':
+            wamr.check_loaded(config)
+            runtime = containerd['runtimes']['crun-wamr']
+            actual = json.loads(self.kube('get', 'runtimeclass', 'crun-wamr', '-o', 'json'))
+            require(actual['handler'] == 'crun-wamr' and actual['metadata'].get('uid')
+                    and not actual.get('overhead') and not actual.get('scheduling'),
+                    'current WAMR RuntimeClass differs')
         for pod in rows:
             state, = pod['status']['containerStatuses']
             require('running' in state['state'], 'application is not Running')
@@ -538,6 +618,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
+                if self.arm == 'crun-wamr':
+                    annotations = info['Spec']['annotations']
+                    require(annotations.get('module.wasm.image/variant')
+                            == (None if identifier == sid else 'compat')
+                            and annotations['io.kubernetes.cri.container-type']
+                            == ('sandbox' if identifier == sid else 'container'),
+                            'WAMR annotation is absent from CID or leaked into SID')
+                    require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
+                            'WAMR sandbox does not use the pinned native pause image')
                 containers[identifier] = info
             pid = record['info']['pid']
             require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
@@ -546,9 +635,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
             process = raw_trace.process_identity(native, boot=boot, container_id=cid)
-            require(process['host_pid'] == pid and process['namespace_pid'] == 1
-                    and Path(process['executable']).name.startswith('python3'),
-                    'Python process identity differs')
+            require(process['host_pid'] == pid and process['namespace_pid'] == 1,
+                    'application process identity differs')
+            if self.arm == 'crun-wamr':
+                require(process['executable'] == wamr.PREFIX+'/bin/crun'
+                        and process['executable_sha256'] == wamr_descriptor.CRUN_SHA256,
+                        'WAMR process executable differs')
+            else:
+                require(Path(process['executable']).name.startswith('python3'),
+                        'Python process identity differs')
             processes[cid] = process
             require(self.application_log(pod, stage='started') == [
                 'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
@@ -567,8 +662,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         native = json.loads(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
             payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
-                                   'binary': runtime.get('options', {}).get('BinaryName', '')})))
+                'binary': '' if self.arm == 'crun-wamr' else
+                    runtime.get('options', {}).get('BinaryName', '')})))
         check_runtime(native, boot, sandboxes)
+        if self.arm == 'crun-wamr':
+            observed = json.loads(self.command(self.worker,
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', WAMR_PROCESS),
+                payload=canonical_json({'processes': {cid: {'pid': process['host_pid'],
+                    'start_ticks': process['start_ticks']}
+                    for cid, process in processes.items()}})))
+            check_wamr_processes(observed, processes, boot)
+            for cid, process in processes.items():
+                process['wamr'] = observed['processes'][cid]
         self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
                       'application_processes': processes, 'runtime': native,
                       'containerd': containers, 'loaded_configuration': config}
@@ -658,9 +763,12 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         image = bound['worker'][1]
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
-                   image.immutable_ref, image.identity.config_digest)
-        run.save('protocol.json', canonical_json({'kind': 'R12PythonRuncStartupControl',
-            'options': OPTIONS, 'preparation': 'verified pre-pull only; no warmup workload',
+                   image.immutable_ref, image.identity.config_digest,
+                   arm=experiment.benchmark.config['arm'])
+        options = {**OPTIONS, 'arm': experiment.benchmark.config['arm']}
+        run.save('protocol.json', canonical_json({'kind': 'R12WamrStartupControl'
+            if run.arm == 'crun-wamr' else 'R12PythonRuncStartupControl',
+            'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
             'job_change': ('explicit completions=10/backoffLimit=0; '
                            'no historical workqueue equivalence'),
             'cohort': ('maintained corrected Kubernetes derivative; '
@@ -696,7 +804,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup = 'succeeded'
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
-    evidence = execution.BenchmarkExecution('wasm_memory', dict(OPTIONS), ROLES,
+    evidence = execution.BenchmarkExecution('wasm_memory',
+        {**OPTIONS, 'arm': experiment.benchmark.config['arm']}, ROLES,
         dict(run.artifacts) if run else {}, images, placements,
         {'applications.requested': 10, 'applications.completed': run.completed if run else 0,
          'runtime.bound_sandboxes': len(run.cri) if run else 0},
@@ -711,7 +820,7 @@ def finalize_result(completion):
     """Publish functional observations and independent cleanup through the portable bundle."""
     return execution.publish_completion(completion, procedure_id='wasm_memory',
         expected_artifact_roles=ROLES, missing_detail='R12 control evidence is missing',
-        label='R12 ten-Pod Python/runc startup control')
+        label='R12 ten-Pod maintained startup control')
 
 
 RUNTIME = BenchmarkRuntime('wasm_memory', preflight, run_benchmark, finalize_result)

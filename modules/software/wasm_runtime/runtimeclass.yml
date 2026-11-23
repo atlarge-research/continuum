@@ -1,0 +1,12 @@
+---
+- name: Create the explicit WAMR RuntimeClass without adopting an existing object
+  hosts: cloudcontroller
+  become: true
+  tasks:
+    - name: Create only the requested runtime class
+      ansible.builtin.command:
+        argv: [/usr/bin/kubectl, create, -f, "-", -o, json]
+        stdin: "{{ wasm_runtime_class }}"
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      changed_when: true
