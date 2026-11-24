@@ -89,6 +89,74 @@ def _r04_ref(event):
         'component', 'node_uid', 'boot_id', 'source_sha256', 'process_pid')}
 
 
+def _r04_submission(inputs, job, controller, run_id):
+    """Bind one retained create invocation and raw marker, without executable or clock proof."""
+    # Native JSON operands use exact types so booleans cannot pass as integer identities/exits.
+    # pylint: disable=unidiomatic-typecheck
+    if 'measured.request.json' not in inputs.artifacts:
+        return None  # Older bundles retain their five joins without submission evidence.
+    request_raw = inputs.read('measured.request.json')
+    commands_raw = inputs.read('commands.jsonl')
+    lines = commands_raw.splitlines()
+    require(len(lines) <= 2048, 'R04 command count bound')
+    candidates = []
+    for number, line in enumerate(lines, 1):
+        command = analysis.decode(line)
+        prefix = command['receipt']
+        if prefix+'.stdin' in inputs.artifacts and inputs.read(prefix+'.stdin') == request_raw:
+            candidates.append((number, line, command))
+    require(len(candidates) == 1, 'R04 missing/ambiguous measured submit command')
+    number, command_line, command = candidates[0]
+    prefix = command['receipt']
+    require(type(command['vm_id']) is int and command['vm_id'] == controller
+            and type(command['returncode']) is int and command['returncode'] == 0
+            and command['argv'] == ['/usr/bin/kubectl', '--namespace=default',
+                '--request-timeout=10s', 'create', '-f', '-', '-o', 'json'],
+            'R04 measured submit command differs')
+    labels = {'continuum.io/run': run_id.replace('-', ''), 'continuum.io/phase': 'measured'}
+    require(type(job.get('labels')) is dict
+            and all(job['labels'].get(key) == value for key, value in labels.items()),
+            'R04 measured submit completed Job labels differ')
+    request = analysis.decode(request_raw)
+    response = inputs.document(prefix+'.stdout')
+    for document in (request, response):
+        require(type(document) is dict and document.get('apiVersion') == 'batch/v1'
+                and document.get('kind') == 'Job', 'R04 measured submit is not a Job')
+        metadata = document.get('metadata')
+        require(type(metadata) is dict and metadata.get('namespace') == 'default'
+                and metadata.get('name') == job['name']
+                and type(metadata.get('labels')) is dict
+                and all(metadata['labels'].get(key) == value for key, value in labels.items()),
+                'R04 measured submit Job/run/phase differs')
+    require(response['metadata'].get('uid') == job['uid'], 'R04 measured submit Job UID differs')
+    stderr = inputs.read(prefix+'.stderr')
+    markers = []
+    for marker_number, line in enumerate(stderr.splitlines(), 1):
+        require(len(line) <= analysis.LINE_CAP, 'R04 submit stderr line bound')
+        if re.search(rb'\[CONTINUUM\]\s+0400\b', line):
+            require(re.fullmatch(rb'I\S+ \S+ +[0-9]+ kubectl\.go:32\] '
+                    rb'%!s\(int64=[0-9]+\) \[CONTINUUM\] 0400', line) is not None,
+                    'R04 measured submit producer framing differs')
+            event = analysis.parse_event(line.decode())
+            require(event['event'] == '0400' and event['lexical_payload'] == '',
+                    'R04 measured submit marker differs')
+            markers.append((marker_number, line, event['timestamp_ns']))
+    require(len(markers) <= 1, 'Duplicate R04 measured submit marker')
+    if not markers:
+        return None
+    marker_number, line, timestamp = markers[0]
+    def source(role):
+        """Reference one authenticated artifact without adding another read."""
+        return {'file': inputs.artifacts[role]['path'],
+                'file_sha256': inputs.artifacts[role]['sha256'][7:]}
+    return {**source(prefix+'.stderr'), 'line': marker_number,
+        'raw_sha256': analysis.sha(line), 'timestamp_ns': timestamp, 'vm_id': controller,
+        'job_uid': job['uid'], 'command': {**source('commands.jsonl'), 'line': number,
+            'raw_sha256': analysis.sha(command_line)},
+        'request': source('measured.request.json'), 'stdin': source(prefix+'.stdin'),
+        'response': source(prefix+'.stdout')}
+
+
 def _r04_streams(inputs, timing, nodes, worker):
     """Recheck raw projection and the original component process continuity."""
     events = []
@@ -225,7 +293,7 @@ def _r04_native(inputs, worker, expected_paths):
 
 
 def r04_coverage(directory):
-    """Read a moved hundred-Pod bundle: five typed joins, no timing/CSV qualification."""
+    """Read a moved hundred-Pod bundle: identity joins, no timing/CSV qualification."""
     # The explicit source/identity operands remain local to this single offline replay.
     # pylint: disable=too-many-locals
     # Import lazily: runtime consumes the live trace helpers defined below.
@@ -258,6 +326,8 @@ def r04_coverage(directory):
     image, = [row for row in receipt['observed_images'] if row['role'] == 'worker']
     worker = image['vm_id']
     node = runtime['nodes'][str(worker)]
+    controller, = (int(vm_id) for vm_id in runtime['nodes'] if vm_id != str(worker))
+    submission = _r04_submission(inputs, job, controller, receipt['run_id'])
     paths = {uid: '/var/log/pods/default_'+row['pod']['metadata']['name']+'_'+uid+'/empty/0.log'
              for uid, row in pods.items()}
     bindings, logs = _r04_native(inputs, worker, set(paths.values()))
@@ -345,9 +415,11 @@ def r04_coverage(directory):
     return {'kind': 'KataR04OfflineIdentityCoverage', 'run_id': receipt['run_id'],
         'lock_sha256': receipt['lock_sha256'],
         'instrumentation_patch_sha256': timing['source']['patch_sha256'],
-        'pods': output, 'applications': len(output),
-        'proven_codes': ['0028', '0277', '0124', '0500', '0514'],
-        'unresolved_codes': list(R04_UNRESOLVED), 'timing_qualified': False,
+        'pods': output, 'applications': len(output), 'submission': submission,
+        'proven_codes': (['0400'] if submission is not None else [])+
+                        ['0028', '0277', '0124', '0500', '0514'],
+        'unresolved_codes': [code for code in R04_UNRESOLVED
+                             if code != '0400' or submission is None], 'timing_qualified': False,
         'fourteen_stages_qualified': False, 'csv_families_qualified': False,
         'clock_qualified': False, 'selected_read_bytes': R04_READ_CAP-inputs.remaining,
         'scope': 'Offline native identity/coverage only; no new acceptance or calibrated timings'}

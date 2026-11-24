@@ -167,9 +167,22 @@ class KataOfflineCoverageTests(unittest.TestCase):
                         'path': '/native/0.log', 'bytes': len(cri),
                         'sha256': hashlib.sha256(cri).hexdigest(),
                         'data': base64.b64encode(cri).decode(), 'device': 1, 'inode': 2})
+        labels = {'continuum.io/run': 'fixture', 'continuum.io/phase': 'measured'}
+        request = {'apiVersion': 'batch/v1', 'kind': 'Job',
+                   'metadata': {'name': job_name, 'namespace': 'default', 'labels': labels},
+                   'spec': {'completions': 100, 'parallelism': 100}}
+        request_raw = write('measured.request.json', request)
+        submit = f'command-{len(commands)+1:04d}'
+        commands.append({'receipt': submit, 'vm_id': 1, 'returncode': 0,
+            'argv': ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                     'create', '-f', '-', '-o', 'json']})
+        write(submit+'.stdin', request_raw)
+        write(submit+'.stdout', {**request, 'metadata': {**request['metadata'], 'uid': job_uid}})
+        write(submit+'.stderr', b'')
         write('commands.jsonl', b''.join(json.dumps(c).encode()+b'\n' for c in commands))
         write('measured.completed.json', {'job': {'metadata': {'uid': job_uid, 'name': job_name,
-            'namespace': 'default'}}, 'applications_completed': 100, 'pods': records})
+            'namespace': 'default', 'labels': labels}}, 'applications_completed': 100,
+            'pods': records})
         write('runtime-proof.json', {'nodes': nodes, 'pods': proofs})
         write('timing-inputs.json', {'kind': 'KataR04RawTimingInputs', 'raw_complete': True,
             'errors': [], 'source': {'patch_sha256': trace.PATCH_SHA256}, 'processes': processes,
@@ -208,6 +221,114 @@ class KataOfflineCoverageTests(unittest.TestCase):
             raw_line = b'2026-11-24T00:00:01Z stdout F Start the application'
             self.assertEqual(application['raw_sha256'], hashlib.sha256(raw_line).hexdigest())
             self.assertEqual(application['cri_timestamp'], '2026-11-24T00:00:01Z')
+
+    def test_exact_measured_submit_marker_has_integer_and_movable_native_references(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/'original'
+            root.mkdir(mode=0o700)
+            result, paths = self.bundle_fixture(root)
+            commands = [json.loads(line) for line in (root/paths['commands.jsonl']).read_bytes()
+                        .splitlines()]
+            submit = commands[-1]['receipt']
+            raw = (b'I1124 11:43:43.277588   22601 kubectl.go:32] '
+                   b'%!s(int64=1795517023277576043) [CONTINUUM] 0400\n')
+            (root/paths[submit+'.stderr']).write_bytes(raw)
+            (root/'result.json').unlink()
+            result_bundle.write_result_bundle(root, result=result,
+                expected_artifact_roles=tuple(paths), artifact_paths=paths)
+            coverage = kata_trace.r04_coverage(root)
+            self.assertTrue('submission' in coverage)
+            selected = coverage['submission']
+            self.assertEqual(selected['timestamp_ns'], 1795517023277576043)
+            self.assertIs(type(selected['timestamp_ns']), int)
+            self.assertEqual(selected['file'], paths[submit+'.stderr'])
+            self.assertEqual(selected['line'], 1)
+            self.assertEqual(selected['raw_sha256'], hashlib.sha256(raw.rstrip(b'\n')).hexdigest())
+            self.assertIn('0400', coverage['proven_codes'])
+            self.assertNotIn('0400', coverage['unresolved_codes'])
+            self.assertEqual(len(coverage['unresolved_codes']), 7)
+            for flag in ('timing_qualified', 'clock_qualified', 'fourteen_stages_qualified',
+                         'csv_families_qualified'):
+                self.assertFalse(coverage[flag])
+            moved = root.with_name('moved')
+            root.rename(moved)
+            self.assertEqual(kata_trace.r04_coverage(moved), coverage)
+
+    def test_missing_submit_marker_or_legacy_request_keeps_0400_unresolved(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                result, paths = self.bundle_fixture(root)
+                if legacy:
+                    del paths['measured.request.json']
+                    (root/'result.json').unlink()
+                    result_bundle.write_result_bundle(root, result=result,
+                        expected_artifact_roles=tuple(paths), artifact_paths=paths)
+                coverage = kata_trace.r04_coverage(root)
+                self.assertTrue('submission' in coverage)
+                self.assertIsNone(coverage['submission'])
+                self.assertEqual(len(coverage['proven_codes']), 5)
+                self.assertIn('0400', coverage['unresolved_codes'])
+
+    def test_rehashed_submit_binding_tamper_and_duplicates_fail(self):
+        for fault in ('argv', 'controller', 'exit', 'boolean-exit', 'stdin', 'request-label',
+                      'response-uid', 'response-label', 'response-kind', 'duplicate-command',
+                      'duplicate-marker', 'invalid-marker', 'wrong-origin', 'wrong-line',
+                      'bare-marker'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                result, paths = self.bundle_fixture(root)
+                commands = [json.loads(line) for line in (root/paths['commands.jsonl']).read_bytes()
+                            .splitlines()]
+                command = commands[-1]
+                submit = command['receipt']
+                marker = (b'I1124 11:43:43.277588   22601 kubectl.go:32] '
+                          b'%!s(int64=1795517023277576043) [CONTINUUM] 0400\n')
+                (root/paths[submit+'.stderr']).write_bytes(marker)
+                if fault == 'argv':
+                    command['argv'][3] = 'apply'
+                elif fault == 'controller':
+                    command['vm_id'] = 2
+                elif fault in ('exit', 'boolean-exit'):
+                    command['returncode'] = 1 if fault == 'exit' else False
+                elif fault == 'stdin':
+                    (root/paths[submit+'.stdin']).write_bytes(b'{}')
+                elif fault == 'request-label':
+                    request = json.loads((root/paths['measured.request.json']).read_bytes())
+                    request['metadata']['labels']['continuum.io/run'] = 'foreign'
+                    raw = json.dumps(request).encode()
+                    (root/paths['measured.request.json']).write_bytes(raw)
+                    (root/paths[submit+'.stdin']).write_bytes(raw)
+                elif fault.startswith('response-'):
+                    response = json.loads((root/paths[submit+'.stdout']).read_bytes())
+                    if fault == 'response-uid':
+                        response['metadata']['uid'] = 'foreign'
+                    elif fault == 'response-label':
+                        response['metadata']['labels']['continuum.io/phase'] = 'warmup'
+                    else:
+                        response['kind'] = 'Pod'
+                    (root/paths[submit+'.stdout']).write_text(json.dumps(response))
+                elif fault == 'duplicate-command':
+                    commands.append(command)
+                elif fault == 'duplicate-marker':
+                    (root/paths[submit+'.stderr']).write_bytes(marker+marker)
+                elif fault == 'wrong-origin':
+                    (root/paths[submit+'.stderr']).write_bytes(
+                        marker.replace(b'kubectl.go:32', b'foreign.go:32'))
+                elif fault == 'wrong-line':
+                    (root/paths[submit+'.stderr']).write_bytes(
+                        marker.replace(b'kubectl.go:32', b'kubectl.go:33'))
+                elif fault == 'bare-marker':
+                    (root/paths[submit+'.stderr']).write_bytes(marker.split(b'] ', 1)[1])
+                else:
+                    (root/paths[submit+'.stderr']).write_bytes(marker.replace(b'int64=', b'int64=1.'))
+                (root/paths['commands.jsonl']).write_bytes(
+                    b''.join(json.dumps(c).encode()+b'\n' for c in commands))
+                (root/'result.json').unlink()
+                result_bundle.write_result_bundle(root, result=result,
+                    expected_artifact_roles=tuple(paths), artifact_paths=paths)
+                with self.assertRaises(ValueError):
+                    kata_trace.r04_coverage(root)
 
     def test_rehashed_identity_and_projection_substitutions_still_fail(self):
         for fault in ('pod', 'attempt', 'projection', 'process', 'log-path', 'partial-cri',
