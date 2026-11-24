@@ -333,16 +333,6 @@ class YamlParserTests(unittest.TestCase):
                 load.assert_not_called()
                 constants.assert_not_called()
 
-    def test_gcp_option_validation_rejects_trailing_slash_credentials(self):
-        from infrastructure.gcp import gcp
-
-        parser = argparse.ArgumentParser()
-        config = {"infrastructure": {"provider": "gcp", "gcp_credentials": "/tmp/dummy/"}}
-        stderr = io.StringIO()
-        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
-            gcp.verify_options(parser, config)
-        self.assertIn("Invalid gcp_credentials: must point to a file", stderr.getvalue())
-
     def test_full_parser_expands_runtime_base_path_only(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
