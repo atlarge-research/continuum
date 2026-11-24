@@ -15,6 +15,24 @@ from pathlib import Path
 
 
 class HostRunnerScriptTests(unittest.TestCase):
+    def test_retired_openfaas_scenarios_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            fake_python = Path(tempdir) / "bin/python3"
+            fake_python.parent.mkdir()
+            fake_python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fake_python.chmod(0o755)
+            for scenario in (
+                "qemu_openfaas_software_parity", "qemu_openfaas_image_parity",
+                "qemu_openfaas_image_local_parity",
+            ):
+                with self.subTest(scenario=scenario):
+                    result = self._run_smoke_script(scenario, extra_env={
+                        "CONTINUUM_SMOKE_PYTHON": str(fake_python),
+                        "CONTINUUM_SMOKE_BASE_ROOT": str(Path(tempdir) / "retained"),
+                    })
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("Unsupported smoke scenario:", result.stderr)
+
     def _python312(self):
         for candidate in (sys.executable, shutil.which("python3.12"), "/usr/bin/python3.12"):
             if candidate and Path(candidate).is_file():
@@ -116,7 +134,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             self.assertFalse((repo / "INJECTED").exists())
             expected = {
                 "infra_one_vm": ["--config", "configs/experiments/smoke/infra_one_vm.yaml"],
-                "qemu_openfaas_image_parity": ["--suite", "qemu_openfaas_image_parity"],
+                "qemu_k8s_image_parity": ["--suite", "qemu_k8s_image_parity"],
             }
             self.assertEqual(report["argv"], expected[scenario] + [
                 "--base-path", str(root / "retained" / scenario),
@@ -124,7 +142,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             return report["env"]["ANSIBLE_LOG_PATH"], str(log), log.read_text(encoding="utf-8")
 
     def test_run_smoke_suite_and_config_retain_real_ansible_log(self):
-        for scenario in ("infra_one_vm", "qemu_openfaas_image_parity"):
+        for scenario in ("infra_one_vm", "qemu_k8s_image_parity"):
             with self.subTest(scenario=scenario):
                 actual, expected, content = self._run_ansible_evidence_fixture(scenario, True)
                 self.assertEqual(actual, expected)
@@ -133,14 +151,14 @@ class HostRunnerScriptTests(unittest.TestCase):
                 self.assertRegex(content, r"unreachable=0\s+failed=0")
 
     def test_run_smoke_suite_and_config_omit_unset_ansible_log(self):
-        for scenario in ("infra_one_vm", "qemu_openfaas_image_parity"):
+        for scenario in ("infra_one_vm", "qemu_k8s_image_parity"):
             with self.subTest(scenario=scenario):
                 actual, _, content = self._run_ansible_evidence_fixture(scenario, None)
                 self.assertIsNone(actual)
                 self.assertEqual(content, "")
 
     def test_run_smoke_suite_and_config_omit_empty_ansible_log(self):
-        for scenario in ("infra_one_vm", "qemu_openfaas_image_parity"):
+        for scenario in ("infra_one_vm", "qemu_k8s_image_parity"):
             with self.subTest(scenario=scenario):
                 actual, _, content = self._run_ansible_evidence_fixture(scenario, False)
                 self.assertIsNone(actual)
@@ -1007,108 +1025,6 @@ class HostRunnerScriptTests(unittest.TestCase):
             )
             self.assertIn(str(smoke_base_root / "qemu_endpoint_image_parity"), result.stdout)
 
-    def test_run_smoke_qemu_openfaas_software_parity_uses_suite_runner(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            temp_root = Path(tempdir)
-            runner_home = temp_root / "runner-home"
-            runner_home.mkdir()
-            venv_bin = temp_root / "venv" / "bin"
-            venv_bin.mkdir(parents=True)
-            fake_python = venv_bin / "python3"
-            fake_python.write_text(
-                "#!/bin/sh\n"
-                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
-                "printf 'PYARGS:%s\\n' \"$*\"\n",
-                encoding="utf-8",
-            )
-            fake_python.chmod(0o755)
-            smoke_base_root = temp_root / "smoke-base"
-
-            result = self._run_smoke_script(
-                "qemu_openfaas_software_parity",
-                extra_env={
-                    "HOME": str(runner_home),
-                    "CONTINUUM_REPO_ROOT": str(self.repo_root),
-                    "CONTINUUM_SMOKE_PYTHON": str(fake_python),
-                    "CONTINUUM_SMOKE_BASE_ROOT": str(smoke_base_root),
-                },
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite qemu_openfaas_software_parity --base-path",
-                result.stdout,
-            )
-            self.assertIn(str(smoke_base_root / "qemu_openfaas_software_parity"), result.stdout)
-
-    def test_run_smoke_qemu_openfaas_image_parity_uses_suite_runner(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            temp_root = Path(tempdir)
-            runner_home = temp_root / "runner-home"
-            runner_home.mkdir()
-            venv_bin = temp_root / "venv" / "bin"
-            venv_bin.mkdir(parents=True)
-            fake_python = venv_bin / "python3"
-            fake_python.write_text(
-                "#!/bin/sh\n"
-                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
-                "printf 'PYARGS:%s\\n' \"$*\"\n",
-                encoding="utf-8",
-            )
-            fake_python.chmod(0o755)
-            smoke_base_root = temp_root / "smoke-base"
-
-            result = self._run_smoke_script(
-                "qemu_openfaas_image_parity",
-                extra_env={
-                    "HOME": str(runner_home),
-                    "CONTINUUM_REPO_ROOT": str(self.repo_root),
-                    "CONTINUUM_SMOKE_PYTHON": str(fake_python),
-                    "CONTINUUM_SMOKE_BASE_ROOT": str(smoke_base_root),
-                },
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite qemu_openfaas_image_parity --base-path",
-                result.stdout,
-            )
-            self.assertIn(str(smoke_base_root / "qemu_openfaas_image_parity"), result.stdout)
-
-    def test_run_smoke_qemu_openfaas_image_local_parity_uses_suite_runner(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            temp_root = Path(tempdir)
-            runner_home = temp_root / "runner-home"
-            runner_home.mkdir()
-            venv_bin = temp_root / "venv" / "bin"
-            venv_bin.mkdir(parents=True)
-            fake_python = venv_bin / "python3"
-            fake_python.write_text(
-                "#!/bin/sh\n"
-                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
-                "printf 'PYARGS:%s\\n' \"$*\"\n",
-                encoding="utf-8",
-            )
-            fake_python.chmod(0o755)
-            smoke_base_root = temp_root / "smoke-base"
-
-            result = self._run_smoke_script(
-                "qemu_openfaas_image_local_parity",
-                extra_env={
-                    "HOME": str(runner_home),
-                    "CONTINUUM_REPO_ROOT": str(self.repo_root),
-                    "CONTINUUM_SMOKE_PYTHON": str(fake_python),
-                    "CONTINUUM_SMOKE_BASE_ROOT": str(smoke_base_root),
-                },
-            )
-
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite qemu_openfaas_image_local_parity --base-path",
-                result.stdout,
-            )
-            self.assertIn(str(smoke_base_root / "qemu_openfaas_image_local_parity"), result.stdout)
-
     def test_run_smoke_qemu_kubecontrol_empty_trace_parity_uses_suite_runner(self):
         with tempfile.TemporaryDirectory() as tempdir:
             temp_root = Path(tempdir)
@@ -1337,8 +1253,7 @@ class RetainedResultTailTests(unittest.TestCase):
                      "qemu_kubeedge_software_parity", "qemu_kubeedge_image_parity",
                      "qemu_mist_software_parity", "qemu_mist_image_parity",
                      "qemu_endpoint_software_parity", "qemu_endpoint_image_parity",
-                     "qemu_openfaas_software_parity", "qemu_openfaas_image_parity",
-                     "qemu_openfaas_image_local_parity", "qemu_kubecontrol_empty_parity",
+                     "qemu_kubecontrol_empty_parity",
                      "qemu_kubecontrol_empty_trace_parity", "qemu_kube_kata_empty_startup_parity",
                      "prereqs", "benchmark_k8s_resume_infra", "benchmark_k8s_resume_software",
                      "benchmark_k8s_resume_application")

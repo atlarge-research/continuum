@@ -273,11 +273,8 @@ def resolve_benchmark_launch_playbook(config, runner=None):
     benchmark_stage_type = config_access.benchmark_primary_stage_type(config)
     orchestrator_name = config_access.orchestrator_name(config)
     kube_deployment = config_access.orchestrator_value_optional(config, "kube_deployment")
-    has_openfaas = config_access.has_addon(config, "openfaas")
 
     orchestrator_tokens = []
-    if has_openfaas:
-        orchestrator_tokens.append("openfaas")
     for token in (
         orchestrator_name,
         orchestrator_name.replace("_", "-"),
@@ -310,12 +307,11 @@ def resolve_benchmark_launch_playbook(config, runner=None):
     generated_playbook = os.path.join(
         config["infrastructure"]["base_path"], ".continuum/launch_benchmark.yml"
     )
-    if not has_openfaas:
-        for candidate in deployment_candidates:
-            if os.path.isfile(candidate):
-                return candidate
-        if os.path.isfile(generated_playbook):
-            return generated_playbook
+    for candidate in deployment_candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    if os.path.isfile(generated_playbook):
+        return generated_playbook
 
     for candidate in candidates:
         if os.path.isfile(candidate):

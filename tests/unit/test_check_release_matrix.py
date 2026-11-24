@@ -14,6 +14,37 @@ from scripts.test import check_release_matrix
 
 
 class CheckReleaseMatrixTests(unittest.TestCase):
+    def test_retired_references_are_provenance_only_for_exact_historical_rows(self):
+        # pylint: disable=protected-access
+        config = (
+            "configs/experiments/parity/qemu_openfaas_image/"
+            "10_openfaas_image_classification.yaml"
+        )
+        row = (
+            "| P-QEMU-10 | legacy | OpenFaaS | `%s`; "
+            "suite `qemu_openfaas_image_parity` | `certified` | evidence |\n" % config
+        )
+        text = (
+            "## 4. Old Main Parity Matrix\n\n"
+            "| Row ID | Legacy | Surface | Rework | Status | Action |\n"
+            "| --- | --- | --- | --- | --- | --- |\n" + row
+        )
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            (root / "scripts/test").mkdir(parents=True)
+            (root / "scripts/test/test_config.json").write_text(
+                '{"test_suites": {}}', encoding="utf-8"
+            )
+            self.assertEqual(check_release_matrix._claim_reference_issues(root, text), [])
+            self.assertEqual(list(check_release_matrix._ready_row_suite_refs(text)), [])
+            issues = check_release_matrix._claim_reference_issues(
+                root, text.replace("P-QEMU-10", "P-QEMU-11")
+            )
+            self.assertEqual(
+                {issue.kind for issue in issues},
+                {"claim-row-config-missing", "claim-row-unknown-suite"},
+            )
+
     def _write_repo(self, root: Path, matrix_text: str, release_notes_text=None):
         (root / "docs").mkdir(parents=True)
         (root / "docs" / "release_certification_matrix.md").write_text(
@@ -130,9 +161,6 @@ sh scripts/test/run_smoke_host.sh qemu_mist_software_parity
 sh scripts/test/run_smoke_host.sh qemu_mist_image_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_software_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_image_local_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_image_parity
 ```
 """
 
@@ -1734,9 +1762,9 @@ When converting this seed into issues:
                 "`P-QEMU-02` remains unclaimed.",
             ).replace(
                 "sh scripts/test/run_smoke_host.sh "
-                "qemu_openfaas_software_parity\n",
+                "qemu_endpoint_image_parity\n",
                 "sh scripts/test/run_smoke_host.sh "
-                "qemu_openfaas_software_parity\n"
+                "qemu_endpoint_image_parity\n"
                 "sh scripts/test/run_smoke_host.sh "
                 "qemu_kubecontrol_empty_parity\n",
             )

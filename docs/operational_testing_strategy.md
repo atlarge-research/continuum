@@ -37,7 +37,7 @@ Continuum should keep four testing layers:
 
 ### Agreed testing changes
 
-Current BR23 acceptance uses Ubuntu 22.04 physical hosts and the selected Knative serverless workflows with newly qualified flower inputs. Refresh affected evidence after the reviewed node4 maintenance checkpoint. Physical Ubuntu 24.04 and mixed-host gates are deferred. Historical OpenFaaS suite descriptions below preserve their original coverage, while CUT ports the selected workflows and retires active backend paths through the approved exact list. Both complete operational passes and all remaining selected gates stay bound to the exact frozen candidate. [Current acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
+Current BR23 acceptance uses Ubuntu 22.04 physical hosts and the selected Knative serverless workflows with newly qualified flower inputs. Refresh affected evidence after the reviewed node4 maintenance checkpoint. Physical Ubuntu 24.04 and mixed-host gates are deferred. The retired OpenFaaS suites and their original coverage are recorded in the historical release evidence. The selected Knative workflows use the ordinary Continuum CLI. Both complete operational passes and all remaining selected gates stay bound to the exact frozen candidate. [Current acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
 
 Keep committed offline unit and local integration tests for the core and the modules selected for `main`. Use them for development feedback and regression protection. Retain physical QEMU checks for behavior that needs real hosts, guests and software. Use focused offline checks during development and exact-candidate physical evidence for the selected release claims. [BR23 development baseline](rework_kickoff.md#agreed-merge-scope)
 
@@ -299,8 +299,6 @@ The runner should encode those prerequisites directly rather than rely only on h
 10. `qemu_mist_image_parity` preflights local-registry cache readiness in addition to the QEMU/libvirt commands because the ported full Mist application row uses `registry_refresh: missing` with cached application images,
 11. `qemu_endpoint_software_parity` preflights the local QEMU/libvirt runner commands plus `tc` for endpoint-runtime software-only certification,
 12. `qemu_endpoint_image_parity` preflights local-registry cache readiness in addition to the QEMU/libvirt and network commands because the full endpoint-only application row uses `registry_refresh: missing` with cached application images,
-13. `qemu_openfaas_software_parity` preflights the local QEMU/libvirt runner commands for OpenFaaS software-only certification on a single-host CPU-capped variant of the legacy node counts,
-14. `qemu_openfaas_image_parity` preflights local-registry cache readiness in addition to the QEMU/libvirt commands because the full OpenFaaS application row uses `registry_refresh: missing` with cached application images,
 15. missing prerequisites fail before config discovery or VM provisioning starts,
 16. operators can inspect the configured suite contract with `python3 scripts/test/run_tests.py --list-suites`,
 17. operators can validate a specific host before a long smoke run with `python3 scripts/test/run_tests.py --suite <name> --check-prereqs`,
@@ -335,8 +333,6 @@ What is already covered:
 23. dedicated host-wrapper scenario and suite for the full QEMU Mist image-classification row, with explicit local-registry cache preflight: `qemu_mist_image_parity`.
 24. dedicated host-wrapper scenario and suite for QEMU endpoint-runtime software-only parity: `qemu_endpoint_software_parity`.
 25. dedicated host-wrapper scenario and suite for the full QEMU endpoint-only image-classification row, with explicit local-registry cache preflight: `qemu_endpoint_image_parity`.
-26. dedicated host-wrapper scenario and suite for QEMU OpenFaaS software-only evidence on a single-host CPU-capped variant: `qemu_openfaas_software_parity`.
-27. dedicated host-wrapper scenario and suite for the full QEMU OpenFaaS image-classification row, with explicit Docker preflight: `qemu_openfaas_image_parity`.
 28. owner-isolated QEMU teardown classification with mocked local and external physical-host command boundaries,
 29. remote resume and automatic teardown on `dd744c2` for the November 6 node2→node3 engineering case. [Physical evidence](rework_release_handoff.md#physical-validation-after-direct-mcs-approval)
 
@@ -358,7 +354,6 @@ The current active runner contract is implemented and validated through:
 10. the separate `qemu_mist_software_parity` wrapper scenario when release certification needs Mist software evidence without the application registry path.
 11. the separate `qemu_mist_image_parity` wrapper scenario when release certification needs full Mist application evidence after the application image cache is primed for the selected runner.
 12. the separate `qemu_endpoint_software_parity` wrapper scenario when release certification needs endpoint-runtime software evidence without the application registry path.
-13. the separate `qemu_openfaas_software_parity` wrapper scenario when release certification needs OpenFaaS software evidence without the application registry path on a single-host CPU-capped variant.
 
 Speculative observability/reproducibility architecture is not an active work queue. Use the approved retained artifact interfaces and policy boundaries.
 

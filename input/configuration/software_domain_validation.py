@@ -23,7 +23,6 @@ _RESERVED_MODULE_DEPENDENCY_KEYS = (
     "conflicts",
 )
 _REQUIRES_ERROR_OVERRIDES = {
-    ("openfaas", "orchestrator.kubernetes"): "openfaas module requires orchestrator type kubernetes",
     (
         "observability",
         "capability.observability_host",

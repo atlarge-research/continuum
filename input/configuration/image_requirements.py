@@ -77,11 +77,6 @@ def _image_classification_images(
 ) -> tuple[str, ...]:
     if not isinstance(config, dict):
         raise ValueError("Missing required runtime config for image_classification image mapping")
-    if config_access.has_addon(config, "openfaas"):
-        return (
-            "redplanet00/kubeedge-applications:image_classification_publisher_serverless",
-            "redplanet00/kubeedge-applications:image_classification_subscriber_serverless",
-        )
     return (
         "redplanet00/kubeedge-applications:image_classification_combined",
         "redplanet00/kubeedge-applications:image_classification_publisher",

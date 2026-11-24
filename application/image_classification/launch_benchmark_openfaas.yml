@@ -1,8 +1,0 @@
----
-- name: Launch benchmark for openfaas
-  hosts: cloudcontroller
-  become: true
-  roles:
-    - role: application/openfaas_deploy
-      vars:
-        app_openfaas_deploy_scale_max: 5

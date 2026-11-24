@@ -13,15 +13,6 @@ from input.configuration import config_access, image_requirements
 _DOCKER_CONTAINER_STATUS_COMMAND = (
     'docker container ls -a --format "{{.ID}}: {{.Status}} {{.Names}}"'
 )
-_SERVERLESS_PUBLISHER_RESPONSE_PATCH = (
-    "sed -i '/return_line = response.split/ i\\"
-    "            lines = [line.strip() for line in response.splitlines() if line.strip()]' "
-    "/function/publisher.py && "
-    "sed -i 's/return_line = response.split(\"\\\\n\")\\[-2\\]/return_line = lines[-1]/' "
-    "/function/publisher.py && "
-    "sed -i 's/print(response.text)/print(response)/' /function/publisher.py && "
-    "exec python3 -u /function/publisher.py"
-)
 
 
 def _is_transient_ssh_error(lines):
@@ -68,13 +59,6 @@ def _docker_start_stderr_is_fatal(output, error):
     ]
     combined = "\n".join(error).lower()
     return any(marker in combined for marker in fatal_markers)
-
-
-def _endpoint_command_override(config):
-    """Return optional Docker command args for endpoint application containers."""
-    if config_access.has_addon(config, "openfaas"):
-        return ["sh", "-c", _SERVERLESS_PUBLISHER_RESPONSE_PATCH]
-    return []
 
 
 def _remove_existing_endpoint_containers(config, machines, container_names, sshs=None):
@@ -245,7 +229,6 @@ def start_endpoint_default(config, machines):
                         ),
                     ),
                 ]
-                + _endpoint_command_override(config)
             )
 
             commands.append(command)
@@ -257,7 +240,6 @@ def start_endpoint_default(config, machines):
         config,
         commands,
         ssh=sshs,
-        shell=config_access.has_addon(config, "openfaas"),
     )
 
     # Checkout process output

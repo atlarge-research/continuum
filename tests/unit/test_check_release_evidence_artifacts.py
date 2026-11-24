@@ -542,6 +542,51 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
 
 
 class CheckReleaseEvidenceArtifactsTests(unittest.TestCase):
+    def test_retired_suite_prereqs_require_explicit_current_metadata(self):
+        # pylint: disable=protected-access
+        marker = "- Suite policy: openfaas-retired-v1\n"
+        policy = check_release_evidence_artifacts._audit_retires_openfaas
+        self.assertFalse(policy("## Metadata\n- Gate policy: combined-unittest-v1\n"))
+        self.assertTrue(policy("## Metadata\n" + marker + "\n## Required Gates\n"))
+        self.assertFalse(policy("## Output Excerpts\n```\n" + marker + "```\n"))
+        self.assertFalse(policy("## Metadata\n" + marker + marker))
+        self.assertFalse(policy("## Metadata\n" + marker.replace("v1", "v9")))
+
+    def test_current_suite_policy_preserves_historical_prereq_checks(self):
+        # pylint: disable=protected-access
+        checker = check_release_evidence_artifacts
+        claim = checker.EvidenceRowClaim(
+            "P-QEMU-10", "evidence.md", (), ("qemu_openfaas_image_parity",), ()
+        )
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            report = root / "audit.md"
+            artifact = checker.EvidenceArtifact(
+                "evidence.md", root / "evidence.md", report, "cloud-static-audit", 1
+            )
+            with mock.patch.object(checker, "iter_ready_row_claims", return_value=[claim]):
+                report.write_text("## Metadata\n- Gate policy: combined-unittest-v1\n")
+                self.assertEqual(
+                    [issue.kind for issue in checker._check_cloud_audit_ready_suite_prereqs(
+                        root, [artifact]
+                    )], ["cloud-audit-ready-suite-prereq-missing"],
+                )
+                report.write_text("## Metadata\n- Suite policy: openfaas-retired-v1\n")
+                self.assertEqual(
+                    checker._check_cloud_audit_ready_suite_prereqs(root, [artifact]), []
+                )
+                active_claim = checker.EvidenceRowClaim(
+                    "P-QEMU-11", "evidence.md", (), claim.suite_names, ()
+                )
+                with mock.patch.object(
+                    checker, "iter_ready_row_claims", return_value=[claim, active_claim]
+                ):
+                    self.assertEqual(
+                        [issue.kind for issue in checker._check_cloud_audit_ready_suite_prereqs(
+                            root, [artifact]
+                        )], ["cloud-audit-ready-suite-prereq-missing"],
+                    )
+
     def test_command_validation_distinguishes_historical_and_current_runner(self):
         historical = "sudo -n -u continuum-smoke /usr/local/bin/run-continuum-smoke qemu_infra_parity"
         current = "sh scripts/test/run_smoke_host.sh qemu_infra_parity"

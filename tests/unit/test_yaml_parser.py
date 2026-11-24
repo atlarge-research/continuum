@@ -16,6 +16,21 @@ from input.configuration import module_registry, selector_scope, validation_util
 
 
 class YamlParserTests(unittest.TestCase):
+    def test_openfaas_module_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            modules = [
+                {
+                    "id": "openfaas-main",
+                    "type": "openfaas",
+                    "assign_to": {"match": {"cluster": "cloud-1"}},
+                    "config": {},
+                }
+            ]
+            experiment, _ = self._build_triplet(Path(temporary), temporary, modules=modules)
+            stderr = self._parse_error(experiment)
+            self.assertIn("unknown module type 'openfaas'", stderr)
+            self.assertNotIn("openfaas", module_registry.SUPPORTED_MODULE_TYPES)
+
     class _FakeHostIpSocket:
         def __enter__(self):
             return self
@@ -1476,8 +1491,8 @@ class YamlParserTests(unittest.TestCase):
                     "config": {},
                 },
                 {
-                    "id": "openfaas-main",
-                    "type": "openfaas",
+                    "id": "observability-main",
+                    "type": "observability",
                     "assign_to": {"match": {"cluster": "edge-1"}},
                     "config": {},
                 },
@@ -1487,7 +1502,7 @@ class YamlParserTests(unittest.TestCase):
             stderr = self._parse_error(exp_path)
 
             self.assertIn("software.modules[1].assign_to.match", stderr)
-            self.assertIn("openfaas module requires orchestrator type kubernetes", stderr)
+            self.assertIn("observability module requires orchestrator with observability support", stderr)
             self.assertIn("overlapping assignment scope", stderr)
 
     def test_lock_roundtrip_preserves_pipeline_and_scope_metadata(self):

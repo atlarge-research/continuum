@@ -139,8 +139,8 @@ class ConfigAccessTests(unittest.TestCase):
                             "config": {"cache_worker": "true", "kube_version": "v1.27.0"},
                         },
                         {
-                            "id": "openfaas-main",
-                            "type": "openfaas",
+                            "id": "observability-main",
+                            "type": "observability",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "config": {},
                         },
@@ -181,8 +181,8 @@ class ConfigAccessTests(unittest.TestCase):
                             "config": {"cache_worker": "true", "kube_version": "v1.27.0"},
                         },
                         {
-                            "id": "openfaas-main",
-                            "type": "openfaas",
+                            "id": "observability-main",
+                            "type": "observability",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "config": {},
                             "resolved_vm_ids": [2],
@@ -382,9 +382,9 @@ class ConfigAccessTests(unittest.TestCase):
         cfg = self._config_with_modules()
         self.assertEqual(config_access.orchestrator_name(cfg), "kubernetes")
         self.assertTrue(config_access.orchestrator_name(cfg) in ("kubernetes", "kubeedge"))
-        self.assertTrue(config_access.has_addon(cfg, "openfaas"))
-        self.assertFalse(config_access.has_addon(cfg, "observability"))
-        self.assertEqual(config_access.software_module_by_type(cfg, "openfaas")["id"], "openfaas-main")
+        self.assertTrue(config_access.has_addon(cfg, "observability"))
+        self.assertFalse(config_access.has_addon(cfg, "endpoint_runtime"))
+        self.assertEqual(config_access.software_module_by_type(cfg, "observability")["id"], "observability-main")
         self.assertTrue(config_access.orchestrator_bool(cfg, "cache_worker"))
         self.assertEqual(config_access.orchestrator_value(cfg, "kube_version"), "v1.27.0")
 
@@ -701,9 +701,9 @@ class ConfigAccessTests(unittest.TestCase):
                 "scope_identities": [{"kind": "selector", "selector_id": "sel_k8s_main"}],
             },
             {
-                "id": "openfaas-main",
-                "type": "openfaas",
-                "selector_id": "sel_openfaas_main",
+                "id": "observability-main",
+                "type": "observability",
+                "selector_id": "sel_observability_main",
                 "resolved_vm_ids": [2],
                 "resolved_resources": [
                     {
@@ -715,7 +715,7 @@ class ConfigAccessTests(unittest.TestCase):
                     }
                 ],
                 "scope_identities": [
-                    {"kind": "selector", "selector_id": "sel_openfaas_main"}
+                    {"kind": "selector", "selector_id": "sel_observability_main"}
                 ],
             },
             {
@@ -742,7 +742,7 @@ class ConfigAccessTests(unittest.TestCase):
 
         self.assertEqual(
             [handoff["id"] for handoff in handoffs],
-            ["k8s-main", "openfaas-main", "endpoint-runtime-main"],
+            ["k8s-main", "observability-main", "endpoint-runtime-main"],
         )
         self.assertEqual([handoff["module_index"] for handoff in handoffs], [0, 1, 2])
         self.assertEqual(handoffs[0]["config"]["cache_worker"], "true")
@@ -957,7 +957,7 @@ class ConfigAccessTests(unittest.TestCase):
             "kube_deployment_mode",
             "kube_version",
             "runtime_name",
-            "openfaas_enabled",
+            "observability_enabled",
             "observability_enabled",
             "endpoint_runtime_enabled",
             "orchestrator_is",

@@ -24,7 +24,6 @@ EXPECTED_LEGACY_TARGETS = {
     "playbooks/resource_manager/kata_setup.yml": ("cloudcontroller", "clouds", "edges"),
     "playbooks/resource_manager/kubeedge_cluster.yml": ("cloudcontroller", "edges"),
     "playbooks/resource_manager/mist_install.yml": ("edges",),
-    "playbooks/resource_manager/openfaas.yml": ("cloudcontroller",),
     "playbooks/resource_manager/endpoint_install.yml": ("endpoints",),
 }
 
@@ -313,7 +312,6 @@ class SoftwarePhasePlanTests(unittest.TestCase):
             endpoint_nodes=2,
             modules=[
                 _module("k8s-main", "kubernetes", resolved_vm_ids=[1, 2]),
-                _module("openfaas-main", "openfaas", resolved_vm_ids=[1, 2]),
                 _module("endpoint-runtime-main", "endpoint_runtime", resolved_vm_ids=[3]),
             ],
         )
@@ -322,7 +320,6 @@ class SoftwarePhasePlanTests(unittest.TestCase):
             config,
             [
                 _software_assignment("k8s-main", "kubernetes", resolved_vm_ids=[1, 2]),
-                _software_assignment("openfaas-main", "openfaas", resolved_vm_ids=[1, 2]),
                 _software_assignment(
                     "endpoint-runtime-main",
                     "endpoint_runtime",
@@ -343,13 +340,6 @@ class SoftwarePhasePlanTests(unittest.TestCase):
                     owner_id="k8s-main",
                     owner_type="kubernetes",
                     legacy_target_groups=("cloudcontroller", "clouds", "edges"),
-                ),
-                plans.PlanEntry(
-                    kind="playbook",
-                    playbook="playbooks/resource_manager/openfaas.yml",
-                    owner_id="openfaas-main",
-                    owner_type="openfaas",
-                    legacy_target_groups=("cloudcontroller",),
                 ),
                 plans.PlanEntry(
                     kind="playbook",
@@ -406,14 +396,12 @@ class SoftwarePhasePlanTests(unittest.TestCase):
             endpoint_nodes=1,
             modules=[
                 _module("none-main", "none", resolved_vm_ids=[1, 2]),
-                _module("openfaas-main", "openfaas", resolved_vm_ids=[1]),
                 _module("endpoint-runtime-main", "endpoint_runtime", resolved_vm_ids=[3]),
             ],
         )
         _add_planner_snapshot(
             addon_config,
             [
-                _software_assignment("openfaas-main", "openfaas", resolved_vm_ids=[1]),
                 _software_assignment(
                     "endpoint-runtime-main",
                     "endpoint_runtime",

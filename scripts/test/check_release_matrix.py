@@ -78,9 +78,6 @@ REQUIRED_M1_PRE_TAG_COMMANDS = (
     "sh scripts/test/run_smoke_host.sh qemu_mist_image_parity",
     "sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity",
     "sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity",
-    "sh scripts/test/run_smoke_host.sh qemu_openfaas_software_parity",
-    "sh scripts/test/run_smoke_host.sh qemu_openfaas_image_local_parity",
-    "sh scripts/test/run_smoke_host.sh qemu_openfaas_image_parity",
 )
 REQUIRED_M1_HOST_SEQUENCE_COMMANDS = (
     "scripts/test/run_cloud_static_audit.sh",
@@ -226,6 +223,28 @@ PRETAG_WRAPPER_COMMAND_BY_SUITE = {
         "sh scripts/test/run_smoke_host.sh "
         "qemu_kube_kata_empty_startup_parity"
     ),
+}
+
+# Retired inputs remain exact provenance for the frozen July matrix rows, not
+# runnable inventory or current release obligations. Other references still fail.
+RETIRED_ROW_REFERENCES = {
+    "P-QEMU-10": (
+        "configuration/tests/qemu/10_kubernetes-openfaas.cfg",
+        "configs/experiments/parity/qemu_openfaas_image/10_openfaas_image_classification.yaml",
+        "qemu_openfaas_image_parity",
+    ),
+    "P-QEMU-10-SW-LOCAL": (
+        "configuration/tests/qemu/10_kubernetes-openfaas.cfg",
+        "configs/experiments/parity/qemu_openfaas_software/10_openfaas_software.yaml",
+        "qemu_openfaas_software_parity",
+    ),
+    "P-QEMU-10-APP-LOCAL": (
+        "configuration/tests/qemu/10_kubernetes-openfaas.cfg",
+        "configs/experiments/parity/qemu_openfaas_image_local/"
+        "10_openfaas_image_classification_local.yaml",
+        "qemu_openfaas_image_local_parity",
+    ),
+    "P-GCP-10": ("configuration/tests/gcp/10_kubernetes-openfaas.cfg",),
 }
 
 
@@ -386,6 +405,8 @@ def _ready_row_suite_refs(text: str) -> Iterable[tuple[str, str]]:
         row_id = cells[0]
         row_text = " | ".join(cells)
         for suite_name in sorted(set(SUITE_REF_RE.findall(row_text))):
+            if suite_name in RETIRED_ROW_REFERENCES.get(row_id, ()):
+                continue
             yield row_id, suite_name
 
 
@@ -585,6 +606,8 @@ def _claim_reference_issues(root: Path, text: str) -> list[MatrixIssue]:
         )
 
         for config_path in config_paths:
+            if config_path in RETIRED_ROW_REFERENCES.get(row_id, ()):
+                continue
             if not (root / config_path).exists():
                 issues.append(
                     MatrixIssue(
@@ -599,6 +622,8 @@ def _claim_reference_issues(root: Path, text: str) -> list[MatrixIssue]:
             if config_path.startswith("configs/experiments/")
         ]
         for suite_name in suite_names:
+            if suite_name in RETIRED_ROW_REFERENCES.get(row_id, ()):
+                continue
             directories = suite_directories.get(suite_name)
             if directories is None:
                 issues.append(

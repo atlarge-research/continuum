@@ -6,7 +6,6 @@ import tempfile
 import unittest
 from unittest import mock
 
-from application import application as application_module
 from application import runtime_helpers
 from application.empty import empty as empty_app
 from application.empty_kata import empty_kata as empty_kata_app
@@ -979,36 +978,6 @@ class ApplicationRuntimeHelpersTests(unittest.TestCase):
             "/repo-root/application/empty/launch_benchmark_kubecontrol_call.yml",
         )
 
-    def test_resolve_benchmark_launch_playbook_prefers_openfaas_addon_playbook(self):
-        config = self._planner_handoff_config()
-        config["base"] = "/tmp/continuum-repo"
-        config["domains"]["software"]["modules"].append(
-            {
-                "id": "openfaas-main",
-                "type": "openfaas",
-                "config": {},
-            }
-        )
-        runner = mock.Mock()
-        runner.repo_root = "/repo-root"
-
-        def fake_isfile(path):
-            return path in {
-                "/tmp/continuum-run/.continuum/launch_benchmark.yml",
-                "/repo-root/application/image_classification/launch_benchmark_openfaas.yml",
-            }
-
-        with mock.patch("application.runtime_helpers.os.path.isfile", side_effect=fake_isfile):
-            playbook = runtime_helpers.resolve_benchmark_launch_playbook(
-                config,
-                runner=runner,
-            )
-
-        self.assertEqual(
-            playbook,
-            "/repo-root/application/image_classification/launch_benchmark_openfaas.yml",
-        )
-
     def test_resolve_benchmark_launch_playbook_falls_back_to_repo_playbook(self):
         config = self._planner_handoff_config()
         config["base"] = "/tmp/continuum-repo"
@@ -1550,41 +1519,6 @@ class ApplicationRuntimeHelpersTests(unittest.TestCase):
         )
 
         self.assertEqual(global_vars["image"], immutable_ref)
-
-    def test_openfaas_worker_uses_verified_pinned_image(self):
-        config = self._planner_handoff_config()
-        config["mode"] = "cloud"
-        local_name = "text_translation_subscriber_en-nl-8aad73b-r1"
-        immutable_ref = "registry.local:5000/%s@sha256:%s" % (local_name, "a" * 64)
-        config["images"]["worker"] = "continuum:%s" % (local_name,)
-        config["verified_runtime_image_refs"] = {local_name: immutable_ref}
-        runner = mock.Mock(config=config)
-
-        with mock.patch.object(
-            application_module.application_runtime_helpers,
-            "resolve_benchmark_launch_playbook",
-            return_value="playbooks/launch.yml",
-        ):
-            application_module._start_openfaas_worker(runner)  # pylint: disable=protected-access
-
-        self.assertEqual(runner.run_playbook.call_args.kwargs["extra_vars"]["image"], immutable_ref)
-
-    def test_openfaas_worker_preserves_unpinned_legacy_image(self):
-        config = self._planner_handoff_config()
-        config["mode"] = "cloud"
-        runner = mock.Mock(config=config)
-
-        with mock.patch.object(
-            application_module.application_runtime_helpers,
-            "resolve_benchmark_launch_playbook",
-            return_value="playbooks/launch.yml",
-        ):
-            application_module._start_openfaas_worker(runner)  # pylint: disable=protected-access
-
-        self.assertEqual(
-            runner.run_playbook.call_args.kwargs["extra_vars"]["image"],
-            "registry.local:5000/1.0",
-        )
 
     def test_launch_kubernetes_with_starttime_parses_trace_output(self):
         config = {

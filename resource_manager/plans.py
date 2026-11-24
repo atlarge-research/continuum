@@ -340,20 +340,6 @@ def build_software_phase_entries(
             ]
         )
 
-    if config_access.has_addon(config, "openfaas"):
-        addon_owner = _owner_metadata_from_module(
-            config_access.software_module_by_type(config, "openfaas")
-        )
-        entries.append(
-            PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/openfaas.yml",
-                owner_id=addon_owner[0],
-                owner_type=addon_owner[1],
-                legacy_target_groups=("cloudcontroller",),
-            )
-        )
-
     if _endpoint_runtime_targets_endpoint(
         config,
         use_planner_snapshot=use_planner_snapshot,

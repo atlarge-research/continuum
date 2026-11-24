@@ -188,7 +188,7 @@ class LegacyExecutionProjectionTests(unittest.TestCase):
 class LegacyExecutionEnvelopeTests(unittest.TestCase):
     def _config(self, module_id, module_type, mode, resources, resolved_vm_ids):
         modules = []
-        if module_type in ("endpoint_runtime", "openfaas", "observability"):
+        if module_type in ("endpoint_runtime", "observability"):
             modules.append(
                 {
                     "id": "none-main",
@@ -214,7 +214,7 @@ class LegacyExecutionEnvelopeTests(unittest.TestCase):
             "normalized": {"infrastructure": {"resources": resources}},
         }
 
-    def test_partial_mist_endpoint_openfaas_and_observability_scopes_fail_closed(self):
+    def test_partial_mist_endpoint_and_observability_scopes_fail_closed(self):
         cases = [
             (
                 "mist-main",
@@ -241,19 +241,6 @@ class LegacyExecutionEnvelopeTests(unittest.TestCase):
                 "playbooks/resource_manager/endpoint_install.yml",
                 ("endpoints",),
                 "cluster=endpoint-2",
-            ),
-            (
-                "openfaas-main",
-                "openfaas",
-                "cloud",
-                [
-                    _resource(1, "cloud-1", "cloud", 0),
-                    _resource(2, "cloud-2", "cloud", 0),
-                ],
-                [2],
-                "playbooks/resource_manager/openfaas.yml",
-                ("cloudcontroller",),
-                "cluster=cloud-1",
             ),
             (
                 "observability-main",

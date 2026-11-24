@@ -231,29 +231,6 @@ class EndpointRuntimeTests(unittest.TestCase):
 
         self.assertIn(immutable_ref, machine.commands[1])
 
-    def test_openfaas_endpoint_start_uses_shell_safe_ssh_command(self):
-        cfg = self._config()
-        cfg["mode"] = "cloud"
-        cfg["cloud_ips_internal"] = ["10.0.0.10"]
-        cfg["edge_ips_internal"] = []
-        cfg["control_ips"] = ["10.0.0.9"]
-        cfg["images"] = {"endpoint": "unused:image_classification_publisher_serverless"}
-        cfg["domains"]["software"]["modules"].append(
-            {
-                "id": "openfaas",
-                "type": "openfaas",
-                "assign_to": {"match": {"cluster": "cloud-1"}},
-                "config": {},
-            }
-        )
-
-        machine = _FakeMachine()
-        endpoint.start_endpoint_default(cfg, [machine])
-
-        self.assertTrue(machine.shell_values[-1])
-        run_cmd = machine.commands[1]
-        self.assertIn("sh", run_cmd)
-        self.assertIn(endpoint._SERVERLESS_PUBLISHER_RESPONSE_PATCH, run_cmd)
 
 
 if __name__ == "__main__":

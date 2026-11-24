@@ -78,7 +78,7 @@ export type InfrastructureConfig = {
     gcpConfig?: GCPConfig
     // benchmarkConfig?: BenchmarkConfig
 
-    executionMode?: "openfaas"
+    executionMode?: never
 }
 
 export type BenchmarkConfig = {

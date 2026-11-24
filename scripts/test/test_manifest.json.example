@@ -1,7 +1,6 @@
 {
   "include": [
-    "configs/experiments/**/*.yaml",
-    "configs/experiments/bench_cloud_openfaas.yaml"
+    "configs/experiments/**/*.yaml"
   ],
   "exclude": [
     "**/*template*.yaml"

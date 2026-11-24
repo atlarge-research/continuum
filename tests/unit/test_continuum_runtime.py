@@ -3,6 +3,7 @@
 import argparse
 import base64
 import contextlib
+import configparser
 import copy
 import io
 import json
@@ -2737,7 +2738,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                     "modules": [
                         {
                             "id": "addon-a",
-                            "type": "openfaas",
+                            "type": "synthetic_addon",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "config": {},
                         }
@@ -2775,7 +2776,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                     "modules": [
                         {
                             "id": "addon-a",
-                            "type": "openfaas",
+                            "type": "synthetic_addon",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "resolved_vm_ids": [99],
                             "config": {},
@@ -2956,7 +2957,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                     "modules": [
                         {
                             "id": "addon-a",
-                            "type": "openfaas",
+                            "type": "synthetic_addon",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "resolved_vm_ids": [1],
                             "config": {},
@@ -2983,7 +2984,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
         original_get_spec = module_registry.get_spec
 
         def patched_get_spec(module_type):
-            if module_type in {"openfaas", "observability"}:
+            if module_type in {"synthetic_addon", "observability"}:
                 return module_registry.ModuleSpec(
                     scope="addon",
                     image_catalog_refs=("catalog.shared",),
@@ -3013,7 +3014,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                     "modules": [
                         {
                             "id": "addon-a",
-                            "type": "openfaas",
+                            "type": "synthetic_addon",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "resolved_vm_ids": [1],
                             "config": {},
@@ -3199,24 +3200,8 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                 }
             },
         }
-        requirements = image_registry_module.resolve_prefetch_requirements(config)
-        self.assertEqual(len(requirements), 2)
-        sources = [entry["source_ref"] for entry in requirements]
-        self.assertEqual(sources, sorted(sources))
-        self.assertIn(
-            "redplanet00/kubeedge-applications:image_classification_publisher_serverless",
-            sources,
-        )
-        self.assertIn(
-            "redplanet00/kubeedge-applications:image_classification_subscriber_serverless",
-            sources,
-        )
-        self.assertNotIn("redplanet00/kubeedge-applications:image_classification_combined", sources)
-        self.assertNotIn("redplanet00/kubeedge-applications:image_classification_publisher", sources)
-        self.assertNotIn("redplanet00/kubeedge-applications:image_classification_subscriber", sources)
-        for entry in requirements:
-            self.assertEqual(entry["owners"], ["benchmark.stage:stage-ic"])
-            self.assertEqual(entry["tier_targets"], ["cloud"])
+        with self.assertRaises(SystemExit):
+            image_registry_module.resolve_prefetch_requirements(config)
 
     def test_resolve_prefetch_requirements_includes_stage_images_when_mapped(self):
         config = {
@@ -3267,7 +3252,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
                     "modules": [
                         {
                             "id": "addon-a",
-                            "type": "openfaas",
+                            "type": "synthetic_addon",
                             "assign_to": {"match": {"cluster": "cloud-1"}},
                             "resolved_vm_ids": [1],
                             "config": {},
@@ -3299,7 +3284,7 @@ class ImagePrefetchFlowTests(unittest.TestCase):
         original_get_spec = module_registry.get_spec
 
         def patched_get_spec(module_type):
-            if module_type == "openfaas":
+            if module_type == "synthetic_addon":
                 return module_registry.ModuleSpec(
                     scope="addon",
                     image_catalog_refs=("catalog.shared",),
@@ -4627,6 +4612,28 @@ class ResumeStateTests(unittest.TestCase):
 
 
 class AddonCompatibilityTests(unittest.TestCase):
+    def test_legacy_ini_rejects_openfaas_before_loading_runtime(self):
+        from legacy.input.configuration import ini_parser
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = pathlib.Path(temporary) / "retired.cfg"
+            source.write_text("[execution_model]\nmodel = openfaas\n", encoding="utf-8")
+            parser = argparse.ArgumentParser()
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                with self.assertRaises(SystemExit):
+                    ini_parser.start(parser, str(source))
+            self.assertIn("OpenFaaS execution is retired", stderr.getvalue())
+
+    def test_migration_rejects_openfaas_without_emitting_an_addon(self):
+        from scripts import migrate_cfg_to_yaml
+
+        config = configparser.ConfigParser()
+        config.read_string("[benchmark]\nresource_manager = kubernetes\n")
+        self.assertEqual(migrate_cfg_to_yaml._build_software(config)["addons"], [])
+        config.read_string("[execution_model]\nmodel = OpenFaaS\n")
+        with self.assertRaisesRegex(ValueError, "OpenFaaS execution is retired"):
+            migrate_cfg_to_yaml._build_software(config)
+
     def _compat_error(self, config):
         parser = argparse.ArgumentParser(prog="addon-compat-test")
         stderr = io.StringIO()
@@ -4707,7 +4714,7 @@ class AddonCompatibilityTests(unittest.TestCase):
             stderr,
         )
 
-    def test_openfaas_requires_kubernetes_orchestrator(self):
+    def test_openfaas_is_retired(self):
         config = {
             "domains": {
                 "run": {"targets": ["software"]},
@@ -4731,7 +4738,7 @@ class AddonCompatibilityTests(unittest.TestCase):
             "infrastructure": {"endpoint_nodes": 0},
         }
         stderr = self._compat_error(config)
-        self.assertIn("OpenFaaS addon requires orchestrator Kubernetes", stderr)
+        self.assertIn("OpenFaaS execution is retired", stderr)
 
     def test_observability_requires_supported_orchestrator_capability(self):
         config = {

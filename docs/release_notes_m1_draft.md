@@ -134,14 +134,13 @@ sh scripts/test/run_smoke_host.sh qemu_mist_software_parity
 sh scripts/test/run_smoke_host.sh qemu_mist_image_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_software_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_image_local_parity
-sh scripts/test/run_smoke_host.sh qemu_openfaas_image_parity
 ```
 
 Keep this order. Run from the live reviewed checkout as the normal user, with explicit retained-root and venv exports from `docs/smoke_runner_isolation.md`. No dedicated-repo sync, wrapper install or root-helper verification is used.
 
-The wrapper scenarios above are the VM-backed evidence gate for the rows claimed in section 3. If runtime, runner, verifier, profile, or playbook code changed after the latest VM-backed evidence snapshot, rerun the affected scenario and refresh the evidence document before tagging. The pre-tag checker also requires the current worktree to be clean and every listed release-evidence document to name a clean VM-evidence source commit. Final release-documentation and release checker commits may follow that source commit; runtime-affecting changes may not. Historical wrapper additions and Kata/shared-runtime changes have no source freshness exemption. Command-list policy is checked once by the required matrix gate; pre-tag readiness checks source/tree/report evidence separately.
+The OpenFaaS rows in section 3 record historical M1 runs. Their original commands and configuration locations are recorded in their evidence documents. Current serverless acceptance uses the selected Knative configuration. [Current acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
+
+The wrapper scenarios above are the VM-backed evidence gate for the active workflows covered by section 3. If runtime, runner, verifier, profile, or playbook code changed after the latest VM-backed evidence snapshot, rerun the affected scenario and refresh the evidence document before tagging. The pre-tag checker also requires the current worktree to be clean and every listed release-evidence document to name a clean VM-evidence source commit. Final release-documentation and release checker commits may follow that source commit; runtime-affecting changes may not. Historical wrapper additions and Kata/shared-runtime changes have no source freshness exemption. Command-list policy is checked once by the required matrix gate; pre-tag readiness checks source/tree/report evidence separately.
 
 ## 8. Suggested Next Milestones
 

@@ -27,6 +27,7 @@ try:
         HISTORICAL_CLOUD_AUDIT_GATES,
         PRETAG_WRAPPER_COMMAND_BY_SUITE,
         REQUIRED_CLOUD_AUDIT_GATES,
+        RETIRED_ROW_REFERENCES,
     )
 except ModuleNotFoundError:  # pragma: no cover - used when run as a script path
     from check_release_matrix import (
@@ -34,6 +35,7 @@ except ModuleNotFoundError:  # pragma: no cover - used when run as a script path
         HISTORICAL_CLOUD_AUDIT_GATES,
         PRETAG_WRAPPER_COMMAND_BY_SUITE,
         REQUIRED_CLOUD_AUDIT_GATES,
+        RETIRED_ROW_REFERENCES,
     )
 
 
@@ -2448,6 +2450,20 @@ def _audit_gate_policy(text: str) -> tuple[str, ...]:
     return REQUIRED_CLOUD_AUDIT_GATES
 
 
+def _audit_retires_openfaas(text: str) -> bool:
+    """Recognize current suite policy only in the report metadata section."""
+    markers = []
+    in_metadata = False
+    for line in text.splitlines():
+        if line == "## Required Gates":
+            break
+        if line.startswith("## "):
+            in_metadata = line == "## Metadata"
+        elif in_metadata and line.startswith("- Suite policy:"):
+            markers.append(line.partition(":")[2].strip())
+    return markers == ["openfaas-retired-v1"]
+
+
 def _check_cloud_static_audit(artifact: EvidenceArtifact) -> list[EvidenceArtifactIssue]:
     try:
         text = artifact.path.read_text(encoding="utf-8")
@@ -3290,13 +3306,20 @@ def _check_cloud_audit_ready_suite_prereqs(
     artifacts: list[EvidenceArtifact],
 ) -> list[EvidenceArtifactIssue]:
     """Ensure the cloud-static audit checked prerequisites for ready-row suites."""
+    claims = iter_ready_row_claims(root)
     suite_names = sorted(
         {
             suite_name
-            for claim in iter_ready_row_claims(root)
+            for claim in claims
             for suite_name in claim.suite_names
         }
     )
+    active_suites = {
+        suite_name
+        for claim in claims
+        for suite_name in claim.suite_names
+        if suite_name not in RETIRED_ROW_REFERENCES.get(claim.row_id, ())
+    }
     if not suite_names:
         return []
 
@@ -3317,6 +3340,11 @@ def _check_cloud_audit_ready_suite_prereqs(
         prereq_suites = _cloud_audit_prereq_suites(report_text)
         prereq_statuses = _informational_check_statuses(report_text)
         for suite_name in suite_names:
+            if (
+                suite_name not in active_suites
+                and _audit_retires_openfaas(report_text)
+            ):
+                continue
             if suite_name not in prereq_suites:
                 issues.append(
                     EvidenceArtifactIssue(

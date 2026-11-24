@@ -54,7 +54,7 @@ software:
 
 ```
 
-Knative Serving is the selected BR23 serverless module to port and qualify with its own compatible pinned Kubernetes cohort and ingress. The general example above illustrates assignment syntax. Historical OpenFaaS adapters and evidence keep their original attribution pending the approved exact removal. [Selected backend](reproduction_inventory.md#knative-serverless-qualification-for-br23)
+Knative Serving supplies the selected BR23 serverless workflows with its compatible pinned Kubernetes cohort and ingress. The general example above illustrates assignment syntax. Git history and dated evidence preserve the retired OpenFaaS adapters and attribution. [Selected backend](reproduction_inventory.md#knative-serverless-qualification-for-br23)
 
 As an alternative to the Kubernetes orchestrator above, a KubeEdge deployment can declare its complete cloud-and-edge authorization envelope with `any_of`:
 
@@ -195,7 +195,7 @@ For the agreed cutover, modules declare their own image requirements and configu
 
 ## 8. Planner Semantics
 
-Current planning validates declared module capabilities and overlapping assignment scopes; it does not auto-inject dependencies. The execution adapter permits exactly one orchestrator and orders its entries first, followed by centrally planned OpenFaaS and endpoint-runtime entries when selected. Observability is included in the orchestrator's plan. Registry checks and this fixed adapter order do not constitute a generic graph executor or expose arbitrary placement hooks.
+Current planning validates declared module capabilities and overlapping assignment scopes; it does not auto-inject dependencies. The execution adapter permits exactly one orchestrator and orders its entries first, followed by centrally planned endpoint-runtime entries when selected. Observability is included in the orchestrator's plan. Registry checks and this fixed adapter order do not constitute a generic graph executor or expose arbitrary placement hooks.
 
 The target planner flow below describes proposed graph/API behavior beyond the implemented adapter; it is not an implementation queue for the current closure:
 
@@ -264,7 +264,7 @@ E2E smoke tests:
 
 1. endpoint-only,
 2. kubernetes + endpoint runtime,
-3. kubernetes + openfaas + endpoint runtime,
+3. the selected Kubernetes and Knative Serving workflow through the canonical CLI,
 4. incompatible module conflict must fail.
 
 ## 12. Decisions Locked

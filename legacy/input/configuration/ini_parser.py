@@ -521,6 +521,8 @@ def start(parser, arg):
     """
     input_config = configparser.ConfigParser()
     input_config.read(arg)
+    if input_config.get("execution_model", "model", fallback="").strip().lower() == "openfaas":
+        parser.error("OpenFaaS execution is retired; use the qualified Knative serverless workflow")
 
     # Parsed values will be saved in a dict because ConfigParser can only hold strings
     config = {}
@@ -582,27 +584,6 @@ def add_options(parser, input_config, config):
             option_check(parser, input_config, config, s[5], s[0], s[1], s[2], s[3], s[4])
 
 
-def verify_addon_compatibility(parser, config):
-    """Verify addon compatibility constraints.
-
-    Args:
-        parser (ArgumentParser): Argparse object.
-        config (dict): Parsed Continuum configuration.
-    """
-    if not config_access.openfaas_enabled(config):
-        return
-
-    if not config_access.orchestrator_is(config, "kubernetes"):
-        parser.error("ERROR: OpenFaaS addon requires orchestrator Kubernetes")
-    if config_access.orchestrator_bool(config, "cache_worker", False):
-        parser.error("ERROR: OpenFaaS app does not support application caching")
-    if (
-        config_access.runs_application(config)
-        and config_access.workload_name(config) != "image_classification"
-    ):
-        parser.error("ERROR: Serverless OpenFaaS only works with the image_classification app")
-
-
 def verify_options(parser, config):
     """Verify the config from the module's requirements
 
@@ -613,7 +594,6 @@ def verify_options(parser, config):
     # Get the options from each module
     if config["module"]["application"]:
         application.verify_options(parser, config)
-    verify_addon_compatibility(parser, config)
     if config["module"]["provider"]:
         infrastructure.verify_options(parser, config)
     if config["module"]["resource_manager"]:

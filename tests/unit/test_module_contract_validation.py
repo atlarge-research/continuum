@@ -100,14 +100,14 @@ class ModuleContractValidationTests(unittest.TestCase):
     def test_requires_violation_and_endpoint_runtime_violation(self):
         modules = [
             {
-                "id": "openfaas-main",
-                "type": "openfaas",
+                "id": "synthetic_addon-main",
+                "type": "synthetic_addon",
                 "scope_identities": [{"kind": "selector", "selector_id": "sel_shared"}],
             }
         ]
 
         def fake_get_spec(module_type):
-            if module_type == "openfaas":
+            if module_type == "synthetic_addon":
                 return module_registry.ModuleSpec(
                     scope="addon",
                     requires=("orchestrator.kubernetes",),

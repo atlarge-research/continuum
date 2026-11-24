@@ -250,6 +250,8 @@ def apply_module_options(parser, config):
 def verify_addon_compatibility(parser, config):
     """Verify addon compatibility constraints."""
     modules = config_access.software_modules(config)
+    if any(module.get("type") == "openfaas" for module in modules):
+        parser.error("OpenFaaS execution is retired; use the qualified Knative serverless workflow")
     endpoint_nodes = int(config["infrastructure"]["endpoint_nodes"])
     endpoint_resource_vm_ids = None
     if endpoint_nodes > 0 and config_access.has_addon(config, "endpoint_runtime"):
@@ -290,7 +292,6 @@ def verify_addon_compatibility(parser, config):
     )
 
     requires_error_overrides = {
-        ("openfaas", "orchestrator.kubernetes"): "ERROR: OpenFaaS addon requires orchestrator Kubernetes",
         (
             "observability",
             "capability.observability_host",
@@ -388,10 +389,6 @@ def verify_addon_compatibility(parser, config):
                     )
                 )
             continue
-
-    if config_access.has_addon(config, "openfaas"):
-        if config_access.orchestrator_bool_optional(config, "cache_worker", default=False):
-            parser.error("ERROR: OpenFaaS app does not support application caching")
 
 
 def verify_options(parser, config):

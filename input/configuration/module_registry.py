@@ -55,11 +55,6 @@ MODULE_REGISTRY: dict[str, ModuleSpec] = {
         scope="addon",
         provides=("capability.endpoint_runtime",),
     ),
-    "openfaas": ModuleSpec(
-        scope="addon",
-        requires=("orchestrator.kubernetes",),
-        provides=("capability.openfaas",),
-    ),
     "observability": ModuleSpec(
         scope="addon",
         requires=("capability.observability_host",),

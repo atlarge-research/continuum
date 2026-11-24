@@ -4,12 +4,11 @@ Mostly used for calling specific application code
 """
 
 import logging
-import os
 import sys
 from datetime import datetime
 
 from application import runtime_helpers as application_runtime_helpers
-from input.configuration import config_access, image_requirements
+from input.configuration import config_access
 from resource_manager import legacy_execution
 from resource_manager.endpoint import endpoint
 from resource_manager.kube_kata import kube_kata
@@ -67,8 +66,6 @@ def start(runner):
         baremetal(config, machines, runner)
     elif config_access.orchestrator_name(config) == "mist":
         mist(config, machines, runner)
-    elif config_access.has_addon(config, "openfaas"):
-        serverless(config, machines, runner)
     elif config_access.orchestrator_name(config) == "none":
         endpoint_only(config, machines)
     elif config_access.orchestrator_name(config) in ("kubernetes", "kubeedge"):
@@ -217,62 +214,6 @@ def mist(config, machines, runner=None):
         config, endpoint_output, container_names
     )
     config["module"]["application"].format_output(config, worker_metrics, endpoint_metrics)
-
-
-def _start_openfaas_worker(runner):
-    """Start the OpenFaaS serverless function deployment playbook.
-
-    Args:
-        runner (AnsibleRunner): Shared runner instance.
-    """
-    config = runner.config
-
-    logging.info("Deploy serverless functions on %s", config["mode"])
-
-    memory = min(1000, int(config_access.benchmark_param_float(config, "application_worker_memory") * 1000))
-    cpu = min(1, config_access.benchmark_param_float(config, "application_worker_cpu"))
-    extra_vars = {
-        "app_name": config_access.benchmark_primary_stage_type(config).split("_")[0],
-        "image": image_requirements.runtime_image_ref(
-            config,
-            os.path.join(config["registry"], config["images"]["worker"].split(":")[1]),
-        ),
-        "memory_req": memory,
-        "cpu_req": cpu,
-        "cpu_threads": max(1, int(cpu)),
-    }
-    playbook = application_runtime_helpers.resolve_benchmark_launch_playbook(
-        config,
-        runner=runner,
-    )
-    runner.run_playbook(playbook, inventory="vms", extra_vars=extra_vars)
-    logging.info("Deployed %s serverless application", config["mode"])
-
-
-def serverless(config, machines, runner):
-    """Launch a serverless deployment using Kubernetes + OpenFaaS
-
-    Args:
-        config (dict): Parsed configuration
-        machines (list(Machine object)): List of machine objects representing physical machines
-    """
-    # Start the worker
-    _start_openfaas_worker(runner)
-
-    # Start the endpoint
-    container_names = endpoint.start_endpoint(config, machines)
-    endpoint.wait_endpoint_completion(config, machines, config["endpoint_ssh"], container_names)
-
-    # Now get raw output
-    logging.info("Benchmark has been finished, prepare results")
-    endpoint_output = endpoint.get_endpoint_output(config, machines, container_names, use_ssh=True)
-
-    # Parse output into dicts, and print result
-    print_raw_output(config, None, endpoint_output)
-    endpoint_metrics = config["module"]["application"].gather_endpoint_metrics(
-        config, endpoint_output, container_names
-    )
-    config["module"]["application"].format_output(config, None, endpoint_metrics)
 
 
 def endpoint_only(config, machines):

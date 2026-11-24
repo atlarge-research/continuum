@@ -8,6 +8,11 @@ import re
 from pathlib import Path
 from typing import Iterable, List
 
+try:
+    from scripts.test.check_release_matrix import RETIRED_ROW_REFERENCES
+except ModuleNotFoundError:  # Direct script execution.
+    from check_release_matrix import RETIRED_ROW_REFERENCES
+
 
 ROOT = Path(__file__).resolve().parents[2]
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
@@ -34,6 +39,27 @@ KNOWN_ROOT_PATHS = (
     "continuum.py",
     "requirements.txt",
 )
+
+OPENFAAS_EVIDENCE_ROWS = {
+    "release_evidence_qemu_openfaas_image_2026-07-08.md": "P-QEMU-10",
+    "release_evidence_qemu_openfaas_image_local_2026-06-02.md": "P-QEMU-10-APP-LOCAL",
+    "release_evidence_qemu_openfaas_image_local_2026-07-08.md": "P-QEMU-10-APP-LOCAL",
+    "release_evidence_qemu_openfaas_software_2026-05-31.md": "P-QEMU-10-SW-LOCAL",
+    "release_evidence_qemu_openfaas_software_2026-06-02.md": "P-QEMU-10-SW-LOCAL",
+    "release_evidence_qemu_openfaas_software_2026-07-08.md": "P-QEMU-10-SW-LOCAL",
+}
+
+
+def historical_references(doc_name: str) -> set[str]:
+    """Return the retired source paths recorded by these frozen release documents."""
+    if doc_name == "release_certification_matrix.md":
+        return {ref for refs in RETIRED_ROW_REFERENCES.values() for ref in refs}
+    row = OPENFAAS_EVIDENCE_ROWS.get(doc_name)
+    if row is None:
+        return set()
+    return {*RETIRED_ROW_REFERENCES[row], "configs/profiles/software/k8s-openfaas.yaml"}
+
+
 @dataclass(frozen=True)
 class MissingReference:
     """A missing repo-local path reference found in a docs file."""
@@ -106,7 +132,8 @@ def find_missing_references(root: Path = ROOT) -> List[MissingReference]:
     missing = []
     for doc_path in sorted((root / "docs").glob("*.md")):
         rel_doc = doc_path.relative_to(root).as_posix()
-        for reference in sorted(set(iter_doc_references(doc_path))):
+        references = set(iter_doc_references(doc_path)) - historical_references(doc_path.name)
+        for reference in sorted(references):
             if not (root / reference).exists():
                 missing.append(MissingReference(rel_doc, reference))
     return missing

@@ -43,6 +43,19 @@ class CheckDocsPathsTests(unittest.TestCase):
 
             self.assertEqual(check_docs_paths.find_missing_references(root), [])
 
+    def test_retired_path_is_allowed_only_in_matching_historical_documents(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            retired = "configs/profiles/software/k8s-openfaas.yaml"
+            historical = "release_evidence_qemu_openfaas_image_2026-07-08.md"
+            self._write_doc(root, historical, f"Profile `{retired}`.")
+            self._write_doc(root, "guide.md", f"Use `{retired}`.")
+
+            self.assertEqual(
+                check_docs_paths.find_missing_references(root),
+                [check_docs_paths.MissingReference("docs/guide.md", retired)],
+            )
+
     def test_existing_test_layout_paths_are_allowed(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)

@@ -39,7 +39,6 @@ For `registry_refresh: missing` suites, runtime does not need host-side Docker w
 | `python3 scripts/test/run_tests.py --suite smoke --check-prereqs` | Check host readiness without provisioning |
 | `python3 scripts/test/prime_local_registry_cache.py --suite qemu_kubeedge_image_parity` | Prime the local registry cache for a `registry_refresh: missing` image suite as a Docker-capable user |
 | `python3 scripts/test/prime_local_registry_cache.py --suite qemu_kubeedge_image_parity --check-only` | Verify that the local registry cache is ready without Docker access |
-| `sh scripts/test/run_smoke_host.sh prime-registry-cache --suite qemu_openfaas_image_parity` | Prime the full OpenFaaS image parity cache as the Docker-capable normal user |
 | `scripts/test/run_cloud_static_audit.sh` | Run cloud-safe compile, tests, docs, lint, and suite metadata checks |
 | `sh scripts/test/run_smoke_host.sh release-artifact-audit` | Validate retained release-evidence artifacts on the certification host |
 | `sh scripts/test/run_smoke_host.sh phase_smoke_matrix` | Run the three phase-boundary host-backed smoke scenarios as the normal user |
@@ -56,8 +55,8 @@ For `registry_refresh: missing` suites, runtime does not need host-side Docker w
 | `sh scripts/test/run_smoke_host.sh qemu_mist_image_parity` | Run the full QEMU Mist image-classification parity suite after the local registry cache is primed |
 | `sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity` | Run the QEMU endpoint-runtime software-only parity suite as the normal user |
 | `sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity` | Run the full QEMU endpoint image-classification parity suite after the local registry cache is primed |
-| `sh scripts/test/run_smoke_host.sh qemu_openfaas_software_parity` | Run the QEMU OpenFaaS software-only suite on the single-host CPU-capped variant |
-| `sh scripts/test/run_smoke_host.sh qemu_openfaas_image_parity` | Run the full QEMU OpenFaaS image-classification parity suite after the local registry cache is primed |
+
+Use the ordinary CLI with the composed Knative operator inputs for serverless benchmarks. [Knative configuration](configuration_reference.md#br23-knative-development-inputs)
 
 ## VM Debugging
 

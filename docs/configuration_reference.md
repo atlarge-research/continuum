@@ -24,7 +24,7 @@ This reference documents the schema and module identifiers accepted by the rewor
 
 ## BR23 Knative development inputs
 
-The canonical BR23 pilot uses `run.targets: [infrastructure, software, benchmark]` and one `benchmark` mapping with `id`, `type`, `assign_to` and `config`. The older `application` phase and `pipeline` examples elsewhere below describe the pre-cut path awaiting coordinated retirement. Knative is the selected active serverless backend; retained OpenFaaS examples preserve historical inputs and do not establish current support. The [current configuration contract](configuration_restructuring_design.md#71-br23-configuration-and-module-cutover) owns the coordinated cutover.
+The canonical BR23 pilot uses `run.targets: [infrastructure, software, benchmark]` and one `benchmark` mapping with `id`, `type`, `assign_to` and `config`. The older `application` phase and `pipeline` examples elsewhere below describe the pre-cut path awaiting coordinated retirement. Knative Serving is the active serverless backend. The dated OpenFaaS evidence and Git history preserve the original inputs. The [current configuration contract](configuration_restructuring_design.md#71-br23-configuration-and-module-cutover) owns the coordinated cutover.
 
 Select software type `knative` with explicit `config.image_pins` for `activator`, `autoscaler`, `controller`, `webhook`, `queue-proxy`, `kourier-controller` and `envoy`. Each pin supplies an immutable `source_ref` and `config_digest` for Linux/AMD64. Its assignment must equal the complete assignment of its bound Kubernetes provider, with one cloud controller and workers. The current runtime requires Kubernetes `v1.35.0`, pinned containerd 2.3.6 and the explicit QEMU `guest_release: "22.04"` cohort. Installation is fresh and controller-scoped. A retained software verifier is registered for development qualification: it binds predecessor source/image/guest identities and only reads existing state, under one 180-second query budget, without pulls, installation or repairs. Native retained-continuation acceptance remains open. The [development evidence](rework_release_handoff.md#cold-comparison-and-packet-continuation--november-15-2026) distinguishes accepted platform behavior from function and release qualification.
 
@@ -40,7 +40,7 @@ Required `replicas.json` preserves sampled desired, active, Ready, pending and t
 
 ### Seven-VM retained Knative release case
 
-The distinct `ops-serverless-retained-knative` case uses [the software seed](../configs/experiments/ops-serverless-retained-knative-seed.yaml), [the benchmark continuation](../configs/experiments/ops-serverless-retained-knative.yaml) and [the pinned Kubernetes/Serving profile](../configs/profiles/software/k8s-knative135.yaml). These are operator-copy templates, not a release or launch grant. They preserve the [historical seven-VM shape](../configs/experiments/parity/qemu_openfaas_image/10_openfaas_image_classification.yaml): three cloud VMs with six vCPUs/4 GiB/quota 1 each, four endpoint VMs with two vCPUs/2 GiB/quota 0.5 each, 26 vCPUs/20 GiB total, with no emulation or netperf. The active backend and licensed flower fixture differ from historical OpenFaaS inputs; the old evidence and examples remain historical. Live execution follows node4 maintenance and qualification on Ubuntu 22.04, the final exact source and its required acceptance passes, and the fresh workflows sharing both host accounts. [Release order](rework_milestone_release_plan.md#5-exact-candidate-acceptance) · [Case contract](reproduction_inventory.md#knative-serverless-qualification-for-br23)
+The distinct `ops-serverless-retained-knative` case uses [the software seed](../configs/experiments/ops-serverless-retained-knative-seed.yaml), [the benchmark continuation](../configs/experiments/ops-serverless-retained-knative.yaml) and [the pinned Kubernetes/Serving profile](../configs/profiles/software/k8s-knative135.yaml). These are operator-copy templates, not a release or launch grant. They preserve the [historical seven-VM shape](release_evidence_qemu_openfaas_image_2026-07-08.md): three cloud VMs with six vCPUs/4 GiB/quota 1 each, four endpoint VMs with two vCPUs/2 GiB/quota 0.5 each, 26 vCPUs/20 GiB total, with no emulation or netperf. The active backend and licensed flower fixture differ from historical OpenFaaS inputs; the old evidence and input identities remain historical. Live execution follows node4 maintenance and qualification on Ubuntu 22.04, the final exact source and its required acceptance passes, and the fresh workflows sharing both host accounts. [Release order](rework_milestone_release_plan.md#5-exact-candidate-acceptance) · [Case contract](reproduction_inventory.md#knative-serverless-qualification-for-br23)
 
 Create the private environment profile `~/.continuum/configs/profiles/environment/ops-serverless-retained-env.yaml` by copying the existing QEMU environment structure. Set `guest_release: '22.04'`, `cpu_pin: true`, `delete_on_exit: false` and `netperf: false`; provide a dedicated existing workspace, the actual bridge/gateway, coordinator-assigned workload/base addresses, and valid consumed `tools` locators for the qualified guest Python bundle/manifest, regctl and the exact Flannel manifest. Set `external_physical_machines` to the actual same-login node3 worker entry. The complete `placement` mapping must assign VM IDs `"1"`–`"4"` to `local` (node4) and `"5"`–`"7"` to that exact worker entry: controller and two workers plus the first endpoint stay local, and three endpoints run on node3. Keep actual addresses, logins and tool paths in this private profile. Use the same configured absolute workspace spelling on both owners, with actual roots and identities checked separately by the ordinary workflow. Admit at least twenty local and six remote representative cores for pinning; synthetic planning is not capacity admission. [Owner and pinning checks](smoke_runner_isolation.md#canonical-multi-host-admission)
 
@@ -275,7 +275,7 @@ Observability source, decoded controller responses, normalized verification and 
 Accepted module types:
 
 - Orchestrators: `none`, `kubernetes`, `kubeedge`, `kubecontrol`, `kube_kata`, `mist`
-- Addons: `endpoint_runtime`, `openfaas`, `observability`
+- Addons: `endpoint_runtime`, `observability`
 
 Current module config keys:
 
@@ -288,7 +288,6 @@ Current module config keys:
 | `kube_kata` | `cache_worker`, `kube_version`, `kube_deployment`, `runtime`, `runtime_filesystem` |
 | `mist` | none |
 | `endpoint_runtime` | none |
-| `openfaas` | none |
 | `observability` | none |
 
 Current enumerated module values:
@@ -362,7 +361,6 @@ These shipped examples and profiles are regression-validated from disk by `tests
 Runnable experiment examples:
 
 - `configs/experiments/bench_cloud.yaml`
-- `configs/experiments/bench_cloud_openfaas.yaml`
 - `configs/experiments/ops-serverless-retained-knative-seed.yaml`
 - `configs/experiments/ops-serverless-retained-knative.yaml`
 - `configs/experiments/bench_edge.yaml`
@@ -386,9 +384,6 @@ Runnable experiment examples:
 - `configs/experiments/parity/qemu_kubeedge_software/06_kubeedge_software.yaml`
 - `configs/experiments/parity/qemu_mist_image/07_mist_image_classification.yaml`
 - `configs/experiments/parity/qemu_mist_software/07_mist_software.yaml`
-- `configs/experiments/parity/qemu_openfaas_image/10_openfaas_image_classification.yaml`
-- `configs/experiments/parity/qemu_openfaas_image_local/10_openfaas_image_classification_local.yaml`
-- `configs/experiments/parity/qemu_openfaas_software/10_openfaas_software.yaml`
 - `configs/experiments/smoke/infra_one_vm.yaml`
 - `configs/experiments/smoke/network_netperf_two_vm.yaml`
 - `configs/experiments/smoke/software_k8s_two_vm.yaml`
@@ -406,7 +401,6 @@ Shipped environment and software profiles:
 - `configs/profiles/software/endpoint-runtime.yaml`
 - `configs/profiles/software/k8s-endpoint-runtime.yaml`
 - `configs/profiles/software/k8s-observability-endpoint-runtime.yaml`
-- `configs/profiles/software/k8s-openfaas.yaml`
 - `configs/profiles/software/k8s-knative135.yaml`
 - `configs/profiles/software/k8s.yaml`
 - `configs/profiles/software/kube-kata.yaml`

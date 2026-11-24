@@ -1,6 +1,6 @@
 # Continuum Release Certification Matrix
 
-The current BR23 plan selects Ubuntu 22.04 physical hosts, Knative serverless and licensed flower inputs. Final acceptance follows the reviewed node4 upgrade checkpoint and fresh exact-candidate evidence. Physical Ubuntu 24.04 and mixed-host qualification are deferred. The factual rows and OpenFaaS commands below retain their historical source/status attribution. Their replacement workflows require fresh Knative and changed-input qualification under the current plan. [Current scope](rework_kickoff.md#agreed-merge-scope) · [Acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
+The current BR23 plan selects Ubuntu 22.04 physical hosts, Knative serverless and licensed flower inputs. Final acceptance follows the reviewed node4 upgrade checkpoint and fresh exact-candidate evidence. Physical Ubuntu 24.04 and mixed-host qualification are deferred. The factual OpenFaaS rows below retain their historical source/status attribution. OpenFaaS runtime files and suites are retired; their paths and suite names are provenance references and impose no current runner or pre-tag obligations. Their replacement workflows require fresh Knative and changed-input qualification under the current plan. [Current scope](rework_kickoff.md#agreed-merge-scope) · [Acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
 
 This matrix records factual row statuses, dates and source-bound evidence. Use the [Continuum rework plan](rework_kickoff.md) for release scope and the [release policy](rework_milestone_release_plan.md) for approval and evidence rules. The legacy inventory remains available for disposition review. [Host commands](smoke_runner_isolation.md)
 
@@ -85,14 +85,11 @@ Preferred M1 host command sequence:
 11. `sh scripts/test/run_smoke_host.sh qemu_mist_image_parity` when certifying the full Mist image-classification parity row.
 12. `sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity` when certifying the endpoint-runtime software-only subset row.
 13. `sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity` when certifying the full endpoint image/runtime parity row.
-14. `sh scripts/test/run_smoke_host.sh qemu_openfaas_software_parity` when certifying the OpenFaaS software-only subset row.
-15. `sh scripts/test/run_smoke_host.sh qemu_openfaas_image_local_parity` when certifying the OpenFaaS single-host application subset row.
-16. `sh scripts/test/run_smoke_host.sh qemu_openfaas_image_parity` when certifying the exact OpenFaaS application parent row.
-17. `sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_parity` when certifying the Columbo-style kubecontrol module/profile/suite integration row.
-18. `sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_trace_parity` when certifying the strict Columbo-style kubecontrol control-plane trace row.
-19. `sh scripts/test/run_smoke_host.sh qemu_kube_kata_empty_startup_parity` when certifying the local-QEMU Kata startup row.
+14. `sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_parity` when certifying the Columbo-style kubecontrol module/profile/suite integration row.
+15. `sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_trace_parity` when certifying the strict Columbo-style kubecontrol control-plane trace row.
+16. `sh scripts/test/run_smoke_host.sh qemu_kube_kata_empty_startup_parity` when certifying the local-QEMU Kata startup row.
 
-The current wrapper supports `operational_regression`, which chains `phase_smoke_matrix` and `benchmark_k8s_resume`. The dedicated `network_validation` suite is claimed for the current M1 evidence snapshot. The `qemu_infra_parity` suite remains separate because it certifies old-main infrastructure parity rows rather than the first vertical M1 module set. The pre-tag gate in `docs/release_notes_m1_draft.md` intentionally lists every VM-backed wrapper scenario for rows claimed by the milestone.
+The current wrapper supports `operational_regression`, which chains `phase_smoke_matrix` and `benchmark_k8s_resume`. The dedicated `network_validation` suite is claimed for the current M1 evidence snapshot. The `qemu_infra_parity` suite remains separate because it certifies old-main infrastructure parity rows rather than the first vertical M1 module set. The pre-tag gate in `docs/release_notes_m1_draft.md` lists active VM-backed wrapper scenarios; the retired OpenFaaS rows preserve historical evidence without a current wrapper requirement.
 
 Before publishing a release candidate from the certification host, also run:
 

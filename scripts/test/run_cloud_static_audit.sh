@@ -190,10 +190,6 @@ run_capture prereq_qemu_mist_software_parity "QEMU Mist software parity suite pr
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_mist_software_parity
 run_capture prereq_qemu_endpoint_software_parity "QEMU endpoint-runtime software parity suite prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_endpoint_software_parity
-run_capture prereq_qemu_openfaas_software_parity "QEMU OpenFaaS software parity suite prerequisites" optional \
-    "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_openfaas_software_parity
-run_capture prereq_qemu_openfaas_image_local_parity "QEMU OpenFaaS local image parity suite prerequisites" optional \
-    "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_openfaas_image_local_parity
 run_capture prereq_qemu_kubecontrol_empty_parity "QEMU kubecontrol empty parity suite prerequisites" optional \
     "$PYTHON" -B scripts/test/prime_local_registry_cache.py \
         --suite qemu_kubecontrol_empty_parity --check-only
@@ -209,13 +205,13 @@ forced_prefetch_notice() {
 Cloud-safe cache readiness is only a prerequisite signal for cache-backed
 application parity rows. Certification still requires the normal-user physical-host
 runner context plus retained VM/application evidence on the documented
-resource shape. Cache-backed P-QEMU-05, P-QEMU-08, and exact P-QEMU-10 are
+resource shape. Cache-backed P-QEMU-05 and P-QEMU-08 are
 certified separately by retained wrapper evidence.
 See docs/release_certification_matrix.md for the active claim boundaries.
 EOF
 }
 
-run_capture prereq_forced_prefetch_notice "OpenFaaS image parity certification notice" optional \
+run_capture prereq_forced_prefetch_notice "Cache-backed image parity certification notice" optional \
     forced_prefetch_notice
 run_capture prereq_qemu_k8s_image_parity "QEMU Kubernetes image parity registry-cache prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_k8s_image_parity
@@ -225,14 +221,13 @@ run_capture prereq_qemu_mist_image_parity "QEMU Mist image parity registry-cache
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_mist_image_parity
 run_capture prereq_qemu_endpoint_image_parity "QEMU endpoint image parity registry-cache prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_endpoint_image_parity
-run_capture prereq_qemu_openfaas_image_parity "QEMU OpenFaaS image parity registry-cache prerequisites" optional \
-    "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_openfaas_image_parity
 
 {
     echo "# Cloud Static Audit Report - $TIMESTAMP"
     echo
     echo "## Metadata"
     echo "- Gate policy: combined-unittest-v1"
+    echo "- Suite policy: openfaas-retired-v1"
     echo
     echo "## Scope"
     echo "Cloud-safe static checks only. This runner does not start Continuum VM/runtime execution."

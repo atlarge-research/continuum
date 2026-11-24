@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -893,9 +894,13 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         self.assertEqual({f: sum(c["figure"] == f for c in catalog["cases"])
                           for f in (4, 5, 6, 7)}, {4: 4, 5: 9, 6: 55, 7: 12})
         for case in catalog["cases"]:
-            source = ROOT / case["source"]
-            self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
-                             case["current_source_SHA256"])
+            if case["figure"] == 7:
+                source_ref = f"{catalog['source_commit']}:{case['source']}"
+                source = subprocess.check_output(["git", "show", source_ref], cwd=ROOT)
+                self.assertEqual(case["historical_source_SHA256"], case["current_source_SHA256"])
+            else:
+                source = (ROOT / case["source"]).read_bytes()
+            self.assertEqual(hashlib.sha256(source).hexdigest(), case["current_source_SHA256"])
             self.assertFalse(case["runtime_ready"])
 
         cells = [case for case in catalog['cases'] if case['figure'] == 7]

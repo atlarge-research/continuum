@@ -16,7 +16,6 @@ import matplotlib.pyplot as plt
 import matplotlib.ticker as mtick
 import numpy as np
 import pandas as pd
-from matplotlib.ticker import NullFormatter, ScalarFormatter
 
 # Home dir should be continuum/
 os.chdir("../")
@@ -976,137 +975,6 @@ MODES                   %s""" % (
                 comm[j] = self.runs[index]["latency_breakdown"][0]
 
 
-class Serverless(Experiment):
-    """Experiment:
-    Change #endpoints and CPU/mem per worker to test serverless
-
-    So:
-    - Scale #endpoints per (always 1) worker from 1 to 8
-    - Scale #cpu_cores and memory (GB) from 2 to 8
-    """
-
-    def __init__(self, resume):
-        Experiment.__init__(self, resume)
-
-        self.cpu = [2, 4, 8]
-        self.endpoints = [1, 2, 4, 8]
-
-        self.y = None
-
-    def __repr__(self):
-        """Returns this string when called as print(object)"""
-        return """
-APP                     image-classification
-WORKERS                 1
-CLOUD_CORES             %s
-ENDPOINTS/WORKER        %s""" % (
-            ",".join([str(c) for c in self.cpu]),
-            ",".join([str(endpoint) for endpoint in self.endpoints]),
-        )
-
-    def generate(self):
-        """Generate commands to run the benchmark based on the current settings"""
-        for cores in self.cpu:
-            for endpoints in self.endpoints:
-                config = "openfaas_endpoint%s_cpu%s.cfg" % (endpoints, cores)
-
-                command = [
-                    "python3",
-                    "continuum.py",
-                    "-v",
-                    "configuration/experiment_serverless/" + config,
-                ]
-                command = [str(c) for c in command]
-
-                run = {
-                    "cpu": cores,
-                    "endpoints": endpoints,
-                    "command": command,
-                    "output": None,
-                    "latency": None,
-                }
-                self.runs.append(run)
-
-    def parse_output(self):
-        """For all runs, get the worker runtime"""
-        for run in self.runs:
-            # Get the line containing the metrics
-            i = -10
-            for i, line in enumerate(run["output"]):
-                if "Output in csv format" in line:
-                    break
-
-            # Get output based on type of run
-            endpoint = run["output"][i + 2][1:-4]
-
-            # Get endpoint output, parse into dataframe
-            e1 = [x.split(",") for x in endpoint.split("\\n")]
-            e2 = [sub[1:] for sub in e1]
-            edf = pd.DataFrame(e2[1:], columns=e2[0])
-            edf["latency_avg (ms)"] = pd.to_numeric(edf["latency_avg (ms)"], downcast="float")
-
-            # For endpoint, report the average end-to-end latency
-            run["latency"] = int(edf["latency_avg (ms)"].mean())
-
-    def plot(self):
-        """Plot the results from executed runs"""
-        # set width of bar
-        plt.rcParams.update({"font.size": 22})
-        _, ax1 = plt.subplots(figsize=(12, 6))
-
-        x = self.endpoints
-
-        colors = ["green", "red", "purple"]
-
-        for cpu, color in zip(self.cpu, colors):
-            y = [run["latency"] for run in self.runs if run["cpu"] == cpu]
-            self.y = y
-
-            ax1.plot(
-                x,
-                y,
-                linewidth=3.0,
-                marker="o",
-                markersize=12,
-                color=color,
-                label="CPUs: %s" % (str(cpu)),
-            )
-
-        # Set y axis: latency
-        ax1.set_ylabel("End-to-end latency (ms)")
-        ax1.set_ylim(900, 2600)
-        ax1.set_yticks([1000, 1500, 2000, 2500])
-
-        ax1.set_xlabel("Endpoints connected per worker")
-        ax1.set_xscale("log")
-        ax1.set_xlim(1, 8)
-        ax1.set_xticks([1, 2, 4, 8])
-        ax1.xaxis.set_major_formatter(ScalarFormatter())
-        ax1.xaxis.set_minor_formatter(NullFormatter())
-
-        ax1.legend(loc="upper left", framealpha=1.0)
-
-        ax1.axhline(y=500, color="k", linestyle="-", linewidth=1, alpha=0.5)
-        ax1.axhline(y=1000, color="k", linestyle="-", linewidth=1, alpha=0.5)
-        ax1.axhline(y=1500, color="k", linestyle="-", linewidth=1, alpha=0.5)
-        ax1.axhline(y=2000, color="k", linestyle="-", linewidth=1, alpha=0.5)
-        ax1.axhline(y=2500, color="k", linestyle="-", linewidth=1, alpha=0.5)
-
-        # Save
-        t = time.strftime("%Y-%m-%d_%H:%M:%S", time.gmtime())
-        plt.savefig("./logs/Serverless_%s.pdf" % (t), bbox_inches="tight")
-
-    def print_result(self):
-        """Print results of runs as text"""
-        for run in self.runs:
-            logging.info(
-                "#Endpoints: %5i | CPU Cores / Memory (GB): %s | End-to-end Latency: %5i ms",
-                run["endpoints"],
-                run["cpu"],
-                run["latency"],
-            )
-
-
 def main(args):
     """Main function
 
@@ -1126,8 +994,11 @@ def main(args):
         logging.info("Experiment: Vary infrastructure providers")
         exp = Provider(args.resume)
     elif args.experiment == "Serverless":
-        logging.info("Experiment: Vary #endpoints and CPU/Memory per worker for Serverless")
-        exp = Serverless(args.resume)
+        logging.error(
+            "Historical OpenFaaS execution is retired; use the FAST Figure 7 Knative "
+            "workflow documented in projects/fastcontinuum-2023/README.md"
+        )
+        sys.exit(1)
     else:
         logging.error("Invalid experiment: %s", args.experiment)
         sys.exit(1)

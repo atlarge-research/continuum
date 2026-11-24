@@ -172,11 +172,10 @@ export default class Configuration {
                     observability: config.benchmark.observability === true,
                 }
                 : undefined
-            : undefined,
-
-            this.executionModel = config.infrastructure.executionMode != null
-                ? config.infrastructure.executionMode
-                : "openfaas"
+            : undefined
+        if (config.infrastructure.executionMode != null) {
+            throw new Error("OpenFaaS execution is retired; use the qualified Knative serverless workflow")
+        }
     }
 
 
@@ -190,8 +189,6 @@ export default class Configuration {
     }
     mode: string = "cloud"
     benchmark?: BenchmarkConfig
-
-    executionModel: "openfaas"
 
     validate() {
         checkValidator(nodesValidator(this.infrastructure.nodes))

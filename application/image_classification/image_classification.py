@@ -20,20 +20,11 @@ def set_container_location(config):
         config (dict): Parsed configuration
     """
     source = "redplanet00/kubeedge-applications"
-    if config_access.has_addon(config, "openfaas"):
-        # Serverless applications
-        # Has no combined - does not make sense
-        config["images"] = {
-            "worker": "%s:image_classification_subscriber_serverless" % (source),
-            "endpoint": "%s:image_classification_publisher_serverless" % (source),
-        }
-    else:
-        # Container applications
-        config["images"] = {
-            "worker": "%s:image_classification_subscriber" % (source),
-            "endpoint": "%s:image_classification_publisher" % (source),
-            "combined": "%s:image_classification_combined" % (source),
-        }
+    config["images"] = {
+        "worker": "%s:image_classification_subscriber" % (source),
+        "endpoint": "%s:image_classification_publisher" % (source),
+        "combined": "%s:image_classification_combined" % (source),
+    }
 
 
 def add_options(_config):

@@ -49,8 +49,10 @@ def _build_software(cfg):
     bench = cfg["benchmark"]
     orchestrator_name = bench.get("resource_manager", "none")
     addons = []
-    if cfg.has_section("execution_model") and cfg["execution_model"].get("model") == "openfaas":
-        addons.append({"name": "openfaas", "config": {}})
+    if cfg.get("execution_model", "model", fallback="").strip().lower() == "openfaas":
+        raise ValueError(
+            "OpenFaaS execution is retired; use the qualified Knative serverless workflow"
+        )
     if bench.getboolean("observability", False):
         addons.append({"name": "observability", "config": {}})
 
