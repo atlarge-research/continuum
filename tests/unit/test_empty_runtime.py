@@ -848,6 +848,18 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                                   return_value=(0, b'{}', CTR_WARNINGS)), \
                         self.assertRaises(ValueError):
                     run.command(worker, command)
+            run.snapshotter = 'devmapper'
+            devmapper = prefix+('snapshots', '--snapshotter', 'devmapper')
+            for tail in (('info', CID), ('mounts', '/run/continuum-empty-kata-mount', CID)):
+                with patch.object(kata_runtime.execution, 'capture',
+                                  return_value=(0, b'{}', CTR_WARNINGS)):
+                    self.assertEqual(run.command(worker, devmapper+tail), b'{}')
+            for refused_command in (prefix+('snapshots', '--snapshotter', 'overlayfs', 'info', CID),
+                                    devmapper+('mounts', '/foreign', CID)):
+                with patch.object(kata_runtime.execution, 'capture',
+                                  return_value=(0, b'{}', CTR_WARNINGS)), self.assertRaises(ValueError):
+                    run.command(worker, refused_command)
+            run.snapshotter = 'overlayfs'
             with patch.object(kata_runtime.execution, 'capture',
                               return_value=(0, b'{}', CTR_WARNINGS)), self.assertRaises(ValueError):
                 run.command(controller, commands[0])
@@ -1115,7 +1127,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             plan = SimpleNamespace(phases=[SimpleNamespace(phase='software', images=())])
             forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority='127.0.0.1:15300'))
             with (patch.object(kata_runtime, 'planned_scope', return_value=(
-                    'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {}}),
+                    'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {},
+                        'runtime': 'kata-fc', 'runtime_filesystem': 'devmapper'}),
                     {'worker': declaration})),
                   patch.object(kata_runtime.shared, '_bound_images', return_value=(
                       {1: worker, 2: worker}, {'worker': (declaration, image)})),
@@ -1129,6 +1142,10 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     config=kata_descriptor.OPTIONS)), plan, None, None, (), forwards, root)
             self.assertEqual(events, ['nodes', 'collector', 'pull', 'inspecti', 'warmup',
                 'cleanup', ('settle', 10), 'measured', 'nodes', 'cleanup', 'trace-after-cleanup'])
+            self.assertEqual(evidence.resolved_inputs['runtime'], 'kata-fc')
+            self.assertEqual(evidence.resolved_inputs['runtime_filesystem'], 'devmapper')
+            protocol = json.loads((root/'benchmark/protocol.json').read_bytes())
+            self.assertEqual(protocol['options']['runtime'], 'kata-fc')
             lock = b'{"synthetic":true}\n'
             (root/'experiment_lock.json').write_bytes(lock)
             completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
@@ -1151,14 +1168,20 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 'executable_sha256': 'b'*64, 'argv': [kata_runtime.SHIM,
                     '-namespace', 'k8s.io', '-id', SID,
                     '-address', '/run/containerd/containerd.sock']}}
-        for fault in (None, 'attempt', 'snapshot', 'runtime', 'parent'):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+        cases = [(arm, filesystem, fault) for arm, filesystem in (
+            ('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'), ('kata-fc', 'devmapper'))
+            for fault in (None, 'attempt', 'snapshot', 'runtime', 'parent')]
+        for arm, filesystem, fault in cases:
+            with self.subTest(arm=arm, filesystem=filesystem, fault=fault), \
+                    tempfile.TemporaryDirectory() as temporary:
                 directory = Path(temporary)
                 (directory/'benchmark').mkdir()
                 run = kata_runtime._Run(directory, SimpleNamespace(), object(), worker, REF,
                     PIN['config_digest'], {kata_runtime.QEMU: 'a'*64,
                         kata_runtime.SHIM: 'b'*64}, REF, 'software.module:kata',
-                    current={'uid': UID}, boot=UID)
+                    current={'uid': UID}, boot=UID, runtime=arm, snapshotter=filesystem)
+                if arm == 'kata-fc':
+                    run.hashes[kata_runtime.FC_EXECUTABLE] = kata_runtime.FIRECRACKER_SHA256
                 def command(_guest, args, native_fault=fault, **_kwargs):
                     if args[2:4] == ('crictl', 'inspect'):
                         value = {'info': {'sandboxID': SID}, 'status': {'id': CID,
@@ -1172,21 +1195,30 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     elif 'containers' in args:
                         value = {'ID': args[-1], 'Image': REF, 'Runtime': {
                             'Name': 'runc' if native_fault == 'runtime'
-                            else 'io.containerd.kata-qemu.v2'},
-                            'Snapshotter': 'overlayfs', 'SnapshotKey': args[-1]}
+                            else 'io.containerd.'+arm+'.v2'},
+                            'Snapshotter': filesystem, 'SnapshotKey': args[-1]}
                     elif 'snapshots' in args:
                         value = {'Name': 'foreign' if native_fault == 'snapshot' else args[-1]}
                     elif 'tasks' in args:
                         return f'TASK PID STATUS\n{SID} 200 RUNNING\n{CID} 200 RUNNING\n'.encode()
                     else:
-                        self.assertEqual(args, ('sudo', '-n', 'cat', kata_runtime.CONFIG))
-                        return ('[hypervisor.qemu]\npath="'+kata_runtime.QEMU+
+                        config = kata_runtime.FC_CONFIG if arm == 'kata-fc' else kata_runtime.CONFIG
+                        path = kata_runtime.FIRECRACKER if arm == 'kata-fc' else kata_runtime.QEMU
+                        hypervisor = 'firecracker' if arm == 'kata-fc' else 'qemu'
+                        self.assertEqual(args, ('sudo', '-n', 'cat', config))
+                        return ('[hypervisor.'+hypervisor+']\npath="'+path+
                                 '"\n[runtime]\nenable_tracing=true\n').encode()
                     return json.dumps(value).encode()
                 process = deepcopy(native)
+                if arm == 'kata-fc':
+                    process['shim_configuration'] = kata_runtime.FC_CONFIG
+                    process['vmm'].update(executable=kata_runtime.FC_EXECUTABLE,
+                        executable_sha256=kata_runtime.FIRECRACKER_SHA256,
+                        argv=[kata_runtime.FIRECRACKER, '--id', SID[:32]])
                 if fault == 'parent':
                     process['vmm']['ppid'] = 777
                 with patch.object(run, 'command', side_effect=command), \
+                        patch.object(run, 'devmapper', return_value={'thin_id': '42'}), \
                         patch.object(run, 'native', return_value=process):
                     if fault:
                         with self.assertRaises(ValueError):
@@ -1237,6 +1269,162 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             self.assertEqual(container['resources'], {'requests': {'cpu': cpu, 'memory': '500Mi'}})
             self.assertEqual(container['imagePullPolicy'], 'Never')
             self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': duration}])
+
+    def test_one_pod_firecracker_job_and_process_identity(self):
+        request = kata_runtime.job('measured', {}, 'worker', REF, runtime='kata-fc')
+        self.assertEqual(request['spec']['template']['spec']['runtimeClassName'], 'kata-fc')
+        from modules.software.kube_kata.runtime import FIRECRACKER_SHA256
+        path = '/firecracker'
+        hashes = {path: FIRECRACKER_SHA256, kata_runtime.SHIM: 'b'*64}
+        native = {'boot_id': UID, 'kvm_fds': ['anon_inode:kvm-vm'],
+            'shim_configuration': '/opt/kata/share/defaults/kata-containers/configuration-fc.toml',
+            'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50, 'executable': path,
+                'executable_sha256': FIRECRACKER_SHA256, 'argv': [path, '--id', SID[:32]]},
+            'shim': {'pid': 100, 'start_ticks': 40, 'executable': kata_runtime.SHIM,
+                'executable_sha256': 'b'*64, 'argv': [kata_runtime.SHIM,
+                    '-namespace', 'k8s.io', '-id', SID, '-address', kata_runtime.CONTAINERD]}}
+        self.assertEqual(kata_runtime.process_identity(
+            native, 200, SID, UID, hashes, runtime='kata-fc'), native)
+        for fault in ('parent', 'sid', 'hash', 'config', 'kvm'):
+            bad = deepcopy(native)
+            if fault == 'parent':
+                bad['vmm']['ppid'] = 101
+            elif fault == 'sid':
+                bad['vmm']['argv'][-1] = CID[:32]
+            elif fault == 'hash':
+                bad['vmm']['executable_sha256'] = 'a'*64
+            elif fault == 'config':
+                bad['shim_configuration'] = kata_runtime.CONFIG
+            else:
+                bad['kvm_fds'] = []
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                kata_runtime.process_identity(bad, 200, SID, UID, hashes, runtime='kata-fc')
+
+    def test_kata_job_rejects_unknown_runtime_and_hundred_pod_firecracker(self):
+        for arm, count in (('runc', 1), ('unknown', 1), ('kata-fc', 100)):
+            with self.subTest(arm=arm, count=count), self.assertRaises(ValueError):
+                kata_runtime.job('measured', {}, 'worker', REF,
+                                 runtime=arm, applications=count)
+
+    def test_firecracker_execute_polls_current_pod_and_binds_before_completion(self):
+        for warmup in (True, False):
+            with self.subTest(warmup=warmup), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)/TOKEN
+                (directory/'benchmark').mkdir(parents=True)
+                worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+                run = kata_runtime._Run(directory, SimpleNamespace(), worker, worker, REF,
+                    PIN['config_digest'], {}, REF, 'software.module:kata',
+                    runtime='kata-fc', snapshotter='devmapper')
+                state = {'applied': False, 'polls': 0}
+                def kube(*args, **_kwargs):
+                    if args[0] == 'apply':
+                        state['applied'] = True
+                    if args[0] == 'apply' or args[:2] == ('get', 'job'):
+                        if not state['applied']:
+                            return b''
+                        record = deepcopy(run.current['request'])
+                        record['metadata']['uid'] = UID
+                        if state['polls'] > 1:
+                            record['status'] = {'succeeded': 1}
+                        return json.dumps(record).encode()
+                    if args[:2] == ('get', 'pods'):
+                        if not state['applied']:
+                            return b'{"items":[]}'
+                        state['polls'] += 1
+                        spec = deepcopy(run.current['request']['spec']['template']['spec'])
+                        spec['nodeName'] = 'worker'
+                        status = ({'running': {}} if state['polls'] == 1
+                                  else {'terminated': {'exitCode': 0}})
+                        pod = {'metadata': {'name': 'empty-pod', 'uid': POD,
+                            'labels': run.current['labels'], 'ownerReferences': [
+                                {'kind': 'Job', 'controller': True, 'uid': UID}]}, 'spec': spec,
+                            'status': {'phase': 'Running' if state['polls'] == 1 else 'Succeeded',
+                                'containerStatuses': [{'name': 'empty', 'restartCount': 0,
+                                    'containerID': 'containerd://'+CID, 'state': status}]}}
+                        return json.dumps({'items': [pod]}).encode()
+                    if args[0] == 'logs':
+                        return b'timestamp Start the application\ntimestamp End the application\n'
+                    raise AssertionError(args)
+                def bind(pod, cid, measured):
+                    self.assertEqual(pod['spec']['runtimeClassName'], 'kata-fc')
+                    self.assertEqual((cid, measured), (CID, not warmup))
+                    run.current['cri'] = {'container_id': cid, 'sandbox_id': SID}
+                with patch.object(run, 'kube', side_effect=kube), \
+                        patch.object(run, 'bind', side_effect=bind) as binding, \
+                        patch.object(run, 'application_log', return_value=[
+                            'Start the application', 'End the application']), \
+                        patch.object(kata_runtime.time, 'sleep'):
+                    run.execute(warmup=warmup)
+                binding.assert_called_once()
+                self.assertEqual(state['polls'], 2)
+                self.assertIn(('warmup' if warmup else 'measured')+'.completed.json', run.artifacts)
+
+    def test_devmapper_mount_is_only_one_exact_owned_ext4_source(self):
+        pool = 'continuum-kata-'+UID.replace('-', '')
+        target = '/run/continuum-empty-kata-mount'
+        raw = ('mount -t ext4 /dev/mapper/'+pool+'-snap-42 '+target+' -o rw\n').encode()
+        self.assertEqual(kata_runtime.devmapper_mount(raw, pool), (pool+'-snap-42', '42'))
+        self.assertEqual(kata_runtime.devmapper_mount(raw.replace(b'-o rw', b'-o '), pool),
+                         (pool+'-snap-42', '42'))
+        for bad in (raw+raw, raw.replace(b'ext4', b'xfs'),
+                    raw.replace(b'-snap-42', b'-snap-42-evil'),
+                    raw.replace(target.encode(), b'/other'),
+                    raw.replace(pool.encode(), b'foreign'), raw+b'; touch /tmp/evil'):
+            with self.subTest(raw=bad), self.assertRaises(ValueError):
+                kata_runtime.devmapper_mount(bad, pool)
+
+    def test_devmapper_readback_joins_exact_snapshot_thin_device_and_current_owned_pool(self):
+        worker = SimpleNamespace(vm_id=2, uuid=UID)
+        pool = 'continuum-kata-'+UID.replace('-', '')
+        owner = 'software.module:kata'
+        helper = ROOT/'roles/resource_manager/kata_containers/files/devmapper.py'
+        observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': UID,
+            'pool_name': pool, 'source_sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
+            'pool_uuid': 'CONTINUUM-KATA-'+UID.replace('-', '')+'-'+
+                         hashlib.sha256(owner.encode()).hexdigest()[:16],
+            'table': '0 41943040 thin-pool 7:0 7:1 128 32768',
+            'loops': {'meta': {'device': '7:0'}, 'data': {'device': '7:1'}}}
+        run = kata_runtime._Run(Path('/unused'), SimpleNamespace(), worker, worker, REF,
+            PIN['config_digest'], {}, REF, owner, snapshotter='devmapper')
+        for fault in (None, 'pool', 'thin', 'guest', 'hash', 'table', 'failed', 'rdev'):
+            calls = []
+            def command(_guest, args):
+                calls.append(args)
+                if 'snapshots' in args:
+                    self.assertEqual(args[-4:], ('devmapper', 'mounts',
+                        '/run/continuum-empty-kata-mount', CID))
+                    return ('mount -t ext4 /dev/mapper/'+pool+'-snap-42 '
+                            '/run/continuum-empty-kata-mount -o \n').encode()
+                if kata_runtime.POOL_HELPER in args:
+                    result = deepcopy(observed)
+                    if fault == 'guest':
+                        result['guest_uuid'] = POD
+                    elif fault == 'hash':
+                        result['source_sha256'] = 'f'*64
+                    elif fault == 'failed':
+                        result['status_result'] = 'failed'
+                    return json.dumps(result).encode()
+                if 'info' in args:
+                    if args[-1] != pool:
+                        return (pool+'-snap-42|253|1\n').encode()
+                    return (pool+'|253|'+('1' if fault == 'pool' else '0')+'|'+
+                            observed['pool_uuid']+'\n').encode()
+                if '/usr/bin/stat' in args:
+                    return (b'block special file:fd:2\n' if fault == 'rdev'
+                            else b'block special file:fd:1\n')
+                if args[-1] == pool:
+                    return (observed['table']+(' 1' if fault == 'table' else '')+'\n').encode()
+                self.assertEqual(args[-1], pool+'-snap-42')
+                return ('0 20971520 thin 253:0 '+('0' if fault == 'thin' else '17')+'\n').encode()
+            with self.subTest(fault=fault), patch.object(run, 'command', side_effect=command):
+                if fault:
+                    with self.assertRaises(ValueError):
+                        run.devmapper(CID)
+                else:
+                    proof = run.devmapper(CID)
+                    self.assertEqual(proof['device'], '/dev/mapper/'+pool+'-snap-42')
+                    self.assertEqual(proof['thin_id'], '17')
+            self.assertTrue(all('mount' != arg for args in calls for arg in args))
 
     def test_kata_native_task_and_process_chain_rejects_foreign_or_reused_identity(self):
         tasks = f'TASK PID STATUS\n{CID} 200 RUNNING\n{SID} 200 RUNNING\n'.encode()
@@ -1369,6 +1557,25 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             lock = prepare_lock(resolve_experiment(root/'experiment.yaml'))
             self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                              'empty_kata')
+            from modules.runtime_dispatch import load_software_runtimes
+            for arm in ('kata-qemu', 'kata-fc'):
+                selected['config'].update(runtime=arm, runtime_filesystem='devmapper')
+                (root/'software.yaml').write_text(yaml.safe_dump(soft))
+                resolved = resolve_experiment(root/'experiment.yaml')
+                scoped = prepare_lock(resolved)
+                self.assertEqual(kata_runtime.planned_scope(resolved, scoped.plan)[3].config[
+                    'runtime'], arm)
+                self.assertEqual(len(load_software_runtimes(resolved, scoped.plan,
+                    repo_root=ROOT)), 1)
+                experiment['benchmark']['config']['applications_per_worker'] = 100
+                (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                hundred = resolve_experiment(root/'experiment.yaml')
+                with self.assertRaises(ValueError):
+                    kata_runtime.planned_scope(hundred, prepare_lock(hundred).plan)
+                experiment['benchmark']['config']['applications_per_worker'] = 1
+                (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            selected['config'].update(runtime='kata-qemu', runtime_filesystem='overlayfs')
+            (root/'software.yaml').write_text(yaml.safe_dump(soft))
             experiment['benchmark']['config']['applications_per_worker'] = 100
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             self.assertEqual(resolve_experiment(root/'experiment.yaml').benchmark.config[

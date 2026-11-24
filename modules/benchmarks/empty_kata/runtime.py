@@ -1,4 +1,4 @@
-"""Finite one-pod Kata-QEMU runtime proof through the normal benchmark dispatcher."""
+"""Finite Kata runtime proofs through the normal benchmark dispatcher."""
 
 # Existing benchmark primitives deliberately share exact guest/image/UID contracts.
 # pylint: disable=protected-access
@@ -35,6 +35,7 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.software.kube_kata.artifact import verify_archive
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
+from modules.software.kube_kata.runtime import FIRECRACKER_SHA256, POOL_HELPER
 from modules.software.kubecontrol.runtime import (
     accept_kubectl_apply_stderr, accept_kubectl_trace_stderr,
 )
@@ -45,13 +46,17 @@ CONFIG = '/opt/kata/share/defaults/kata-containers/configuration-qemu.toml'
 QEMU = '/opt/kata/bin/qemu-system-x86_64'
 SHIM = '/opt/kata/bin/containerd-shim-kata-v2'
 CONTAINERD = '/run/containerd/containerd.sock'
+FIRECRACKER = '/opt/kata/bin/firecracker'
+FC_EXECUTABLE = '/firecracker'
+FC_CONFIG = '/opt/kata/share/defaults/kata-containers/configuration-fc.toml'
+MOUNT_TARGET = '/run/continuum-empty-kata-mount'
 ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
 HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json',
                       'timing-inputs.json')
 
 
-def _ctr_registry_warnings(arguments, stderr):
+def _ctr_registry_warnings(arguments, stderr, *, snapshotter='overlayfs'):
     """Admit only the pinned registry warning pair on this collector's ctr readbacks."""
     prefix = ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io')
     if arguments[:7] != prefix:
@@ -59,8 +64,11 @@ def _ctr_registry_warnings(arguments, stderr):
     tail = arguments[7:]
     command = (len(tail) == 3 and tail[:2] == ('containers', 'info')
                and trace.CID.fullmatch(tail[2]) is not None
-               or len(tail) == 5 and tail[:4] == ('snapshots', '--snapshotter', 'overlayfs', 'info')
+               or len(tail) == 5 and tail[:4] == ('snapshots', '--snapshotter', snapshotter, 'info')
                and isinstance(tail[4], str) and bool(tail[4])
+               or snapshotter == 'devmapper' and len(tail) == 6
+               and tail[:5] == ('snapshots', '--snapshotter', 'devmapper', 'mounts', MOUNT_TARGET)
+               and isinstance(tail[5], str) and bool(tail[5])
                or tail == ('tasks', 'list'))
     if not command or not stderr.endswith(b'\n') or b'\r' in stderr:
         return False
@@ -109,11 +117,14 @@ def planned_scope(experiment, plan):
     controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
     worker, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')
     software, = experiment.software
+    route = (software.config['runtime'], software.config['runtime_filesystem'])
+    supported = {('kata-qemu', 'overlayfs')}
+    if selection.config['applications_per_worker'] == 1:
+        supported.update({('kata-qemu', 'devmapper'), ('kata-fc', 'devmapper')})
     trace.require(software.descriptor.name == 'kube_kata'
-                  and software.config['runtime'] == 'kata-qemu'
-                  and software.config['runtime_filesystem'] == 'overlayfs'
+                  and route in supported
                   and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
-                  == {controller, worker}, 'Expected exact Kata-QEMU/overlayfs assignments')
+                  == {controller, worker}, 'Expected supported exact Kata runtime assignments')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     action, = phase.actions
     trace.require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
@@ -137,18 +148,21 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
-def job(name, labels, worker, reference, *, warmup=False, applications=1):
+def job(name, labels, worker, reference, *, warmup=False, applications=1, runtime='kata-qemu'):
     """Separate warmup from the exact parallel measured Pod count."""
     trace.require(isinstance(applications, int) and not isinstance(applications, bool)
                   and applications in (1, 100),
                   'Unsupported Kata application count')
+    trace.require(runtime in ('kata-qemu', 'kata-fc')
+                  and (applications == 1 or runtime == 'kata-qemu'),
+                  'Unsupported Kata application runtime')
     count = 1 if warmup else applications
     return {'apiVersion': 'batch/v1', 'kind': 'Job',
             'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
             'spec': {'completions': count, 'parallelism': count, 'backoffLimit': 0,
                      'activeDeadlineSeconds': OPTIONS['worker_ready_timeout_seconds'],
                      'template': {'metadata': {'labels': labels}, 'spec': {
-                         'runtimeClassName': 'kata-qemu', 'restartPolicy': 'Never',
+                         'runtimeClassName': runtime, 'restartPolicy': 'Never',
                          'affinity': {'nodeAffinity': {
                              'requiredDuringSchedulingIgnoredDuringExecution': {
                                  'nodeSelectorTerms': [{'matchFields': [{
@@ -205,7 +219,7 @@ def cri_identity(record, sandbox, pod, cid, reference, config_digest):
             'container_attempt': 0, 'sandbox_attempt': 0}
 
 
-def process_identity(native, pid, sid, boot, hashes):
+def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu'):
     """Accept only the source-supported direct VMM-parent-shim relationship observed now."""
     # Bool is not a valid native start tick.
     # pylint: disable=unidiomatic-typecheck
@@ -213,7 +227,9 @@ def process_identity(native, pid, sid, boot, hashes):
     trace.require(native['boot_id'] == boot and vmm['pid'] == pid
                   and vmm['ppid'] == shim['pid'] and native['kvm_fds'],
                   'VMM/parent/KVM/boot identity differs')
-    for record, path in ((vmm, QEMU), (shim, SHIM)):
+    executable = FC_EXECUTABLE if runtime == 'kata-fc' else QEMU
+    configuration = FC_CONFIG if runtime == 'kata-fc' else CONFIG
+    for record, path in ((vmm, executable), (shim, SHIM)):
         trace.require(record['executable'] == path
                       and record['executable_sha256'] == hashes[path]
                       and type(record['start_ticks']) is int and record['start_ticks'] > 0,
@@ -223,8 +239,29 @@ def process_identity(native, pid, sid, boot, hashes):
                         ('-address', CONTAINERD)):
         trace.require(args.count(flag) == 1 and args.index(flag)+1 < len(args)
                       and args[args.index(flag)+1] == value, 'Current shim argv differs')
-    trace.require(native['shim_configuration'] == CONFIG, 'Current shim configuration differs')
+    trace.require(native['shim_configuration'] == configuration,
+                  'Current shim configuration differs')
+    if runtime == 'kata-fc':
+        args = vmm['argv']
+        trace.require(args.count('--id') == 1 and args.index('--id')+1 < len(args)
+                      and args[args.index('--id')+1] == sid[:32],
+                      'Current Firecracker sandbox ID differs')
     return native
+
+
+def devmapper_mount(raw, pool):
+    """Parse one ctr printMounts record; the printed mount is never executed."""
+    text = raw.decode('ascii')
+    trace.require(text.endswith('\n') and len(text.splitlines()) == 1 and len(raw) <= 4096,
+                  'Devmapper mount record differs')
+    fields = shlex.split(text)
+    trace.require(len(fields) in (6, 7) and fields[:3] == ['mount', '-t', 'ext4']
+                  and fields[4:6] == [MOUNT_TARGET, '-o']
+                  and (len(fields) == 6 or re.fullmatch(r'[a-zA-Z0-9_=,.-]+', fields[6])),
+                  'Devmapper mount shape differs')
+    match = re.fullmatch(re.escape('/dev/mapper/'+pool)+r'-snap-([1-9][0-9]*)', fields[3])
+    trace.require(match is not None, 'Devmapper mount source differs')
+    return pool+'-snap-'+match[1], match[1]
 
 
 @dataclass
@@ -250,6 +287,8 @@ class _Run:
     completed_ids: set = field(default_factory=set)
     peak_running: int = 0
     phase_deadline: float | None = None
+    runtime: str = 'kata-qemu'
+    snapshotter: str = 'overlayfs'
 
     def save(self, name, raw, *, artifact_role=None):
         """Retain every receipt before interpreting it."""
@@ -287,7 +326,8 @@ class _Run:
         self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         trace.require(status == 0, 'One-pod native command failed')
         if error:
-            if guest.vm_id == self.worker.vm_id and _ctr_registry_warnings(arguments, error):
+            if guest.vm_id == self.worker.vm_id and _ctr_registry_warnings(
+                    arguments, error, snapshotter=self.snapshotter):
                 accepted = True
             elif arguments == ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
                              'apply', '-f', '-', '-o', 'json') and self.current is not None:
@@ -346,8 +386,8 @@ class _Run:
                 trace.require(self.boot in (None, node['status']['nodeInfo']['bootID']),
                               'Worker rebooted')
                 self.boot = node['status']['nodeInfo']['bootID']
-        runtime_class = json.loads(self.kube('get', 'runtimeclass', 'kata-qemu', '-o', 'json'))
-        trace.require(runtime_class['handler'] == 'kata-qemu', 'RuntimeClass handler differs')
+        runtime_class = json.loads(self.kube('get', 'runtimeclass', self.runtime, '-o', 'json'))
+        trace.require(runtime_class['handler'] == self.runtime, 'RuntimeClass handler differs')
 
     def capacity(self):
         """Check current worker slots, CNI readiness and available resources before 100 Pods."""
@@ -453,7 +493,7 @@ class _Run:
             trace.require(record['spec'][key] == wanted['spec'][key], 'Job protocol differs')
         actual, expected = record['spec']['template']['spec'], wanted['spec']['template']['spec']
         trace.require(not any(actual.get(key) for key in ('nodeName', 'initContainers', 'volumes'))
-                      and actual['runtimeClassName'] == 'kata-qemu'
+                      and actual['runtimeClassName'] == self.runtime
                       and actual['restartPolicy'] == 'Never'
                       and actual['affinity'] == expected['affinity']
                       and len(actual['containers']) == 1, 'Job scheduling differs')
@@ -485,7 +525,7 @@ class _Run:
             spec = pod['spec']
             wanted = self.current['request']['spec']['template']['spec']
             trace.require(spec.get('nodeName') in (None, shared._hostname(self.worker))
-                          and spec.get('runtimeClassName') == 'kata-qemu'
+                          and spec.get('runtimeClassName') == self.runtime
                           and spec.get('restartPolicy') == 'Never'
                           and spec.get('affinity') == wanted['affinity']
                           and len(spec['containers']) == 1
@@ -517,31 +557,95 @@ class _Run:
                 ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io',
                  'containers', 'info', identifier)))
             trace.require(info['ID'] == identifier
-                          and info['Runtime']['Name'] == 'io.containerd.kata-qemu.v2'
-                          and info['Snapshotter'] == 'overlayfs'
+                          and info['Runtime']['Name'] == 'io.containerd.'+self.runtime+'.v2'
+                          and info['Snapshotter'] == self.snapshotter
                           and isinstance(info['SnapshotKey'], str) and info['SnapshotKey'],
                           'Container runtime/snapshot binding differs')
             if identifier == cid:
                 trace.require(info['Image'] == self.reference, 'Current container image differs')
             snapshot = json.loads(self.command(self.worker,
                 ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io',
-                 'snapshots', '--snapshotter', 'overlayfs',
+                 'snapshots', '--snapshotter', self.snapshotter,
                  'info', info['SnapshotKey'])))
             trace.require(snapshot['Name'] == info['SnapshotKey'], 'Snapshot key differs')
             containers[identifier] = {'container': info, 'snapshot': snapshot}
-        config_raw = self.command(self.worker, ('sudo', '-n', 'cat', CONFIG))
+            if self.snapshotter == 'devmapper':
+                containers[identifier]['devmapper'] = self.devmapper(info['SnapshotKey'])
+        configuration = FC_CONFIG if self.runtime == 'kata-fc' else CONFIG
+        executable = FIRECRACKER if self.runtime == 'kata-fc' else QEMU
+        hypervisor = 'firecracker' if self.runtime == 'kata-fc' else 'qemu'
+        config_raw = self.command(self.worker, ('sudo', '-n', 'cat', configuration))
         config = tomllib.loads(config_raw.decode())
-        trace.require(config['hypervisor']['qemu']['path'] == QEMU
-                      and config['runtime']['enable_tracing'] is True, 'QEMU config differs')
+        trace.require(config['hypervisor'][hypervisor]['path'] == executable
+                      and config['runtime']['enable_tracing'] is True, 'Kata config differs')
         pid = trace.task_pid(self.command(self.worker,
             ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')),
             cid, sid)
-        native = process_identity(self.native({'pid': pid}), pid, sid, self.boot, self.hashes)
+        native = process_identity(self.native({'pid': pid}), pid, sid, self.boot, self.hashes,
+                                  runtime=self.runtime)
         self.proof = {'current': identity, 'job_uid': self.current['uid'],
                       'nodes': self.node_identities,
                       'containerd': containers, 'processes': native,
                       'configuration_sha256': hashlib.sha256(config_raw).hexdigest()}
         self.save('runtime-proof.json', canonical_json(self.proof))
+
+    def devmapper(self, key):
+        """Join the current snapshot mount to its thin device and inspected owned guest pool."""
+        prefix = ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io')
+        pool = 'continuum-kata-'+self.worker.uuid.replace('-', '')
+        mount = self.command(self.worker, prefix+('snapshots', '--snapshotter', 'devmapper',
+                                                'mounts', MOUNT_TARGET, key))
+        device, _snapshot_id = devmapper_mount(mount, pool)
+        observed = json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', POOL_HELPER, 'inspect',
+             '--owner', self.software_owner, '--guest-uuid', self.worker.uuid)))
+        source = (Path(__file__).resolve().parents[3]
+                  /'roles/resource_manager/kata_containers/files/devmapper.py')
+        pool_uuid = ('CONTINUUM-KATA-'+self.worker.uuid.replace('-', '')+'-'+
+                     hashlib.sha256(self.software_owner.encode()).hexdigest()[:16])
+        trace.require(observed['status_result'] == 'verified'
+                      and observed['owner'] == self.software_owner
+                      and observed['guest_uuid'] == self.worker.uuid
+                      and observed['pool_name'] == pool and observed['pool_uuid'] == pool_uuid
+                      and observed['source_sha256'] == hashlib.sha256(
+                          source.read_bytes()).hexdigest(),
+                      'Current owned devmapper pool identity differs')
+        expected = ['0', str(20*1024**3//512), 'thin-pool',
+                    observed['loops']['meta']['device'], observed['loops']['data']['device'],
+                    '128', '32768']
+        trace.require(observed['table'].split() in (expected, expected+['0']),
+                      'Inspected devmapper pool table differs')
+        info = self.command(self.worker, ('sudo', '-n', 'dmsetup', 'info', '-c', '--noheadings',
+            '--separator', '|', '-o', 'name,major,minor,uuid', pool)).decode().strip().split('|')
+        trace.require(len(info) == 4 and info[0] == pool and info[3] == pool_uuid
+                      and all(re.fullmatch(r'[0-9]+', item) for item in info[1:3]),
+                      'Current devmapper pool device differs')
+        table = self.command(self.worker,
+            ('sudo', '-n', 'dmsetup', 'table', pool)).decode().strip()
+        trace.require(table == observed['table'], 'Current devmapper pool table differs')
+        thin = self.command(self.worker,
+            ('sudo', '-n', 'dmsetup', 'table', device)).decode().split()
+        trace.require(len(thin) == 5 and thin[0] == '0'
+                      and re.fullmatch(r'[1-9][0-9]*', thin[1])
+                      and thin[2:4] == ['thin', info[1]+':'+info[2]]
+                      and re.fullmatch(r'[1-9][0-9]*', thin[4]),
+                      'Current devmapper thin mapping differs')
+        device_info = self.command(self.worker, ('sudo', '-n', 'dmsetup', 'info', '-c',
+            '--noheadings', '--separator', '|', '-o', 'name,major,minor', device))
+        fields = device_info.decode().strip().split('|')
+        trace.require(len(fields) == 3 and fields[0] == device
+                      and all(re.fullmatch(r'[0-9]+', item) for item in fields[1:]),
+                      'Current devmapper snapshot device differs')
+        stat = self.command(self.worker, ('sudo', '-n', '/usr/bin/stat', '-L',
+            '--format=%F:%t:%T', '/dev/mapper/'+device)).decode().strip().split(':')
+        trace.require(len(stat) == 3 and stat[0] == 'block special file'
+                      and all(re.fullmatch(r'[0-9a-f]+', item) for item in stat[1:])
+                      and [int(item, 16) for item in stat[1:]]
+                      == [int(item) for item in fields[1:]],
+                      'Current devmapper source block identity differs')
+        return {'device': '/dev/mapper/'+device, 'thin_id': thin[4], 'thin_table': thin,
+                'device_number': fields[1]+':'+fields[2],
+                'pool_device': info[1]+':'+info[2], 'pool': observed}
 
     def bind_batch(self, pending):  # pylint: disable=too-many-locals
         """Bind at most sixteen current Pods using the fixed native read batch."""
@@ -633,7 +737,8 @@ class _Run:
         phase = 'warmup' if warmup else 'measured'
         name = 'kata-'+self.directory.name+'-'+phase
         labels = {'continuum.io/run': self.directory.name, 'continuum.io/phase': phase}
-        request = job(name, labels, shared._hostname(self.worker), self.reference, warmup=warmup)
+        request = job(name, labels, shared._hostname(self.worker), self.reference, warmup=warmup,
+                      runtime=self.runtime)
         self.current = {'name': name, 'labels': labels, 'request': request, 'attempted': False}
         trace.require(self.get_job() is None and not self.pods(), 'Workload already exists')
         self.save(phase+'.request.json', canonical_json(request))
@@ -670,7 +775,7 @@ class _Run:
                     cid = identity.removeprefix('containerd://')
                     if trace.CID.fullmatch(cid):
                         trace.require(pod['spec']['nodeName'] == shared._hostname(self.worker)
-                                      and pod['spec']['runtimeClassName'] == 'kata-qemu',
+                                      and pod['spec']['runtimeClassName'] == self.runtime,
                                       'Pod placement/runtime differs')
                         trace.require(self.current.get('pod_uid') in (None, pod['metadata']['uid']),
                                       'Pod replaced')
@@ -1003,9 +1108,15 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         trace.require(re.fullmatch('[0-9a-f]{32}', directory.name), 'Invalid invocation token')
         owner, controller, worker, software, declarations = planned_scope(experiment, plan)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
+        if options['applications_per_worker'] == 1:
+            options.update(runtime=software.config.get('runtime', 'kata-qemu'),
+                           runtime_filesystem=software.config.get(
+                               'runtime_filesystem', 'overlayfs'))
         guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
                                              owner, declarations)
         hashes = archive_hashes(verify_archive(software.config['kata_artifact']))
+        if options.get('runtime') == 'kata-fc':
+            hashes[FC_EXECUTABLE] = FIRECRACKER_SHA256
         (directory/'benchmark').mkdir(mode=0o700)
         image = bound['worker'][1]
         phase, = (phase for phase in plan.phases if phase.phase == 'software')
@@ -1020,6 +1131,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    image.immutable_ref, image.identity.config_digest, hashes,
                    jaeger, software_owner)
         run.applications = options['applications_per_worker']
+        run.runtime = software.config.get('runtime', 'kata-qemu')
+        run.snapshotter = software.config.get('runtime_filesystem', 'overlayfs')
         run.save('protocol.json', canonical_json({
             'kind': ('KataHundredPodFunctionalDevelopmentProof' if run.applications == 100
                      else 'KataOnePodDevelopmentProof'), 'options': options,

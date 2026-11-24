@@ -59,8 +59,11 @@ def _require(value, message):
 def preflight(experiment, plan, selection, actions):
     """Validate the complete exact owner's actions and image obligations, without effects."""
     options = dict(selection.config)
-    _require(options['runtime'] != 'kata-fc' or 'benchmark' not in plan.targets,
-             'Kata Firecracker is admitted for software-only targets')
+    if options['runtime'] == 'kata-fc' and 'benchmark' in plan.targets:
+        from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel
+        _require(experiment.benchmark is not None,
+                 'Kata Firecracker is admitted for software-only or exact empty_kata targets')
+        planned_scope(experiment, plan)
     if isinstance(options.get("image_pins"), Mapping):
         options["image_pins"] = {name: dict(pin) if isinstance(pin, Mapping) else pin
                                  for name, pin in options["image_pins"].items()}
