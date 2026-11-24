@@ -23,16 +23,16 @@ def resolve_options(options, path, key):
     """Keep unimplemented arms, densities and memory passes out of native dispatch."""
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     expected = {**OPTIONS, 'arm': options.get('arm')}
-    if (values != expected or expected['arm'] not in ('runc-python', 'crun-wamr')
+    if (values != expected or expected['arm'] not in ('runc-python', 'crun-wamr', 'shim-wasmtime')
         or any(type(values[key]) is not type(value) for key, value in expected.items())):
-        raise ValueError('wasm_memory admits only the ten-Pod runc/Python or crun/WAMR startup')
+        raise ValueError('wasm_memory admits only the exact ten-Pod startup arms')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin
                 for role, pin in pins.items()}
     pins = resolve_image_pins(pins, path, key+'.image_pins', {'worker'})
     pin = pins['worker']
-    selected = WAMR_PIN if values['arm'] == 'crun-wamr' else IMAGE_PIN
+    selected = IMAGE_PIN if values['arm'] == 'runc-python' else WAMR_PIN
     if (pin['config_digest'] != selected['config_digest'] or
         pin['source_ref'].partition('@')[2] != selected['source_ref'].partition('@')[2] or
         (pin['source_ref'] != selected['source_ref'] and
@@ -48,10 +48,12 @@ def _images(selection, owner, resources, _actions):
     if len(workers) != 1:
         raise ValueError('wasm_memory requires one assigned worker')
     pin = selection.config['image_pins']['worker']
-    wamr = selection.config['arm'] == 'crun-wamr'
+    wasm = selection.config['arm'] != 'runc-python'
+    alias = {'runc-python': 'r12-python-control', 'crun-wamr': 'r12-wamr',
+             'shim-wasmtime': 'r12-wasmtime-shim'}[selection.config['arm']]
     return (ImageDeclaration(owner, 'worker', pin['source_ref'],
-                            'r12-wamr' if wamr else 'r12-python-control', workers,
-                            'wasi/wasm' if wamr else 'linux/amd64', pin['config_digest']),)
+                            alias, workers,
+                            'wasi/wasm' if wasm else 'linux/amd64', pin['config_digest']),)
 
 
 DESCRIPTOR = ModuleDescriptor(

@@ -56,8 +56,13 @@ def verify_artifacts(options):
 
 def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
-    require('shim_wasmtime' not in selection.config or 'benchmark' not in plan.targets,
-            'Wasmtime shim is software-only; benchmark execution is not admitted')
+    if 'benchmark' in plan.targets:
+        benchmark = experiment.benchmark
+        arm = 'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr'
+        require(benchmark is not None and benchmark.descriptor.name == 'wasm_memory'
+                and benchmark.config.get('arm') == arm
+                and benchmark.assigned_vm_ids == selection.assigned_vm_ids,
+                'Wasm benchmark requires the exact matching runtime addon arm and assignment')
     verify_artifacts(selection.config)
     owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
     binding, = (row for row in experiment.capability_bindings

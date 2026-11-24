@@ -123,16 +123,24 @@ class WasmRuntimeTests(unittest.TestCase):
                 (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
                 switched = prepare_lock(resolve_experiment(root/'experiment.yaml',
                                                            descriptors=descriptors))
-                self.assertEqual(load_benchmark_runtime(switched, repo_root=ROOT).procedure_id,
-                                 'wasm_memory')
+                with self.assertRaisesRegex(ValueError, 'addon arm'):
+                    load_benchmark_runtime(switched, repo_root=ROOT)
                 original_open = Path.open
                 def refuse_artifact_read(selected, *args, **kwargs):
                     if selected == path:
                         raise AssertionError('benchmark must reject before shim artifact reads')
                     return original_open(selected, *args, **kwargs)
                 with patch.object(Path, 'open', refuse_artifact_read), \
-                        self.assertRaisesRegex(ValueError, 'software-only'):
+                        self.assertRaisesRegex(ValueError, 'matching runtime addon arm'):
                     load_software_runtimes(switched.experiment, switched.plan, repo_root=ROOT)
+                benchmark['config']['arm'] = 'shim-wasmtime'
+                (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+                matched = prepare_lock(resolve_experiment(root/'experiment.yaml',
+                                                          descriptors=descriptors))
+                self.assertEqual(load_benchmark_runtime(matched, repo_root=ROOT).procedure_id,
+                                 'wasm_memory')
+                self.assertEqual(len(load_software_runtimes(
+                    matched.experiment, matched.plan, repo_root=ROOT)), 2)
                 for size in (22964167, 22964169):
                     path.write_bytes(b'x'*size)
                     with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'bounded'):

@@ -58,6 +58,8 @@ def process(pid):
     assert len(argv)<=16384
     result=dict(pid=pid,start_ticks=start,executable=os.readlink(base/'exe'),sha256=digest,
                 argv=[x.decode() for x in argv.split(b'\0') if x])
+    if q.get('arm')=='shim-wasmtime':
+        result['host_pid_namespace']=os.readlink(base/'ns/pid')==os.readlink('/proc/1/ns/pid')
     assert ticks(pid)==start
     return result
 if q['action']=='gone':
@@ -81,8 +83,14 @@ else:
         try:
             comm=(base/'comm').read_text().strip()
             if comm=='containerd': daemons.append(process(int(base.name)))
-            elif comm.startswith('containerd-shim'):
-                argv=(base/'cmdline').read_bytes().split(b'\0')
+            elif (comm.startswith('containerd-shim') or q.get('arm')=='shim-wasmtime'):
+                if int(base.name) in q.get('task_pids',[]): continue
+                if q.get('arm')=='shim-wasmtime':
+                    if os.readlink(base/'ns/pid')!=os.readlink('/proc/1/ns/pid'): continue
+                    if os.readlink(base/'exe')!=q['shim_path']: continue
+                with (base/'cmdline').open('rb') as stream: argv=stream.read(16385)
+                assert len(argv)<=16384
+                argv=argv.split(b'\0')
                 if b'-id' not in argv: continue
                 sid=argv[argv.index(b'-id')+1].decode()
                 if sid not in q['sandboxes']: continue
@@ -92,6 +100,9 @@ else:
     assert len(daemons)==1
     assert (q['action']=='stress-runtime-terminal' or set(shims)==set(q['sandboxes']))
     daemon=daemons[0]
+    if q.get('arm')=='shim-wasmtime':
+        json.dump(dict(boot_id=boot,containerd=daemon,shims=shims),sys.stdout,sort_keys=True)
+        sys.exit(0)
     environment=(pathlib.Path('/proc')/str(daemon['pid'])/'environ').read_bytes()
     assert len(environment)<=65536
     path=next(x[5:].decode() for x in environment.split(b'\0') if x.startswith(b'PATH='))
@@ -242,13 +253,16 @@ def planned_scope(experiment, plan):
     controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
     worker, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')
     software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
-    wamr_arm = selection.config['arm'] == 'crun-wamr'
+    wasm_arm = selection.config['arm'] != 'runc-python'
     addons = tuple(row for row in experiment.software if row.descriptor.name == 'wasm_runtime')
-    require(len(experiment.software) == (2 if wamr_arm else 1)
-            and len(addons) == (1 if wamr_arm else 0), 'selected runtime addon differs')
-    if wamr_arm:
-        require(addons[0].assigned_vm_ids == software.assigned_vm_ids,
-                'WAMR addon does not cover the exact provider')
+    require(len(experiment.software) == (2 if wasm_arm else 1)
+            and len(addons) == (1 if wasm_arm else 0), 'selected runtime addon differs')
+    if wasm_arm:
+        expected = {'shim_wasmtime'} if selection.config['arm'] == 'shim-wasmtime' else {
+            'crun', 'libiwasm', 'libyajl'}
+        require(addons[0].assigned_vm_ids == software.assigned_vm_ids
+                and set(addons[0].config) == expected,
+                'Wasm addon arm or exact provider assignment differs')
     require(software.descriptor.name == 'kube_kata' and software.config['runtime'] == 'runc'
             and software.config['runtime_filesystem'] == 'overlayfs'
             and software.config['kube_version'] == 'v1.27.0'
@@ -270,7 +284,7 @@ def planned_scope(experiment, plan):
     owner = 'benchmark.stage:'+selection.id
     pin = selection.config['image_pins']['worker']
     require(image.owner == owner and image.role == 'worker' and image.target_vm_ids == (worker,)
-            and image.platform == ('wasi/wasm' if wamr_arm else 'linux/amd64')
+            and image.platform == ('wasi/wasm' if wasm_arm else 'linux/amd64')
             and image.source_ref == pin['source_ref']
             and image.expected_config_digest == pin['config_digest'], 'unexpected image binding')
     return owner, controller, worker, {'worker': image}
@@ -294,7 +308,9 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
-    require(arm in ('runc-python', 'crun-wamr'), 'unknown startup arm')
+    require(arm in ('runc-python', 'crun-wamr', 'shim-wasmtime'), 'unknown startup arm')
+    if arm == 'shim-wasmtime':
+        request['spec']['template']['spec']['runtimeClassName'] = 'wasmtime-rc'
     if arm == 'crun-wamr':
         template = request['spec']['template']
         template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat-smart'}
@@ -302,15 +318,16 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
     return request
 
 
-def check_runtime(record, boot, sandboxes):
+def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset()):
     """Bind the current shim group and configured runc route without inventing exec history."""
     require(record['boot_id'] == boot and set(record['shims']) == sandboxes,
             'runtime boot/sandbox set differs')
-    require(Path(record['runc']['path']).is_absolute()
+    require(arm == 'shim-wasmtime' or (Path(record['runc']['path']).is_absolute()
             and re.fullmatch('[0-9a-f]{64}', record['runc']['sha256'])
-            and record['runc']['version'].startswith('runc version '), 'runc binary differs')
+            and record['runc']['version'].startswith('runc version ')), 'runc binary differs')
     processes = [record['containerd'], *record['shims'].values()]
     require(len({row['pid'] for row in processes}) == len(processes), 'duplicate runtime PID')
+    require(not {row['pid'] for row in processes} & task_pids, 'runtime/task PID overlap')
     for row in processes:
         require(isinstance(row['pid'], int) and not isinstance(row['pid'], bool) and row['pid'] > 0
                 and isinstance(row['start_ticks'], int) and not isinstance(row['start_ticks'], bool)
@@ -319,7 +336,12 @@ def check_runtime(record, boot, sandboxes):
     require(Path(record['containerd']['executable']).name == 'containerd', 'containerd differs')
     for sid, shim in record['shims'].items():
         argv = shim['argv']
-        require(Path(shim['executable']).name == 'containerd-shim-runc-v2'
+        binary_matches = (shim['executable'] == wamr.check_runtime.SHIM_PATH
+                          and shim['sha256'] == wamr_descriptor.SHIM_SHA256
+                          and shim.get('host_pid_namespace') is True
+                          if arm == 'shim-wasmtime' else
+                          Path(shim['executable']).name == 'containerd-shim-runc-v2')
+        require(binary_matches
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
@@ -408,6 +430,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     reference: str
     config_digest: str
     arm: str = 'runc-python'
+    runtime_owner: str | None = None
     artifacts: dict = field(default_factory=dict)
     uid: str | None = None
     attempted: bool = False
@@ -534,7 +557,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
                     and metadata.get('annotations', {}).get('module.wasm.image/variant')
                     == ('compat-smart' if self.arm == 'crun-wamr' else None)
-                    and (self.arm != 'crun-wamr'
+                    and (self.arm == 'runc-python'
                          or 'run.oci.handler' not in metadata.get('annotations', {}))
                     and spec.get('restartPolicy') == 'Never'
                     and spec.get('affinity') == wanted['affinity'] and len(spec['containers']) == 1
@@ -702,7 +725,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(terminated.get('exitCode') == 0 and state.get('containerID') ==
                     'containerd://'+self.cri[pod['metadata']['uid']]['container_id'],
                     'initial container completion differs')
-            goodbye = 'Goodbye, World! #WASM-RUST' if self.arm == 'crun-wamr' else 'Goodbye, World!'
+            goodbye = ('Goodbye, World! #WASM-RUST' if self.arm != 'runc-python'
+                       else 'Goodbye, World!')
             require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                                                  goodbye], 'application markers differ')
         self.pods()
@@ -732,21 +756,30 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def bind(self, rows):
         """Join current API UIDs through CRI/ctr to the runc shim and live Python process."""
+        # pylint: disable=too-many-locals
         boot = self.nodes[self.worker.vm_id]['boot_id']
-        processes, containers = {}, {}
+        processes, containers, sandbox_processes = {}, {}, {}
         config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
         containerd = config['config']['containerd']
         runtime = containerd['runtimes']['runc']
         require(containerd['defaultRuntimeName'] == 'runc'
                 and containerd['snapshotter'] == 'overlayfs'
                 and runtime['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
-        if self.arm == 'crun-wamr':
-            wamr.check_loaded(config)
-            runtime = containerd['runtimes']['crun-wamr']
-            actual = json.loads(self.kube('get', 'runtimeclass', 'crun-wamr', '-o', 'json'))
-            require(actual['handler'] == 'crun-wamr' and actual['metadata'].get('uid')
+        if self.arm != 'runc-python':
+            wamr.check_loaded(config, arm=self.arm)
+            runtime = containerd['runtimes'][
+                'wasmtime' if self.arm == 'shim-wasmtime' else 'crun-wamr']
+            runtime_name = 'wasmtime-rc' if self.arm == 'shim-wasmtime' else 'crun-wamr'
+            actual = json.loads(self.kube('get', 'runtimeclass', runtime_name, '-o', 'json'))
+            require(actual['handler'] == ('wasmtime' if self.arm == 'shim-wasmtime'
+                                          else 'crun-wamr') and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
-                    'current WAMR RuntimeClass differs')
+                    'current Wasm RuntimeClass differs')
+            if self.arm == 'shim-wasmtime':
+                require(shared._uid(actual['metadata']['uid'])
+                    and actual['metadata'].get('annotations') == wamr.runtime_class(
+                    self.runtime_owner, arm=self.arm
+                    )['metadata']['annotations'], 'current Wasmtime RuntimeClass ownership differs')
         for pod in rows:
             state, = pod['status']['containerStatuses']
             require('running' in state['state'], 'application is not Running')
@@ -767,7 +800,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 info = json.loads(self.command(self.worker, ('sudo', '-n', 'ctr', '--address',
                     CONTAINERD, '-n', 'k8s.io', 'containers', 'info', identifier)))
                 require(info['ID'] == identifier
-                        and info['Runtime']['Name'] == 'io.containerd.runc.v2'
+                        and info['Runtime']['Name'] == ('io.containerd.wasmtime.v1'
+                            if self.arm == 'shim-wasmtime' else 'io.containerd.runc.v2')
                         and info['Snapshotter'] == 'overlayfs' and bool(info['SnapshotKey']),
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
@@ -784,6 +818,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                             'WAMR smart routing annotation or entrypoint differs')
                     require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
                             'WAMR sandbox does not use the pinned native pause image')
+                if self.arm == 'shim-wasmtime':
+                    annotations = info['Spec']['annotations']
+                    arguments = info['Spec'].get('process', {}).get('args', [])
+                    require('module.wasm.image/variant' not in annotations
+                            and 'run.oci.handler' not in annotations
+                            and annotations.get('io.kubernetes.cri.container-type')
+                            == ('sandbox' if identifier == sid else 'container')
+                            and arguments and arguments[0]
+                            == ('/pause' if identifier == sid else '/main.wasm')
+                            and (identifier != sid or
+                                 info['Image'] == config['config']['sandboxImage']),
+                            'Wasmtime OCI task entrypoint, type or native pause image differs')
                 containers[identifier] = info
             pid = record['info']['pid']
             require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
@@ -792,15 +838,29 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             native = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
-            process = raw_trace.process_identity(native, boot=boot, container_id=cid)
-            require(process['host_pid'] == pid and process['namespace_pid'] == 1,
+            process = raw_trace.process_identity(native, boot=boot,
+                container_id=None if self.arm == 'shim-wasmtime' else cid,
+                executable_sha256=wamr_descriptor.SHIM_SHA256
+                    if self.arm == 'shim-wasmtime' else None)
+            require(process['host_pid'] == pid and
+                    (self.arm == 'shim-wasmtime' or process['namespace_pid'] == 1),
                     'application process identity differs')
             if self.arm == 'crun-wamr':
                 check_wamr_executable(process)
-            else:
+            elif self.arm == 'runc-python':
                 require(Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')
             processes[cid] = process
+            if self.arm == 'shim-wasmtime':
+                pause_pid = sandbox['info']['pid']
+                require(isinstance(pause_pid, int) and not isinstance(pause_pid, bool)
+                        and pause_pid > 0, 'invalid sandbox task PID')
+                pause = json.loads(self.command(self.worker,
+                    ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+                    payload=canonical_json({'action': 'process', 'pid': pause_pid})))
+                sandbox_processes[sid] = raw_trace.process_identity(pause, boot=boot)
+                require(sandbox_processes[sid]['host_pid'] == pause_pid,
+                        'sandbox task PID differs')
             require(self.application_log(pod, stage='started') == [
                 'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
         require(len(self.cri) == 10 and len({row['sandbox_id'] for row in self.cri.values()}) == 10
@@ -810,7 +870,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                                           '-n', 'k8s.io', 'tasks', 'list')).decode().splitlines()
         require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS'], 'task list header differs')
         task_rows = [row.split() for row in tasks[1:] if row.strip()]
-        for cid, process in processes.items():
+        require(not set(processes) & set(sandbox_processes), 'application/sandbox task ID overlap')
+        all_tasks = {**processes, **sandbox_processes}
+        require(len({row['host_pid'] for row in all_tasks.values()}) == len(all_tasks),
+                'duplicate application/sandbox task PID')
+        for cid, process in all_tasks.items():
             task, = (row for row in task_rows if row[0] == cid)
             require(len(task) == 3 and task[1] == str(process['host_pid']) and task[2] == 'RUNNING',
                     'current containerd task PID differs')
@@ -818,9 +882,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         native = json.loads(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
             payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
-                'binary': '' if self.arm == 'crun-wamr' else
-                    runtime.get('options', {}).get('BinaryName', '')})))
-        check_runtime(native, boot, sandboxes)
+                'binary': '' if self.arm != 'runc-python' else
+                    runtime.get('options', {}).get('BinaryName', ''),
+                'arm': self.arm, 'task_pids': sorted(row['host_pid'] for row in all_tasks.values()),
+                'shim_path': wamr.check_runtime.SHIM_PATH})))
+        check_runtime(native, boot, sandboxes, arm=self.arm,
+                      task_pids={row['host_pid'] for row in all_tasks.values()})
         if self.arm == 'crun-wamr':
             observed = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', WAMR_PROCESS),
@@ -832,6 +899,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 process['wamr'] = observed['processes'][cid]
         self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
                       'application_processes': processes, 'runtime': native,
+                      'sandbox_processes': sandbox_processes,
                       'containerd': containers, 'loaded_configuration': config}
         self.save('runtime-proof.json', canonical_json(self.proof))
 
@@ -885,6 +953,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     if self.proof:
                         process_rows = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                             for row in self.proof['application_processes'].values()]
+                        process_rows += [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
+                            for row in self.proof.get('sandbox_processes', {}).values()]
                         process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
                             for row in self.proof['runtime']['shims'].values()]
                         gone = json.loads(self.command(self.worker,
@@ -916,16 +986,19 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         owner, controller, worker, declarations = planned_scope(experiment, plan)
         guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
             owner, declarations, expected_platform=(
-                'wasi/wasm' if experiment.benchmark.config['arm'] == 'crun-wamr'
+                'wasi/wasm' if experiment.benchmark.config['arm'] != 'runc-python'
                 else 'linux/amd64'))
         image = bound['worker'][1]
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
-                   arm=experiment.benchmark.config['arm'])
+                   arm=experiment.benchmark.config['arm'],
+                   runtime_owner=next(('software.module:'+row.id for row in experiment.software
+                       if row.descriptor.name == 'wasm_runtime'), None))
         options = {**OPTIONS, 'arm': experiment.benchmark.config['arm']}
-        run.save('protocol.json', canonical_json({'kind': 'R12WamrStartupControl'
-            if run.arm == 'crun-wamr' else 'R12PythonRuncStartupControl',
+        run.save('protocol.json', canonical_json({'kind': {
+            'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
+            'runc-python': 'R12PythonRuncStartupControl'}[run.arm],
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
             'job_change': ('explicit completions=10/backoffLimit=0; '
                            'no historical workqueue equivalence'),
