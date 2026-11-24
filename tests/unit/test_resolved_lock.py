@@ -77,6 +77,32 @@ class ResolvedLockTests(unittest.TestCase):
         second = prepare_lock(self.resolve())
         self.assertNotEqual(first.resume_fingerprint, second.resume_fingerprint)
 
+    def test_qemu_registry_port_roundtrips_without_injecting_an_absent_default(self):
+        """Keep old lock bytes stable and bind explicit registry ports to resume identity."""
+        original = write_lock(self.lock_path, self.resolve())
+        replay, _ = load_lock(self.lock_path)
+        self.assertNotIn('registry_port', replay.provider.config)
+        self.assertEqual(prepare_lock(replay).serialized, original.serialized)
+        self.environment['provider']['config']['registry_port'] = 51193
+        selected = write_lock(self.lock_path, self.resolve())
+        replay, _ = load_lock(self.lock_path)
+        self.assertEqual(replay.provider.config['registry_port'], 51193)
+        self.assertEqual(prepare_lock(replay).serialized, selected.serialized)
+        self.assertNotEqual(original.resume_fingerprint, selected.resume_fingerprint)
+
+    def test_qemu_registry_port_requires_an_exact_unprivileged_port_integer(self):
+        """Reject boolean, coerced and out-of-range registry port inputs."""
+        config = self.environment['provider']['config']
+        for port in (True, False, '51193', 51193.0, None, 1023, 65536):
+            with self.subTest(port=port):
+                config['registry_port'] = port
+                with self.assertRaisesRegex(ValueError, 'registry_port.*integer'):
+                    self.resolve()
+        for port in (1024, 65535):
+            with self.subTest(port=port):
+                config['registry_port'] = port
+                self.assertEqual(self.resolve().provider.config['registry_port'], port)
+
     def test_explicit_qemu_placement_rejects_invalid_config_or_incomplete_plan(self):
         """Descriptor validation and planning reject malformed or partial ownership."""
         config = self.environment['provider']['config']

@@ -313,7 +313,8 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
         local.uid, local.machine_id, executable, base, evidence,
         options.get('bridge', 'virbr0'), options.get('gateway', options['ip']['prefix']+'.'+
                                                     str(options['ip']['middle'])+'.1'),
-        (), local.libvirt_uid, _REGISTRY_PORT, _MAX_DECLARED_BLOB_BYTES,
+        (), local.libvirt_uid, options.get('registry_port', _REGISTRY_PORT),
+        _MAX_DECLARED_BLOB_BYTES,
         paths.get('regctl'), paths.get('flannel_manifest'), paths['guest_python_bundle'],
         paths['guest_python_manifest'], tuple(remote), local,
         Path(sys.executable).absolute(), executable_sha,
@@ -537,8 +538,11 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
     """Admit full software intent and collect module-owned recipes before host effects."""
     if prepared.experiment is not experiment:
         raise ValueError("base recipes require the exact prepared experiment")
+    port = experiment.provider.config.get('registry_port', _REGISTRY_PORT)
+    if admission is not None and admission.registry_port != port:
+        raise ValueError('Admitted registry port differs from resolved configuration')
     runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=repo_root)
-    authority = f"127.0.0.1:{admission.registry_port if admission else _REGISTRY_PORT}"
+    authority = f"127.0.0.1:{port}"
     selections = {module.id: module for module in experiment.software}
     recipes = {
         owner.id: runtime.base_recipe(selections[owner.id], authority)

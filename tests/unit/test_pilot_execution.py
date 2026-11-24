@@ -2404,11 +2404,54 @@ class PilotExecutionTests(unittest.TestCase):
         self.assertIsNone(self.record.benchmark)
 
     def test_registry_readonly_preflight_checks_exact_image_and_port(self):
-        with patch.object(owned_registry, "_check_image", return_value="image") as image, \
-             patch.object(owned_registry, "_assert_port_available") as port:
-            self.assertEqual(owned_registry.preflight_owned_registry(5000), "image")
-        image.assert_called_once_with()
-        port.assert_called_once_with(5000)
+        for selected in (5000, 51193):
+            with self.subTest(selected=selected), \
+                 patch.object(owned_registry, "_check_image", return_value="image") as image, \
+                 patch.object(owned_registry, "_assert_port_available") as port:
+                self.assertEqual(owned_registry.preflight_owned_registry(selected), "image")
+                image.assert_called_once_with()
+                port.assert_called_once_with(selected)
+                port.side_effect = ValueError('registry port unavailable')
+                with self.assertRaisesRegex(ValueError, 'registry port unavailable'):
+                    owned_registry.preflight_owned_registry(selected)
+
+    def test_normal_preparation_uses_configured_registry_port_in_admission_and_base_recipe(self):
+        for selected, expected in ((None, 5000), (51193, 51193)):
+            with self.subTest(selected=selected):
+                config = dict(self.experiment.provider.config)
+                if selected is not None:
+                    config['registry_port'] = selected
+                experiment = replace(self.experiment, provider=replace(
+                    self.experiment.provider, config=config))
+                local = SimpleNamespace(owner_id='local', uid=os.geteuid(),
+                    machine_id=self.raw['machine_id'], libvirt_uid=1001)
+                with (
+                    patch.object(pilot_execution, 'validate_workspace', return_value=self.base),
+                    patch.object(pilot_execution, 'output_root', return_value=self.evidence),
+                    patch.object(pilot_execution, 'consumed_tools', return_value={
+                        'guest_python_bundle': self.python_bundle,
+                        'guest_python_manifest': self.python_manifest}),
+                    patch.object(pilot_execution, '_validate_host'),
+                    patch.object(pilot_execution, '_admitted_capacities', return_value=()),
+                    patch.object(qemu_runtime, 'observe_owners', return_value=(local,)),
+                    patch.object(qemu_runtime, 'inspect_workspace_cache'),
+                    patch.object(qemu_runtime, 'plan', return_value=self.launch) as plan,
+                ):
+                    admission = pilot_execution.prepare_invocation(
+                        experiment, repo_root=Path(__file__).resolve().parents[2])
+                self.assertEqual(admission.registry_port, expected)
+                before = plan.call_args.kwargs['base_recipes']
+                after = _base_recipes(experiment, prepare_lock(experiment), admission,
+                                      repo_root=Path(__file__).resolve().parents[2])
+                self.assertEqual(before, after)
+                self.assertEqual(before['k8s-main'].variables['registry_ip'],
+                                 f'127.0.0.1:{expected}')
+
+    def test_base_recipe_rejects_registry_port_different_from_resolved_configuration(self):
+        admission = replace(load_admission(self.path), registry_port=51193)
+        with self.assertRaisesRegex(ValueError, 'registry port.*configuration'):
+            _base_recipes(self.experiment, prepare_lock(self.experiment), admission,
+                          repo_root=Path(__file__).resolve().parents[2])
 
     def test_cold_budget_counts_unique_aliases_but_not_unique_source_images(self):
         declaration = prepare_lock(self.experiment).plan.phases[1].images[0]

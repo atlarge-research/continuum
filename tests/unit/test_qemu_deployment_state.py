@@ -160,6 +160,16 @@ class DeploymentStateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "schema_version"):
             self.load(changed)
 
+    def test_registry_port_change_cannot_resume_or_replace_existing_state(self):
+        """Keep the saved deployment intact when a different registry is configured."""
+        path = self.write(self.record())
+        before = path.read_bytes()
+        self.source['run']['targets'] = ['software', 'benchmark']
+        self.environment['provider']['config']['registry_port'] = 51193
+        with self.assertRaisesRegex(ValueError, 'fingerprint'):
+            self.load(self.resolve())
+        self.assertEqual(path.read_bytes(), before)
+
     def test_rejects_swapped_vm_ids_with_valid_guest_bindings(self):
         first, second, *rest = self.guests
         swapped = (replace(first, vm_id=second.vm_id), replace(second, vm_id=first.vm_id), *rest)

@@ -18,7 +18,13 @@ TOOL_KEYS = frozenset({'regctl', 'guest_python_bundle', 'guest_python_manifest',
 def _resolve_options(options, path, key):
     validation_utils.fail_unknown_keys(path, key, options,
                                        CORE_PROVIDER_CONFIG_KEYS | {"guest_release", "placement",
-                                                                    "bridge", "gateway", "tools"})
+                                                                    "bridge", "gateway", "tools",
+                                                                    "registry_port"})
+    if 'registry_port' in options:
+        port = options['registry_port']
+        if not validation_utils.is_int(port) or not 1024 <= port <= 65535:
+            validation_utils.fail(path, key + '.registry_port',
+                                  'requires an integer in [1024,65535]')
     if 'bridge' in options and (not isinstance(options['bridge'], str)
                                or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', options['bridge'])):
         validation_utils.fail(path, key + '.bridge', 'requires an interface name')
