@@ -50,7 +50,8 @@ class R03ComponentIdentityTests(unittest.TestCase):
         declaration = SimpleNamespace(local_name=image.split('/', 1)[1], source_ref='input')
         self.run = runtime._Run(  # pylint: disable=protected-access
             Path('/unused'), None, SimpleNamespace(registry=SimpleNamespace(
-                guest_authority='registry:5000')), guest, None, {},
+                guest_authority='registry:5000', destination=lambda image: image.local_name)),
+            guest, None, {},
             {'apiserver': (declaration, staged)}, None, nodes={1: self.node})
 
     def observe(self, suffix):

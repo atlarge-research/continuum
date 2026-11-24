@@ -57,7 +57,8 @@ class OrdinaryRuntimeTests(unittest.TestCase):
         self.staged = (StagedImage("ordinary-workload", self.ref, identity,
                                   ((self.declaration.owner, "workload"),)),)
         self.forwards = SimpleNamespace(
-            guests=(self.guests[2],), registry=SimpleNamespace(guest_authority="127.0.0.1:15300"),
+            guests=(self.guests[2],), registry=SimpleNamespace(
+                guest_authority="127.0.0.1:15300", destination=lambda image: image.local_name),
             assert_live=mock.Mock(),
         )
         self.calls = []

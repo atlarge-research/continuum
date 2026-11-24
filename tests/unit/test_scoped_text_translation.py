@@ -140,7 +140,8 @@ class ScopedTextTranslationTests(unittest.TestCase):
                                        ip=f'192.0.2.{vm.vm_id}')
                        for vm in prepared.experiment.infrastructure.resources)
         deployment = SimpleNamespace(bindings=guests)
-        forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority='127.0.0.1:15300'),
+        forwards = SimpleNamespace(registry=SimpleNamespace(
+            guest_authority='127.0.0.1:15300', destination=lambda image: image.local_name),
                                    guests=tuple(g for g in guests if g.vm_id != controller))
         staged = tuple(SimpleNamespace(
             local_name=d.local_name, bindings=((owner, role),),

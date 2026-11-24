@@ -246,7 +246,8 @@ def deployment_inputs(prepared):
                                  config_digest=image.expected_config_digest,
                                  platform="linux/amd64"),
     ) for image in declaration)
-    forwards = SimpleNamespace(guests=guests, registry=SimpleNamespace(guest_authority=authority),
+    forwards = SimpleNamespace(guests=guests, registry=SimpleNamespace(
+        guest_authority=authority, destination=lambda image: image.local_name),
                                assert_live=mock.Mock())
     deployment = SimpleNamespace(bindings=guests, ssh_key=Path("/tmp/key"),
                                   known_hosts=Path("/tmp/pinned-hosts"))
