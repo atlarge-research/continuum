@@ -2,7 +2,7 @@
 
 This project ports Daniel Berzak's worked QEMU/Kubernetes image-classification example to canonical Continuum YAML. TypeScript checks the authoring structure. Continuum resolves profiles, validates numeric values and selectors, and creates the execution plan.
 
-The source reference is Continuum commit `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, specifically `legacy/input/dsl/src/bench_cloud.ts` and `configuration.ts`. The original entry point emitted JSON. This project emits one canonical experiment with a singular benchmark mapping. [Historical example](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/dsl/src/bench_cloud.ts)
+The source reference is Continuum commit `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. The original TypeScript entry point emitted JSON. This project emits one canonical experiment with a singular benchmark mapping. [Historical example](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/dsl/src/bench_cloud.ts) · [Historical configuration builder](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/dsl/src/configuration.ts)
 
 | Input | Selected value |
 | --- | --- |
