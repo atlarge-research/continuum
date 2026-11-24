@@ -360,6 +360,60 @@ class StressRuntimeTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 cpu_observation(late, altered, 'worker', names, deepcopy(previous))
 
+    def test_duplicate_node_and_pod_scrapes_ignore_only_response_creation_timestamp(self):
+        from modules.benchmarks.stress.runtime import cpu_observation
+        # The preserved R07 node pair had this scrape and usage, with response
+        # creationTimestamp advancing from 10:54:19Z to 10:54:21Z.
+        node = {'metadata': {'name': 'cloud2matthijs',
+                            'creationTimestamp': '2026-11-24T10:54:19Z',
+                            'labels': {'beta.kubernetes.io/arch': 'amd64',
+                                       'beta.kubernetes.io/os': 'linux',
+                                       'kubernetes.io/arch': 'amd64',
+                                       'kubernetes.io/hostname': 'cloud2matthijs',
+                                       'kubernetes.io/os': 'linux'}},
+                'timestamp': '2026-11-24T10:54:06Z', 'window': '20.031s',
+                'usage': {'cpu': '215991912n', 'memory': '858764Ki'}}
+        pod = deepcopy(node)
+        pod['metadata'].update(name='current', namespace='default')
+        pod['containers'] = [{'name': 'empty', 'usage': pod.pop('usage')}]
+        names = {'current': UID}
+        for selected in ('node', 'current'):
+            with self.subTest(selected=selected):
+                previous = {}
+                inputs = deepcopy((node, {'items': [pod]}))
+                before = cpu_observation(*inputs, 'cloud2matthijs', names, previous)
+                changed = deepcopy(inputs)
+                row = changed[0] if selected == 'node' else changed[1]['items'][0]
+                row['metadata']['creationTimestamp'] = '2026-11-24T10:54:21Z'
+                saved = deepcopy(changed)
+                after = cpu_observation(*changed, 'cloud2matthijs', names, previous)
+                self.assertTrue(after['records'][selected]['duplicate'])
+                self.assertEqual(changed, saved)
+                self.assertEqual(inputs, (node, {'items': [pod]}))
+                self.assertEqual(before['records'][selected]['raw']['metadata'][
+                    'creationTimestamp'], '2026-11-24T10:54:19Z')
+                self.assertEqual(after['records'][selected]['raw'], row)
+                self.assertEqual(previous[selected]['raw'], row)
+                for fault in ('cpu', 'memory', 'window', 'labels', 'uid', 'namespace',
+                              'path', 'extra-metadata'):
+                    altered = deepcopy(changed)
+                    target = altered[0] if selected == 'node' else altered[1]['items'][0]
+                    usage = target['usage'] if selected == 'node' else \
+                        target['containers'][0]['usage']
+                    if fault in ('cpu', 'memory'):
+                        usage[fault] = '999n' if fault == 'cpu' else '999Ki'
+                    elif fault == 'window':
+                        target['window'] = '20.032s'
+                    elif fault == 'labels':
+                        target['metadata']['labels']['kubernetes.io/arch'] = 'arm64'
+                    elif fault == 'path':
+                        target['path'] = '/foreign/sample'
+                    else:
+                        target['metadata'][fault] = 'changed'
+                    with self.subTest(selected=selected, fault=fault), \
+                            self.assertRaises(ValueError):
+                        cpu_observation(*altered, 'cloud2matthijs', names, deepcopy(previous))
+
     def test_lost_or_invalid_create_reply_never_adopts_cleanup_uid(self):
         for reply in ('lost', 'invalid'):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as tmp:

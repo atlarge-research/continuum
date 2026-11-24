@@ -143,7 +143,12 @@ def cpu_observation(node, pods, worker, current, previous):
         if old is not None:
             require(timestamp >= old['timestamp'], 'CPU scrape moved backwards')
             if duplicate:
-                require(row == old['raw'], 'changed CPU scrape with duplicate timestamp')
+                # Metrics response creation time may advance for the same scrape.
+                comparable = [{**sample, 'metadata': {
+                    key: value for key, value in sample['metadata'].items()
+                    if key != 'creationTimestamp'}} for sample in (row, old['raw'])]
+                require(comparable[0] == comparable[1],
+                        'changed CPU scrape with duplicate timestamp')
             elif timestamp-float(window[:-1]) > old['timestamp']:
                 gaps.append({'name': name, 'after': old['timestamp'],
                              'before': timestamp-float(window[:-1])})
