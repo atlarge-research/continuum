@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import re
 import shlex
+import stat
 import time
 
 from infrastructure.ansible import scoped_ssh_options
@@ -114,6 +115,51 @@ else:
 '''
 
 # Read actual mapped inodes through procfs, rather than hashing a similarly named library.
+WAMR_EXECUTABLE = r'''
+import hashlib,json,os,pathlib,stat,sys,time
+q=json.load(sys.stdin)
+assert q['action']=='process' and type(q['pid']) is int and q['pid']>0
+pid=q['pid'];base=pathlib.Path('/proc')/str(pid)
+installed=pathlib.Path('/opt/continuum/wamr-0375d5e169e7/bin/crun')
+def stamp():
+    raw=(base/'stat').read_bytes()
+    ns=next(line.split()[1:] for line in (base/'status').read_text().splitlines()
+            if line.startswith('NSpid:'))
+    cgroup=(base/'cgroup').read_text();assert len(cgroup)<=8192
+    return dict(boot_id=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+        host_pid=pid,namespace_pid=int(ns[-1]),
+        start_ticks=int(raw[raw.rfind(b')')+2:].split()[19]),cgroup=cgroup,
+        cmdline_sha256=hashlib.sha256((base/'cmdline').read_bytes()).hexdigest())
+def metadata(info):
+    assert stat.S_ISREG(info.st_mode) and 0<info.st_size<=8*1024*1024
+    return dict(device=info.st_dev,inode=info.st_ino,bytes=info.st_size,mode=info.st_mode,
+                mtime_ns=info.st_mtime_ns,ctime_ns=info.st_ctime_ns)
+def digest(stream):
+    h=hashlib.sha256()
+    for chunk in iter(lambda:stream.read(65536),b''): h.update(chunk)
+    return h.hexdigest()
+before=stamp()
+fd=os.open(installed,os.O_RDONLY|os.O_NOFOLLOW)
+with os.fdopen(fd,'rb') as expected,(base/'exe').open('rb') as actual:
+    expected_before=metadata(os.fstat(expected.fileno()))
+    actual_before=metadata(os.fstat(actual.fileno()))
+    expected_hash=digest(expected);actual_hash=digest(actual)
+    link=os.readlink(base/'exe')
+    expected_after=metadata(os.fstat(expected.fileno()))
+    actual_after=metadata(os.fstat(actual.fileno()))
+    expected_current=metadata(os.stat(installed,follow_symlinks=False))
+    actual_current=metadata(os.stat(base/'exe'))
+    link_after=os.readlink(base/'exe')
+after=stamp()
+json.dump(dict(before,wall_ns=time.time_ns(),executable=link,executable_sha256=actual_hash,
+    executable_file=dict(installed_path=str(installed),installed_sha256=expected_hash,
+        actual_before=actual_before,actual_after=actual_after,
+        installed_before=expected_before,installed_after=expected_after,
+        actual_current=actual_current,installed_current=expected_current,
+        readlink_after=link_after,process_before=before,process_after=after)),
+    sys.stdout,sort_keys=True)
+'''
+
 WAMR_PROCESS = r'''
 import hashlib,json,os,pathlib,sys
 q=json.load(sys.stdin)
@@ -277,6 +323,30 @@ def check_runtime(record, boot, sandboxes):
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
+
+
+def check_wamr_executable(record):
+    """Bind the observed executable, including a detached bind root, to the pinned inode."""
+    path = wamr.PREFIX+'/bin/crun'
+    proof = record['executable_file']
+    require(record['executable'] in (path, '/') and proof['readlink_after'] == record['executable']
+            and proof['installed_path'] == path
+            and record['executable_sha256'] == proof['installed_sha256']
+            == wamr_descriptor.CRUN_SHA256, 'WAMR process executable differs')
+    stamp = {key: record[key] for key in ('boot_id', 'host_pid', 'namespace_pid',
+                                        'start_ticks', 'cgroup', 'cmdline_sha256')}
+    require(proof['process_before'] == stamp == proof['process_after'],
+            'WAMR process identity changed during executable observation')
+    files = [proof[key] for key in ('actual_before', 'actual_after',
+                                    'installed_before', 'installed_after',
+                                    'actual_current', 'installed_current')]
+    require(all(row == files[0] for row in files), 'WAMR executable file identity changed')
+    info = files[0]
+    fields = ('device', 'inode', 'bytes', 'mode', 'mtime_ns', 'ctime_ns')
+    require(all(isinstance(info[key], int) and not isinstance(info[key], bool) and info[key] >= 0
+                for key in fields)
+        and info['inode'] > 0 and info['bytes'] == wamr_descriptor.CRUN_BYTES
+        and stat.S_ISREG(info['mode']), 'WAMR executable file identity differs')
 
 
 def check_wamr_processes(record, processes, boot):
@@ -718,16 +788,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             pid = record['info']['pid']
             require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
                     'invalid application host PID')
+            observer = WAMR_EXECUTABLE if self.arm == 'crun-wamr' else raw_trace.NATIVE
             native = json.loads(self.command(self.worker,
-                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
             process = raw_trace.process_identity(native, boot=boot, container_id=cid)
             require(process['host_pid'] == pid and process['namespace_pid'] == 1,
                     'application process identity differs')
             if self.arm == 'crun-wamr':
-                require(process['executable'] == wamr.PREFIX+'/bin/crun'
-                        and process['executable_sha256'] == wamr_descriptor.CRUN_SHA256,
-                        'WAMR process executable differs')
+                check_wamr_executable(process)
             else:
                 require(Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')

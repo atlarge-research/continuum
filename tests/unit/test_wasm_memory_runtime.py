@@ -128,6 +128,113 @@ def prepared(root, *, arm='runc-python'):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_wamr_executable_requires_stable_exact_installed_inode_for_both_paths(self):
+        from modules.benchmarks.wasm_memory import runtime
+        metadata = {'device': 64768, 'inode': 6981769, 'bytes': 3503016,
+                    'mode': 0o100755, 'mtime_ns': 100, 'ctime_ns': 100}
+        for path in (runtime.wamr.PREFIX+'/bin/crun', '/'):
+            record = {'boot_id': UID, 'host_pid': 1000, 'namespace_pid': 1,
+                      'start_ticks': 10, 'cgroup': '0::/kubepods/'+('c'*64),
+                      'cmdline_sha256': 'b'*64, 'executable': path,
+                      'executable_sha256': runtime.wamr_descriptor.CRUN_SHA256}
+            stamp = {key: record[key] for key in ('boot_id', 'host_pid', 'namespace_pid',
+                                                 'start_ticks', 'cgroup', 'cmdline_sha256')}
+            record['executable_file'] = {'installed_path': runtime.wamr.PREFIX+'/bin/crun',
+                'installed_sha256': runtime.wamr_descriptor.CRUN_SHA256,
+                'readlink_after': path, 'process_before': stamp, 'process_after': deepcopy(stamp),
+                **{key: deepcopy(metadata) for key in ('actual_before', 'actual_after',
+                                                      'installed_before', 'installed_after',
+                                                      'actual_current', 'installed_current')}}
+            runtime.check_wamr_executable(record)
+            for fault in ('path', 'deleted', 'link-change', 'installed-path', 'actual-hash',
+                          'installed-hash', 'device', 'inode', 'bytes', 'mode', 'mtime', 'ctime',
+                          'current-exe', 'current-installed', 'nonregular', 'wrong-size',
+                          'boot', 'pid', 'start', 'cgroup', 'namespace', 'cmdline'):
+                changed = deepcopy(record)
+                proof = changed['executable_file']
+                if fault in ('path', 'deleted'):
+                    changed['executable'] = '/foreign/crun' if fault == 'path' else '/ (deleted)'
+                elif fault == 'link-change':
+                    proof['readlink_after'] = '/foreign/crun'
+                elif fault == 'installed-path':
+                    proof['installed_path'] = '/foreign/crun'
+                elif fault == 'actual-hash':
+                    changed['executable_sha256'] = 'f'*64
+                elif fault == 'installed-hash':
+                    proof['installed_sha256'] = 'f'*64
+                elif fault in ('device', 'inode', 'bytes', 'mode', 'mtime', 'ctime'):
+                    key = {'mtime': 'mtime_ns', 'ctime': 'ctime_ns'}.get(fault, fault)
+                    proof['actual_after'][key] += 1
+                elif fault in ('current-exe', 'current-installed'):
+                    key = 'actual_current' if fault == 'current-exe' else 'installed_current'
+                    proof[key]['inode'] += 1
+                elif fault in ('nonregular', 'wrong-size'):
+                    for key in ('actual_before', 'actual_after', 'installed_before',
+                                'installed_after', 'actual_current', 'installed_current'):
+                        proof[key]['mode' if fault == 'nonregular' else 'bytes'] = \
+                            0o40755 if fault == 'nonregular' else 1
+                else:
+                    key = {'boot': 'boot_id', 'pid': 'host_pid', 'start': 'start_ticks',
+                           'namespace': 'namespace_pid', 'cmdline': 'cmdline_sha256'}.get(
+                               fault, fault)
+                    proof['process_after'][key] = 'changed'
+                with self.subTest(path=path, fault=fault), self.assertRaises(ValueError):
+                    runtime.check_wamr_executable(changed)
+
+    def test_wamr_native_executable_probe_keeps_actual_fd_metadata_and_observed_root(self):
+        import io
+        from modules.benchmarks.wasm_memory import runtime
+        path_type = type(Path('/'))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root/'123'
+            base.mkdir()
+            boot = root/'sys/kernel/random/boot_id'
+            boot.parent.mkdir(parents=True)
+            boot.write_text(UID)
+            (base/'stat').write_text('123 (crun) S '+'0 '*18+'10')
+            (base/'status').write_text('NSpid:\t123\t1\n')
+            (base/'cgroup').write_text('0::/kubepods/'+('c'*64))
+            (base/'cmdline').write_bytes(b'crun\0run\0owned')
+            pinned = root/'pinned'
+            pinned.write_bytes(b'pinned executable fixture')
+            (base/'exe').symlink_to(pinned)
+            installed = runtime.wamr.PREFIX+'/bin/crun'
+            original_open, original_stat = os.open, os.stat
+            def path(value):
+                return root/str(value)[len('/proc/'):] if str(value).startswith('/proc/') \
+                    else root if str(value) == '/proc' else path_type(value)
+            def open_file(value, flags, *args, **kwargs):
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                return original_open(pinned if str(value) == installed else value,
+                                     flags, *args, **kwargs)
+            def stat_file(value, *args, **kwargs):
+                return original_stat(pinned if str(value) == installed else value,
+                                     *args, **kwargs)
+            output = io.StringIO()
+            with patch.object(sys, 'stdin', io.StringIO('{"action":"process","pid":123}')), \
+                    patch.object(sys, 'stdout', output), \
+                    patch('pathlib.Path', side_effect=path), \
+                    patch.object(os, 'open', side_effect=open_file), \
+                    patch.object(os, 'stat', side_effect=stat_file), \
+                    patch.object(os, 'readlink', return_value='/'):
+                # pylint: disable-next=exec-used
+                exec(compile(runtime.WAMR_EXECUTABLE, '<fixed WAMR executable probe>', 'exec'), {})
+            observed = json.loads(output.getvalue())
+            self.assertEqual(observed['executable'], '/')
+            self.assertEqual(observed['namespace_pid'], 1)
+            self.assertEqual(observed['start_ticks'], 10)
+            proof = observed['executable_file']
+            self.assertEqual(proof['installed_path'], installed)
+            self.assertEqual(proof['actual_before'], proof['installed_after'])
+            self.assertEqual(proof['actual_current'], proof['actual_after'])
+            self.assertEqual(proof['installed_current'], proof['installed_after'])
+            self.assertEqual(proof['process_before'], proof['process_after'])
+            self.assertEqual(proof['actual_before']['inode'], pinned.stat().st_ino)
+            self.assertEqual(observed['executable_sha256'],
+                             hashlib.sha256(pinned.read_bytes()).hexdigest())
+            self.assertEqual(observed['executable_sha256'], proof['installed_sha256'])
+
     def test_actual_dispatch_binds_only_the_arm_declared_staged_platform(self):
         """Reach the real shared binder before the native workload boundary."""
         from modules.benchmarks.wasm_memory import runtime
@@ -841,6 +948,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
 
     def test_wamr_bind_joins_ten_current_cids_to_actual_engine_and_separate_pause_specs(self):
         self._bind_ten('crun-wamr')
+        self._bind_ten('crun-wamr', 'detached-executable')
         for mutation in ('cid-annotation', 'sid-annotation', 'cid-compat', 'sid-compat',
                          'competing-cid', 'competing-sid', 'cid-entrypoint', 'sid-entrypoint',
                          'old-allowances', 'library', 'executable'):
@@ -927,11 +1035,30 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     digest = runtime.wamr_descriptor.CRUN_SHA256 if arm == 'crun-wamr' else 'a'*64
                     if mutation == 'executable':
                         digest = 'a'*64
-                    return json.dumps({'boot_id': UID, 'host_pid': request['pid'],
+                    if mutation == 'detached-executable':
+                        path = '/'
+                    native = {'boot_id': UID, 'host_pid': request['pid'],
                         'namespace_pid': 1,
                         'start_ticks': 10+index, 'executable': path,
                         'executable_sha256': digest, 'cmdline_sha256': 'b'*64,
-                        'cgroup': '0::/kubepods/'+cids[index]}).encode()
+                        'cgroup': '0::/kubepods/'+cids[index]}
+                    if arm == 'crun-wamr':
+                        self.assertEqual(argv[-1], runtime.WAMR_EXECUTABLE)
+                        stamp = {key: native[key] for key in ('boot_id', 'host_pid',
+                            'namespace_pid', 'start_ticks', 'cgroup', 'cmdline_sha256')}
+                        native['executable_file'] = {
+                            'installed_path': runtime.wamr.PREFIX+'/bin/crun',
+                            'installed_sha256': runtime.wamr_descriptor.CRUN_SHA256,
+                            'readlink_after': path, 'process_before': stamp,
+                            'process_after': deepcopy(stamp), **{key: {
+                                'device': 64768, 'inode': 100+index, 'bytes': 3503016,
+                                'mode': 0o100755, 'mtime_ns': 100, 'ctime_ns': 100}
+                                for key in ('actual_before', 'actual_after',
+                                            'installed_before', 'installed_after',
+                                            'actual_current', 'installed_current')}}
+                    else:
+                        self.assertEqual(argv[-1], runtime.raw_trace.NATIVE)
+                    return json.dumps(native).encode()
                 if request.get('action') == 'log':
                     raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
                            b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n')
@@ -958,9 +1085,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 run.bind(pods)
             self.assertEqual(len(run.cri), 10)
             self.assertEqual(len(run.proof['application_processes']), 10)
+            if mutation == 'detached-executable':
+                self.assertEqual({row['executable'] for row in
+                                  run.proof['application_processes'].values()}, {'/'})
             self.assertEqual(len(run.proof['containerd']), 20)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')
+            compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')
             compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
 
     def test_native_runc_proof_requires_exact_shim_sid_process_and_boot(self):
