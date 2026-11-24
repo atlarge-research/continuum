@@ -2,11 +2,355 @@
 
 import hashlib
 import json
+import base64
+import os
+from pathlib import Path
 import re
+import stat
 
+from modules.benchmarks import result_bundle
+from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty.trace import require
+from projects.columbo import analysis
 
 CID = re.compile(r'[0-9a-f]{64}')
+R04_BUNDLE_CAP = 256 * 1024 * 1024
+R04_READ_CAP = 64 * 1024 * 1024
+R04_NATIVE_CAP = 32 * 1024 * 1024
+R04_UNRESOLVED = ('0400', '0401', '0200', '0202', '0204', '0504', '0505', '0517')
+
+
+class _R04Inputs:
+    """Authenticate the complete portable bundle, then charge each selected read once."""
+
+    def __init__(self, directory):
+        self.root = Path(directory).resolve(strict=True)
+        require(self.root == Path(directory).absolute(), 'Noncanonical R04 bundle root')
+        fd = os.open(self.root/'result.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            before = os.fstat(fd)
+            require(stat.S_ISREG(before.st_mode) and before.st_size <= 1024*1024,
+                    'R04 manifest bound')
+            raw = bytearray()
+            while len(raw) <= 1024*1024:
+                part = os.read(fd, min(65536, 1024*1024+1-len(raw)))
+                if not part:
+                    break
+                raw.extend(part)
+            after = os.fstat(fd)
+            identity = ('st_dev', 'st_ino', 'st_mode', 'st_size', 'st_mtime_ns', 'st_ctime_ns')
+            require(len(raw) == before.st_size and all(getattr(before, key) == getattr(after, key)
+                    for key in identity),
+                    'R04 manifest changed or exceeded bound')
+        finally:
+            os.close(fd)
+        declared = analysis.decode(bytes(raw))
+        artifacts = declared['artifacts']
+        require(isinstance(artifacts, dict) and 0 < len(artifacts) <= 4096,
+                'R04 artifact count bound')
+        sizes = [row['size'] for row in artifacts.values()]
+        require(all(isinstance(size, int) and not isinstance(size, bool)
+                    and 0 <= size <= R04_NATIVE_CAP for size in sizes)
+                and sum(sizes) <= R04_BUNDLE_CAP, 'R04 bundle byte bound')
+        self.receipt = result_bundle.load_result_bundle(self.root)
+        require(self.receipt == declared, 'R04 manifest changed during authentication')
+        self.artifacts = artifacts
+        self.remaining = R04_READ_CAP
+        self.cache = {}
+
+    def read(self, role, cap=raw_trace.RAW_CAP):
+        """Use the shared stable-FD/hash reader, preserving bundle role identities."""
+        require(role in self.artifacts, 'Missing R04 artifact '+role)
+        row = self.artifacts[role]
+        require(isinstance(row['size'], int) and not isinstance(row['size'], bool)
+                and row['size'] <= cap, 'R04 input byte bound')
+        if role not in self.cache:
+            require(row['size'] <= self.remaining, 'R04 cumulative read bound')
+            self.remaining -= row['size']
+            self.cache[role] = analysis.read_input(self.root, {
+                'path': row['path'], 'bytes': row['size'], 'sha256': row['sha256'][7:]},
+                row['size'], cap)
+        return self.cache[role]
+
+    def document(self, role):
+        """Decode only an authenticated explicitly bounded artifact."""
+        return analysis.decode(self.read(role))
+
+    def lock(self):
+        """Bind the adjacent portable lock bytes, without renewing their runtime claims."""
+        size = (self.root/'experiment_lock.json').lstat().st_size
+        require(size <= min(raw_trace.RAW_CAP, self.remaining), 'R04 lock/read byte bound')
+        self.remaining -= size
+        return analysis.read_input(self.root, {'path': 'experiment_lock.json', 'bytes': size,
+            'sha256': self.receipt['lock_sha256'][7:]}, size, raw_trace.RAW_CAP)
+
+def _r04_ref(event):
+    return {key: event[key] for key in ('file', 'line', 'raw_sha256', 'file_sha256',
+        'component', 'node_uid', 'boot_id', 'source_sha256', 'process_pid')}
+
+
+def _r04_streams(inputs, timing, nodes, worker):
+    """Recheck raw projection and the original component process continuity."""
+    events = []
+    require(len(nodes) == 2 and str(worker) in nodes, 'R04 node allocation differs')
+    controller, = (node for key, node in nodes.items() if key != str(worker))
+    for component in ('controller-manager', 'scheduler', 'kubelet'):
+        row, process = timing['streams'][component], timing['processes'][component]
+        require({'node_uid': row['node_uid'], 'boot_id': row['boot_id']} ==
+                (nodes[str(worker)] if component == 'kubelet' else controller),
+                'R04 component node/boot differs')
+        for suffix in ('before', 'after'):
+            native = inputs.document('timing.'+component+'.process.'+suffix)
+            identity = raw_trace.process_identity(native, boot=row['boot_id'],
+                executable_sha256=process['executable_sha256'],
+                container_id=process.get('container_id'))
+            require(identity == process, 'R04 component process continuity differs')
+        raw = inputs.read('timing.'+component+'.log')
+        require(inputs.artifacts['timing.'+component+'.log']['path'] ==
+                timing['streams_base']+'/'+row['path'], 'R04 stream path differs')
+        if component == 'kubelet':
+            require(row['source_sha256'] == process['executable_sha256'],
+                    'R04 kubelet source executable differs')
+            native = inputs.read('timing.kubelet.journal.jsonl', R04_NATIVE_CAP)
+            require(analysis.sha(native) == row['projection']['native_sha256'],
+                    'R04 native journal hash differs')
+            cursor = inputs.read('timing.kubelet.cursor')
+            cursors = re.findall(rb'^-- cursor: (\S+)$', cursor, re.MULTILINE)
+            lines = native.splitlines(keepends=True)
+            require(len(cursors) == 1 and lines and
+                    analysis.decode(lines[0])['__CURSOR'] == cursors[0].decode(),
+                    'R04 exact journal cursor differs')
+            projected = raw_trace.journal_messages(b''.join(lines[1:]), row['boot_id'],
+                process['pid'], native_cap=R04_NATIVE_CAP)
+        else:
+            native = inputs.read('timing.'+component+'.cri')
+            projected = raw_trace.cri_messages(native)
+            captures = []
+            for suffix in ('before', 'after'):
+                inspection = inputs.document('timing.'+component+'.1.inspect.'+suffix+'.json')
+                status = inspection['status']
+                require(status['id'] == process['container_id'].removeprefix('containerd://')
+                        and inspection['info']['pid'] == process['host_pid']
+                        and status['metadata']['attempt'] == 0
+                        and status['imageRef'].endswith('@sha256:'+row['source_sha256']),
+                        'R04 component CRI/source differs')
+                capture = inputs.document('timing.'+component+'.log.'+suffix+'.json')
+                payload = base64.b64decode(capture['data'], validate=True)
+                require(capture['boot_id'] == row['boot_id']
+                        and capture['path'] == status['logPath']
+                        and capture['bytes'] == len(payload)
+                        and capture['sha256'] == analysis.sha(payload), 'R04 native log differs')
+                captures.append((capture, payload))
+            require(captures[0][0]['device'] == captures[1][0]['device']
+                    and captures[0][0]['inode'] == captures[1][0]['inode']
+                    and native == captures[1][1] and native.startswith(captures[0][1]),
+                    'R04 component log rotated/truncated')
+        require(projected == raw, 'R04 component projection differs')
+        file_sha256 = analysis.sha(raw)
+        lines = raw.splitlines()
+        require(len(lines) <= 100000, 'R04 stream line bound')
+        for number, line in enumerate(lines, 1):
+            require(len(line) <= analysis.LINE_CAP, 'R04 event line bound')
+            text = line.decode()
+            if '[CONTINUUM-R03-CORRELATED-v1]' not in text:
+                continue
+            parsed = analysis.parse_event(text)
+            body = parsed['structured']
+            require(body['component'] == component and body['pid'] == process['pid'],
+                    'R04 typed component/process differs')
+            events.append({**parsed, 'component': component, 'process_pid': process['pid'],
+                'file': inputs.artifacts['timing.'+component+'.log']['path'], 'line': number,
+                'raw_sha256': analysis.sha(line), 'file_sha256': file_sha256,
+                'node_uid': row['node_uid'], 'boot_id': row['boot_id'],
+                'source_sha256': row['source_sha256']})
+    require(len(events) <= 10000, 'R04 typed event bound')
+    return events
+
+
+def _r04_native(inputs, worker, expected_paths):
+    """Recover existing native CRI batches and exact application log observations."""
+    bindings, logs = {}, {}
+    commands = inputs.read('commands.jsonl').splitlines()
+    require(len(commands) <= 2048, 'R04 command count bound')
+    for line in commands:
+        command = analysis.decode(line)
+        prefix = command['receipt']
+        if prefix+'.stdin' not in inputs.artifacts:
+            continue
+        request_raw = inputs.read(prefix+'.stdin')
+        try:
+            request = analysis.decode(request_raw)
+        except ValueError:
+            continue  # Non-JSON workload manifests are not native observation requests.
+        if not isinstance(request, dict):
+            continue
+        batch = set(request) == {'cids'}
+        log = request.get('action') == 'log' and request.get('path') in expected_paths
+        if not batch and not log:
+            continue
+        program = BINDINGS if batch else raw_trace.NATIVE
+        require(command['vm_id'] == worker and command['returncode'] == 0
+                and command['argv'] == ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program]
+                and not inputs.read(prefix+'.stderr'), 'R04 native command differs')
+        document = inputs.document(prefix+'.stdout')
+        source = {'file': inputs.artifacts[prefix+'.stdout']['path'],
+                  'file_sha256': inputs.artifacts[prefix+'.stdout']['sha256'][7:]}
+        if log:
+            require(request['path'] not in logs, 'Duplicate R04 application log observation')
+            logs[request['path']] = {'capture': document, 'source': source}
+            continue
+        require('error_type' not in document and 1 <= len(request['cids']) <= 16
+                and [row['cid'] for row in document['containers']] == request['cids'],
+                'R04 native CRI batch differs')
+        for row in document['containers']:
+            cid, sid = row['cid'], row['sid']
+            require(CID.fullmatch(cid) and CID.fullmatch(sid) and cid not in bindings
+                    and len(row['commands']) == 6, 'R04 native CRI identity reused')
+            inspected = []
+            for record, args in zip(row['commands'][:2], (
+                    ['crictl', 'inspect', '-o', 'json', cid],
+                    ['crictl', 'inspectp', '-o', 'json', sid])):
+                require(record['argv'] == args and isinstance(record['returncode'], int)
+                        and not isinstance(record['returncode'], bool)
+                        and record['returncode'] == 0 and not record.get('cleanup_errors')
+                        and not base64.b64decode(record['stderr'], validate=True),
+                        'R04 native CRI readback differs')
+                native = base64.b64decode(record['stdout'], validate=True)
+                require(len(native) <= 1024*1024, 'R04 CRI object bound')
+                inspected.append((analysis.decode(native), analysis.sha(native)))
+            bindings[cid] = (document['boot_id'], *inspected, source)
+    require(len(bindings) == 100 and set(logs) == expected_paths,
+            'R04 native identity/log coverage incomplete')
+    return bindings, logs
+
+
+def r04_coverage(directory):
+    """Read a moved hundred-Pod bundle: five typed joins, no timing/CSV qualification."""
+    # The explicit source/identity operands remain local to this single offline replay.
+    # pylint: disable=too-many-locals
+    # Import lazily: runtime consumes the live trace helpers defined below.
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata.runtime import cri_identity
+    inputs = _R04Inputs(directory)
+    inputs.lock()
+    receipt = inputs.receipt
+    require(receipt['procedure_id'] == 'empty_kata'
+            and receipt['resolved_inputs']['applications_per_worker'] == 100
+            and receipt['counts']['applications.requested'] == 100
+            and receipt['counts']['applications.completed'] == 100,
+            'Not an R04 hundred-Pod result')
+    timing = inputs.document('timing-inputs.json')
+    require(timing['kind'] == 'KataR04RawTimingInputs' and timing['raw_complete'] is True
+            and timing['errors'] == []
+            and timing['source']['patch_sha256'] == raw_trace.PATCH_SHA256,
+            'R04 raw timing/source incomplete')
+    completed = inputs.document('measured.completed.json')
+    runtime = inputs.document('runtime-proof.json')
+    job = completed['job']['metadata']
+    require(job['namespace'] == 'default' and completed['applications_completed'] == 100
+            and job['name'] == 'kata-'+receipt['run_id'].replace('-', '')+'-measured'
+            and len(completed['pods']) == len(runtime['pods']) == 100,
+            'R04 completion count/run identity differs')
+    proofs = {row['current']['pod_uid']: row for row in runtime['pods']}
+    pods = {row['pod']['metadata']['uid']: row for row in completed['pods']}
+    require(len(proofs) == len(pods) == 100 and set(proofs) == set(pods),
+            'R04 measured Pod identities differ')
+    image, = [row for row in receipt['observed_images'] if row['role'] == 'worker']
+    worker = image['vm_id']
+    node = runtime['nodes'][str(worker)]
+    paths = {uid: '/var/log/pods/default_'+row['pod']['metadata']['name']+'_'+uid+'/empty/0.log'
+             for uid, row in pods.items()}
+    bindings, logs = _r04_native(inputs, worker, set(paths.values()))
+    events = _r04_streams(inputs, timing, runtime['nodes'], worker)
+    output, cids, sids, names = [], set(), set(), set()
+    for uid, row in sorted(pods.items()):
+        pod, proof = row['pod'], proofs[uid]
+        name = pod['metadata']['name']
+        owners = [r for r in pod['metadata']['ownerReferences'] if r.get('controller')]
+        require(pod['metadata']['namespace'] == 'default' and len(owners) == 1
+                and owners[0]['kind'] == 'Job' and owners[0]['uid'] == job['uid']
+                and owners[0]['name'] == job['name'] and proof['job_uid'] == job['uid']
+                and proof['nodes'] == runtime['nodes'] and row['seen_running'] is True,
+                'R04 measured Job/Pod ownership differs')
+        container, = pod['status']['containerStatuses']
+        require(container['restartCount'] == 0
+                and container['state']['terminated']['exitCode'] == 0,
+                'R04 measured application did not complete at attempt zero')
+        current = row['cri']
+        cid, sid = current['container_id'], current['sandbox_id']
+        require(current == proof['current'] and cid not in cids and sid not in sids
+                and name not in names
+                and current['container_attempt'] == current['sandbox_attempt'] == 0
+                and container['containerID'] == 'containerd://'+cid,
+                'R04 current native identity differs/reused')
+        cids.add(cid)
+        sids.add(sid)
+        names.add(name)
+        boot, (record, record_sha), (sandbox, sandbox_sha), binding_source = bindings[cid]
+        require(boot == node['boot_id'] == proof['processes']['boot_id']
+                and analysis.integer(record['status']['metadata']['attempt']) == 0
+                and analysis.integer(sandbox['status']['metadata']['attempt']) == 0
+                and cri_identity(record, sandbox, pod, cid, image['staged_ref'],
+                                 image['config_digest']) == current,
+                'R04 native CRI association differs')
+        terminal_identity = {'namespace': 'default', 'job': job['name'], 'job_uid': job['uid'],
+            'owner_job_uid': job['uid'], 'pod': name, 'pod_uid': uid,
+            'container_id': 'containerd://'+cid}
+        creates = [e for e in events if e['event'] == 'pod_create_result'
+                   and e['structured'].get('pod_uid') == uid
+                   and e['structured'].get('job_uid') == job['uid']
+                   and e['structured'].get('success') is True]
+        require(len(creates) == 1, 'R04 missing/ambiguous measured create result')
+        terminal_identity['attempt_id'] = str(creates[0]['structured']['create_id'])
+        cri = {**current, 'container_id': 'containerd://'+cid, 'container_name': 'empty',
+               'container_inspect_sha256': record_sha, 'sandbox_inspect_sha256': sandbox_sha}
+        selected, results = analysis.correlated_selection(events, terminal_identity, cri)
+        for event in [*selected.values(), *results.values()]:
+            body = event['structured']
+            require(body['namespace'] == 'default', 'R04 typed namespace differs')
+            if event['component'] == 'controller-manager' and event['event'] in ('0028', '0277'):
+                require(body['job_name'] == job['name'] and body.get('pod_uid') is None,
+                        'R04 typed Job identity differs')
+            else:
+                require(body['pod_uid'] == uid and body['pod_name'] == name,
+                        'R04 typed Pod identity differs')
+            if event['component'] == 'scheduler':
+                require(body['owner_job_uid'] == job['uid'], 'R04 scheduler owner differs')
+        app_role = 'measured-'+uid+'.application.cri'
+        require(timing['applications'][app_role] == inputs.artifacts[app_role]['path'],
+                'R04 application artifact association differs')
+        raw = inputs.read(app_role)
+        capture = logs[paths[uid]]['capture']
+        require(capture['boot_id'] == node['boot_id'] and capture['path'] == paths[uid]
+                and capture['bytes'] == len(raw) and capture['sha256'] == analysis.sha(raw)
+                and base64.b64decode(capture['data'], validate=True) == raw,
+                'R04 exact application native log differs')
+        raw_trace.cri_messages(raw)
+        starts = [(number, analysis.parse_event(line.decode()), line)
+                  for number, line in enumerate(raw.splitlines(), 1)
+                  if b'Start the application' in line]
+        require(len(starts) == 1 and starts[0][1]['event'] == 'application',
+                'R04 missing/ambiguous application start')
+        output.append({'pod_uid': uid, 'pod_name': name, 'container_id': cid, 'sandbox_id': sid,
+            'native_cri': {**binding_source, 'container_inspect_sha256': record_sha,
+                           'sandbox_inspect_sha256': sandbox_sha},
+            'events': {code: _r04_ref(event) for code, event in selected.items()},
+            'results': {key: _r04_ref(event) for key, event in results.items()},
+            'application': {'file': inputs.artifacts[app_role]['path'], 'line': starts[0][0],
+                            'file_sha256': analysis.sha(raw),
+                            'raw_sha256': analysis.sha(starts[0][2]),
+                            'cri_timestamp': starts[0][2].split(b' ', 1)[0].decode(),
+                            'native_source': logs[paths[uid]]['source'],
+                            'association': 'native-UID-attempt-zero-log-path'}})
+    return {'kind': 'KataR04OfflineIdentityCoverage', 'run_id': receipt['run_id'],
+        'lock_sha256': receipt['lock_sha256'],
+        'instrumentation_patch_sha256': timing['source']['patch_sha256'],
+        'pods': output, 'applications': len(output),
+        'proven_codes': ['0028', '0277', '0124', '0500', '0514'],
+        'unresolved_codes': list(R04_UNRESOLVED), 'timing_qualified': False,
+        'fourteen_stages_qualified': False, 'csv_families_qualified': False,
+        'clock_qualified': False, 'selected_read_bytes': R04_READ_CAP-inputs.remaining,
+        'scope': 'Offline native identity/coverage only; no new acceptance or calibrated timings'}
 
 # Fixed local collector reads keep a hundred identity queries inside one SSH
 # deadline. Every response remains raw evidence for controller-side validation.

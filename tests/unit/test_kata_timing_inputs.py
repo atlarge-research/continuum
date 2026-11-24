@@ -17,6 +17,311 @@ from unittest.mock import patch
 
 from modules.benchmarks.empty_kata import runtime, timing_inputs
 from modules.benchmarks.empty import runtime as r03, trace
+from modules.benchmarks.empty_kata import trace as kata_trace
+from modules.benchmarks import result_bundle
+from projects.columbo import analysis
+from tests.unit.test_columbo_analysis import correlated_fixture
+from tests.unit.test_benchmark_result_bundle import _result
+
+
+class KataOfflineCoverageTests(unittest.TestCase):
+    """Identity selection never manufactures R03 application process proofs or clocks."""
+
+    def typed_fixture(self, root):
+        manifest, proof, _ = correlated_fixture(root)
+        events = []
+        for row in manifest['files']:
+            if row['component'] == 'application':
+                continue
+            for number, line in enumerate((root/row['path']).read_text().splitlines(), 1):
+                parsed = analysis.parse_event(line)
+                if parsed is not None:
+                    events.append({'file': row['path'], 'line': number, 'raw': line,
+                                   'component': row['component'], **parsed,
+                                   'process_pid': proof['processes'][row['path']]['pid']})
+        return events, proof
+
+    def bundle_fixture(self, root):
+        """A synthetic hundred-Pod portable bundle using actual native receipt formats."""
+        # pylint: disable=too-many-locals
+        paths, commands, records, proofs, applications = {}, [], [], [], {}
+        streams, processes, raw_artifacts = {}, {}, {}
+        nodes = {'1': {'node_uid': 'controller-node', 'boot_id': 'controller-boot'},
+                 '2': {'node_uid': 'worker-node', 'boot_id': 'worker-boot'}}
+        source = 'e'*64
+        image = 'registry:5000/empty@sha256:'+'a'*64
+        job_name, job_uid = 'kata-fixture-measured', 'fixture-job'
+
+        def write(role, value):
+            name = ('benchmark/timing-inputs/'+role[7:] if role.startswith('timing.')
+                    else 'benchmark/'+role)
+            path = root/name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+            path.write_bytes(raw)
+            paths[role] = name
+            return raw
+
+        def command(request, document, program):
+            label = f'command-{len(commands)+1:04d}'
+            commands.append({'receipt': label, 'vm_id': 2, 'returncode': 0,
+                'argv': ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program]})
+            write(label+'.stdin', request)
+            write(label+'.stdout', document)
+            write(label+'.stderr', b'')
+
+        component_events = {role: [] for role in ('controller-manager', 'scheduler', 'kubelet')}
+        batches = []
+        for index in range(1, 101):
+            uid, cid, sid = f'pod-{index}', f'{index:064x}', f'{index+100:064x}'
+            name = job_name+'-'+str(index)
+            log = '/var/log/pods/default_'+name+'_'+uid+'/empty/0.log'
+            current = {'pod_uid': uid, 'container_id': cid, 'sandbox_id': sid,
+                       'container_attempt': 0, 'sandbox_attempt': 0}
+            pod = {'metadata': {'uid': uid, 'name': name, 'namespace': 'default',
+                    'ownerReferences': [{'kind': 'Job', 'name': job_name, 'uid': job_uid,
+                                         'controller': True}]},
+                   'status': {'containerStatuses': [{'containerID': 'containerd://'+cid,
+                       'restartCount': 0, 'state': {'terminated': {'exitCode': 0}}}]}}
+            records.append({'pod': pod, 'cri': current, 'seen_running': True})
+            proofs.append({'current': current, 'job_uid': job_uid, 'nodes': nodes,
+                           'processes': {'boot_id': 'worker-boot'}})
+            inspect = {'status': {'id': cid, 'metadata': {'name': 'empty', 'attempt': 0},
+                'labels': {'io.kubernetes.pod.uid': uid}, 'logPath': log, 'imageRef': image},
+                'info': {'sandboxID': sid}}
+            sandbox = {'status': {'id': sid, 'metadata': {'uid': uid, 'name': name,
+                                                        'namespace': 'default', 'attempt': 0}}}
+            native = []
+            for verb, identity, document in [('inspect', cid, inspect), ('inspectp', sid, sandbox)]:
+                native.append({'argv': ['crictl', verb, '-o', 'json', identity], 'returncode': 0,
+                    'stdout': base64.b64encode(json.dumps(document).encode()).decode(),
+                    'stderr': ''})
+            batches.append({'cid': cid, 'sid': sid, 'commands': native+[{}, {}, {}, {}]})
+            app = b'2026-11-24T00:00:01Z stdout F Start the application\n'
+            app_role = 'measured-'+uid+'.application.cri'
+            write(app_role, app)
+            applications[app_role] = paths[app_role]
+            command({'action': 'log', 'path': log}, {'path': log, 'boot_id': 'worker-boot',
+                'bytes': len(app), 'sha256': hashlib.sha256(app).hexdigest(),
+                'data': base64.b64encode(app).decode()}, trace.NATIVE)
+            common = {'schema_version': 1, 'namespace': 'default', 'pod_name': name,
+                      'pod_uid': uid, 'local_event_id': index, 'wall_ns': index*1000000000}
+            controller = {**common, 'component': 'controller-manager', 'pid': 1,
+                'job_uid': job_uid, 'job_name': job_name, 'reconcile_id': index, 'create_id': index}
+            scheduler = {**common, 'component': 'scheduler', 'pid': 1,
+                         'owner_job_uid': job_uid, 'queue_event_id': index}
+            kubelet = {**common, 'component': 'kubelet', 'pid': 4809, 'sync_id': index}
+            component_events['controller-manager'].extend([
+                {**controller, 'event': '0028', 'pod_name': None, 'pod_uid': None},
+                {**controller, 'event': '0277', 'pod_name': None, 'pod_uid': None,
+                 'phase': 'pre_create'},
+                {**controller, 'event': 'pod_create_result', 'success': True, 'stage': 'created',
+                 'owner_job_uid': job_uid, 'owner_kind': 'Job', 'owner_controller': True}])
+            component_events['scheduler'].extend([
+                {**scheduler, 'event': '0124'},
+                {**scheduler, 'event': 'queue_add_result', 'success': True}])
+            component_events['kubelet'].extend([
+                {**kubelet, 'event': '0500'},
+                {**kubelet, 'event': '0514', 'phase': 'start_containers_stage',
+                 'sandbox_id': sid, 'sandbox_attempt': 0},
+                {**kubelet, 'event': 'container_start_result', 'success': True, 'stage': 'complete',
+                 'container_id': 'containerd://'+cid, 'container_name': 'empty',
+                 'container_attempt': 0, 'sandbox_id': sid, 'sandbox_attempt': 0}])
+        for offset in range(0, 100, 16):
+            batch = batches[offset:offset+16]
+            command({'cids': [row['cid'] for row in batch]},
+                    {'boot_id': 'worker-boot', 'containers': batch}, kata_trace.BINDINGS)
+        for role, events in component_events.items():
+            boot = 'worker-boot' if role == 'kubelet' else 'controller-boot'
+            pid = 4809 if role == 'kubelet' else 1
+            native = {'boot_id': boot, 'host_pid': pid, 'namespace_pid': pid,
+                'start_ticks': 1, 'executable_sha256': source, 'cmdline_sha256': 'f'*64,
+                'executable': '/binary', 'cgroup': '/containerd-'+'c'*64}
+            container_id = None if role == 'kubelet' else 'containerd://'+'c'*64
+            processes[role] = trace.process_identity(native, boot=boot, container_id=container_id)
+            for suffix in ('before', 'after'):
+                write('timing.'+role+'.process.'+suffix, native)
+            lines = ['[CONTINUUM-R03-CORRELATED-v1] '+json.dumps(e) for e in events]
+            raw = ('\n'.join(lines)+'\n').encode()
+            write('timing.'+role+'.log', raw)
+            streams[role] = {**nodes['2' if role == 'kubelet' else '1'],
+                'path': role+'.log', 'source_sha256': source}
+            if role == 'kubelet':
+                journal = [json.dumps({'__CURSOR': 'cursor'})]
+                journal.extend(json.dumps({'_BOOT_ID': boot, '_PID': str(pid), 'MESSAGE': line})
+                               for line in lines)
+                raw_journal = ('\n'.join(journal)+'\n').encode()
+                write('timing.kubelet.journal.jsonl', raw_journal)
+                write('timing.kubelet.cursor', b'-- cursor: cursor\n')
+                streams[role]['projection'] = {
+                    'native_sha256': hashlib.sha256(raw_journal).hexdigest()}
+            else:
+                cri = b''.join(b'2026-11-24T00:00:00Z stderr F '+line.encode()+b'\n'
+                               for line in lines)
+                write('timing.'+role+'.cri', cri)
+                for suffix in ('before', 'after'):
+                    write('timing.'+role+'.1.inspect.'+suffix+'.json', {'status': {
+                        'id': 'c'*64, 'metadata': {'attempt': 0}, 'logPath': '/native/0.log',
+                        'imageRef': 'registry/component@sha256:'+source}, 'info': {'pid': pid}})
+                    write('timing.'+role+'.log.'+suffix+'.json', {'boot_id': boot,
+                        'path': '/native/0.log', 'bytes': len(cri),
+                        'sha256': hashlib.sha256(cri).hexdigest(),
+                        'data': base64.b64encode(cri).decode(), 'device': 1, 'inode': 2})
+        write('commands.jsonl', b''.join(json.dumps(c).encode()+b'\n' for c in commands))
+        write('measured.completed.json', {'job': {'metadata': {'uid': job_uid, 'name': job_name,
+            'namespace': 'default'}}, 'applications_completed': 100, 'pods': records})
+        write('runtime-proof.json', {'nodes': nodes, 'pods': proofs})
+        write('timing-inputs.json', {'kind': 'KataR04RawTimingInputs', 'raw_complete': True,
+            'errors': [], 'source': {'patch_sha256': trace.PATCH_SHA256}, 'processes': processes,
+            'streams': streams, 'streams_base': 'benchmark/timing-inputs',
+            'applications': applications,
+            'raw_artifacts': raw_artifacts})
+        result = _result()
+        result.update(run_id='fixture', procedure_id='empty_kata',
+                      resolved_inputs={'applications_per_worker': 100},
+                      counts={'applications.requested': 100, 'applications.completed': 100})
+        result['observed_images'][0].update(role='worker', vm_id=2, staged_ref=image)
+        lock = b'{"synthetic_identity_fixture":true}\n'
+        (root/'experiment_lock.json').write_bytes(lock)
+        result['lock_sha256'] = 'sha256:'+hashlib.sha256(lock).hexdigest()
+        result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
+                                         artifact_paths=paths)
+        return result, paths
+
+    def test_complete_hundred_pod_bundle_replays_after_move_without_timing_claims(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/'original'
+            root.mkdir(mode=0o700)
+            self.bundle_fixture(root)
+            before = kata_trace.r04_coverage(root)
+            moved = root.with_name('moved')
+            root.rename(moved)
+            self.assertEqual(kata_trace.r04_coverage(moved), before)
+            self.assertEqual(before['applications'], 100)
+            self.assertEqual(len(before['pods']), 100)
+            self.assertEqual(len(before['proven_codes']), 5)
+            self.assertFalse(before['timing_qualified'])
+            self.assertFalse(before['csv_families_qualified'])
+            self.assertFalse(before['fourteen_stages_qualified'])
+            self.assertEqual(before['unresolved_codes'], list(kata_trace.R04_UNRESOLVED))
+            application = before['pods'][0]['application']
+            raw_line = b'2026-11-24T00:00:01Z stdout F Start the application'
+            self.assertEqual(application['raw_sha256'], hashlib.sha256(raw_line).hexdigest())
+            self.assertEqual(application['cri_timestamp'], '2026-11-24T00:00:01Z')
+
+    def test_rehashed_identity_and_projection_substitutions_still_fail(self):
+        for fault in ('pod', 'attempt', 'projection', 'process', 'log-path', 'partial-cri',
+                      'typed-owner', 'typed-duplicate', 'typed-sync', 'stream-node', 'lock'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                result, paths = self.bundle_fixture(root)
+                if fault in ('pod', 'attempt'):
+                    path = root/paths['runtime-proof.json']
+                    value = json.loads(path.read_bytes())
+                    key = 'pod_uid' if fault == 'pod' else 'sandbox_attempt'
+                    value['pods'][0]['current'][key] = 'foreign-pod' if fault == 'pod' else 1
+                    path.write_text(json.dumps(value))
+                elif fault == 'projection':
+                    (root/paths['timing.kubelet.log']).write_bytes(b'changed\n')
+                elif fault == 'process':
+                    path = root/paths['timing.scheduler.process.after']
+                    value = json.loads(path.read_bytes())
+                    value['start_ticks'] += 1
+                    path.write_text(json.dumps(value))
+                elif fault.startswith('typed-'):
+                    component = 'scheduler' if fault == 'typed-owner' else 'kubelet'
+                    path = root/paths['timing.'+component+'.log']
+                    lines = path.read_text().splitlines()
+                    events = [json.loads(line.split('] ', 1)[1]) for line in lines]
+                    if fault == 'typed-owner':
+                        events[0]['owner_job_uid'] = 'foreign-job'
+                    elif fault == 'typed-duplicate':
+                        events.append(next(e for e in events
+                                           if e['event'] == 'container_start_result'))
+                    else:
+                        next(e for e in events if e['event'] == '0514')['sync_id'] = 999
+                    raw = ('\n'.join('[CONTINUUM-R03-CORRELATED-v1] '+json.dumps(e)
+                                     for e in events)+'\n').encode()
+                    path.write_bytes(raw)
+                    if component == 'kubelet':
+                        native = [{'__CURSOR': 'cursor'}]+[
+                            {'_BOOT_ID': 'worker-boot', '_PID': '4809', 'MESSAGE': line}
+                            for line in raw.decode().splitlines()]
+                        journal = b''.join(json.dumps(r).encode()+b'\n' for r in native)
+                        (root/paths['timing.kubelet.journal.jsonl']).write_bytes(journal)
+                        timing_path = root/paths['timing-inputs.json']
+                        value = json.loads(timing_path.read_bytes())
+                        value['streams']['kubelet']['projection']['native_sha256'] = (
+                            hashlib.sha256(journal).hexdigest())
+                        timing_path.write_text(json.dumps(value))
+                    else:
+                        cri = b''.join(b'2026-11-24T00:00:00Z stderr F '+line+b'\n'
+                                       for line in raw.splitlines())
+                        (root/paths['timing.scheduler.cri']).write_bytes(cri)
+                        for suffix in ('before', 'after'):
+                            capture_path = root/paths['timing.scheduler.log.'+suffix+'.json']
+                            value = json.loads(capture_path.read_bytes())
+                            value.update(data=base64.b64encode(cri).decode(), bytes=len(cri),
+                                         sha256=hashlib.sha256(cri).hexdigest())
+                            capture_path.write_text(json.dumps(value))
+                elif fault == 'stream-node':
+                    path = root/paths['timing-inputs.json']
+                    value = json.loads(path.read_bytes())
+                    value['streams']['kubelet'].update(node_uid='controller-node',
+                                                       boot_id='controller-boot')
+                    path.write_text(json.dumps(value))
+                elif fault == 'lock':
+                    (root/'experiment_lock.json').write_bytes(b'changed lock\n')
+                else:
+                    path = root/paths['command-0001.stdout']
+                    value = json.loads(path.read_bytes())
+                    if fault == 'log-path':
+                        value['path'] = '/var/log/pods/foreign/empty/0.log'
+                    else:
+                        raw = base64.b64decode(value['data']).replace(b' stdout F ', b' stdout P ')
+                        value.update(data=base64.b64encode(raw).decode(), bytes=len(raw),
+                                     sha256=hashlib.sha256(raw).hexdigest())
+                        (root/paths['measured-pod-1.application.cri']).write_bytes(raw)
+                    path.write_text(json.dumps(value))
+                (root/'result.json').unlink()
+                result_bundle.write_result_bundle(root, result=result,
+                    expected_artifact_roles=tuple(paths), artifact_paths=paths)
+                with self.assertRaises(ValueError):
+                    kata_trace.r04_coverage(root)
+
+    def test_shared_selector_returns_five_codes_without_application_association(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            events, proof = self.typed_fixture(Path(temporary))
+            selected, results = analysis.correlated_selection(
+                events, proof['current'], proof['current_cri'])
+            self.assertEqual(set(selected), {'0028', '0277', '0124', '0500', '0514'})
+            self.assertEqual(set(results), {'create_result', 'container_result', 'queue_result'})
+            self.assertNotIn('application', selected)
+
+    def test_shared_selector_refuses_duplicate_or_wrong_attempt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            events, proof = self.typed_fixture(Path(temporary))
+            terminal = next(e for e in events if e['event'] == 'container_start_result')
+            with self.assertRaisesRegex(ValueError, 'ambiguous|conflicting'):
+                analysis.correlated_selection(events+[terminal], proof['current'],
+                                              proof['current_cri'])
+            proof['current_cri']['sandbox_attempt'] = 1
+            with self.assertRaisesRegex(ValueError, 'sandbox_attempt'):
+                analysis.correlated_selection(events, proof['current'], proof['current_cri'])
+
+    def test_manifest_preflight_refuses_oversized_declarations_and_symlink(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root/'receipt'
+            target.write_text('{}')
+            (root/'result.json').symlink_to(target)
+            with self.assertRaises((ValueError, OSError)):
+                kata_trace.r04_coverage(root)
+            (root/'result.json').unlink()
+            (root/'result.json').write_text(json.dumps({'artifacts': {
+                'large': {'size': kata_trace.R04_BUNDLE_CAP+1}}}))
+            with self.assertRaisesRegex(ValueError, 'bound'):
+                kata_trace.r04_coverage(root)
 
 
 class KataTimingInputTests(unittest.TestCase):

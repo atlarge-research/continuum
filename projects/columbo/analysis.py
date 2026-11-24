@@ -422,13 +422,9 @@ def association(event, proof):
     return row
 
 
-def correlated_chain(events, proof, manifest):
-    """Follow actual result identifiers, retaining all other attempts as auxiliary evidence."""
-    require(digest(manifest["instrumentation_patch_sha256"]) == proof["instrumentation_patch_sha256"],
-            "instrumentation patch differs")
+def correlated_selection(events, current, cri):
+    """Select five typed events by actual results; custody/associations remain caller checks."""
     records = [e for e in events if "structured" in e]
-    current = proof["current"]
-    cri = proof["current_cri"]
     require(type(cri) is dict, "missing current CRI evidence")
     for key in ("pod_uid", "container_id", "container_name", "sandbox_id"):
         require(type(cri[key]) is str and bool(cri[key]), "missing current CRI " + key)
@@ -519,6 +515,17 @@ def correlated_chain(events, proof, manifest):
     require(not any(key in stage for key in
                     ("container_id", "container_name", "container_attempt")),
             "stage contains future container identity")
+    return selected, {"create_result": created, "container_result": terminal,
+                      "queue_result": queued}
+
+
+def correlated_chain(events, proof, manifest):
+    """Follow actual result identifiers, retaining all other attempts as auxiliary evidence."""
+    require(digest(manifest["instrumentation_patch_sha256"]) == proof["instrumentation_patch_sha256"],
+            "instrumentation patch differs")
+    selected, results = correlated_selection(events, proof["current"], proof["current_cri"])
+    created, terminal, queued = (results[key] for key in
+                                ("create_result", "container_result", "queue_result"))
     apps = [e for e in events if e.get("event") == "application"]
     require(len(apps) == 1, "missing/ambiguous current application print")
     selected["application"] = apps[0]
