@@ -6,6 +6,7 @@
 from copy import deepcopy
 from dataclasses import replace
 import json
+import io
 import hashlib
 import base64
 import os
@@ -332,6 +333,69 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 runtime.check_runtime(changed, UID, {sid}, arm='shim-wasmtime',
                                       task_pids={300, 400})
+
+    def test_shim_native_census_retains_missing_and_duplicate_operands_before_rejection(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for scenario in ('missing', 'duplicate', 'overflow'):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                proc = root/'proc'
+                (proc/'sys/kernel/random').mkdir(parents=True)
+                (proc/'sys/kernel/random/boot_id').write_text(UID)
+                (proc/'1/ns').mkdir(parents=True)
+                (proc/'1/ns/pid').symlink_to('host')
+                shim = root/'containerd-shim-wasmtime-v1'
+                shim.write_bytes(b'shim')
+                daemon = root/'containerd'
+                daemon.write_bytes(b'daemon')
+                sid = 'c'*64
+                def candidate(pid, executable, namespace, argv, comm='shim'):
+                    base = proc/str(pid)
+                    (base/'ns').mkdir(parents=True)
+                    (base/'ns/pid').symlink_to(namespace)
+                    (base/'exe').symlink_to(executable)
+                    (base/'comm').write_text(comm)
+                    (base/'stat').write_text(str(pid)+' (shim) S '+'0 '*18+'20')
+                    (base/'cmdline').write_bytes(b'\0'.join(x.encode() for x in argv)+b'\0')
+                argv = ['shim', '-namespace', 'k8s.io', '-id', sid]
+                candidate(100, daemon, 'host', ['containerd'], comm='containerd')
+                candidate(200, shim, 'task', argv)
+                candidate(201, shim, 'host', argv)
+                foreign = root/'foreign'/shim.name
+                foreign.parent.mkdir()
+                foreign.write_bytes(b'foreign')
+                candidate(202, foreign, 'host', argv)
+                candidate(203, shim, 'host', ['shim', '-id', 'd'*64])
+                if scenario == 'duplicate':
+                    candidate(204, shim, 'host', argv)
+                    candidate(205, shim, 'host', argv)
+                if scenario == 'overflow':
+                    for pid in range(204, 240):
+                        candidate(pid, shim, 'task', argv)
+                output = io.StringIO()
+                request = {'action': 'runtime', 'arm': 'shim-wasmtime', 'sandboxes': [sid],
+                           'task_pids': [201], 'shim_path': str(shim)}
+                source = runtime.NATIVE.replace("'/proc", repr(str(proc))[:-1])
+                with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
+                        patch.object(sys, 'stdout', output), self.assertRaises(SystemExit) as exited:
+                    exec(compile(source, '<shim census>', 'exec'), {})
+                self.assertEqual(exited.exception.code, 0)
+                proof = json.loads(output.getvalue())
+                census = proof['shim_census']
+                self.assertLessEqual(len(census['candidates']), 32)
+                reasons = {row['pid']: row['reason'] for row in census['candidates']}
+                if scenario != 'overflow':
+                    self.assertEqual(reasons[200], 'task-pid-namespace')
+                    self.assertEqual(reasons[201], 'bound-task-pid')
+                    self.assertEqual(reasons[202], 'executable-path')
+                    self.assertEqual(reasons[203], 'foreign-or-missing-sid')
+                self.assertEqual(census['missing_sandboxes'], [] if scenario == 'duplicate'
+                                 else [sid])
+                if scenario == 'duplicate':
+                    self.assertEqual(census['duplicate_sandboxes'], [sid])
+                self.assertEqual(census['truncated'], scenario == 'overflow')
+                with self.assertRaisesRegex(ValueError, 'Wasmtime shim census'):
+                    runtime.check_runtime(proof, UID, {sid}, arm='shim-wasmtime', task_pids={201})
 
     def test_wamr_arm_uses_existing_benchmark_and_explicit_smart_pod_annotation(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime

@@ -77,17 +77,46 @@ else:
     assert len(set(q['sandboxes']))==len(q['sandboxes'])
     assert all(re.fullmatch('[0-9a-f]{64}',x) for x in q['sandboxes'])
     paths=list(pathlib.Path('/proc').iterdir());assert len(paths)<=16384
-    daemons=[];shims={}
+    daemons=[];shims={};candidates=[];duplicates=set();truncated=False
     for base in paths:
         if not base.name.isdecimal(): continue
         try:
             comm=(base/'comm').read_text().strip()
             if comm=='containerd': daemons.append(process(int(base.name)))
-            elif (comm.startswith('containerd-shim') or q.get('arm')=='shim-wasmtime'):
+            elif q.get('arm')=='shim-wasmtime':
+                pid=int(base.name);executable=os.readlink(base/'exe')
+                bound=pid in q['task_pids']
+                if (not bound and executable!=q['shim_path'] and
+                    pathlib.Path(executable).name!=pathlib.Path(q['shim_path']).name): continue
+                if len(candidates)>=32:
+                    truncated=True
+                    continue
+                namespace=os.readlink(base/'ns/pid')
+                host=namespace==os.readlink('/proc/1/ns/pid')
+                row=dict(pid=pid,start_ticks=ticks(pid),executable=executable,
+                         pid_namespace=namespace,host_pid_namespace=host,bound_task_pid=bound)
+                candidates.append(row)
+                with (base/'cmdline').open('rb') as stream: raw=stream.read(16385)
+                row['argv']=[x.decode(errors='backslashreplace') for x in raw[:16384].split(b'\0')
+                             if x]
+                row['argv_truncated']=len(raw)>16384
+                args=row['argv']
+                sid=(args[args.index('-id')+1] if args.count('-id')==1 and
+                     args.index('-id')+1<len(args) else None)
+                row['sandbox_id']=sid
+                if bound: row['reason']='bound-task-pid'
+                elif not host: row['reason']='task-pid-namespace'
+                elif executable!=q['shim_path']: row['reason']='executable-path'
+                elif row['argv_truncated']: row['reason']='argv-cap'
+                elif sid not in q['sandboxes']: row['reason']='foreign-or-missing-sid'
+                elif sid in shims:
+                    row['reason']='duplicate-sandbox'
+                    duplicates.add(sid)
+                else:
+                    row['reason']='selected'
+                    shims[sid]=process(pid)
+            elif comm.startswith('containerd-shim'):
                 if int(base.name) in q.get('task_pids',[]): continue
-                if q.get('arm')=='shim-wasmtime':
-                    if os.readlink(base/'ns/pid')!=os.readlink('/proc/1/ns/pid'): continue
-                    if os.readlink(base/'exe')!=q['shim_path']: continue
                 with (base/'cmdline').open('rb') as stream: argv=stream.read(16385)
                 assert len(argv)<=16384
                 argv=argv.split(b'\0')
@@ -98,11 +127,15 @@ else:
                 shims[sid]=process(int(base.name))
         except FileNotFoundError: continue
     assert len(daemons)==1
-    assert (q['action']=='stress-runtime-terminal' or set(shims)==set(q['sandboxes']))
     daemon=daemons[0]
     if q.get('arm')=='shim-wasmtime':
-        json.dump(dict(boot_id=boot,containerd=daemon,shims=shims),sys.stdout,sort_keys=True)
+        census=dict(candidates=candidates,accepted_sandboxes=sorted(shims),
+                    missing_sandboxes=sorted(set(q['sandboxes'])-set(shims)),
+                    duplicate_sandboxes=sorted(duplicates),truncated=truncated)
+        json.dump(dict(boot_id=boot,containerd=daemon,shims=shims,shim_census=census),
+                  sys.stdout,sort_keys=True)
         sys.exit(0)
+    assert (q['action']=='stress-runtime-terminal' or set(shims)==set(q['sandboxes']))
     environment=(pathlib.Path('/proc')/str(daemon['pid'])/'environ').read_bytes()
     assert len(environment)<=65536
     path=next(x[5:].decode() for x in environment.split(b'\0') if x.startswith(b'PATH='))
@@ -320,6 +353,13 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
 
 def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset()):
     """Bind the current shim group and configured runc route without inventing exec history."""
+    if arm == 'shim-wasmtime':
+        census = record.get('shim_census', {})
+        require(set(record['shims']) == sandboxes
+                and not census.get('missing_sandboxes')
+                and not census.get('duplicate_sandboxes') and not census.get('truncated'),
+                'Wasmtime shim census incomplete, duplicate or truncated; '
+                'see retained native stdout candidates')
     require(record['boot_id'] == boot and set(record['shims']) == sandboxes,
             'runtime boot/sandbox set differs')
     require(arm == 'shim-wasmtime' or (Path(record['runc']['path']).is_absolute()
