@@ -35,7 +35,7 @@ def verify_artifacts(options):
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
     inputs = ((('shim_wasmtime', descriptor.SHIM_BYTES),) if 'shim_wasmtime' in options else
-              (('crun', 3499664), ('libiwasm', 599896), ('libyajl', 51528)))
+              (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528)))
     for name, expected_size in inputs:
         path = Path(options[name]['path'])
         with path.open('rb') as stream:

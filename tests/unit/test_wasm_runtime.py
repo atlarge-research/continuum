@@ -26,6 +26,65 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_final_wamr_pin_has_one_versioned_scope_and_rejects_prior_derivative(self):
+        from modules.software.wasm_runtime import descriptor, runtime, check_runtime
+        self.assertEqual(descriptor.CRUN_SHA256,
+                         'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb')
+        self.assertEqual(descriptor.CRUN_BYTES, 3503016)
+        self.assertEqual(descriptor.PATCH,
+                         '0375d5e169e7f15cd686300a3a3068f9e52044d189eb0c16060075b2cdae5830')
+        self.assertEqual(runtime.PREFIX, '/opt/continuum/wamr-0375d5e169e7')
+        self.assertEqual(check_runtime.CRUN_SHA256, descriptor.CRUN_SHA256)
+        options = {'crun': {'path': '/private/crun', 'sha256':
+                           '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'},
+                   'libiwasm': {'path': '/private/lib', 'sha256': descriptor.LIBRARY_SHA256},
+                   'libyajl': {'path': '/private/yajl', 'sha256': descriptor.YAJL_SHA256}}
+        with self.assertRaises(ValueError):
+            descriptor.resolve_options(options, 'fixture', 'config')
+
+    def test_guest_requires_final_package_and_full_source_patch_identity_before_activation(self):
+        from modules.software.wasm_runtime import check_runtime as checker
+        expected = ('crun version 0+candidate.wamr2.1.0.bd480d8e2415.p0375d5e169e7\n'
+                    'commit: bd480d8e2415102292a6484f76b6ed17e744d683+patch.0375d5e169e7\n'
+                    'rundir: /run/crun\nspec: 1.0.0\n+WASM:wamr\n')
+        for fault in (None, 'old-patch', 'package', 'commit', 'feature'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                config = root/'config.toml'
+                before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+                config.write_bytes(before)
+                (root/'yajl.LICENSE').write_bytes((ROOT/
+                    'modules/software/wasm_runtime/yajl.LICENSE').read_bytes())
+                prefix = root/'installed'
+                version = expected
+                if fault == 'old-patch':
+                    version = version.replace('0375d5e169e7', '863055080839')
+                elif fault == 'package':
+                    version = version.replace('crun version 0+', 'crun version 1+')
+                elif fault == 'commit':
+                    version = version.replace('commit: bd480d8e241510', 'commit: bd480d8e241511')
+                elif fault == 'feature':
+                    version = version.replace('+WASM:wamr', '+WASM:other')
+                original_stat = Path.lstat
+                def metadata(path, config=config, original_stat=original_stat):
+                    if path == config:
+                        return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_uid=0)
+                    return original_stat(path)
+                def probe(argv, _environment, version=version, root=root):
+                    return {'stdout': version if argv[-1] == '--version' else
+                            f'libyajl.so.2 => {root}/libyajl.so.2 (0x00007fff)\n'}
+                reached = RuntimeError('valid version reached engine closure')
+                with patch.object(checker, 'PREFIX', str(prefix)), \
+                        patch.object(checker.Path, 'lstat', metadata), \
+                        patch.object(checker, 'binary', return_value={'sha256': 'a'*64}), \
+                        patch.object(checker, 'checked', side_effect=probe), \
+                        patch.object(checker.ctypes, 'CDLL', side_effect=reached) as load:
+                    with self.assertRaises(RuntimeError if fault is None else ValueError):
+                        checker.install(root, config)
+                    self.assertEqual(load.call_count, int(fault is None))
+                self.assertFalse(prefix.exists())
+                self.assertEqual(config.read_bytes(), before)
+
     def test_software_only_shim_resolves_two_owned_actions_and_exact_artifact_size(self):
         from modules.software.wasm_runtime import descriptor, runtime
         from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
@@ -280,7 +339,8 @@ class WasmRuntimeTests(unittest.TestCase):
             root = Path(temporary)
             prepared(root)
             pins = {}
-            for name, size in (('crun', 3499664), ('libiwasm', 599896), ('libyajl', 51528)):
+            for name, size in (('crun', descriptor.CRUN_BYTES),
+                               ('libiwasm', 599896), ('libyajl', 51528)):
                 path = root/name
                 raw = b'x'*size
                 path.write_bytes(raw)
@@ -315,11 +375,15 @@ class WasmRuntimeTests(unittest.TestCase):
             self.assertEqual((len(phase.images), len(phase.actions)), (10, 5))
             self.assertEqual([entry.action.vm_ids for entry in phase.actions[-2:]], [(2,), (1,)])
             addon = locked.experiment.software[-1]
-            (root/'crun').write_bytes(b'y'*3499664)
+            (root/'crun').write_bytes(b'y'*descriptor.CRUN_BYTES)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
                 load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
             with self.assertRaisesRegex(ValueError, 'bytes differ'):
                 runtime.base_recipe(addon, '127.0.0.1:5000')
+            for size in (descriptor.CRUN_BYTES-1, descriptor.CRUN_BYTES+1, 3499664):
+                (root/'crun').write_bytes(b'x'*size)
+                with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'bounded'):
+                    runtime.verify_artifacts(pins)
 
     def test_additive_toml_preserves_all_existing_settings_and_refuses_other_routes(self):
         from modules.software.wasm_runtime import check_runtime as checker

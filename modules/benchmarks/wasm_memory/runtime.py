@@ -129,7 +129,7 @@ for cid,row in q['processes'].items():
     maps=(base/'maps').read_text();assert len(maps)<=1024*1024
     selected=[line.split(maxsplit=5) for line in maps.splitlines()
               if len(line.split(maxsplit=5))==6 and 'libiwasm.so' in line]
-    assert selected and all(line[5]=='/opt/continuum/wamr-863055080839/lib/libiwasm.so'
+    assert selected and all(line[5]=='/opt/continuum/wamr-0375d5e169e7/lib/libiwasm.so'
                             for line in selected)
     assert len({(line[3],line[4]) for line in selected})==1
     line=selected[0]

@@ -8,11 +8,12 @@ from input.configuration.descriptor_discovery import (
 )
 from resource_manager.owned_plan import PlaybookAction
 
-CRUN_SHA256 = '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'
+CRUN_SHA256 = 'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb'
+CRUN_BYTES = 3503016
 LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
 YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 SOURCE = 'bd480d8e2415102292a6484f76b6ed17e744d683'
-PATCH = '86305508083912fd7434900e5385a49d5c050ab3008ebcef2b5ef3fc4e3e47dd'
+PATCH = '0375d5e169e7f15cd686300a3a3068f9e52044d189eb0c16060075b2cdae5830'
 SHIM_SHA256 = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
 SHIM_BYTES = 22964168
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',

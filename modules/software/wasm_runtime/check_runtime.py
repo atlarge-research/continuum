@@ -13,16 +13,16 @@ import subprocess
 import sys
 import tomllib
 
-CRUN_SHA256 = '7ba407dd3bb64ff67eaee7c4ed39dba62cca367897b0df0bd5102751a3848e8f'
+CRUN_SHA256 = 'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb'
 LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
 YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 YAJL_NOTICE_SHA256 = 'b0a3a849e4055062939df1de9d957c639a6171188b70b511a76b661771c76775'
-PREFIX = '/opt/continuum/wamr-863055080839'
+PREFIX = '/opt/continuum/wamr-0375d5e169e7'
 WRAPPER = PREFIX+'/bin/crun-wamr'
 HANDLER = {'runtime_type': 'io.containerd.runc.v2',
            'pod_annotations': ['module.wasm.image/variant'], 'container_annotations': [],
            'options': {'BinaryName': WRAPPER, 'SystemdCgroup': True}}
-BLOCK = ('\n# Continuum reviewed WAMR derivative 863055080839\n'
+BLOCK = ('\n# Continuum reviewed WAMR derivative 0375d5e169e7\n'
          '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun-wamr]\n'
          '  runtime_type = "io.containerd.runc.v2"\n'
          '  pod_annotations = ["module.wasm.image/variant"]\n'
@@ -150,8 +150,10 @@ def install(stage, config=Path('/etc/containerd/config.toml')):
               for name in ('crun', 'libiwasm.so', 'libyajl.so.2')]
     private_yajl(probes[0]['stdout'], stage/'libyajl.so.2')
     version = checked([str(stage/'crun'), '--version'], environment)
-    require('+WASM:wamr' in version['stdout'] and 'bd480d8e2415' in version['stdout']
-            and '863055080839' in version['stdout'], 'WAMR version/features differ')
+    require(version['stdout'].startswith(
+        'crun version 0+candidate.wamr2.1.0.bd480d8e2415.p0375d5e169e7\n'
+        'commit: bd480d8e2415102292a6484f76b6ed17e744d683+patch.0375d5e169e7\n')
+        and '+WASM:wamr' in version['stdout'], 'WAMR version/features differ')
     library = ctypes.CDLL(str(stage/'libiwasm.so'), mode=os.RTLD_NOW)
     for symbol in ('wasm_runtime_init', 'wasm_runtime_destroy', 'wasm_runtime_load',
                    'wasm_runtime_unload', 'wasm_runtime_instantiate',
