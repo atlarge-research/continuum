@@ -46,26 +46,19 @@ def _reject_unsupported_multi_stage_pipeline(parser, config):
 def dynamic_import(parser, config):
     """Find implementation modules for provider, orchestrator, and application."""
     _reject_unsupported_multi_stage_pipeline(parser, config)
+    provider = config["infrastructure"]["provider"]
+    if provider in ("aws", "gcp", "baremetal"):
+        parser.error(f"Provider {provider} is deferred; use qemu for this release")
+    if provider != "qemu":
+        parser.error("ERROR: Given provider %s does not have an implementation" % (provider,))
 
     sys.path.append(os.path.abspath(".."))
 
     config["module"] = {
-        "provider": False,
+        "provider": importlib.import_module("infrastructure.qemu.qemu"),
         "resource_manager": False,
         "application": False,
     }
-
-    dirs = list(os.walk("./infrastructure"))[0][1]
-    dirs = [d for d in dirs if d[0] != "_"]
-    if config["infrastructure"]["provider"] in dirs:
-        config["module"]["provider"] = importlib.import_module(
-            "infrastructure.%s.%s" % ((config["infrastructure"]["provider"],) * 2)
-        )
-    else:
-        parser.error(
-            "ERROR: Given provider %s does not have an implementation"
-            % (config["infrastructure"]["provider"],)
-        )
 
     try:
         load_resource_manager = _should_load_resource_manager(config)

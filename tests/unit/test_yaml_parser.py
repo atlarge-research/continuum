@@ -312,99 +312,36 @@ class YamlParserTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertFalse(validation_utils.is_float_representable_number(value))
 
-    def test_full_parser_projects_validated_aws_provider_options(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            provider_options = {
-                "aws_cloud": "m6i.large",
-                "aws_edge": "m6i.medium",
-                "aws_endpoint": "t3.small",
-                "aws_region": "eu-west-1",
-                "aws_zone": "eu-west-1a",
-                "aws_access_keys": "dummy-access-key",
-                "aws_secret_access_keys": "dummy-secret-key",
-                "aws_ami": "ami-dummy",
-            }
-            exp_path, _ = self._build_triplet(
-                root,
-                str(root),
-                clusters=self._provider_clusters(),
-                modules=self._image_classification_modules(),
-                provider=self._provider("aws", root, provider_options),
-            )
-            from infrastructure.aws import aws
+    def test_full_parser_rejects_deferred_providers_before_runtime_import(self):
+        from input.configuration import runtime_module_loader
 
-            parser = argparse.ArgumentParser()
-            with mock.patch.object(aws, "verify_options", wraps=aws.verify_options) as verify:
-                config = input_module.start(parser, str(exp_path))
+        for provider in ("aws", "gcp", "baremetal"):
+            with self.subTest(provider=provider), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir)
+                exp_path, _ = self._build_triplet(
+                    root,
+                    tempdir,
+                    clusters=self._provider_clusters(),
+                    modules=self._image_classification_modules(),
+                    provider=self._provider(provider, root, {}),
+                )
+                with mock.patch.object(runtime_module_loader.importlib, "import_module") as load:
+                    with mock.patch.object(runtime_module_loader, "add_constants") as constants:
+                        error = self._parse_error(exp_path)
 
-            verify.assert_called_once()
-            for key, value in provider_options.items():
-                self.assertEqual(config["infrastructure"][key], value)
-                self.assertEqual(config["normalized"]["provider"]["config"][key], value)
-            self.assertEqual(config["infrastructure"]["cloud_memory"], 0.5)
-            self.assertEqual(config["infrastructure"]["edge_memory"], 1.5)
-            self.assertEqual(config["infrastructure"]["endpoint_memory"], 2.0)
+                self.assertIn(f"Provider {provider} is deferred; use qemu", error)
+                load.assert_not_called()
+                constants.assert_not_called()
 
-    def test_full_parser_projects_validated_gcp_provider_options(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            provider_options = {
-                "gcp_cloud": "e2-standard-4",
-                "gcp_edge": "e2-standard-2",
-                "gcp_endpoint": "e2-small",
-                "gcp_region": "europe-west4",
-                "gcp_zone": "europe-west4-a",
-                "gcp_project": "dummy-project",
-                "gcp_credentials": "/tmp/dummy-credentials.json",
-            }
-            exp_path, _ = self._build_triplet(
-                root,
-                str(root),
-                clusters=self._provider_clusters(),
-                modules=self._image_classification_modules(),
-                provider=self._provider("gcp", root, provider_options),
-            )
-            from infrastructure.gcp import gcp
+    def test_gcp_option_validation_rejects_trailing_slash_credentials(self):
+        from infrastructure.gcp import gcp
 
-            parser = argparse.ArgumentParser()
-            with mock.patch.object(gcp, "verify_options", wraps=gcp.verify_options) as verify:
-                config = input_module.start(parser, str(exp_path))
-
-            verify.assert_called_once()
-            for key, value in provider_options.items():
-                self.assertEqual(config["infrastructure"][key], value)
-                self.assertEqual(config["normalized"]["provider"]["config"][key], value)
-            self.assertEqual(config["infrastructure"]["cloud_memory"], 0.5)
-            self.assertEqual(config["infrastructure"]["edge_memory"], 1.5)
-            self.assertEqual(config["infrastructure"]["endpoint_memory"], 2.0)
-
-    def test_full_parser_rejects_trailing_slash_gcp_credentials(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            root = Path(tempdir)
-            provider_options = {
-                "gcp_cloud": "e2-standard-4",
-                "gcp_edge": "e2-standard-2",
-                "gcp_endpoint": "e2-small",
-                "gcp_region": "europe-west4",
-                "gcp_zone": "europe-west4-a",
-                "gcp_project": "dummy-project",
-                "gcp_credentials": "/tmp/dummy-credentials/",
-            }
-            exp_path, _ = self._build_triplet(
-                root,
-                str(root),
-                clusters=self._provider_clusters(),
-                modules=self._image_classification_modules(),
-                provider=self._provider("gcp", root, provider_options),
-            )
-
-            error = self._parse_error(exp_path)
-
-            self.assertIn(
-                "Invalid gcp_credentials: must point to a file and must not end with '/'",
-                error,
-            )
+        parser = argparse.ArgumentParser()
+        config = {"infrastructure": {"provider": "gcp", "gcp_credentials": "/tmp/dummy/"}}
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
+            gcp.verify_options(parser, config)
+        self.assertIn("Invalid gcp_credentials: must point to a file", stderr.getvalue())
 
     def test_full_parser_expands_runtime_base_path_only(self):
         with tempfile.TemporaryDirectory() as tempdir:
