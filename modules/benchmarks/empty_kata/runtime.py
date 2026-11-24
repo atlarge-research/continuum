@@ -39,6 +39,7 @@ from modules.software.kube_kata.runtime import FIRECRACKER_SHA256, POOL_HELPER
 from modules.software.kubecontrol.runtime import (
     accept_kubectl_apply_stderr, accept_kubectl_trace_stderr,
 )
+from modules.software.kubecontrol.node_artifact import NodeArtifact
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from resource_manager.owned_plan import ModuleInvocation
 
@@ -289,6 +290,7 @@ class _Run:
     phase_deadline: float | None = None
     runtime: str = 'kata-qemu'
     snapshotter: str = 'overlayfs'
+    node_artifact: NodeArtifact | None = None
 
     def save(self, name, raw, *, artifact_role=None):
         """Retain every receipt before interpreting it."""
@@ -325,7 +327,13 @@ class _Run:
                                          'argv': list(arguments), 'returncode': status})+b'\n')
         self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         trace.require(status == 0, 'One-pod native command failed')
-        if error:
+        successor_create = (timing_inputs.successor_source(self.node_artifact)
+                            and arguments == ('/usr/bin/kubectl', '--namespace=default',
+                                '--request-timeout=10s', 'create', '-f', '-', '-o', 'json'))
+        if successor_create:
+            trace.require(self._accept_measured_create(guest, payload, output, error),
+                          'Unexpected successor measured-create stderr or identity')
+        elif error:
             if guest.vm_id == self.worker.vm_id and _ctr_registry_warnings(
                     arguments, error, snapshotter=self.snapshotter):
                 accepted = True
@@ -337,6 +345,24 @@ class _Run:
                             and accept_kubectl_trace_stderr(error))
             trace.require(accepted, 'Unexpected one-pod stderr')
         return output
+
+    def _accept_measured_create(self, guest, payload, output, error):
+        """Keep successor stderr admission on this exact current hundred-Pod request."""
+        current = self.current
+        if guest.vm_id != self.controller.vm_id or self.applications != 100 or current is None:
+            return False
+        # pylint: disable-next=unidiomatic-typecheck
+        if (type(current.get('count')) is not int or current['count'] != 100
+                or current.get('attempted') is not True
+                or re.fullmatch('[0-9a-f]{32}', self.directory.name) is None):
+            return False
+        name = 'kata-'+self.directory.name+'-measured'
+        labels = {'continuum.io/run': self.directory.name, 'continuum.io/phase': 'measured'}
+        expected = job(name, labels, shared._hostname(self.worker), self.reference,
+                       applications=100)
+        return (current.get('name') == name and current.get('labels') == labels
+                and current.get('request') == expected and payload == canonical_json(expected)
+                and timing_inputs.accept_create_stderr(error, output, expected))
 
     def kube(self, *arguments, payload=None):
         """Controller-only bounded API access."""

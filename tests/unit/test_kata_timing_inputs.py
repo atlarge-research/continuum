@@ -459,6 +459,173 @@ class KataTimingInputTests(unittest.TestCase):
                                              None, (), None)
         self.capture.root.mkdir()
 
+    def _successor_create(self, label='successor'):
+        directory = self.root/label/('a'*32)
+        (directory/'benchmark').mkdir(parents=True)
+        run = runtime._Run(directory, self.run.deployment, self.run.controller, self.run.worker,
+                           'image', 'config', {}, 'jaeger', 'owner', applications=100)
+        artifact = SimpleNamespace(source={
+            'commit': '1b4ffff113e941f5197a7161b86e04f85ce40795',
+            'patch_sha256': 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'})
+        capture = timing_inputs.Capture(run, SimpleNamespace(config={'node_artifact': {}}),
+                                        None, (), None)
+        with (patch.object(timing_inputs, 'verify_node_artifact', return_value=artifact) as verify,
+              patch.object(r03, 'software_images', return_value={})):
+            capture.inputs()
+        verify.assert_called_once_with({})
+        name = 'kata-'+directory.name+'-measured'
+        labels = {'continuum.io/run': directory.name, 'continuum.io/phase': 'measured'}
+        request = runtime.job(name, labels, runtime.shared._hostname(run.worker), 'image',
+                              applications=100)
+        run.current = {'name': name, 'labels': labels, 'request': request, 'attempted': True,
+                       'count': 100}
+        response = {**request, 'metadata': {**request['metadata'],
+            'uid': 'a0000000-0000-4000-8000-000000000001', 'resourceVersion': '42'}}
+        record = {'schema_version': 1, 'event': '0401', 'phase': 'pre_create',
+            'wall_ns': 1794826800123456790, 'component': 'kubectl', 'pid': 123,
+            'local_event_id': 1, 'namespace': 'default', 'job_name': name,
+            'job_uid': response['metadata']['uid'], 'resource_version': '42'}
+        return run, artifact, request, response, record
+
+    @staticmethod
+    def _successor_stderr(record):
+        return (b'I1116 12:00:00.123456       123 kubectl.go:32] '
+                b'%!s(int64=1794826800123456789) [CONTINUUM] 0400\n'
+                b'I1116 12:00:00.123457       123 continuum_r04.go:46] '
+                b'[CONTINUUM-R04-CORRELATED-v1] '+json.dumps(record).encode()+b'\n'
+                b'I1116 12:00:00.123458       123 kubectl.go:38] '
+                b'%!s(int64=1794826800123456791) [CONTINUUM] 0402\n')
+
+    def test_successor_exact_create_uses_once_verified_input_and_preserves_native_bytes(self):
+        run, artifact, request, response, record = self._successor_create()
+        stdout, stderr = json.dumps(response).encode(), self._successor_stderr(record)
+        args = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                'create', '-f', '-', '-o', 'json')
+        with (patch.object(timing_inputs, 'verify_node_artifact') as verify,
+              patch.object(runtime.execution, 'capture', return_value=(0, stdout, stderr))):
+            self.assertEqual(run.command(run.controller, args,
+                payload=runtime.canonical_json(request)), stdout)
+        verify.assert_not_called()
+        self.assertIs(run.node_artifact, artifact)
+        self.assertEqual((run.directory/'benchmark/command-0001.stderr').read_bytes(), stderr)
+        self.assertEqual((run.directory/'benchmark/command-0001.stdout').read_bytes(), stdout)
+
+    def test_successor_create_rejects_wrong_scope_identity_framing_and_extra_records(self):
+        # Each mutation executes the real command policy and retains its raw receipt.
+        # pylint: disable=too-many-branches,too-many-statements
+        faults = ('uid', 'name', 'namespace', 'resource_version', 'pid', 'phase', 'event',
+                  'schema_bool', 'wall_float', 'wall_order', 'local_event', 'extra_key',
+                  'duplicate_key', 'duplicate_response_key', 'helper_line', 'outer_pid',
+                  'extra_line', 'extra_marker', 'missing_marker', 'empty_stderr', 'nonzero',
+                  'wrong_guest', 'wrong_argv', 'wrong_payload', 'warmup', 'count',
+                  'wrong_cohort', 'no_capture', 'response_kind')
+        for fault in faults:
+            with self.subTest(fault=fault):
+                run, artifact, request, response, record = self._successor_create(fault)
+                args = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                        'create', '-f', '-', '-o', 'json')
+                guest, status = run.controller, 0
+                if fault in ('uid', 'name', 'namespace'):
+                    record[{'uid': 'job_uid', 'name': 'job_name'}.get(fault, fault)] = 'wrong'
+                elif fault == 'resource_version':
+                    record['resource_version'] = '43'
+                elif fault == 'pid':
+                    record['pid'] = 124
+                elif fault in ('phase', 'event'):
+                    record[fault] = 'wrong'
+                elif fault == 'schema_bool':
+                    record['schema_version'] = True
+                elif fault == 'wall_float':
+                    record['wall_ns'] = float(record['wall_ns'])
+                elif fault == 'wall_order':
+                    record['wall_ns'] = 1
+                elif fault == 'local_event':
+                    record['local_event_id'] = 2
+                elif fault == 'extra_key':
+                    record['unexpected'] = 'value'
+                elif fault == 'nonzero':
+                    status = 1
+                elif fault == 'wrong_guest':
+                    guest = run.worker
+                elif fault == 'wrong_argv':
+                    args = (*args[:3], 'apply', *args[4:])
+                elif fault == 'warmup':
+                    run.current['labels']['continuum.io/phase'] = 'warmup'
+                elif fault == 'count':
+                    run.current['count'] = 1
+                elif fault == 'wrong_cohort':
+                    artifact.source['commit'] = 'f'*40
+                elif fault == 'no_capture':
+                    run.node_artifact = None
+                elif fault == 'response_kind':
+                    response['kind'] = 'Pod'
+                stdout, stderr = json.dumps(response).encode(), self._successor_stderr(record)
+                payload = runtime.canonical_json(request)
+                if fault == 'wrong_payload':
+                    payload += b' '
+                elif fault == 'duplicate_key':
+                    stderr = stderr.replace(b'"event": "0401"', b'"event": "0401", "event": "0401"')
+                elif fault == 'duplicate_response_key':
+                    stdout = stdout.replace(b'"kind": "Job"', b'"kind": "Job", "kind": "Job"')
+                elif fault == 'helper_line':
+                    stderr = stderr.replace(b'continuum_r04.go:46', b'continuum_r04.go:47')
+                elif fault == 'outer_pid':
+                    stderr = stderr.replace(b'123 kubectl.go:38', b'124 kubectl.go:38')
+                elif fault == 'extra_line':
+                    stderr += b'unknown warning\n'
+                elif fault == 'extra_marker':
+                    stderr += stderr.splitlines(keepends=True)[1]
+                elif fault == 'missing_marker':
+                    stderr = b''.join(stderr.splitlines(keepends=True)[::2])
+                elif fault == 'empty_stderr':
+                    stderr = b''
+                with (patch.object(runtime.execution, 'capture',
+                                   return_value=(status, stdout, stderr)),
+                      self.assertRaises(ValueError)):
+                    run.command(guest, args, payload=payload)
+                self.assertEqual((run.directory/'benchmark/command-0001.stderr').read_bytes(),
+                                 stderr)
+
+    def test_successor_inputs_publish_only_after_complete_existing_authentication(self):
+        artifact = SimpleNamespace(source={
+            'commit': '1b4ffff113e941f5197a7161b86e04f85ce40795',
+            'patch_sha256': 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'})
+        self.capture.selection.config['node_artifact'] = {}
+        with (patch.object(timing_inputs, 'verify_node_artifact', return_value=artifact),
+              patch.object(r03, 'software_images', side_effect=ValueError('image identity')),
+              self.assertRaisesRegex(ValueError, 'image identity')):
+            self.capture.inputs()
+        self.assertIsNone(self.run.node_artifact)
+
+    def test_successor_requires_exact_source_commit_and_keeps_legacy_pair_policy(self):
+        self.capture.selection.config['node_artifact'] = {}
+        for source in (
+                {'commit': 'f'*40, 'patch_sha256': timing_inputs.R04_PATCH_SHA256},
+                {'commit': timing_inputs.R04_SOURCE_COMMIT, 'patch_sha256': 'f'*64}):
+            with (self.subTest(source=source),
+                  patch.object(timing_inputs, 'verify_node_artifact',
+                               return_value=SimpleNamespace(source=source)),
+                  patch.object(r03, 'software_images') as images,
+                  self.assertRaisesRegex(ValueError, 'Unrecognized')):
+                self.capture.inputs()
+            images.assert_not_called()
+            self.assertIsNone(self.run.node_artifact)
+        _, _, _, _, record = self._successor_create('legacy-pair')
+        pair = b''.join(self._successor_stderr(record).splitlines(keepends=True)[::2])
+        for artifact in (None, SimpleNamespace(source={'patch_sha256': trace.PATCH_SHA256})):
+            with self.subTest(artifact=artifact):
+                if artifact is not None:
+                    with (patch.object(timing_inputs, 'verify_node_artifact',
+                                       return_value=artifact),
+                          patch.object(r03, 'software_images', return_value={})):
+                        self.capture.inputs()
+                else:
+                    self.run.node_artifact = None
+                with patch.object(runtime.execution, 'capture', return_value=(0, b'{}', pair)):
+                    self.assertEqual(self.run.command(self.run.controller,
+                        ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                         'create', '-f', '-', '-o', 'json'), payload=b'current'), b'{}')
+
     def test_complete_raw_sources_use_current_components_and_keep_semantics_held(self):
         self.capture.root.rmdir()
         self.capture.forwards = SimpleNamespace(

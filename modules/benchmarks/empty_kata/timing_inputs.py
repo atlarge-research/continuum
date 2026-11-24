@@ -5,14 +5,76 @@
 
 import re
 import time
+from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty import runtime as r03, trace
 from modules.software.kubecontrol.node_artifact import verify_node_artifact
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from projects.columbo import analysis
 
 COMPONENTS = ('apiserver', 'controller-manager', 'scheduler')
 LEGACY_CODES = ('0400', '0401', '0200', '0028', '0277', '0202', '0124', '0204',
                 '0500', '0504', '0505', '0514', '0517')
+R04_PATCH_SHA256 = 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'
+R04_SOURCE_COMMIT = '1b4ffff113e941f5197a7161b86e04f85ce40795'
+
+
+def successor_source(artifact):
+    """Recognize only the reviewed successor of the authenticated R03 node source."""
+    return (artifact is not None and artifact.source.get('patch_sha256') == R04_PATCH_SHA256
+            and artifact.source.get('commit') == R04_SOURCE_COMMIT)
+
+
+def accept_create_stderr(stderr, stdout, request):
+    """Accept the exact successor producer for one successful measured atomic Job create."""
+    # Strict JSON numeric fields exclude booleans and floating timestamps/identities.
+    # pylint: disable=unidiomatic-typecheck,too-many-locals
+    if (not isinstance(stderr, bytes) or not stderr.endswith(b'\n') or b'\r' in stderr
+            or len(stderr) > 3*analysis.LINE_CAP or len(stdout) > trace.RAW_CAP):
+        return False
+    lines = stderr.splitlines(keepends=True)
+    if (len(lines) != 3 or any(len(line) > analysis.LINE_CAP for line in lines)
+            or not accept_kubectl_trace_stderr(lines[0]+lines[2])):
+        return False
+    middle = re.fullmatch(
+        rb'I(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]) '
+        rb'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6}'
+        rb' +([1-9][0-9]*) continuum_r04\.go:46\] '
+        rb'\[CONTINUUM-R04-CORRELATED-v1\] (\{[^\n]+\})\n', lines[1])
+    if middle is None:
+        return False
+    try:
+        record, response = analysis.decode(middle[2]), analysis.decode(stdout)
+        if (type(record) is not dict or set(record) != {
+                'schema_version', 'event', 'phase', 'wall_ns', 'component', 'pid',
+                'local_event_id', 'namespace', 'job_name', 'job_uid', 'resource_version'}
+                or type(response) is not dict or response.get('apiVersion') != 'batch/v1'
+                or response.get('kind') != 'Job'):
+            return False
+        metadata = response['metadata']
+        expected = request['metadata']
+        first = re.search(rb' +([1-9][0-9]*) kubectl\.go:32\] %!s\(int64=([0-9]+)\)', lines[0])
+        last = re.search(rb'int64=([0-9]+)', lines[2])
+        return (type(metadata) is dict
+                and all(type(record[key]) is int for key in (
+                    'schema_version', 'pid', 'local_event_id', 'wall_ns'))
+                and record['schema_version'] == record['local_event_id'] == 1
+                and record['event'] == '0401' and record['phase'] == 'pre_create'
+                and record['component'] == 'kubectl'
+                and record['pid'] == int(middle[1]) == int(first[1])
+                and int(first[2]) <= record['wall_ns'] <= int(last[1])
+                and record['namespace'] == metadata['namespace'] == expected['namespace']
+                == 'default'
+                and record['job_name'] == metadata['name'] == expected['name']
+                and metadata.get('labels') == expected['labels']
+                and type(record['job_uid']) is str
+                and record['job_uid'] == metadata['uid'] == str(UUID(metadata['uid']))
+                and type(record['resource_version']) is str
+                and re.fullmatch('[1-9][0-9]*', record['resource_version']) is not None
+                and record['resource_version'] == metadata['resourceVersion'])
+    except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+        return False
 
 
 class Capture(r03._Run):
@@ -96,11 +158,14 @@ class Capture(r03._Run):
 
     def inputs(self):
         """Bind the actual instrumented node archive and four selected software images."""
+        self.driver.node_artifact = None
         self.artifact = verify_node_artifact(self.selection.config['node_artifact'])
-        trace.require(self.artifact.source['patch_sha256'] == trace.PATCH_SHA256,
+        trace.require(self.artifact.source['patch_sha256'] == trace.PATCH_SHA256
+                      or successor_source(self.artifact),
                       'Unrecognized R04 instrumented source')
         self.software_images = r03.software_images(
             self.phase, self.selection, self.staged, self.forwards)
+        self.driver.node_artifact = self.artifact
 
     def nodes_before(self):
         """Recheck the current guest bindings already owned by the functional driver."""
@@ -171,6 +236,8 @@ class Capture(r03._Run):
                 'measured_completion': self.driver.artifacts.get('measured.completed.json'),
                 'command_receipts': self.driver.artifacts.get('commands.jsonl'),
                 'holds': ['Raw operands only; fourteen-phase semantics and four CSVs held',
-                          'Atomic create has no apply-only0401; no substituted timestamp',
+                          ('Successor atomic-create0401 is raw; timing joins remain held'
+                           if successor_source(self.driver.node_artifact) else
+                           'Atomic create has no apply-only0401; no substituted timestamp'),
                           'Anonymous/name-only markers have no inferred Pod/attempt binding',
                           'No causal clock window or calibrated timing qualification']}))
