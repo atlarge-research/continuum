@@ -634,7 +634,19 @@ class Replay:  # pylint: disable=too-many-public-methods
             ])
             state['service_started'] = True
             self.save_state(state)
-            namespace_discovery = self.wait_ready()
+            try:
+                namespace_discovery = self.wait_ready()
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                try:
+                    self.command([
+                        'journalctl', '--boot', '--unit='+self.unit, '--lines=16',
+                        '--output=json',
+                        '--output-fields=MESSAGE,_SYSTEMD_UNIT,INVOCATION_ID,'
+                        '_SYSTEMD_INVOCATION_ID', '--no-pager',
+                    ], check=False)
+                except BaseException:
+                    pass  # Diagnostics cannot replace startup failure or prevent rollback.
+                raise
             link = self.route(INNER)
             if link.get('prefsrc') != OUTER:
                 raise RuntimeError('replay outer address differs from selected cohort')
@@ -833,14 +845,20 @@ class Replay:  # pylint: disable=too-many-public-methods
             raise RuntimeError('validation file changed after shutdown')
         return raw
 
+    def _validation_stopped(self):
+        """Require this exact protected finite shutdown receipt, with a bounded read."""
+        receipt = self.directory/'validation-stopped'
+        info = _protected_file(receipt, owner=os.geteuid(), modes=(0o600,))
+        with os.fdopen(os.open(str(receipt), os.O_RDONLY | os.O_NOFOLLOW), 'rb') as stream:
+            raw = stream.read(65)
+        if info.st_size != 64 or raw != self.digest.encode('ascii'):
+            raise RuntimeError('validation shutdown receipt differs')
+
     def collect(self, diagnostic=False):
         """Return only finalized bounded validation bytes after verified replay shutdown."""
-        if not self.validation or self.state_path.exists():
+        if not self.validation or os.path.lexists(self.state_path):
             raise RuntimeError('validation collection requires completed owned shutdown')
-        receipt = self.directory/'validation-stopped'
-        _protected_file(receipt, owner=os.geteuid(), modes=(0o600,))
-        if receipt.read_text() != self.digest:
-            raise RuntimeError('validation shutdown receipt differs')
+        self._validation_stopped()
         capture_closed = False
         try:
             capture_receipt = self.directory/'capture-closed'
@@ -917,6 +935,19 @@ class Replay:  # pylint: disable=too-many-public-methods
 
     def stop(self):
         """Attempt both cleanups even with damaged state; never stop a foreign unit."""
+        if (self.validation and not os.path.lexists(self.state_path)
+            and not os.path.lexists(self.ready_path)
+            and os.path.lexists(self.directory/'validation-stopped')):
+            self._validation_stopped()
+            properties = self.service_properties()
+            if self.owned_service(properties) and (
+                properties.get('ActiveState') not in ('inactive', 'failed')
+                or properties.get('MainPID') != '0' or properties.get('ControlPID') != '0'
+            ):
+                raise RuntimeError('owned replay service/processes remain')
+            self.verify_absence(self.initial_state())
+            return {'status': 'stopped', 'invocation_id': self.invocation_id,
+                    'spec_sha256': self.digest, 'routing_absence': 'verified'}
         errors, state = [], None
         try:
             state = self.load_state()

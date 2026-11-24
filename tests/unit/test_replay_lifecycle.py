@@ -245,6 +245,148 @@ class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertIn(['systemctl', 'stop', context.unit], seen)
         self.assertFalse(context.state_path.exists())
 
+    def test_failed_readiness_retains_bounded_unit_journal_without_masking_primary(self):
+        """Native journal success, nonzero and timeout all leave startup rollback intact."""
+        context = self.context
+        journal = ['journalctl', '--boot', '--unit='+context.unit, '--lines=16',
+                   '--output=json',
+                   '--output-fields=MESSAGE,_SYSTEMD_UNIT,INVOCATION_ID,_SYSTEMD_INVOCATION_ID',
+                   '--no-pager']
+        for outcome in ('success', 'nonzero', 'timeout'):
+            with self.subTest(outcome=outcome):
+                context = replay.Replay({**spec(), 'validation': True})
+                context.queue_directory = self.root/('queue-'+outcome)
+                (context.directory/'validation-stopped').unlink(missing_ok=True)
+                primary = RuntimeError('replay service exited before namespace readiness')
+                context.observations.clear()
+                calls = []
+                active = {'LoadState': 'loaded', 'Description': context.description,
+                          'ActiveState': 'active', 'MainPID': '22', 'ControlPID': '0'}
+                def native(argv, check=True):
+                    del check
+                    calls.append(argv)
+                    if argv == journal:
+                        if outcome == 'timeout':
+                            raise subprocess.TimeoutExpired(argv, 30)
+                        return subprocess.CompletedProcess(
+                            argv, int(outcome == 'nonzero'), '{"MESSAGE":"native reason"}\n',
+                            'journal failure' if outcome == 'nonzero' else '')
+                    return subprocess.CompletedProcess(argv, 0, '', '')
+                with (patch.object(context, 'service_properties', side_effect=[
+                        {'LoadState': 'not-found'}, active,
+                        {**active, 'ActiveState': 'inactive', 'MainPID': '0'}]),
+                      patch.object(context, 'preflight', return_value={}),
+                      patch.object(context, 'check_build', return_value={}),
+                      patch.object(context, 'capture_tool'),
+                      patch.object(replay.os, 'chown'),
+                      patch.object(context, 'wait_ready', side_effect=primary),
+                      patch.object(context, 'read_json', return_value=[]),
+                      patch.object(context, 'apply_routing') as routing,
+                      patch.object(replay, 'validate_trace',
+                                   side_effect=lambda path, _sha: {'path': path}),
+                      patch.object(replay.pwd, 'getpwuid', return_value=SimpleNamespace(
+                          pw_uid=1001, pw_gid=1001, pw_name='endpoint')),
+                      patch.dict(os.environ, {'SUDO_UID': '1001'}),
+                      patch.object(replay, 'run', side_effect=native)):
+                    with self.assertRaises(RuntimeError) as caught:
+                        context.start()
+                self.assertIs(caught.exception, primary)
+                self.assertEqual(calls.count(journal), 1)
+                self.assertLess(calls.index(journal),
+                                calls.index(['systemctl', 'stop', context.unit]))
+                record, = (row for row in context.observations if row['argv'] == journal)
+                self.assertEqual(record['returncode'],
+                                 None if outcome == 'timeout' else int(outcome == 'nonzero'))
+                routing.assert_not_called()
+                self.assertFalse(context.state_path.exists())
+                with (patch.object(context, 'service_properties',
+                                   return_value={'LoadState': 'not-found'}),
+                      patch.object(context, 'read_json', return_value=[]),
+                      patch.object(replay, 'run', side_effect=native)):
+                    retried = context.stop()
+                self.assertEqual(retried['routing_absence'], 'verified')
+                self.assertEqual(retried['spec_sha256'], context.digest)
+                self.assertEqual(calls.count(['systemctl', 'stop', context.unit]), 1)
+
+    def test_finite_stop_retries_exact_closed_receipt_with_current_absence(self):
+        """A startup rollback receipt authorizes only a read-only absence acknowledgement."""
+        context = replay.Replay({**spec(), 'validation': True})
+        receipt = context.directory/'validation-stopped'
+        receipt.write_text(context.digest)
+        receipt.chmod(0o600)
+        owned = {'LoadState': 'loaded', 'Description': context.description,
+                 'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0'}
+        for properties in ({'LoadState': 'not-found'}, owned,
+                           {**owned, 'ActiveState': 'failed'}):
+            with (self.subTest(properties=properties),
+                  patch.object(context, 'service_properties', return_value=properties),
+                  patch.object(context, 'read_json', return_value=[]),
+                  patch.object(replay, 'run', return_value=subprocess.CompletedProcess(
+                      [], 0, '', '')) as native):
+                result = context.stop()
+                self.assertEqual(result, {'status': 'stopped', 'invocation_id': RUN_ID,
+                                          'spec_sha256': context.digest,
+                                          'routing_absence': 'verified'})
+                self.assertTrue(native.called)
+                self.assertTrue(all(call.args[0][0] == 'iptables'
+                                    and call.args[0][-1] == '-S'
+                                    for call in native.call_args_list))
+        self.assertEqual(receipt.read_text(), context.digest)
+
+    def test_finite_stop_retry_refuses_unbound_receipts_and_residual_resources(self):
+        """No missing, malformed, linked or foreign state becomes a successful retry."""
+        context = replay.Replay({**spec(), 'validation': True})
+        receipt = context.directory/'validation-stopped'
+        missing = {'LoadState': 'not-found'}
+        owned = {'LoadState': 'loaded', 'Description': context.description,
+                 'ActiveState': 'inactive', 'MainPID': '0', 'ControlPID': '0'}
+        for problem in ('missing', 'short', 'long', 'foreign-digest', 'mode', 'ordinary', 'symlink',
+                        'hardlink', 'state-link', 'ready-link', 'foreign-unit',
+                        'active-unit', 'remaining-pid', 'missing-pid', 'namespace'):
+            with self.subTest(problem=problem):
+                receipt.unlink(missing_ok=True)
+                context.state_path.unlink(missing_ok=True)
+                context.ready_path.unlink(missing_ok=True)
+                receipt.write_text(context.digest)
+                receipt.chmod(0o600)
+                context.validation = problem != 'ordinary'
+                properties, addresses = missing, []
+                if problem == 'missing':
+                    receipt.unlink()
+                elif problem in ('short', 'long', 'foreign-digest'):
+                    receipt.write_text(context.digest[:-1] if problem == 'short'
+                                       else context.digest+'x' if problem == 'long' else 'f'*64)
+                elif problem == 'mode':
+                    receipt.chmod(0o644)
+                elif problem == 'symlink':
+                    receipt.unlink()
+                    receipt.symlink_to(self.root/'absent-receipt')
+                elif problem == 'hardlink':
+                    link = self.root/'receipt-link'
+                    link.unlink(missing_ok=True)
+                    os.link(receipt, link)
+                elif problem in ('state-link', 'ready-link'):
+                    (context.state_path if problem == 'state-link'
+                     else context.ready_path).symlink_to(self.root/'absent-state')
+                elif problem == 'foreign-unit':
+                    properties = {**owned, 'Description': 'another invocation'}
+                elif problem == 'active-unit':
+                    properties = {**owned, 'ActiveState': 'active'}
+                elif problem == 'remaining-pid':
+                    properties = {**owned, 'ControlPID': '12'}
+                elif problem == 'missing-pid':
+                    properties = {key: value for key, value in owned.items() if key != 'MainPID'}
+                elif problem == 'namespace':
+                    addresses = [{'addr_info': [{'local': replay.INNER}]}]
+                with (patch.object(context, 'service_properties', return_value=properties),
+                      patch.object(context, 'read_json', return_value=addresses),
+                      patch.object(replay, 'run', return_value=subprocess.CompletedProcess(
+                          [], 0, '', '')) as native):
+                    with self.assertRaises((OSError, RuntimeError, ValueError)):
+                        context.stop()
+                    self.assertFalse(any(call.args[0][:2] == ['systemctl', 'stop']
+                                         for call in native.call_args_list))
+
     def test_route_pairs_use_provider_layout_and_exact_inverse_operations(self):
         """Use admitted routes rather than hardcoded guest devices or subnet assumptions."""
         pairs = self.context.routing_commands('tun7')
@@ -562,6 +704,7 @@ class ReplayLifecycleTests(unittest.TestCase):  # pylint: disable=too-many-publi
                                                 else 'interrupted'):
                         context.start()
                 self.assertIn(['systemctl', 'stop', context.unit], calls)
+                self.assertFalse(any(argv[0] == 'journalctl' for argv in calls))
                 self.assertFalse(context.state_path.exists())
 
     def test_stale_namespace_spec_cannot_publish_another_specification_readiness(self):
@@ -625,7 +768,8 @@ class ReplayValidationTests(unittest.TestCase):
                   patch.object(context, 'capture_tool') as tool,
                   patch.object(context, 'save_state'), patch.object(context, 'stop'),
                   patch.object(context, 'wait_ready', side_effect=RuntimeError('stop fixture')),
-                  patch.object(context, 'command', side_effect=seen.append),
+                  patch.object(context, 'command',
+                               side_effect=lambda argv, check=True: seen.append(argv)),
                   patch.object(replay.os, 'chown') as chown,
                   patch.object(replay.pwd, 'getpwuid', return_value=user),
                   patch.dict(os.environ, {'SUDO_UID': str(os.getuid())}),
@@ -633,7 +777,8 @@ class ReplayValidationTests(unittest.TestCase):
                                side_effect=lambda path, _pin: {'path': path})):
                 with self.assertRaisesRegex(RuntimeError, 'stop fixture'):
                     context.start()
-                self.assertEqual(len(seen), 1)
+                self.assertEqual(len(seen), 2)
+                self.assertEqual(seen[1][0], 'journalctl')
                 argv = seen[0]
                 self.assertEqual(any('RuntimeMaxSec' in part for part in argv), validation)
                 self.assertEqual(any('--uplink-log=' in part for part in argv), validation)
@@ -773,6 +918,10 @@ class ReplayValidationTests(unittest.TestCase):
         receipt = context.directory/'validation-stopped'
         receipt.write_text(context.digest)
         receipt.chmod(0o600)
+        context.state_path.symlink_to(self.root/'absent-state')
+        with self.assertRaisesRegex(RuntimeError, 'shutdown'):
+            context.collect()
+        context.state_path.unlink()
         capture_receipt = context.directory/'capture-closed'
         capture_receipt.write_text(context.digest)
         capture_receipt.chmod(0o600)
