@@ -10,7 +10,7 @@ from uuid import UUID, uuid4
 
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage
 from infrastructure.qemu.qemu import BaseRecipe
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.descriptor_discovery import ModuleKind
@@ -134,9 +134,9 @@ def _bindings(context):
         raise ValueError("observability requires its exact controller and typed registry forwards")
     registry = context.forwards.registry
     if (
-        not isinstance(registry, OwnedRegistry)
+        not isinstance(registry, (OwnedRegistry, SharedRegistry))
         or registry.guest_authority != registry.loopback
-        or registry.listener_nonce is None
+        or (isinstance(registry, OwnedRegistry) and registry.listener_nonce is None)
     ):
         raise ValueError("observability requires an owned forwarded loopback registry")
     if any(not isinstance(guest, GuestBinding) for guest in context.forwards.guests):
@@ -198,7 +198,8 @@ def _bindings(context):
         ):
             raise ValueError(f"unverified monitoring image binding for {role}")
         refs[role] = verified_image_ref(
-            declarations, verified, registry.loopback, declaration.owner, role
+            declarations, verified, registry.loopback, declaration.owner, role,
+            mapped_repository=registry.destination(declaration)
         )
     context.forwards.assert_live()
     return controller, guests, names, refs

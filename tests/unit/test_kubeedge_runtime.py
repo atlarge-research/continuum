@@ -19,7 +19,7 @@ from jinja2 import Environment, StrictUndefined
 
 from infrastructure.ansible import AnsibleRunner
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
@@ -181,6 +181,25 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
                 with self.subTest(role=role),self.assertRaises(ValueError):
                     kubeedge_runtime.prepare(changed)
 
+    def test_shared_installer_repository_keeps_the_transport_authority(self):
+        """Give kubeadm and keadm the repository containing the verified cohort."""
+        context = self.context()
+        authority = context.forwards.registry.loopback
+        registry = SharedRegistry(authority, 'continuum/course', context.images)
+        staged = tuple(replace(image, immutable_ref=(
+            authority + '/' + registry.destination(declaration).partition(':')[0]
+            + '@' + declaration.source_manifest_digest))
+            for image, declaration in zip(context.staged_images, context.images))
+        context = replace(context, staged_images=staged,
+                          forwards=replace(context.forwards, registry=registry))
+        digest = hashlib.sha256(context.flannel_source).hexdigest()
+        with patch('modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256', digest):
+            prepared = kubeedge_runtime.prepare(context)
+        variables = prepared.inventories[0]['all']['vars']
+        self.assertEqual(variables['continuum_kubeedge_image_repository'],
+                         registry.software_repository)
+        self.assertEqual(variables['rm_containerd_setup_registry_ip'], authority)
+
     def test_rendered_join_preserves_version_and_registry_in_one_command(self):
         """Run the actual rendered shell against inert tools in a closed PATH."""
         task_file = ROOT/'roles/resource_manager/kubeedge_edge_join/tasks/main.yml'
@@ -199,7 +218,8 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         fake.chmod(0o700)
         token = self.root/'token'
         token.write_text('test-only-token')
-        variables = {'continuum_scoped_kubeedge':True,'continuum_registry_ip':'127.0.0.1:5000',
+        variables = {'continuum_scoped_kubeedge':True,
+            'continuum_kubeedge_image_repository':'127.0.0.1:5000',
             'continuum_scoped_kubeedge_guest_token_file':str(token),
             'rm_kubeedge_edge_join_cloud_ip':'192.0.2.1',
             'rm_kubeedge_edge_join_kubeedge_version':'1.22.0'}
@@ -253,7 +273,7 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
                     captured = self.root/f'join-{scoped}-{exit_code}.jsonl'
                     variables = {'ansible_python_interpreter': sys.executable,
                         'continuum_scoped_kubeedge': scoped,
-                        'continuum_registry_ip': '127.0.0.1:5000',
+                        'continuum_kubeedge_image_repository': '127.0.0.1:5000',
                         'continuum_scoped_kubeedge_guest_token_file': str(token),
                         'rm_kubeedge_edge_join_continuum_home': str(self.root),
                         'rm_kubeedge_edge_join_cloud_ip': '192.0.2.1',
@@ -290,7 +310,7 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         for scoped in (False,True):
             with self.subTest(scoped=scoped):
                 variables = {'continuum_scoped_kubeedge':scoped,
-                    'continuum_registry_ip':'127.0.0.1:5000',
+                    'continuum_kubeedge_image_repository':'127.0.0.1:5000',
                     'rm_kubeedge_cloudcore_username':'controller',
                     'rm_kubeedge_cloudcore_cloud_ip':'192.0.2.1',
                     'rm_kubeedge_cloudcore_kubeedge_version':'1.22.0',

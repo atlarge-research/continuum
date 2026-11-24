@@ -260,8 +260,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         config_digest=declaration.expected_config_digest)
                     image = SimpleNamespace(identity=identity, immutable_ref=reference,
                         local_name=declaration.local_name, bindings=((owner, 'worker'),))
-                    forwards = SimpleNamespace(guests=(guests[1],),
-                                               registry=SimpleNamespace(guest_authority=authority))
+                    forwards = SimpleNamespace(guests=(guests[1],), registry=SimpleNamespace(
+                        guest_authority=authority, destination=lambda image: image.local_name))
                     if fault == 'platform':
                         identity.platform = 'foreign/architecture'
                     elif fault == 'declaration':

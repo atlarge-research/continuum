@@ -25,7 +25,7 @@
     --apiserver-cert-extra-sans={{ rm_kubeedge_cloudcore_cloud_ip }}
     --node-name {{ ansible_hostname }}
     --pod-network-cidr=10.244.0.0/16
-    {% if continuum_scoped_kubeedge | default(false) | bool %}--image-repository={{ continuum_registry_ip }}{% endif %}
+    {% if continuum_scoped_kubeedge | default(false) | bool %}--image-repository={{ continuum_kubeedge_image_repository }}{% endif %}
   args:
     creates: /etc/kubernetes/admin.conf
   when: not rm_kubeedge_cloudcore_admin_conf.stat.exists
@@ -168,12 +168,12 @@
     --kube-config=/etc/kubernetes/admin.conf
     --advertise-address={{ rm_kubeedge_cloudcore_cloud_ip }}
     --kubeedge-version={{ rm_kubeedge_cloudcore_kubeedge_version }}
-    {% if continuum_scoped_kubeedge | default(false) | bool %}--image-repository={{ continuum_registry_ip }}{% endif %}
+    {% if continuum_scoped_kubeedge | default(false) | bool %}--image-repository={{ continuum_kubeedge_image_repository }}{% endif %}
     --force
     {% if rm_kubeedge_cloudcore_enable_incluster_config | bool %}--set cloudCore.modules.dynamicController.enable=true{% endif %}
     {% if rm_kubeedge_cloudcore_enable_incluster_config | bool %}--set cloudCore.featureGates.requireAuthorization=true{% endif %}
     {% if continuum_scoped_kubeedge | default(false) | bool %}--set mosquitto.enable=true{% else %}--set mosquitto.enabled=false{% endif %}
-    {% if continuum_scoped_kubeedge | default(false) | bool %}--set mosquitto.image.repository={{ continuum_registry_ip }}/mosquitto{% endif %}
+    {% if continuum_scoped_kubeedge | default(false) | bool %}--set mosquitto.image.repository={{ continuum_kubeedge_image_repository }}/mosquitto{% endif %}
     {% if continuum_scoped_kubeedge | default(false) | bool %}--set mosquitto.image.tag=1.6.15{% endif %}
     --set cloudCore.tolerations[0].key=node-role.kubernetes.io/control-plane
     --set cloudCore.tolerations[0].operator=Exists

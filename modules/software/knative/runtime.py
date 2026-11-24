@@ -14,7 +14,9 @@ from uuid import UUID, uuid4
 
 import yaml
 
-from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
+from infrastructure.pinned_image_registry import (
+    OwnedRegistry, SharedRegistry, PreparedImageBatch, StagedImage,
+)
 from infrastructure.registry_forwarding import RegistryForwards
 from infrastructure.qemu.qemu import BaseRecipe
 from infrastructure.orchestration_schema import guest_login_name
@@ -124,7 +126,8 @@ def _guests(context, ids, controllers):
     if not isinstance(forwards, RegistryForwards):
         raise ValueError("Knative requires typed active registry forwards")
     registry = forwards.registry
-    if (not isinstance(registry, OwnedRegistry) or registry.listener_nonce is None
+    if (not isinstance(registry, (OwnedRegistry, SharedRegistry))
+        or (isinstance(registry, OwnedRegistry) and registry.listener_nonce is None)
         or registry.loopback != registry.guest_authority):
         raise ValueError("Knative requires its owned forwarded loopback registry")
     if any(not isinstance(guest, GuestBinding) for guest in forwards.guests):
@@ -182,7 +185,8 @@ def _images(context, selection, controllers, workers, registry):
         raise ValueError("Knative staged images do not cover every declared role")
     verified = {alias: image.immutable_ref for alias, image in staged.items()}
     images = tuple((declaration.role, verified_image_ref(
-        selected, verified, registry.loopback, owner, declaration.role),
+        selected, verified, registry.loopback, owner, declaration.role,
+        mapped_repository=registry.destination(declaration)),
         declaration.expected_config_digest, declaration.target_vm_ids)
         for declaration in expected)
     return images
@@ -433,8 +437,10 @@ def _retained_installation(context, prior):
             or identity.manifest_digest != declaration.source_manifest_digest
             or identity.config_digest != declaration.expected_config_digest):
             raise ValueError("Knative retained image identity differs")
-        reference = (authority + "/" + declaration.local_name.partition(":")[0]
-                     + "@" + identity.manifest_digest)
+        reference = authority + "/" + (
+            SharedRegistry(authority, prior.registry_namespace, prior.images.declarations)
+            .destination(declaration) if prior.registry_namespace is not None
+            else declaration.local_name).partition(":")[0] + "@" + identity.manifest_digest
         images.append((declaration.role, reference, identity.config_digest,
                        declaration.target_vm_ids))
     index, = (index for index, module in enumerate(prior.prior.experiment.software)

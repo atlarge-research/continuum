@@ -119,7 +119,8 @@ def _jaeger_reference(context, assets):
              and image.identity.config_digest == descriptor.JAEGER_CONFIG,
              "Staged Jaeger identity differs")
     return verified_image_ref(context.images, {image.local_name: image.immutable_ref},
-                              assets.authority, owner, "jaeger")
+                              assets.authority, owner, "jaeger",
+                              mapped_repository=context.forwards.registry.destination(declaration))
 
 
 def _query(context, guest, arguments, *, timeout=30):

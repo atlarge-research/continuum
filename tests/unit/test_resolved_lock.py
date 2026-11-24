@@ -103,6 +103,23 @@ class ResolvedLockTests(unittest.TestCase):
                 config['registry_port'] = port
                 self.assertEqual(self.resolve().provider.config['registry_port'], port)
 
+    def test_qemu_registry_namespace_is_explicit_and_binds_retained_state(self):
+        config = self.environment['provider']['config']
+        original = prepare_lock(self.resolve())
+        self.assertNotIn('registry_namespace', self.resolve().provider.config)
+        config['registry_namespace'] = 'continuum/course'
+        selected = write_lock(self.lock_path, self.resolve())
+        replay, _ = load_lock(self.lock_path)
+        self.assertEqual(replay.provider.config['registry_namespace'], 'continuum/course')
+        self.assertEqual(prepare_lock(replay).serialized, selected.serialized)
+        self.assertNotEqual(original.resume_fingerprint, selected.resume_fingerprint)
+
+        for invalid in ('course', 'continuum', 'continuum/../stock',
+                        'continuum/Upper', 'continuum/a:tag', True):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'registry_namespace'):
+                config['registry_namespace'] = invalid
+                self.resolve()
+
     def test_explicit_qemu_placement_rejects_invalid_config_or_incomplete_plan(self):
         """Descriptor validation and planning reject malformed or partial ownership."""
         config = self.environment['provider']['config']

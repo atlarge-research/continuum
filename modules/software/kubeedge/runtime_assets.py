@@ -60,8 +60,12 @@ def prepare_assets(context):
             or image.identity.config_digest != declaration.expected_config_digest
             or image.identity.platform != 'linux/amd64'):
             raise ValueError('Unverified staged KubeEdge image: '+declaration.role)
-        immutable = verified_image_ref(selected, verified, stock.authority, owner, declaration.role)
-        images.append(RuntimeImage(declaration.role, stock.authority+'/'+declaration.local_name,
+        immutable = verified_image_ref(selected, verified, stock.authority, owner, declaration.role,
+            mapped_repository=context.forwards.registry.destination(declaration))
+        images.append(RuntimeImage(declaration.role,
+                                   stock.authority+'/'
+                                   +context.forwards.registry.destination(declaration),
                                    immutable, image.identity.config_digest,
                                    declaration.target_vm_ids))
-    return KubernetesAssets(stock.authority, tuple(images), stock.flannel_manifest)
+    return KubernetesAssets(stock.authority, tuple(images), stock.flannel_manifest,
+                            stock.software_repository)

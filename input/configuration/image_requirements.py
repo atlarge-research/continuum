@@ -360,6 +360,7 @@ def verified_image_ref(
     registry: str,
     owner: str,
     role: str,
+    *, mapped_repository: str | None = None,
 ) -> str:
     """Resolve an execution's verified immutable image for an exact owner and role."""
     for declaration in validate_image_declarations(declarations):
@@ -373,6 +374,9 @@ def verified_image_ref(
     if not isinstance(verified_refs, Mapping):
         raise ValueError("Missing verified runtime image references")
     repository = _local_repo_name(declaration.local_name)
+    if mapped_repository is not None:
+        _validate_image_name(mapped_repository, local=True)
+        repository = _local_repo_name(mapped_repository)
     prefix = f"{registry}/{repository}@"
     verified = verified_refs.get(declaration.local_name)
     if not isinstance(verified, str) or not verified.startswith(prefix):

@@ -9,7 +9,7 @@ import tomllib
 
 from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.qemu.qemu import BaseRecipe
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.resolved_experiment import ModuleIdentity
@@ -135,8 +135,9 @@ def prepare(context):
             'ansible_ssh_private_key_file': str(context.ssh_key)}}}}}}
 
     require(isinstance(context.forwards, RegistryForwards)
-            and isinstance(context.forwards.registry, OwnedRegistry)
-            and context.forwards.registry.listener_nonce is not None
+            and isinstance(context.forwards.registry, (OwnedRegistry, SharedRegistry))
+            and (isinstance(context.forwards.registry, SharedRegistry)
+                 or context.forwards.registry.listener_nonce is not None)
             and context.forwards.registry.guest_authority == context.forwards.registry.loopback
             and all(guest in context.forwards.guests for _resource, guest in context.targets),
             'Wasm requires the existing exact owned registry forwards')
@@ -151,7 +152,8 @@ def prepare(context):
             'Wasm provider pause image identity differs')
     authority = context.forwards.registry.loopback
     pause_ref = verified_image_ref(context.images, {staged.local_name: staged.immutable_ref},
-                                   authority, pause.owner, 'pause')
+                                   authority, pause.owner, 'pause',
+                                   mapped_repository=context.forwards.registry.destination(pause))
 
     def query(guest, arguments):
         policy = accept_kubectl_trace_stderr if arguments[0] == '/usr/bin/kubectl' else None

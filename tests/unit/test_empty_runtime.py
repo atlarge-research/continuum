@@ -1480,7 +1480,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                                      config_digest=d.expected_config_digest,
                                      platform='linux/amd64'))
             for d in phase.images if d.role.removeprefix('kube-') in runtime._ROLES]
-        forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority=authority))
+        forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority=authority,
+            destination=lambda declaration: declaration.local_name))
         actual = runtime.software_images(phase, selection, staged, forwards)
         self.assertEqual(set(actual), set(runtime._ROLES))
         staged[0].identity.config_digest = 'sha256:'+'f'*64

@@ -16,7 +16,9 @@ from uuid import UUID
 import yaml
 
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
+from infrastructure.pinned_image_registry import (
+    OwnedRegistry, SharedRegistry, PreparedImageBatch, StagedImage,
+)
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.image_requirements import ImageDeclaration
@@ -95,6 +97,31 @@ class KnativePreparationTests(unittest.TestCase):
         return runtime.prepare_installation(context or self.context,
             experiment=experiment or self.experiment,
             source_files=self.files if files is None else files)
+
+    def test_shared_registry_binds_exact_namespaced_images_without_owned_nonce(self):
+        from modules.software.knative import runtime
+        registry = SharedRegistry(self.registry.loopback, "continuum/knative", self.declarations)
+        staged = tuple(replace(image, immutable_ref=registry.loopback + "/"
+            + registry.destination(declaration).partition(":")[0] + "@"
+            + image.identity.manifest_digest)
+            for declaration, image in zip(self.declarations, self.staged))
+        context = replace(self.context, staged_images=staged,
+                          forwards=replace(self.forwards, registry=registry))
+        prepared = self.prepare(context)
+        self.assertTrue(all(reference.startswith(registry.software_repository + "/")
+                            for _role, reference, _config, _targets in prepared.images))
+        self.assertEqual(prepared.registry_identity[-2:], (None, None))
+        with tempfile.TemporaryDirectory() as temporary:
+            retained_context, prior = self.retained_fixture(Path(temporary))
+            prior = replace(prior, registry_namespace=registry.namespace)
+            retained = runtime._retained_installation(retained_context, prior)
+        self.assertEqual(retained.images, prepared.images)
+        self.assertEqual(retained.manifests, prepared.manifests)
+        with self.assertRaises(ValueError):
+            self.prepare(replace(context, staged_images=self.staged))
+        with self.assertRaises(ValueError):
+            self.prepare(replace(self.context, forwards=replace(self.forwards,
+                registry=replace(self.registry, listener_nonce=None))))
 
     def test_controller_only_context_with_phase_extras_prepares_deterministically(self):
         """The controller action retains full worker image and placement obligations."""

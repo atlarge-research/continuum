@@ -118,7 +118,8 @@ def software_images(phase, selection, staged, forwards):
     result = {}
     for role, declaration in declarations.items():
         reference = verified_image_ref(phase.images, refs, forwards.registry.guest_authority,
-                                       owner, role)
+                                       owner, role,
+                                       mapped_repository=forwards.registry.destination(declaration))
         matches = [image for image in staged if (owner, role) in image.bindings]
         trace.require(len(matches) == 1, 'Missing/duplicate staged software identity')
         image, = matches
@@ -435,7 +436,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                               and status['restartCount'] == 0 and status.get('ready') is True
                               and len(pod['spec']['containers']) == 1
                               and pod['spec']['containers'][0]['image']
-                              == self.forwards.registry.guest_authority+'/'+declaration.local_name,
+                              == (self.forwards.registry.guest_authority + '/'
+                                  + self.forwards.registry.destination(declaration)),
                               'Unpinned/restarted '+component)
                 tag = role+'.'+str(guest.vm_id)
                 api_uid, native_uid = _component_pod_uids(pod, self.node(guest), component)

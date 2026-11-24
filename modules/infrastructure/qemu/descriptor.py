@@ -19,12 +19,19 @@ def _resolve_options(options, path, key):
     validation_utils.fail_unknown_keys(path, key, options,
                                        CORE_PROVIDER_CONFIG_KEYS | {"guest_release", "placement",
                                                                     "bridge", "gateway", "tools",
-                                                                    "registry_port"})
+                                                                    "registry_port",
+                                                                    "registry_namespace"})
     if 'registry_port' in options:
         port = options['registry_port']
         if not validation_utils.is_int(port) or not 1024 <= port <= 65535:
             validation_utils.fail(path, key + '.registry_port',
                                   'requires an integer in [1024,65535]')
+    if 'registry_namespace' in options:
+        namespace = options['registry_namespace']
+        if (not isinstance(namespace, str) or len(namespace) > 100
+            or re.fullmatch(r'continuum(?:/[a-z0-9]+(?:[-_.][a-z0-9]+)*)+', namespace) is None):
+            validation_utils.fail(path, key + '.registry_namespace',
+                                  'requires a reserved repository namespace under continuum/')
     if 'bridge' in options and (not isinstance(options['bridge'], str)
                                or not re.fullmatch(r'[A-Za-z0-9_.-]{1,15}', options['bridge'])):
         validation_utils.fail(path, key + '.bridge', 'requires an interface name')

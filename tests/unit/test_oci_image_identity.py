@@ -355,6 +355,24 @@ class ImageDeclarationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Conflicting"):
             requirements.validate_image_declarations([worker, conflicting])
 
+    def test_mapped_lookup_preserves_exact_repository_and_source_digest(self):
+        worker = self.declaration()
+        mapped = "continuum/test/workloads/proof/worker:sha256-run"
+        reference = "local:5000/" + mapped.partition(":")[0] + "@" + DIGEST
+        resolve = requirements.verified_image_ref
+        self.assertEqual(resolve([worker], {worker.local_name: reference}, "local:5000",
+                                 worker.owner, worker.role, mapped_repository=mapped), reference)
+        for candidate in (reference.replace("continuum/test", "continuum/other"),
+                          reference.replace(DIGEST, _digest(b"different")),
+                          "local:5000/proof/worker@" + DIGEST):
+            with self.subTest(candidate=candidate), self.assertRaises(ValueError):
+                resolve([worker], {worker.local_name: candidate}, "local:5000",
+                        worker.owner, worker.role, mapped_repository=mapped)
+        for invalid in ("../proof/worker", "other:5000/proof/worker", "proof//worker"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                resolve([worker], {worker.local_name: reference}, "local:5000",
+                        worker.owner, worker.role, mapped_repository=invalid)
+
     def test_pinned_lookup_requires_exact_owner_role_registry_repo_and_digest(self):
         """Resolve the scoped immutable ref and reject stale or missing observations."""
         worker = self.declaration()

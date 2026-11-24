@@ -9,7 +9,9 @@ import tomllib  # pylint: disable=import-error  # Maintained launcher Python is 
 
 import yaml
 
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage, PreparedImageBatch
+from infrastructure.pinned_image_registry import (
+    OwnedRegistry, SharedRegistry, StagedImage, PreparedImageBatch,
+)
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.image_requirements import verified_image_ref
 
@@ -85,6 +87,7 @@ class KubernetesAssets:
     authority: str
     images: tuple[RuntimeImage, ...]
     flannel_manifest: str
+    software_repository: str = ""
 
     @property
     def kubeadm_aliases(self):
@@ -183,13 +186,16 @@ def _expected_images(module, targets, declarations):
     return owner, selected, expected
 
 
-def retained_kubernetes_assets(module, targets, declarations, batch, authority, flannel_source):
+def retained_kubernetes_assets(module, targets, declarations, batch, authority, flannel_source,
+                               *, namespace=None):
     """Bind expected installed identities from authenticated metadata, without staging authority."""
     if (not isinstance(batch, PreparedImageBatch) or batch.declarations != tuple(declarations)
         or re.fullmatch(r"127\.0\.0\.1:[0-9]{1,5}", authority) is None
         or not 1024 <= int(authority.rpartition(":")[2]) <= 65535):
         raise ValueError("Kubernetes requires exact retained image metadata and authority")
     owner, selected, expected = _expected_images(module, targets, declarations)
+    registry = (SharedRegistry(authority, namespace, batch.declarations)
+                if namespace is not None else None)
     images = []
     for role, (alias, ids, source, config) in sorted(expected.items()):
         declaration = selected[role]
@@ -201,12 +207,15 @@ def retained_kubernetes_assets(module, targets, declarations, batch, authority, 
             or identity.manifest_digest != declaration.source_manifest_digest
             or identity.config_digest != config or identity.platform != "linux/amd64"):
             raise ValueError(f"unverified retained Kubernetes image binding for {role}")
-        images.append(RuntimeImage(role, f"{authority}/{alias}",
-                                   f"{authority}/{alias.partition(':')[0]}@{identity.manifest_digest}",
+        destination = registry.destination(declaration) if registry else alias
+        repository = destination.partition(":")[0]
+        images.append(RuntimeImage(role, f"{authority}/{destination}",
+                                   f"{authority}/{repository}@{identity.manifest_digest}",
                                    config, ids))
     flannel = render_flannel(flannel_source, {image.role: image.immutable_ref for image in images
                                              if image.role in {"flannel", "flannel-cni-plugin"}})
-    return KubernetesAssets(authority, tuple(images), flannel)
+    return KubernetesAssets(authority, tuple(images), flannel,
+                            registry.software_repository if registry else authority)
 
 
 def prepare_kubernetes_assets(
@@ -217,9 +226,9 @@ def prepare_kubernetes_assets(
         raise ValueError("Kubernetes requires verified registry forward handles")
     registry = forwards.registry
     if (
-        not isinstance(registry, OwnedRegistry)
+        not isinstance(registry, (OwnedRegistry, SharedRegistry))
         or registry.guest_authority != registry.loopback
-        or registry.listener_nonce is None
+        or (isinstance(registry, OwnedRegistry) and registry.listener_nonce is None)
     ):
         raise ValueError("Kubernetes requires the owned forwarded loopback registry")
     bound = {guest.vm_id: guest for guest in forwards.guests}
@@ -249,9 +258,10 @@ def prepare_kubernetes_assets(
             or staged_image.identity.config_digest != declaration.expected_config_digest
         ):
             raise ValueError(f"unverified Kubernetes image binding for {role}")
-        reference = verified_image_ref(declarations, verified, registry.loopback, owner, role)
+        reference = verified_image_ref(declarations, verified, registry.loopback, owner, role,
+                                       mapped_repository=registry.destination(declaration))
         images.append(RuntimeImage(
-            role, f"{registry.loopback}/{alias}", reference,
+            role, f"{registry.loopback}/{registry.destination(declaration)}", reference,
             staged_image.identity.config_digest, vm_ids,
         ))
     flannel = render_flannel(flannel_source, {
@@ -259,7 +269,7 @@ def prepare_kubernetes_assets(
         if image.role in {"flannel", "flannel-cni-plugin"}
     })
     forwards.assert_live()
-    return KubernetesAssets(registry.loopback, tuple(images), flannel)
+    return KubernetesAssets(registry.loopback, tuple(images), flannel, registry.software_repository)
 
 
 def check_kubeadm_aliases(output, expected):

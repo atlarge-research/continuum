@@ -55,7 +55,7 @@
         --token=$(cat {{ continuum_scoped_kubeedge_guest_token_file | default('/tmp/join-command.txt') | quote }}) \
         --cgroupdriver=systemd \
         --kubeedge-version={{ rm_kubeedge_edge_join_kubeedge_version }}{% if continuum_scoped_kubeedge | default(false) | bool %} \
-        --image-repository={{ continuum_registry_ip }} \
+        --image-repository={{ continuum_kubeedge_image_repository }} \
         --remote-runtime-endpoint=unix:///run/containerd/containerd.sock{% endif +%}
       rc=$?
       if [ "$rc" -eq 0 ]; then

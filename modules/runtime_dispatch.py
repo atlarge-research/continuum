@@ -117,6 +117,7 @@ class RetainedSoftwareEvidence:
     receipt_sha256: str
     images: PreparedImageBatch
     registry_authority: str
+    registry_namespace: str | None = None
 
 
 def _load_installed_runtime(descriptor, repo_root):

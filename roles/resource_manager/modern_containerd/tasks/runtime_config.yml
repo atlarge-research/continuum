@@ -1,9 +1,12 @@
 ---
-- name: Require the owned loopback registry and pinned pause image
+- name: Require the loopback registry and pinned pause image
   ansible.builtin.assert:
     that:
       - rm_modern_containerd_registry_authority is match('^127[.]0[.]0[.]1:[0-9]+$')
-      - rm_modern_containerd_pause_image is match('^127[.]0[.]0[.]1:[0-9]+/pause@sha256:[0-9a-f]{64}$')
+      - >-
+        rm_modern_containerd_pause_image is match(
+          '^' ~ (rm_modern_containerd_registry_authority | regex_escape) ~
+          '(/continuum(/[a-z0-9]+([-_.][a-z0-9]+)*)+/software/[0-9a-f]{64})?/pause@sha256:[0-9a-f]{64}$')
 
 - name: Configure explicit CRI endpoints
   ansible.builtin.copy:

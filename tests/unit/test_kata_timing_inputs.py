@@ -36,7 +36,8 @@ class KataTimingInputTests(unittest.TestCase):
     def test_complete_raw_sources_use_current_components_and_keep_semantics_held(self):
         self.capture.root.rmdir()
         self.capture.forwards = SimpleNamespace(
-            registry=SimpleNamespace(guest_authority='registry'))
+            registry=SimpleNamespace(guest_authority='registry',
+                destination=lambda declaration: declaration.local_name))
         artifact = SimpleNamespace(source={'patch_sha256': trace.PATCH_SHA256},
                                    member_hashes={'kubelet': 'e'*64})
         nodes, pods, images, records = [], [], {}, {}

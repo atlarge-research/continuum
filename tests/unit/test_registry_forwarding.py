@@ -105,6 +105,25 @@ class RegistryForwardingTests(unittest.TestCase):
             ssh_admissions=self._admissions() if admissions is None else admissions,
         )
 
+    def test_shared_forward_verifies_mapped_alias_without_owned_nonce(self):
+        """Strict SSH proofs also cover shared content under its physical alias."""
+        self.registry = pinned.SharedRegistry(AUTHORITY, "continuum/course")
+        image = self.staged[0]
+        physical = self.registry.destination(self.declarations[0])
+        self.staged = (replace(image, immutable_ref=
+                              f"{AUTHORITY}/{physical.partition(':')[0]}@{LEAF}"),)
+        start = mock.patch.object(forwards, "_start_forward", side_effect=self._start)
+        with start, mock.patch.object(forwards, "_probe", return_value=True) as probe:
+            with self._context() as active:
+                self.assertEqual(active.vm_ids, (2, 4))
+        for call in probe.call_args_list:
+            payload = call.args[1]
+            if payload["mode"] == "verify":
+                self.assertIsNone(payload["nonce"])
+                self.assertEqual(payload["images"][0]["alias"], physical)
+        for _, child in self.children:
+            child.close.assert_called_once()
+
     def test_only_exact_targets_receive_strict_loopback_forwards(self):
         """No host SSH state or unassigned guest can enter the tunnel set."""
         with mock.patch.object(forwards, "_start_forward", side_effect=self._start):
@@ -490,6 +509,22 @@ class GuestProbeTests(unittest.TestCase):
             response.status = 307
             with self.assertRaisesRegex(ValueError, "HTTP 307"):
                 self.scope["read"](15243, "/v2/proof/manifests/pilot", NONCE, digest, len(blob))
+
+    def test_shared_probe_checks_content_without_requiring_operator_nonce(self):
+        """Operator registries lack run headers but must serve the exact pinned bytes."""
+        blob = b"exact shared manifest"
+        digest = "sha256:" + hashlib.sha256(blob).hexdigest()
+        with mock.patch("http.client.HTTPConnection") as connection_type:
+            response = connection_type.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = blob
+            response.getheaders.return_value = []
+            self.scope["read"](15243, "/v2/continuum/course/image/manifests/pilot",
+                                None, digest, len(blob))
+            response.read.return_value = blob + b" "
+            with self.assertRaisesRegex(ValueError, "digest|size"):
+                self.scope["read"](15243, "/v2/continuum/course/image/manifests/pilot",
+                                    None, digest, len(blob))
 
     def test_platform_and_wildcard_listener_fail_before_http(self):
         """A wrong guest platform or wildcard socket cannot establish registry identity."""

@@ -19,7 +19,9 @@ import yaml
 from infrastructure.ansible import AnsibleRunner, scoped_ssh_options
 from infrastructure.machine import Machine
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage, PreparedImageBatch
+from infrastructure.pinned_image_registry import (
+    OwnedRegistry, SharedRegistry, StagedImage, PreparedImageBatch,
+)
 from infrastructure.registry_forwarding import RegistryForwards
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu import python_bootstrap
@@ -38,6 +40,7 @@ from modules.software.kubernetes.runtime_assets import (
     check_pause_container,
     render_flannel,
     retained_kubernetes_assets,
+    prepare_kubernetes_assets,
 )
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
@@ -961,6 +964,41 @@ class RetainedQueryTests(unittest.TestCase):
 
 
 class RetainedOwnerInputTests(unittest.TestCase):
+    def test_shared_stock_assets_keep_original_cohort_in_retained_mapping(self):
+        fixture = ScopedSoftwareTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        module, = (s for s in fixture.experiment.software if s.descriptor.name == "kubernetes")
+        resources = {resource.vm_id: resource for resource in fixture.experiment.infrastructure.resources}
+        targets = tuple((resources[guest.vm_id], guest) for guest in fixture.guests
+                        if guest.vm_id in module.assigned_vm_ids)
+        phase, = (phase for phase in fixture.plan.phases if phase.phase == "software")
+        registry = SharedRegistry(fixture.authority, "continuum/stock", phase.images)
+        declarations = {item.local_name: item for item in phase.images}
+        staged = tuple(replace(image, immutable_ref=registry.loopback + "/"
+            + registry.destination(declarations[image.local_name]).partition(":")[0]
+            + "@" + image.identity.manifest_digest) for image in fixture.staged
+            if image.local_name in declarations)
+        batch = PreparedImageBatch(phase.images, "reuse", {
+            (row.source_ref, row.platform, row.expected_config_digest):
+            next(image.identity for image in staged if image.local_name == row.local_name)
+            for row in phase.images})
+        forwards = RegistryForwards(registry, fixture.guests, (Mock(spec=["assert_live"]),))
+        with patch("modules.software.kubernetes.runtime_assets.FLANNEL_MANIFEST_SHA256",
+                   hashlib.sha256(fixture.flannel_source).hexdigest()):
+            fresh = prepare_kubernetes_assets(module, targets, phase.images, staged,
+                                               forwards, fixture.flannel_source)
+            retained = retained_kubernetes_assets(module, targets, phase.images, batch,
+                registry.loopback, fixture.flannel_source, namespace=registry.namespace)
+            self.assertEqual(fresh, retained)
+            self.assertEqual(fresh.authority, registry.loopback)
+            self.assertEqual(fresh.software_repository, registry.software_repository)
+            self.assertTrue(all(alias.startswith(registry.software_repository + "/")
+                                for alias in fresh.kubeadm_aliases))
+            with self.assertRaises(ValueError):
+                prepare_kubernetes_assets(module, targets, phase.images, fixture.staged,
+                                            forwards, fixture.flannel_source)
+
     def test_metadata_assets_bind_exact_sources_targets_and_authority_without_forwards(self):
         fixture = ScopedSoftwareTests()
         fixture.setUp()

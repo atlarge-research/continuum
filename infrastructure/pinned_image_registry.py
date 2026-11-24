@@ -1,8 +1,9 @@
-"""Stage exact platform manifests into a caller-proved local registry."""
+"""Stage exact platform manifests into an admitted local registry."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import selectors
@@ -76,6 +77,80 @@ class OwnedRegistry:
         ):
             raise ValueError("Expected matched loopback and guest registry authorities")
 
+    def destination(self, declaration):
+        """Return the existing run-owned image alias."""
+        return declaration.local_name
+
+    @property
+    def software_repository(self):
+        """Return the run-owned software repository authority."""
+        return self.guest_authority
+
+
+def _image_key(declaration):
+    return (declaration.local_name, declaration.source_manifest_digest,
+            declaration.expected_config_digest, declaration.platform)
+
+
+def _identity_hash(value):
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class SharedRegistry:
+    """Operator-managed loopback transport with an explicit isolated repository prefix."""
+
+    loopback: str
+    namespace: str
+    software_images: tuple[ImageDeclaration, ...] = ()
+
+    def __post_init__(self):
+        if (not isinstance(self.loopback, str)
+            or not self.loopback.startswith("127.0.0.1:")
+            or not _is_registry_authority(self.loopback)):
+            raise ValueError("Shared registry requires an IPv4 loopback authority")
+        if (not isinstance(self.namespace, str) or len(self.namespace) > 100
+            or not re.fullmatch(r"continuum(?:/[a-z0-9]+(?:[-_.][a-z0-9]+)*)+",
+                                self.namespace)):
+            raise ValueError("Shared registry namespace must be below continuum/")
+        if not isinstance(self.software_images, tuple):
+            raise ValueError("Shared software images require an immutable declaration tuple")
+        declarations = validate_image_declarations(self.software_images)
+        for declaration in declarations:
+            _runnable_source(declaration)
+        object.__setattr__(self, "software_images", declarations)
+
+    @property
+    def guest_authority(self):
+        """Guests reach the same loopback authority through their strict SSH forward."""
+        return self.loopback
+
+    @property
+    def daemon_id(self):
+        """Shared mode does not claim ownership of the operator daemon."""
+        return None
+
+    @property
+    def listener_nonce(self):
+        """Shared mode authenticates exact content instead of an owned listener nonce."""
+        return None
+
+    @property
+    def software_repository(self):
+        """Use a common software cohort root compatible with stock kubeadm tags."""
+        cohort = sorted(set(_image_key(item) for item in self.software_images))
+        return f"{self.loopback}/{self.namespace}/software/{_identity_hash(cohort)}"
+
+    def destination(self, declaration):
+        """Map logical aliases to content-stable repositories within the admitted prefix."""
+        _runnable_source(declaration)
+        key = _image_key(declaration)
+        if any(_image_key(item) == key for item in self.software_images):
+            root = self.software_repository.partition("/")[2]
+            return f"{root}/{declaration.local_name}"
+        repository = declaration.local_name.partition(":")[0]
+        return f"{self.namespace}/workloads/{repository}:sha256-{_identity_hash(key)}"
+
 
 @dataclass(frozen=True)
 class StagedImage:
@@ -144,8 +219,16 @@ def _local_read(registry, path, *, head=False):
     if status == b"404":
         return None
     if status != b"200":
-        raise RuntimeError(f"Owned registry read failed with HTTP status {status!r}")
+        raise RuntimeError(f"Registry read failed with HTTP status {status!r}")
     return body
+
+
+def preflight_shared_registry(registry: SharedRegistry):
+    """Read only the bounded registry API endpoint without following redirects."""
+    if not isinstance(registry, SharedRegistry):
+        raise ValueError("Expected an explicit shared registry binding")
+    if _local_read(registry, "") is None:
+        raise RuntimeError("Shared registry API endpoint returned HTTP 404")
 
 
 class RegctlTransport:
@@ -256,12 +339,12 @@ class RegctlTransport:
 
     @staticmethod
     def local_manifest(registry, repository, reference):
-        """Read the owned registry's exact manifest by tag or by digest."""
+        """Read the admitted registry's exact manifest by tag or by digest."""
         return _local_read(registry, f"{repository}/manifests/{reference}")
 
     @staticmethod
     def local_config(registry, repository, digest):
-        """Read the owned registry's config blob by digest."""
+        """Read the admitted registry's config blob by digest."""
         return _local_read(registry, f"{repository}/blobs/{digest}")
 
     @staticmethod
@@ -306,7 +389,7 @@ def _source_identity(transport, declaration):
 
 
 def _cached_identity(transport, registry, declaration, expected_config):
-    repository, _, tag = declaration.local_name.partition(":")
+    repository, _, tag = registry.destination(declaration).partition(":")
     manifest = transport.local_manifest(registry, repository, tag or "latest")
     if manifest is None:
         return None
@@ -396,7 +479,7 @@ def require_cold_blob_budget(batch: PreparedImageBatch, *, max_declared_blob_byt
 
 def stage_pinned_images(
     batch: PreparedImageBatch,
-    registry: OwnedRegistry,
+    registry: OwnedRegistry | SharedRegistry,
     transport: RegctlTransport,
     *,
     max_declared_blob_bytes: int,
@@ -406,7 +489,9 @@ def stage_pinned_images(
     The byte estimate counts descriptors per destination alias before copy.
     Actual network traffic depends on existing blobs, retries and protocol overhead.
     """
-    if not isinstance(batch, PreparedImageBatch) or not isinstance(registry, OwnedRegistry):
+    if not isinstance(batch, PreparedImageBatch) or not isinstance(
+        registry, (OwnedRegistry, SharedRegistry)
+    ):
         raise ValueError("Pinned staging requires a prepared batch and proved registry binding")
     _validate_blob_budget(max_declared_blob_bytes)
     aliases = _aliases(batch)
@@ -415,6 +500,16 @@ def stage_pinned_images(
     for alias, group in sorted(aliases.items()):
         declaration = group[0]
         origin = batch.sources[_source_key(declaration)]
+        if isinstance(registry, SharedRegistry) and any(
+            _image_key(item) == _image_key(declaration) for item in registry.software_images
+        ):
+            repository, _, tag = registry.destination(declaration).partition(":")
+            existing = transport.local_manifest(registry, repository, tag or "latest")
+            if existing is not None:
+                try:
+                    oci.verify_leaf_manifest(existing, declaration.source_manifest_digest)
+                except ValueError as exc:
+                    raise ValueError(f"Shared software tag conflict for {alias!r}") from exc
         if batch.mode == "missing":
             identity = _cached_identity(transport, registry, declaration, origin.config_digest)
             if identity is not None:
@@ -426,7 +521,7 @@ def stage_pinned_images(
 
     for alias, origin in to_copy.items():
         declaration = aliases[alias][0]
-        transport.copy(_runnable_source(declaration), registry, alias)
+        transport.copy(_runnable_source(declaration), registry, registry.destination(declaration))
         identity = _cached_identity(transport, registry, declaration, origin.config_digest)
         if identity != origin:
             raise ValueError(f"Cannot verify staged pinned image alias {alias!r}")
@@ -435,7 +530,9 @@ def stage_pinned_images(
     return tuple(
         StagedImage(
             alias,
-            f"{registry.guest_authority}/{alias.partition(':')[0]}@{identity.manifest_digest}",
+            f"{registry.guest_authority}/"
+            f"{registry.destination(aliases[alias][0]).partition(':')[0]}"
+            f"@{identity.manifest_digest}",
             identity,
             tuple((declaration.owner, declaration.role) for declaration in aliases[alias]),
         )

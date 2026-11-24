@@ -146,7 +146,7 @@ def _inventory(context, assets, join_file):
         "continuum_scoped_join_file": join_file,
         "continuum_scoped_join_workers": len(context.targets) > 1,
         "continuum_scoped_kubernetes": True,
-        "rm_k8s_control_plane_image_repository": assets.authority,
+        "rm_k8s_control_plane_image_repository": assets.software_repository or assets.authority,
         "rm_containerd_setup_registry_ip": assets.authority,
         "rm_containerd_setup_pause_image": assets.image("pause").immutable_ref,
         "rm_containerd_setup_config_src": str(
@@ -169,7 +169,8 @@ def _inventory(context, assets, join_file):
              "localAPIEndpoint": {"advertiseAddress": controller.ip},
              "nodeRegistration": {"name": controller.name.replace("_", "")}},
             {"apiVersion": "kubeadm.k8s.io/v1beta3", "kind": "ClusterConfiguration",
-             "apiServer": {"certSANs": [controller.ip]}, "imageRepository": assets.authority,
+             "apiServer": {"certSANs": [controller.ip]},
+             "imageRepository": assets.software_repository or assets.authority,
              "kubernetesVersion": context.selection.config["kube_version"],
              "networking": {"podSubnet": _POD_SUBNET},
              "controllerManager": {"extraArgs": {
@@ -190,7 +191,7 @@ def _guest_command(guest, ssh_key, known_hosts, arguments):
 def _kubeadm_image_warning(arguments, errors, assets):
     if assets is None or tuple(arguments) != (
         "kubeadm", "config", "images", "list", "--kubernetes-version", "v1.27.0",
-        "--image-repository", assets.authority,
+        "--image-repository", assets.software_repository or assets.authority,
     ) or len(errors) != 1:
         return False
     etcd_version = assets.image("etcd").alias.rpartition(":")[2]
@@ -245,7 +246,8 @@ def _preflight_kubeadm(query, controller, version, assets, *, expected_binary_ve
         raise ValueError("installed kubeadm version does not match the resolved Kubernetes version")
     aliases = query(controller, (
         "kubeadm", "config", "images", "list",
-        "--kubernetes-version", version, "--image-repository", assets.authority,
+        "--kubernetes-version", version, "--image-repository",
+        assets.software_repository or assets.authority,
     ))
     check_kubeadm_aliases(aliases, assets.kubeadm_aliases)
 
@@ -401,6 +403,7 @@ def verify_retained(context, prior_evidence):
     assets = retained_kubernetes_assets(
         context.selection, context.targets, context.images, prior_evidence.images,
         prior_evidence.registry_authority, context.flannel_source,
+        namespace=prior_evidence.registry_namespace,
     )
     _inventory_unused, controller, names = _inventory(context, assets, "")
     kubeconfig = f"/home/{guest_login_name(controller.name)}/.kube/config"

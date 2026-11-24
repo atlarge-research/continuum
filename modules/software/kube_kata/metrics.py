@@ -85,7 +85,9 @@ def bind(context):
             and staged.identity.platform == 'linux/amd64', 'staged image identity differs')
     reference = verified_image_ref(context.images, {staged.local_name: staged.immutable_ref},
                                    context.forwards.registry.guest_authority,
-                                   owner, 'metrics-server')
+                                   owner, 'metrics-server',
+                                   mapped_repository=context.forwards.registry.destination(
+                                       declaration))
     return reference, render_manifest(MANIFEST.read_bytes(), reference,
                                       context.selection.config['resource_metrics'])
 

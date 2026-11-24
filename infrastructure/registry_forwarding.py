@@ -26,7 +26,7 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 
 from .orchestration_schema import guest_login_name
 from .owned_registry import RUN_HEADER
-from .pinned_image_registry import OwnedRegistry, StagedImage, _capture
+from .pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage, _capture
 
 
 _LOG = logging.getLogger(__name__)
@@ -110,7 +110,7 @@ def read(port, path, nonce, digest=None, size=None):
         if response.status != 200:
             raise ValueError(f"Registry returned HTTP {response.status}")
         headers = [value for key, value in response.getheaders() if key.lower() == HEADER.lower()]
-        if headers != [nonce]:
+        if nonce is not None and headers != [nonce]:
             raise ValueError("Registry nonce mismatch")
         blob = response.read(limit + 1)
         if len(blob) > limit or (size is not None and len(blob) != size):
@@ -221,7 +221,8 @@ def _assigned_images(registry, declarations, staged):
     assignments = {}
     for item in declarations:
         image = by_binding[item.owner, item.role]
-        repository = item.local_name.partition(":")[0]
+        destination = registry.destination(item)
+        repository = destination.partition(":")[0]
         expected_ref = f"{registry.guest_authority}/{repository}@{item.source_manifest_digest}"
         identity = image.identity
         if (item.source_manifest_digest is None
@@ -244,7 +245,7 @@ def _assigned_images(registry, declarations, staged):
         size = identity.manifest.config.size
         if not 0 < size <= _METADATA_LIMIT:
             raise ValueError(f"Invalid staged config size for {item.owner}/{item.role}")
-        evidence = {"alias": item.local_name, "leaf": identity.manifest_digest,
+        evidence = {"alias": destination, "leaf": identity.manifest_digest,
                     "config": identity.config_digest, "size": size}
         for vm_id in item.target_vm_ids:
             assignments.setdefault(vm_id, {})[item.local_name] = evidence
@@ -335,7 +336,7 @@ class ActiveSSHDProof:
 class RegistryForwards:
     """Live local handles for a fresh run's registry tunnel set."""
 
-    registry: OwnedRegistry
+    registry: OwnedRegistry | SharedRegistry
     guests: tuple[GuestBinding, ...]
     _children: tuple[_Forward, ...]
 
@@ -391,14 +392,15 @@ def _close_forwards(children, *, primary_failure):
 def registry_forwards(
     registry, declarations, staged, guests_by_id, *, ssh_key, known_hosts, ssh_admissions,
 ):
-    """Forward the whole owned registry; exact phase declarations govern guest consumption.
+    """Forward the admitted registry; exact phase declarations govern guest consumption.
 
-    Only live fresh-run handles are supported. Keep the owned registry context open
+    Only live fresh-run handles are supported. Keep an owned registry context open
     until this context exits, and check liveness before each consumer phase.
     """
-    if not isinstance(registry, OwnedRegistry) or registry.guest_authority != registry.loopback:
-        raise ValueError("Registry forwarding requires the exact owned IPv4 loopback authority")
-    if registry.listener_nonce is None:
+    if (not isinstance(registry, (OwnedRegistry, SharedRegistry))
+        or registry.guest_authority != registry.loopback):
+        raise ValueError("Registry forwarding requires the exact IPv4 loopback authority")
+    if isinstance(registry, OwnedRegistry) and registry.listener_nonce is None:
         raise ValueError("Registry forwarding requires the owned listener nonce")
 
     assigned = _assigned_images(registry, declarations, staged)

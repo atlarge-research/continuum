@@ -78,6 +78,80 @@ class PinnedRegistryTests(unittest.TestCase):
             batch, self.binding, self.transport, max_declared_blob_bytes=limit,
         )
 
+    def test_shared_stage_preserves_logical_alias_and_verifies_physical_destination(self):
+        """Physical cache tags and immutable refs retain logical consumer bindings."""
+        declaration = _declaration()
+        self.binding = registry.SharedRegistry("127.0.0.1:5000", "continuum/course")
+        staged, = self._stage((declaration,))
+        destination = self.transport.copy.call_args.args[2]
+        self.assertRegex(destination, r"^continuum/course/workloads/proof:sha256-[0-9a-f]{64}$")
+        self.assertEqual(staged.local_name, "proof:stable")
+        self.assertEqual(staged.immutable_ref,
+                         "127.0.0.1:5000/continuum/course/workloads/proof@" + PIN)
+        self.transport.copy.reset_mock()
+        self._stage((declaration,), limit=0)
+        self.transport.copy.assert_not_called()
+        self.local[destination.partition(":")[0], destination.partition(":")[2]] += b" "
+        self._stage((declaration,))
+        self.transport.copy.assert_called_once()
+
+    def test_shared_software_cohort_ignores_execution_identity_and_source_path(self):
+        """Moving the same software content keeps the stock-tag cohort stable."""
+        first = replace(_declaration(alias="kube-proxy:v1.27.0"), owner="software.module:kube")
+        second = replace(first, role="pause", local_name="pause:3.9")
+        original = registry.SharedRegistry("127.0.0.1:5000", "continuum/course", (first, second))
+        moved = tuple(replace(item, owner="software.module:new", target_vm_ids=(9,),
+                              source_ref="oci-archive:/elsewhere/source.tar@" + PIN)
+                      for item in (second, first))
+        relocated = registry.SharedRegistry("127.0.0.1:5000", "continuum/course", moved)
+        self.assertEqual(original.software_repository, relocated.software_repository)
+        self.assertRegex(original.software_repository,
+                         r"^127.0.0.1:5000/continuum/course/software/[0-9a-f]{64}$")
+        self.assertEqual(original.destination(first),
+                         original.software_repository.split("/", 1)[1] + "/kube-proxy:v1.27.0")
+        changed = registry.SharedRegistry("127.0.0.1:5000", "continuum/course",
+                                         (replace(first, platform="linux/arm64"), second))
+        self.assertNotEqual(original.software_repository, changed.software_repository)
+
+    def test_shared_namespace_and_loopback_are_strict(self):
+        """Shared writes cannot escape the explicit safe loopback repository prefix."""
+        for namespace in ("course", "continuum", "continuum/../course", "continuum/Course",
+                          "continuum/course/", "continuum/course:tag", "continuum//course"):
+            with self.subTest(namespace=namespace), self.assertRaises(ValueError):
+                registry.SharedRegistry("127.0.0.1:5000", namespace)
+        for authority in ("localhost:5000", "192.0.2.1:5000", "127.0.0.1:0",
+                          "127.0.0.1:5000/path"):
+            with self.subTest(authority=authority), self.assertRaises(ValueError):
+                registry.SharedRegistry(authority, "continuum/course")
+
+    def test_shared_software_tag_conflict_never_overwrites_cohort(self):
+        """An occupied software version tag cannot be silently overwritten."""
+        declaration = replace(_declaration(alias="kube-proxy:v1.27.0"),
+                              owner="software.module:kube")
+        self.binding = registry.SharedRegistry("127.0.0.1:5000", "continuum/course",
+                                               (declaration,))
+        destination = self.binding.destination(declaration)
+        repository, _, tag = destination.partition(":")
+        self.local[repository, tag] = MANIFEST + b" "
+        for mode in ("missing", "all"):
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "conflict"):
+                self._stage((declaration,), mode)
+            self.transport.copy.assert_not_called()
+
+    def test_shared_preflight_is_read_only_and_refuses_redirect_or_missing_api(self):
+        """The operator API admission is bounded and never follows a redirect."""
+        binding = registry.SharedRegistry("127.0.0.1:5000", "continuum/course")
+        with mock.patch.object(registry, "_capture", return_value=b"{}200") as capture:
+            registry.preflight_shared_registry(binding)
+            argv = capture.call_args.args[0]
+            self.assertEqual(argv[-1], "http://127.0.0.1:5000/v2/")
+            self.assertNotIn("--location", argv)
+            self.assertIn("--max-time", argv)
+            for result in (b"307", b"404", b"401", b"500"):
+                capture.return_value = result
+                with self.assertRaises(RuntimeError):
+                    registry.preflight_shared_registry(binding)
+
     def test_known_translation_indexes_stage_only_the_exact_runnable_leaf(self):
         """Real public metadata authenticates both known mappings without fetching layers."""
         fixtures = Path(__file__).resolve().parents[1]/'fixtures/text_translation'

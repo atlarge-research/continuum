@@ -67,7 +67,9 @@
     that:
       - not rm_k8s_control_plane_admin_conf.stat.exists
       - rm_k8s_control_plane_kubeadm_config_file | length == 0
-      - rm_k8s_control_plane_image_repository is match('^127[.]0[.]0[.]1:[0-9]+$')
+      - >-
+        rm_k8s_control_plane_image_repository is
+        match('^127[.]0[.]0[.]1:[0-9]+(/continuum(/[a-z0-9]+([-_.][a-z0-9]+)*)+/software/[0-9a-f]{64})?$')
       - >-
         continuum_scoped_kubeadm_init is not defined or
         continuum_scoped_kubeadm_init_path is match('^/run/continuum-kubeadm-[0-9a-f]{32}-init[.]yml$')

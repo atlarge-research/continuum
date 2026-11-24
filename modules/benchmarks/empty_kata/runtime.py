@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
+from infrastructure.pinned_image_registry import SharedRegistry
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
@@ -1010,7 +1011,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         phase, = (phase for phase in plan.phases if phase.phase == 'software')
         software_owner = 'software.module:'+software.id
         jaeger = verified_image_ref(phase.images, {item.local_name: item.immutable_ref
-            for item in staged}, forwards.registry.guest_authority, software_owner, 'jaeger')
+            for item in staged}, forwards.registry.guest_authority, software_owner, 'jaeger',
+            mapped_repository=forwards.registry.destination(next(declaration
+                for declaration in phase.images if declaration.owner == software_owner
+                and declaration.role == 'jaeger'))
+                if isinstance(forwards.registry, SharedRegistry) else None)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest, hashes,
                    jaeger, software_owner)

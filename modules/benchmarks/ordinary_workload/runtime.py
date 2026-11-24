@@ -151,6 +151,7 @@ def _scope(experiment, plan, deployment, staged, forwards):
     refs = {image.local_name: image.immutable_ref for image in staged}
     ref = verified_image_ref(
         phase.images, refs, forwards.registry.guest_authority, owner, "workload",
+        mapped_repository=forwards.registry.destination(declaration),
     )
     if (image.immutable_ref != ref or image.identity.platform != "linux/amd64"
         or image.identity.manifest_digest != declaration.source_digest

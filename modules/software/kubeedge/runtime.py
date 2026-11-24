@@ -87,6 +87,7 @@ def _inventory(context, assets):
     token = 'kubeedge-'+uuid4().hex
     variables = {
         'continuum_scoped_kubeedge': True, 'continuum_registry_ip': assets.authority,
+        'continuum_kubeedge_image_repository': assets.software_repository or assets.authority,
         'continuum_scoped_kubeedge_token_file': str(context.scratch/token),
         'continuum_scoped_kubeedge_guest_token_file': '/tmp/'+token,
         'continuum_scoped_flannel_manifest': assets.flannel_manifest,

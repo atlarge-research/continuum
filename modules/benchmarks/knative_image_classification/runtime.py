@@ -12,7 +12,7 @@ from uuid import UUID
 from application.image_classification.src import knative_protocol as protocol
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
-from infrastructure.pinned_image_registry import OwnedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.resolved_experiment import ResolvedExperiment
@@ -75,10 +75,11 @@ def _scope(experiment, plan, deployment, staged, forwards, *, procedure=contract
                for key in ("ip", "name", "uuid"))):
         raise ValueError("Knative workload requires exact admitted guest bindings")
     if (not isinstance(forwards, RegistryForwards)
-        or not isinstance(forwards.registry, OwnedRegistry)):
+        or not isinstance(forwards.registry, (OwnedRegistry, SharedRegistry))):
         raise ValueError("Knative workload requires typed owned registry forwards")
     registry = forwards.registry
-    if registry.listener_nonce is None or registry.loopback != registry.guest_authority:
+    if ((isinstance(registry, OwnedRegistry) and registry.listener_nonce is None)
+        or registry.loopback != registry.guest_authority):
         raise ValueError("Knative workload requires its authenticated loopback registry")
     forwarded = {guest.vm_id: guest for guest in forwards.guests}
     if (len(forwarded) != len(forwards.guests)
@@ -93,7 +94,8 @@ def _scope(experiment, plan, deployment, staged, forwards, *, procedure=contract
         if len(matches) != 1:
             raise ValueError("Missing or duplicate staged Knative workload image")
         image, = matches
-        expected = (registry.guest_authority + "/" + declaration.local_name.partition(":")[0]
+        destination = registry.destination(declaration)
+        expected = (registry.guest_authority + "/" + destination.partition(":")[0]
                     + "@" + declaration.source_digest)
         # pylint: disable=too-many-boolean-expressions
         if (image.local_name != declaration.local_name or image.immutable_ref != expected

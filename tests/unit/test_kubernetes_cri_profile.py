@@ -559,7 +559,8 @@ class CRIProfileTests(unittest.TestCase):
                 context.images, context.flannel_source = (), None
                 context.runner = object()
                 assets = SimpleNamespace(
-                    authority=request["authority"], flannel_manifest="unused",
+                    authority=request["authority"], software_repository=request["authority"],
+                    flannel_manifest="unused",
                     image=lambda _role: SimpleNamespace(immutable_ref=request["pause"]))
 
                 def query(_context, _guest, arguments, **_kwargs):
@@ -577,7 +578,7 @@ class CRIProfileTests(unittest.TestCase):
                     (cri, "admit", lambda _option: profile),
                     (cri, "_probe", lambda *_args: observed),
                     (cri, "snapshot", lambda *_args: self.fail("retained prepare is forbidden")),
-                    (runtime, "retained_kubernetes_assets", lambda *_args: assets),
+                    (runtime, "retained_kubernetes_assets", lambda *_args, **_kwargs: assets),
                     (runtime, "retained_query", query),
                     (runtime, "_readiness", lambda *_args, **_kw: None),
                     (runtime, "_check_guest_images",

@@ -29,7 +29,9 @@ from infrastructure.owned_registry import (
 )
 from infrastructure.pinned_image_registry import (
     RegctlTransport,
+    SharedRegistry,
     preflight_pinned_images,
+    preflight_shared_registry,
     require_cold_blob_budget,
     stage_pinned_images,
 )
@@ -93,6 +95,7 @@ class PilotAdmission:
     local_host: qemu_runtime.OwnerAdmission | None = None
     python_launcher: Path | None = None
     python_sha256: str | None = None
+    registry_namespace: str | None = None
 
 
 class PilotCleanupFailure(RuntimeError):
@@ -318,6 +321,7 @@ def prepare_invocation(experiment, *, output_dir=None, repo_root, prepared=None)
         paths.get('regctl'), paths.get('flannel_manifest'), paths['guest_python_bundle'],
         paths['guest_python_manifest'], tuple(remote), local,
         Path(sys.executable).absolute(), executable_sha,
+        registry_namespace=options.get('registry_namespace'),
     )
     _validate_host(admission)
     capacities = _admitted_capacities(experiment, admission)
@@ -377,6 +381,8 @@ def _record_invocation(directory, admission):
         'gateway': admission.gateway, 'registry_port': admission.registry_port,
         'max_declared_blob_bytes': admission.max_declared_blob_bytes,
     }
+    if admission.registry_namespace is not None:
+        document['registry_namespace'] = admission.registry_namespace
     write_private_receipt(directory/'invocation.json', canonical_json(document)+b'\n',
                           'invocation preparation')
 
@@ -565,6 +571,36 @@ def _base_recipes(experiment, prepared, admission, *, repo_root):
         owner: BaseRecipe(recipe.playbooks, {**recipe.variables, **identity})
         for owner, recipe in recipes.items()
     }
+
+
+def _shared_registry(admission, prepared):
+    options = prepared.experiment.provider.config
+    namespace = options.get('registry_namespace')
+    if (admission.registry_namespace != namespace
+        or admission.registry_port != options.get('registry_port', _REGISTRY_PORT)):
+        raise ValueError('Admitted registry differs from resolved configuration')
+    if namespace is None:
+        return None
+    software = tuple(image for phase in prepared.plan.phases if phase.phase == 'software'
+                     for image in phase.images)
+    return SharedRegistry(f'127.0.0.1:{admission.registry_port}', namespace, software)
+
+
+def _preflight_registry(admission, prepared):
+    shared = _shared_registry(admission, prepared)
+    if shared is None:
+        preflight_owned_registry(admission.registry_port)
+    else:
+        preflight_shared_registry(shared)
+
+
+def _enter_registry(stack, admission, prepared, directory, run_id, progress):
+    shared = _shared_registry(admission, prepared)
+    if shared is not None:
+        preflight_shared_registry(shared)
+        return shared
+    return _enter_owned(stack, owned_registry(directory, run_id.hex, admission.registry_port),
+                        'registry', progress)
 
 
 def _python_installation(bundle, target, directory, progress, *, ssh_key, known_hosts,
@@ -813,10 +849,7 @@ def _run_phases(
     targets = {vm_id: bound[vm_id] for vm_id in vm_ids}
     staged, forwards = (), None
     if declarations:
-        registry = _enter_owned(
-            stack, owned_registry(directory, run_id.hex, admission.registry_port),
-            "registry", progress,
-        )
+        registry = _enter_registry(stack, admission, prepared, directory, run_id, progress)
         staged = stage_pinned_images(
             batch, registry, transport,
             max_declared_blob_bytes=admission.max_declared_blob_bytes,
@@ -966,7 +999,7 @@ def run_pilot(
             require_cold_blob_budget(
                 batch, max_declared_blob_bytes=admission.max_declared_blob_bytes,
             )
-            preflight_owned_registry(admission.registry_port)
+            _preflight_registry(admission, prepared)
             launch = qemu_runtime.prepare(
                 experiment, repo_root=repo_root, base_recipes=recipes, **_owner_options(admission),
             )
@@ -1161,7 +1194,7 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
                 )
                 require_cold_blob_budget(batch,
                                          max_declared_blob_bytes=admission.max_declared_blob_bytes)
-                preflight_owned_registry(admission.registry_port)
+                _preflight_registry(admission, prepared)
             launch = qemu_runtime.prepare(experiment, repo_root=repo_root, base_recipes=recipes,
                                           **_owner_options(admission))
             if launch.addresses != frozenset(admission.reserved_ips):
@@ -1332,10 +1365,7 @@ def _resume_software(
     proofs = attest_sshd(deployment, vm_ids)
     with ExitStack() as inner:
         try:
-            registry = _enter_owned(
-                inner, owned_registry(directory, run_id.hex, admission.registry_port),
-                "registry", progress,
-            )
+            registry = _enter_registry(inner, admission, prepared, directory, run_id, progress)
             staged = stage_pinned_images(
                 batch, registry, transport,
                 max_declared_blob_bytes=admission.max_declared_blob_bytes,
@@ -1403,7 +1433,7 @@ def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root,
                 declarations, transport, mode=experiment.run.registry_refresh,
             )
             require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
-            preflight_owned_registry(admission.registry_port)
+            _preflight_registry(admission, prepared)
             launch = None
             if producer:
                 launch = qemu_runtime.prepare(
@@ -1711,7 +1741,8 @@ def _admit_prior_software(experiment, prepared, state, admission, directory, ima
         or state_raw != _private_bytes(root / "state.json")):
         raise ValueError("software predecessor changed while preserving evidence")
     return RetainedSoftwareEvidence(prior_prepared, state, source, sha(raw), images,
-                                    f"127.0.0.1:{admission.registry_port}")
+                                    f"127.0.0.1:{admission.registry_port}",
+                                    admission.registry_namespace)
 
 
 def _retained_network_bytes(admission, directory):
@@ -1801,7 +1832,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
             batch = preflight_pinned_images(declarations, transport,
                                             mode=experiment.run.registry_refresh)
             require_cold_blob_budget(batch, max_declared_blob_bytes=admission.max_declared_blob_bytes)
-            preflight_owned_registry(admission.registry_port)
+            _preflight_registry(admission, prepared)
             directory = admission.evidence_root / run_id.hex
             directory.mkdir(mode=0o700)
             validate_registry_invocation(directory, run_id.hex, admission.registry_port)
@@ -1855,8 +1886,8 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
                     ids = tuple(sorted({i for image in declarations for i in image.target_vm_ids}))
                     targets = {guest.vm_id: guest for guest in deployment.bindings if guest.vm_id in ids}
                     proofs = attest_sshd(deployment, ids)
-                    registry = _enter_owned(resources, owned_registry(directory, run_id.hex,
-                                            admission.registry_port), "registry", progress)
+                    registry = _enter_registry(
+                        resources, admission, prepared, directory, run_id, progress)
                     staged = stage_pinned_images(batch, registry, transport,
                                 max_declared_blob_bytes=admission.max_declared_blob_bytes)
                     forwards = _enter_owned(resources, registry_forwards(

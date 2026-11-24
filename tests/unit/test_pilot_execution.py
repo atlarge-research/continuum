@@ -13,7 +13,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from jinja2 import Environment
 import yaml
@@ -2452,6 +2452,33 @@ class PilotExecutionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'registry port.*configuration'):
             _base_recipes(self.experiment, prepare_lock(self.experiment), admission,
                           repo_root=Path(__file__).resolve().parents[2])
+
+    def test_shared_registry_uses_original_software_images_without_a_daemon_lifecycle(self):
+        namespace = 'continuum/course'
+        experiment = replace(self.experiment, provider=replace(
+            self.experiment.provider, config={**self.experiment.provider.config,
+                                              'registry_namespace': namespace}))
+        prepared = prepare_lock(experiment)
+        admission = replace(load_admission(self.path), registry_namespace=namespace)
+        with (
+            ExitStack() as stack,
+            patch.object(pilot_execution, 'preflight_shared_registry') as preflight,
+            patch.object(pilot_execution, 'preflight_owned_registry') as owned_preflight,
+            patch.object(pilot_execution, 'owned_registry') as owned,
+        ):
+            pilot_execution._preflight_registry(admission, prepared)
+            registry = pilot_execution._enter_registry(
+                stack, admission, prepared, self.evidence, uuid4(), None)
+        expected = tuple(image for phase in prepared.plan.phases if phase.phase == 'software'
+                         for image in phase.images)
+        self.assertTrue(expected)
+        self.assertEqual(registry, pinned_image_registry.SharedRegistry(
+            '127.0.0.1:5000', namespace, expected))
+        self.assertEqual(preflight.call_count, 2)
+        owned_preflight.assert_not_called()
+        owned.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'registry differs'):
+            pilot_execution._shared_registry(replace(admission, registry_namespace=None), prepared)
 
     def test_cold_budget_counts_unique_aliases_but_not_unique_source_images(self):
         declaration = prepare_lock(self.experiment).plan.phases[1].images[0]

@@ -239,8 +239,9 @@ def _bound_images(experiment, plan, deployment, staged, forwards, owner, declara
         and image.identity.config_digest == declaration.expected_config_digest
         and image.identity.platform == declaration.platform
         and image.immutable_ref == (
-            f"{forwards.registry.guest_authority}/{declaration.local_name.partition(':')[0]}"
-            f"@{declaration.source_manifest_digest}"
+            forwards.registry.guest_authority + "/"
+            + forwards.registry.destination(declaration).partition(":")[0]
+            + f"@{declaration.source_manifest_digest}"
         )
         for vm_id in declaration.target_vm_ids
     }
@@ -254,6 +255,7 @@ def _bound_images(experiment, plan, deployment, staged, forwards, owner, declara
         matches = [image for image in staged if (owner, role) in image.bindings]
         ref = verified_image_ref(
             phase.images, refs, forwards.registry.guest_authority, owner, role,
+            mapped_repository=forwards.registry.destination(declaration),
         )
         if len(matches) != 1:
             raise ValueError(f"Missing or duplicate staged {role} identity")
