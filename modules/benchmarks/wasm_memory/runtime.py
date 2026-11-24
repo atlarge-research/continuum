@@ -351,8 +351,9 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
     return request
 
 
-def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset()):
-    """Bind the current shim group and configured runc route without inventing exec history."""
+def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset(),
+                  sandbox_processes=None):
+    """Bind current runtime daemons and the Wasmtime shared sandbox task handles."""
     if arm == 'shim-wasmtime':
         census = record.get('shim_census', {})
         require(set(record['shims']) == sandboxes
@@ -385,6 +386,15 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
+        if arm == 'shim-wasmtime':
+            require(sandbox_processes is not None and set(sandbox_processes) == sandboxes,
+                    'Wasmtime sandbox task handle set differs')
+            task = sandbox_processes[sid]
+            require(task['boot_id'] == boot and task['host_pid'] == shim['pid']
+                    and task['start_ticks'] == shim['start_ticks']
+                    and task['executable_sha256'] == shim['sha256']
+                    and task['executable'] == shim['executable'],
+                    'Wasmtime shim does not match the current sandbox task handle')
 
 
 def check_wamr_executable(record):
@@ -795,7 +805,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         return rows
 
     def bind(self, rows):
-        """Join current API UIDs through CRI/ctr to the runc shim and live Python process."""
+        """Join current API UIDs through CRI/ctr to runtime daemons and live task handles."""
         # pylint: disable=too-many-locals
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
@@ -892,14 +902,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'Python process identity differs')
             processes[cid] = process
             if self.arm == 'shim-wasmtime':
-                pause_pid = sandbox['info']['pid']
-                require(isinstance(pause_pid, int) and not isinstance(pause_pid, bool)
-                        and pause_pid > 0, 'invalid sandbox task PID')
-                pause = json.loads(self.command(self.worker,
+                sandbox_pid = sandbox['info']['pid']
+                require(isinstance(sandbox_pid, int) and not isinstance(sandbox_pid, bool)
+                        and sandbox_pid > 0, 'invalid sandbox task PID')
+                sandbox_native = json.loads(self.command(self.worker,
                     ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
-                    payload=canonical_json({'action': 'process', 'pid': pause_pid})))
-                sandbox_processes[sid] = raw_trace.process_identity(pause, boot=boot)
-                require(sandbox_processes[sid]['host_pid'] == pause_pid,
+                    payload=canonical_json({'action': 'process', 'pid': sandbox_pid})))
+                sandbox_processes[sid] = raw_trace.process_identity(sandbox_native, boot=boot)
+                require(sandbox_processes[sid]['host_pid'] == sandbox_pid,
                         'sandbox task PID differs')
             require(self.application_log(pod, stage='started') == [
                 'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
@@ -924,10 +934,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
                 'binary': '' if self.arm != 'runc-python' else
                     runtime.get('options', {}).get('BinaryName', ''),
-                'arm': self.arm, 'task_pids': sorted(row['host_pid'] for row in all_tasks.values()),
+                'arm': self.arm, 'task_pids': sorted(row['host_pid'] for row in processes.values()),
                 'shim_path': wamr.check_runtime.SHIM_PATH})))
         check_runtime(native, boot, sandboxes, arm=self.arm,
-                      task_pids={row['host_pid'] for row in all_tasks.values()})
+                      task_pids={row['host_pid'] for row in processes.values()},
+                      sandbox_processes=sandbox_processes)
         if self.arm == 'crun-wamr':
             observed = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', WAMR_PROCESS),
@@ -993,8 +1004,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     if self.proof:
                         process_rows = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                             for row in self.proof['application_processes'].values()]
-                        process_rows += [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
-                            for row in self.proof.get('sandbox_processes', {}).values()]
+                        if self.arm != 'shim-wasmtime':
+                            process_rows += [{'pid': row['host_pid'],
+                                'start_ticks': row['start_ticks']}
+                                for row in self.proof.get('sandbox_processes', {}).values()]
                         process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
                             for row in self.proof['runtime']['shims'].values()]
                         gone = json.loads(self.command(self.worker,
