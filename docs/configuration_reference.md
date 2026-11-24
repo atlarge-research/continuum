@@ -294,7 +294,7 @@ Observability source, decoded controller responses, normalized verification and 
 
 Accepted module types:
 
-- Orchestrators: `none`, `kubernetes`, `kubeedge`, `kubecontrol`, `kube_kata`, `mist`
+- Executable orchestrators: `none`, `kubernetes`, `kubeedge`, `kubecontrol`, `kube_kata`. Historical schema inspection recognizes `mist`, but runtime dispatch rejects that standalone edge-tier selector; use explicit paired endpoint groups with `endpoint_runtime`.
 - Addons: `endpoint_runtime`, `observability`
 
 Current module config keys:
@@ -306,7 +306,7 @@ Current module config keys:
 | `kubeedge` | `cache_worker`, `kube_version` |
 | `kubecontrol` | `cache_worker`, `kube_version`, `kube_deployment` |
 | `kube_kata` | `cache_worker`, `kube_version`, `kube_deployment`, `runtime`, `runtime_filesystem` |
-| `mist` | none |
+| `mist` | Retired standalone edge-tier execution; historical schema recognition only |
 | `endpoint_runtime` | none |
 | `observability` | none |
 
@@ -402,8 +402,8 @@ Runnable experiment examples:
 - `configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml`
 - `configs/experiments/parity/qemu_kubeedge_image/06_kubeedge_image_classification.yaml`
 - `configs/experiments/parity/qemu_kubeedge_software/06_kubeedge_software.yaml`
-- `configs/experiments/parity/qemu_mist_image/07_mist_image_classification.yaml`
-- `configs/experiments/parity/qemu_mist_software/07_mist_software.yaml`
+- [Historical standalone Mist 07_mist_image_classification.yaml](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configs/experiments/parity/qemu_mist_image/07_mist_image_classification.yaml)
+- [Historical standalone Mist 07_mist_software.yaml](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configs/experiments/parity/qemu_mist_software/07_mist_software.yaml)
 - `configs/experiments/smoke/infra_one_vm.yaml`
 - `configs/experiments/smoke/network_netperf_two_vm.yaml`
 - `configs/experiments/smoke/software_k8s_two_vm.yaml`
@@ -427,7 +427,7 @@ Shipped environment and software profiles:
 - `configs/profiles/software/kubecontrol.yaml`
 - `configs/profiles/software/kubeedge-endpoint-runtime.yaml`
 - `configs/profiles/software/kubeedge.yaml`
-- `configs/profiles/software/mist-endpoint-runtime.yaml`
+- [Historical standalone Mist mist-endpoint-runtime.yaml](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configs/profiles/software/mist-endpoint-runtime.yaml)
 - `configs/profiles/software/none-edge.yaml`
 - `configs/profiles/software/none-endpoint.yaml`
 - `configs/profiles/software/none.yaml`

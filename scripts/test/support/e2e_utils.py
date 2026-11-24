@@ -21,9 +21,12 @@ from uuid import UUID
 import yaml
 
 from infrastructure.machine import Machine
-from input.configuration import resume_contract, run_schema_validation, validation_utils, yaml_parser
+from input.configuration import (
+    module_registry, resume_contract, run_schema_validation, validation_utils, yaml_parser,
+)
 
-_ORCHESTRATOR_MODULE_TYPES = ("none", "kubernetes", "kubeedge", "kubecontrol", "kube_kata", "mist")
+# Raw historical inspection still recognizes Mist; executable dispatch rejects it.
+_ORCHESTRATOR_MODULE_TYPES = module_registry.ORCHESTRATOR_MODULE_TYPES
 _VERIFY_NETWORK_PROFILES = None
 
 

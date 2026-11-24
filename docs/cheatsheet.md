@@ -51,8 +51,6 @@ For `registry_refresh: missing` suites, runtime does not need host-side Docker w
 | `sh scripts/test/run_smoke_host.sh qemu_k8s_image_parity` | Run the QEMU Kubernetes image-classification old-main parity suite after the local registry cache is primed |
 | `sh scripts/test/run_smoke_host.sh qemu_kubeedge_software_parity` | Run the QEMU KubeEdge software-only parity suite as the normal user |
 | `sh scripts/test/run_smoke_host.sh qemu_kubeedge_image_parity` | Run the full QEMU KubeEdge image-classification parity suite after the local registry cache is primed |
-| `sh scripts/test/run_smoke_host.sh qemu_mist_software_parity` | Run the QEMU Mist software-only parity suite as the normal user |
-| `sh scripts/test/run_smoke_host.sh qemu_mist_image_parity` | Run the full QEMU Mist image-classification parity suite after the local registry cache is primed |
 | `sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity` | Run the QEMU endpoint-runtime software-only parity suite as the normal user |
 | `sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity` | Run the full QEMU endpoint image-classification parity suite after the local registry cache is primed |
 

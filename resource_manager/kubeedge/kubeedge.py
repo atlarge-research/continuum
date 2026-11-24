@@ -16,7 +16,6 @@ def add_options(config):
     Returns:
         list(list()): Options to add
     """
-    # Mist doesn't have cache worker, only KubeEdge
     if config_access.orchestrator_name(config) != "kubeedge":
         return None
 
@@ -32,27 +31,22 @@ def verify_options(parser, config):
         parser (ArgumentParser): Argparse object
         config (ConfigParser): ConfigParser object
     """
-    # Future cleanup: split KubeEdge and Mist into separate resource-manager modules.
+    if config_access.orchestrator_name(config) == "mist":
+        parser.error("Standalone edge-tier Mist execution is retired; use explicit paired "
+                     "endpoint groups with endpoint_runtime")
     if config_access.orchestrator_name(config) == "kubeedge" and (
         config["infrastructure"]["cloud_nodes"] != 1
         or config["infrastructure"]["edge_nodes"] == 0
         or config["infrastructure"]["endpoint_nodes"] < 0
     ):
         parser.error("ERROR: KubeEdge requires #clouds=1, #edges>=1, #endpoints>=0")
-    elif config_access.orchestrator_name(config) == "mist" and (
-        config["infrastructure"]["cloud_nodes"] != 0
-        or config["infrastructure"]["edge_nodes"] == 0
-        or config["infrastructure"]["endpoint_nodes"] == 0
-    ):
-        # Mist, shares KubeEdge code for now
-        parser.error("ERROR: Mist requires #clouds==0, #edges>=1, #endpoints>=1")
 
     if config["infrastructure"]["endpoint_nodes"] % config["infrastructure"]["edge_nodes"] != 0:
         parser.error("ERROR: KubeEdge requires #edges %% #endpoints == 0")
 
 
 def start(runner):
-    """[INTERFACE] Execute kubeedge/mist software-phase installation.
+    """[INTERFACE] Execute KubeEdge software-phase installation.
 
     Args:
         runner (AnsibleRunner): Shared Ansible runner with config and machine state.
@@ -63,7 +57,7 @@ def start(runner):
 
 
 def base_install_playbook(config, tier):
-    """[INTERFACE] Return kubeedge/mist base-install playbook for a tier.
+    """[INTERFACE] Return KubeEdge base-install playbook for a tier.
 
     Args:
         config (dict): Parsed configuration.
@@ -75,14 +69,14 @@ def base_install_playbook(config, tier):
     if tier not in ("cloud", "edge"):
         return None
 
-    if config_access.orchestrator_name(config) in ("kubeedge", "mist"):
+    if config_access.orchestrator_name(config) == "kubeedge":
         return "playbooks/resource_manager/kubeedge_base_install.yml"
 
     return None
 
 
 def build_phase_plan(config):
-    """[INTERFACE] Build software-phase plan entries for kubeedge/mist RM.
+    """[INTERFACE] Build software-phase plan entries for KubeEdge.
 
     Args:
         config (dict): Parsed configuration.
@@ -91,13 +85,8 @@ def build_phase_plan(config):
         list[PlanEntry]: Ordered software-phase execution entries.
     """
     if config_access.orchestrator_name(config) == "mist":
-        return [
-            plans.PlanEntry(
-                kind="playbook",
-                playbook="playbooks/resource_manager/mist_install.yml",
-                legacy_target_groups=("edges",),
-            )
-        ]
+        raise ValueError("Standalone edge-tier Mist execution is retired; use explicit paired "
+                         "endpoint groups with endpoint_runtime")
 
     return [
         plans.PlanEntry(

@@ -9,6 +9,15 @@ import sys
 from input.configuration import config_access
 
 
+def reject_retired_mist(parser, config):
+    """Reject executable legacy Mist selections without importing runtime modules."""
+    modules = config.get("domains", {}).get("software", {}).get("modules", ())
+    if (config.get("benchmark", {}).get("resource_manager") == "mist"
+            or any(module.get("type") == "mist" for module in modules)):
+        parser.error("Standalone edge-tier Mist execution is retired; use explicit paired "
+                     "endpoint groups with endpoint_runtime")
+
+
 def _needs_local_registry(config):
     """Return whether runtime constants must include the local registry endpoint."""
     if not config_access.infra_only(config):
@@ -56,6 +65,7 @@ def load_provider(parser, provider):
 
 def dynamic_import(parser, config):
     """Find implementation modules for provider, orchestrator, and application."""
+    reject_retired_mist(parser, config)
     _reject_unsupported_multi_stage_pipeline(parser, config)
 
     config["module"] = {
@@ -82,10 +92,6 @@ def dynamic_import(parser, config):
         if orchestrator_name in dirs:
             config["module"]["resource_manager"] = importlib.import_module(
                 "resource_manager.%s.%s" % ((orchestrator_name,) * 2)
-            )
-        elif orchestrator_name == "mist":
-            config["module"]["resource_manager"] = importlib.import_module(
-                "resource_manager.%s.%s" % (("kubeedge",) * 2)
             )
         else:
             parser.error(

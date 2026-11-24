@@ -855,7 +855,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             )
             self.assertIn(str(smoke_base_root / "qemu_kubeedge_software_parity"), result.stdout)
 
-    def test_run_smoke_qemu_mist_software_parity_uses_suite_runner(self):
+    def test_run_smoke_qemu_mist_software_parity_is_retired(self):
         with tempfile.TemporaryDirectory() as tempdir:
             temp_root = Path(tempdir)
             runner_home = temp_root / "runner-home"
@@ -882,12 +882,8 @@ class HostRunnerScriptTests(unittest.TestCase):
                 },
             )
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite qemu_mist_software_parity --base-path",
-                result.stdout,
-            )
-            self.assertIn(str(smoke_base_root / "qemu_mist_software_parity"), result.stdout)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("PYARGS:", result.stdout)
 
     def test_run_smoke_qemu_kubeedge_image_parity_uses_suite_runner(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -923,7 +919,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             )
             self.assertIn(str(smoke_base_root / "qemu_kubeedge_image_parity"), result.stdout)
 
-    def test_run_smoke_qemu_mist_image_parity_uses_suite_runner(self):
+    def test_run_smoke_qemu_mist_image_parity_is_retired(self):
         with tempfile.TemporaryDirectory() as tempdir:
             temp_root = Path(tempdir)
             runner_home = temp_root / "runner-home"
@@ -950,12 +946,8 @@ class HostRunnerScriptTests(unittest.TestCase):
                 },
             )
 
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite qemu_mist_image_parity --base-path",
-                result.stdout,
-            )
-            self.assertIn(str(smoke_base_root / "qemu_mist_image_parity"), result.stdout)
+            self.assertNotEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("PYARGS:", result.stdout)
 
     def test_run_smoke_qemu_endpoint_software_parity_uses_suite_runner(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -1242,7 +1234,8 @@ class RetainedResultTailTests(unittest.TestCase):
                 self.assertEqual(result.stdout, b"")
 
     def test_rejects_unknown_scenarios_and_aggregate_root(self):
-        for scenario in ("unknown", "../evil", "/tmp/evil", "operational_regression"):
+        for scenario in ("unknown", "../evil", "/tmp/evil", "operational_regression",
+                         "qemu_mist_software_parity", "qemu_mist_image_parity"):
             with self.subTest(scenario=scenario):
                 self.assertNotEqual(self._tail(scenario).returncode, 0)
 
@@ -1251,7 +1244,6 @@ class RetainedResultTailTests(unittest.TestCase):
                      "benchmark_k8s_resume", "network_validation", "qemu_infra_parity",
                      "qemu_k8s_nobench_parity", "qemu_k8s_image_parity",
                      "qemu_kubeedge_software_parity", "qemu_kubeedge_image_parity",
-                     "qemu_mist_software_parity", "qemu_mist_image_parity",
                      "qemu_endpoint_software_parity", "qemu_endpoint_image_parity",
                      "qemu_kubecontrol_empty_parity",
                      "qemu_kubecontrol_empty_trace_parity", "qemu_kube_kata_empty_startup_parity",

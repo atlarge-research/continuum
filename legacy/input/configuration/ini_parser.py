@@ -62,6 +62,7 @@ def dynamic_import(parser, config):
         parser (ArgumentParser): Argparse object
         config (dict): Parsed configuration
     """
+    runtime_module_loader.reject_retired_mist(parser, config)
     config["module"] = {
         "provider": runtime_module_loader.load_provider(parser, config["infrastructure"]["provider"]),
         "resource_manager": False,
@@ -78,13 +79,6 @@ def dynamic_import(parser, config):
         if orchestrator_name in dirs:
             config["module"]["resource_manager"] = importlib.import_module(
                 "resource_manager.%s.%s" % ((orchestrator_name,) * 2)
-            )
-        elif orchestrator_name == "mist":
-            # Mist provider uses KubeEdge
-            # TODO: Make a separate Mist provider
-            #       Mist already has its own Ansible file, should be easy
-            config["module"]["resource_manager"] = importlib.import_module(
-                "resource_manager.%s.%s" % (("kubeedge",) * 2)
             )
 
         # Now for applications
@@ -506,6 +500,8 @@ def start(parser, arg):
     """
     input_config = configparser.ConfigParser()
     input_config.read(arg)
+    runtime_module_loader.reject_retired_mist(parser, {"benchmark": {
+        "resource_manager": input_config.get("benchmark", "resource_manager", fallback="")}})
     if input_config.get("execution_model", "model", fallback="").strip().lower() == "openfaas":
         parser.error("OpenFaaS execution is retired; use the qualified Knative serverless workflow")
 

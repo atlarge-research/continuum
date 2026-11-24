@@ -519,7 +519,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
 
             self.assertEqual(check_release_claims.find_release_claim_issues(root), [])
 
-    def test_exact_certified_mist_application_row_is_allowed(self):
+    def test_retired_standalone_mist_certification_claim_is_reported(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
             self._write_public_docs(
@@ -532,7 +532,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 },
             )
 
-            self.assertEqual(check_release_claims.find_release_claim_issues(root), [])
+            self.assertTrue(check_release_claims.find_release_claim_issues(root))
 
     def test_full_qemu_parity_claim_is_reported(self):
         with tempfile.TemporaryDirectory() as tempdir:

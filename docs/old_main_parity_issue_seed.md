@@ -12,7 +12,12 @@ Rows listed here are not release-supported. Under the current checked contract, 
 
 ## 2. QEMU Application Parity
 
-No non-ready QEMU application parity rows remain in this seed. `P-QEMU-10` left this document after exact retained VM/application evidence certified it in `docs/release_certification_matrix.md`.
+Standalone edge-tier Mist is retired. The following historical rows preserve its dated evidence without making its old suites runnable. Canonical paired endpoint Mist retains separate qualification.
+
+| Row | Current Status | Issue Seed | Matrix Certification Action |
+| --- | --- | --- | --- |
+| `P-QEMU-07-SW` | `historical` | Preserve the exact historical standalone Mist input and dated evidence; track canonical paired endpoint qualification separately. | Standalone edge-tier Mist is retired. This does not certify the full P-QEMU-07 application row. Preserve dated evidence in `docs/release_evidence_qemu_mist_software_2026-07-08.md` and pinned historical inputs; canonical paired endpoint Mist has separate development evidence and acceptance gates. |
+| `P-QEMU-07` | `historical` | Preserve the exact historical standalone Mist input and dated evidence; track canonical paired endpoint qualification separately. | Standalone edge-tier Mist is retired. Preserve dated evidence in `docs/release_evidence_qemu_mist_image_2026-07-08.md` and pinned historical inputs; canonical paired endpoint Mist has separate development evidence and acceptance gates. |
 
 ## 3. Cloud Provider Parity
 

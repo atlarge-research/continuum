@@ -14,6 +14,29 @@ from scripts.test import check_release_matrix
 
 
 class CheckReleaseMatrixTests(unittest.TestCase):
+    def test_retired_mist_rows_cannot_be_promoted_to_ready_status(self):
+        # pylint: disable=protected-access
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "scripts/test").mkdir(parents=True)
+            (root / "scripts/test/test_config.json").write_text('{"test_suites": {}}')
+            for row, kind, filename in (
+                ("P-QEMU-07", "image", "image_classification"),
+                ("P-QEMU-07-SW", "software", "software"),
+            ):
+                text = (
+                    "## 4. Old Main Parity Matrix\n\n"
+                    f"| {row} | legacy | Mist | "
+                    f"`configs/experiments/parity/qemu_mist_{kind}/07_mist_{filename}.yaml`; "
+                    f"suite `qemu_mist_{kind}_parity` | `historical` | pinned evidence |\n"
+                )
+                self.assertEqual(check_release_matrix._claim_reference_issues(root, text), [])
+                for status in ("certified", "certified-candidate", "core-ready"):
+                    with self.subTest(row=row, status=status):
+                        issues = check_release_matrix._claim_reference_issues(
+                            root, text.replace("`historical`", f"`{status}`"))
+                        self.assertIn("retired-mist-row-status", {issue.kind for issue in issues})
+
     def test_retired_references_are_provenance_only_for_exact_historical_rows(self):
         # pylint: disable=protected-access
         config = (

@@ -40,7 +40,12 @@ KNOWN_ROOT_PATHS = (
     "requirements.txt",
 )
 
-OPENFAAS_EVIDENCE_ROWS = {
+HISTORICAL_EVIDENCE_ROWS = {
+    "release_evidence_qemu_mist_image_2026-06-02.md": "P-QEMU-07",
+    "release_evidence_qemu_mist_image_2026-07-08.md": "P-QEMU-07",
+    "release_evidence_qemu_mist_software_2026-05-31.md": "P-QEMU-07-SW",
+    "release_evidence_qemu_mist_software_2026-06-02.md": "P-QEMU-07-SW",
+    "release_evidence_qemu_mist_software_2026-07-08.md": "P-QEMU-07-SW",
     "release_evidence_qemu_openfaas_image_2026-07-08.md": "P-QEMU-10",
     "release_evidence_qemu_openfaas_image_local_2026-06-02.md": "P-QEMU-10-APP-LOCAL",
     "release_evidence_qemu_openfaas_image_local_2026-07-08.md": "P-QEMU-10-APP-LOCAL",
@@ -54,10 +59,12 @@ def historical_references(doc_name: str) -> set[str]:
     """Return the retired source paths recorded by these frozen release documents."""
     if doc_name == "release_certification_matrix.md":
         return {ref for refs in RETIRED_ROW_REFERENCES.values() for ref in refs}
-    row = OPENFAAS_EVIDENCE_ROWS.get(doc_name)
+    row = HISTORICAL_EVIDENCE_ROWS.get(doc_name)
     if row is None:
         return set()
-    return {*RETIRED_ROW_REFERENCES[row], "configs/profiles/software/k8s-openfaas.yaml"}
+    profile = ("mist-endpoint-runtime.yaml" if row.startswith("P-QEMU-07")
+               else "k8s-openfaas.yaml")
+    return {*RETIRED_ROW_REFERENCES[row], "configs/profiles/software/" + profile}
 
 
 @dataclass(frozen=True)

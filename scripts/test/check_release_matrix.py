@@ -74,8 +74,6 @@ REQUIRED_M1_PRE_TAG_COMMANDS = (
     "sh scripts/test/run_smoke_host.sh qemu_k8s_nobench_parity",
     "sh scripts/test/run_smoke_host.sh qemu_kubeedge_software_parity",
     "sh scripts/test/run_smoke_host.sh qemu_kubeedge_image_parity",
-    "sh scripts/test/run_smoke_host.sh qemu_mist_software_parity",
-    "sh scripts/test/run_smoke_host.sh qemu_mist_image_parity",
     "sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity",
     "sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity",
 )
@@ -228,6 +226,14 @@ PRETAG_WRAPPER_COMMAND_BY_SUITE = {
 # Retired inputs remain exact provenance for the frozen July matrix rows, not
 # runnable inventory or current release obligations. Other references still fail.
 RETIRED_ROW_REFERENCES = {
+    "P-QEMU-07": (
+        "configs/experiments/parity/qemu_mist_image/07_mist_image_classification.yaml",
+        "qemu_mist_image_parity",
+    ),
+    "P-QEMU-07-SW": (
+        "configs/experiments/parity/qemu_mist_software/07_mist_software.yaml",
+        "qemu_mist_software_parity",
+    ),
     "P-QEMU-10": (
         "configuration/tests/qemu/10_kubernetes-openfaas.cfg",
         "configs/experiments/parity/qemu_openfaas_image/10_openfaas_image_classification.yaml",
@@ -589,6 +595,12 @@ def _claim_reference_issues(root: Path, text: str) -> list[MatrixIssue]:
 
     for cells in _claim_table_rows(text):
         row_id = cells[0] if cells else "<unknown>"
+        if (row_id in ("P-QEMU-07", "P-QEMU-07-SW")
+                and _primary_status_label(cells[4]) != "historical"):
+            issues.append(MatrixIssue(
+                "retired-mist-row-status",
+                f"{row_id} must remain historical after standalone Mist retirement",
+            ))
         reference_cells = cells[1:4]
         config_paths = sorted(
             {

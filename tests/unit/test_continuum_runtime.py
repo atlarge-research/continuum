@@ -4612,6 +4612,39 @@ class ResumeStateTests(unittest.TestCase):
 
 
 class AddonCompatibilityTests(unittest.TestCase):
+    def test_both_dispatchers_reject_standalone_mist_before_effects(self):
+        from legacy.input.configuration import ini_parser
+
+        for loader in (runtime_module_loader, ini_parser):
+            with self.subTest(loader=loader.__name__):
+                config = {"infrastructure": {"provider": "qemu", "infra_only": True},
+                          "benchmark": {"resource_manager": "mist"},
+                          "domains": {"run": {"targets": ["infrastructure"],
+                                              "prepare_for_resume": False},
+                                      "software": {"modules": [
+                                          {"id": "old", "type": "mist", "config": {}}]}}}
+                with (mock.patch.object(loader.importlib, "import_module") as load,
+                      mock.patch.object(ini_parser.config_access, "workload_name", create=True)):
+                    with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                        with self.assertRaises(SystemExit):
+                            loader.dynamic_import(argparse.ArgumentParser(), config)
+                self.assertIn("Standalone edge-tier Mist execution is retired", stderr.getvalue())
+                load.assert_not_called()
+                self.assertNotIn("module", config)
+
+    def test_legacy_ini_rejects_standalone_mist_before_bootstrap(self):
+        from legacy.input.configuration import ini_parser
+
+        with tempfile.TemporaryDirectory() as temporary:
+            source = pathlib.Path(temporary) / "historical.cfg"
+            source.write_text("[benchmark]\nresource_manager = mist\n", encoding="utf-8")
+            with mock.patch.object(ini_parser, "parse_infrastructure") as parse:
+                with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                    with self.assertRaises(SystemExit):
+                        ini_parser.start(argparse.ArgumentParser(), str(source))
+            self.assertIn("Standalone edge-tier Mist execution is retired", stderr.getvalue())
+            parse.assert_not_called()
+
     def test_legacy_ini_rejects_deferred_provider_before_runtime_bootstrap(self):
         from legacy.input.configuration import ini_parser
 

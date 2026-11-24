@@ -16,6 +16,21 @@ from input.configuration import module_registry, selector_scope, validation_util
 
 
 class YamlParserTests(unittest.TestCase):
+    def test_standalone_mist_is_historical_but_runtime_rejects_before_import(self):
+        from input.configuration import runtime_module_loader
+
+        self.assertIn("mist", module_registry.SUPPORTED_MODULE_TYPES)
+        for targets in (["infrastructure"], ["infrastructure", "software"]):
+            with self.subTest(targets=targets), tempfile.TemporaryDirectory() as temporary:
+                modules = [{"id": "mist-main", "type": "mist",
+                            "assign_to": {"match": {"cluster": "cloud-1"}}, "config": {}}]
+                experiment, _ = self._build_triplet(
+                    Path(temporary), temporary, modules=modules, run_targets=targets)
+                with mock.patch.object(runtime_module_loader.importlib, "import_module") as load:
+                    error = self._parse_error(experiment)
+                self.assertIn("Standalone edge-tier Mist execution is retired", error)
+                load.assert_not_called()
+
     def test_openfaas_module_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             modules = [

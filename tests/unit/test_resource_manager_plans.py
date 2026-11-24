@@ -23,7 +23,6 @@ EXPECTED_LEGACY_TARGETS = {
     "playbooks/resource_manager/k8s_observability.yml": ("cloudcontroller",),
     "playbooks/resource_manager/kata_setup.yml": ("cloudcontroller", "clouds", "edges"),
     "playbooks/resource_manager/kubeedge_cluster.yml": ("cloudcontroller", "edges"),
-    "playbooks/resource_manager/mist_install.yml": ("edges",),
     "playbooks/resource_manager/endpoint_install.yml": ("endpoints",),
 }
 
@@ -372,6 +371,11 @@ class SoftwarePhasePlanTests(unittest.TestCase):
         self.assertIn("command plan entry", str(exc.exception))
         self.assertIn("scope cannot be proven", str(exc.exception))
 
+    def test_legacy_mist_plan_fails_without_kubeedge_fallback(self):
+        config = _config(modules=[_module("old-mist", "mist")])
+        with self.assertRaisesRegex(ValueError, "Standalone edge-tier Mist execution is retired"):
+            kubeedge.build_phase_plan(config)
+
     def test_every_emitted_software_playbook_declares_approved_target_groups(self):
         emitted_entries = []
 
@@ -388,7 +392,7 @@ class SoftwarePhasePlanTests(unittest.TestCase):
             )
             emitted_entries.extend(rm_module.build_phase_plan(config))
 
-        for module_type in ("kubeedge", "mist"):
+        for module_type in ("kubeedge",):
             config = _config(modules=[_module("orchestrator", module_type)])
             emitted_entries.extend(kubeedge.build_phase_plan(config))
 

@@ -186,8 +186,6 @@ run_capture prereq_qemu_k8s_nobench_parity "QEMU Kubernetes no-benchmark parity 
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_k8s_nobench_parity
 run_capture prereq_qemu_kubeedge_software_parity "QEMU KubeEdge software parity suite prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_kubeedge_software_parity
-run_capture prereq_qemu_mist_software_parity "QEMU Mist software parity suite prerequisites" optional \
-    "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_mist_software_parity
 run_capture prereq_qemu_endpoint_software_parity "QEMU endpoint-runtime software parity suite prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_endpoint_software_parity
 run_capture prereq_qemu_kubecontrol_empty_parity "QEMU kubecontrol empty parity suite prerequisites" optional \
@@ -217,8 +215,6 @@ run_capture prereq_qemu_k8s_image_parity "QEMU Kubernetes image parity registry-
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_k8s_image_parity
 run_capture prereq_qemu_kubeedge_image_parity "QEMU KubeEdge image parity registry-cache prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_kubeedge_image_parity
-run_capture prereq_qemu_mist_image_parity "QEMU Mist image parity registry-cache prerequisites" optional \
-    "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_mist_image_parity
 run_capture prereq_qemu_endpoint_image_parity "QEMU endpoint image parity registry-cache prerequisites" optional \
     "$PYTHON" -B scripts/test/run_tests.py --check-prereqs --suite qemu_endpoint_image_parity
 

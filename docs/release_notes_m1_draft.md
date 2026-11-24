@@ -19,8 +19,6 @@ Use these documents as the release evidence set:
 5. `docs/release_evidence_qemu_k8s_nobench_2026-07-08.md`
 6. `docs/release_evidence_qemu_kubeedge_software_2026-07-08.md`
 7. `docs/release_evidence_qemu_kubeedge_image_2026-07-08.md`
-8. `docs/release_evidence_qemu_mist_software_2026-07-08.md`
-9. `docs/release_evidence_qemu_mist_image_2026-07-08.md`
 10. `docs/release_evidence_qemu_endpoint_software_2026-07-08.md`
 11. `docs/release_evidence_qemu_endpoint_image_2026-07-08.md`
 12. `docs/release_evidence_qemu_openfaas_software_2026-07-08.md`
@@ -57,8 +55,6 @@ This milestone certifies the following local QEMU/libvirt rows:
 | `P-QEMU-09` | Old-main QEMU Kubernetes no-benchmark parity row |
 | `P-QEMU-06-SW` | KubeEdge software-only subset of old-main P-QEMU-06 |
 | `P-QEMU-06` | Full KubeEdge image-classification application parity row |
-| `P-QEMU-07-SW` | Mist software-only subset of old-main P-QEMU-07 |
-| `P-QEMU-07` | Full Mist image-classification application parity row |
 | `P-QEMU-08-SW` | Endpoint-runtime software-only subset of old-main P-QEMU-08 |
 | `P-QEMU-08` | Full endpoint image/runtime application parity row |
 | `P-QEMU-10-SW-LOCAL` | Single-host CPU-capped OpenFaaS software-only subset of old-main P-QEMU-10 |
@@ -70,6 +66,8 @@ These rows are certified only for the exact configs, profiles, host context, run
 ## 4. What This Milestone Does Not Certify
 
 Do not describe this milestone as full old-main parity.
+
+Standalone edge-tier `mist` execution is retired. Rows `P-QEMU-07` and `P-QEMU-07-SW` are historical and unclaimed for current execution; preserve their pinned inputs and dated evidence in the matrix. Canonical paired endpoint Mist has separate development evidence and acceptance gates.
 
 The following rows remain unclaimed:
 
@@ -87,7 +85,7 @@ These may be ported, certified, preserved as historical, or deprecated in later 
 
 1. QEMU is a provider module, not Continuum core.
 2. Full Kubernetes image-classification parity is certified for `P-QEMU-05`; the exact evidence is `docs/release_evidence_qemu_k8s_image_2026-07-08.md`. Full endpoint image/runtime parity is certified for `P-QEMU-08`; the exact evidence is `docs/release_evidence_qemu_endpoint_image_2026-07-08.md`.
-3. Full KubeEdge application parity is certified only for `P-QEMU-06`; the exact evidence is `docs/release_evidence_qemu_kubeedge_image_2026-07-08.md`. Full Mist application parity is certified only for `P-QEMU-07`; the exact evidence is `docs/release_evidence_qemu_mist_image_2026-07-08.md`.
+3. Full KubeEdge application parity is certified only for `P-QEMU-06`; the exact evidence is `docs/release_evidence_qemu_kubeedge_image_2026-07-08.md`. Standalone edge-tier Mist is retired; the dated `P-QEMU-07` evidence remains historical and does not certify canonical paired endpoint Mist.
 4. Evidence for `P-QEMU-10-APP-LOCAL` covers only the single-host CPU-capped OpenFaaS subset; exact parent row `P-QEMU-10` is certified separately in `docs/release_evidence_qemu_openfaas_image_2026-07-08.md`.
 5. Cloud-provider rows need YAML profiles, credential/cost documentation, and cloud-backed evidence before they can be release-supported.
 6. Cache-backed full application parity rows require an explicitly primed local registry cache for certification. Prime as a Docker-capable normal user via `sh scripts/test/run_smoke_host.sh prime-registry-cache --suite <suite>`.
@@ -130,8 +128,6 @@ sh scripts/test/run_smoke_host.sh qemu_k8s_image_parity
 sh scripts/test/run_smoke_host.sh qemu_k8s_nobench_parity
 sh scripts/test/run_smoke_host.sh qemu_kubeedge_software_parity
 sh scripts/test/run_smoke_host.sh qemu_kubeedge_image_parity
-sh scripts/test/run_smoke_host.sh qemu_mist_software_parity
-sh scripts/test/run_smoke_host.sh qemu_mist_image_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_software_parity
 sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity
 ```
