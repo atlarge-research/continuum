@@ -7,13 +7,12 @@ The publisher sends the approved 60-image flower fixture over MQTT. The subscrib
 
 ## Approved asset transition
 
-BR23 uses the approved licensed 60-image flower subset, selected as twelve lexically first JPEGs per category from TensorFlow's five-category archive, SHA-256 `4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c`. The publisher/subscriber/combined preparation workflow acquires and verifies role-specific assets in the ignored `src/.asset-cache/` directory. Git retains the [source and selection manifest](src/assets/inputs.json), [flower notice](src/assets/flower60.NOTICE.txt) and acquisition recipe. The notice preserves the archive's CC-BY-2.0 declaration and all sixty per-image attribution lines. JPEGs and model weights enter verified private contexts and containers from the cache. Existing tracked ImageNet/model binaries await exact removal approval and serve as historical inputs. New image qualification remains open. Research results identify the changed input set and the Knative backend where used. [Image release contract](../../docs/runtime_execution_pipeline.md#br23-workload-image-release)
+BR23 uses the approved licensed 60-image flower subset, selected as twelve lexically first JPEGs per category from TensorFlow's five-category archive, SHA-256 `4c54ace7911aaffe13a365c34f650e71dd5bf1be0a58b464e5a7183e3e595d9c`. The publisher/subscriber/combined preparation workflow acquires and verifies role-specific assets in the ignored `src/.asset-cache/` directory. Git retains the [source and selection manifest](src/assets/inputs.json), [flower notice](src/assets/flower60.NOTICE.txt) and acquisition recipe. The notice preserves the archive's CC-BY-2.0 declaration and all sixty per-image attribution lines. JPEGs and model weights enter verified private contexts and containers from the cache. Git history preserves the original ImageNet samples and MobileNet files for historical comparisons. Frozen-candidate image qualification remains open. Research results identify the changed input set and the Knative backend where used. [Image release contract](../../docs/runtime_execution_pipeline.md#br23-workload-image-release)
 
 ## Folders
 
 - **Combined.** Docker source for local processing on endpoints, including generation and processing.
-- **Images.** Historical tracked ImageNet inputs awaiting approved removal. The active BR23 fixture is the acquired licensed flower subset, cycled as more images are needed.
-- **Model.** Historical tracked MobileNet files awaiting approved removal. Active preparation acquires the exact pinned TensorFlow MobileNetV1 1.0/224 model and labels into the ignored cache.
+- **Assets.** Pinned sources and required notices for the flower fixture and TensorFlow MobileNetV1 1.0/224 model and labels. Preparation acquires the verified files into the ignored cache.
 - **Publisher.** Image generator that publishes to the cloud or edge MQTT broker.
 - **Subscriber.** Image processor subscribed to its local cloud or edge MQTT broker.
 
