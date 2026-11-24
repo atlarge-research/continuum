@@ -26,7 +26,6 @@ PUBLIC_RELEASE_DOCS = (
     Path("docs/old_main_parity_issue_seed.md"),
     Path("docs/post_release_roadmap.md"),
     RELEASE_NOTES_PATH,
-    Path("configuration/README.md"),
 )
 SCANNED_RELEASE_DOCS = (MATRIX_PATH, *PUBLIC_RELEASE_DOCS)
 MATRIX_REFERENCE_REQUIRED_DOCS = PUBLIC_RELEASE_DOCS

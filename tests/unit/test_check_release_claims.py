@@ -56,10 +56,6 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 "2. \"Continuum supports GCP/AWS on this release\"\n"
             )
             % (matrix_reference,),
-            "configuration/README.md": (
-                "Legacy configs are historical; release support is tracked in %s.\n"
-                % (matrix_reference,)
-            ),
         }
         docs.update(overrides)
         for path, text in docs.items():

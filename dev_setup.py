@@ -12,13 +12,6 @@ def main():
 set -e
 
 echo "-------------------------------"
-echo "Reset GCP values in config files"
-echo "-------------------------------"
-cd configuration
-python3 gcp_update.py --reset
-cd ..
-
-echo "-------------------------------"
 echo "Black"
 echo "-------------------------------"
 black --line-length 100 ./
