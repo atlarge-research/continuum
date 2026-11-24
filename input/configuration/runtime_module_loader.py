@@ -43,19 +43,23 @@ def _reject_unsupported_multi_stage_pipeline(parser, config):
         )
 
 
-def dynamic_import(parser, config):
-    """Find implementation modules for provider, orchestrator, and application."""
-    _reject_unsupported_multi_stage_pipeline(parser, config)
-    provider = config["infrastructure"]["provider"]
+def load_provider(parser, provider):
+    """Load the current provider only after rejecting deferred or unknown inputs."""
     if provider in ("aws", "gcp", "baremetal"):
         parser.error(f"Provider {provider} is deferred; use qemu for this release")
     if provider != "qemu":
         parser.error("ERROR: Given provider %s does not have an implementation" % (provider,))
 
     sys.path.append(os.path.abspath(".."))
+    return importlib.import_module("infrastructure.qemu.qemu")
+
+
+def dynamic_import(parser, config):
+    """Find implementation modules for provider, orchestrator, and application."""
+    _reject_unsupported_multi_stage_pipeline(parser, config)
 
     config["module"] = {
-        "provider": importlib.import_module("infrastructure.qemu.qemu"),
+        "provider": load_provider(parser, config["infrastructure"]["provider"]),
         "resource_manager": False,
         "application": False,
     }

@@ -12,7 +12,7 @@ import sys
 
 from application import application
 from infrastructure import infrastructure
-from input.configuration import config_access
+from input.configuration import config_access, runtime_module_loader
 from resource_manager import resource_manager
 
 
@@ -62,28 +62,13 @@ def dynamic_import(parser, config):
         parser (ArgumentParser): Argparse object
         config (dict): Parsed configuration
     """
-    sys.path.append(os.path.abspath(".."))
-
     config["module"] = {
-        "provider": False,
+        "provider": runtime_module_loader.load_provider(parser, config["infrastructure"]["provider"]),
         "resource_manager": False,
         "application": False,
     }
     orchestrator_name = config_access.orchestrator_name(config)
     workload_name = config_access.workload_name(config)
-
-    # Check if infrastructure provider directory exists
-    dirs = list(os.walk("./infrastructure"))[0][1]
-    dirs = [d for d in dirs if d[0] != "_"]
-    if config["infrastructure"]["provider"] in dirs:
-        config["module"]["provider"] = importlib.import_module(
-            "infrastructure.%s.%s" % ((config["infrastructure"]["provider"],) * 2)
-        )
-    else:
-        parser.error(
-            "ERROR: Given provider %s does not have an implementation",
-            config["infrastructure"]["provider"],
-        )
 
     if not config["infrastructure"]["infra_only"]:
         # Check if resource manager directory exists

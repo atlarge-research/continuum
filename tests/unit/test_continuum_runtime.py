@@ -4612,6 +4612,26 @@ class ResumeStateTests(unittest.TestCase):
 
 
 class AddonCompatibilityTests(unittest.TestCase):
+    def test_legacy_ini_rejects_deferred_provider_before_runtime_bootstrap(self):
+        from legacy.input.configuration import ini_parser
+
+        for provider in ("aws", "gcp", "baremetal"):
+            with self.subTest(provider=provider):
+                config = {"infrastructure": {"provider": provider, "infra_only": True}}
+                parser = argparse.ArgumentParser()
+                with (
+                    mock.patch.object(ini_parser.importlib, "import_module") as load,
+                    mock.patch.object(ini_parser.config_access, "orchestrator_name") as orchestrator,
+                    mock.patch.object(ini_parser.config_access, "workload_name", create=True),
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                    self.assertRaises(SystemExit),
+                ):
+                    ini_parser.dynamic_import(parser, config)
+                self.assertIn(f"Provider {provider} is deferred; use qemu", stderr.getvalue())
+                load.assert_not_called()
+                orchestrator.assert_not_called()
+                self.assertNotIn("module", config)
+
     def test_legacy_ini_rejects_openfaas_before_loading_runtime(self):
         from legacy.input.configuration import ini_parser
 
