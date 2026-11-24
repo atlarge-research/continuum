@@ -429,7 +429,70 @@ class StressRuntimeTests(unittest.TestCase):
             with self.subTest(warming=warming):
                 self._runc_group(warming)
 
-    def _runc_group(self, warming):
+    def test_terminal_runc_allows_only_known_unchanged_survivors_after_completion(self):
+        for survivors in (0, 1, 4, 8):
+            with self.subTest(survivors=survivors):
+                self._runc_group(False, survivors=survivors)
+
+    def test_terminal_runc_requires_successful_completion_and_live_proof(self):
+        for completed, prior in ((0, {}), (0, {'shims': {}}), (8, {})):
+            with self.subTest(completed=completed, prior=prior), \
+                    tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.completed, run.runc = completed, prior
+                with patch.object(run, 'command') as command, self.assertRaises(ValueError):
+                    run.runc_identity('after')
+                command.assert_not_called()
+
+    def test_native_terminal_observer_keeps_one_daemon_and_strict_live_membership(self):
+        from modules.benchmarks.stress import runtime
+        path_type = type(Path('/'))
+        sids = [f'{i+100:064x}' for i in range(8)]
+        for action in ('runtime', 'stress-runtime-terminal'):
+            for survivors, daemons in ((0, 1), (3, 1), (8, 1), (0, 0), (8, 2)):
+                allowed = daemons == 1 and (action == 'stress-runtime-terminal'
+                                            or survivors == 8)
+                with self.subTest(action=action, survivors=survivors, daemons=daemons), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    proc = Path(tmp)
+                    boot = proc / 'sys/kernel/random/boot_id'
+                    boot.parent.mkdir(parents=True)
+                    boot.write_text(UID)
+                    records = [(100+i, 'containerd', ['containerd']) for i in range(daemons)]
+                    records += [(200+i, 'containerd-shim',
+                                 ['shim', '-id', sid, '-namespace', 'k8s.io'])
+                                for i, sid in enumerate(sids[:survivors])]
+                    for pid, comm, argv in records:
+                        base = proc / str(pid)
+                        base.mkdir()
+                        (base / 'comm').write_text(comm)
+                        (base / 'stat').write_text(f'{pid} ({comm}) S '+'0 '*18+'10')
+                        (base / 'cmdline').write_bytes(b'\0'.join(x.encode() for x in argv))
+                        (base / 'environ').write_bytes(b'PATH=/usr/bin:/bin\0')
+                        (base / 'exe').symlink_to(sys.executable)
+                    def path(value, proc=proc):
+                        return (proc / str(value)[len('/proc/'):]) \
+                            if str(value).startswith('/proc/') else proc \
+                            if str(value) == '/proc' else path_type(value)
+                    request = {'action': action, 'sandboxes': sids, 'binary': ''}
+                    output = io.StringIO()
+                    version = SimpleNamespace(returncode=0, stdout=b'runc version 1\n', stderr=b'')
+                    with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
+                            patch.object(sys, 'stdout', output), \
+                            patch('pathlib.Path', side_effect=path), \
+                            patch('shutil.which', return_value=sys.executable), \
+                            patch('subprocess.run', return_value=version):
+                        if allowed:
+                            # pylint: disable-next=exec-used
+                            exec(compile(runtime.control.NATIVE, '<native observer>', 'exec'), {})
+                            self.assertEqual(len(json.loads(output.getvalue())['shims']), survivors)
+                        else:
+                            with self.assertRaises(AssertionError):
+                                # pylint: disable-next=exec-used
+                                exec(compile(runtime.control.NATIVE,
+                                             '<native observer>', 'exec'), {})
+
+    def _runc_group(self, warming, survivors=None):
         with tempfile.TemporaryDirectory() as tmp:
             run = run_fixture(Path(tmp))
             run.warming = warming
@@ -455,12 +518,35 @@ class StressRuntimeTests(unittest.TestCase):
                 return json.dumps(native).encode()
             with patch.object(run, 'command', side_effect=command):
                 run.runc_identity('before')
+                before = deepcopy(run.runc)
+                if survivors is not None:
+                    native['shims'] = dict(list(native['shims'].items())[:survivors])
+                    if survivors != run.count:
+                        with self.assertRaises(ValueError):
+                            run.runc_identity('before')
+                run.completed = run.count
                 run.runc_identity('after')
+                self.assertEqual(run.runc, before)
                 self.assertEqual(requests[0]['sandboxes'], sorted(sids))
-                self.assertEqual(len(requests[1]['sandboxes']), run.count)
-                native['shims'][sids[0]]['pid'] = 999
-                with self.assertRaisesRegex(ValueError, 'identities changed'):
-                    run.runc_identity('changed')
+                self.assertEqual(requests[-1]['action'], 'stress-runtime-terminal')
+                for fault in ('foreign', 'daemon', 'runc', 'boot', 'replaced'):
+                    changed = deepcopy(native)
+                    if fault == 'foreign':
+                        native['shims']['f'*64] = deepcopy(before['shims'][sids[0]])
+                    elif fault == 'daemon':
+                        native['containerd']['pid'] = 999
+                    elif fault == 'runc':
+                        native['runc']['sha256'] = 'd'*64
+                    elif fault == 'boot':
+                        native['boot_id'] = 'changed'
+                    else:
+                        native['shims'][sids[0]] = deepcopy(before['shims'][sids[0]])
+                        native['shims'][sids[0]]['pid'] = 999
+                    with self.subTest(fault=fault), self.assertRaises(ValueError):
+                        run.runc_identity('after')
+                    native.clear()
+                    native.update(changed)
+                self.assertEqual(run.runc, before)
 
     def test_real_initial_cri_binding_rejects_image_boot_attempt_and_resource_faults(self):
         for fault in (None, 'image', 'boot', 'attempt', 'runtime'):

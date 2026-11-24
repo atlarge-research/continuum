@@ -408,7 +408,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             'sandbox': sandbox, 'containerd': containers, 'process': process}))
 
     def runc_identity(self, phase):
-        """Reuse the existing finite observer with this phase's exact sandbox set."""
+        """Keep the live proof; after exact completion verify any surviving known shims."""
+        terminal = phase == 'after'
+        require(not terminal or (self.completed == self.count and self.runc),
+                'terminal runc observation requires successful completion and live proof')
         sandboxes = {row['sandbox_id'] for row in self.cri.values()}
         require(len(self.cri) == len(self.processes) == len(sandboxes) == self.count,
                 'runc observation requires all current bindings')
@@ -419,12 +422,22 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 and route['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
         native = json.loads(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
-            payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
+            payload=canonical_json({'action': 'stress-runtime-terminal' if terminal else 'runtime',
+                                    'sandboxes': sorted(sandboxes),
                                     'binary': route.get('options', {}).get('BinaryName', '')})))
-        control.check_runtime(native, self.nodes[self.worker.vm_id]['boot_id'], sandboxes)
-        require(not self.runc or native == self.runc, 'runc/daemon/shim identities changed')
+        observed = set(native['shims'])
+        require(not terminal or observed <= sandboxes, 'foreign terminal shim identity')
+        control.check_runtime(native, self.nodes[self.worker.vm_id]['boot_id'],
+                              observed if terminal else sandboxes)
+        if terminal:
+            expected = {**self.runc, 'shims': {
+                sid: self.runc['shims'][sid] for sid in observed}}
+            require(native == expected, 'runc/daemon/shim identities changed')
+        else:
+            require(not self.runc or native == self.runc, 'runc/daemon/shim identities changed')
         require(len(sandboxes) == self.count, 'runc membership changed')
-        self.runc = native
+        if not terminal:
+            self.runc = native
         self.save('runc-'+phase+'.json', canonical_json({'native': native, 'loaded': config}))
 
     def collect_log(self, pod):

@@ -69,7 +69,8 @@ if q['action']=='gone':
         except FileNotFoundError: pass
     json.dump(dict(boot_id=boot,absent=not alive,alive=alive),sys.stdout)
 else:
-    assert q['action']=='runtime' and 1<=len(q['sandboxes'])<=10
+    assert q['action'] in ('runtime','stress-runtime-terminal')
+    assert 1<=len(q['sandboxes'])<=10
     assert len(set(q['sandboxes']))==len(q['sandboxes'])
     assert all(re.fullmatch('[0-9a-f]{64}',x) for x in q['sandboxes'])
     paths=list(pathlib.Path('/proc').iterdir());assert len(paths)<=16384
@@ -87,7 +88,8 @@ else:
                 assert sid not in shims
                 shims[sid]=process(int(base.name))
         except FileNotFoundError: continue
-    assert len(daemons)==1 and set(shims)==set(q['sandboxes'])
+    assert len(daemons)==1
+    assert (q['action']=='stress-runtime-terminal' or set(shims)==set(q['sandboxes']))
     daemon=daemons[0]
     environment=(pathlib.Path('/proc')/str(daemon['pid'])/'environ').read_bytes()
     assert len(environment)<=65536
