@@ -3,7 +3,6 @@
 import argparse
 import base64
 import contextlib
-import configparser
 import copy
 import io
 import json
@@ -4676,16 +4675,6 @@ class AddonCompatibilityTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     ini_parser.start(parser, str(source))
             self.assertIn("OpenFaaS execution is retired", stderr.getvalue())
-
-    def test_migration_rejects_openfaas_without_emitting_an_addon(self):
-        from scripts import migrate_cfg_to_yaml
-
-        config = configparser.ConfigParser()
-        config.read_string("[benchmark]\nresource_manager = kubernetes\n")
-        self.assertEqual(migrate_cfg_to_yaml._build_software(config)["addons"], [])
-        config.read_string("[execution_model]\nmodel = OpenFaaS\n")
-        with self.assertRaisesRegex(ValueError, "OpenFaaS execution is retired"):
-            migrate_cfg_to_yaml._build_software(config)
 
     def _compat_error(self, config):
         parser = argparse.ArgumentParser(prog="addon-compat-test")

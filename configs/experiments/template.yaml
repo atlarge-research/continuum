@@ -35,16 +35,6 @@ infrastructure:
     wireless_preset: 4g
     overrides: {}
 
-# Benchmark pipeline is only valid when run.targets includes application.
-# benchmark:
-#   pipeline:
-#     - id: classify-images
-#       type: image_classification
-#       assign_to: { match: { cluster: endpoint-1 } }
-#       tags: { benchmark.role: classify }
-#       config: {}
-#     - id: translate-text
-#       type: text_translation
-#       assign_to: { match: { cluster: cloud-1 } }
-#       tags: { benchmark.role: translate }
-#       config: {}
+# Use the benchmark target with one benchmark mapping.
+# See benchmark_smoke/03_application_k8s_image_classification.yaml for a
+# retained software continuation with operator-supplied image pins.
