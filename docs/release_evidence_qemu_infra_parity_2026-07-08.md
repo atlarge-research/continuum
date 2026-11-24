@@ -42,10 +42,10 @@ Before execution, the dedicated repo was synced from the live checkout and verif
 
 | Matrix Row | Legacy Config | YAML Config |
 | --- | --- | --- |
-| `P-QEMU-01` | `configuration/tests/qemu/01_infraonly-cloud.cfg` | `configs/experiments/parity/qemu/01_infraonly_cloud.yaml` |
-| `P-QEMU-02` | `configuration/tests/qemu/02_infraonly-edge.cfg` | `configs/experiments/parity/qemu/02_infraonly_edge.yaml` |
-| `P-QEMU-03` | `configuration/tests/qemu/03_infraonly-endpoint.cfg` | `configs/experiments/parity/qemu/03_infraonly_endpoint.yaml` |
-| `P-QEMU-04` | `configuration/tests/qemu/04_infraonly-all.cfg` | `configs/experiments/parity/qemu/04_infraonly_all.yaml` |
+| `P-QEMU-01` | [configuration/tests/qemu/01_infraonly-cloud.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/01_infraonly-cloud.cfg) | `configs/experiments/parity/qemu/01_infraonly_cloud.yaml` |
+| `P-QEMU-02` | [configuration/tests/qemu/02_infraonly-edge.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/02_infraonly-edge.cfg) | `configs/experiments/parity/qemu/02_infraonly_edge.yaml` |
+| `P-QEMU-03` | [configuration/tests/qemu/03_infraonly-endpoint.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/03_infraonly-endpoint.cfg) | `configs/experiments/parity/qemu/03_infraonly_endpoint.yaml` |
+| `P-QEMU-04` | [configuration/tests/qemu/04_infraonly-all.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/04_infraonly-all.cfg) | `configs/experiments/parity/qemu/04_infraonly_all.yaml` |
 
 The edge-only and endpoint-only rows require no-op software profiles that target the available cluster because the reworked parser validates module selectors even when only the infrastructure phase is requested:
 

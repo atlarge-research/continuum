@@ -4,7 +4,7 @@
 
 This evidence certifies the software-only subset row `P-QEMU-08-SW` in `docs/release_certification_matrix.md`.
 
-It proves that the rework stack can provision the legacy P-QEMU-08-style local QEMU endpoint topology and complete the endpoint runtime software phase. It does not certify the full endpoint-only image-classification application benchmark from `configuration/tests/qemu/08_endpoint_img.cfg`.
+It proves that the rework stack can provision the legacy P-QEMU-08-style local QEMU endpoint topology and complete the endpoint runtime software phase. It does not certify the full endpoint-only image-classification application benchmark from [configuration/tests/qemu/08_endpoint_img.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/08_endpoint_img.cfg).
 
 ## Source And Command
 
@@ -32,7 +32,7 @@ It proves that the rework stack can provision the legacy P-QEMU-08-style local Q
 | --- | --- | --- | --- |
 | `configs/experiments/parity/qemu_endpoint_software/08_endpoint_runtime.yaml` | PASS | 240.3s | `exit_code=0`, SSH output found, experiment lock written, state file written, state phase `software`, resume contract matched, teardown verified |
 
-The run exercised two endpoint VMs with network emulation enabled, matching the legacy endpoint-only topology shape from `configuration/tests/qemu/08_endpoint_img.cfg`. The log records endpoint base-image preparation, endpoint VM launch, network emulation setup, endpoint runtime installation, software-phase state persistence, and teardown.
+The run exercised two endpoint VMs with network emulation enabled, matching the legacy endpoint-only topology shape from [configuration/tests/qemu/08_endpoint_img.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/08_endpoint_img.cfg). The log records endpoint base-image preparation, endpoint VM launch, network emulation setup, endpoint runtime installation, software-phase state persistence, and teardown.
 
 ## What This Claims
 

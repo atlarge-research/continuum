@@ -4,7 +4,7 @@
 
 This evidence certifies the software-only subset row `P-QEMU-07-SW` in `docs/release_certification_matrix.md`.
 
-It proves that the rework stack can provision the legacy P-QEMU-07-style local QEMU topology and complete the Mist software phase with endpoint runtime present for endpoint resources. It does not certify the full image-classification application benchmark from `configuration/tests/qemu/07_mist-img.cfg`; that parent row is tracked in `docs/release_evidence_qemu_mist_image_2026-07-08.md`.
+It proves that the rework stack can provision the legacy P-QEMU-07-style local QEMU topology and complete the Mist software phase with endpoint runtime present for endpoint resources. It does not certify the full image-classification application benchmark from [configuration/tests/qemu/07_mist-img.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/07_mist-img.cfg); that parent row is tracked in `docs/release_evidence_qemu_mist_image_2026-07-08.md`.
 
 ## Source And Command
 
@@ -32,7 +32,7 @@ It proves that the rework stack can provision the legacy P-QEMU-07-style local Q
 | --- | --- | --- | --- |
 | `configs/experiments/parity/qemu_mist_software/07_mist_software.yaml` | PASS | 544.2s | `exit_code=0`, SSH output found, experiment lock written, state file written, state phase `software`, resume contract matched, teardown verified |
 
-The run exercised two edge VMs and four endpoint VMs with CPU pinning enabled, matching the legacy Mist topology shape from `configuration/tests/qemu/07_mist-img.cfg`. The log also records that no local Docker registry was started because the software-only run has no image requirements.
+The run exercised two edge VMs and four endpoint VMs with CPU pinning enabled, matching the legacy Mist topology shape from [configuration/tests/qemu/07_mist-img.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/07_mist-img.cfg). The log also records that no local Docker registry was started because the software-only run has no image requirements.
 
 ## What This Claims
 

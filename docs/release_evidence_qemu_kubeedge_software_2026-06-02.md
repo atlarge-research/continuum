@@ -4,7 +4,7 @@
 
 This evidence certifies the software-only subset row `P-QEMU-06-SW` in `docs/release_certification_matrix.md`.
 
-It proves that the rework stack can provision the legacy P-QEMU-06-style local QEMU topology and complete the KubeEdge software phase with endpoint runtime present for endpoint resources. It does not certify the full image-classification application benchmark from `configuration/tests/qemu/06_kubeedge-img.cfg`; that parent row is certified separately by `docs/release_evidence_qemu_kubeedge_image_2026-06-02.md`.
+It proves that the rework stack can provision the legacy P-QEMU-06-style local QEMU topology and complete the KubeEdge software phase with endpoint runtime present for endpoint resources. It does not certify the full image-classification application benchmark from [configuration/tests/qemu/06_kubeedge-img.cfg](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/configuration/tests/qemu/06_kubeedge-img.cfg); that parent row is certified separately by `docs/release_evidence_qemu_kubeedge_image_2026-06-02.md`.
 
 ## Source And Command
 
