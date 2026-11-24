@@ -578,6 +578,9 @@ class _Run:
         config = tomllib.loads(config_raw.decode())
         trace.require(config['hypervisor'][hypervisor]['path'] == executable
                       and config['runtime']['enable_tracing'] is True, 'Kata config differs')
+        if (self.runtime, self.snapshotter) == ('kata-qemu', 'devmapper'):
+            trace.require(config['runtime'].get('sandbox_cgroup_only') is True,
+                          'QEMU devmapper sandbox cgroup configuration differs')
         pid = trace.task_pid(self.command(self.worker,
             ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')),
             cid, sid)
@@ -587,6 +590,8 @@ class _Run:
                       'nodes': self.node_identities,
                       'containerd': containers, 'processes': native,
                       'configuration_sha256': hashlib.sha256(config_raw).hexdigest()}
+        if (self.runtime, self.snapshotter) == ('kata-qemu', 'devmapper'):
+            self.proof['sandbox_cgroup_only'] = config['runtime']['sandbox_cgroup_only']
         self.save('runtime-proof.json', canonical_json(self.proof))
 
     def devmapper(self, key):
@@ -1112,6 +1117,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             options.update(runtime=software.config.get('runtime', 'kata-qemu'),
                            runtime_filesystem=software.config.get(
                                'runtime_filesystem', 'overlayfs'))
+            if (options['runtime'], options['runtime_filesystem']) == ('kata-qemu', 'devmapper'):
+                options['sandbox_cgroup_only'] = True
         guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
                                              owner, declarations)
         hashes = archive_hashes(verify_archive(software.config['kata_artifact']))

@@ -89,6 +89,15 @@
           {% endif %}
       loop: [qemu, fc]
 
+    - name: Use one systemd sandbox cgroup for QEMU devmapper
+      ansible.builtin.replace:
+        path: /opt/kata/share/defaults/kata-containers/configuration-qemu.toml
+        regexp: '^sandbox_cgroup_only=false$'
+        replace: 'sandbox_cgroup_only=true'
+      when:
+        - rm_kata_containers_runtime == 'kata-qemu'
+        - rm_kata_containers_runtime_filesystem == 'devmapper'
+
     - name: Enable native Kata tracing in the selected release configurations
       ansible.builtin.replace:
         path: "/opt/kata/share/defaults/kata-containers/configuration-{{ item }}.toml"

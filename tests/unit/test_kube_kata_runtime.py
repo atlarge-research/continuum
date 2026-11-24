@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -612,6 +613,47 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             runtime._query(context, context.targets[1][1], list(runtime.PLUGIN_QUERY))
             self.assertIs(query.call_args.kwargs['stderr_policy'], runtime._plugin_stderr)
 
+    def test_qemu_devmapper_uses_one_sandbox_cgroup_only_with_typed_native_readback(self):
+        for value in ('false', None, '1', '"true"'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'cgroup'):
+                self._devmapper_case('kata-qemu', ('sandbox-cgroup', value))
+
+    def test_real_qemu_devmapper_cgroup_task_is_scoped_and_idempotent(self):
+        block = yaml.safe_load((ROOT/'roles/resource_manager/kata_containers/tasks/'
+                                'canonical.yml').read_text())[2]['block']
+        task = next(row for row in block if row['name'] ==
+                    'Use one systemd sandbox cgroup for QEMU devmapper')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            tasks = []
+            paths = []
+            for arm, filesystem in (('kata-qemu', 'devmapper'), ('kata-qemu', 'overlayfs'),
+                                    ('kata-fc', 'devmapper')):
+                path = root/(arm+'-'+filesystem+'.toml')
+                path.write_text('[runtime]\nsandbox_cgroup_only=false\nenable_tracing=true\n')
+                paths.append((path, arm == 'kata-qemu' and filesystem == 'devmapper'))
+                changed = {**task, 'ansible.builtin.replace': {
+                    **task['ansible.builtin.replace'], 'path': str(path)}, 'vars': {
+                        'rm_kata_containers_runtime': arm,
+                        'rm_kata_containers_runtime_filesystem': filesystem}}
+                tasks.extend([changed, {**changed, 'register': 'repeated'}, {
+                    'name': 'Repeated correction makes no further change',
+                    'ansible.builtin.assert': {'that': ['not repeated.changed']}}])
+            play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+                     'become': False, 'vars': {'ansible_python_interpreter': sys.executable},
+                     'tasks': tasks}]
+            path = root/'play.yml'
+            path.write_text(yaml.safe_dump(play, sort_keys=False))
+            environment = {**os.environ, 'ANSIBLE_LOCAL_TEMP': str(root/'local'),
+                           'ANSIBLE_STDOUT_CALLBACK': 'default', 'ANSIBLE_NOCOLOR': '1'}
+            result = subprocess.run([str(Path(sys.executable).with_name('ansible-playbook')),
+                '-i', 'localhost,', str(path)], env=environment, capture_output=True,
+                text=True, check=False, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            for config, expected in paths:
+                self.assertIs(tomllib.loads(config.read_text())['runtime'][
+                    'sandbox_cgroup_only'], expected)
+
     def test_devmapper_prepare_keeps_global_overlay_and_checks_worker_only_pool(self):
         self._devmapper_case('kata-qemu')
 
@@ -641,6 +683,10 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                     'test -x /opt/kata/bin/firecracker'):
                 raise ValueError('native executable check failed')
             output = self.native_query(fixture, context, *args, **kwargs)
+            if arm == 'kata-qemu' and arguments[-1].endswith('/configuration-qemu.toml'):
+                setting = fault[1] if isinstance(fault, tuple) else 'true'
+                if setting is not None:
+                    output += ['sandbox_cgroup_only='+setting]
             if arm == 'kata-fc' and arguments[-1].endswith('/configuration-fc.toml'):
                 fields = {'path': '/opt/kata/bin/firecracker',
                     'jailer_path': '/opt/kata/bin/jailer',

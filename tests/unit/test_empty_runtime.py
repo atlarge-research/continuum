@@ -1083,6 +1083,12 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         self.assertNotIn('automountServiceAccountToken', request['spec']['template']['spec'])
 
     def test_kata_lifecycle_order_and_real_portable_completion(self):
+        self._kata_lifecycle_order_and_real_portable_completion('kata-fc')
+
+    def test_qemu_devmapper_protocol_records_desired_sandbox_cgroup_policy(self):
+        self._kata_lifecycle_order_and_real_portable_completion('kata-qemu')
+
+    def _kata_lifecycle_order_and_real_portable_completion(self, arm):
         """Synthetic workload receipts exercise real orchestration and bundle schema together."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)/TOKEN
@@ -1128,7 +1134,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority='127.0.0.1:15300'))
             with (patch.object(kata_runtime, 'planned_scope', return_value=(
                     'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {},
-                        'runtime': 'kata-fc', 'runtime_filesystem': 'devmapper'}),
+                        'runtime': arm, 'runtime_filesystem': 'devmapper'}),
                     {'worker': declaration})),
                   patch.object(kata_runtime.shared, '_bound_images', return_value=(
                       {1: worker, 2: worker}, {'worker': (declaration, image)})),
@@ -1142,10 +1148,15 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     config=kata_descriptor.OPTIONS)), plan, None, None, (), forwards, root)
             self.assertEqual(events, ['nodes', 'collector', 'pull', 'inspecti', 'warmup',
                 'cleanup', ('settle', 10), 'measured', 'nodes', 'cleanup', 'trace-after-cleanup'])
-            self.assertEqual(evidence.resolved_inputs['runtime'], 'kata-fc')
+            self.assertEqual(evidence.resolved_inputs['runtime'], arm)
             self.assertEqual(evidence.resolved_inputs['runtime_filesystem'], 'devmapper')
             protocol = json.loads((root/'benchmark/protocol.json').read_bytes())
-            self.assertEqual(protocol['options']['runtime'], 'kata-fc')
+            self.assertEqual(protocol['options']['runtime'], arm)
+            if arm == 'kata-qemu':
+                self.assertIs(evidence.resolved_inputs['sandbox_cgroup_only'], True)
+                self.assertIs(protocol['options']['sandbox_cgroup_only'], True)
+            else:
+                self.assertNotIn('sandbox_cgroup_only', evidence.resolved_inputs)
             lock = b'{"synthetic":true}\n'
             (root/'experiment_lock.json').write_bytes(lock)
             completion = SimpleNamespace(primary_failure=None, benchmark=evidence,
@@ -1171,6 +1182,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         cases = [(arm, filesystem, fault) for arm, filesystem in (
             ('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'), ('kata-fc', 'devmapper'))
             for fault in (None, 'attempt', 'snapshot', 'runtime', 'parent')]
+        cases.extend(('kata-qemu', 'devmapper', fault) for fault in (
+            'cgroup-false', 'cgroup-missing', 'cgroup-integer', 'cgroup-string'))
         for arm, filesystem, fault in cases:
             with self.subTest(arm=arm, filesystem=filesystem, fault=fault), \
                     tempfile.TemporaryDirectory() as temporary:
@@ -1206,8 +1219,14 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                         path = kata_runtime.FIRECRACKER if arm == 'kata-fc' else kata_runtime.QEMU
                         hypervisor = 'firecracker' if arm == 'kata-fc' else 'qemu'
                         self.assertEqual(args, ('sudo', '-n', 'cat', config))
+                        default = ('true' if (arm, filesystem) == ('kata-qemu', 'devmapper')
+                                   else 'false')
+                        cgroup = {'cgroup-false': 'false', 'cgroup-missing': None,
+                                  'cgroup-integer': '1', 'cgroup-string': '"true"'}.get(
+                                      native_fault, default)
+                        setting = '' if cgroup is None else 'sandbox_cgroup_only='+cgroup+'\n'
                         return ('[hypervisor.'+hypervisor+']\npath="'+path+
-                                '"\n[runtime]\nenable_tracing=true\n').encode()
+                                '"\n[runtime]\nenable_tracing=true\n'+setting).encode()
                     return json.dumps(value).encode()
                 process = deepcopy(native)
                 if arm == 'kata-fc':
@@ -1230,6 +1249,10 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                         self.assertEqual(proof['current']['sandbox_id'], SID)
                         self.assertEqual(proof['containerd'][CID]['snapshot']['Name'], CID)
                         self.assertEqual(proof['processes']['vmm']['pid'], 200)
+                        if (arm, filesystem) == ('kata-qemu', 'devmapper'):
+                            self.assertIs(proof['sandbox_cgroup_only'], True)
+                        else:
+                            self.assertNotIn('sandbox_cgroup_only', proof)
 
     def test_kata_command_retains_real_child_streams_before_status_refusal(self):
         compile(kata_trace.NATIVE, '<fixed Kata guest observation>', 'exec')

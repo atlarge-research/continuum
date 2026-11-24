@@ -238,6 +238,10 @@ def _postcheck(context, inventory, reference, assets):
             config = tomllib.loads("\n".join(_query(context, guest, ["sudo", "-n", "cat",
                 f"/opt/kata/share/defaults/kata-containers/configuration-{hypervisor}.toml"])))
             _require(config["runtime"]["enable_tracing"] is True, "Kata tracing is disabled")
+            if (hypervisor == 'qemu' and context.selection.config['runtime'] == 'kata-qemu'
+                    and context.selection.config['runtime_filesystem'] == 'devmapper'):
+                _require(config['runtime'].get('sandbox_cgroup_only') is True,
+                         'QEMU devmapper requires one systemd sandbox cgroup')
             if context.selection.config['runtime'] == 'kata-fc' and hypervisor == 'fc':
                 firecracker = config['hypervisor']['firecracker']
                 _require(all(firecracker.get(key) == value for key, value in {
