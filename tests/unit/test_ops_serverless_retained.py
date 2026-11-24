@@ -101,7 +101,8 @@ def produce_inert_software_leg(lock, plan, deployment):
     evidence = base.with_name('results')
     evidence.mkdir(mode=0o700)
     admission = SimpleNamespace(base_path=base, evidence_root=evidence, uid=os.geteuid(),
-        registry_port=5000, regctl=base/'regctl', guest_python_bundle=base/'guest.tar.gz',
+        registry_port=5000, registry_namespace=None, regctl=base/'regctl',
+        guest_python_bundle=base/'guest.tar.gz',
         guest_python_manifest=base/'guest.json', flannel_manifest=base/'flannel.yaml',
         max_declared_blob_bytes=8*1024**3, reserved_ips=tuple(sorted(plan.addresses)),
         bridge='fixture', gateway='192.0.2.1', libvirt_uid=64055, local_host=None,

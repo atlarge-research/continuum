@@ -166,6 +166,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         fixture, _runtime, context = self.prepared_context('runc')
         kube = runtime.kubecontrol.kubernetes
         assets = SimpleNamespace(authority=fixture.authority, flannel_manifest='',
+                                 software_repository=fixture.authority,
                                  image=lambda _role: SimpleNamespace(immutable_ref='pause'))
         join = '/run/continuum-kubeadm-' + '1'*32 + '.sh'
         normal, controller, _names = kube._inventory(context, assets, join)

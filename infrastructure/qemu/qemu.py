@@ -47,6 +47,7 @@ _RELOCATABLE_BASE_SOURCES = frozenset({
     "0e8f20cbfba1d98e5c3cbe20b77bfd51254901555fc59fe16da79086962b7022",  # common only
     "864a27756c4098d0d04c105b2a111470d765a99afb2633a8a2d456e85fd42019",  # Kubernetes 1.27
     "f0dd2310753a40221bf9c68ad2f950170802f6b66f0dd2da0c25cb55cb1ed782",  # Kubernetes 1.35
+    "feded99ffca4ca77dc365df71b786b7f9a98569bd169532953b859862f8c3691",  # 1.35 shared registry
 })
 
 
