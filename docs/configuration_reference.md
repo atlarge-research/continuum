@@ -64,9 +64,27 @@ Verified Node-owned file-backed static Pods bind native container and pause UIDs
 
 ## BR23 replay trace declarations
 
-Canonical configuration and locks now describe pinned replay inputs. Runtime replay is still refused until the shared networking lifecycle and normal QEMU proof are integrated; these declarations alone provide no build, traffic or platform qualification. Fixed presets are `4g_us_verizon_mahimahi`, `lte_nl_kpn_mahimahi`, `5g_nl_kpn_mahimahi`, `5g_obstacled_nl_kpn_mahimahi` and `evdo_us_verizon_mahimahi`. They require `infrastructure.network.emulation: true` and materialize both installed guest trace paths and the ten verified SHA-256 identities from the selected modified Mahimahi source. The lock records both directions. Explicit fixed-preset pairs must equal those paths and checksums; they cannot override a named dataset.
+Use fresh QEMU guests with at least one endpoint and at least one cloud or edge guest. Enable `infrastructure.network.emulation` and set `provider.config.delete_on_exit: true` in the environment. Leave endpoint pairs and retained phases unset. Replay shapes traffic in both directions between each endpoint and the selected cloud and edge guests. Management SSH and outbound traffic to other destinations use their ordinary routes. All five fixed presets and a supplied pair have development runs covering cloud and edge peers and an SSH bypass observation. Frozen-candidate qualification remains due. [Development evidence](rework_release_handoff.md#ordinary-cli-development-checks--november-23-2026)
 
-For supplied inputs, select `wireless_preset: custom_mahimahi` and provide `trace_pair.uplink` and `trace_pair.downlink`, each with `path` and canonical lowercase `sha256:<64 hexadecimal digits>`. Custom paths identify coordinator files, relative to the experiment or absolute; they are not guest paths. Runtime staging must copy and verify the declared bytes and trace timestamps before effects. Configuration and offline lock replay perform lexical validation without opening those files, so portable results do not depend on the original input directory. Fixed preset paths instead identify assets installed on the guest from the pinned source. Trace declarations on ordinary presets, incomplete pairs, unknown fields and malformed digests are rejected. Ordinary 4g/5g lock settings omit the trace field and retain their previous shape.
+Fixed presets are `4g_us_verizon_mahimahi`, `lte_nl_kpn_mahimahi`, `5g_nl_kpn_mahimahi`, `5g_obstacled_nl_kpn_mahimahi` and `evdo_us_verizon_mahimahi`. Each selects the installed guest paths and SHA-256 pins for its two traces from the pinned Mahimahi source. The lock records both directions. An explicit pair for a fixed preset must match its paths and checksums exactly.
+
+To supply your own traces, use `custom_mahimahi` and put the following fragment in the experiment alongside its existing `infrastructure.clusters` settings. Use regular files with nondecreasing integer packet-opportunity timestamps. Run `sha256sum traces/uplink.trace traces/downlink.trace` from the experiment directory and substitute each lowercase digest for the example value. The paths refer to coordinator files, resolved relative to the experiment or given as absolute paths. Execution verifies the bytes and timestamps locally and verifies the staged copies in the guest.
+
+```yaml
+infrastructure:
+  network:
+    emulation: true
+    wireless_preset: custom_mahimahi
+    trace_pair:
+      uplink:
+        path: traces/uplink.trace
+        sha256: sha256:0000000000000000000000000000000000000000000000000000000000000000
+      downlink:
+        path: traces/downlink.trace
+        sha256: sha256:1111111111111111111111111111111111111111111111111111111111111111
+```
+
+Configuration and offline lock replay validate declarations without opening coordinator files. Trace declarations on ordinary presets, incomplete pairs, unknown fields and malformed digests are rejected. Ordinary 4g/5g locks omit the trace field.
 
 ## File Model
 
