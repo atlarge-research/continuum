@@ -94,9 +94,9 @@ def process_identity(record, *, boot, executable_sha256=None, container_id=None)
             'identity_sha256': analysis.sha(analysis.encode(identity)), **identity}
 
 
-def journal_messages(raw, boot, pid):
+def journal_messages(raw, boot, pid, *, native_cap=RAW_CAP):
     """Keep the original JSON receipt separately; derive only exact MESSAGE strings."""
-    require(len(raw) <= RAW_CAP and (not raw or raw.endswith(b'\n')), 'journal byte/line cap')
+    require(len(raw) <= native_cap and (not raw or raw.endswith(b'\n')), 'journal byte/line cap')
     lines = []
     for item in raw.splitlines():
         row = analysis.decode(item)

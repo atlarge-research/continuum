@@ -159,6 +159,62 @@ class KataTimingInputTests(unittest.TestCase):
         self.assertEqual((self.capture.root/'kubelet.journal.jsonl').read_bytes(), raw)
         self.assertNotIn('timing.kubelet.log', self.run.artifacts)
 
+    def prepare_kubelet(self):
+        self.capture.components['kubelet'] = {'pid': 41}
+        self.capture.cursor = 'exact-cursor'
+        self.capture.processes['kubelet'] = {'boot_id': 'boot'}
+        self.capture.artifact = SimpleNamespace(member_hashes={'kubelet': 'e'*64})
+        self.capture.nodes[2] = {'metadata': {'uid': 'node'},
+                                 'status': {'nodeInfo': {'bootID': 'boot'}}}
+
+    def test_r04_accepts_metadata_heavy_journal_above_r03_limit(self):
+        self.prepare_kubelet()
+        row = {'_BOOT_ID': 'boot', '_PID': '41', 'MESSAGE': 'exact native message',
+               'metadata': 'x'*(24*1024*1024)}
+        raw = b'{"__CURSOR":"exact-cursor"}\n'+json.dumps(row).encode()+b'\n'
+        with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')):
+            with patch.object(self.capture, 'process') as process:
+                self.capture.collect_kubelet()
+        self.assertEqual((self.capture.root/'kubelet.journal.jsonl').read_bytes(), raw)
+        self.assertEqual((self.capture.root/'kubelet.log').read_bytes(), b'exact native message\n')
+        self.assertEqual(self.capture.streams['kubelet']['projection']['native_sha256'],
+                         hashlib.sha256(raw).hexdigest())
+        process.assert_called_once_with('kubelet', self.run.worker, 41,
+                                        expected='e'*64, suffix='after')
+        with self.assertRaisesRegex(ValueError, 'journal byte/line cap'):
+            trace.journal_messages(raw.split(b'\n', 1)[1], 'boot', 41)
+        with (patch.object(self.capture, 'command', return_value=raw),
+              self.assertRaisesRegex(ValueError, 'native journal byte cap')):
+            r03._Run.collect_kubelet(self.capture)
+
+    def test_r04_journal_size_and_identity_refusals_preserve_raw(self):
+        for fault in ('native_cap', 'projection_cap', 'boot', 'pid', 'partial'):
+            with self.subTest(fault=fault):
+                self.prepare_kubelet()
+                row = {'_BOOT_ID': 'other' if fault == 'boot' else 'boot',
+                       '_PID': '42' if fault == 'pid' else '41', 'MESSAGE': 'native'}
+                if fault == 'projection_cap':
+                    row['MESSAGE'] = 'x'*trace.RAW_CAP
+                raw = b'{"__CURSOR":"exact-cursor"}\n'+json.dumps(row).encode()+b'\n'
+                if fault == 'native_cap':
+                    raw = b'x'*(32*1024*1024+1)
+                elif fault == 'partial':
+                    raw = raw[:-1]
+                detail = {'native_cap': 'native journal byte cap',
+                          'projection_cap': 'journal projection byte cap',
+                          'boot': 'journal boot changed',
+                          'pid': 'another kubelet process',
+                          'partial': 'journal byte/line cap'}[fault]
+                with (patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')),
+                      self.assertRaisesRegex(ValueError, detail)):
+                    self.capture.collect_kubelet()
+                self.assertEqual((self.capture.root/'kubelet.journal.jsonl').read_bytes(), raw)
+                self.assertNotIn('timing.kubelet.log', self.run.artifacts)
+                self.assertNotIn('kubelet', self.capture.streams)
+                for path in list(self.capture.root.iterdir()):
+                    path.unlink()
+                self.run.artifacts.clear()
+
     def test_finish_attempts_all_sources_and_restores_common_deadline(self):
         self.run.phase_deadline = 123
         self.capture.started = True

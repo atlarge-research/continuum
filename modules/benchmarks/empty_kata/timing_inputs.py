@@ -124,6 +124,10 @@ class Capture(r03._Run):
         trace.require(len(cursors) == 1, 'Missing exact kubelet journal cursor')
         self.cursor = cursors[0].decode('ascii')
 
+    def collect_kubelet(self, *, native_cap=32 * 1024 * 1024):
+        """Allow hundred-Pod native metadata up to the existing transport ceiling."""
+        super().collect_kubelet(native_cap=native_cap)
+
     def begin(self):
         """Start after warmup retirement; no new clock window or workload is launched."""
         self.root.mkdir(mode=0o700)

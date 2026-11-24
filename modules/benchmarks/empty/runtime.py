@@ -710,18 +710,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                       == (before['log']['device'], before['log']['inode'])
                       and raw.startswith(before['prefix']), 'Component log rotated/truncated')
 
-    def collect_kubelet(self):
+    def collect_kubelet(self, *, native_cap=trace.RAW_CAP):
         """Require the exact retained cursor before projecting native journal MESSAGEs."""
         pid = self.components['kubelet']['pid']
         raw = self.command(self.worker, ('sudo', '-n', 'journalctl', '-u', 'kubelet',
                                          '--cursor='+self.cursor, '--no-pager', '-o', 'json'),
                            receipt='kubelet.journal.jsonl')
-        trace.require(len(raw) <= trace.RAW_CAP, 'native journal byte cap')
+        trace.require(len(raw) <= native_cap, 'native journal byte cap')
         lines = raw.splitlines(keepends=True)
         trace.require(lines and analysis.decode(lines[0])['__CURSOR'] == self.cursor,
                       'Exact kubelet journal boundary no longer available')
         messages = trace.journal_messages(b''.join(lines[1:]),
-                                          self.processes['kubelet']['boot_id'], pid)
+                                          self.processes['kubelet']['boot_id'], pid,
+                                          native_cap=native_cap)
+        trace.require(len(messages) <= trace.RAW_CAP, 'journal projection byte cap')
         self.save('kubelet.log', messages)
         self.stream('kubelet', self.worker, 'kubelet.log', self.artifact.member_hashes['kubelet'])
         self.streams['kubelet']['projection'] = {
