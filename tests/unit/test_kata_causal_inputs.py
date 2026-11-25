@@ -2,6 +2,7 @@
 
 # pylint: disable=protected-access,missing-function-docstring,cell-var-from-loop
 import base64
+from copy import deepcopy
 import contextlib
 import io
 import json
@@ -15,6 +16,180 @@ from unittest.mock import patch
 from modules.benchmarks.empty_kata import timing_inputs
 from projects.columbo import analysis
 from tests.unit import test_kata_timing_inputs as fixtures
+
+
+class KataResourceInputTests(unittest.TestCase):
+    """Boundary resource reads never delay binding with a catch-up sampler."""
+
+    def setUp(self):
+        peer = fixtures.KataTimingInputTests()
+        peer.setUp()
+        self.addCleanup(peer.doCleanups)
+        self.run, self.capture = peer.run, peer.capture
+        self.run.controller.name, self.run.worker.name = 'controller', 'worker'
+        self.resources = self.capture.resources
+        self.now, self.calls, self.fault = [0], [], None
+        self.run.node_identities = {1: {'node_uid': 'controller-uid', 'boot_id': 'controller-boot'},
+                                    2: {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}}
+        self.nodes = {'items': [{'metadata': {'name': name, 'uid': name+'-uid'},
+            'status': {'nodeInfo': {'bootID': name+'-boot'},
+                       'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+            for name in ('controller', 'worker')]}
+        self.pods = {'items': [{'metadata': {'name': role+'-controller', 'uid': role+'-uid',
+            'namespace': 'kube-system', 'labels': {'component': role}},
+            'spec': {'nodeName': 'controller', 'containers': [{'name': role, 'image': role}]},
+            'status': {'phase': 'Running', 'containerStatuses': [{'name': role, 'ready': True,
+                'restartCount': 0, 'state': {'running': {}},
+                'containerID': 'containerd://'+f'{index+1:064x}'}]}}
+            for index, role in enumerate(timing_inputs.RESOURCE_COMPONENTS)]}
+        self.addCleanup(patch.stopall)
+        patch.object(timing_inputs.time, 'monotonic', side_effect=lambda: self.now[0]).start()
+        patch.object(self.run, 'command', side_effect=self.command).start()
+
+    def command(self, guest, arguments, *, timeout):
+        self.assertEqual(guest, self.run.controller)
+        self.assertLessEqual(timeout, 3)
+        self.assertLessEqual(self.run.phase_deadline, self.now[0]+3)
+        self.calls.append(arguments)
+        self.run.serial += 1
+        prefix = f'command-{self.run.serial:04d}'
+        if self.fault == 'timeout':
+            self.run.save(prefix+'.stdout', b'partial')
+            raise TimeoutError('finite resource command deadline')
+        if arguments[-1] == timing_inputs.RESOURCE_OS:
+            document = {'boot_id': 'controller-boot', 'stat': 'cpu 1 2 3 4 5 6 7 8 9 10\n',
+                'boot_id_after': 'controller-boot',
+                'clock_ticks_per_second': 100,
+                'free': 'Mem: 1000 200 500 0 300 700\n',
+                'meminfo': 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'}
+            if self.fault == 'os-boot':
+                document['boot_id'] = 'foreign'
+        elif '--raw' not in arguments:
+            document = deepcopy(self.pods if 'pods' in arguments else self.nodes)
+            if (self.fault == 'changed' or self.fault == 'after-change'
+                    and len(self.calls) == self.after_change_at) and 'pods' in arguments:
+                document['items'][0]['metadata']['uid'] = 'foreign'
+            if self.fault == 'duplicate-pod' and 'pods' in arguments:
+                document['items'].append(deepcopy(document['items'][0]))
+        else:
+            node = arguments[-1].endswith('/nodes')
+            names = ['controller', 'worker'] if node else [
+                row['metadata']['name'] for row in self.pods['items']]
+            rows = []
+            for name in names:
+                usage = {'cpu': '1m', 'memory': '20Mi'}
+                second = 0 if self.fault in ('metadata-only', 'conflict') else int(self.now[0])
+                row = {'metadata': {'name': name, 'creationTimestamp': str(self.now[0]),
+                    'namespace': 'kube-system'}, 'timestamp': f'2026-11-25T00:00:{second:02d}Z',
+                    'window': '15s'}
+                if node:
+                    row['usage'] = usage
+                else:
+                    role = next(p['spec']['containers'][0]['name'] for p in self.pods['items']
+                                if p['metadata']['name'] == name)
+                    row['containers'] = [{'name': role, 'usage': usage}]
+                if self.fault == 'conflict':
+                    usage['memory'] = str(20+self.now[0])+'Mi'
+                rows.append(row)
+            if self.fault == 'missing':
+                rows.pop()
+            if self.fault == 'duplicate-metric':
+                rows.append(deepcopy(rows[0]))
+            document = {'items': rows}
+        raw = json.dumps(document).encode()
+        self.run.save(prefix+'.stdout', raw)
+        self.run.save(prefix+'.stderr', b'')
+        return raw
+
+    def test_due_spacing_never_catches_up_and_preserves_advancing_raw_sources(self):
+        self.resources.begin()
+        capture = SimpleNamespace(check_window=lambda: True, causal_deadline=150, causal_starts={})
+        self.assertEqual(len(self.calls), 7)
+        self.now[0] = 4
+        self.resources.due(capture)
+        self.assertEqual(len(self.calls), 7)
+        self.now[0] = 35
+        self.resources.due(capture)
+        self.resources.due(capture)
+        self.assertEqual(len(self.calls), 14)
+        self.assertEqual(self.resources.next_due, 40)
+        self.resources.stop('all_starts', clocks_closed=True)
+        self.assertEqual(len(self.calls), 14)  # No final read inside the minimum spacing.
+        self.resources.finish()
+        saved = json.loads((self.run.directory/'benchmark/resource-inputs.json').read_bytes())
+        self.assertTrue(saved['complete'])
+        self.assertEqual(set(saved['advancing_scrapes'].values()), {2})
+        self.assertFalse(saved['cpu_delta_derived'])
+        self.assertIsNone(self.run.phase_deadline)
+
+    def test_missing_equal_metadata_and_conflicting_duplicate_samples_remain_explicit(self):
+        self.fault = 'metadata-only'
+        self.resources.begin()
+        self.now[0] = 5
+        self.resources.acquire('measured_boundary')
+        self.assertFalse(self.resources.errors)
+        self.assertEqual({row['distinct'] for row in self.resources.sources.values()}, {1})
+        self.fault = 'missing'
+        self.now[0] = 10
+        self.resources.acquire('measured_boundary')
+        self.assertEqual(len(self.resources.samples[-1]['missing']), 2)
+        self.assertFalse(self.resources.errors)
+
+    def test_identity_duplicate_timeout_and_scrape_conflict_hold_only_resource_capture(self):
+        for fault in ('changed', 'after-change', 'duplicate-pod', 'duplicate-metric', 'timeout',
+                      'os-boot',
+                      'conflict'):
+            with self.subTest(fault=fault):
+                self.resources = timing_inputs.Resources(self.run)
+                self.fault = 'metadata-only'
+                self.now[0] = 0
+                self.resources.begin()
+                self.fault = fault
+                self.after_change_at = len(self.calls)+7
+                self.now[0] = 5
+                self.resources.acquire('measured_boundary')
+                self.assertTrue(self.resources.stopped)
+                self.assertTrue(self.resources.errors)
+                self.assertFalse(self.capture.errors)
+                self.assertFalse(self.capture.causal_errors)
+                self.assertIsNone(self.run.phase_deadline)
+                if fault == 'timeout':
+                    partial = self.resources.samples[-1]['commands'][0]['streams']['stdout']
+                    self.assertEqual((self.run.directory/partial).read_bytes(), b'partial')
+
+    def test_closed_window_stops_due_reads_and_final_read_is_after_clock_shutdown(self):
+        self.resources.begin()
+        self.now[0] = 5
+        self.resources.due(SimpleNamespace(check_window=lambda: False, causal_starts={}))
+        self.assertEqual(len(self.calls), 7)
+        self.resources.stop('causal_window_closed', clocks_closed=True)
+        self.assertEqual(len(self.calls), 14)
+        self.assertEqual(self.resources.samples[-1]['relation'], 'after_causal_clock_shutdown')
+        self.resources.due(SimpleNamespace(check_window=lambda: True, causal_starts={}))
+        self.assertEqual(len(self.calls), 14)
+
+    def test_fixed_count_and_byte_caps_stop_resources_without_widening_driver_limits(self):
+        self.resources.begin()
+        self.resources.samples = [deepcopy(self.resources.samples[0]) for _ in range(32)]
+        self.resources.acquire('measured_boundary')
+        self.assertEqual(len(self.calls), 7)
+        self.assertEqual(self.resources.stop_reason, 'fixed_sample_cap')
+        self.resources = timing_inputs.Resources(self.run)
+        self.resources.read_bytes = 4*1024*1024
+        self.resources.begin()
+        self.assertEqual(len(self.calls), 8)
+        self.assertEqual(self.resources.stop_reason, 'resource_capture_failed')
+
+    def test_stale_source_hold_is_explicit_without_manufacturing_a_first_cpu_delta(self):
+        self.fault = 'metadata-only'
+        self.resources.begin()
+        self.now[0] = 5
+        self.resources.acquire('measured_boundary')
+        self.resources.finish()
+        receipt = json.loads((self.run.directory/'benchmark/resource-inputs.json').read_bytes())
+        self.assertFalse(receipt['complete'])
+        self.assertEqual(len(receipt['holds']), 6)
+        self.assertIsNone(receipt['first_cpu_delta'])
 
 
 class KataCausalInputTests(unittest.TestCase):
@@ -143,6 +318,7 @@ class KataCausalInputTests(unittest.TestCase):
                 self.assertTrue(self.capture.causal_errors)
 
     def test_final_clock_failure_keeps_raw_source_completeness_independent(self):
+        self.capture.resources.started, self.capture.resources.next_due = True, 0
         self.window.observers = [SimpleNamespace(snapshot=lambda: {
             'remote_exit': 'unverified_until_owned_guest_teardown', 'errors': ['watch expired']})]
         self.capture.streams = dict.fromkeys((*timing_inputs.COMPONENTS, 'kubelet'), {})
@@ -159,9 +335,25 @@ class KataCausalInputTests(unittest.TestCase):
         self.assertTrue(native['causal_errors'])
         self.assertFalse(causal['complete'])
         self.assertFalse(causal['clock_qualified'])
+        resources = json.loads((self.run.directory/'benchmark/resource-inputs.json').read_bytes())
+        self.assertEqual(resources['final_relation'], 'skipped_unverified_clock_shutdown')
+        self.assertFalse(resources['complete'])
         count = len(self.capture.causal_errors)
         self.capture.finish_window()
         self.assertEqual(len(self.capture.causal_errors), count)
+
+    def test_final_resource_read_follows_prompt_clock_shutdown(self):
+        resources = self.capture.resources
+        resources.started, resources.next_due = True, 0
+        self.capture.causal_starts = dict.fromkeys(range(100))
+        def acquire(relation):
+            self.assertTrue(self.window.closed)
+            self.assertEqual(relation, 'after_causal_clock_shutdown')
+            self.assertEqual(resources.starts_observed, 100)
+        with patch.object(resources, 'acquire', side_effect=acquire) as final:
+            self.capture.finish_window()
+        final.assert_called_once()
+        self.assertEqual(resources.stop_reason, 'all_starts')
 
     def test_native_batch_rejects_unbounded_count_before_filesystem_reads(self):
         # Execute the exact fixed helper with a supplied stream, never a subprocess.

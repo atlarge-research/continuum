@@ -20,6 +20,270 @@ LEGACY_CODES = ('0400', '0401', '0200', '0028', '0277', '0202', '0124', '0204',
                 '0500', '0504', '0505', '0514', '0517')
 R04_PATCH_SHA256 = 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'
 R04_SOURCE_COMMIT = '1b4ffff113e941f5197a7161b86e04f85ce40795'
+RESOURCE_COMPONENTS = ('kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'etcd')
+RESOURCE_OS = r'''
+import json,os,subprocess
+def read(path):
+ with open(path,'rb') as stream: raw=stream.read(65537)
+ assert 0<len(raw)<=65536
+ return raw.decode('ascii')
+out={}
+try:
+ boot=read('/proc/sys/kernel/random/boot_id').strip();out['boot_id']=boot
+ out['stat']=read('/proc/stat');out['meminfo']=read('/proc/meminfo')
+ out['clock_ticks_per_second']=os.sysconf('SC_CLK_TCK')
+ result=subprocess.run(['/usr/bin/env','LC_ALL=C','/usr/bin/free','--bytes'],
+  stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1,check=False)
+ out['free']=result.stdout.decode('ascii');out['free_stderr']=result.stderr.decode('ascii')
+ out['free_returncode']=result.returncode
+ assert result.returncode==0 and not result.stderr and 0<len(result.stdout)<=65536
+ out['boot_id_after']=read('/proc/sys/kernel/random/boot_id').strip()
+ assert out['boot_id_after']==boot
+except Exception as error:out['error_type']=type(error).__name__
+print(json.dumps(out,sort_keys=True))
+'''
+
+
+class Resources:
+    """Finite raw resource reads subordinate to the existing hundred-Pod Start capture."""
+
+    def __init__(self, driver):
+        self.driver = driver
+        self.started = self.stopped = False
+        self.identities = None
+        self.samples, self.errors, self.sources = [], [], {}
+        self.next_due = None
+        self.read_bytes = 0
+        self.commands = []
+        self.stop_reason = None
+        self.starts_observed = 0
+        self.final_relation = 'not_requested'
+
+    def command(self, arguments):
+        """Keep original scoped receipts, with no duplicate raw artifact aliases."""
+        serial, raw = self.driver.serial, None
+        try:
+            raw = self.driver.command(self.driver.controller, arguments, timeout=3)
+        finally:
+            if self.driver.serial > serial:
+                prefix = f'command-{self.driver.serial:04d}'
+                self.commands.append({'receipt': prefix, 'streams': {
+                    suffix: self.driver.artifacts[prefix+'.'+suffix]
+                    for suffix in ('stdout', 'stderr')
+                    if prefix+'.'+suffix in self.driver.artifacts}})
+                if prefix+'.stdout' in self.driver.artifacts:
+                    self.read_bytes += (self.driver.directory/
+                        self.driver.artifacts[prefix+'.stdout']).stat().st_size
+        trace.require(len(raw) <= 256*1024 and self.read_bytes <= 4*1024*1024,
+                      'R04 resource read budget exceeded')
+        return analysis.decode(raw)
+
+    def kube(self, *arguments):
+        """Fresh controller API reads bypass the timing component listing cache."""
+        return self.command(('/usr/bin/kubectl', '--namespace=default',
+            '--request-timeout=2s', *arguments))
+
+    def identity(self):
+        """Bind both current Node boots and four exact singleton control-plane Pods."""
+        nodes = self.kube('get', 'nodes', '-o', 'json')['items']
+        trace.require(len(nodes) == 2, 'R04 resource Node count differs')
+        selected_nodes = {}
+        for guest in (self.driver.controller, self.driver.worker):
+            name = r03.shared._hostname(guest)
+            node, = (row for row in nodes if row['metadata']['name'] == name)
+            identity = {'node_uid': node['metadata']['uid'],
+                        'boot_id': node['status']['nodeInfo']['bootID']}
+            trace.require(identity == self.driver.node_identities[guest.vm_id]
+                and any(row['type'] == 'Ready' and row['status'] == 'True'
+                        for row in node['status']['conditions']), 'R04 resource Node changed')
+            selected_nodes[name] = identity
+        pods = self.kube('get', 'pods', '--namespace=kube-system', '-o', 'json')['items']
+        selected_pods = {}
+        for component in RESOURCE_COMPONENTS:
+            pod, = (row for row in pods if row['metadata'].get('labels', {}).get('component')
+                    == component)
+            metadata, spec, status = pod['metadata'], pod['spec'], pod['status']
+            container, = status['containerStatuses']
+            declared, = spec['containers']
+            trace.require(metadata['namespace'] == 'kube-system' and metadata['uid']
+                and not metadata.get('deletionTimestamp') and status['phase'] == 'Running'
+                and spec['nodeName'] == r03.shared._hostname(self.driver.controller)
+                and container['name'] == declared['name'] and container['ready'] is True
+                and container['restartCount'] == 0 and 'running' in container['state']
+                and re.fullmatch(r'containerd://[0-9a-f]{64}', container['containerID']),
+                'R04 resource component not live/initial')
+            selected_pods[metadata['name']] = {'pod_uid': metadata['uid'],
+                'component': component, 'container_id': container['containerID'],
+                'container_name': container['name'], 'image': declared['image'],
+                'node_name': spec['nodeName']}
+        trace.require(len(selected_pods) == 4
+            and len({row['pod_uid'] for row in selected_pods.values()}) == 4
+            and len({row['container_id'] for row in selected_pods.values()}) == 4,
+            'R04 resource component identity reused')
+        identity = {'nodes': selected_nodes, 'pods': selected_pods}
+        trace.require(self.identities in (None, identity), 'R04 resource identity changed')
+        self.identities = identity
+        return identity
+
+    def metrics(self, document, kind, sample):
+        """Validate each selected producer independently, retaining missing/stale scrapes."""
+        selected = {}
+        for row in document['items']:
+            name = row['metadata']['name']
+            trace.require(name not in selected, 'R04 duplicate resource Metrics name')
+            selected[name] = row
+        expected = self.identities[kind]
+        for name, identity in expected.items():
+            source = kind+'/'+name
+            if name not in selected:
+                sample['missing'].append(source)
+                continue
+            record = selected[name]
+            if kind == 'pods':
+                trace.require(record['metadata']['namespace'] == 'kube-system'
+                    and record['metadata'].get('uid', identity['pod_uid']) == identity['pod_uid'],
+                    'R04 resource Pod Metrics UID differs')
+                container, = record['containers']
+                trace.require(container['name'] == identity['container_name'],
+                              'R04 resource Metrics container differs')
+                usages = [container['usage']]
+            else:
+                trace.require(record['metadata'].get('uid', identity['node_uid'])
+                              == identity['node_uid'], 'R04 resource Node Metrics UID differs')
+                usages = [record['usage']]
+            for usage in usages:
+                trace.require(set(usage) == {'cpu', 'memory'} and re.fullmatch(
+                    r'[0-9]+(?:\.[0-9]+)?(?:n|u|m)?', usage['cpu']) and re.fullmatch(
+                    r'[0-9]+(?:\.[0-9]+)?(?:Ki|Mi|Gi|Ti|K|M|G|T)?', usage['memory']),
+                    'R04 resource Metrics quantity differs')
+            stamp = analysis.timestamp(record['timestamp'])
+            trace.require(isinstance(record['window'], str)
+                and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?(?:ns|us|ms|s|m|h)', record['window']),
+                'R04 resource Metrics window missing')
+            producer = {**record, 'metadata': {key: value for key, value in
+                record['metadata'].items() if key != 'creationTimestamp'}}
+            previous = self.sources.get(source)
+            trace.require(previous is None or stamp >= previous['timestamp_ns'],
+                          'R04 resource Metrics regressed')
+            trace.require(previous is None or stamp != previous['timestamp_ns']
+                or producer == previous['producer'], 'R04 conflicting resource scrape identity')
+            advancing = previous is None or stamp > previous['timestamp_ns']
+            self.sources[source] = {'timestamp_ns': stamp, 'producer': producer,
+                'distinct': (previous['distinct'] if previous else 0)+int(advancing)}
+            sample['sources'][source] = {'timestamp_ns': stamp, 'timestamp': record['timestamp'],
+                'window': record['window'], 'usage': usages[0], 'advancing': advancing}
+
+    def acquire(self, relation, deadline=None):
+        """One three-second aggregate acquisition; errors hold only resource evidence."""
+        if len(self.samples) >= 32:
+            self.stopped, self.stop_reason = True, 'fixed_sample_cap'
+            return
+        before = time.monotonic()
+        self.next_due = before+5
+        sample = {'relation': relation, 'owner_before_ns': time.monotonic_ns(),
+                  'owner_wall_before_ns': time.time_ns(), 'commands': [], 'missing': [],
+                  'sources': {}, 'authenticated_starts_observed': self.starts_observed,
+                  'job_uid': self.driver.current.get('uid') if self.driver.current
+                      and relation != 'baseline_before_timing_begin' else None}
+        previous, start = self.driver.phase_deadline, len(self.commands)
+        self.driver.phase_deadline = min(previous or float('inf'), deadline or float('inf'),
+                                         before+3)
+        try:
+            trace.require(self.driver.serial+7 <= 4096-512,
+                          'R04 resource capture leaves native command reserve')
+            sample['identities'] = self.identity()
+            self.metrics(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'),
+                         'nodes', sample)
+            self.metrics(self.kube('get', '--raw',
+                '/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods'), 'pods', sample)
+            os_record = self.command(('/usr/bin/python3', '-I', '-B', '-c', RESOURCE_OS))
+            trace.require('error_type' not in os_record, 'R04 controller resource OS read failed')
+            trace.require(os_record['boot_id'] == os_record['boot_id_after']
+                == self.identities['nodes'][
+                r03.shared._hostname(self.driver.controller)]['boot_id'],
+                'R04 controller resource OS boot changed')
+            trace.require(analysis.integer(os_record['clock_ticks_per_second']) > 0,
+                          'R04 resource CPU counter unit missing')
+            cpu, = re.findall(r'^cpu\s+([0-9 ]+)$', os_record['stat'], re.MULTILINE)
+            trace.require(len(cpu.split()) >= 8, 'R04 incomplete /proc/stat CPU read')
+            for key in ('MemTotal', 'MemFree', 'MemAvailable'):
+                trace.require(len(re.findall(r'^'+key+r':\s+[0-9]+ kB$', os_record['meminfo'],
+                                             re.MULTILINE)) == 1, 'R04 incomplete meminfo')
+            memory, = re.findall(r'^Mem:\s+([0-9 ]+)$', os_record['free'], re.MULTILINE)
+            trace.require(len(memory.split()) == 6, 'R04 incomplete free byte output')
+            sample['os_units'] = {'stat': 'USER_HZ counters',
+                'clock_ticks_per_second': os_record['clock_ticks_per_second'],
+                'free': 'bytes', 'meminfo': 'native kB'}
+            self.identity()
+        except Exception as error:
+            sample['error'] = {'type': type(error).__name__, 'detail': str(error)[:512]}
+            self.errors.append(sample['error'])
+            self.stopped, self.stop_reason = True, 'resource_capture_failed'
+        finally:
+            self.driver.phase_deadline = previous
+            sample.update(owner_after_ns=time.monotonic_ns(), owner_wall_after_ns=time.time_ns(),
+                          commands=self.commands[start:])
+            self.samples.append(sample)
+
+    def begin(self):
+        """Baseline after warmup settling, before the measured timing preflight."""
+        self.started = True
+        self.acquire('baseline_before_timing_begin')
+
+    def due(self, capture):
+        """Poll at existing boundaries; missed deadlines never generate catch-up reads."""
+        self.starts_observed = len(capture.causal_starts)
+        if self.started and not self.stopped and capture.check_window() and (
+                self.next_due is None or time.monotonic() >= self.next_due):
+            self.acquire('measured_boundary', capture.causal_deadline)
+
+    def stop(self, reason, *, clocks_closed):
+        """A final read can follow clock shutdown, never postpone it."""
+        if self.started and not self.stopped:
+            self.stopped, self.stop_reason = True, reason
+            if not clocks_closed:
+                self.final_relation = 'skipped_unverified_clock_shutdown'
+            elif time.monotonic() < self.next_due:
+                self.final_relation = 'skipped_minimum_spacing'
+            else:
+                self.final_relation = 'after_causal_clock_shutdown'
+                self.acquire('after_causal_clock_shutdown')
+
+    def finish(self):
+        """Retain partial/gapped sources without deriving CPU or aligned CSVs."""
+        if not self.started:
+            return
+        sources = self.sources
+        expected = ([kind+'/'+name for kind in ('nodes', 'pods')
+                     for name in self.identities[kind]] if self.identities else [])
+        holds = [source+': fewer than two distinct advancing scrapes' for source in expected
+                 if sources.get(source, {}).get('distinct', 0) < 2]
+        if any(sample['missing'] for sample in self.samples):
+            holds.append('Missing selected Metrics observations; see per-sample gaps')
+        if self.stop_reason == 'fixed_sample_cap':
+            holds.append('Fixed resource sample cap exhausted')
+        complete = (not self.errors and self.identities is not None and len(sources) == 6
+                    and not holds)
+        try:
+            self.driver.save('resource-inputs.json', canonical_json({
+                'kind': 'KataR04RawResourceInputs', 'complete': complete,
+                'samples': self.samples, 'identities': self.identities, 'errors': self.errors,
+                'holds': holds,
+                'advancing_scrapes': {key: row['distinct'] for key, row in sources.items()},
+                'stop_reason': self.stop_reason, 'max_samples': 32, 'minimum_spacing_seconds': 5,
+                'final_relation': self.final_relation,
+                'read_bytes': self.read_bytes, 'read_cap_bytes': 4*1024*1024,
+                'owner_boot_id': clock.owner_boot(), 'continuous_coverage': False,
+                'cpu_estimator': 'raw /proc/stat counters; legacy used top -bn1',
+                'cpu_delta_derived': False, 'first_cpu_delta': None,
+                'counter_policy': 'No deltas derived; later calculations must distinguish '
+                    'iowait and avoid counting guest/guest_nice twice with user/nice',
+                'clock_qualified': False, 'csv_families_qualified': False,
+                'scientific_qualified': False,
+                'limit': 'Boundary sampling may have gaps; scrape windows may precede capture; '
+                         'name-selected Metrics associated with bracketed current API UIDs only'}))
+        except Exception as error:
+            self.errors.append({'type': type(error).__name__, 'detail': str(error)[:512]})
 
 # The existing one-file observer remains byte-stable. This fixed batch uses the
 # same regular-file/rotation checks, with tighter per-file and aggregate bounds.
@@ -135,6 +399,7 @@ class Capture(r03._Run):
         self.causal_read_bytes = 0
         self.causal_batches = 0
         self.driver.causal_capture = self
+        self.resources = Resources(driver)
         self.listing = None
 
     def causal_error(self, stage, error):
@@ -145,6 +410,7 @@ class Capture(r03._Run):
 
     def finish_window(self):
         """The shared Window independently finalizes both foreground observers."""
+        shutdown_verified = False
         if self.causal_window is not None and not self.causal_window.closed:
             try:
                 self.causal_window.finish()
@@ -152,8 +418,16 @@ class Capture(r03._Run):
                     record = observer.snapshot()
                     trace.require(record['remote_exit'] == 'normal_foreground_stop'
                                   and not record['errors'], 'R04 clock observer incomplete')
+                shutdown_verified = True
             except Exception as error:
                 self.causal_error('clock.finish', error)
+        self.resources.starts_observed = len(self.causal_starts)
+        self.resources.stop('all_starts' if len(self.causal_starts) == 100 else
+            'causal_window_closed', clocks_closed=shutdown_verified)
+
+    def resource_due(self):
+        """Keep optional resource acquisition behind task/Start proof at batch boundaries."""
+        self.resources.due(self)
 
     def start_window(self):
         """Arm both current guests after preflight and immediately before measured create."""
@@ -376,6 +650,7 @@ class Capture(r03._Run):
     def finish(self):
         """Attempt every final source within one separate sixty-second collection budget."""
         self.finish_window()
+        self.resources.finish()
         if len(self.causal_starts) != 100:
             self.causal_error('application.coverage',
                               ValueError('Not all 100 native Starts observed'))
@@ -420,6 +695,8 @@ class Capture(r03._Run):
                 'measured_request': self.driver.artifacts.get('measured.request.json'),
                 'measured_completion': self.driver.artifacts.get('measured.completed.json'),
                 'command_receipts': self.driver.artifacts.get('commands.jsonl'),
+                'resource_inputs': self.driver.artifacts.get('resource-inputs.json'),
+                'resource_errors': self.resources.errors,
                 'holds': ['Raw operands only; fourteen-phase semantics and four CSVs held',
                           ('Successor atomic-create0401 is raw; timing joins remain held'
                            if successor_source(self.driver.node_artifact) else

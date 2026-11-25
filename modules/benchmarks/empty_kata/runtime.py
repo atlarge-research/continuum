@@ -941,6 +941,9 @@ class _Run:
                     if self.causal_capture is not None:
                         self.causal_capture.observe_starts([
                             self.current['records'][pod['metadata']['uid']] for pod, _cid in batch])
+                        self.causal_capture.resource_due()
+                if self.causal_capture is not None:
+                    self.causal_capture.resource_due()
                 if len(self.completed_ids) == 100:
                     final = self.get_job()
                     if final.get('status', {}).get('succeeded') == 100:
@@ -1215,6 +1218,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         primary = None
         try:
             if capture is not None:
+                capture.resources.begin()
                 capture.begin()
             run.execute(warmup=False)
             run.nodes()

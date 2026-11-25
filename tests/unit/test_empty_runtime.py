@@ -689,7 +689,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 causal_events.extend(row['cri']['pod_uid'] for row in records)
             run.causal_capture = SimpleNamespace(
                 start_window=lambda: causal_events.append('started'), observe_starts=observe,
-                check_window=lambda: None)
+                check_window=lambda: None, resource_due=lambda: None)
             raw = (b'2026-11-23T12:00:00Z stdout F Start the application\n'
                    b'2026-11-23T12:03:00Z stdout F End the application\n')
             def pods():

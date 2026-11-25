@@ -928,7 +928,8 @@ class KataTimingInputTests(unittest.TestCase):
                     run.save(phase+'.completed.json', b'{}\n')
                     if not warmup:
                         run.proofs = dict.fromkeys(range(100))
-                collector = SimpleNamespace(started=False)
+                collector = SimpleNamespace(started=False, resources=SimpleNamespace(
+                    begin=lambda: events.append('resources.baseline')))
                 def begin():
                     events.append('capture.begin')
                     collector.started = True
@@ -988,5 +989,7 @@ class KataTimingInputTests(unittest.TestCase):
                 end_index = events.index('capture.finish')
                 self.assertLess(events.index('warmup'), events.index('cleanup'))
                 self.assertLess(events.index(('settle', 10)), begin_index)
+                self.assertLess(events.index(('settle', 10)), events.index('resources.baseline'))
+                self.assertLess(events.index('resources.baseline'), begin_index)
                 self.assertLess(begin_index, events.index('measured'))
                 self.assertEqual(events[end_index+1], 'cleanup')
