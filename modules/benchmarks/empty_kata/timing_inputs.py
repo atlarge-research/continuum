@@ -145,7 +145,7 @@ class Capture(r03._Run):
 
     def finish_window(self):
         """The shared Window independently finalizes both foreground observers."""
-        if self.causal_window is not None:
+        if self.causal_window is not None and not self.causal_window.closed:
             try:
                 self.causal_window.finish()
                 for observer in self.causal_window.observers:
@@ -162,7 +162,7 @@ class Capture(r03._Run):
             self.causal_deadline = time.monotonic()+150
             self.causal_window = clock.Window(self.deployment,
                 ((guest, self.node(guest)) for guest in (self.controller, self.worker)),
-                self.directory.name, self.save)
+                self.directory.name, self.save, sample_interval=.015)
             self.causal_window.start()
         except Exception as error:
             self.causal_error('clock.start', error)

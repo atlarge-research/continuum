@@ -78,6 +78,30 @@ def causal_fixture(root):
 
 
 class EmptyClockTests(unittest.TestCase):
+    def test_observer_cadence_preserves_default_and_rejects_nonfinite_nonpositive_values(self):
+        from modules.benchmarks.empty import clock
+        observer = clock._Observer([], {}, {})
+        self.addCleanup(observer.selector.close)
+        self.assertEqual(observer.sample_interval, .001)
+        slower = clock._Observer([], {}, {}, sample_interval=.015)
+        self.addCleanup(slower.selector.close)
+        self.assertEqual(slower.sample_interval, .015)
+        for value in (0, -1, True, '0.015', float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                clock._Observer([], {}, {}, sample_interval=value)
+
+    def test_window_passes_explicit_cadence_to_both_observers(self):
+        from modules.benchmarks.empty import clock
+        guest = SimpleNamespace(vm_id=1, name='guest_user', ip='192.0.2.1')
+        node = {'metadata': {'uid': 'node'}, 'status': {'nodeInfo': {'bootID': 'boot'}}}
+        deployment = SimpleNamespace(known_hosts=Path('/known'), ssh_key=Path('/key'))
+        with patch.object(clock, '_Observer') as observer:
+            clock.Window(deployment, [(guest, node), (guest, node)], 'run', lambda *_: None,
+                         sample_interval=.015)
+        self.assertEqual(observer.call_count, 2)
+        for call in observer.call_args_list:
+            self.assertEqual(call.kwargs['sample_interval'], .015)
+
     def test_cancelled_owner_clock_read_preserves_original_and_partial_receipt(self):
         from modules.benchmarks.empty import clock
         observer = clock._Observer([], {'clock_id': 'unstarted'}, {})
@@ -209,8 +233,9 @@ for raw in sys.stdin:
         identity = {'run_id': 'fixture', 'clock_id': 'guest', 'node_uid': 'node',
                     'boot_id': 'guest-boot'}
         observer = clock._Observer([sys.executable, '-I', '-B', '-c', peer], identity,
-            {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner'})
-        with patch.object(clock, 'owner_boot', return_value='owner'):
+            {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner'}, sample_interval=.015)
+        with (patch.object(clock, 'owner_boot', return_value='owner'),
+              patch.object(observer.stop, 'wait', wraps=observer.stop.wait) as wait):
             try:
                 observer.start()
             finally:
@@ -221,6 +246,7 @@ for raw in sys.stdin:
         self.assertTrue(observer.child.stdout.closed)
         self.assertTrue(observer.child.stderr.closed)
         self.assertTrue(observer.child.stdin.closed)
+        wait.assert_called_with(.015)
 
     def test_actual_guest_observer_arms_cancel_on_set_and_preserves_step_failure(self):
         from modules.benchmarks.empty import clock

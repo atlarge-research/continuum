@@ -3,6 +3,7 @@
 import base64
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import selectors
@@ -81,10 +82,19 @@ def owner_boot():
     return Path('/proc/sys/kernel/random/boot_id').read_text(encoding='ascii').strip()
 
 
+def _sample_interval(value):
+    """Keep the internal pacing option finite and positive before allocating observers."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or not math.isfinite(value) or value <= 0):
+        raise ValueError('clock sample interval must be finite and positive')
+    return value
+
+
 class _Observer:
     """One fixed request/response child with independently retained terminal failures."""
 
-    def __init__(self, argv, identity, reference):
+    def __init__(self, argv, identity, reference, *, sample_interval=.001):
+        self.sample_interval = _sample_interval(sample_interval)
         self.argv, self.identity, self.reference = argv, identity, reference
         self.child = None
         self.selector = selectors.DefaultSelector()
@@ -169,7 +179,7 @@ class _Observer:
                 raise ValueError('clock observer readiness/boot differs')
             self.sample()
             self.started.set()
-            while not self.stop.wait(.001):
+            while not self.stop.wait(self.sample_interval):
                 self.sample()
             self.sample()  # Sent after the caller's actual CRI Start observation.
             final = self.request('stop')
@@ -278,7 +288,8 @@ class _Observer:
 class Window:
     """The two admitted R03 guests share exactly one controller RAW reference."""
 
-    def __init__(self, deployment, guests, run_id, save):
+    def __init__(self, deployment, guests, run_id, save, *, sample_interval=.001):
+        sample_interval = _sample_interval(sample_interval)
         self.save, self.observers, self.files, self.closed = save, [], {}, False
         reference = {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': owner_boot()}
         try:
@@ -289,7 +300,8 @@ class Window:
                 identity = {'run_id': run_id, 'clock_id': 'node-'+str(guest.vm_id),
                             'node_uid': node['metadata']['uid'],
                             'boot_id': node['status']['nodeInfo']['bootID']}
-                self.observers.append(_Observer(argv, identity, reference))
+                self.observers.append(_Observer(argv, identity, reference,
+                                                sample_interval=sample_interval))
         except BaseException as primary:
             for observer in self.observers:
                 try:

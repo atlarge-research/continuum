@@ -115,8 +115,9 @@ class KataCausalInputTests(unittest.TestCase):
     def test_clock_start_failure_finalizes_window_and_remains_separate(self):
         self.capture.nodes = {1: {}, 2: {}}
         self.window.start = lambda: (_ for _ in ()).throw(TimeoutError('known deadline'))
-        with patch.object(timing_inputs.clock, 'Window', return_value=self.window):
+        with patch.object(timing_inputs.clock, 'Window', return_value=self.window) as create:
             self.capture.start_window()
+        self.assertEqual(create.call_args.kwargs['sample_interval'], .015)
         self.assertTrue(self.window.closed)
         self.assertEqual(self.capture.causal_errors[0]['stage'], 'clock.start')
         self.assertFalse(self.capture.errors)
@@ -157,6 +158,9 @@ class KataCausalInputTests(unittest.TestCase):
         self.assertTrue(native['causal_errors'])
         self.assertFalse(causal['complete'])
         self.assertFalse(causal['clock_qualified'])
+        count = len(self.capture.causal_errors)
+        self.capture.finish_window()
+        self.assertEqual(len(self.capture.causal_errors), count)
 
     def test_native_batch_rejects_unbounded_count_before_filesystem_reads(self):
         # Execute the exact fixed helper with a supplied stream, never a subprocess.
