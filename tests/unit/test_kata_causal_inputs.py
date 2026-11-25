@@ -118,6 +118,7 @@ class KataCausalInputTests(unittest.TestCase):
         with patch.object(timing_inputs.clock, 'Window', return_value=self.window) as create:
             self.capture.start_window()
         self.assertEqual(create.call_args.kwargs['sample_interval'], .015)
+        self.assertEqual(create.call_args.kwargs['initial_sampling'], (.003, 10))
         self.assertTrue(self.window.closed)
         self.assertEqual(self.capture.causal_errors[0]['stage'], 'clock.start')
         self.assertFalse(self.capture.errors)

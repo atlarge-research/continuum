@@ -90,11 +90,21 @@ def _sample_interval(value):
     return value
 
 
+def _initial_sampling(value):
+    """Validate an optional initial interval/duration pair before allocating resources."""
+    if value is None:
+        return None
+    if not isinstance(value, tuple) or len(value) != 2:
+        raise ValueError('initial clock sampling must be an interval/duration pair')
+    return tuple(_sample_interval(part) for part in value)
+
+
 class _Observer:
     """One fixed request/response child with independently retained terminal failures."""
 
-    def __init__(self, argv, identity, reference, *, sample_interval=.001):
+    def __init__(self, argv, identity, reference, *, sample_interval=.001, initial_sampling=None):
         self.sample_interval = _sample_interval(sample_interval)
+        self.initial_sampling = _initial_sampling(initial_sampling)
         self.argv, self.identity, self.reference = argv, identity, reference
         self.child = None
         self.selector = selectors.DefaultSelector()
@@ -163,6 +173,12 @@ class _Observer:
         self.rows.append(row)
         self.bytes += len(canonical_json(row))+1
 
+    def _wait_interval(self, elapsed):
+        """Use owner elapsed time rather than sample count to end the initial interval."""
+        if self.initial_sampling is not None and elapsed < self.initial_sampling[1]:
+            return self.initial_sampling[0]
+        return self.sample_interval
+
     def run(self):
         """Keep the watch continuous until the caller confirms actual application Start."""
         try:
@@ -178,8 +194,10 @@ class _Observer:
                 or self.ready.get('boot_id') != self.identity['boot_id']):
                 raise ValueError('clock observer readiness/boot differs')
             self.sample()
+            sampling_started = time.monotonic() if self.initial_sampling is not None else None
             self.started.set()
-            while not self.stop.wait(self.sample_interval):
+            while not self.stop.wait(self._wait_interval(
+                    time.monotonic()-sampling_started if sampling_started is not None else 0)):
                 self.sample()
             self.sample()  # Sent after the caller's actual CRI Start observation.
             final = self.request('stop')
@@ -288,8 +306,10 @@ class _Observer:
 class Window:
     """The two admitted R03 guests share exactly one controller RAW reference."""
 
-    def __init__(self, deployment, guests, run_id, save, *, sample_interval=.001):
+    def __init__(self, deployment, guests, run_id, save, *, sample_interval=.001,
+                 initial_sampling=None):
         sample_interval = _sample_interval(sample_interval)
+        initial_sampling = _initial_sampling(initial_sampling)
         self.save, self.observers, self.files, self.closed = save, [], {}, False
         reference = {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': owner_boot()}
         try:
@@ -301,7 +321,7 @@ class Window:
                             'node_uid': node['metadata']['uid'],
                             'boot_id': node['status']['nodeInfo']['bootID']}
                 self.observers.append(_Observer(argv, identity, reference,
-                                                sample_interval=sample_interval))
+                    sample_interval=sample_interval, initial_sampling=initial_sampling))
         except BaseException as primary:
             for observer in self.observers:
                 try:

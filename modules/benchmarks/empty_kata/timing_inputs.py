@@ -162,7 +162,7 @@ class Capture(r03._Run):
             self.causal_deadline = time.monotonic()+150
             self.causal_window = clock.Window(self.deployment,
                 ((guest, self.node(guest)) for guest in (self.controller, self.worker)),
-                self.directory.name, self.save, sample_interval=.015)
+                self.directory.name, self.save, sample_interval=.015, initial_sampling=(.003, 10))
             self.causal_window.start()
         except Exception as error:
             self.causal_error('clock.start', error)
