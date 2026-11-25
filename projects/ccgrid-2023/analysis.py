@@ -3,6 +3,7 @@
 import importlib.util
 import argparse
 import json
+import io
 import math
 from pathlib import Path
 
@@ -244,13 +245,150 @@ def _prepare_figure8(report, selection, root):
     return prepared
 
 
+def _figure8_color(capacity, demand):
+    """Legacy preference priority; equality is red despite inclusive viability."""
+    if demand >= capacity:
+        return 'red'
+    if demand <= 0.5:
+        return 'yellow'
+    if demand <= 2:
+        return 'blue'
+    return 'green'
+
+
+def render_figure8(report, output_dir):
+    """Render prepared configured model points as explicitly held development output."""
+    # pylint: disable=protected-access,too-many-locals,import-outside-toplevel,too-many-boolean-expressions
+    prepared = report['figure8_preparation']
+    expected = {row['case']: row for row in catalog()['cases'] if row['figure'] == 8}
+    records = [row for row in report['cases'] if row['figure'] == 8]
+    if (prepared['status'] != 'prepared' or prepared['reasons']
+        or len(records) != 4 or {row['case'] for row in records} != set(expected)
+        or set(prepared['sources']) != set(expected) or not prepared.get('qualification')):
+        raise ValueError('Figure 8 requires the exact four prepared source cases')
+    run_ids = set()
+    for record in records:
+        identity = record['case']
+        source = prepared['sources'][identity]
+        if (record.get('observations_complete') is not True
+            or any(not source.get(key) or source[key] != record.get(key) for key in
+                   ('selected_runs', 'protocol_sha256', 'input_identities', 'limitations'))):
+            raise ValueError('Figure 8 requires complete matching source provenance')
+        for run in source['selected_runs']:
+            if (not all(run.get(key) for key in
+                        ('run_id', 'directory', 'result_sha256', 'evidence'))
+                or run['run_id'] in run_ids
+                or run['run_id'] not in source['input_identities']
+                or run['run_id'] not in source['limitations']):
+                raise ValueError('Figure 8 requires distinct provenance-bound runs')
+            run_ids.add(run['run_id'])
+    by_case = {row['case']: row for row in records}
+    def mean(name, metric):
+        return _FAST._number(by_case['r02-f08-' + name]['metrics'][metric]['mean'], positive=True)
+    coefficients = {
+        'local_processing_seconds': mean('local-normalize', 'local_processing_ms') / 1000,
+        'offload_worker_service_seconds': mean('offload-normalize', 'service_ms') / 1000,
+        'publisher_preparation_wall_seconds': mean('offload-normalize', 'preparation_ms') / 1000,
+        'mean_payload_bytes': mean('offload-normalize', 'payload_bytes')}
+    if prepared['coefficients'] != coefficients:
+        raise ValueError('Figure 8 coefficients differ from normalization measurements')
+    policies = prepared['configured_policies']
+    a, b = policies['r02-f08-local'], policies['r02-f08-offload']
+    coordinates = {
+        'A': local_constraints(coefficients['local_processing_seconds'], a['frequency_hz'],
+                               a['endpoint_cores'], a['endpoint_quota']),
+        'B': offload_constraints(coefficients['offload_worker_service_seconds'],
+            coefficients['publisher_preparation_wall_seconds'], b['frequency_hz'], b['publishers'],
+            b['worker_cores'], b['worker_quota'], b['endpoint_cores'], b['endpoint_quota'],
+            payload_mbps(coefficients['mean_payload_bytes'], b['frequency_hz']),
+            b['bandwidth_mbps'])}
+    if prepared['model_coordinates'] != coordinates:
+        raise ValueError('Figure 8 coordinates differ from normalization-derived constraints')
+    points = [{'label': label, 'capacity': coordinates[label][constraint]['capacity'],
+               'demand': coordinates[label][constraint]['demand']}
+              for label, constraint in (('A', 'processing'), ('B', 'worker_processing'))]
+    for point in points:
+        point['color'] = _figure8_color(point['capacity'], point['demand'])
+    limit = _FAST._number(max(2, *(point[key] for point in points
+                                  for key in ('capacity', 'demand'))) * 1.15, positive=True)
+    qualification = 'Development model coordinates; scientific qualification remains held.'
+    palette = {'red': '#F8CECC', 'yellow': '#FFF2CC', 'blue': '#DAE8FC', 'green': '#D5E8D4'}
+    sidecar = {'schema_version': 1, 'figure': 8, 'qualification': qualification,
+        'axes': {'x': 'configured capacity (normalized cores)',
+                 'y': 'normalization-derived demand (normalized cores)',
+                 'limits': [0, limit], 'aspect': 'equal'},
+        'color_priority': ['demand >= capacity: red (including equality)',
+                           'otherwise demand <= 0.5: yellow',
+                           'otherwise demand <= 2: blue', 'otherwise: green'],
+        'palette': palette,
+        'boundary': 'True y=x with equal axis scales; corrects the legacy unequal-axis drawing. '
+                    'Inclusive model viability is unchanged; equality remains viable '
+                    'and colors red.',
+        'points': points, 'preparation': prepared,
+        'source_cases': expected, 'analysis_cases': records,
+        'policy': report['policy'], 'catalog_sha256': report['catalog_sha256']}
+    serialized = json.dumps(sidecar, indent=2, allow_nan=False) + '\n'
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+    from matplotlib.patches import Polygon
+    figure = Figure(figsize=(6, 6))
+    FigureCanvasAgg(figure)
+    axis = figure.add_subplot(111)
+    regions = {'red': [(0, 0), (0, limit), (limit, limit)],
+               'yellow': [(0, 0), (limit, 0), (limit, .5), (.5, .5)],
+               'blue': [(.5, .5), (limit, .5), (limit, 2), (2, 2)],
+               'green': [(2, 2), (limit, 2), (limit, limit)]}
+    for color, vertices in regions.items():
+        axis.add_patch(Polygon(vertices, facecolor=palette[color], edgecolor='none'))
+    axis.plot([0, limit], [0, limit], color='black', linestyle='--', label='Demand = capacity')
+    for point in points:
+        axis.scatter(point['capacity'], point['demand'], color='black')
+        axis.annotate(point['label'], (point['capacity'], point['demand']),
+                      xytext=(6, 6), textcoords='offset points')
+    axis.set(xlim=(0, limit), ylim=(0, limit), xlabel=sidecar['axes']['x'],
+             ylabel=sidecar['axes']['y'], title='CCGRID Figure 8 — development model coordinates')
+    axis.set_aspect('equal', adjustable='box')
+    axis.legend()
+    figure.text(.5, .02, 'Scientific qualification held. Colors use legacy preference rules.\n'
+                'Only local/worker processing is plotted; other constraints are in the sidecar.',
+                ha='center', fontsize=8)
+    figure.subplots_adjust(bottom=.2, left=.16)
+    png = io.BytesIO()
+    figure.savefig(png, format='png', dpi=150, metadata={'Description': qualification})
+    output_dir = Path(output_dir)
+    output_dir.mkdir()
+    created = []
+    try:
+        for name, content in (('figure8.png', png.getvalue()),
+                              ('figure8-values.json', serialized.encode('utf-8'))):
+            path = output_dir / name
+            with path.open('xb') as stream:
+                created.append(path)
+                stream.write(content)
+    except OSError:
+        for path in created:
+            path.unlink()
+        output_dir.rmdir()
+        raise
+
+
 def main(argv=None):
     """Write the existing analysis report with offline Figure 8 preparation."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('selection', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--figure8-dir', type=Path,
+                        help='fresh directory for development Figure 8 PNG and provenance JSON')
     args = parser.parse_args(argv)
     report = analyze(_FAST.read_json(args.selection.read_bytes()), args.selection.parent)
+    if args.figure8_dir is not None:
+        report_path, figure_path = args.output.resolve(), args.figure8_dir.resolve()
+        if (report_path == figure_path or figure_path in report_path.parents
+            or report_path in figure_path.parents):
+            raise ValueError('The report path conflicts with Figure 8 outputs')
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        render_figure8(report, args.figure8_dir)
     with args.output.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write('\n')

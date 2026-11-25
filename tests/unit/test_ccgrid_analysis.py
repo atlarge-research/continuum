@@ -272,7 +272,7 @@ class CcgridAnalysisTests(unittest.TestCase):
     def test_preparation_uses_normalization_only_and_keeps_observations_separate(self):
         """Admitted record fixtures retain producer provenance across different programs."""
         # pylint: disable=protected-access
-        report = {'cases': []}
+        report = {'cases': [], 'policy': 'fixture equal run weighting', 'catalog_sha256': 'f' * 64}
         selection = {'cases': {}}
         policies = {}
         for name, metrics in (
@@ -298,7 +298,9 @@ class CcgridAnalysisTests(unittest.TestCase):
             report['cases'].append({'case': identity, 'figure': 8,
                 'observations_complete': True, 'metrics': {key: {'mean': value, 'runs': 1}
                     for key, value in metrics.items()}, 'input_identity': inputs,
-                'input_identities': {name: inputs}, 'selected_runs': [{'run_id': name}],
+                'input_identities': {name: inputs}, 'selected_runs': [{'run_id': name,
+                    'directory': name, 'result_sha256': 'a' * 64,
+                    'evidence': {'path': name + '.json', 'sha256': 'b' * 64}}],
                 'protocol_sha256': name, 'limitations': {name: ['fixture limits']}})
             raw = json.dumps({'run_id': 'fixture'}).encode()
             selection['cases'][identity] = {'protocol': {}, 'runs': [{'directory': name,
@@ -306,8 +308,9 @@ class CcgridAnalysisTests(unittest.TestCase):
             policies[identity] = {'frequency_hz': 5, 'endpoint_cores': 1,
                 'endpoint_quota': 0.5, 'worker_cores': 2, 'worker_quota': 0.75,
                 'publishers': 2, 'bandwidth_mbps': 8}
-        with mock.patch.object(self.analysis._FAST, '_contained', return_value=Path('.')), \
-             mock.patch.object(Path, 'read_bytes', return_value=raw), \
+        directory = mock.MagicMock()
+        (directory / 'result.json').read_bytes.return_value = raw
+        with mock.patch.object(self.analysis._FAST, '_contained', return_value=directory), \
              mock.patch.object(self.analysis, '_model_settings',
                                side_effect=lambda _directory, _result, identity, _protocol:
                                policies[identity]):
@@ -323,6 +326,50 @@ class CcgridAnalysisTests(unittest.TestCase):
                              0.5)
             self.assertEqual(prepared['sources']['r02-f08-local']['limitations'],
                              {'local': ['fixture limits']})
+            report['figure8_preparation'] = prepared
+            with tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / 'figure8'
+                self.analysis.render_figure8(report, output)
+                self.assertTrue((output / 'figure8.png').read_bytes().startswith(b'\x89PNG'))
+                sidecar = json.loads((output / 'figure8-values.json').read_bytes())
+                self.assertEqual(sidecar['points'][0], {'label': 'A', 'capacity': 0.5,
+                    'demand': 0.5, 'color': 'red'})
+                self.assertTrue(sidecar['preparation']['model_coordinates']['A']['viable'])
+                self.assertEqual(sidecar['points'][1]['demand'], 0.5)
+                self.assertEqual(sidecar['palette'], {'red': '#F8CECC', 'yellow': '#FFF2CC',
+                                                      'blue': '#DAE8FC', 'green': '#D5E8D4'})
+                self.assertEqual(sidecar['preparation']['observations']['B']['metrics'][
+                    'service_ms']['mean'], 800)
+                self.assertIn('equal axis scales', sidecar['boundary'])
+                self.assertIn('held', sidecar['qualification'])
+                with self.assertRaises(FileExistsError):
+                    self.analysis.render_figure8(report, output)
+                altered = copy.deepcopy(report)
+                altered['figure8_preparation']['model_coordinates']['A']['processing'][
+                    'demand'] = 900
+                with self.assertRaisesRegex(ValueError, 'normalization-derived'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                altered = copy.deepcopy(report)
+                altered['figure8_preparation']['status'] = 'incomplete'
+                with self.assertRaisesRegex(ValueError, 'four prepared'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                altered = copy.deepcopy(report)
+                altered['cases'][0]['selected_runs'][0]['run_id'] = 'offload'
+                with self.assertRaisesRegex(ValueError, 'provenance'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                altered = copy.deepcopy(report)
+                altered['figure8_preparation']['coefficients']['local_processing_seconds'] = 9
+                with self.assertRaisesRegex(ValueError, 'coefficients differ'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                altered = copy.deepcopy(report)
+                altered['cases'][-1]['metrics']['service_ms']['mean'] = float('inf')
+                with self.assertRaisesRegex(ValueError, 'finite'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                altered = copy.deepcopy(report)
+                altered['figure8_preparation']['sources']['r02-f08-local']['limitations'] = {}
+                with self.assertRaisesRegex(ValueError, 'provenance'):
+                    self.analysis.render_figure8(altered, Path(temporary) / 'invalid')
+                self.assertFalse((Path(temporary) / 'invalid').exists())
             report['cases'][-1]['input_identity']['producers']['subscriber']['data'][
                 'src/model.tflite']['sha256'] = 'e' * 64
             incompatible = self.analysis._prepare_figure8(report, selection, '.')
@@ -336,6 +383,14 @@ class CcgridAnalysisTests(unittest.TestCase):
             incomplete = self.analysis._prepare_figure8(report, selection, '.')
             self.assertFalse(incomplete['coefficients'])
             self.assertIn('Required native metrics incomplete', incomplete['reasons'][0])
+
+    def test_figure8_legacy_color_priority(self):
+        """Red takes priority at equality; fixed preference cutoffs follow in order."""
+        # pylint: disable=protected-access
+        for capacity, demand, color in ((0.5, 0.5, 'red'), (1, 2, 'red'),
+                (3, 0.5, 'yellow'), (3, 0.500001, 'blue'), (3, 2, 'blue'),
+                (3, 2.000001, 'green')):
+            self.assertEqual(self.analysis._figure8_color(capacity, demand), color)
 
     def test_exact_catalog_and_published_three_runs(self):
         """Only Figure 6 has an exact recovered published repeat count."""
@@ -485,3 +540,15 @@ class CcgridAnalysisTests(unittest.TestCase):
             self.assertEqual(report['figure8_preparation']['status'], 'incomplete')
             with self.assertRaises(FileExistsError):
                 self.analysis.main([str(selection), str(output)])
+            with mock.patch.object(self.analysis, 'render_figure8') as renderer:
+                fresh = root / 'fresh.json'
+                figures = root / 'figure8'
+                self.assertEqual(self.analysis.main([str(selection), str(fresh),
+                    '--figure8-dir', str(figures)]), 2)
+                renderer.assert_called_once()
+                with self.assertRaisesRegex(ValueError, 'conflicts'):
+                    self.analysis.main([str(selection), str(figures / 'report.json'),
+                        '--figure8-dir', str(figures)])
+                with self.assertRaises(FileExistsError):
+                    self.analysis.main([str(selection), str(output),
+                        '--figure8-dir', str(figures)])
