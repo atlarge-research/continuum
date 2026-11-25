@@ -10,6 +10,7 @@ from resource_manager.owned_plan import ModuleInvocation
 
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
+DENSE_ARMS = ('runc-python', 'crun-wamr')
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'
@@ -33,7 +34,7 @@ def resolve_options(options, path, key):
             'crun-wasmer', 'crun-wasmedge',
             'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
         or type(values.get('pods')) is not int
-        or values['pods'] not in ((10, 100) if values['arm'] == 'runc-python' else (10,))
+        or values['pods'] not in ((10, 100) if values['arm'] in DENSE_ARMS else (10,))
         or any(type(values[key]) is not type(value) for key, value in OPTIONS.items())):
         raise ValueError('wasm_memory admits ten-Pod arms or the native hundred-Pod startup')
     pins = options.get('image_pins')

@@ -142,9 +142,114 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertEqual(request['spec']['template']['spec']['containers'][0]['resources'],
                          {'requests': {'cpu': '15m', 'memory': '200Mi'}})
         for change in ({'pods': 400}, {'pods': True}, {'pods': 100.0},
-                       {'arm': 'crun-python'}, {'arm': 'crun-wamr'}, {'sleep_time': 6000}):
+                       {'arm': 'crun-python'}, {'sleep_time': 6000}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+
+    def test_dense_wamr_admission_exact_native_bindings_and_realistic_batch_bounds(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+        options = {**descriptor.OPTIONS, 'arm': 'crun-wamr', 'pods': 100,
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        request = runtime.job('owned', {}, 'worker', 'pinned', arm='crun-wamr', count=100)
+        self.assertEqual(request['spec']['template']['spec']['runtimeClassName'], 'crun-wamr')
+        self.assertEqual(request['spec']['template']['metadata']['annotations'],
+                         {'module.wasm.image/variant': 'compat-smart'})
+        for change in ({'pods': 400}, {'pods': True}, {'sleep_time': 6000}, {'pass': 'memory'},
+                       {'arm': 'crun-wasmtime'}, {'arm': 'crun-wasmer'},
+                       {'arm': 'crun-wasmedge'}, {'arm': 'shim-wasmtime'},
+                       {'image_pins': {'worker': PIN}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+        measured = self._bind_ten('crun-wamr', dense=True, realistic=True)
+        self.assertEqual(measured['records'], 60)
+        self.assertLess(measured['decoded_bytes'], 1024*1024)
+        self.assertLess(measured['receipt_bytes'], 2*1024*1024)
+        self.assertLess(measured['artifact_bytes']*13, 32*1024*1024)
+        short = self._bind_ten('crun-wamr', dense=True, batch_size=3)
+        self.assertEqual(short['records'], 25)
+        for mutation in ('dense-route', 'dense-raw', 'dense-extra', 'dense-error',
+                         'cid-annotation', 'sid-annotation', 'cid-entrypoint', 'sid-entrypoint',
+                         'competing-cid', 'competing-sid', 'pause-image', 'pause-boot',
+                         'pause-task', 'pause-cgroup', 'python-cgroup', 'library', 'executable',
+                         'runtime-owner', 'runtime-artifact'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('crun-wamr', mutation, dense=True)
+        self.assertIn("len(q['processes'])==10", runtime.WAMR_PROCESS)
+        self.assertIn("1<=len(q['processes'])<=8", runtime.DENSE_WAMR_PROCESS)
+        for count in (0, 9):
+            with self.subTest(count=count), patch('sys.stdin', io.StringIO(json.dumps({
+                    'processes': {str(i): {} for i in range(count)}}))):
+                with self.assertRaises(AssertionError):
+                    exec(runtime.DENSE_WAMR_PROCESS, {})  # pylint: disable=exec-used
+
+    def test_dense_wamr_uses_parent_controller_path_and_rejects_cross_batch_changes(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for mutation in (None, 'class', 'route', 'process'):
+            with self.subTest(mutation=mutation), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.arm, run.count, run.uid = 'crun-wamr', 100, UID
+                state = {'batch': 0}
+                def parent_command(guest, arguments, **_kwargs):
+                    self.assertEqual(guest, run.controller)
+                    self.assertIn('runtimeclass', arguments)
+                    record = {'handler': run.arm, 'metadata': {'uid': UID}}
+                    if state['batch'] == 1 and mutation == 'class':
+                        record['metadata']['uid'] = 'changed'
+                    return json.dumps(record).encode()
+                def bind(child, rows, **_kwargs):
+                    pod, = rows
+                    index = state['batch']
+                    uid = pod['metadata']['uid']
+                    cid, sid = f'{index+1:064x}', f'{index+101:064x}'
+                    child.cri = {uid: {'container_id': cid, 'sandbox_id': sid}}
+                    route = {'runtimeType': 'same'}
+                    if index == 1 and mutation == 'route':
+                        route['runtimeType'] = 'changed'
+                    child.proof = {'runtime_class': json.loads(child.kube(
+                        'get', 'runtimeclass', child.arm, '-o', 'json')),
+                        'loaded_configuration': {'config': {'containerd': route}},
+                        'application_processes': {cid: {'host_pid': 1000+(
+                            0 if mutation == 'process' else index), 'start_ticks': 1}},
+                        'sandbox_processes': {sid: {'host_pid': 2000+index, 'start_ticks': 1}},
+                        'runtime': {'containerd': {'pid': 1}, 'runc': {'path': 'same'},
+                                    'shims': {sid: {'pid': 3000+index, 'start_ticks': 1}}}}
+                    child.save(uid+'.started.application.cri',
+                               b'2026-11-25T00:00:00Z stdout F Hello, World!\n')
+                    child.save('runtime-proof.json', runtime.canonical_json(child.proof))
+                    state['batch'] += 1
+                worker = Mock(side_effect=AssertionError('controller read entered worker batch'))
+                with patch.object(run, 'command', side_effect=parent_command) as controller, \
+                        patch.object(run, 'dense_capture', return_value=(worker, set(), 0, {})), \
+                        patch.object(runtime._Run, 'bind', autospec=True, side_effect=bind):
+                    run.dense_bind([{'metadata': {'uid': 'first'}}])
+                    if mutation:
+                        with self.assertRaises(ValueError):
+                            run.dense_bind([{'metadata': {'uid': 'second'}}])
+                    else:
+                        run.dense_bind([{'metadata': {'uid': 'second'}}])
+                        self.assertEqual(len(run.dense_batches), 2)
+                    self.assertEqual(controller.call_count, 2)
+                    worker.assert_not_called()
+
+    def test_shipped_dense_wamr_case_uses_existing_private_software_and_wasi(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root, arm='crun-wamr')
+            home = root/'operator-home'
+            for kind, name in (('environment', 'wasm-r12-local'),
+                               ('software', 'wasm-r12-wamr-local')):
+                path = home/'.continuum/configs/profiles'/kind/(name+'.yaml')
+                path.parent.mkdir(parents=True)
+                path.write_bytes((root/(kind+'.yaml')).read_bytes())
+            with patch.object(yaml_io.Path, 'home', return_value=home):
+                lock = prepare_lock(resolve_experiment(
+                    ROOT/'projects/wasm-memory/r12-crun-wamr-pods100.yaml'))
+            self.assertEqual(lock.experiment.benchmark.config['pods'], 100)
+            self.assertEqual(lock.experiment.benchmark.config['arm'], 'crun-wamr')
+            self.assertEqual(lock.plan.phases[-1].images[0].platform, 'wasi/wasm')
+            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
 
     def test_dense_native_batch_reuses_current_route_process_task_and_raw_validators(self):
         self._bind_ten('runc-python', dense=True)
@@ -374,10 +479,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         start = b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
         log = (start+b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n'
                b'2026-11-23T12:01:00Z stdout F Goodbye, World!\n')
-        for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit'):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+        for arm, fault in ((arm, fault) for arm in ('runc-python', 'crun-wamr')
+                           for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit', 'goodbye')):
+            with self.subTest(arm=arm, fault=fault), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
-                run.count, run.uid = 100, UID
+                run.arm, run.count, run.uid = arm, 100, UID
                 run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
                 pod = pod_reply(run, phase='Succeeded')
                 uid = pod['metadata']['uid']
@@ -394,6 +500,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     consumed.add(0)
                     request = json.loads(payload)
                     raw = log.replace(b'000000001Z', b'000000003Z') if fault == 'start' else log
+                    if (arm == 'crun-wamr') != (fault == 'goodbye'):
+                        raw = raw.replace(b'Goodbye, World!', b'Goodbye, World! #WASM-RUST')
                     return json.dumps({'path': request['path'], 'boot_id':
                         'foreign' if fault == 'boot' else UID, 'bytes': len(raw),
                         'sha256': 'f'*64 if fault == 'hash' else hashlib.sha256(raw).hexdigest(),
@@ -1633,7 +1741,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 with self.subTest(arm=arm, mutation=mutation), self.assertRaises(ValueError):
                     self._bind_ten(arm, mutation)
 
-    def _bind_ten(self, arm, mutation=None, *, dense=False):
+    def _bind_ten(self, arm, mutation=None, *, dense=False, batch_size=8, realistic=False):
         # pylint: disable=too-many-statements
         from modules.benchmarks.wasm_memory import runtime
         spec = (runtime.wamr.check_runtime.shim_spec(arm)
@@ -1644,7 +1752,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.arm = arm
-            width = 8 if dense else 10
+            width = batch_size if dense else 10
             if dense:
                 run.count = 100
             run.runtime_owner = 'software.module:wasmtime'
@@ -1655,10 +1763,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             sids = [f'{i+100:064x}' for i in range(width)]
             if mutation == 'id-overlap':
                 sids[0] = cids[0]
+            measurements = {}
             def command(_guest, argv, *, payload=None, **_kwargs):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
                 if argv[-1] == runtime.DENSE_NATIVE:
+                    self.assertEqual(json.loads(payload)['arm'], arm)
                     records = []
                     def observe(arguments, request=None):
                         output = command(_guest, arguments, payload=(
@@ -1677,7 +1787,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                      '-n', 'k8s.io', 'containers', 'info', identifier))
                         for pid in (1000+i, 2000+i):
                             observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
-                                     runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
+                                runtime.WAMR_EXECUTABLE if arm == 'crun-wamr' and pid < 2000
+                                else runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
                         metadata = pods[i]['metadata']
                         observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
                             runtime.raw_trace.NATIVE), {'action': 'log', 'path':
@@ -1687,8 +1798,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                              '-n', 'k8s.io', 'tasks', 'list'))
                     observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE),
                         {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': '',
-                         'arm': 'runc-python', 'task_pids': list(range(1000, 1000+width)),
+                         'arm': arm, 'task_pids': list(range(1000, 1000+width)),
                          'shim_path': ''})
+                    if arm == 'crun-wamr':
+                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                            runtime.WAMR_PROCESS), {'processes': {cid: {'pid': 1000+i,
+                                'start_ticks': 10+i} for i, cid in enumerate(cids)}})
+                        records[-1]['argv'][-1] = runtime.DENSE_WAMR_PROCESS
+                    self.assertEqual(len(records), 7*width+3+int(arm == 'crun-wamr'))
                     document = {'records': records}
                     if mutation == 'dense-raw':
                         records[-1]['stdout'] = 'invalid!'
@@ -1697,6 +1814,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     if mutation == 'dense-error':
                         document['error_type'] = 'TimeoutError'
                     raw = runtime.canonical_json(document)
+                    measurements.update(records=len(records), receipt_bytes=len(raw),
+                        decoded_bytes=sum(len(base64.b64decode(row['stdout']))
+                                          for row in records))
                     run.serial += 1
                     run.save(f'command-{run.serial:04d}.stdout', raw)
                     return raw
@@ -1785,7 +1905,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         or mutation == 'competing-sid' and sandbox):
                         annotations['run.oci.handler'] = 'wasm'
                     entrypoint = '/pause' if sandbox else '/main.wasm'
-                    if (arm == 'crun-python' or dense) and not sandbox:
+                    if (arm == 'crun-python' or dense and arm == 'runc-python') and not sandbox:
                         entrypoint = 'python3'
                     if (mutation == 'cid-entrypoint' and not sandbox
                         or mutation == 'sid-entrypoint' and sandbox):
@@ -1801,10 +1921,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                  'process': {'args': [entrypoint], 'env': environment}},
                         'Snapshotter': 'overlayfs',
                         'SnapshotKey': argv[-1]}
-                    if arm == 'crun-python' or dense:
+                    if arm == 'crun-python' or dense and arm == 'runc-python':
                         process = result['Spec']['process']
                         process.update(args=[entrypoint] if sandbox else [entrypoint, 'app.py'],
                                        cwd='/app')
+                    if realistic:
+                        result['Spec']['annotations']['fixture.padding'] = 'x'*16384
                     if arm == 'crun-python':
                         wrapper = crun['wrapper'].encode()
                         options = b'\x32'+bytes([len(wrapper)])+wrapper+b'\x48\x01'
@@ -1842,7 +1964,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     if (mutation == 'python-cgroup' and not pause
                         or mutation == 'pause-cgroup' and pause):
                         native['cgroup'] = '0::/kubepods/foreign'
-                    if arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
+                    if arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge') \
+                            and not pause:
                         self.assertEqual(argv[-1], runtime.WASMTIME_EXECUTABLE
                                          if arm == 'crun-wasmtime' else runtime.WASMER_EXECUTABLE
                                          if arm == 'crun-wasmer' else runtime.WASMEDGE_EXECUTABLE
@@ -1875,7 +1998,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'library_sha256': crun['library_sha256']
                             if mutation != 'library' else 'f'*64,
                         'library_path': crun['prefix']+'/lib/'+crun['library'],
-                        'mapped_inode': 100, 'mapped_device': 8, 'maps': 'native maps'}
+                        'mapped_inode': 100, 'mapped_device': 8,
+                        'maps': 'x'*32768 if realistic else 'native maps'}
                         for cid, row in request['processes'].items()}}).encode()
                 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                     self.assertEqual(request['task_pids'], list(range(1000, 1010)))
@@ -1891,7 +2015,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
                         for i, sid in enumerate(sids)}}).encode()
             api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
-            if spec or arm in ('crun-python', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
+            if spec or arm in ('crun-python', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge') \
+                    or dense and arm == 'crun-wamr':
                 api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
                 api['metadata']['uid'] = UID
                 if mutation == 'runtime-owner':
@@ -1907,7 +2032,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     run.dense_bind(pods)
                     self.assertEqual(len(run.dense_starts), width)
                     self.assertEqual(len(run.dense_batches), 1)
-                    return
+                    return {**measurements, 'artifact_bytes': run.native_bytes}
                 run.bind(pods)
             self.assertEqual(len(run.cri), 10)
             self.assertEqual(len(run.proof['application_processes']), 10)

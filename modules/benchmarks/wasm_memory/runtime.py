@@ -26,7 +26,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
-from modules.benchmarks.wasm_memory.descriptor import OPTIONS, resolve_options
+from modules.benchmarks.wasm_memory.descriptor import DENSE_ARMS, OPTIONS, resolve_options
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
@@ -274,10 +274,15 @@ WASMEDGE_PROCESS = WAMR_PROCESS.replace(wamr.PREFIX, wamr.check_runtime.WASMEDGE
 # Retain their original response shapes; tighten only the dense application log bound.
 DENSE_READER = raw_trace.NATIVE.replace('0 <= s.st_size <= 4*1024*1024',
                                        '0 <= s.st_size <= 65536')
-DENSE_NATIVE = ('READER='+repr(DENSE_READER)+'\nRUNTIME='+repr(NATIVE)+'\n'+r'''
+DENSE_WAMR_PROCESS = WAMR_PROCESS.replace("len(q['processes'])==10",
+                                        "1<=len(q['processes'])<=8")
+DENSE_NATIVE = ('READER='+repr(DENSE_READER)+'\nRUNTIME='+repr(NATIVE)+
+                '\nWAMR_EXEC='+repr(WAMR_EXECUTABLE)+
+                '\nWAMR_MAP='+repr(DENSE_WAMR_PROCESS)+'\n'+r'''
 import base64,contextlib,io,json,os,pathlib,re,selectors,subprocess,sys,time
 q=json.load(sys.stdin)
-assert set(q)=={'action','pods'} and q['action'] in ('bind','logs')
+assert set(q)=={'action','pods','arm'} and q['action'] in ('bind','logs')
+assert q['arm'] in ('runc-python','crun-wamr')
 assert type(q['pods'])is list and 1<=len(q['pods'])<=8
 assert all(type(p)is dict and set(p)=={'pod_uid','pod_name','container_id'} for p in q['pods'])
 assert len({p['pod_uid'] for p in q['pods']})==len(q['pods'])
@@ -349,7 +354,7 @@ def observe(program,request):
  assert time.monotonic()<deadline,'dense batch deadline'
  return json.loads(output.getvalue())
 try:
- sandboxes=[];pids=[]
+ sandboxes=[];pids=[];processes={}
  if q['action']=='bind':external(['crictl','info'])
  for p in q['pods']:
   cid=p['container_id']
@@ -360,14 +365,17 @@ try:
    for identifier in (sid,cid):external(['ctr','--address','/run/containerd/containerd.sock',
     '-n','k8s.io','containers','info',identifier])
    pid=container['info']['pid'];pids.append(pid)
-   observe(READER,{'action':'process','pid':pid})
+   process=observe(WAMR_EXEC if q['arm']=='crun-wamr' else READER,
+    {'action':'process','pid':pid})
+   processes[cid]={'pid':pid,'start_ticks':process['start_ticks']}
    observe(READER,{'action':'process','pid':sandbox['info']['pid']})
   path='/var/log/pods/default_'+p['pod_name']+'_'+p['pod_uid']+'/empty/0.log'
   observe(READER,{'action':'log','path':path})
  if q['action']=='bind':
   external(['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io','tasks','list'])
-  observe(RUNTIME,{'action':'runtime','sandboxes':sorted(sandboxes),'binary':'','arm':'runc-python',
+  observe(RUNTIME,{'action':'runtime','sandboxes':sorted(sandboxes),'binary':'','arm':q['arm'],
    'task_pids':sorted(pids),'shim_path':''})
+  if q['arm']=='crun-wamr':observe(WAMR_MAP,{'processes':processes})
 except BaseException as error:out['error_type']=type(error).__name__;out['detail']=str(error)[:512]
 print(json.dumps(out,sort_keys=True))
 ''')
@@ -477,7 +485,7 @@ def preflight(prepared):
 def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=False):
     """Preserve the startup requests/hold; bound the maintained exact-count Job."""
     require(type(count) is int and count in (10, 100)
-            and (count == 10 or arm == 'runc-python'), 'unsupported startup density')
+            and (count == 10 or arm in DENSE_ARMS), 'unsupported startup density')
     request = {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
         'spec': {'parallelism': count, 'completions': count, 'backoffLimit': 0,
@@ -1060,7 +1068,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_capture(self, rows, action):
         """One bounded physical command; validators consume its retained replies exactly once."""
-        require(self.arm == 'runc-python' and self.count == 100 and 1 <= len(rows) <= 8,
+        require(self.arm in DENSE_ARMS and self.count == 100 and 1 <= len(rows) <= 8,
                 'dense native batch outside selected scope')
         require(action in ('bind', 'logs'), 'unknown dense batch action')
         pods = []
@@ -1074,7 +1082,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                          'container_id': identifier.removeprefix('containerd://')})
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', DENSE_NATIVE),
-            payload=canonical_json({'action': action, 'pods': pods}), timeout=20)
+            payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
         serial = self.serial
         document = analysis.decode(raw)
         require('error_type' not in document and isinstance(document['records'], list)
@@ -1084,6 +1092,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             expected = list(arguments)
             if expected[-1] == raw_trace.NATIVE:
                 expected[-1] = DENSE_READER
+            if expected[-1] == WAMR_PROCESS:
+                expected[-1] = DENSE_WAMR_PROCESS
             request = analysis.decode(payload) if payload is not None else None
             matches = [index for index, row in enumerate(records)
                        if row['argv'] == expected and row['input'] == request]
@@ -1108,6 +1118,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         command, used, total, native = self.dense_capture(rows, 'bind')
         child = _Run(self.directory, self.deployment, self.controller, self.worker,
                      self.reference, self.config_digest, arm=self.arm, count=self.count,
+                     runtime_owner=self.runtime_owner,
                      uid=self.uid, nodes=self.nodes, deadline=self.deadline)
         prefix = f'dense-{len(self.dense_batches)+1:03d}.'
         def save(name, raw):
@@ -1115,6 +1126,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             child.artifacts[name] = self.artifacts[prefix+name]
             return raw
         child.command, child.save = command, save
+        child.kube = self.kube
         child.bind(rows, expected_count=len(rows), native_batch=True)
         require(len(used) == total, 'dense batch has unexpected/unconsumed native records')
         require(not set(self.cri) & set(child.cri)
@@ -1134,6 +1146,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(child.proof['runtime']['containerd'] == first['runtime']['containerd']
                     and child.proof['runtime']['runc'] == first['runtime']['runc'],
                     'dense runtime daemon or configured runc changed')
+            if self.arm == 'crun-wamr':
+                require(child.proof['runtime_class'] == first['runtime_class']
+                    and child.proof['loaded_configuration']['config']['containerd'] ==
+                        first['loaded_configuration']['config']['containerd'],
+                    'dense WAMR runtime route/class changed')
         starts = {}
         for pod in rows:
             uid = pod['metadata']['uid']
@@ -1170,8 +1187,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         and state['state']['terminated']['exitCode'] == 0
                         and state['containerID'] == 'containerd://'+self.cri[uid]['container_id'],
                         'dense initial completion differs')
+                goodbye = ('Goodbye, World! #WASM-RUST' if self.arm == 'crun-wamr'
+                           else 'Goodbye, World!')
                 require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
-                        'Goodbye, World!'], 'dense completed application markers differ')
+                        goodbye], 'dense completed application markers differ')
                 raw = (self.directory/self.artifacts[uid+'.completed.application.cri']).read_bytes()
                 markers = [line for line in raw.splitlines()
                            if line.split(b' ', 3)[-1] == b'Hello, World!']
@@ -1183,7 +1202,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def execute_dense(self):
         """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
-        require(self.count == 100 and self.arm == 'runc-python', 'dense startup not admitted')
+        require(self.count == 100 and self.arm in DENSE_ARMS, 'dense startup not admitted')
         self.dense_capacity()
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
         require(self.get_job() is None and not json.loads(self.kube('get', 'pods', '-l', selector,
@@ -1315,7 +1334,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(type(expected_count) is int and type(native_batch) is bool,
                 'native binding batch operand types differ')
         require(expected_count == 10 if not native_batch else
-                self.arm == 'runc-python' and self.count == 100
+                self.arm in DENSE_ARMS and self.count == 100
                 and 1 <= expected_count == len(rows) <= 8, 'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
@@ -1337,7 +1356,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     and not actual.get('overhead') and not actual.get('scheduling'),
                     'current Wasm RuntimeClass differs')
             if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge',
-                            'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge', 'crun-python'):
+                            'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge', 'crun-python') or (
+                                native_batch and self.arm == 'crun-wamr'):
                 require(shared._uid(actual['metadata']['uid'])
                     and actual['metadata'].get('annotations') == wamr.runtime_class(
                     self.runtime_owner, arm=self.arm
@@ -1398,7 +1418,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
-                if self.arm == 'crun-python' or native_batch or self.memory:
+                if self.arm == 'crun-python' or native_batch and self.arm == 'runc-python' \
+                        or self.memory:
                     if self.arm == 'crun-python':
                         check_python_options(info)
                     annotation = info['Spec']['annotations']
@@ -1542,6 +1563,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                       'containerd': containers, 'loaded_configuration': config}
         if self.arm == 'crun-python':
             self.proof['native_crun'] = native_crun
+        if native_batch and self.arm == 'crun-wamr':
+            self.proof['runtime_class'] = actual
         self.save('after.runtime-proof.json' if after else 'runtime-proof.json',
                   canonical_json(self.proof))
 
