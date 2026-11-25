@@ -15,8 +15,7 @@ from resource_manager.owned_plan import build_plan
 from infrastructure.ansible import AnsibleRunner
 from modules.runtime_dispatch import load_software_runtimes
 from modules.software.observability import runtime_assets
-from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256, FLANNEL_PINS
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CASE = _ROOT / "configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml"
@@ -87,6 +86,31 @@ class ObservabilityPlanTests(unittest.TestCase):
             self.assertTrue(image.source_digest.startswith("sha256:"))
             self.assertTrue(image.expected_config_digest.startswith("sha256:"))
 
+    def test_shipped_case_admits_all_runtimes_with_exact_stock_and_flannel_pins(self):
+        experiment = resolve_experiment(_CASE)
+        plan = build_plan(experiment)
+        with mock.patch.object(runtime_assets, "fetch_source") as source:
+            runtimes = load_software_runtimes(experiment, plan, repo_root=_ROOT)
+        source.assert_not_called()
+        self.assertEqual({owner.id: runtime.module_type for owner, runtime in runtimes.items()}, {
+            "k8s-main": "kubernetes", "endpoint-runtime": "endpoint_runtime",
+            "observability-main": "observability",
+        })
+        stock = yaml.safe_load((_ROOT / "projects/cellular-network/software.yaml").read_bytes())
+        config = stock["software"]["modules"][0]["config"]
+        self.assertEqual(self.profile["software"]["modules"][0]["config"], config)
+        self.assertEqual(config["flannel_manifest_sha256"], FLANNEL_MANIFEST_SHA256)
+        expected = {role: (pin["source_ref"], pin["config_digest"])
+                    for role, pin in config["image_pins"].items()}
+        self.assertEqual(len(expected), 7)
+        expected.update({role: (f"{tag.rsplit(':', 1)[0]}@{leaf}", digest)
+                         for role, tag, leaf, digest in FLANNEL_PINS})
+        images = tuple(image for image in plan.phases[1].images
+                       if image.owner == "software.module:k8s-main")
+        self.assertEqual(len(images), 9)
+        self.assertEqual({image.role: (image.source_ref, image.expected_config_digest)
+                          for image in images}, expected)
+
     def test_missing_host_capability_fails_during_resolution(self):
         self.profile["software"]["modules"].pop(0)
         with self.assertRaisesRegex(ValueError, "observability-main.*capability.observability_host"):
@@ -113,14 +137,11 @@ class ObservabilityPlanTests(unittest.TestCase):
         self.profile["software"]["modules"].pop()
         experiment = self.resolve_fixture()
         actions = build_plan(experiment).phases[1].actions
-        self.assertEqual([entry.owner_type for entry in actions], ["kubernetes", "endpoint_runtime"])
+        self.assertEqual([entry.owner_type for entry in actions],
+                         ["kubernetes", "kubernetes", "endpoint_runtime"])
         self.assertEqual(experiment.capability_bindings, ())
 
     def test_duplicate_whole_cluster_instances_fail_pure_installed_runtime_admission(self):
-        pins, _benchmark = pilot_pin_fixture()
-        self.profile["software"]["modules"][0]["config"].update(
-            image_pins=pins, flannel_manifest_sha256=FLANNEL_MANIFEST_SHA256,
-        )
         duplicate = deepcopy(self.profile["software"]["modules"][-1])
         duplicate["id"] = "observability-second"
         self.profile["software"]["modules"].append(duplicate)
