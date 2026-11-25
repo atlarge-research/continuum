@@ -222,6 +222,8 @@ class WorkloadEvidenceTests(unittest.TestCase):
         })
         self.assertIn("publisher.3.latency_avg", metrics)
         self.assertIn("subscriber.proc_avg", metrics)
+        self.assertIn("subscriber.comm_delay_avg", metrics)
+        self.assertIn("subscriber.comm_delay_stdev", metrics)
         with self.assertRaisesRegex(ValueError, "per-image"):
             runtime._metrics(worker, {3: publisher[:2] + publisher[3:]}, 2)
         with self.assertRaisesRegex(ValueError, "per-image"):
@@ -237,13 +239,32 @@ class WorkloadEvidenceTests(unittest.TestCase):
         worker[1] = worker[1].replace("1000", "invalid")
         with self.assertRaisesRegex(ValueError, "one-way"):
             runtime._metrics(worker, {3: publisher}, 2)
+        for samples in ((-1000, -1100), (0, -1100), (1000, -1100), (-1000, 1100)):
+            with self.subTest(samples=samples):
+                worker = _worker_logs()
+                worker[1] = worker[1].replace("1000", str(samples[0]))
+                worker[4] = worker[4].replace("1100", str(samples[1]))
+                counts, metrics = runtime._metrics(worker, {3: publisher}, 2)
+                valid = sum(value >= 0 for value in samples)
+                self.assertEqual(counts["subscriber.one_way_valid"], valid)
+                self.assertEqual(counts["subscriber.one_way_clock_skew_excluded"], 2-valid)
+                self.assertNotIn("subscriber.comm_delay_avg", metrics)
+                self.assertNotIn("subscriber.comm_delay_stdev", metrics)
+                self.assertIn("subscriber.proc_avg", metrics)
+                self.assertIn("publisher.3.latency_avg", metrics)
+
+    def test_empty_one_way_trim_keeps_unrelated_finite_validation(self):
+        """Unavailable one-way statistics cannot mask another invalid metric."""
+        # pylint: disable=protected-access
         worker = _worker_logs()
         worker[1] = worker[1].replace("1000", "-1000")
-        with mock.patch.object(runtime, "gather_worker_metrics",
-                               return_value=[{"proc_avg": 1, "comm_delay_avg": 1}]):
-            counts, _ = runtime._metrics(worker, {3: publisher}, 2)
-        self.assertEqual(counts["subscriber.one_way_clock_skew_excluded"], 1)
-        self.assertEqual(counts["subscriber.one_way_valid"], 1)
+        for metric in ("proc_avg", "total_time"):
+            with self.subTest(metric=metric), mock.patch.object(
+                    runtime, "gather_worker_metrics", return_value=[{
+                        "proc_avg": 1, "total_time": 1, metric: float("nan"),
+                        "comm_delay_avg": float("nan"), "comm_delay_stdev": float("nan")}]), \
+                    self.assertRaises(ValueError):
+                runtime._metrics(worker, {3: _publisher_logs()}, 2)
 
     def test_cri_stream_parser_preserves_payload_and_requires_complete_records(self):
         """Keep stdout/stderr separate while joining CRI partial fragments."""

@@ -437,6 +437,10 @@ def _metrics(worker, publishers, expected):
     }
     row, = gather_worker_metrics(None, None, [["subscriber", worker]], None)
     metrics = {f"subscriber.{key}": value for key, value in row.items() if key != "worker_id"}
+    nonnegative_count = counts["subscriber.one_way_valid"]
+    if int(nonnegative_count * .05) == int(nonnegative_count * .90):
+        metrics.pop("subscriber.comm_delay_avg", None)
+        metrics.pop("subscriber.comm_delay_stdev", None)
     for vm_id, lines in sorted(publishers.items()):
         preparation_samples, values = _publisher_metrics(lines, expected)
         prefix = f"publisher.{vm_id}"
