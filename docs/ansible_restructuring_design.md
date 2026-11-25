@@ -128,7 +128,7 @@ Closure snapshot (updated May 22, 2026):
    - the K8s retained benchmark infrastructure/software/application path has passed on the dedicated host-backed runner.
 4. application launch playbooks are now thin role wrappers:
    - `roles/application/k8s_job_deploy` owns Kubernetes Job rendering and optional launch,
-   - `roles/application/openfaas_deploy` owns OpenFaaS function rendering, DNAT setup, and deploy execution,
+   - the [historical OpenFaaS deploy role](https://github.com/atlarge-research/continuum/tree/862b42139564b959596f762fe848b57ddd124c9e/roles/application/openfaas_deploy) owned OpenFaaS function rendering, DNAT setup, and deploy execution,
    - legacy `application/*/launch_benchmark_*.yml` paths remain stable for runtime playbook resolution.
 5. benchmark-smoke teardown evidence is now runner-visible:
    - `benchmark_smoke` can opt into suite-level success detection with `require_teardown`,

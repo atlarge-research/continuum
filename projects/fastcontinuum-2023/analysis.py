@@ -827,7 +827,7 @@ def _run(root, selection, protocol, metrics, case):
         or result["resolved_inputs"].get("duration") != duration):
         raise ValueError("Source case topology/frequency/duration differs")
     authenticated = (_figure6_case_settings(directory, result, case, protocol)
-                     if case['study'] == 'FAST' and case['figure'] == 6 else None)
+                     if case.get('study') == 'FAST' and case.get('figure') == 6 else None)
     if 'experiment.lock' in result['artifacts']:
         lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
         if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
