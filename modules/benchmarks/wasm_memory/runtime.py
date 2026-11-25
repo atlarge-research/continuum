@@ -58,7 +58,7 @@ def process(pid):
     assert len(argv)<=16384
     result=dict(pid=pid,start_ticks=start,executable=os.readlink(base/'exe'),sha256=digest,
                 argv=[x.decode() for x in argv.split(b'\0') if x])
-    if q.get('arm') in ('shim-wasmtime','shim-wasmer'):
+    if q.get('arm') in ('shim-wasmtime','shim-wasmer','shim-wasmedge'):
         result['host_pid_namespace']=os.readlink(base/'ns/pid')==os.readlink('/proc/1/ns/pid')
     assert ticks(pid)==start
     return result
@@ -83,7 +83,7 @@ else:
         try:
             comm=(base/'comm').read_text().strip()
             if comm=='containerd': daemons.append(process(int(base.name)))
-            elif q.get('arm') in ('shim-wasmtime','shim-wasmer'):
+            elif q.get('arm') in ('shim-wasmtime','shim-wasmer','shim-wasmedge'):
                 pid=int(base.name);executable=os.readlink(base/'exe')
                 bound=pid in q['task_pids']
                 if (not bound and executable!=q['shim_path'] and
@@ -128,7 +128,7 @@ else:
         except FileNotFoundError: continue
     assert len(daemons)==1
     daemon=daemons[0]
-    if q.get('arm') in ('shim-wasmtime','shim-wasmer'):
+    if q.get('arm') in ('shim-wasmtime','shim-wasmer','shim-wasmedge'):
         census=dict(candidates=candidates,accepted_sandboxes=sorted(shims),
                     missing_sandboxes=sorted(set(q['sandboxes'])-set(shims)),
                     duplicate_sandboxes=sorted(duplicates),truncated=truncated)
@@ -292,7 +292,8 @@ def planned_scope(experiment, plan):
             and len(addons) == (1 if wasm_arm else 0), 'selected runtime addon differs')
     if wasm_arm:
         expected = ({'shim_'+selection.config['arm'].removeprefix('shim-')}
-                    if selection.config['arm'] in ('shim-wasmtime', 'shim-wasmer') else
+                    if selection.config['arm'] in (
+                        'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
                     {'crun', 'libiwasm', 'libyajl'})
         require(addons[0].assigned_vm_ids == software.assigned_vm_ids
                 and set(addons[0].config) == expected,
@@ -342,9 +343,9 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
-    require(arm in ('runc-python', 'crun-wamr', 'shim-wasmtime', 'shim-wasmer'),
+    require(arm in ('runc-python', 'crun-wamr', 'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
             'unknown startup arm')
-    if arm in ('shim-wasmtime', 'shim-wasmer'):
+    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         request['spec']['template']['spec']['runtimeClassName'] = wamr.check_runtime.shim_spec(
             arm)['class']
     if arm == 'crun-wamr':
@@ -357,8 +358,8 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
 def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset(),
                   sandbox_processes=None):
     """Bind current runtime daemons and the selected shim's shared sandbox task handles."""
-    label = 'Wasmer' if arm == 'shim-wasmer' else 'Wasmtime'
-    if arm in ('shim-wasmtime', 'shim-wasmer'):
+    label = {'shim-wasmer': 'Wasmer', 'shim-wasmedge': 'WasmEdge'}.get(arm, 'Wasmtime')
+    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         census = record.get('shim_census', {})
         require(set(record['shims']) == sandboxes
                 and not census.get('missing_sandboxes')
@@ -367,7 +368,8 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                 'see retained native stdout candidates')
     require(record['boot_id'] == boot and set(record['shims']) == sandboxes,
             'runtime boot/sandbox set differs')
-    require(arm in ('shim-wasmtime', 'shim-wasmer') or (Path(record['runc']['path']).is_absolute()
+    require(arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') or (
+            Path(record['runc']['path']).is_absolute()
             and re.fullmatch('[0-9a-f]{64}', record['runc']['sha256'])
             and record['runc']['version'].startswith('runc version ')), 'runc binary differs')
     processes = [record['containerd'], *record['shims'].values()]
@@ -382,17 +384,17 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
     for sid, shim in record['shims'].items():
         argv = shim['argv']
         spec = (wamr.check_runtime.shim_spec(arm)
-                if arm in ('shim-wasmtime', 'shim-wasmer') else None)
+                if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
         binary_matches = (shim['executable'] == spec['path']
                           and shim['sha256'] == spec['sha256']
                           and shim.get('host_pid_namespace') is True
-                          if arm in ('shim-wasmtime', 'shim-wasmer') else
+                          if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
                           Path(shim['executable']).name == 'containerd-shim-runc-v2')
         require(binary_matches
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
-        if arm in ('shim-wasmtime', 'shim-wasmer'):
+        if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
             require(sandbox_processes is not None and set(sandbox_processes) == sandboxes,
                     f'{label} sandbox task handle set differs')
             task = sandbox_processes[sid]
@@ -824,7 +826,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         if self.arm != 'runc-python':
             wamr.check_loaded(config, arm=self.arm)
             shim_spec = (wamr.check_runtime.shim_spec(self.arm)
-                         if self.arm in ('shim-wasmtime', 'shim-wasmer') else None)
+                         if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
             handler = shim_spec['handler'] if shim_spec else 'crun-wamr'
             runtime = containerd['runtimes'][handler]
             runtime_name = shim_spec['class'] if shim_spec else 'crun-wamr'
@@ -832,7 +834,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(actual['handler'] == handler and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
                     'current Wasm RuntimeClass differs')
-            if self.arm in ('shim-wasmtime', 'shim-wasmer'):
+            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                 require(shared._uid(actual['metadata']['uid'])
                     and actual['metadata'].get('annotations') == wamr.runtime_class(
                     self.runtime_owner, arm=self.arm
@@ -859,7 +861,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     CONTAINERD, '-n', 'k8s.io', 'containers', 'info', identifier)))
                 require(info['ID'] == identifier
                         and info['Runtime']['Name'] == (shim_spec['runtime_type']
-                            if self.arm in ('shim-wasmtime', 'shim-wasmer')
+                            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
                             else 'io.containerd.runc.v2')
                         and info['Snapshotter'] == 'overlayfs' and bool(info['SnapshotKey']),
                         'actual containerd runtime/snapshot differs')
@@ -877,7 +879,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                             'WAMR smart routing annotation or entrypoint differs')
                     require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
                             'WAMR sandbox does not use the pinned native pause image')
-                if self.arm in ('shim-wasmtime', 'shim-wasmer'):
+                if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                     annotations = info['Spec']['annotations']
                     arguments = info['Spec'].get('process', {}).get('args', [])
                     require('module.wasm.image/variant' not in annotations
@@ -898,11 +900,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
             process = raw_trace.process_identity(native, boot=boot,
-                container_id=None if self.arm in ('shim-wasmtime', 'shim-wasmer') else cid,
+                container_id=None if self.arm in (
+                    'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else cid,
                 executable_sha256=shim_spec['sha256']
-                    if self.arm in ('shim-wasmtime', 'shim-wasmer') else None)
+                    if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
             require(process['host_pid'] == pid and
-                    (self.arm in ('shim-wasmtime', 'shim-wasmer') or process['namespace_pid'] == 1),
+                    (self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
+                     or process['namespace_pid'] == 1),
                     'application process identity differs')
             if self.arm == 'crun-wamr':
                 check_wamr_executable(process)
@@ -910,7 +914,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 require(Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')
             processes[cid] = process
-            if self.arm in ('shim-wasmtime', 'shim-wasmer'):
+            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                 sandbox_pid = sandbox['info']['pid']
                 require(isinstance(sandbox_pid, int) and not isinstance(sandbox_pid, bool)
                         and sandbox_pid > 0, 'invalid sandbox task PID')
@@ -945,7 +949,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     runtime.get('options', {}).get('BinaryName', ''),
                 'arm': self.arm, 'task_pids': sorted(row['host_pid'] for row in processes.values()),
                 'shim_path': shim_spec['path']
-                    if self.arm in ('shim-wasmtime', 'shim-wasmer') else ''})))
+                    if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else ''})))
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in processes.values()},
                       sandbox_processes=sandbox_processes)
@@ -1014,7 +1018,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     if self.proof:
                         process_rows = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                             for row in self.proof['application_processes'].values()]
-                        if self.arm not in ('shim-wasmtime', 'shim-wasmer'):
+                        if self.arm not in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                             process_rows += [{'pid': row['host_pid'],
                                 'start_ticks': row['start_ticks']}
                                 for row in self.proof.get('sandbox_processes', {}).values()]
@@ -1062,6 +1066,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
             'shim-wasmer': 'R12WasmerStartupControl',
+            'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm],
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
             'job_change': ('explicit completions=10/backoffLimit=0; '

@@ -346,7 +346,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                       task_pids={300, 400}, sandbox_processes=changed)
 
     def test_shim_native_census_retains_missing_and_duplicate_operands_before_rejection(self):
-        for arm in ('shim-wasmtime', 'shim-wasmer'):
+        for arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
             self._shim_census(arm)
 
     def _shim_census(self, arm):
@@ -1096,7 +1096,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 self._bind_ten('crun-wamr', mutation)
 
     def test_shim_bind_joins_both_task_sets_and_rejects_foreign_runtime_and_processes(self):
-        for arm in ('shim-wasmtime', 'shim-wasmer'):
+        for arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
             self._bind_ten(arm)
             for mutation in ('cid-compat', 'sid-compat', 'competing-cid', 'competing-sid',
                          'cid-entrypoint', 'sid-entrypoint', 'executable', 'runtime-name',
@@ -1109,7 +1109,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def _bind_ten(self, arm, mutation=None):
         from modules.benchmarks.wasm_memory import runtime
         spec = (runtime.wamr.check_runtime.shim_spec(arm)
-                if arm in ('shim-wasmtime', 'shim-wasmer') else None)
+                if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.arm = arm
@@ -1137,7 +1137,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             'ContainerAnnotations': (['module.wasm.image/variant']
                                                      if mutation == 'old-allowances' else []),
                             'options': {'BinaryName': runtime.wamr.WRAPPER, 'SystemdCgroup': True}}
-                    if arm in ('shim-wasmtime', 'shim-wasmer'):
+                    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                         live['config']['containerd']['runtimes'][spec['handler']] = {
                             'runtimeType': spec['runtime_type'],
                             'runtimePath': spec['path']}
@@ -1190,7 +1190,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         or mutation == 'sid-entrypoint' and sandbox):
                         entrypoint = '/main.wasm' if sandbox else '/pause'
                     return json.dumps({'ID': argv[-1], 'Runtime': {'Name':
-                        spec['runtime_type'] if arm in ('shim-wasmtime', 'shim-wasmer')
+                        spec['runtime_type'] if spec
                         and mutation != 'runtime-name' else 'io.containerd.runc.v2'},
                         'Image': ('foreign-pause' if mutation == 'pause-image' else 'pinned-pause')
                             if sandbox else REF,
@@ -1204,7 +1204,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     path = runtime.wamr.PREFIX+'/bin/crun' if arm == 'crun-wamr' \
                         else '/usr/local/bin/python3.9'
                     digest = runtime.wamr_descriptor.CRUN_SHA256 if arm == 'crun-wamr' else 'a'*64
-                    if arm in ('shim-wasmtime', 'shim-wasmer'):
+                    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                         path = spec['path']
                         digest = spec['sha256']
                     if mutation == 'executable':
@@ -1247,13 +1247,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'library_path': runtime.wamr.PREFIX+'/lib/libiwasm.so',
                         'mapped_inode': 100, 'mapped_device': 8, 'maps': 'native maps'}
                         for cid, row in request['processes'].items()}}).encode()
-                if arm in ('shim-wasmtime', 'shim-wasmer'):
+                if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                     self.assertEqual(request['task_pids'], list(range(1000, 1010)))
                 return json.dumps({'boot_id': UID, 'containerd': {'pid': 100, 'start_ticks': 10,
                     'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
                     'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'},
                     'shims': {sid: {'pid': (2000+i if mutation != 'unrelated-shim' else 3000+i)
-                        if arm in ('shim-wasmtime', 'shim-wasmer') else 200+i,
+                        if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else 200+i,
                         'start_ticks': (21 if mutation == 'shim-start-ticks' else 20)+i,
                         'sha256': spec['sha256'] if spec and mutation != 'shim-hash' else 'c'*64,
                         'executable': spec['path'] if spec else '/usr/bin/containerd-shim-runc-v2',
@@ -1261,7 +1261,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
                         for i, sid in enumerate(sids)}}).encode()
             api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
-            if arm in ('shim-wasmtime', 'shim-wasmer'):
+            if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                 api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
                 api['metadata']['uid'] = UID
                 if mutation == 'runtime-owner':
@@ -1278,7 +1278,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                   run.proof['application_processes'].values()}, {'/'})
             self.assertEqual(len(run.proof['containerd']), 20)
             self.assertEqual(len(run.proof['sandbox_processes']),
-                             10 if arm in ('shim-wasmtime', 'shim-wasmer') else 0)
+                             10 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else 0)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')
             compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')

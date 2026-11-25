@@ -26,51 +26,63 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
-    def test_wasmer_closed_case_and_additive_route(self):
+    def test_closed_wasmer_and_wasmedge_cases_and_additive_routes(self):
+        for arm in ('shim-wasmer', 'shim-wasmedge'):
+            with self.subTest(arm=arm):
+                self._closed_shim_case(arm)
+
+    def _closed_shim_case(self, arm):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime
-        spec = check_runtime.shim_spec('shim-wasmer')
-        self.assertEqual((spec['sha256'], spec['bytes']), (
-            'c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bba77fb9', 26176888))
-        self.assertEqual(spec['engine'], 'Wasmer 4.1.2 / Wasix 0.12.0')
-        self.assertEqual(spec['prefix'], '/opt/continuum/wasmer-shim-c7c69af80c93')
-        self.assertEqual(descriptor.WASMER_SHIM_SHA256, spec['sha256'])
-        self.assertEqual(descriptor.WASMER_SHIM_BYTES, spec['bytes'])
-        pins = {'shim_wasmer': {'path': '/private/wasmer', 'sha256': spec['sha256']}}
+        spec = check_runtime.shim_spec(arm)
+        handler = spec['handler']
+        key = 'shim_'+handler
+        expected = {
+            'shim-wasmer': ('c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bba77fb9',
+                            26176888, '/opt/continuum/wasmer-shim-c7c69af80c93',
+                            'Wasmer 4.1.2 / Wasix 0.12.0'),
+            'shim-wasmedge': ('5e488477e058c2fe738176dae24deaf6fe94bf967bca2e75900b0dfc8f59f34f',
+                             108898368, '/opt/continuum/wasmedge-shim-5e488477e058',
+                             'WasmEdge SDK 0.13.2 / sys 0.17.5 '
+                             '(embedded observations; native version unqualified)')}[arm]
+        self.assertEqual((spec['sha256'], spec['bytes'], spec['prefix'], spec['engine']), expected)
+        self.assertEqual(getattr(descriptor, handler.upper()+'_SHIM_SHA256'), spec['sha256'])
+        self.assertEqual(getattr(descriptor, handler.upper()+'_SHIM_BYTES'), spec['bytes'])
+        pins = {key: {'path': '/private/'+handler, 'sha256': spec['sha256']}}
         self.assertEqual(descriptor.resolve_options(pins, 'fixture', 'config'), pins)
-        for bad in ({**pins, 'shim_wasmtime': pins['shim_wasmer']},
-                    {'shim_wasmer': {'path': 'relative', 'sha256': spec['sha256']}},
-                    {'shim_wasmer': {'path': '/private/wasmer', 'sha256': 'a'*64}}):
+        for bad in ({**pins, 'shim_wasmtime': pins[key]},
+                    {key: {'path': 'relative', 'sha256': spec['sha256']}},
+                    {key: {'path': '/private/'+handler, 'sha256': 'a'*64}}):
             with self.assertRaises(ValueError):
                 descriptor.resolve_options(bad, 'fixture', 'config')
         before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
-        rendered = check_runtime.render(before, arm='shim-wasmer')
+        rendered = check_runtime.render(before, arm=arm)
         import tomllib
         observed = tomllib.loads(rendered.decode())
         original = tomllib.loads(before.decode())
         route = observed['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes'].pop(
-            'wasmer')
-        self.assertEqual(route, {'runtime_type': 'io.containerd.wasmer.v1',
+            handler)
+        self.assertEqual(route, {'runtime_type': spec['runtime_type'],
             'runtime_path': spec['path'], 'pod_annotations': [], 'container_annotations': []})
         self.assertEqual(observed, original)
         with self.assertRaisesRegex(ValueError, 'preexisting'):
-            check_runtime.render(rendered, arm='shim-wasmer')
+            check_runtime.render(rendered, arm=arm)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepared(root)
-            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
-                                        'r12-shim-wasmer-pods010.yaml').read_bytes())
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory'/
+                                        ('r12-shim-'+handler+'-pods010.yaml')).read_bytes())
             experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
             software = yaml.safe_load((root/'software.yaml').read_bytes())
-            software['software']['modules'].append({'id': 'wasmer', 'type': 'wasm_runtime',
+            software['software']['modules'].append({'id': handler, 'type': 'wasm_runtime',
                 'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
             (root/'software.yaml').write_text(yaml.safe_dump(software))
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
-            self.assertEqual(locked.experiment.benchmark.id, 'r12-wasmer-shim')
+            self.assertEqual(locked.experiment.benchmark.id, 'r12-'+handler+'-shim')
             with patch.object(runtime, 'verify_artifacts', return_value={}):
-                selection, = (row for row in locked.experiment.software if row.id == 'wasmer')
+                selection, = (row for row in locked.experiment.software if row.id == handler)
                 phase, = (row for row in locked.plan.phases if row.phase == 'software')
-                actions = tuple(row for row in phase.actions if row.owner.id == 'wasmer')
+                actions = tuple(row for row in phase.actions if row.owner.id == handler)
                 self.assertIsNone(runtime.preflight(
                     locked.experiment, locked.plan, selection, actions))
                 self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
@@ -140,7 +152,8 @@ class WasmRuntimeTests(unittest.TestCase):
         from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
         for arm, key, size, pin_name in (
                 ('shim-wasmtime', 'shim_wasmtime', 22964168, 'SHIM_SHA256'),
-                ('shim-wasmer', 'shim_wasmer', 26176888, 'WASMER_SHIM_SHA256')):
+                ('shim-wasmer', 'shim_wasmer', 26176888, 'WASMER_SHIM_SHA256'),
+                ('shim-wasmedge', 'shim_wasmedge', 108898368, 'WASMEDGE_SHIM_SHA256')):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 prepared(root)
@@ -252,7 +265,8 @@ class WasmRuntimeTests(unittest.TestCase):
     def test_shim_installer_publishes_only_new_private_files_and_refuses_reuse(self):
         from modules.software.wasm_runtime import check_runtime as checker
         for arm, prefix_name in (('shim-wasmtime', 'SHIM_PREFIX'),
-                                 ('shim-wasmer', 'WASMER_SHIM_PREFIX')):
+                                 ('shim-wasmer', 'WASMER_SHIM_PREFIX'),
+                                 ('shim-wasmedge', 'WASMEDGE_SHIM_PREFIX')):
             spec = checker.shim_spec(arm)
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -319,7 +333,7 @@ class WasmRuntimeTests(unittest.TestCase):
                          ('wasmtime-rc', 'wasmtime'))
 
     def test_shim_after_actions_verify_file_loaded_path_pause_and_runtime_class(self):
-        for arm in ('shim-wasmtime', 'shim-wasmer'):
+        for arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
             with self.subTest(arm=arm):
                 self._shim_after_actions(arm)
 
@@ -357,7 +371,9 @@ class WasmRuntimeTests(unittest.TestCase):
                 artifact = {'sha256': spec['sha256'], 'bytes': spec['bytes'], 'mode': 0o755}
                 if mode[0] == 'mode':
                     artifact['mode'] = 0o777
-                return [json.dumps({'before': before.decode(), 'after': after,
+                selected_after = after.replace(spec['path'], '/foreign/shim') \
+                    if mode[0] == 'receipt-path' else after
+                return [json.dumps({'before': before.decode(), 'after': selected_after,
                     'artifacts': {spec['name']: artifact}, 'installed': artifact,
                     'engine_observation': 'foreign' if mode[0] == 'engine' else spec['engine']})]
             if arguments[-1] == '/etc/containerd/config.toml':
@@ -389,7 +405,7 @@ class WasmRuntimeTests(unittest.TestCase):
             addon.after_action(0)
             addon.after_action(1)
             for fault in ('hash', 'executable', 'path', 'options', 'annotation', 'pause',
-                          'class', 'engine', 'mode'):
+                          'class', 'engine', 'mode', 'receipt-path'):
                 mode[0] = fault
                 with self.subTest(fault=fault), self.assertRaises(ValueError):
                     addon.after_action(1 if fault == 'class' else 0)

@@ -48,22 +48,35 @@ WASMER_SHIM_BYTES = 26176888
 WASMER_SHIM_NAME = 'containerd-shim-wasmer-v1'
 WASMER_SHIM_PREFIX = '/opt/continuum/wasmer-shim-c7c69af80c93'
 WASMER_SHIM_PATH = WASMER_SHIM_PREFIX+'/bin/'+WASMER_SHIM_NAME
+WASMEDGE_SHIM_SHA256 = '5e488477e058c2fe738176dae24deaf6fe94bf967bca2e75900b0dfc8f59f34f'
+WASMEDGE_SHIM_BYTES = 108898368
+WASMEDGE_SHIM_NAME = 'containerd-shim-wasmedge-v1'
+WASMEDGE_SHIM_PREFIX = '/opt/continuum/wasmedge-shim-5e488477e058'
+WASMEDGE_SHIM_PATH = WASMEDGE_SHIM_PREFIX+'/bin/'+WASMEDGE_SHIM_NAME
 
 
 def shim_spec(arm):
-    """Select only the two recovered immutable shim cohorts."""
+    """Select only the three recovered immutable shim cohorts."""
     if arm == 'shim-wasmtime':
         return {'name': SHIM_NAME, 'prefix': SHIM_PREFIX, 'path': SHIM_PATH,
                 'sha256': SHIM_SHA256, 'bytes': SHIM_BYTES, 'handler': 'wasmtime',
                 'runtime_type': 'io.containerd.wasmtime.v1', 'class': 'wasmtime-rc',
                 'engine': 'Wasmtime 17.0.2 / wasi-common 17.0.0',
                 'engine_annotation': 'wasmtime-17.0.2'}
-    require(arm == 'shim-wasmer', 'unsupported shim arm')
-    return {'name': WASMER_SHIM_NAME, 'prefix': WASMER_SHIM_PREFIX, 'path': WASMER_SHIM_PATH,
-            'sha256': WASMER_SHIM_SHA256, 'bytes': WASMER_SHIM_BYTES, 'handler': 'wasmer',
-            'runtime_type': 'io.containerd.wasmer.v1', 'class': 'wasmer-rc',
-            'engine': 'Wasmer 4.1.2 / Wasix 0.12.0',
-            'engine_annotation': 'wasmer-4.1.2-wasix-0.12.0'}
+    if arm == 'shim-wasmer':
+        return {'name': WASMER_SHIM_NAME, 'prefix': WASMER_SHIM_PREFIX, 'path': WASMER_SHIM_PATH,
+                'sha256': WASMER_SHIM_SHA256, 'bytes': WASMER_SHIM_BYTES, 'handler': 'wasmer',
+                'runtime_type': 'io.containerd.wasmer.v1', 'class': 'wasmer-rc',
+                'engine': 'Wasmer 4.1.2 / Wasix 0.12.0',
+                'engine_annotation': 'wasmer-4.1.2-wasix-0.12.0'}
+    require(arm == 'shim-wasmedge', 'unsupported shim arm')
+    return {'name': WASMEDGE_SHIM_NAME, 'prefix': WASMEDGE_SHIM_PREFIX,
+            'path': WASMEDGE_SHIM_PATH, 'sha256': WASMEDGE_SHIM_SHA256,
+            'bytes': WASMEDGE_SHIM_BYTES, 'handler': 'wasmedge',
+            'runtime_type': 'io.containerd.wasmedge.v1', 'class': 'wasmedge-rc',
+            'engine': 'WasmEdge SDK 0.13.2 / sys 0.17.5 '
+                      '(embedded observations; native version unqualified)',
+            'engine_annotation': 'wasmedge-sdk-0.13.2-sys-0.17.5-native-unqualified'}
 
 
 def require(value, message):
@@ -133,7 +146,7 @@ def render(raw, *, arm='crun-wamr'):
     """Preserve the complete prior document and admit exactly one new handler."""
     require(len(raw) <= 256*1024, 'containerd config bound')
     before = tomllib.loads(raw.decode())
-    if arm in ('shim-wasmtime', 'shim-wasmer'):
+    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         shim = shim_spec(arm)
         name = shim['handler']
         handler = {'runtime_type': shim['runtime_type'], 'runtime_path': shim['path'],
@@ -297,7 +310,8 @@ def install_shim(stage, config=Path('/etc/containerd/config.toml'), *, arm='shim
 if __name__ == '__main__':
     require(len(sys.argv) in (2, 3), 'expected the owned staging directory and optional arm')
     cli_arm = sys.argv[2] if len(sys.argv) == 3 else 'crun-wamr'
-    require(cli_arm in ('crun-wamr', 'shim-wasmtime', 'shim-wasmer'), 'unsupported runtime arm')
+    require(cli_arm in ('crun-wamr', 'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
+            'unsupported runtime arm')
     if cli_arm == 'crun-wamr':
         install(Path(sys.argv[1]))
     else:

@@ -1,4 +1,4 @@
-"""Closed WAMR or recovered Wasmtime/Wasmer shim inputs on the maintained runc cohort."""
+"""Closed WAMR or recovered static shim inputs on the maintained runc cohort."""
 
 from collections.abc import Mapping
 from pathlib import Path
@@ -18,6 +18,8 @@ SHIM_SHA256 = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
 SHIM_BYTES = 22964168
 WASMER_SHIM_SHA256 = 'c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bba77fb9'
 WASMER_SHIM_BYTES = 26176888
+WASMEDGE_SHIM_SHA256 = '5e488477e058c2fe738176dae24deaf6fe94bf967bca2e75900b0dfc8f59f34f'
+WASMEDGE_SHIM_BYTES = 108898368
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
@@ -30,6 +32,8 @@ def resolve_options(options, _path, _key):
         pins = (('shim_wasmtime', SHIM_SHA256),)
     elif set(options) == {'shim_wasmer'}:
         pins = (('shim_wasmer', WASMER_SHIM_SHA256),)
+    elif set(options) == {'shim_wasmedge'}:
+        pins = (('shim_wasmedge', WASMEDGE_SHIM_SHA256),)
     elif set(options) == {'crun', 'libiwasm', 'libyajl'}:
         pins = (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
     else:

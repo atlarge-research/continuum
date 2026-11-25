@@ -34,7 +34,7 @@ def verify_artifacts(options):
     """Read bounded exact bytes before QEMU, registry or software effects."""
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
-    if 'shim_wasmtime' in options or 'shim_wasmer' in options:
+    if any(key in options for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')):
         key, = options
         shim = check_runtime.shim_spec('shim-'+key.removeprefix('shim_'))
         inputs = ((key, shim['bytes']),)
@@ -62,7 +62,8 @@ def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
     if 'benchmark' in plan.targets:
         benchmark = experiment.benchmark
-        arm = ('shim-wasmer' if 'shim_wasmer' in selection.config else
+        arm = ('shim-wasmedge' if 'shim_wasmedge' in selection.config else
+               'shim-wasmer' if 'shim_wasmer' in selection.config else
                'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr')
         require(benchmark is not None and benchmark.descriptor.name == 'wasm_memory'
                 and benchmark.config.get('arm') == arm
@@ -104,7 +105,7 @@ def base_recipe(selection, _registry_authority):
 
 def runtime_class(owner, *, arm='crun-wamr'):
     """One explicit name, created rather than updating or adopting an existing object."""
-    if arm in ('shim-wasmtime', 'shim-wasmer'):
+    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         shim = check_runtime.shim_spec(arm)
         return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
                 'metadata': {'name': shim['class'], 'annotations': {'io.continuum.owner': owner,
@@ -121,7 +122,7 @@ def runtime_class(owner, *, arm='crun-wamr'):
 def prepare(context):
     """Materialize bounded immutable inputs before any software playbook starts."""
     artifacts = verify_artifacts(context.selection.config)
-    shim = next((key for key in ('shim_wasmtime', 'shim_wasmer')
+    shim = next((key for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')
                  if key in context.selection.config), None)
     arm = 'shim-'+shim.removeprefix('shim_') if shim else 'crun-wamr'
     spec = check_runtime.shim_spec(arm) if shim else None
@@ -139,7 +140,7 @@ def prepare(context):
                  'wasm_runtime_class': json.dumps(runtime_class(owner, arm=arm)),
                  'wasm_runtime_arm': arm,
                  'wasm_runtime_files': [{'name': name,
-                     'mode': '0755' if key in ('crun', 'shim_wasmtime', 'shim_wasmer') else '0644'}
+                     'mode': '0755' if key in ('crun', shim) else '0644'}
                      for key, name in files]}
 
     def inventory(guest, group):
@@ -230,7 +231,7 @@ def prepare(context):
 def check_loaded(live, *, arm='crun-wamr'):
     """Compare effective fields without treating normal containerd defaults as extra changes."""
     cri = live['config']['containerd']
-    if arm in ('shim-wasmtime', 'shim-wasmer'):
+    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         shim = check_runtime.shim_spec(arm)
         route = cri['runtimes'][shim['handler']]
         require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
