@@ -9,7 +9,7 @@ The intended order is:
 1. read Continuum logs first,
 2. inspect saved state and lock artifacts,
 3. SSH into retained VMs when logs are not enough,
-4. fall back to host-level `virsh` inspection on QEMU when SSH hints are missing.
+4. fall back to host-level `virsh` inspection on QEMU when guest receipts are missing.
 
 ## 1. When To Use This
 
@@ -26,36 +26,34 @@ Do not use this as the primary success path for tests. It is a debugging path.
 
 Start with artifacts that Continuum already writes:
 
-1. main log under `<base_path>/.continuum/logs/`
-2. resolved lock file under `<base_path>/.continuum/experiment_lock.yaml`
-3. resume state under `<base_path>/.continuum/state.json`
-4. test summary JSON under `<base_path>/.continuum/test_results/` when the suite is run with a base-path override
-5. network-validation NDJSON under `<base_path>/.continuum/logs/network_validation/` when netperf is enabled
-6. benchmark metric manifests and CSV tables under `<base_path>/.continuum/logs/benchmark/` when the application leg runs
+1. captured CLI output and the reported invocation directory under the sibling `<base_path>-results/` directory or the selected `--output-dir`
+2. invocation `invocation.json`, `experiment_lock.json` and `phase_leg.json` or `retained_leg.json` for phase-only runs
+3. invocation `deployment_state.json` when saved, and current runtime state under `<base_path>/.continuum/state.json`
+4. invocation `python-vm-<id>.json` guest observations and software output
+5. invocation `network_validation.json` or `retained_network_validation.json` when required
+6. the reported portable benchmark result bundle and its declared artifacts when the benchmark leg runs
 
-## 3. SSH Hints In Runtime Logs
+## 3. Find The Guest And Use Pinned SSH
 
-Continuum now logs VM access hints as soon as infrastructure provisioning completes and SSH targets are known.
+The canonical CLI reports its invocation evidence directory. Successful guest Python observations in `python-vm-<id>.json` include the exact target login, IP and guest binding; `deployment_state.json`, when available, records deployment identities. Verbose CLI output also includes runtime target details. A failure before those receipts are written may require the host-side inspection below.
 
-Look for log lines like:
+For a retained guest, use that run's runtime key and pinned host keys:
 
-```text
-VM access hints after infrastructure phase:
-    ssh cloud0@... -i ...
+```sh
+base_path=/path/to/recorded/runtime
+target=recorded-login@recorded-ip
+ssh -F /dev/null -o IdentitiesOnly=yes -o IdentityAgent=none \
+    -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null \
+    -o UpdateHostKeys=no -o VerifyHostKeyDNS=no -o ControlPath=none \
+    -o "UserKnownHostsFile=$base_path/.continuum/ssh/known_hosts" \
+    -i "$base_path/.continuum/ssh/id_rsa_continuum" "$target"
 ```
 
-For resumed runs, look for:
+Set both variables to the recorded values before connecting. Retained observability runs also print their verified Grafana and Prometheus access commands.
 
-```text
-VM access hints from resumed state:
-    ssh cloud0@... -i ...
-```
+## 4. QEMU Fallback When Guest Receipts Are Missing
 
-At the end of successful non-delete runs, Continuum still prints the final access summary as well.
-
-## 4. QEMU Fallback When SSH Hints Are Missing
-
-If a run fails before the final summary or before you notice the SSH lines, use the host-side QEMU tooling:
+If a run fails before guest receipts are available, use the host-side QEMU tooling on the recorded physical owner:
 
 ```bash
 virsh --connect qemu:///system list --all
@@ -204,7 +202,7 @@ infrastructure:
             storage_write_mbps: 50.0
 ```
 
-To verify behavior inside a retained VM, first find the SSH hint in `<base_path>/.continuum/logs/` or inspect `<base_path>/.continuum/state.json`. Then run a simple guest-side check:
+To verify behavior inside a retained VM, identify its target from the invocation's `python-vm-<id>.json` observation or `deployment_state.json`, then connect with the pinned SSH files described above. Then run a simple guest-side check:
 
 ```bash
 sudo lsblk

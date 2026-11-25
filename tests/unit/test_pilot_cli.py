@@ -211,17 +211,15 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         self.assertEqual(run.call_args.args, ("case.yaml",))
         self.assertEqual(set(run.call_args.kwargs), {"repo_root", "attest_sshd", "output_dir"})
 
-    def test_ordinary_cli_routes_before_legacy_config_and_logging(self):
+    def test_ordinary_cli_routes_before_legacy_config(self):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(continuum, "_run_canonical", return_value=0) as run,
             patch.object(legacy_input, "start") as legacy,
-            patch.object(continuum, "set_logging") as legacy_logging,
         ):
             self.assertEqual(continuum.cli(["experiment.yml", "-v"]), 0)
         run.assert_called_once_with("experiment.yml", output_dir=None, verbose=True, handoff={})
         legacy.assert_not_called()
-        legacy_logging.assert_not_called()
 
     def test_retired_admission_selector_rejects(self):
         for value in ("", "/old/receipt.json"):

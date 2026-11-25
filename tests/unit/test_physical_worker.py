@@ -1,19 +1,22 @@
 """Regressions for physical-worker identity and transport."""
 
-from argparse import Namespace
+from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
+import os
+import pwd
 import shutil
 import subprocess
 import tempfile
 import unittest
 from unittest import mock
 
-import continuum
-from input.configuration import yaml_parser
-from infrastructure import image_registry, state as infra_state
 from infrastructure import infrastructure, machine as machine_module
 from infrastructure.machine import Machine, make_machine_objects
 from infrastructure.qemu import qemu
+from modules.infrastructure.qemu import runtime
+from modules.infrastructure.qemu.placement import HostCapacity
+from tests.unit.test_qemu_runtime import _experiment
 
 
 class PhysicalWorkerTests(unittest.TestCase):
@@ -67,26 +70,47 @@ class PhysicalWorkerTests(unittest.TestCase):
         transfer.assert_called_once()
 
     def test_resume_checks_physical_worker_before_guest_and_image_operations(self):
-        owner = Machine("operator@worker.local", False)
-        config = {
-            "infrastructure": {"provider": "qemu", "delete": True},
-            "domains": {"run": {"targets": ["software"]}},
-        }
+        username = pwd.getpwuid(os.geteuid()).pw_name
+        worker = username + "@worker.local"
+        experiment = _experiment(Path("/private/retained-worker-test"))
+        experiment = replace(
+            experiment,
+            run=replace(experiment.run, targets=("software",), required_prior_phase="infrastructure"),
+            provider=replace(experiment.provider, config={
+                **experiment.provider.config,
+                "external_physical_machines": [worker],
+                "placement": {"1": "local", "2": worker},
+            }),
+        )
+        capacities = (HostCapacity("local", (1, 2)),
+                      HostCapacity(worker, (3, 4, 5)))
+        repo = Path(__file__).resolve().parents[2]
+        launch = runtime._plan_guests(experiment, capacities, repo, username)
+        admission = runtime.OwnerAdmission(
+            worker, 1001, "a" * 32, Path("/private/worker-root"), 64055,
+        )
+        phase_and_images = mock.Mock()
         with (
-            mock.patch.object(yaml_parser, "write_experiment_lock", return_value=None),
-            mock.patch.object(infra_state, "load_resume_state", return_value=({}, [owner])),
+            mock.patch.object(runtime, "_owner_guards", return_value=nullcontext(lambda: None)),
+            mock.patch.object(runtime, "_inspect_workspace_root"),
             mock.patch.object(
-                machine_module, "_run_bounded_command",
-                return_value=[[[], ["Host key verification failed."]]],
-            ) as run,
-            mock.patch.object(machine_module, "validate_resume_ssh_reachability") as guest_check,
-            mock.patch.object(image_registry, "prepare_runtime_images") as images,
-            self.assertRaises(SystemExit),
+                runtime.host_transport, "query",
+                side_effect=RuntimeError("Host key verification failed."),
+            ) as worker_check,
+            mock.patch.object(runtime, "_load_retained_state") as load_state,
+            mock.patch.object(runtime, "_verify_guest_ssh") as guest_check,
+            self.assertRaisesRegex(RuntimeError, "Host key verification failed"),
         ):
-            continuum.main(Namespace(config=config))
-        self.assertIn("ControlPath=none", run.call_args.args[0])
+            with runtime.admit_retained(
+                experiment, capacities, repo_root=repo, reserved_ips=launch.workload_addresses,
+                owner_admissions=(admission,),
+            ):
+                phase_and_images()
+        self.assertEqual(worker_check.call_args.args[0].name, worker)
+        self.assertEqual(worker_check.call_args.args[2], "retained")
+        load_state.assert_not_called()
         guest_check.assert_not_called()
-        images.assert_not_called()
+        phase_and_images.assert_not_called()
 
     @unittest.skipUnless(shutil.which("sftp") and Path("/usr/lib/openssh/sftp-server").is_file(),
                          "OpenSSH local SFTP harness unavailable")

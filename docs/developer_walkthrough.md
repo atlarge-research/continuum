@@ -42,7 +42,7 @@ python3 continuum.py /path/to/private/experiment.yaml --output-dir /path/to/priv
 
 Open the invocation directory under the output path. `invocation.json` binds the launcher, workspace, physical owner and assigned addresses. `experiment_lock.json` records the resolved experiment. `phase_leg.json` records the completed phase, any primary failure and cleanup. A successful example reports `phase_completed: infrastructure`, `temporary_resource_cleanup: verified` and requested `deployment_teardown` with status `succeeded`. Compare the recorded guest identities with the host inventory. `deployment_state.json` is a recorded snapshot.
 
-For a failure before admission, start with the CLI output. After VM creation, use the same invocation's phase result, playbook output and logged SSH hints to inspect the affected guest. Keep the result directory and CLI output together when reporting a failure. [VM debugging](vm_debugging_runbook.md)
+For a failure before admission, start with the CLI output. After VM creation, use the same invocation's phase result, playbook output and `python-vm-<id>.json` observations, when available, to identify the affected guest. Use the runtime's pinned SSH trust files for access. Keep the result directory and CLI output together when reporting a failure. [VM debugging](vm_debugging_runbook.md)
 
 ## Diagnose a runtime directory refusal
 

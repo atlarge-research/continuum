@@ -1,16 +1,9 @@
 """Unit tests for Kubernetes post-install readiness failure semantics."""
 
-import argparse
 import logging
 import unittest
-from types import SimpleNamespace
 from unittest import mock
 
-import continuum as continuum_module
-from application import application as application_module
-from infrastructure import ansible, image_registry, machine as machine_module, state as infra_state
-from input.configuration import yaml_parser
-from resource_manager import resource_manager as resource_manager_module
 from resource_manager.kubernetes import kubernetes
 
 
@@ -342,75 +335,6 @@ class KubernetesWaitSemanticsTests(unittest.TestCase):
                         stdout
                     )
                 )
-
-
-class KubernetesWaitStateBoundaryTests(unittest.TestCase):
-    """Cover the software-state boundary after cluster verification."""
-
-    def test_wait_failure_prevents_software_state_and_application_phase(self):
-        """Wait exhaustion stops state persistence and the application phase."""
-        config = {
-            "cloud_ssh": ["controller@192.0.2.10"],
-            "domains": {"run": {"targets": ["software", "application"]}},
-            "infrastructure": {
-                "base_path": "/tmp/continuum-kubernetes-wait-test",
-                "delete": False,
-                "provider": "qemu",
-            },
-            "module": {"application": object(), "resource_manager": kubernetes},
-        }
-        result = (
-            ["node/worker-0 condition met"],
-            ["Command exited with non-zero return code 1: kubectl wait --all"],
-        )
-        machine = _FakeMachine([result])
-        runner = SimpleNamespace(config=config, machines=[machine])
-
-        def start_resource_manager(active_runner):
-            kubernetes.post_phase_hook(active_runner)
-
-        with self.assertLogs(level="WARNING") as captured_logs:
-            with mock.patch.object(
-                yaml_parser,
-                "write_experiment_lock",
-                return_value="/tmp/continuum-kubernetes-wait-test/experiment_lock.yaml",
-            ), mock.patch.object(
-                infra_state,
-                "load_resume_state",
-                return_value=({"phase_completed": "infrastructure"}, [machine]),
-            ), mock.patch.object(
-                machine_module,
-                "validate_resume_ssh_reachability",
-                return_value=["controller@192.0.2.10"],
-            ), mock.patch.object(
-                image_registry, "prepare_runtime_images"
-            ), mock.patch.object(
-                ansible, "AnsibleRunner", return_value=runner
-            ), mock.patch.object(
-                resource_manager_module,
-                "start",
-                side_effect=start_resource_manager,
-            ) as mock_resource_manager_start, mock.patch.object(
-                infra_state, "save_state"
-            ) as mock_save_state, mock.patch.object(
-                application_module, "start"
-            ) as mock_application_start, mock.patch.object(
-                continuum_module, "_log_vm_access_hints"
-            ), mock.patch.object(
-                kubernetes.time, "sleep"
-            ), self.assertRaises(SystemExit):
-                continuum_module.main(argparse.Namespace(config=config))
-
-        mock_resource_manager_start.assert_called_once_with(runner)
-        mock_save_state.assert_not_called()
-        mock_application_start.assert_not_called()
-        self.assertEqual(len(machine.calls), 5)
-        self.assertEqual(
-            [record.levelno for record in captured_logs.records],
-            ([logging.WARNING] * 5) + [logging.ERROR],
-        )
-        self.assertIn("Cluster did not become Ready after 5 attempts", captured_logs.output[-1])
-
 
 if __name__ == "__main__":
     unittest.main()
