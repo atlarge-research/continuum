@@ -41,6 +41,9 @@ def verify_artifacts(options):
     elif 'crun_wasmtime' in options:
         inputs = (('crun_wasmtime', descriptor.WASMTIME_CRUN_BYTES),
                   ('libwasmtime', descriptor.WASMTIME_LIBRARY_BYTES), ('libyajl', 51528))
+    elif 'crun_wasmer' in options:
+        inputs = (('crun_wasmer', descriptor.WASMER_CRUN_BYTES),
+                  ('libwasmer', descriptor.WASMER_LIBRARY_BYTES), ('libyajl', 51528))
     else:
         inputs = (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528))
     for name, expected_size in inputs:
@@ -65,7 +68,8 @@ def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
     if 'benchmark' in plan.targets:
         benchmark = experiment.benchmark
-        arm = ('crun-wasmtime' if 'crun_wasmtime' in selection.config else
+        arm = ('crun-wasmer' if 'crun_wasmer' in selection.config else
+               'crun-wasmtime' if 'crun_wasmtime' in selection.config else
                'shim-wasmedge' if 'shim_wasmedge' in selection.config else
                'shim-wasmer' if 'shim_wasmer' in selection.config else
                'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr')
@@ -123,6 +127,14 @@ def runtime_class(owner, *, arm='crun-wamr'):
                     'io.continuum.patch': descriptor.WASMTIME_PATCH,
                     'io.continuum.crun': descriptor.WASMTIME_CRUN_SHA256,
                     'io.continuum.library': descriptor.WASMTIME_LIBRARY_SHA256}}, 'handler': arm}
+    if arm == 'crun-wasmer':
+        return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
+                'metadata': {'name': arm, 'annotations': {'io.continuum.owner': owner,
+                    'io.continuum.source': descriptor.SOURCE,
+                    'io.continuum.patch': descriptor.WASMER_PATCH,
+                    'io.continuum.environment-patch': descriptor.WASMER_ENV_PATCH,
+                    'io.continuum.crun': descriptor.WASMER_CRUN_SHA256,
+                    'io.continuum.library': descriptor.WASMER_LIBRARY_SHA256}}, 'handler': arm}
     require(arm == 'crun-wamr', 'Unsupported Wasm runtime arm')
     return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
             'metadata': {'name': 'crun-wamr', 'annotations': {'io.continuum.owner': owner,
@@ -136,6 +148,7 @@ def prepare(context):
     shim = next((key for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')
                  if key in context.selection.config), None)
     arm = ('shim-'+shim.removeprefix('shim_') if shim else
+           'crun-wasmer' if 'crun_wasmer' in context.selection.config else
            'crun-wasmtime' if 'crun_wasmtime' in context.selection.config else 'crun-wamr')
     spec = check_runtime.shim_spec(arm) if shim else None
     crun = check_runtime.crun_spec(arm) if not shim else None
@@ -143,6 +156,8 @@ def prepare(context):
     files = (((shim, spec['name']),) if shim else
              (('crun_wasmtime', 'crun'), ('libwasmtime', 'libwasmtime.so'),
               ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmtime' else
+             (('crun_wasmer', 'crun'), ('libwasmer', 'libwasmer.so'),
+              ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmer' else
              (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')))
     for key, name in files:
         write_private_receipt(context.scratch/name, artifacts[key], 'Wasm prepared artifact')
@@ -155,7 +170,8 @@ def prepare(context):
                  'wasm_runtime_class': json.dumps(runtime_class(owner, arm=arm)),
                  'wasm_runtime_arm': arm,
                  'wasm_runtime_files': [{'name': name,
-                     'mode': '0755' if key in ('crun', 'crun_wasmtime', shim) else '0644'}
+                     'mode': '0755' if key in ('crun', 'crun_wasmtime', 'crun_wasmer', shim)
+                             else '0644'}
                      for key, name in files]}
 
     def inventory(guest, group):
@@ -212,12 +228,28 @@ def prepare(context):
                     'resolved_symbols': list(check_runtime.WASMTIME_SYMBOLS),
                     'guest_runtime_qualified': False}.items()),
                     'Installed Wasmtime v23 provenance differs')
+            if arm == 'crun-wasmer':
+                provenance = receipt['wasmer_provenance']
+                require(all(provenance[key] == value for key, value in {
+                    'version': '4.3.5', 'input_archive_sha256':
+                        check_runtime.WASMER_ARCHIVE_SHA256,
+                    'library_member': 'lib/libwasmer.so', 'library_sha256':
+                        descriptor.WASMER_LIBRARY_SHA256,
+                    'crun_sha256': descriptor.WASMER_CRUN_SHA256,
+                    'source_commit': descriptor.SOURCE, 'patch_sha256': descriptor.WASMER_PATCH,
+                    'environment_patch_sha256': descriptor.WASMER_ENV_PATCH,
+                    'notice_sha256': check_runtime.WASMER_NOTICE_SHA256,
+                    'resolved_symbols': list(check_runtime.WASMER_SYMBOLS),
+                    'guest_runtime_qualified': False}.items()),
+                    'Installed corrected Wasmer 4.3.5 provenance differs')
             hashes = ((('bin/'+spec['name'], spec['sha256']),) if shim else
                       (('bin/crun', crun['sha256']),
                        ('lib/'+crun['library'], crun['library_sha256']),
                        ('lib/libyajl.so.2', descriptor.YAJL_SHA256)))
             if arm == 'crun-wasmtime':
                 hashes += (('lib/wasmtime.LICENSE', check_runtime.WASMTIME_NOTICE_SHA256),)
+            if arm == 'crun-wasmer':
+                hashes += (('lib/wasmer.LICENSE', check_runtime.WASMER_NOTICE_SHA256),)
             for relative, digest in hashes:
                 output = query(worker, ['sudo', '-n', 'sha256sum', prefix+'/'+relative])
                 require(len(output) == 1 and output[0].split() == [digest, prefix+'/'+relative],
@@ -271,7 +303,7 @@ def check_loaded(live, *, arm='crun-wamr'):
                 and route.get('ContainerAnnotations', []) == []
                 and route.get('options') in (None, {}), 'Active Wasm shim handler differs')
         return
-    require(arm in ('crun-wamr', 'crun-wasmtime'), 'Unsupported Wasm runtime arm')
+    require(arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'), 'Unsupported Wasm runtime arm')
     route = cri['runtimes'][arm]
     require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
             and route['runtimeType'] == 'io.containerd.runc.v2'

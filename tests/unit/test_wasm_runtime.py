@@ -26,6 +26,113 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_crun_wasmer435_corrected_source_pins_and_private_closure(self):
+        # pylint: disable=too-many-locals
+        from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
+        pins = {'crun_wasmer': {'path': '/private/crun',
+                               'sha256': descriptor.WASMER_CRUN_SHA256},
+                'libwasmer': {'path': '/private/libwasmer.so',
+                             'sha256': descriptor.WASMER_LIBRARY_SHA256},
+                'libyajl': {'path': '/private/libyajl.so.2', 'sha256': descriptor.YAJL_SHA256}}
+        self.assertEqual(descriptor.resolve_options(pins, 'fixture', 'config'), pins)
+        for key in ('crun_wasmer', 'libwasmer'):
+            changed = deepcopy(pins)
+            changed[key]['sha256'] = 'a'*64
+            with self.assertRaises(ValueError):
+                descriptor.resolve_options(changed, 'fixture', 'config')
+        superseded = deepcopy(pins)
+        superseded['crun_wasmer']['sha256'] = (
+            '107ae3fd8faaca372571d5c160bff9033ba08314457e0ac5b27cbab6bb6d3732')
+        with self.assertRaises(ValueError):
+            descriptor.resolve_options(superseded, 'fixture', 'config')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-crun-wasmer-pods010.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            software = yaml.safe_load((root/'software.yaml').read_bytes())
+            software['software']['modules'].append({'id': 'wasmer', 'type': 'wasm_runtime',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
+            (root/'software.yaml').write_text(yaml.safe_dump(software))
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            annotations = runtime.runtime_class('owned', arm='crun-wasmer')[
+                'metadata']['annotations']
+            self.assertEqual(annotations['io.continuum.patch'], descriptor.WASMER_PATCH)
+            self.assertEqual(annotations['io.continuum.environment-patch'],
+                             descriptor.WASMER_ENV_PATCH)
+            stage, prefix = root/'stage', root/'private-wasmer'
+            stage.mkdir()
+            for name in ('crun', 'libwasmer.so', 'libyajl.so.2'):
+                (stage/name).write_bytes(b'checked synthetic artifact')
+            for name in ('yajl.LICENSE', 'wasmer.LICENSE'):
+                (stage/name).write_bytes((ROOT/'modules/software/wasm_runtime'/name).read_bytes())
+            config = root/'config.toml'
+            before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+            config.write_bytes(before)
+            original_stat = Path.lstat
+            def metadata(path):
+                info = original_stat(path)
+                if path == config or path in prefix.parents:
+                    return SimpleNamespace(st_mode=info.st_mode & ~0o022,
+                                           st_nlink=info.st_nlink, st_uid=0)
+                return info
+            selected_symbols, missing, calls = [], [True], []
+            class Library:  # pylint: disable=too-few-public-methods
+                def __getattr__(self, symbol):
+                    selected_symbols.append(symbol)
+                    if missing[0] and symbol == 'wasi_env_initialize_instance':
+                        raise AttributeError(symbol)
+                    return object()
+            def binary(path, digest, **kwargs):
+                calls.append((path.name, kwargs))
+                return {'sha256': digest, 'bytes': 42564312 if path.name == 'libwasmer.so' else 1}
+            correct_version = ('crun version '
+                '0+candidate.wasmer4.3.5.bd480d8e2415.pf04aafc91f13.ea49e78a68512\n'
+                'commit: bd480d8e2415102292a6484f76b6ed17e744d683'
+                '+patch.f04aafc91f13+env.a49e78a68512\n+WASM:wasmer\n')
+            version = [correct_version]
+            def probe(argv, _environment):
+                if argv[0] == '/usr/bin/ldd':
+                    library = prefix/'lib' if Path(argv[-1]).parent.name == 'bin' else stage
+                    return {'stdout': 'libyajl.so.2 => '+str(library/'libyajl.so.2')+' (0x123)\n'}
+                return {'stdout': version[0]}
+            with patch.object(checker, 'WASMER_PREFIX', str(prefix)), \
+                    patch.object(Path, 'lstat', metadata), \
+                    patch.object(checker, 'binary', side_effect=binary), \
+                    patch.object(checker, 'checked', side_effect=probe), \
+                    patch.object(checker.ctypes, 'CDLL', return_value=Library()):
+                for changed_version in (
+                        correct_version.replace('a49e78a68512', '7714cd6ee629'),
+                        correct_version.replace('+env.a49e78a68512', ''),
+                        correct_version.replace('+WASM:wasmer', '+WASM:other')):
+                    version[0] = changed_version
+                    with self.assertRaises(ValueError):
+                        checker.install(stage, config, arm='crun-wasmer')
+                    self.assertFalse(prefix.exists())
+                    self.assertEqual(config.read_bytes(), before)
+                version[0] = correct_version
+                with self.assertRaises(AttributeError):
+                    checker.install(stage, config, arm='crun-wasmer')
+                self.assertFalse(prefix.exists())
+                self.assertEqual(config.read_bytes(), before)
+                missing[0] = False
+                selected_symbols.clear()
+                checker.install(stage, config, arm='crun-wasmer')
+            self.assertEqual(len(selected_symbols), 31)
+            self.assertIn('wasi_config_env', selected_symbols)
+            self.assertTrue(all(kwargs == {'exact_size': 42564312} for name, kwargs in calls
+                                if name == 'libwasmer.so'))
+            self.assertTrue(all(not kwargs for name, kwargs in calls if name != 'libwasmer.so'))
+            provenance = json.loads((prefix/'receipt.json').read_bytes())['wasmer_provenance']
+            self.assertEqual(provenance['environment_patch_sha256'], descriptor.WASMER_ENV_PATCH)
+            self.assertEqual(provenance['notice_sha256'], hashlib.sha256(
+                (prefix/'lib/wasmer.LICENSE').read_bytes()).hexdigest())
+            self.assertFalse(provenance['guest_runtime_qualified'])
+
     def test_crun_wasmtime_v23_closed_pins_and_private_installed_closure(self):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
         pins = {'crun_wasmtime': {'path': '/private/crun',

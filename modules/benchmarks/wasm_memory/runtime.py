@@ -242,6 +242,11 @@ WASMTIME_PROCESS = WAMR_PROCESS.replace(wamr.PREFIX, wamr.check_runtime.WASMTIME
     'libiwasm.so', 'libwasmtime.so').replace(
     'assert 0<info.st_size<=8*1024*1024', 'assert info.st_size==15371208').replace(
     'stream.read(8*1024*1024+1)', 'stream.read(15371208+1)')
+WASMER_EXECUTABLE = WAMR_EXECUTABLE.replace(wamr.PREFIX, wamr.check_runtime.WASMER_PREFIX)
+WASMER_PROCESS = WAMR_PROCESS.replace(wamr.PREFIX, wamr.check_runtime.WASMER_PREFIX).replace(
+    'libiwasm.so', 'libwasmer.so').replace(
+    'assert 0<info.st_size<=8*1024*1024', 'assert info.st_size==42564312').replace(
+    'stream.read(8*1024*1024+1)', 'stream.read(42564312+1)')
 
 
 def require(condition, message):
@@ -303,6 +308,8 @@ def planned_scope(experiment, plan):
                         'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
                     {'crun_wasmtime', 'libwasmtime', 'libyajl'}
                     if selection.config['arm'] == 'crun-wasmtime' else
+                    {'crun_wasmer', 'libwasmer', 'libyajl'}
+                    if selection.config['arm'] == 'crun-wasmer' else
                     {'crun', 'libiwasm', 'libyajl'})
         require(addons[0].assigned_vm_ids == software.assigned_vm_ids
                 and set(addons[0].config) == expected,
@@ -352,13 +359,13 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
-    require(arm in ('runc-python', 'crun-wamr', 'crun-wasmtime',
+    require(arm in ('runc-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer',
                    'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
             'unknown startup arm')
     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         request['spec']['template']['spec']['runtimeClassName'] = wamr.check_runtime.shim_spec(
             arm)['class']
-    if arm in ('crun-wamr', 'crun-wasmtime'):
+    if arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'):
         template = request['spec']['template']
         template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat-smart'}
         template['spec']['runtimeClassName'] = arm
@@ -626,7 +633,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(spec.get('nodeName') in (None, shared._hostname(self.worker))
                     and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
                     and metadata.get('annotations', {}).get('module.wasm.image/variant')
-                    == ('compat-smart' if self.arm in ('crun-wamr', 'crun-wasmtime') else None)
+                    == ('compat-smart' if self.arm in (
+                        'crun-wamr', 'crun-wasmtime', 'crun-wasmer') else None)
                     and (self.arm == 'runc-python'
                          or 'run.oci.handler' not in metadata.get('annotations', {}))
                     and spec.get('restartPolicy') == 'Never'
@@ -846,7 +854,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(actual['handler'] == handler and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
                     'current Wasm RuntimeClass differs')
-            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-wasmtime'):
+            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge',
+                            'crun-wasmtime', 'crun-wasmer'):
                 require(shared._uid(actual['metadata']['uid'])
                     and actual['metadata'].get('annotations') == wamr.runtime_class(
                     self.runtime_owner, arm=self.arm
@@ -879,7 +888,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
-                if self.arm in ('crun-wamr', 'crun-wasmtime'):
+                if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'):
                     annotations = info['Spec']['annotations']
                     arguments = info['Spec'].get('process', {}).get('args', [])
                     require(annotations.get('module.wasm.image/variant')
@@ -908,6 +917,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
                     'invalid application host PID')
             observer = (WASMTIME_EXECUTABLE if self.arm == 'crun-wasmtime' else
+                        WASMER_EXECUTABLE if self.arm == 'crun-wasmer' else
                         WAMR_EXECUTABLE if self.arm == 'crun-wamr' else raw_trace.NATIVE)
             native = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
@@ -921,7 +931,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     (self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
                      or process['namespace_pid'] == 1),
                     'application process identity differs')
-            if self.arm in ('crun-wamr', 'crun-wasmtime'):
+            if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'):
                 check_wamr_executable(process, arm=self.arm)
             elif self.arm == 'runc-python':
                 require(Path(process['executable']).name.startswith('python3'),
@@ -966,8 +976,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in processes.values()},
                       sandbox_processes=sandbox_processes)
-        if self.arm in ('crun-wamr', 'crun-wasmtime'):
-            program = WASMTIME_PROCESS if self.arm == 'crun-wasmtime' else WAMR_PROCESS
+        if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'):
+            program = (WASMTIME_PROCESS if self.arm == 'crun-wasmtime' else
+                       WASMER_PROCESS if self.arm == 'crun-wasmer' else WAMR_PROCESS)
             observed = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program),
                 payload=canonical_json({'processes': {cid: {'pid': process['host_pid'],
@@ -975,7 +986,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     for cid, process in processes.items()}})))
             check_wamr_processes(observed, processes, boot, arm=self.arm)
             for cid, process in processes.items():
-                engine = 'wasmtime' if self.arm == 'crun-wasmtime' else 'wamr'
+                engine = {'crun-wasmtime': 'wasmtime', 'crun-wasmer': 'wasmer'}.get(
+                    self.arm, 'wamr')
                 process[engine] = observed['processes'][cid]
         self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
                       'application_processes': processes, 'runtime': native,
@@ -1081,6 +1093,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
             'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
+            'crun-wasmer': 'R12CrunWasmerStartupControl',
             'shim-wasmer': 'R12WasmerStartupControl',
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm],
