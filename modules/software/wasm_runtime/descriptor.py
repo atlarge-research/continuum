@@ -1,4 +1,4 @@
-"""Closed WAMR or recovered static shim inputs on the maintained runc cohort."""
+"""Closed crun engine derivatives and recovered static shims on the maintained runc cohort."""
 
 from collections.abc import Mapping
 from pathlib import Path
@@ -20,6 +20,11 @@ WASMER_SHIM_SHA256 = 'c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bb
 WASMER_SHIM_BYTES = 26176888
 WASMEDGE_SHIM_SHA256 = '5e488477e058c2fe738176dae24deaf6fe94bf967bca2e75900b0dfc8f59f34f'
 WASMEDGE_SHIM_BYTES = 108898368
+WASMTIME_CRUN_SHA256 = '74f78585adc09c7dfe0e00fe9280ef94052e931e3c7dcc0dc5d87be9c2cf851a'
+WASMTIME_CRUN_BYTES = 3496432
+WASMTIME_LIBRARY_SHA256 = 'e33478ae0c3d40da767db5e76b69ccff4085a6e29509c2efddf3dd1300126045'
+WASMTIME_LIBRARY_BYTES = 15371208
+WASMTIME_PATCH = '4ed3258eefd216a69daed3c9549476be8daff78440a6f6a2535d02d3b700d2a8'
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
@@ -36,8 +41,11 @@ def resolve_options(options, _path, _key):
         pins = (('shim_wasmedge', WASMEDGE_SHIM_SHA256),)
     elif set(options) == {'crun', 'libiwasm', 'libyajl'}:
         pins = (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
+    elif set(options) == {'crun_wasmtime', 'libwasmtime', 'libyajl'}:
+        pins = (('crun_wasmtime', WASMTIME_CRUN_SHA256),
+                ('libwasmtime', WASMTIME_LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
     else:
-        raise ValueError('wasm_runtime requires exactly WAMR artifacts or one closed shim')
+        raise ValueError('wasm_runtime requires exactly one closed crun or shim artifact set')
     result = {}
     for name, digest in pins:
         row = options[name]

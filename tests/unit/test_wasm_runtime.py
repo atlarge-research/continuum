@@ -26,6 +26,100 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_crun_wasmtime_v23_closed_pins_and_private_installed_closure(self):
+        from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
+        pins = {'crun_wasmtime': {'path': '/private/crun',
+                                 'sha256': descriptor.WASMTIME_CRUN_SHA256},
+                'libwasmtime': {'path': '/private/libwasmtime.so',
+                               'sha256': descriptor.WASMTIME_LIBRARY_SHA256},
+                'libyajl': {'path': '/private/libyajl.so.2', 'sha256': descriptor.YAJL_SHA256}}
+        self.assertEqual(descriptor.resolve_options(pins, 'fixture', 'config'), pins)
+        for digest in ('f05bd26fe1ec7c37bd70edde6e4a2b94af7303c47e0ad309c014347e26f95cf9',
+                       'a'*64):
+            changed = deepcopy(pins)
+            changed['libwasmtime']['sha256'] = digest
+            with self.assertRaises(ValueError):
+                descriptor.resolve_options(changed, 'fixture', 'config')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-crun-wasmtime-pods010.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            software = yaml.safe_load((root/'software.yaml').read_bytes())
+            software['software']['modules'].append({'id': 'wasmtime', 'type': 'wasm_runtime',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
+            (root/'software.yaml').write_text(yaml.safe_dump(software))
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            stage, prefix = root/'stage', root/'private-v23'
+            stage.mkdir()
+            for name in ('crun', 'libwasmtime.so', 'libyajl.so.2'):
+                (stage/name).write_bytes(b'checked synthetic artifact')
+            for name in ('yajl.LICENSE', 'wasmtime.LICENSE'):
+                (stage/name).write_bytes((ROOT/'modules/software/wasm_runtime'/name).read_bytes())
+            config = root/'config.toml'
+            before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+            config.write_bytes(before)
+            original_stat = Path.lstat
+            def metadata(path):
+                info = original_stat(path)
+                if path == config or path in prefix.parents:
+                    return SimpleNamespace(st_mode=info.st_mode & ~0o022,
+                                           st_nlink=info.st_nlink, st_uid=0)
+                return info
+            selected_symbols, missing, calls = [], [True], []
+            class Library:
+                def __getattr__(self, symbol):
+                    selected_symbols.append(symbol)
+                    if missing[0] and symbol == 'wasmtime_store_context':
+                        raise AttributeError(symbol)
+                    return object()
+            def binary(path, digest, **kwargs):
+                calls.append((path.name, kwargs))
+                return {'sha256': digest, 'bytes': 15371208 if path.name == 'libwasmtime.so' else 1}
+            def probe(argv, _environment):
+                if argv[0] == '/usr/bin/ldd':
+                    target = Path(argv[-1])
+                    library = prefix/'lib' if target.parent.name == 'bin' else stage
+                    return {'stdout': 'libyajl.so.2 => '+str(library/'libyajl.so.2')+' (0x123)\n'}
+                return {'stdout': 'crun version '
+                    '0+candidate.wasmtime23.0.1.bd480d8e2415.p4ed3258eefd2\n'
+                    'commit: bd480d8e2415102292a6484f76b6ed17e744d683+patch.4ed3258eefd2\n'
+                    '+WASM:wasmtime\n'}
+            with patch.object(checker, 'WASMTIME_PREFIX', str(prefix)), \
+                    patch.object(Path, 'lstat', metadata), \
+                    patch.object(checker, 'binary', side_effect=binary), \
+                    patch.object(checker, 'checked', side_effect=probe), \
+                    patch.object(checker.ctypes, 'CDLL', return_value=Library()):
+                with self.assertRaises(AttributeError):
+                    checker.install(stage, config, arm='crun-wasmtime')
+                self.assertFalse(prefix.exists())
+                self.assertEqual(config.read_bytes(), before)
+                missing[0] = False
+                selected_symbols.clear()
+                checker.install(stage, config, arm='crun-wasmtime')
+            self.assertEqual(len(selected_symbols), 26)
+            self.assertIn('wasi_config_preopen_dir', selected_symbols)
+            self.assertTrue(all(kwargs == {'exact_size': 15371208} for name, kwargs in calls
+                                if name == 'libwasmtime.so'))
+            self.assertTrue(all(not kwargs for name, kwargs in calls if name != 'libwasmtime.so'))
+            receipt = json.loads((prefix/'receipt.json').read_bytes())
+            provenance = receipt['wasmtime_provenance']
+            self.assertEqual(provenance['library_member'], 'lib/libwasmtime.so')
+            self.assertEqual(provenance['notice_sha256'], hashlib.sha256(
+                (prefix/'lib/wasmtime.LICENSE').read_bytes()).hexdigest())
+            self.assertFalse(provenance['guest_runtime_qualified'])
+            with patch.object(checker, 'WASMTIME_PREFIX', str(prefix)):
+                runtime.check_loaded({'config': {'containerd': {'defaultRuntimeName': 'runc',
+                    'snapshotter': 'overlayfs', 'runtimes': {'crun-wasmtime': {
+                        'runtimeType': 'io.containerd.runc.v2',
+                        'PodAnnotations': ['module.wasm.image/variant'], 'ContainerAnnotations': [],
+                        'options': {'BinaryName': str(prefix/'bin/crun-wasmtime'),
+                                    'SystemdCgroup': True}}}}}}, arm='crun-wasmtime')
+
     def test_closed_wasmer_and_wasmedge_cases_and_additive_routes(self):
         for arm in ('shim-wasmer', 'shim-wasmedge'):
             with self.subTest(arm=arm):

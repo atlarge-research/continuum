@@ -236,6 +236,13 @@ json.dump(dict(boot_id=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text
                processes=result),sys.stdout,sort_keys=True)
 '''
 
+# Closed v23 derivative only: the WAMR observer bytes and its original 8-MiB bound stay intact.
+WASMTIME_EXECUTABLE = WAMR_EXECUTABLE.replace(wamr.PREFIX, wamr.check_runtime.WASMTIME_PREFIX)
+WASMTIME_PROCESS = WAMR_PROCESS.replace(wamr.PREFIX, wamr.check_runtime.WASMTIME_PREFIX).replace(
+    'libiwasm.so', 'libwasmtime.so').replace(
+    'assert 0<info.st_size<=8*1024*1024', 'assert info.st_size==15371208').replace(
+    'stream.read(8*1024*1024+1)', 'stream.read(15371208+1)')
+
 
 def require(condition, message):
     """Fail closed while retaining raw native evidence through the caller."""
@@ -294,6 +301,8 @@ def planned_scope(experiment, plan):
         expected = ({'shim_'+selection.config['arm'].removeprefix('shim-')}
                     if selection.config['arm'] in (
                         'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
+                    {'crun_wasmtime', 'libwasmtime', 'libyajl'}
+                    if selection.config['arm'] == 'crun-wasmtime' else
                     {'crun', 'libiwasm', 'libyajl'})
         require(addons[0].assigned_vm_ids == software.assigned_vm_ids
                 and set(addons[0].config) == expected,
@@ -343,15 +352,16 @@ def job(name, labels, worker, reference, *, arm='runc-python'):
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
-    require(arm in ('runc-python', 'crun-wamr', 'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
+    require(arm in ('runc-python', 'crun-wamr', 'crun-wasmtime',
+                   'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
             'unknown startup arm')
     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         request['spec']['template']['spec']['runtimeClassName'] = wamr.check_runtime.shim_spec(
             arm)['class']
-    if arm == 'crun-wamr':
+    if arm in ('crun-wamr', 'crun-wasmtime'):
         template = request['spec']['template']
         template['metadata']['annotations'] = {'module.wasm.image/variant': 'compat-smart'}
-        template['spec']['runtimeClassName'] = 'crun-wamr'
+        template['spec']['runtimeClassName'] = arm
     return request
 
 
@@ -405,14 +415,15 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                     f'{label} shim does not match the current sandbox task handle')
 
 
-def check_wamr_executable(record):
+def check_wamr_executable(record, *, arm='crun-wamr'):
     """Bind the observed executable, including a detached bind root, to the pinned inode."""
-    path = wamr.PREFIX+'/bin/crun'
+    selected = wamr.check_runtime.crun_spec(arm)
+    path = selected['prefix']+'/bin/crun'
     proof = record['executable_file']
     require(record['executable'] in (path, '/') and proof['readlink_after'] == record['executable']
             and proof['installed_path'] == path
             and record['executable_sha256'] == proof['installed_sha256']
-            == wamr_descriptor.CRUN_SHA256, 'WAMR process executable differs')
+            == selected['sha256'], 'Wasm crun process executable differs')
     stamp = {key: record[key] for key in ('boot_id', 'host_pid', 'namespace_pid',
                                         'start_ticks', 'cgroup', 'cmdline_sha256')}
     require(proof['process_before'] == stamp == proof['process_after'],
@@ -425,19 +436,20 @@ def check_wamr_executable(record):
     fields = ('device', 'inode', 'bytes', 'mode', 'mtime_ns', 'ctime_ns')
     require(all(isinstance(info[key], int) and not isinstance(info[key], bool) and info[key] >= 0
                 for key in fields)
-        and info['inode'] > 0 and info['bytes'] == wamr_descriptor.CRUN_BYTES
+        and info['inode'] > 0 and info['bytes'] == selected['bytes']
         and stat.S_ISREG(info['mode']), 'WAMR executable file identity differs')
 
 
-def check_wamr_processes(record, processes, boot):
+def check_wamr_processes(record, processes, boot, *, arm='crun-wamr'):
     """Require the pinned engine inode for every exact live workload process."""
+    selected = wamr.check_runtime.crun_spec(arm)
     require(record['boot_id'] == boot and set(record['processes']) == set(processes),
             'WAMR mapped process set/boot differs')
     for cid, row in record['processes'].items():
         process = processes[cid]
         require(row['pid'] == process['host_pid'] and row['start_ticks'] == process['start_ticks']
-                and row['library_sha256'] == wamr_descriptor.LIBRARY_SHA256
-                and row['library_path'] == wamr.PREFIX+'/lib/libiwasm.so'
+                and row['library_sha256'] == selected['library_sha256']
+                and row['library_path'] == selected['prefix']+'/lib/'+selected['library']
                 and isinstance(row['mapped_inode'], int)
                 and not isinstance(row['mapped_inode'], bool) and row['mapped_inode'] > 0
                 and isinstance(row['mapped_device'], int)
@@ -614,7 +626,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             require(spec.get('nodeName') in (None, shared._hostname(self.worker))
                     and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
                     and metadata.get('annotations', {}).get('module.wasm.image/variant')
-                    == ('compat-smart' if self.arm == 'crun-wamr' else None)
+                    == ('compat-smart' if self.arm in ('crun-wamr', 'crun-wasmtime') else None)
                     and (self.arm == 'runc-python'
                          or 'run.oci.handler' not in metadata.get('annotations', {}))
                     and spec.get('restartPolicy') == 'Never'
@@ -827,14 +839,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             wamr.check_loaded(config, arm=self.arm)
             shim_spec = (wamr.check_runtime.shim_spec(self.arm)
                          if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
-            handler = shim_spec['handler'] if shim_spec else 'crun-wamr'
+            handler = shim_spec['handler'] if shim_spec else self.arm
             runtime = containerd['runtimes'][handler]
-            runtime_name = shim_spec['class'] if shim_spec else 'crun-wamr'
+            runtime_name = shim_spec['class'] if shim_spec else self.arm
             actual = json.loads(self.kube('get', 'runtimeclass', runtime_name, '-o', 'json'))
             require(actual['handler'] == handler and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
                     'current Wasm RuntimeClass differs')
-            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-wasmtime'):
                 require(shared._uid(actual['metadata']['uid'])
                     and actual['metadata'].get('annotations') == wamr.runtime_class(
                     self.runtime_owner, arm=self.arm
@@ -867,7 +879,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
-                if self.arm == 'crun-wamr':
+                if self.arm in ('crun-wamr', 'crun-wasmtime'):
                     annotations = info['Spec']['annotations']
                     arguments = info['Spec'].get('process', {}).get('args', [])
                     require(annotations.get('module.wasm.image/variant')
@@ -895,7 +907,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             pid = record['info']['pid']
             require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
                     'invalid application host PID')
-            observer = WAMR_EXECUTABLE if self.arm == 'crun-wamr' else raw_trace.NATIVE
+            observer = (WASMTIME_EXECUTABLE if self.arm == 'crun-wasmtime' else
+                        WAMR_EXECUTABLE if self.arm == 'crun-wamr' else raw_trace.NATIVE)
             native = json.loads(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
@@ -908,8 +921,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     (self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
                      or process['namespace_pid'] == 1),
                     'application process identity differs')
-            if self.arm == 'crun-wamr':
-                check_wamr_executable(process)
+            if self.arm in ('crun-wamr', 'crun-wasmtime'):
+                check_wamr_executable(process, arm=self.arm)
             elif self.arm == 'runc-python':
                 require(Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')
@@ -953,15 +966,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in processes.values()},
                       sandbox_processes=sandbox_processes)
-        if self.arm == 'crun-wamr':
+        if self.arm in ('crun-wamr', 'crun-wasmtime'):
+            program = WASMTIME_PROCESS if self.arm == 'crun-wasmtime' else WAMR_PROCESS
             observed = json.loads(self.command(self.worker,
-                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', WAMR_PROCESS),
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program),
                 payload=canonical_json({'processes': {cid: {'pid': process['host_pid'],
                     'start_ticks': process['start_ticks']}
                     for cid, process in processes.items()}})))
-            check_wamr_processes(observed, processes, boot)
+            check_wamr_processes(observed, processes, boot, arm=self.arm)
             for cid, process in processes.items():
-                process['wamr'] = observed['processes'][cid]
+                engine = 'wasmtime' if self.arm == 'crun-wasmtime' else 'wamr'
+                process[engine] = observed['processes'][cid]
         self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
                       'application_processes': processes, 'runtime': native,
                       'sandbox_processes': sandbox_processes,
@@ -1065,6 +1080,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         options = {**OPTIONS, 'arm': experiment.benchmark.config['arm']}
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
+            'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
             'shim-wasmer': 'R12WasmerStartupControl',
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm],

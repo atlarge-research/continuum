@@ -1095,6 +1095,21 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 self._bind_ten('crun-wamr', mutation)
 
+    def test_crun_wasmtime_binds_full_v23_engine_and_rejects_foreign_custody(self):
+        from modules.benchmarks.wasm_memory import runtime
+        self.assertIn('assert info.st_size==15371208', runtime.WASMTIME_PROCESS)
+        self.assertIn('stream.read(15371208+1)', runtime.WASMTIME_PROCESS)
+        self.assertIn('assert 0<info.st_size<=8*1024*1024', runtime.WAMR_PROCESS)
+        self._bind_ten('crun-wasmtime')
+        for mutation in ('cid-annotation', 'sid-annotation', 'cid-compat', 'sid-compat',
+                         'competing-cid', 'competing-sid', 'cid-entrypoint', 'sid-entrypoint',
+                         'old-allowances', 'library', 'executable', 'runtime-owner',
+                         'runtime-artifact'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('crun-wasmtime', mutation)
+        compile(runtime.WASMTIME_EXECUTABLE, '<wasmtime-executable-native>', 'exec')
+        compile(runtime.WASMTIME_PROCESS, '<wasmtime-library-native>', 'exec')
+
     def test_shim_bind_joins_both_task_sets_and_rejects_foreign_runtime_and_processes(self):
         for arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
             self._bind_ten(arm)
@@ -1110,6 +1125,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         from modules.benchmarks.wasm_memory import runtime
         spec = (runtime.wamr.check_runtime.shim_spec(arm)
                 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
+        crun = (runtime.wamr.check_runtime.crun_spec(arm)
+                if arm in ('crun-wamr', 'crun-wasmtime') else None)
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.arm = arm
@@ -1129,14 +1146,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'containerd': {'defaultRuntimeName': 'runc',
                         'snapshotter': 'overlayfs', 'runtimes': {'runc': {
                             'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}
-                    if arm == 'crun-wamr':
-                        live['config']['containerd']['runtimes']['crun-wamr'] = {
+                    if arm in ('crun-wamr', 'crun-wasmtime'):
+                        live['config']['containerd']['runtimes'][arm] = {
                             'runtimeType': 'io.containerd.runc.v2',
                             'PodAnnotations': ([] if mutation == 'old-allowances' else
                                                ['module.wasm.image/variant']),
                             'ContainerAnnotations': (['module.wasm.image/variant']
                                                      if mutation == 'old-allowances' else []),
-                            'options': {'BinaryName': runtime.wamr.WRAPPER, 'SystemdCgroup': True}}
+                            'options': {'BinaryName': crun['wrapper'], 'SystemdCgroup': True}}
                     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                         live['config']['containerd']['runtimes'][spec['handler']] = {
                             'runtimeType': spec['runtime_type'],
@@ -1173,7 +1190,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     sandbox = argv[-1] in sids
                     annotations = {'io.kubernetes.cri.container-type':
                                    'sandbox' if sandbox else 'container'}
-                    if arm == 'crun-wamr':
+                    if arm in ('crun-wamr', 'crun-wasmtime'):
                         annotations['module.wasm.image/variant'] = 'compat-smart'
                     if mutation == 'cid-annotation' and not sandbox:
                         annotations.pop('module.wasm.image/variant', None)
@@ -1201,9 +1218,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 if request.get('action') == 'process':
                     pause = request['pid'] >= 2000
                     index = request['pid']-(2000 if pause else 1000)
-                    path = runtime.wamr.PREFIX+'/bin/crun' if arm == 'crun-wamr' \
+                    path = crun['prefix']+'/bin/crun' if arm in ('crun-wamr', 'crun-wasmtime') \
                         else '/usr/local/bin/python3.9'
-                    digest = runtime.wamr_descriptor.CRUN_SHA256 if arm == 'crun-wamr' else 'a'*64
+                    digest = crun['sha256'] if arm in ('crun-wamr', 'crun-wasmtime') else 'a'*64
                     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                         path = spec['path']
                         digest = spec['sha256']
@@ -1217,16 +1234,17 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'start_ticks': (20 if pause else 10)+index, 'executable': path,
                         'executable_sha256': digest, 'cmdline_sha256': 'b'*64,
                         'cgroup': '0::/kubepods/'+(sids[index] if pause else cids[index])}
-                    if arm == 'crun-wamr':
-                        self.assertEqual(argv[-1], runtime.WAMR_EXECUTABLE)
+                    if arm in ('crun-wamr', 'crun-wasmtime'):
+                        self.assertEqual(argv[-1], runtime.WASMTIME_EXECUTABLE
+                                         if arm == 'crun-wasmtime' else runtime.WAMR_EXECUTABLE)
                         stamp = {key: native[key] for key in ('boot_id', 'host_pid',
                             'namespace_pid', 'start_ticks', 'cgroup', 'cmdline_sha256')}
                         native['executable_file'] = {
-                            'installed_path': runtime.wamr.PREFIX+'/bin/crun',
-                            'installed_sha256': runtime.wamr_descriptor.CRUN_SHA256,
+                            'installed_path': crun['prefix']+'/bin/crun',
+                            'installed_sha256': crun['sha256'],
                             'readlink_after': path, 'process_before': stamp,
                             'process_after': deepcopy(stamp), **{key: {
-                                'device': 64768, 'inode': 100+index, 'bytes': 3503016,
+                                'device': 64768, 'inode': 100+index, 'bytes': crun['bytes'],
                                 'mode': 0o100755, 'mtime_ns': 100, 'ctime_ns': 100}
                                 for key in ('actual_before', 'actual_after',
                                             'installed_before', 'installed_after',
@@ -1242,9 +1260,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'data': base64.b64encode(raw).decode()}).encode()
                 if 'processes' in request:
                     return json.dumps({'boot_id': UID, 'processes': {cid: {**row,
-                        'library_sha256': runtime.wamr_descriptor.LIBRARY_SHA256
+                        'library_sha256': crun['library_sha256']
                             if mutation != 'library' else 'f'*64,
-                        'library_path': runtime.wamr.PREFIX+'/lib/libiwasm.so',
+                        'library_path': crun['prefix']+'/lib/'+crun['library'],
                         'mapped_inode': 100, 'mapped_device': 8, 'maps': 'native maps'}
                         for cid, row in request['processes'].items()}}).encode()
                 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
@@ -1261,13 +1279,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
                         for i, sid in enumerate(sids)}}).encode()
             api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
-            if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+            if spec or arm == 'crun-wasmtime':
                 api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
                 api['metadata']['uid'] = UID
                 if mutation == 'runtime-owner':
                     api['metadata']['annotations']['io.continuum.owner'] = 'foreign'
                 if mutation == 'runtime-artifact':
-                    api['metadata']['annotations']['io.continuum.artifact'] = 'f'*64
+                    key = 'io.continuum.crun' if crun else 'io.continuum.artifact'
+                    api['metadata']['annotations'][key] = 'f'*64
             with patch.object(runtime._Run, 'command', side_effect=command), \
                     patch.object(runtime._Run, 'kube', return_value=json.dumps(api).encode()):
                 run.bind(pods)
