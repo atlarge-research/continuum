@@ -24,7 +24,7 @@ def resolve_options(options, path, key):
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     expected = {**OPTIONS, 'arm': options.get('arm')}
     if (values != expected or expected['arm'] not in (
-            'runc-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer',
+            'runc-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge',
             'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
         or any(type(values[key]) is not type(value) for key, value in expected.items())):
         raise ValueError('wasm_memory admits only the exact ten-Pod startup arms')
@@ -54,6 +54,7 @@ def _images(selection, owner, resources, _actions):
     alias = {'runc-python': 'r12-python-control', 'crun-wamr': 'r12-wamr',
              'crun-wasmtime': 'r12-crun-wasmtime',
              'crun-wasmer': 'r12-crun-wasmer',
+             'crun-wasmedge': 'r12-crun-wasmedge',
              'shim-wasmtime': 'r12-wasmtime-shim',
              'shim-wasmer': 'r12-wasmer-shim',
              'shim-wasmedge': 'r12-wasmedge-shim'}[selection.config['arm']]

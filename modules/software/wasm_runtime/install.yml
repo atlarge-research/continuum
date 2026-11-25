@@ -23,7 +23,7 @@
             src: "{{ playbook_dir }}/yajl.LICENSE"
             dest: "{{ wasm_runtime_stage.path }}/yajl.LICENSE"
             mode: "0644"
-          when: wasm_runtime_arm in ['crun-wamr', 'crun-wasmtime', 'crun-wasmer']
+          when: wasm_runtime_arm in ['crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge']
 
         - name: Copy the exact Wasmtime v23 CAPI attribution
           ansible.builtin.copy:
@@ -38,6 +38,13 @@
             dest: "{{ wasm_runtime_stage.path }}/wasmer.LICENSE"
             mode: "0644"
           when: wasm_runtime_arm == 'crun-wasmer'
+
+        - name: Copy the exact WasmEdge 0.14.0 source Apache attribution
+          ansible.builtin.copy:
+            src: "{{ playbook_dir }}/wasmedge.LICENSE"
+            dest: "{{ wasm_runtime_stage.path }}/wasmedge.LICENSE"
+            mode: "0644"
+          when: wasm_runtime_arm == 'crun-wasmedge'
 
         - name: Copy the fixed native admission checker
           ansible.builtin.copy:

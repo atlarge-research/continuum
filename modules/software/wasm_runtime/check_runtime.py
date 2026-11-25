@@ -70,6 +70,22 @@ WASMER_PATCH = 'f04aafc91f1372f0698c7a6ba93cb7f925bf62d61b698b7c1101429730aa4536
 WASMER_ENV_PATCH = 'a49e78a6851228aa6633bb8aa7547ba9a336ea41b76b913ba4b866215c65d04f'
 WASMER_ARCHIVE_SHA256 = '156858f5b535c0b0cb8eff1a5b28ebff3d350237693847433d14afa3ecddf779'
 WASMER_NOTICE_SHA256 = '76dc7d305458d07478bc62669fe53dbfd3b94b95c5e00fbb45af1f492cbd7284'
+WASMEDGE_CRUN_SHA256 = 'db430d8c47100120afea7cf787673e9ad1233591e1c857471e90a0b08f65049d'
+WASMEDGE_CRUN_BYTES = 3487824
+WASMEDGE_LIBRARY_SHA256 = 'a4c384231f42795b8dfb475f553fc23f7a63db664fca7d6a13f649f2a8d2f7a7'
+WASMEDGE_LIBRARY_BYTES = 85256016
+WASMEDGE_PREFIX = '/opt/continuum/wasmedge014-0c3665aadcc7'
+WASMEDGE_PATCH = '0c3665aadcc79a958be8eeae5e19a5de1842bb0d92de950c01236586a9d8fb31'
+WASMEDGE_ARCHIVE_SHA256 = '06581fab7fbb7e8f07b5f867adadafbe6e33fa6d5f44d0ed23d52cd8aa83d559'
+WASMEDGE_NOTICE_SHA256 = 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'
+WASMEDGE_NOTICE_SOURCE = '5b7a8deaacc1382d77676537daeb93fc9db8c756'
+WASMEDGE_SYMBOLS = (
+    'WasmEdge_ModuleInstanceInitWASI', 'WasmEdge_ConfigureCreate', 'WasmEdge_ConfigureDelete',
+    'WasmEdge_ConfigureAddProposal', 'WasmEdge_ConfigureAddHostRegistration',
+    'WasmEdge_VMCreate', 'WasmEdge_VMDelete', 'WasmEdge_VMRegisterModuleFromFile',
+    'WasmEdge_VMGetImportModuleContext', 'WasmEdge_VMRunWasmFromFile',
+    'WasmEdge_PluginLoadFromPath', 'WasmEdge_PluginInitWASINN', 'WasmEdge_ResultOK',
+    'WasmEdge_StringCreateByCString')
 WASMER_SYMBOLS = (
     'wat2wasm', 'wasm_module_delete', 'wasm_instance_delete', 'wasm_engine_delete',
     'wasm_store_delete', 'wasm_func_call', 'wasm_extern_as_func', 'wasm_instance_exports',
@@ -108,6 +124,13 @@ def crun_spec(arm):
                 'env_patch': WASMER_ENV_PATCH[:12],
                 'version': '0+candidate.wasmer4.3.5.bd480d8e2415.pf04aafc91f13.ea49e78a68512',
                 'feature': 'wasmer'}
+    if arm == 'crun-wasmedge':
+        return {'prefix': WASMEDGE_PREFIX, 'wrapper': WASMEDGE_PREFIX+'/bin/crun-wasmedge',
+                'sha256': WASMEDGE_CRUN_SHA256, 'bytes': WASMEDGE_CRUN_BYTES,
+                'library': 'libwasmedge.so.0', 'library_sha256': WASMEDGE_LIBRARY_SHA256,
+                'library_bytes': WASMEDGE_LIBRARY_BYTES, 'patch': WASMEDGE_PATCH[:12],
+                'version': '0+candidate.wasmedge0.14.0.bd480d8e2415.p0c3665aadcc7',
+                'feature': 'wasmedge'}
     require(arm == 'crun-wasmtime', 'unsupported crun arm')
     return {'prefix': WASMTIME_PREFIX, 'wrapper': WASMTIME_PREFIX+'/bin/crun-wasmtime',
             'sha256': WASMTIME_CRUN_SHA256, 'bytes': WASMTIME_CRUN_BYTES,
@@ -228,7 +251,8 @@ def render(raw, *, arm='crun-wamr'):
                    'options': {'BinaryName': selected['wrapper'], 'SystemdCgroup': True}}
         block = BLOCK if arm == 'crun-wamr' else BLOCK.replace('crun-wamr', arm).replace(
             PREFIX, selected['prefix']).replace('0375d5e169e7', selected['patch']).replace(
-                'WAMR', 'Wasmer 4.3.5' if arm == 'crun-wasmer' else 'Wasmtime v23')
+                'WAMR', {'crun-wasmer': 'Wasmer 4.3.5', 'crun-wasmedge': 'WasmEdge 0.14.0'}
+                .get(arm, 'Wasmtime v23'))
     cri = before['plugins']['io.containerd.grpc.v1.cri']['containerd']
     require(before.get('version') == 2 and cri['default_runtime_name'] == 'runc'
             and cri['snapshotter'] == 'overlayfs'
@@ -258,6 +282,8 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
             return binary(path, digest, exact_size=WASMTIME_LIBRARY_BYTES)
         if arm == 'crun-wasmer' and path.name == 'libwasmer.so':
             return binary(path, digest, exact_size=WASMER_LIBRARY_BYTES)
+        if arm == 'crun-wasmedge' and path.name == 'libwasmedge.so.0':
+            return binary(path, digest, exact_size=WASMEDGE_LIBRARY_BYTES)
         return binary(path, digest)
     artifacts = {name: admitted(stage/name, digest) for name, digest in (
         ('crun', selected['sha256']), (selected['library'], selected['library_sha256']),
@@ -274,6 +300,10 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
         require((stage/'wasmer.LICENSE').lstat().st_size == 1097
                 and hashlib.sha256((stage/'wasmer.LICENSE').read_bytes()).hexdigest()
                 == WASMER_NOTICE_SHA256, 'Wasmer attribution differs')
+    if arm == 'crun-wasmedge':
+        require((stage/'wasmedge.LICENSE').lstat().st_size == 11357
+                and hashlib.sha256((stage/'wasmedge.LICENSE').read_bytes()).hexdigest()
+                == WASMEDGE_NOTICE_SHA256, 'WasmEdge source attribution differs')
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'LD_BIND_NOW': '1',
                    'LD_LIBRARY_PATH': str(stage)}
     probes = [checked(['/usr/bin/ldd', '-r', str(stage/name)], environment)
@@ -286,14 +316,15 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
         ('+env.'+selected['env_patch'] if arm == 'crun-wasmer' else '')+'\n')
         and '+WASM:'+selected['feature'] in version['stdout'], 'WAMR version/features differ')
     library = ctypes.CDLL(str(stage/selected['library']), mode=os.RTLD_NOW)
-    symbols = WASMER_SYMBOLS if arm == 'crun-wasmer' else (
+    symbols = WASMEDGE_SYMBOLS if arm == 'crun-wasmedge' else (
+        WASMER_SYMBOLS if arm == 'crun-wasmer' else (
         WASMTIME_SYMBOLS if arm == 'crun-wasmtime' else (
                    'wasm_runtime_init', 'wasm_runtime_destroy', 'wasm_runtime_load',
                    'wasm_runtime_unload', 'wasm_runtime_instantiate',
                    'wasm_runtime_set_wasi_args', 'wasm_runtime_lookup_function',
                    'wasm_runtime_create_exec_env', 'wasm_runtime_call_wasm',
                    'wasm_runtime_get_exception', 'wasm_runtime_get_wasi_exit_code',
-                   'wasm_runtime_destroy_exec_env', 'wasm_runtime_deinstantiate'))
+                   'wasm_runtime_destroy_exec_env', 'wasm_runtime_deinstantiate')))
     for symbol in symbols:
         getattr(library, symbol)
     require(config.read_bytes() == raw, 'containerd config changed during WAMR admission')
@@ -326,6 +357,11 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
         (prefix/'lib/wasmer.LICENSE').chmod(0o644)
         require(hashlib.sha256((prefix/'lib/wasmer.LICENSE').read_bytes()).hexdigest()
                 == WASMER_NOTICE_SHA256, 'Installed Wasmer attribution differs')
+    if arm == 'crun-wasmedge':
+        shutil.copyfile(stage/'wasmedge.LICENSE', prefix/'lib/wasmedge.LICENSE')
+        (prefix/'lib/wasmedge.LICENSE').chmod(0o644)
+        require(hashlib.sha256((prefix/'lib/wasmedge.LICENSE').read_bytes()).hexdigest()
+                == WASMEDGE_NOTICE_SHA256, 'Installed WasmEdge source attribution differs')
     wrapper = prefix/'bin'/arm
     wrapper.write_bytes(WRAPPER_BYTES if arm == 'crun-wamr' else
                         WRAPPER_BYTES.replace(PREFIX.encode(), str(prefix).encode()))
@@ -360,6 +396,15 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
             'crun_sha256': WASMER_CRUN_SHA256, 'source_commit':
             'bd480d8e2415102292a6484f76b6ed17e744d683', 'patch_sha256': WASMER_PATCH,
             'environment_patch_sha256': WASMER_ENV_PATCH,
+            'resolved_symbols': list(symbols), 'guest_runtime_qualified': False}
+    if arm == 'crun-wasmedge':
+        receipt['wasmedge_provenance'] = {'version': '0.14.0', 'input_archive_sha256':
+            WASMEDGE_ARCHIVE_SHA256, 'library_member': 'lib/libwasmedge.so.0.1.0',
+            'installed_library': 'libwasmedge.so.0', 'library_sha256': WASMEDGE_LIBRARY_SHA256,
+            'notice_sha256': WASMEDGE_NOTICE_SHA256, 'notice_source_commit': WASMEDGE_NOTICE_SOURCE,
+            'archive_bundled_notice': False, 'redistribution_qualified': False,
+            'crun_sha256': WASMEDGE_CRUN_SHA256, 'source_commit':
+            'bd480d8e2415102292a6484f76b6ed17e744d683', 'patch_sha256': WASMEDGE_PATCH,
             'resolved_symbols': list(symbols), 'guest_runtime_qualified': False}
     (prefix/'receipt.json').write_text(json.dumps(receipt, sort_keys=True), encoding='utf-8')
     (prefix/'receipt.json').chmod(0o600)
@@ -426,10 +471,10 @@ def install_shim(stage, config=Path('/etc/containerd/config.toml'), *, arm='shim
 if __name__ == '__main__':
     require(len(sys.argv) in (2, 3), 'expected the owned staging directory and optional arm')
     cli_arm = sys.argv[2] if len(sys.argv) == 3 else 'crun-wamr'
-    require(cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer',
+    require(cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge',
                        'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
             'unsupported runtime arm')
-    if cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer'):
+    if cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
         install(Path(sys.argv[1]), arm=cli_arm)
     else:
         install_shim(Path(sys.argv[1]), arm=cli_arm)

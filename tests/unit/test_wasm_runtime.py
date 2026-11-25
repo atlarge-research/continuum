@@ -26,6 +26,94 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_crun_wasmedge014_exact_soname_member_source_license_and_closure(self):
+        # pylint: disable=too-many-locals
+        from modules.software.wasm_runtime import descriptor, check_runtime as checker
+        pins = {'crun_wasmedge': {'path': '/private/crun',
+                                 'sha256': descriptor.WASMEDGE_CRUN_SHA256},
+                'libwasmedge': {'path': '/private/libwasmedge.so.0.1.0',
+                               'sha256': descriptor.WASMEDGE_LIBRARY_SHA256},
+                'libyajl': {'path': '/private/libyajl.so.2', 'sha256': descriptor.YAJL_SHA256}}
+        self.assertEqual(descriptor.resolve_options(pins, 'fixture', 'config'), pins)
+        changed = deepcopy(pins)
+        changed['libwasmedge']['sha256'] = 'a'*64
+        with self.assertRaises(ValueError):
+            descriptor.resolve_options(changed, 'fixture', 'config')
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-crun-wasmedge-pods010.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            software = yaml.safe_load((root/'software.yaml').read_bytes())
+            software['software']['modules'].append({'id': 'wasmedge', 'type': 'wasm_runtime',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
+            (root/'software.yaml').write_text(yaml.safe_dump(software))
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            stage, prefix = root/'stage', root/'private-wasmedge'
+            stage.mkdir()
+            for name in ('crun', 'libwasmedge.so.0', 'libyajl.so.2'):
+                (stage/name).write_bytes(b'checked synthetic regular member')
+            for name in ('yajl.LICENSE', 'wasmedge.LICENSE'):
+                (stage/name).write_bytes((ROOT/'modules/software/wasm_runtime'/name).read_bytes())
+            config = root/'config.toml'
+            before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+            config.write_bytes(before)
+            original_stat = Path.lstat
+            def metadata(path):
+                info = original_stat(path)
+                if path == config or path in prefix.parents:
+                    return SimpleNamespace(st_mode=info.st_mode & ~0o022,
+                                           st_nlink=info.st_nlink, st_uid=0)
+                return info
+            selected_symbols, missing, calls = [], [True], []
+            class Library:  # pylint: disable=too-few-public-methods
+                def __getattr__(self, symbol):
+                    selected_symbols.append(symbol)
+                    if missing[0] and symbol == 'WasmEdge_PluginLoadFromPath':
+                        raise AttributeError(symbol)
+                    return object()
+            def binary(path, digest, **kwargs):
+                calls.append((path.name, kwargs))
+                return {'sha256': digest, 'bytes': 85256016
+                        if path.name == 'libwasmedge.so.0' else 1}
+            def probe(argv, _environment):
+                if argv[0] == '/usr/bin/ldd':
+                    library = prefix/'lib' if Path(argv[-1]).parent.name == 'bin' else stage
+                    return {'stdout': 'libyajl.so.2 => '+str(library/'libyajl.so.2')+' (0x123)\n'}
+                return {'stdout': 'crun version '
+                    '0+candidate.wasmedge0.14.0.bd480d8e2415.p0c3665aadcc7\n'
+                    'commit: bd480d8e2415102292a6484f76b6ed17e744d683'
+                    '+patch.0c3665aadcc7\n+WASM:wasmedge\n'}
+            with patch.object(checker, 'WASMEDGE_PREFIX', str(prefix)), \
+                    patch.object(Path, 'lstat', metadata), \
+                    patch.object(checker, 'binary', side_effect=binary), \
+                    patch.object(checker, 'checked', side_effect=probe), \
+                    patch.object(checker.ctypes, 'CDLL', return_value=Library()):
+                with self.assertRaises(AttributeError):
+                    checker.install(stage, config, arm='crun-wasmedge')
+                self.assertFalse(prefix.exists())
+                self.assertEqual(config.read_bytes(), before)
+                missing[0] = False
+                selected_symbols.clear()
+                checker.install(stage, config, arm='crun-wasmedge')
+            self.assertEqual(len(selected_symbols), 14)
+            self.assertIn('WasmEdge_ModuleInstanceInitWASI', selected_symbols)
+            self.assertTrue(all(kwargs == {'exact_size': 85256016} for name, kwargs in calls
+                                if name == 'libwasmedge.so.0'))
+            self.assertTrue(all(not kwargs for name, kwargs in calls
+                                if name != 'libwasmedge.so.0'))
+            self.assertFalse((prefix/'lib/libwasmedge.so.0').is_symlink())
+            provenance = json.loads((prefix/'receipt.json').read_bytes())['wasmedge_provenance']
+            self.assertEqual(provenance['library_member'], 'lib/libwasmedge.so.0.1.0')
+            self.assertEqual(provenance['installed_library'], 'libwasmedge.so.0')
+            self.assertFalse(provenance['archive_bundled_notice'])
+            self.assertFalse(provenance['redistribution_qualified'])
+            self.assertFalse(provenance['guest_runtime_qualified'])
+
     def test_crun_wasmer435_corrected_source_pins_and_private_closure(self):
         # pylint: disable=too-many-locals
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
