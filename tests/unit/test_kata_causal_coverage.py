@@ -1,0 +1,200 @@
+"""Optional offline causal integrity keeps all scientific qualification held."""
+
+# pylint: disable=protected-access,missing-function-docstring,too-many-locals
+import base64
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from modules.benchmarks import result_bundle
+from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH
+from projects.columbo import analysis
+from tests.unit import test_empty_clock as clocks
+from tests.unit import test_kata_timing_inputs as fixtures
+
+
+class KataCausalCoverageTests(unittest.TestCase):
+    """Authenticate native frame pins and both finite node observers after relocation."""
+
+    def fixture(self, root, fault=None):
+        result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
+        documents = {}
+        def add(role, value):
+            paths[role] = 'benchmark/timing-inputs/'+role
+            documents[role] = value
+            return paths[role]
+        origin = analysis.timestamp('2026-11-24T00:00:00Z')
+        pins = {}
+        for vm_id, node, boot in ((1, 'controller-node', 'controller-boot'),
+                                  (2, 'worker-node', 'worker-boot')):
+            clock = clocks.observation('node-'+str(vm_id), node, boot)
+            clock['run_id'] = 'fixture'
+            for row in clock['samples']:
+                reply = json.loads(row['response'])
+                reply['wall_ns'] += origin
+                row['response'] = json.dumps(reply)+'\n'
+            for key in ('ready', 'final'):
+                clock[key]['wall_ns'] += origin
+                clock[key+'_raw'] = json.dumps(clock[key])+'\n'
+            role = 'clock-node-'+str(vm_id)+'.json'
+            path = add(role, clock)
+            raw = analysis.encode(clock)
+            pins['node-'+str(vm_id)] = {'path': path, 'bytes': len(raw),
+                                        'sha256': analysis.sha(raw)}
+        completed = json.loads((root/paths['measured.completed.json']).read_bytes())
+        starts = {}
+        for offset in range(0, 100, 16):
+            batch = []
+            role = 'start-batch-'+str(offset)+'.json'
+            batch_path = add(role, {'boot_id': 'worker-boot', 'logs': batch})
+            for row in completed['pods'][offset:offset+16]:
+                metadata, current = row['pod']['metadata'], row['cri']
+                uid = metadata['uid']
+                raw = (root/paths['measured-'+uid+'.application.cri']).read_bytes()
+                path = '/var/log/pods/default_'+metadata['name']+'_'+uid+'/empty/0.log'
+                batch.append({'path': path, 'device': 1, 'inode': 2, 'bytes': len(raw),
+                              'sha256': analysis.sha(raw),
+                              'data': base64.b64encode(raw).decode()})
+                file = add('start-'+uid+'.cri', raw)
+                starts[uid] = {**current, 'path': path, 'line': 1, 'raw_sha256': analysis.sha(
+                    raw.splitlines()[0]), 'file': file, 'file_sha256': analysis.sha(raw),
+                    'native_read': {'file': batch_path},
+                    'owner_before_ns': 7300000000, 'owner_after_ns': 7400000000}
+            for row in starts.values():
+                if row['native_read']['file'] == batch_path:
+                    row['native_read']['file_sha256'] = analysis.sha(
+                        analysis.encode(documents[role]))
+        causal = {'kind': 'KataR04RawCausalInputs', 'complete': True, 'errors': [],
+                  'starts': starts, 'clock_files': pins, 'read_bytes': 100*len(raw),
+                  'attempts': dict.fromkeys(starts, 1), 'batch_commands': 7,
+                  'clock_qualified': False, 'timing_qualified': False,
+                  'fourteen_stages_qualified': False, 'csv_families_qualified': False}
+        commands = [json.loads(line) for line in (root/paths['commands.jsonl']).read_bytes()
+                    .splitlines()]
+        for index, offset in enumerate(range(0, 100, 16), 2001):
+            prefix = 'command-'+str(index)
+            document = documents['start-batch-'+str(offset)+'.json']
+            commands.append({'receipt': prefix, 'vm_id': 2, 'returncode': 0,
+                'argv': ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', START_LOG_BATCH]})
+            add(prefix+'.stdin', {'paths': [row['path'] for row in document['logs']]})
+            add(prefix+'.stdout', analysis.encode(document))
+            add(prefix+'.stderr', b'')
+        documents['commands.jsonl'] = b''.join(analysis.encode(command) for command in commands)
+        add('causal-inputs.json', causal)
+        # The public role is independent of the portable path selected by the driver.
+        paths['causal-inputs.json'] = 'benchmark/timing-inputs/causal-inputs.json'
+        if fault:
+            fault(causal, documents)
+        for role, value in documents.items():
+            raw = value if isinstance(value, bytes) else analysis.encode(value)
+            (root/paths[role]).write_bytes(raw)
+        (root/'result.json').unlink()
+        result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
+                                         artifact_paths=paths)
+
+    def test_native_causal_integrity_replays_after_move_without_scientific_claims(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/'original'
+            root.mkdir(mode=0o700)
+            self.fixture(root)
+            coverage = trace.r04_coverage(root)
+            self.assertEqual(coverage['causal']['status'], 'verified')
+            self.assertEqual(len(coverage['causal']['starts']), 100)
+            self.assertEqual(coverage['causal']['starts'][0]['interval']['raw_ns'],
+                             analysis.timestamp('2026-11-24T00:00:01Z'))
+            for key in ('clock_qualified', 'timing_qualified', 'fourteen_stages_qualified',
+                        'csv_families_qualified'):
+                self.assertFalse(coverage[key])
+            moved = root.with_name('moved')
+            root.rename(moved)
+            self.assertEqual(trace.r04_coverage(moved), coverage)
+
+    def test_optional_causal_budget_holds_after_identity_coverage_is_authenticated(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.fixture(root)
+            complete = trace.r04_coverage(root)
+            with patch.object(trace, 'R04_READ_CAP', complete['selected_read_bytes']-100):
+                held = trace.r04_coverage(root)
+            self.assertEqual(held['applications'], 100)
+            self.assertEqual(held['causal']['status'], 'held')
+            self.assertIn('bound', held['causal']['errors'][0]['detail'])
+
+    def test_rehashed_clock_native_batch_and_shared_reference_identity_are_verified(self):
+        def clock_fault(field, value):
+            def fault(causal, documents):
+                document = documents['clock-node-1.json']
+                document[field] = value
+                if field == 'reference':
+                    document['owner_boot_id_after'] = value['boot_id']
+                raw = analysis.encode(document)
+                causal['clock_files']['node-1'].update(bytes=len(raw), sha256=analysis.sha(raw))
+            return fault
+        def native_boot(causal, documents):
+            document = documents['start-batch-0.json']
+            document['boot_id'] = 'other'
+            for start in causal['starts'].values():
+                if start['native_read']['file'].endswith('/start-batch-0.json'):
+                    start['native_read']['file_sha256'] = analysis.sha(analysis.encode(document))
+        faults = [clock_fault('run_id', 'other'), clock_fault('node_uid', 'other'),
+                  clock_fault('observer_source_sha256', 'f'*64),
+                  clock_fault('reference', {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'other'}),
+                  native_boot]
+        for index, fault in enumerate(faults):
+            with self.subTest(fault=index), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root, fault)
+                coverage = trace.r04_coverage(root)
+                self.assertEqual(coverage['applications'], 100)
+                self.assertEqual(coverage['causal']['status'], 'held')
+
+    def test_authenticated_alias_substitution_and_changed_final_start_hash_are_held(self):
+        def alias_fault(causal, documents):
+            document = documents['start-batch-0.json']
+            document['substituted'] = True
+            for start in causal['starts'].values():
+                if start['native_read']['file'].endswith('/start-batch-0.json'):
+                    start['native_read']['file_sha256'] = analysis.sha(analysis.encode(document))
+        def marker_fault(causal, documents):
+            raw = b'2026-11-24T00:00:02Z stdout F Start the application\n'
+            start = causal['starts']['pod-1']
+            start.update(file_sha256=analysis.sha(raw), raw_sha256=analysis.sha(raw.rstrip(b'\n')))
+            documents['start-pod-1.cri'] = raw
+            document = documents['start-batch-0.json']
+            document['logs'][0].update(bytes=len(raw), sha256=analysis.sha(raw),
+                                        data=base64.b64encode(raw).decode())
+            updated = analysis.encode(document)
+            documents['command-2001.stdout'] = updated
+            for row in causal['starts'].values():
+                if row['native_read']['file'].endswith('/start-batch-0.json'):
+                    row['native_read']['file_sha256'] = analysis.sha(updated)
+        for fault in (alias_fault, marker_fault):
+            with self.subTest(fault=fault.__name__), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root, fault)
+                coverage = trace.r04_coverage(root)
+                self.assertEqual(coverage['applications'], 100)
+                self.assertEqual(coverage['causal']['status'], 'held')
+
+    def test_partial_and_rehashed_causal_faults_hold_without_losing_identity_coverage(self):
+        faults = [lambda c, d: c.update(complete=False),
+                  lambda c, d: c['errors'].append({'type': 'TimeoutError'}),
+                  lambda c, d: c['starts'].pop('pod-1'),
+                  lambda c, d: c['clock_files']['node-1'].update(sha256='f'*64),
+                  lambda c, d: c['starts']['pod-1'].update(container_attempt=1),
+                  lambda c, d: c['starts']['pod-1'].update(owner_after_ns=10000000000),
+                  lambda c, d: c['starts']['pod-1'].update(owner_before_ns=True),
+                  lambda c, d: c['starts']['pod-1']['native_read'].update(file_sha256='f'*64),
+                  lambda c, d: c['starts']['pod-1'].update(raw_sha256='f'*64),
+                  lambda c, d: c['starts']['pod-1'].update(line=2)]
+        for index, fault in enumerate(faults):
+            with self.subTest(fault=index), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root, fault)
+                coverage = trace.r04_coverage(root)
+                self.assertEqual(coverage['applications'], 100)
+                self.assertEqual(coverage['causal']['status'], 'held')
+                self.assertTrue(coverage['causal']['errors'])

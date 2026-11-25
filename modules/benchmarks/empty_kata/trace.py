@@ -420,6 +420,141 @@ def _r04_native(inputs, worker, expected_paths):
     return bindings, logs
 
 
+def _r04_causal_report(inputs, pods, nodes, worker):
+    """Replay optional raw causal operands; failure holds only this additional report."""
+    # Exact JSON types and finite native operands are part of the evidence contract.
+    # pylint: disable=too-many-locals,unidiomatic-typecheck
+    report = {'kind': 'KataR04OfflineCausalIntegrity', 'status': 'held', 'starts': [],
+              'errors': [], 'clock_qualified': False, 'timing_qualified': False,
+              'fourteen_stages_qualified': False, 'csv_families_qualified': False,
+              'source': {'file': inputs.artifacts['causal-inputs.json']['path'],
+                         'file_sha256': inputs.artifacts['causal-inputs.json']['sha256'][7:]}}
+    try:
+        # pylint: disable-next=import-outside-toplevel
+        from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH
+        def pinned(path, digest, cap, size=None):
+            analysis.digest(digest)
+            roles = [role for role, row in inputs.artifacts.items() if row['path'] == path]
+            require(len(roles) == 1, 'Missing/ambiguous causal artifact path')
+            row = inputs.artifacts[roles[0]]
+            require(row['sha256'] == 'sha256:'+digest
+                    and (size is None or analysis.integer(size) == row['size']),
+                    'Causal artifact pin differs')
+            return inputs.read(roles[0], cap)
+        causal = inputs.document('causal-inputs.json')
+        require(causal['kind'] == 'KataR04RawCausalInputs' and causal['complete'] is True
+                and causal['errors'] == [], 'Raw R04 causal inputs incomplete')
+        starts = causal['starts']
+        require(type(starts) is dict and len(starts) == 100
+                and set(starts) == {pod['pod_uid'] for pod in pods},
+                'R04 causal initial Pod coverage differs')
+        require(0 < analysis.integer(causal['batch_commands']) <= 64
+                and analysis.integer(causal['read_bytes']) <= 16*1024*1024
+                and set(causal['attempts']) == set(starts)
+                and all(0 < analysis.integer(count) <= 8
+                        for count in causal['attempts'].values()),
+                'R04 causal capture budget differs')
+        commands = [analysis.decode(line) for line in inputs.read('commands.jsonl').splitlines()]
+        require(len(commands) <= 2048, 'R04 causal command count bound')
+        pins, clocks, reference, names = causal['clock_files'], {}, None, set()
+        require(type(pins) is dict and set(pins) == {'node-'+key for key in nodes},
+                'R04 causal clock allocation differs')
+        for clock_id, pin in pins.items():
+            require(pin['path'] not in names, 'Duplicate R04 causal clock path')
+            names.add(pin['path'])
+            raw = pinned(pin['path'], pin['sha256'], 4*1024*1024, pin['bytes'])
+            clock = analysis.validate_causal_clock(analysis.decode(raw),
+                inputs.receipt['run_id'].replace('-', ''), clock_id)
+            node = nodes[clock_id.removeprefix('node-')]
+            require({'node_uid': clock['node_uid'], 'boot_id': clock['boot_id']} == node
+                    and reference in (None, clock['reference']),
+                    'R04 causal Node/reference differs')
+            clocks[clock_id], reference = clock, clock['reference']
+        selected, native_names, selected_bytes = [], set(), 0
+        for pod in pods:
+            uid = pod['pod_uid']
+            start = starts[uid]
+            for key, value in {'pod_uid': uid, 'container_id': pod['container_id'],
+                               'sandbox_id': pod['sandbox_id'], 'container_attempt': 0,
+                               'sandbox_attempt': 0}.items():
+                require(type(start[key]) is type(value) and start[key] == value,
+                        'R04 causal current CRI '+key+' differs')
+            path = '/var/log/pods/default_'+pod['pod_name']+'_'+uid+'/empty/0.log'
+            require(start['path'] == path and start['file'] not in names | native_names,
+                    'R04 causal Start path differs/reused')
+            names.add(start['file'])
+            raw = pinned(start['file'], start['file_sha256'], 65536)
+            selected_bytes += len(raw)
+            require(selected_bytes <= causal['read_bytes'],
+                    'R04 causal selected byte budget differs')
+            native = start['native_read']
+            require(native['file'] not in names, 'R04 causal native/Start path reused')
+            native_raw = pinned(native['file'], native['file_sha256'], 2*1024*1024)
+            document = analysis.decode(native_raw)
+            logs = document['logs']
+            require(document['boot_id'] == nodes[str(worker)]['boot_id']
+                    and type(logs) is list and 1 <= len(logs) <= 16
+                    and len({row['path'] for row in logs}) == len(logs)
+                    and all(analysis.integer(row.get('bytes', 0)) <= 65536 for row in logs)
+                    and sum(analysis.integer(row.get('bytes', 0)) for row in logs) <= 1024*1024,
+                    'R04 causal native batch identity/bound differs')
+            if native['file'] not in native_names:
+                native_names.add(native['file'])
+                require(len(native_names) <= causal['batch_commands'],
+                        'R04 causal selected batch budget differs')
+                candidates = [command for command in commands
+                    if command['receipt']+'.stdout' in inputs.artifacts
+                    and inputs.artifacts[command['receipt']+'.stdout']['sha256'] ==
+                    'sha256:'+native['file_sha256']]
+                require(len(candidates) == 1, 'R04 causal native command missing/ambiguous')
+                command = candidates[0]
+                prefix = command['receipt']
+                require(type(command['vm_id']) is int and command['vm_id'] == worker
+                        and type(command['returncode']) is int and command['returncode'] == 0
+                        and command['argv'] == ['sudo', '-n', '/usr/bin/python3', '-I', '-B',
+                                                 '-c', START_LOG_BATCH]
+                        and not inputs.read(prefix+'.stderr')
+                        and inputs.read(prefix+'.stdout', 2*1024*1024) == native_raw
+                        and inputs.document(prefix+'.stdin') == {'paths': [row['path']
+                                                                          for row in logs]},
+                        'R04 causal native command custody differs')
+            observations = [row for row in logs if row['path'] == path]
+            require(len(observations) == 1, 'R04 causal native path missing/ambiguous')
+            observation = observations[0]
+            require('error_type' not in observation and 'missing' not in observation
+                    and analysis.integer(observation['device']) > 0
+                    and analysis.integer(observation['inode']) > 0
+                    and analysis.integer(observation['bytes']) == len(raw)
+                    and observation['sha256'] == analysis.sha(raw)
+                    and base64.b64decode(observation['data'], validate=True) == raw,
+                    'R04 causal Start is not exact native bytes')
+            raw_trace.cri_messages(raw)
+            markers = [(number, line) for number, line in enumerate(raw.splitlines(), 1)
+                       if b'Start the application' in line]
+            require(len(markers) == 1 and analysis.integer(start['line']) == markers[0][0]
+                    and analysis.digest(start['raw_sha256']) == analysis.sha(markers[0][1])
+                    == pod['application']['raw_sha256'],
+                    'R04 causal Start marker differs/ambiguous')
+            event = analysis.parse_event(markers[0][1].decode())
+            require(event['event'] == 'application', 'R04 causal marker is not application Start')
+            before, after = (analysis.integer(start['owner_before_ns']),
+                             analysis.integer(start['owner_after_ns']))
+            require(before <= after and all(clock['samples'][0]['after_ns'] <= before
+                    and clock['samples'][-1]['before_ns'] >= after for clock in clocks.values()),
+                    'R04 causal observers do not enclose native read')
+            selected.append({'pod_uid': uid,
+                'clock_id': 'node-'+str(worker), **nodes[str(worker)],
+                'interval': analysis.causal_event(event['timestamp_ns'],
+                                                  clocks['node-'+str(worker)]),
+                'file': start['file'], 'file_sha256': start['file_sha256'],
+                'line': start['line'], 'raw_sha256': start['raw_sha256'],
+                'native_read': native, 'owner_before_ns': before, 'owner_after_ns': after})
+        report.update(status='verified', starts=selected, clock_files=pins, reference=reference)
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
+        report['errors'].append({'type': type(error).__name__, 'detail': str(error)[:512]})
+    return report
+
+
 def r04_coverage(directory):
     """Read a moved hundred-Pod bundle: identity joins, no timing/CSV qualification."""
     # The explicit source/identity operands remain local to this single offline replay.
@@ -552,7 +687,9 @@ def r04_coverage(directory):
     proven = (['0400'] if submission is not None else [])+['0028', '0277', '0124', '0500', '0514']
     if successor:
         proven += ['0401', '0200', '0202', '0204', '0504', '0505', '0517']
-    return {**({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
+    causal = ({'causal': _r04_causal_report(inputs, output, runtime['nodes'], worker)}
+              if 'causal-inputs.json' in inputs.artifacts else {})
+    return {**causal, **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',
         'run_id': receipt['run_id'],
         'lock_sha256': receipt['lock_sha256'],
