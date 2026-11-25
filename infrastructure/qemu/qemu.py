@@ -480,7 +480,7 @@ def _validate_base_role_sources(path):
 # external source tree. Admit its exact implementation rather than broadening the
 # generic recipe language to arbitrary delegation, lookups and dynamic copy paths.
 _CANONICAL_MAHIMAHI_FILES = {
-    'tasks/main.yml': 'f7f54dcaf0bc038606019653045a7cdfff13fc5fc100ed9f039c211802962d88',
+    'tasks/main.yml': '2e9aff5e5477bf112cdf1bb6ecd2ac2e3975913dd3b945506e048b26770b8bc1',
     'tasks/source.yml': '9a1227256cdbcb9d35b96a27d55a9d9f29ed69ad5da009c93c02c9d7c2cb936c',
     'defaults/main.yml': 'f9371e409ce241e3f4461e8454257ff1d1efc12f03858ad491761f2622387798',
     'files/packet-match-stack.patch':

@@ -131,7 +131,7 @@ class MahimahiSourceCacheTests(unittest.TestCase):
                                .read_bytes())[0]['tasks']
         return self.run_tasks(tasks, defaults)
 
-    def run_tasks(self, tasks, variables):
+    def run_tasks(self, tasks, variables, *, umask=-1):
         """Run actual maintained tasks with temporary files and local module transports."""
         playbook = self.root/'playbook.json'
         playbook.write_text(json.dumps([{
@@ -145,7 +145,7 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         return subprocess.run([
             str(Path(sys.executable).with_name('ansible-playbook')), '-i', 'localhost,',
             '-c', 'local', str(playbook),
-        ], capture_output=True, text=True, env=environment, timeout=60, check=False)
+        ], capture_output=True, text=True, env=environment, timeout=60, check=False, umask=umask)
 
     def test_existing_cache_exports_the_requested_new_commit(self):
         """Disabling updates must not silently export an earlier requested revision."""
@@ -207,23 +207,36 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         return selected
 
     def test_source_archive_preserves_tree_and_cleans_transient_files(self):
-        """Actual staging preserves source bytes, executable modes and relative symlinks."""
-        source, build, cache = (self.root/name for name in ('export', 'build', 'cache'))
-        for directory in (source, build, cache):
-            directory.mkdir()
-        source.chmod(0o775)  # The real controller checkout/export uses a collaborative umask.
-        (source/'sub').mkdir()
-        (source/'sub/trace').write_bytes(b'0\n1\n')
-        (source/'sub/trace').chmod(0o640)
+        """Restrictive staging still publishes readable public traces without widening siblings."""
+        for mask in (0o002, 0o077):
+            with self.subTest(umask=oct(mask)):
+                self.check_source_archive(mask)
+
+    def check_source_archive(self, mask):
+        """Keep collaborative and private native staging semantics under their actual umask."""
+        source, build, cache = (self.root/(name+'-'+str(mask))
+                                for name in ('export', 'build', 'cache'))
+        original_umask = os.umask(mask)
+        try:
+            for directory in (source, build, cache):
+                directory.mkdir()
+            (source/'traces').mkdir()
+            (source/'traces/selected.up').write_bytes(b'0\n1\n')
+            (source/'traces/selected.down').write_bytes(b'0\n2\n')
+            (source/'sub').mkdir()
+            (source/'sub/trace').write_bytes(b'unrelated private data\n')
+        finally:
+            os.umask(original_umask)
+        (source/'sub/trace').chmod(0o640 if mask == 0o002 else 0o600)
         (source/'configure').write_text('#!/bin/sh\nexit 0\n')
-        (source/'configure').chmod(0o750)
+        (source/'configure').chmod(0o750 if mask == 0o002 else 0o700)
         (source/'relative-link').symlink_to('sub/trace')
-        tasks = self.selected_tasks({'Stage Mahimahi source through one archive'})
-        self.assertEqual(len(tasks), 1)
+        (source/'traces/relative-link').symlink_to('../sub/trace')
+        tasks = self.staging_tasks()
         result = self.run_tasks(tasks, {
             'mahimahi_build_ready': False, 'mahimahi_source_dir': str(source),
             'mahimahi_build_dir': str(build), 'mahimahi_cache_dir': str(cache),
-        })
+        }, umask=mask)
         self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
         self.assertEqual(build.stat().st_mode & 0o777, 0o755)
         self.assertEqual(build.stat().st_uid, os.geteuid())
@@ -233,12 +246,69 @@ class MahimahiSourceCacheTests(unittest.TestCase):
             target = build/path.relative_to(source)
             if path.is_symlink():
                 self.assertEqual(os.readlink(target), os.readlink(path))
+                self.assertEqual(target.lstat().st_mode, path.lstat().st_mode)
             else:
-                self.assertEqual(target.stat().st_mode & 0o777, path.stat().st_mode & 0o777)
+                expected_mode = (0o755 if path.is_dir() else 0o644) \
+                    if path.relative_to(source).parts[0] == 'traces' \
+                    else path.stat().st_mode & 0o777
+                self.assertEqual(target.stat().st_mode & 0o777, expected_mode,
+                                 str(path.relative_to(source)))
+                self.assertEqual(target.stat().st_uid, os.geteuid())
                 if path.is_file():
                     self.assertEqual(target.read_bytes(), path.read_bytes())
         self.assertEqual(list(cache.iterdir()), [])
         self.assertFalse((build/'.git').exists())
+
+    def staging_tasks(self):
+        """Run the actual staging block, admitting its real fixture owner instead of guest root."""
+        tasks = self.selected_tasks({'Stage Mahimahi source through one archive'})
+        self.assertEqual(len(tasks), 1)
+        for task in tasks[0]['block']:
+            if task['name'] == 'Require extracted root-owned public trace directory':
+                checks = task['ansible.builtin.assert']['that']
+                self.assertIn('mahimahi_trace_directory.stat.uid == 0', checks)
+                task['ansible.builtin.assert']['that'] = [
+                    check.replace('mahimahi_trace_directory.stat.uid == 0',
+                                  'mahimahi_trace_directory.stat.uid == '+str(os.geteuid()))
+                    for check in checks]
+        return tasks
+
+    def test_source_archive_refuses_missing_or_linked_trace_root_and_cleans_transients(self):
+        """Neither a missing trace tree nor an archive symlink authorizes recursive chmod."""
+        for case in ('missing', 'linked'):
+            with self.subTest(case=case):
+                root = self.root/case
+                root.mkdir()
+                source, build, cache = (root/name for name in ('export', 'build', 'cache'))
+                for directory in (source, build, cache):
+                    directory.mkdir()
+                (source/'private').mkdir(mode=0o700)
+                (source/'private/data').write_bytes(b'untouched\n')
+                (source/'private/data').chmod(0o600)
+                if case == 'linked':
+                    (source/'traces').symlink_to('private')
+                result = self.run_tasks(self.staging_tasks(), {
+                    'mahimahi_build_ready': False, 'mahimahi_source_dir': str(source),
+                    'mahimahi_build_dir': str(build), 'mahimahi_cache_dir': str(cache),
+                }, umask=0o077)
+                self.assertNotEqual(result.returncode, 0, result.stdout+result.stderr)
+                self.assertIn('Require extracted root-owned public trace directory', result.stdout)
+                self.assertEqual((build/'private/data').stat().st_mode & 0o777, 0o600)
+                self.assertEqual(list(cache.iterdir()), [])
+                self.assertFalse((build/'.continuum-source.tar').exists())
+
+    def test_trace_permission_guard_requires_real_existing_root_owned_directory(self):
+        """Keep production's root check exact while staging local fixtures without privilege."""
+        tasks = self.selected_tasks({'Require extracted root-owned public trace directory'})
+        self.assertEqual(len(tasks), 1)
+        valid = {'exists': True, 'isdir': True, 'islnk': False, 'uid': 0}
+        for values in (valid, {'exists': False}, {**valid, 'isdir': False},
+                       {**valid, 'islnk': True}, {**valid, 'uid': os.geteuid()+1}):
+            with self.subTest(values=values):
+                result = self.run_tasks(tasks, {'mahimahi_build_ready': False,
+                    'mahimahi_trace_directory': {'stat': values}})
+                self.assertEqual(result.returncode == 0, values == valid,
+                                 result.stdout+result.stderr)
 
     def test_native_cache_identity_controls_real_scoped_build_and_install_commands(self):
         """Stale binaries/recipes must rebuild; an exact protected cache must skip installation."""

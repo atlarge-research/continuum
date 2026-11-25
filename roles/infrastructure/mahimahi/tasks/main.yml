@@ -124,6 +124,29 @@
             path: "{{ mahimahi_build_dir }}"
             state: directory
             mode: "0755"
+
+        - name: Read extracted public trace directory without following links
+          ansible.builtin.stat:
+            path: "{{ mahimahi_build_dir }}/traces"
+            follow: false
+          register: mahimahi_trace_directory
+
+        - name: Require extracted root-owned public trace directory
+          ansible.builtin.assert:
+            that:
+              - mahimahi_trace_directory.stat.exists
+              - mahimahi_trace_directory.stat.isdir
+              - not mahimahi_trace_directory.stat.islnk
+              - mahimahi_trace_directory.stat.uid == 0
+            fail_msg: Refusing to change a missing linked or foreign Mahimahi trace directory
+
+        - name: Allow replay users to read verified public trace inputs
+          ansible.builtin.file:
+            path: "{{ mahimahi_build_dir }}/traces"
+            state: directory
+            mode: "u=rwX,g=rX,o=rX"
+            recurse: true
+            follow: false
       always:
         - name: Remove exact transient guest source archive
           ansible.builtin.file:
