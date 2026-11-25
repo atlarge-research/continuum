@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from unittest import mock
 
 import yaml
 
@@ -220,12 +221,121 @@ class ModelInputTests(unittest.TestCase):
                     self.assertEqual(images['subscriber'].target_vm_ids, (2,))
                     self.assertEqual(images['publisher'].target_vm_ids, endpoints)
 
+                lock = root / 'experiment.lock'
+                lock.write_bytes(prepared.serialized)
+                declarations = images
+                native = [{'role': role, 'vm_id': vm_id,
+                           'source_ref': image.source_ref,
+                           'manifest_digest': image.source_digest,
+                           'config_digest': image.expected_config_digest}
+                          for role, image in declarations.items()
+                          for vm_id in image.target_vm_ids]
+                result = {'artifacts': {'experiment.lock': {'path': lock.name}},
+                          'lock_sha256': 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest(),
+                          'resolved_inputs': {key: value for key, value in config.items()
+                                              if key != 'image_pins'}, 'observed_images': native}
+                analysis = load_project('ccgrid-2023')
+                protocol = {'worker_processes': 1 if local or not normalize else 3}
+                policy = analysis._model_settings(root, result, case['case'], protocol)
+                self.assertEqual(policy['worker_processes'], protocol['worker_processes'])
+                self.assertEqual(policy['endpoint_quota'], 1 if normalize else 0.5)
+                if not local:
+                    with self.assertRaisesRegex(ValueError, 'interpreter count'):
+                        analysis._model_settings(root, result, case['case'],
+                                                 {'worker_processes': 2})
+                bad = copy.deepcopy(result)
+                bad['observed_images'][0]['manifest_digest'] = 'sha256:' + 'f' * 64
+                with self.assertRaisesRegex(ValueError, 'image declaration'):
+                    analysis._model_settings(root, bad, case['case'], protocol)
+                bad = copy.deepcopy(result)
+                bad['observed_images'].append(copy.deepcopy(native[0]))
+                with self.assertRaisesRegex(ValueError, 'roles/counts'):
+                    analysis._model_settings(root, bad, case['case'], protocol)
+                # A fresh valid lock with a changed quota is still a different study case.
+                changed = copy.deepcopy(experiment)
+                changed['infrastructure']['clusters'][-1]['resources']['vms']['spec'][
+                    'cpu_quota'] = 0.6
+                (root / 'experiment.yaml').write_text(yaml.safe_dump(changed))
+                altered = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                lock.write_bytes(altered.serialized)
+                result['lock_sha256'] = 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(ValueError, 'configured VM'):
+                    analysis._model_settings(root, result, case['case'], protocol)
+
 
 class CcgridAnalysisTests(unittest.TestCase):
     """Keep published repeat and model boundaries distinct from legacy extraction."""
 
     def setUp(self):
         self.analysis = load_project("ccgrid-2023")
+
+    def test_preparation_uses_normalization_only_and_keeps_observations_separate(self):
+        """Admitted record fixtures retain producer provenance across different programs."""
+        # pylint: disable=protected-access
+        report = {'cases': []}
+        selection = {'cases': {}}
+        policies = {}
+        for name, metrics in (
+                ('local', {'local_processing_ms': 900, 'local_latency_ms': 950}),
+                ('local-normalize', {'local_processing_ms': 100}),
+                ('offload', {'service_ms': 800, 'preparation_ms': 700, 'rtt_ms': 990}),
+                ('offload-normalize', {'service_ms': 50, 'preparation_ms': 20,
+                                        'payload_bytes': 100000})):
+            identity = 'r02-f08-' + name
+            data = {'src/images/photo.jpg': {'sha256': 'a' * 64, 'size': 100},
+                    'src/model.tflite': {'sha256': 'b' * 64, 'size': 20},
+                    'src/labels.txt': {'sha256': 'c' * 64, 'size': 10}}
+            producers = ({'combined': {'data': data, 'program': 'combined'}}
+                         if name.startswith('local') else
+                         {'publisher': {'data': {k: v for k, v in data.items()
+                                                if k.startswith('src/images/')},
+                                        'program': 'publisher'},
+                          'subscriber': {'data': {k: v for k, v in data.items()
+                                                 if not k.startswith('src/images/')},
+                                         'program': 'subscriber'}})
+            inputs = {'input_set': 'fixture', 'asset_manifest_sha256': 'd' * 64,
+                      'producers': producers}
+            report['cases'].append({'case': identity, 'figure': 8,
+                'observations_complete': True, 'metrics': {key: {'mean': value, 'runs': 1}
+                    for key, value in metrics.items()}, 'input_identity': inputs,
+                'input_identities': {name: inputs}, 'selected_runs': [{'run_id': name}],
+                'protocol_sha256': name, 'limitations': {name: ['fixture limits']}})
+            raw = json.dumps({'run_id': 'fixture'}).encode()
+            selection['cases'][identity] = {'protocol': {}, 'runs': [{'directory': name,
+                'run_id': 'fixture', 'result_sha256': hashlib.sha256(raw).hexdigest()}]}
+            policies[identity] = {'frequency_hz': 5, 'endpoint_cores': 1,
+                'endpoint_quota': 0.5, 'worker_cores': 2, 'worker_quota': 0.75,
+                'publishers': 2, 'bandwidth_mbps': 8}
+        with mock.patch.object(self.analysis._FAST, '_contained', return_value=Path('.')), \
+             mock.patch.object(Path, 'read_bytes', return_value=raw), \
+             mock.patch.object(self.analysis, '_model_settings',
+                               side_effect=lambda _directory, _result, identity, _protocol:
+                               policies[identity]):
+            prepared = self.analysis._prepare_figure8(report, selection, '.')
+            self.assertEqual(prepared['status'], 'prepared')
+            self.assertEqual(prepared['coefficients'], {
+                'local_processing_seconds': 0.1, 'offload_worker_service_seconds': 0.05,
+                'publisher_preparation_wall_seconds': 0.02, 'mean_payload_bytes': 100000})
+            self.assertEqual(prepared['observations']['A']['metrics']['local_latency_ms']['mean'],
+                             950)
+            self.assertEqual(prepared['model_coordinates']['B']['bandwidth']['demand'], 4)
+            self.assertEqual(prepared['model_coordinates']['B']['worker_processing']['demand'],
+                             0.5)
+            self.assertEqual(prepared['sources']['r02-f08-local']['limitations'],
+                             {'local': ['fixture limits']})
+            report['cases'][-1]['input_identity']['producers']['subscriber']['data'][
+                'src/model.tflite']['sha256'] = 'e' * 64
+            incompatible = self.analysis._prepare_figure8(report, selection, '.')
+            self.assertEqual(incompatible['status'], 'incomplete')
+            self.assertFalse(incompatible['model_coordinates'])
+            self.assertIn('fingerprints differ', incompatible['reasons'][0])
+            selection['cases']['r02-f08-local']['runs'][0]['result_sha256'] = '0' * 64
+            changed_result = self.analysis._prepare_figure8(report, selection, '.')
+            self.assertIn('Selected result SHA-256 differs', changed_result['reasons'][0])
+            report['cases'][0]['observations_complete'] = False
+            incomplete = self.analysis._prepare_figure8(report, selection, '.')
+            self.assertFalse(incomplete['coefficients'])
+            self.assertIn('Required native metrics incomplete', incomplete['reasons'][0])
 
     def test_exact_catalog_and_published_three_runs(self):
         """Only Figure 6 has an exact recovered published repeat count."""
@@ -361,3 +471,17 @@ class CcgridAnalysisTests(unittest.TestCase):
         report = self.analysis.analyze({"schema_version": 1, "cases": {}}, ".")
         self.assertEqual(len(report["cases"]), 17)
         self.assertTrue(all(c["status"] == "missing" for c in report["cases"]))
+
+    def test_cli_uses_preparation_and_keeps_exclusive_output(self):
+        """An empty CLI selection explicitly reports missing preparation and exits 2."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text('{"schema_version":1,"cases":{}}')
+            output = root / 'report.json'
+            self.assertEqual(self.analysis.main([str(selection), str(output)]), 2)
+            report = json.loads(output.read_bytes())
+            self.assertEqual(len(report['cases']), 17)
+            self.assertEqual(report['figure8_preparation']['status'], 'incomplete')
+            with self.assertRaises(FileExistsError):
+                self.analysis.main([str(selection), str(output)])
