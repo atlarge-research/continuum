@@ -2,9 +2,12 @@
 
 # Concrete benchmark siblings share their established identity/transport primitives.
 # pylint: disable=protected-access
+# Dense batching stays in the existing procedure and validator implementation.
+# pylint: disable=too-many-lines,unidiomatic-typecheck
 import base64
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -18,8 +21,10 @@ from input.configuration.runtime_receipt import canonical_json
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution
 from modules.benchmarks.empty import trace as raw_trace
+from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
+from modules.benchmarks.image_classification.resources import _quantity
 
 from modules.benchmarks.wasm_memory.descriptor import OPTIONS, resolve_options
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -29,10 +34,14 @@ from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
 from resource_manager.owned_plan import ModuleInvocation
+from projects.columbo import analysis
 
 CONTAINERD = '/run/containerd/containerd.sock'
 ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json', 'loaded.json',
          'running.json', 'runtime-proof.json', 'completed.json', 'cleanup.json')
+DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json',
+               'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
+               'submission.json', 'completed.json', 'cleanup.json')
 
 # Fixed, read-only guest observation. No package/configuration changes or persistent observer.
 NATIVE = r'''
@@ -260,6 +269,108 @@ WASMEDGE_PROCESS = WAMR_PROCESS.replace(wamr.PREFIX, wamr.check_runtime.WASMEDGE
     'assert 0<info.st_size<=8*1024*1024', 'assert info.st_size==85256016').replace(
     'stream.read(8*1024*1024+1)', 'stream.read(85256016+1)')
 
+# Only code-owned observer programs and verb vectors enter the foreground batch.
+# Retain their original response shapes; tighten only the dense application log bound.
+DENSE_READER = raw_trace.NATIVE.replace('0 <= s.st_size <= 4*1024*1024',
+                                       '0 <= s.st_size <= 65536')
+DENSE_NATIVE = ('READER='+repr(DENSE_READER)+'\nRUNTIME='+repr(NATIVE)+'\n'+r'''
+import base64,contextlib,io,json,os,pathlib,re,selectors,subprocess,sys,time
+q=json.load(sys.stdin)
+assert set(q)=={'action','pods'} and q['action'] in ('bind','logs')
+assert type(q['pods'])is list and 1<=len(q['pods'])<=8
+assert all(type(p)is dict and set(p)=={'pod_uid','pod_name','container_id'} for p in q['pods'])
+assert len({p['pod_uid'] for p in q['pods']})==len(q['pods'])
+assert len({p['container_id'] for p in q['pods']})==len(q['pods'])
+assert len({p['pod_name'] for p in q['pods']})==len(q['pods'])
+for p in q['pods']:
+ assert all(type(v)is str for v in p.values())
+ assert re.fullmatch('[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}',p['pod_uid'])
+ assert re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,251}[a-z0-9])?',p['pod_name'])
+ assert re.fullmatch('[0-9a-f]{64}',p['container_id'])
+out={'records':[]};deadline=time.monotonic()+15;remaining=1024*1024
+def retain(row,stdout,stderr):
+ global remaining
+ row.update(stdout=base64.b64encode(stdout).decode(),stderr=base64.b64encode(stderr).decode())
+ remaining-=len(stdout)+len(stderr);assert remaining>=0,'dense batch byte cap'
+def external(args):
+ row={'argv':['sudo','-n',*args],'input':None};out['records'].append(row)
+ buffers={'stdout':bytearray(),'stderr':bytearray()};child=None;selector=selectors.DefaultSelector()
+ primary=None
+ try:
+  assert deadline>time.monotonic() and remaining>0,'dense batch deadline/byte cap'
+  child=subprocess.Popen(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+   env={'PATH':'/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        'LANG':'C','LC_ALL':'C'})
+  for name in buffers:selector.register(getattr(child,name),selectors.EVENT_READ,name)
+  while selector.get_map():
+   budget=deadline-time.monotonic();assert budget>0,'dense batch deadline'
+   for key,_ in selector.select(min(budget,.1)):
+    raw=os.read(key.fileobj.fileno(),min(65536,remaining-sum(map(len,buffers.values()))+1))
+    if not raw:selector.unregister(key.fileobj);continue
+    buffers[key.data].extend(raw)
+    assert sum(map(len,buffers.values()))<=remaining,'dense batch byte cap'
+  row['returncode']=child.wait(timeout=max(.001,deadline-time.monotonic()))
+ except BaseException as error:primary=error
+ finally:
+  errors=[]
+  if child is not None:
+   running=True
+   try:running=child.poll()is None
+   except BaseException as error:errors.append(('poll',error))
+   if running:
+    try:child.kill()
+    except BaseException as error:errors.append(('kill',error))
+    try:child.wait(timeout=3)
+    except BaseException as error:errors.append(('reap',error))
+   for name in buffers:
+    try:getattr(child,name).close()
+    except BaseException as error:errors.append((name+' close',error))
+  try:selector.close()
+  except BaseException as error:errors.append(('selector close',error))
+  try:retain(row,bytes(buffers['stdout']),bytes(buffers['stderr']))
+  except BaseException as error:errors.append(('retain',error))
+  for operation,error in errors:
+   row.setdefault('cleanup_errors',[]).append({'operation':operation,'type':type(error).__name__})
+   if primary is None:primary=error
+  if primary is not None:raise primary
+ assert row['returncode']==0,'dense native command failed'
+ return json.loads(buffers['stdout']) if args[-1]!='list' else None
+def observe(program,request):
+ assert time.monotonic()<deadline and remaining>0,'dense batch deadline/byte cap'
+ row={'argv':['sudo','-n','/usr/bin/python3','-I','-B','-c',program],'input':request}
+ out['records'].append(row);output=io.StringIO();previous=sys.stdin
+ try:
+  sys.stdin=io.StringIO(json.dumps(request))
+  with contextlib.redirect_stdout(output):exec(program,{})
+  row['returncode']=0
+ finally:
+  sys.stdin=previous;retain(row,output.getvalue().encode(),b'')
+ assert time.monotonic()<deadline,'dense batch deadline'
+ return json.loads(output.getvalue())
+try:
+ sandboxes=[];pids=[]
+ if q['action']=='bind':external(['crictl','info'])
+ for p in q['pods']:
+  cid=p['container_id']
+  if q['action']=='bind':
+   container=external(['crictl','inspect','-o','json',cid]);sid=container['info']['sandboxID']
+   assert re.fullmatch('[0-9a-f]{64}',sid)
+   sandbox=external(['crictl','inspectp','-o','json',sid]);sandboxes.append(sid)
+   for identifier in (sid,cid):external(['ctr','--address','/run/containerd/containerd.sock',
+    '-n','k8s.io','containers','info',identifier])
+   pid=container['info']['pid'];pids.append(pid)
+   observe(READER,{'action':'process','pid':pid})
+   observe(READER,{'action':'process','pid':sandbox['info']['pid']})
+  path='/var/log/pods/default_'+p['pod_name']+'_'+p['pod_uid']+'/empty/0.log'
+  observe(READER,{'action':'log','path':path})
+ if q['action']=='bind':
+  external(['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io','tasks','list'])
+  observe(RUNTIME,{'action':'runtime','sandboxes':sorted(sandboxes),'binary':'','arm':'runc-python',
+   'task_pids':sorted(pids),'shim_path':''})
+except BaseException as error:out['error_type']=type(error).__name__;out['detail']=str(error)[:512]
+print(json.dumps(out,sort_keys=True))
+''')
+
 
 def require(condition, message):
     """Fail closed while retaining raw native evidence through the caller."""
@@ -362,11 +473,13 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
-def job(name, labels, worker, reference, *, arm='runc-python'):
+def job(name, labels, worker, reference, *, arm='runc-python', count=10):
     """Preserve the startup requests/hold; bound the maintained exact-count Job."""
+    require(type(count) is int and count in (10, 100)
+            and (count == 10 or arm == 'runc-python'), 'unsupported startup density')
     request = {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
-        'spec': {'parallelism': 10, 'completions': 10, 'backoffLimit': 0,
+        'spec': {'parallelism': count, 'completions': count, 'backoffLimit': 0,
             'activeDeadlineSeconds': 300, 'template': {'metadata': {'labels': labels}, 'spec': {
                 'restartPolicy': 'Never', 'affinity': {'nodeAffinity': {
                     'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': [{
@@ -535,7 +648,7 @@ def resource_observation(node, pods, free, worker, names):
 
 
 @dataclass
-class _Run:  # pylint: disable=too-many-instance-attributes
+class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-methods,method-hidden
     directory: Path
     deployment: Deployment
     controller: GuestBinding
@@ -544,6 +657,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     config_digest: str
     arm: str = 'runc-python'
     runtime_owner: str | None = None
+    count: int = 10
     artifacts: dict = field(default_factory=dict)
     uid: str | None = None
     attempted: bool = False
@@ -554,6 +668,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     serial: int = 0
     completed: int = 0
     native_bytes: int = 0
+    dense_batches: list = field(default_factory=list)
+    dense_starts: dict = field(default_factory=dict)
+    dense_processes: set = field(default_factory=set)
     deadline: float = field(default_factory=lambda: time.monotonic()+600)
 
     @property
@@ -570,7 +687,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     def request(self):
         """Use the same immutable request for apply and every continuity check."""
         return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
-                   arm=self.arm)
+                   arm=self.arm, count=self.count)
 
     def save(self, name, raw):
         """Retain bounded original bytes before interpreting native responses."""
@@ -654,7 +771,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def check_pods(self, rows, *, deleting=False):
         """Retain all first-observed UIDs and reject replacement or additional attempts."""
-        require(len(rows) <= 10 and self.uid is not None, 'unexpected Pod set')
+        require(len(rows) <= self.count and self.uid is not None, 'unexpected Pod set')
         observed = {}
         wanted = self.request['spec']['template']['spec']
         for pod in rows:
@@ -703,7 +820,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             observed[name] = uid
         if not deleting:
             require(set(self.pod_uids.items()) <= set(observed.items()), 'owned Pod disappeared')
-            require(len(set(self.pod_uids) | set(observed)) <= 10, 'additional Pod attempts')
+            require(len(set(self.pod_uids) | set(observed)) <= self.count,
+                    'additional Pod attempts')
         self.pod_uids.update(observed)
         if not deleting and any(pod.get('status', {}).get('phase') not in
                                 ('Pending', 'Running', 'Succeeded') for pod in rows):
@@ -792,6 +910,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def execute(self):
         """Require all ten current containers concurrently Running before native binding."""
+        if self.count != 10:
+            self.execute_dense()
+            return
         require(self.get_job() is None, 'Job already exists')
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
         prior = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
@@ -851,6 +972,289 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.completed = 10
         self.save('completed.json', canonical_json({'job': record, 'pods': rows}))
 
+    def dense_capacity(self):
+        """Admit the exact request footprint and current IPv4/slot allocation before create."""
+        name = shared._hostname(self.worker)
+        node, = (row for row in json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+                 if row['metadata']['name'] == name)
+        assigned = [row for row in json.loads(self.kube('get', 'pods', '--all-namespaces',
+                    '-o', 'json'))['items'] if row['spec'].get('nodeName') == name]
+        memory = self.command(self.worker, ('cat', '/proc/meminfo')).decode()
+        self.save('dense-capacity.json', canonical_json({'node': node, 'assigned_pods': assigned,
+            'meminfo': memory, 'requested_pods': self.count, 'cpu_per_pod': '15m',
+            'memory_per_pod': '200Mi', 'scope': 'admission headroom; no memory-window claim'}))
+        require(self.nodes[self.worker.vm_id] == {'node_uid': node['metadata']['uid'],
+            'boot_id': node['status']['nodeInfo']['bootID']}, 'capacity Node/boot changed')
+        active = [row for row in assigned if row.get('status', {}).get('phase')
+                  not in ('Succeeded', 'Failed')]
+        require(any(row['metadata'].get('labels', {}).get('app') == 'flannel'
+                and row['status'].get('phase') == 'Running' and any(
+                    condition['type'] == 'Ready' and condition['status'] == 'True'
+                    for condition in row['status'].get('conditions', [])) for row in active),
+                'current worker Ready Flannel is missing')
+        pool = ipaddress.IPv4Network(node['spec']['podCIDR'], strict=True)
+        require(node['spec'].get('podCIDRs', [str(pool)]) == [str(pool)],
+                'dense worker requires one current IPv4 pool')
+        consumers = [row for row in assigned if not row['spec'].get('hostNetwork', False)]
+        for pod in consumers:
+            addresses = pod.get('status', {}).get('podIPs', [])
+            if not addresses and pod.get('status', {}).get('podIP'):
+                addresses = [{'ip': pod['status']['podIP']}]
+            require(len(addresses) <= 1 and all(ipaddress.IPv4Address(row['ip']) in pool
+                    for row in addresses), 'current worker Pod IP is outside its pool')
+        require(pool.num_addresses-3-len(consumers) >= self.count,
+                'insufficient current IPv4 PodCIDR headroom')
+        allocated = node['status']['allocatable']
+        require(int(allocated['pods'])-len(active) >= self.count,
+                'insufficient current worker Pod slots')
+        totals = {'cpu': _quantity('15m')*self.count, 'memory': _quantity('200Mi')*self.count}
+        def quantity(value):
+            return 0 if str(value) == '0' else _quantity(str(value))
+        for pod in active:
+            spec = pod['spec']
+            for resource in totals:
+                regular = sum(quantity(container.get('resources', {}).get('requests', {}).get(
+                    resource, '0')) for container in spec['containers'])
+                initial = max([quantity(container.get('resources', {}).get('requests', {}).get(
+                    resource, '0')) for container in spec.get('initContainers', [])] or [0])
+                totals[resource] += max(regular, initial)+quantity(
+                    spec.get('overhead', {}).get(resource, '0'))
+        require(all(_quantity(allocated[key]) >= value for key, value in totals.items()),
+                'insufficient current allocatable CPU/memory request headroom')
+        available, = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', memory, re.MULTILINE)
+        require(int(available)*1024 >= _quantity('200Mi')*self.count,
+                'insufficient current available memory for dense requests')
+
+    def dense_capture(self, rows, action):
+        """One bounded physical command; validators consume its retained replies exactly once."""
+        require(self.arm == 'runc-python' and self.count == 100 and 1 <= len(rows) <= 8,
+                'dense native batch outside selected scope')
+        require(action in ('bind', 'logs'), 'unknown dense batch action')
+        pods = []
+        for row in rows:
+            states = row['status'].get('containerStatuses', [])
+            require(len(states) == 1, 'dense current container status missing')
+            identifier = states[0].get('containerID')
+            require(isinstance(identifier, str) and re.fullmatch(
+                'containerd://[0-9a-f]{64}', identifier), 'dense current container ID missing')
+            pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
+                         'container_id': identifier.removeprefix('containerd://')})
+        raw = self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', DENSE_NATIVE),
+            payload=canonical_json({'action': action, 'pods': pods}), timeout=20)
+        serial = self.serial
+        document = analysis.decode(raw)
+        require('error_type' not in document and isinstance(document['records'], list)
+                and 1 <= len(document['records']) <= 64, 'dense native batch incomplete')
+        records, consumed = document['records'], set()
+        def command(guest, arguments, *, payload=None, **_kwargs):
+            expected = list(arguments)
+            if expected[-1] == raw_trace.NATIVE:
+                expected[-1] = DENSE_READER
+            request = analysis.decode(payload) if payload is not None else None
+            matches = [index for index, row in enumerate(records)
+                       if row['argv'] == expected and row['input'] == request]
+            require(guest == self.worker and len(matches) == 1 and matches[0] not in consumed,
+                    'dense native command identity missing/ambiguous/reused')
+            consumed.add(matches[0])
+            row = records[matches[0]]
+            require(type(row['returncode']) is int and row['returncode'] == 0
+                    and not row.get('cleanup_errors'),
+                    'dense native command failed')
+            output = base64.b64decode(row['stdout'], validate=True)
+            error = base64.b64decode(row['stderr'], validate=True)
+            require(not error or kata._ctr_registry_warnings(arguments, error),
+                    'unexpected dense native command stderr')
+            return output
+        return command, consumed, len(records), {
+            'file': self.artifacts[f'command-{serial:04d}.stdout'],
+            'sha256': hashlib.sha256(raw).hexdigest()}
+
+    def dense_bind(self, rows):
+        """Reuse current validators on a closed batch, then merge initial identities."""
+        command, used, total, native = self.dense_capture(rows, 'bind')
+        child = _Run(self.directory, self.deployment, self.controller, self.worker,
+                     self.reference, self.config_digest, arm=self.arm, count=self.count,
+                     uid=self.uid, nodes=self.nodes, deadline=self.deadline)
+        prefix = f'dense-{len(self.dense_batches)+1:03d}.'
+        def save(name, raw):
+            self.save(prefix+name, raw)
+            child.artifacts[name] = self.artifacts[prefix+name]
+            return raw
+        child.command, child.save = command, save
+        child.bind(rows, expected_count=len(rows), native_batch=True)
+        require(len(used) == total, 'dense batch has unexpected/unconsumed native records')
+        require(not set(self.cri) & set(child.cri)
+                and not {row['container_id'] for row in self.cri.values()} &
+                        {row['container_id'] for row in child.cri.values()}
+                and not {row['sandbox_id'] for row in self.cri.values()} &
+                        {row['sandbox_id'] for row in child.cri.values()}, 'dense identity reused')
+        processes = [*child.proof['application_processes'].values(),
+                     *child.proof['sandbox_processes'].values()]
+        process_keys = {(row['host_pid'], row['start_ticks']) for row in processes}
+        process_keys.update((row['pid'], row['start_ticks'])
+                            for row in child.proof['runtime']['shims'].values())
+        require(not self.dense_processes & process_keys, 'dense native process identity reused')
+        if self.dense_batches:
+            first = analysis.decode((self.directory/self.dense_batches[0]['proof']['file'])
+                                    .read_bytes())
+            require(child.proof['runtime']['containerd'] == first['runtime']['containerd']
+                    and child.proof['runtime']['runc'] == first['runtime']['runc'],
+                    'dense runtime daemon or configured runc changed')
+        starts = {}
+        for pod in rows:
+            uid = pod['metadata']['uid']
+            file = child.artifacts[uid+'.started.application.cri']
+            raw = (self.directory/file).read_bytes()
+            markers = [(number, line) for number, line in enumerate(raw.splitlines(), 1)
+                       if line.split(b' ', 3)[-1] == b'Hello, World!']
+            require(len(markers) == 1, 'dense application Start is ambiguous')
+            number, line = markers[0]
+            starts[uid] = {'file': file, 'file_sha256': hashlib.sha256(raw).hexdigest(),
+                'line': number, 'raw_sha256': hashlib.sha256(line).hexdigest(),
+                'cri_start_ns': analysis.timestamp(line.split(b' ', 1)[0].decode()),
+                'clock_qualified': False}
+        file = child.artifacts['runtime-proof.json']
+        self.dense_batches.append({'pod_uids': sorted(child.cri), 'native': native,
+            'proof': {'file': file, 'sha256': hashlib.sha256((self.directory/file).read_bytes())
+                       .hexdigest()}})
+        self.cri.update(child.cri)
+        self.dense_processes.update(process_keys)
+        self.dense_starts.update(starts)
+        self.proof = {'kind': 'R12DenseStartupProofIndex', 'batches': self.dense_batches,
+                      'starts': self.dense_starts, 'memory_window_qualified': False}
+
+    def dense_complete(self, rows):
+        """Retain final native frames, with the same bound initial Start in each completed log."""
+        command, used, total, _native = self.dense_capture(rows, 'logs')
+        original = self.command
+        try:
+            self.command = command
+            for pod in rows:
+                uid = pod['metadata']['uid']
+                state = pod['status']['containerStatuses'][0]
+                require(type(state['state']['terminated']['exitCode']) is int
+                        and state['state']['terminated']['exitCode'] == 0
+                        and state['containerID'] == 'containerd://'+self.cri[uid]['container_id'],
+                        'dense initial completion differs')
+                require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
+                        'Goodbye, World!'], 'dense completed application markers differ')
+                raw = (self.directory/self.artifacts[uid+'.completed.application.cri']).read_bytes()
+                markers = [line for line in raw.splitlines()
+                           if line.split(b' ', 3)[-1] == b'Hello, World!']
+                require(len(markers) == 1 and hashlib.sha256(markers[0]).hexdigest() ==
+                        self.dense_starts[uid]['raw_sha256'], 'dense initial Start changed')
+            require(len(used) == total, 'dense log batch has unexpected native records')
+        finally:
+            self.command = original
+
+    def execute_dense(self):
+        """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
+        require(self.count == 100 and self.arm == 'runc-python', 'dense startup not admitted')
+        self.dense_capacity()
+        selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
+        require(self.get_job() is None and not json.loads(self.kube('get', 'pods', '-l', selector,
+                '-o', 'json'))['items'], 'dense workload already exists')
+        self.attempted = True
+        reference_boot = owner_boot()
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+                                                     payload=canonical_json(self.request))))
+        after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        self.uid = created['metadata']['uid']
+        require(owner_boot() == reference_boot, 'submission owner boot changed')
+        self.save('submission.json', canonical_json({'job_uid': self.uid,
+            'owner_before_ns': before, 'owner_after_ns': after, 'clock': 'CLOCK_MONOTONIC_RAW',
+            'owner_boot_id': reference_boot,
+            'clock_qualified': False, 'request_sha256': hashlib.sha256(
+                canonical_json(self.request)).hexdigest()}))
+        self.deadline = min(self.deadline, time.monotonic()+300)
+        completed, snapshots, primary = set(), [], None
+        try:
+            while time.monotonic() < self.deadline:
+                record = self.get_job()
+                require(record is not None and not record.get('status', {}).get('failed')
+                        and not any(row.get('type') == 'Failed' and row.get('status') == 'True'
+                                    for row in record.get('status', {}).get('conditions', [])),
+                        'dense owned Job disappeared/failed')
+                succeeded = record.get('status', {}).get('succeeded', 0)
+                require(succeeded <= self.count, 'dense Job has extra completions')
+                # After all initial tasks are bound, retain small Job readbacks during the
+                # sleep hold; terminal success still requires a fresh full Pod snapshot.
+                if len(self.cri) == self.count and succeeded < self.count:
+                    time.sleep(1)
+                    continue
+                rows = self.pods()
+                pending = []
+                for pod in rows:
+                    uid, phase = pod['metadata']['uid'], pod['status']['phase']
+                    if phase == 'Running' and uid not in self.cri:
+                        pending.append(pod)
+                    if phase == 'Succeeded':
+                        require(uid in self.cri, 'dense Pod completed before native binding')
+                        state = pod['status']['containerStatuses'][0]['state']['terminated']
+                        require(type(state['exitCode']) is int and state['exitCode'] == 0,
+                                'dense initial completion differs')
+                snapshots.append({'owner_monotonic_ns': time.monotonic_ns(),
+                    'observed': len(rows), 'running': sum(row['status']['phase'] == 'Running'
+                                                       for row in rows),
+                    'bound': len(self.cri), 'completed': sum(row['status']['phase'] == 'Succeeded'
+                                                          for row in rows)})
+                require(len(snapshots) <= 300, 'dense startup polling bound exhausted')
+                for offset in range(0, len(pending), 8):
+                    self.dense_bind(pending[offset:offset+8])
+                if succeeded == self.count:
+                    require(len(rows) == self.count and all(row['status']['phase'] == 'Succeeded'
+                            for row in rows), 'dense terminal Pod union differs')
+                    for offset in range(0, len(rows), 8):
+                        batch = rows[offset:offset+8]
+                        self.dense_complete(batch)
+                        completed.update(row['metadata']['uid'] for row in batch)
+                    require(len(self.cri) == len(self.pod_uids) == self.count
+                            and set(self.cri) == set(self.pod_uids.values()) == completed,
+                            'dense exact initial union or Job completion differs')
+                    self.completed = self.count
+                    self.proof['complete'] = True
+                    self.save('dense-proofs.json', canonical_json(self.proof))
+                    self.save('completed.json', canonical_json({'job': record,
+                        'pod_uids': sorted(completed),
+                        'applications_completed': self.completed}))
+                    return
+                time.sleep(1)
+            raise TimeoutError('Dense initial workload did not complete')
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            receipt_failure = None
+            if 'dense-proofs.json' not in self.artifacts:
+                try:
+                    self.save('dense-proofs.json', canonical_json({
+                        'kind': 'R12DenseStartupProofIndex', 'batches': self.dense_batches,
+                        'starts': self.dense_starts, 'complete': False,
+                        'memory_window_qualified': False}))
+                except BaseException as error:
+                    if primary is None:
+                        receipt_failure = error
+                    else:
+                        primary.add_note('Dense proof index receipt: '+str(error)[:512])
+            try:
+                self.save('dense-concurrency.json', canonical_json({
+                    'kind': 'R12DenseStartupConcurrency', 'snapshots': snapshots,
+                    'peak_observed_running': max((row['running'] for row in snapshots), default=0),
+                    'memory_window_qualified': False, 'continuous_coverage': False,
+                    'clock_qualified': False}))
+            except BaseException as error:
+                if primary is None:
+                    if receipt_failure is None:
+                        receipt_failure = error
+                    else:
+                        receipt_failure.add_note('Dense concurrency receipt: '+str(error)[:512])
+                else:
+                    primary.add_note('Dense concurrency receipt: '+str(error)[:512])
+            if receipt_failure is not None:
+                raise receipt_failure
+
     def node_identities(self):
         """Bind the two actual Ready nodes, worker pod capacity, UID and boot continuity."""
         rows = json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
@@ -872,9 +1276,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'worker lacks ten pod slots')
         return rows
 
-    def bind(self, rows):
+    def bind(self, rows, *, expected_count=10, native_batch=False):
         """Join current API UIDs through CRI/ctr to runtime daemons and live task handles."""
         # pylint: disable=too-many-locals
+        require(type(expected_count) is int and type(native_batch) is bool,
+                'native binding batch operand types differ')
+        require(expected_count == 10 if not native_batch else
+                self.arm == 'runc-python' and self.count == 100
+                and 1 <= expected_count == len(rows) <= 8, 'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
         config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
@@ -952,8 +1361,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
-                if self.arm == 'crun-python':
-                    check_python_options(info)
+                if self.arm == 'crun-python' or native_batch:
+                    if self.arm == 'crun-python':
+                        check_python_options(info)
                     annotation = info['Spec']['annotations']
                     process_spec = info['Spec']['process']
                     require('module.wasm.image/variant' not in annotation
@@ -1020,11 +1430,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 check_wamr_executable(process, arm=self.arm)
             elif self.arm in ('runc-python', 'crun-python'):
                 require(process['executable'] == '/usr/local/bin/python3.9'
-                        if self.arm == 'crun-python' else
+                        if self.arm == 'crun-python' or native_batch else
                         Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')
             processes[cid] = process
-            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python'):
+            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python') \
+                    or native_batch:
                 sandbox_pid = sandbox['info']['pid']
                 require(isinstance(sandbox_pid, int) and not isinstance(sandbox_pid, bool)
                         and sandbox_pid > 0, 'invalid sandbox task PID')
@@ -1032,17 +1443,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
                     payload=canonical_json({'action': 'process', 'pid': sandbox_pid})))
                 sandbox_processes[sid] = raw_trace.process_identity(sandbox_native, boot=boot,
-                    container_id=sid if self.arm == 'crun-python' else None)
+                    container_id=sid if self.arm == 'crun-python' or native_batch else None)
                 require(sandbox_processes[sid]['host_pid'] == sandbox_pid,
                         'sandbox task PID differs')
-                if self.arm == 'crun-python':
+                if self.arm == 'crun-python' or native_batch:
                     require(sandbox_processes[sid]['namespace_pid'] == 1
                             and sandbox_processes[sid]['executable'] == '/pause',
                             'native crun sandbox process differs')
             require(self.application_log(pod, stage='started') == [
                 'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
-        require(len(self.cri) == 10 and len({row['sandbox_id'] for row in self.cri.values()}) == 10
-                and len({row['host_pid'] for row in processes.values()}) == 10,
+        require(len(self.cri) == expected_count
+                and len({row['sandbox_id'] for row in self.cri.values()}) == expected_count
+                and len({row['host_pid'] for row in processes.values()}) == expected_count,
                 'duplicate or incomplete sandbox/application set')
         tasks = self.command(self.worker, ('sudo', '-n', 'ctr', '--address', CONTAINERD,
                                           '-n', 'k8s.io', 'tasks', 'list')).decode().splitlines()
@@ -1067,7 +1479,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else ''})))
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in (
-                          all_tasks if self.arm == 'crun-python' else processes).values()},
+                          all_tasks if self.arm == 'crun-python' or native_batch
+                          else processes).values()},
                       sandbox_processes=sandbox_processes)
         if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
             program = (WASMTIME_PROCESS if self.arm == 'crun-wasmtime' else
@@ -1124,6 +1537,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         """Delete only a bound Job UID; then require all exact owned sandboxes absent."""
         if not self.attempted:
             return
+        if self.count != 10:
+            self.cleanup_dense()
+            return
         require(self.uid is not None, 'Unconfirmed create cleanup')
         self.deadline = time.monotonic()+120
         if self.get_job() is not None:
@@ -1162,6 +1578,46 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             time.sleep(.5)
         raise TimeoutError('Owned Job/Pod/sandbox cleanup is unverified')
 
+    def cleanup_dense(self):
+        """Delete only the exact owned Job and finalize each already bound process batch."""
+        require(self.uid is not None, 'Unconfirmed dense create cleanup')
+        self.deadline = time.monotonic()+120
+        if self.get_job() is not None:
+            self.kube('delete', '--raw', '/apis/batch/v1/namespaces/default/jobs/'+self.name,
+                      '-f', '-', payload=canonical_json(shared._delete_options(self.uid)))
+        while time.monotonic() < self.deadline:
+            api_gone = self.get_job() is None and not self.pods(deleting=True)
+            if api_gone:
+                rows = json.loads(self.command(self.worker,
+                    ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+                owned = {row['sandbox_id'] for row in self.cri.values()}
+                if not any(row['id'] in owned or row.get('metadata', {}).get('uid') in
+                           self.pod_uids.values() for row in rows):
+                    all_gone = True
+                    for batch in self.dense_batches:
+                        raw = (self.directory/batch['proof']['file']).read_bytes()
+                        require(hashlib.sha256(raw).hexdigest() == batch['proof']['sha256'],
+                                'dense cleanup proof changed')
+                        proof = analysis.decode(raw)
+                        processes = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
+                            for row in [*proof['application_processes'].values(),
+                                        *proof['sandbox_processes'].values()]]
+                        processes.extend({'pid': row['pid'], 'start_ticks': row['start_ticks']}
+                                         for row in proof['runtime']['shims'].values())
+                        gone = json.loads(self.command(self.worker,
+                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
+                            payload=canonical_json({'action': 'gone', 'processes': processes})))
+                        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
+                                'dense cleanup boot changed')
+                        all_gone = all_gone and gone['absent'] is True
+                    if all_gone:
+                        self.save('cleanup.json', canonical_json({'job_uid': self.uid,
+                            'pod_uids': self.pod_uids, 'sandbox_ids': sorted(owned),
+                            'absent': True}))
+                        return
+            time.sleep(.5)
+        raise TimeoutError('Dense owned Job/Pod/sandbox/process cleanup is unverified')
+
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Run the first maintained control using the existing normal benchmark boundary."""
@@ -1184,10 +1640,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
+                   count=experiment.benchmark.config['pods'],
                    arm=experiment.benchmark.config['arm'],
                    runtime_owner=next(('software.module:'+row.id for row in experiment.software
                        if row.descriptor.name == 'wasm_runtime'), None))
-        options = {**OPTIONS, 'arm': experiment.benchmark.config['arm']}
+        options = {**OPTIONS, 'arm': experiment.benchmark.config['arm'], 'pods': run.count}
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
             'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
@@ -1198,7 +1655,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm],
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
-            'job_change': ('explicit completions=10/backoffLimit=0; '
+            'job_change': (f'explicit completions={run.count}/backoffLimit=0; '
                            'no historical workqueue equivalence'),
             'cohort': ('maintained corrected Kubernetes derivative; '
                        'not historical runtime binaries')}))
@@ -1234,9 +1691,12 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
     evidence = execution.BenchmarkExecution('wasm_memory',
-        {**OPTIONS, 'arm': experiment.benchmark.config['arm']}, ROLES,
+        {**OPTIONS, 'arm': experiment.benchmark.config['arm'],
+         'pods': experiment.benchmark.config['pods']},
+        DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES,
         dict(run.artifacts) if run else {}, images, placements,
-        {'applications.requested': 10, 'applications.completed': run.completed if run else 0,
+        {'applications.requested': experiment.benchmark.config['pods'],
+         'applications.completed': run.completed if run else 0,
          'runtime.bound_sandboxes': len(run.cri) if run else 0},
         {'runtime.bound_sandboxes': float(len(run.cri) if run else 0)},
         status, detail, cleanup, cleanup_detail)

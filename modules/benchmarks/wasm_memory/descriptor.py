@@ -21,14 +21,18 @@ WAMR_PIN = {'source_ref': 'docker.io/macko99vu/wasmrust@sha256:'
 
 def resolve_options(options, path, key):
     """Keep unimplemented arms, densities and memory passes out of native dispatch."""
+    # JSON booleans cannot act as a requested Pod count.
+    # pylint: disable=unidiomatic-typecheck
     values = {name: value for name, value in options.items() if name != 'image_pins'}
-    expected = {**OPTIONS, 'arm': options.get('arm')}
+    expected = {**OPTIONS, 'arm': options.get('arm'), 'pods': options.get('pods')}
     if (values != expected or expected['arm'] not in (
             'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
             'crun-wasmer', 'crun-wasmedge',
             'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
-        or any(type(values[key]) is not type(value) for key, value in expected.items())):
-        raise ValueError('wasm_memory admits only the exact ten-Pod startup arms')
+        or type(values.get('pods')) is not int
+        or values['pods'] not in ((10, 100) if values['arm'] == 'runc-python' else (10,))
+        or any(type(values[key]) is not type(value) for key, value in OPTIONS.items())):
+        raise ValueError('wasm_memory admits ten-Pod arms or the native hundred-Pod startup')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin

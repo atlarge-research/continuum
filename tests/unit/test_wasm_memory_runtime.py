@@ -3,6 +3,8 @@
 # pylint: disable=missing-function-docstring,missing-class-docstring,protected-access
 # pylint: disable=import-outside-toplevel
 # pylint: disable=too-many-public-methods
+# Loop-local native fixture peers are consumed synchronously inside each subtest.
+# pylint: disable=cell-var-from-loop,too-many-lines
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -16,7 +18,7 @@ from types import SimpleNamespace
 import unittest
 import sys
 import shlex
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -129,6 +131,332 @@ def prepared(root, *, arm='runc-python'):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_dense_native_startup_count_is_closed_without_widening_other_arms(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+        options = {**descriptor.OPTIONS, 'pods': 100, 'image_pins': {'worker': PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        request = runtime.job('owned', {}, 'worker', REF, count=100)
+        self.assertEqual(request['spec']['parallelism'], 100)
+        self.assertEqual(request['spec']['completions'], 100)
+        self.assertEqual(request['spec']['backoffLimit'], 0)
+        self.assertEqual(request['spec']['template']['spec']['containers'][0]['resources'],
+                         {'requests': {'cpu': '15m', 'memory': '200Mi'}})
+        for change in ({'pods': 400}, {'pods': True}, {'pods': 100.0},
+                       {'arm': 'crun-python'}, {'arm': 'crun-wamr'}, {'sleep_time': 6000}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+
+    def test_dense_native_batch_reuses_current_route_process_task_and_raw_validators(self):
+        self._bind_ten('runc-python', dense=True)
+        for mutation in ('dense-route', 'dense-raw', 'dense-extra', 'dense-error',
+                         'pause-image', 'pause-boot', 'pause-task', 'python-cgroup',
+                         'pause-cgroup', 'cid-entrypoint', 'competing-cid'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('runc-python', mutation, dense=True)
+
+    def test_dense_native_collector_rejects_open_input_before_any_native_operation(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for request in ({'action': 'bind', 'pods': [], 'argv': ['unsafe']},
+                        {'action': 'other', 'pods': []},
+                        {'action': 'bind', 'pods': [{'pod_uid': '../escape'}]}):
+            with (self.subTest(request=request),
+                  patch('sys.stdin', io.StringIO(json.dumps(request)))):
+                with self.assertRaises(AssertionError):
+                    exec(runtime.DENSE_NATIVE, {})  # pylint: disable=exec-used
+
+    def test_dense_staggered_initial_union_and_early_unbound_or_replaced_attempts(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for fault in (None, 'early', 'missing', 'added', 'replaced', 'binding'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count = 100
+                state = {'job': {}, 'poll': 0}
+                def kube(*args, payload=None, **_kwargs):
+                    if args[0] == 'create':
+                        state['job'] = json.loads(payload)
+                        state['job']['metadata']['uid'] = UID
+                        return json.dumps(state['job']).encode()
+                    if args[:2] == ('get', 'job'):
+                        if not state['job']:
+                            return b''
+                        record = deepcopy(state['job'])
+                        record['status'] = {'succeeded': (100 if len(run.cri) == 100 else
+                            min(max(state['poll']-1, 0)*20, 100))}
+                        return json.dumps(record).encode()
+                    self.assertEqual(args[:2], ('get', 'pods'))
+                    if not state['job']:
+                        return b'{"items":[]}'
+                    state['poll'] += 1
+                    rows = []
+                    for index in range(100):
+                        phase = ('Succeeded' if index < (state['poll']-1)*20 else
+                                 'Running' if index < state['poll']*20 else 'Pending')
+                        if fault == 'early' and index == 0:
+                            phase = 'Succeeded'
+                        rows.append(pod_reply(run, index, phase=phase))
+                    if fault == 'missing' and state['poll'] > 1:
+                        rows.pop(0)
+                    if fault == 'added':
+                        rows.append(pod_reply(run, 101))
+                    if fault == 'replaced' and state['poll'] > 1:
+                        rows[0]['metadata']['uid'] = UID
+                    return json.dumps({'items': rows}).encode()
+                def bind(rows):
+                    self.assertLessEqual(len(rows), 8)
+                    if fault == 'binding':
+                        raise ValueError('closed native batch failed')
+                    for row in rows:
+                        uid = row['metadata']['uid']
+                        self.assertEqual(row['status']['phase'], 'Running')
+                        cid = row['status']['containerStatuses'][0]['containerID'].removeprefix(
+                            'containerd://')
+                        run.cri[uid] = {'container_id': cid, 'sandbox_id': 's'+cid}
+                        run.dense_starts[uid] = {'raw_sha256': 'captured'}
+                    run.proof = {'kind': 'R12DenseStartupProofIndex', 'synthetic_test_only': True}
+                def completed(rows):
+                    self.assertTrue(all(row['metadata']['uid'] in run.cri for row in rows))
+                with (patch.object(run, 'kube', side_effect=kube),
+                      patch.object(run, 'dense_capacity'),
+                      patch.object(run, 'dense_bind', side_effect=bind),
+                      patch.object(run, 'dense_complete', side_effect=completed),
+                      patch.object(runtime.time, 'sleep')):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.execute()
+                        self.assertNotIn('completed.json', run.artifacts)
+                    else:
+                        run.execute()
+                        self.assertEqual(run.completed, 100)
+                        self.assertEqual(len(run.cri), 100)
+                        self.assertEqual(len(run.dense_starts), 100)
+                        self.assertNotIn('loaded.json', run.artifacts)
+                        observations = json.loads((run.directory/'benchmark/dense-concurrency.json')
+                                                  .read_bytes())
+                        self.assertEqual(observations['peak_observed_running'], 20)
+                        self.assertFalse(observations['memory_window_qualified'])
+                self.assertIn('dense-concurrency.json', run.artifacts)
+
+    def test_dense_bound_sleep_retains_small_job_polls_with_realistic_pod_budget(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.count = 100
+            state = {'created': False, 'jobs': 0, 'pods': 0, 'pod_bytes': 0}
+
+            def field_tree(value):
+                if isinstance(value, dict):
+                    return {'f:'+key: field_tree(item) for key, item in value.items()}
+                if isinstance(value, list):
+                    return {'.': {}, **{str(index): field_tree(item)
+                                       for index, item in enumerate(value)}}
+                return {}
+
+            def capture(argv, _payload, _timeout):
+                args = shlex.split(argv[-1])[3:]
+                if args[0] == 'create':
+                    state['created'] = True
+                    return 0, json.dumps(job_reply(run)).encode(), b''
+                if args[:2] == ['get', 'job']:
+                    if not state['created']:
+                        return 0, b'', b''
+                    state['jobs'] += 1
+                    record = job_reply(run)
+                    record['status'] = {'succeeded': 100 if state['jobs'] == 62 else 0}
+                    return 0, json.dumps(record).encode(), b''
+                self.assertEqual(args[:2], ['get', 'pods'])
+                if not state['created']:
+                    return 0, b'{"items":[]}', b''
+                state['pods'] += 1
+                phase = 'Running' if state['pods'] == 1 else 'Succeeded'
+                rows = [pod_reply(run, index, phase=phase) for index in range(100)]
+                for row in rows:
+                    row['apiVersion'], row['kind'] = 'v1', 'Pod'
+                    row['metadata'].update({'namespace': 'default', 'resourceVersion': '123456',
+                        'creationTimestamp': '2026-11-24T00:00:00Z', 'generateName': run.name+'-'})
+                    row['status'].update({'hostIP': '192.0.2.2', 'podIP': '10.244.0.2',
+                        'startTime': '2026-11-24T00:00:00Z', 'conditions': [
+                            {'type': name, 'status': 'True',
+                             'lastTransitionTime': '2026-11-24T00:00:00Z'}
+                            for name in ('Initialized', 'Ready', 'ContainersReady',
+                                         'PodScheduled')]})
+                    row['metadata']['managedFields'] = [
+                        {'manager': manager, 'operation': 'Update', 'apiVersion': 'v1',
+                         'time': '2026-11-24T00:00:00Z', 'fieldsType': 'FieldsV1',
+                         'fieldsV1': field_tree({section: row[section]})}
+                        for manager, section in (('kube-controller-manager', 'spec'),
+                                                 ('kubelet', 'status'))]
+                raw = json.dumps({'apiVersion': 'v1', 'kind': 'PodList', 'items': rows},
+                                 indent=2).encode()
+                state['pod_bytes'] = max(state['pod_bytes'], len(raw))
+                return 0, raw, b''
+
+            def bind(rows):
+                for row in rows:
+                    run.cri[row['metadata']['uid']] = {'container_id': row['status'][
+                        'containerStatuses'][0]['containerID'].removeprefix('containerd://')}
+                run.proof = {'kind': 'R12DenseStartupProofIndex'}
+
+            sleeps = []
+            with (patch.object(runtime.execution, 'capture', side_effect=capture),
+                  patch.object(run, 'dense_capacity'),
+                  patch.object(run, 'dense_bind', side_effect=bind),
+                  patch.object(run, 'dense_complete'),
+                  patch.object(runtime.time, 'sleep', side_effect=sleeps.append)):
+                run.execute()
+            self.assertEqual(state['jobs'], 62)
+            self.assertEqual(state['pods'], 2)
+            self.assertEqual(len(sleeps), 61)
+            self.assertGreater(state['pod_bytes']*60, 32*1024*1024)
+            # The ordinary hold's actual API receipts leave 24 MiB for native batches,
+            # proofs and other admission/cleanup receipts; this does not widen any cap.
+            self.assertLess(run.native_bytes+24*1024*1024, 32*1024*1024)
+            self.assertLess(run.serial+26, 512)
+            observations = json.loads((run.directory/'benchmark/dense-concurrency.json')
+                                      .read_bytes())
+            self.assertEqual(len(observations['snapshots']), 2)
+            self.assertEqual(run.completed, 100)
+
+    def test_dense_failed_condition_is_fatal_without_failed_counter_even_at_success(self):
+        for failed in (None, 0):
+            for succeeded in (0, 100):
+                with self.subTest(failed=failed, succeeded=succeeded), \
+                        tempfile.TemporaryDirectory() as temporary:
+                    run = run_fixture(Path(temporary))
+                    run.count = 100
+                    record = job_reply(run)
+                    record['status'] = {'succeeded': succeeded,
+                        'conditions': [{'type': 'Failed', 'status': 'True'}]}
+                    if failed is not None:
+                        record['status']['failed'] = failed
+                    pods, complete = Mock(), Mock()
+                    with (patch.object(run, 'dense_capacity'),
+                          patch.object(run, 'get_job', side_effect=[None, record]),
+                          patch.object(run, 'kube', side_effect=[b'{"items":[]}',
+                              json.dumps(job_reply(run)).encode()]),
+                          patch.object(run, 'pods', pods),
+                          patch.object(run, 'dense_complete', complete)):
+                        with self.assertRaisesRegex(ValueError, 'Job disappeared/failed'):
+                            run.execute()
+                    pods.assert_not_called()
+                    complete.assert_not_called()
+                    self.assertNotIn('completed.json', run.artifacts)
+
+    def test_dense_capacity_checks_remaining_slots_requests_available_memory_and_cni(self):
+        for fault in (None, 'slots', 'memory', 'available', 'cni', 'ready'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count = 100
+                run.nodes = {2: {'node_uid': UID, 'boot_id': UID}}
+                node = {'metadata': {'name': 'worker', 'uid': UID}, 'spec': {
+                    'podCIDR': '10.244.0.0/26' if fault == 'cni' else '10.244.0.0/24'},
+                    'status': {'nodeInfo': {'bootID': UID}, 'allocatable': {
+                        'pods': '100' if fault == 'slots' else '110', 'cpu': '8',
+                        'memory': '10Gi' if fault == 'memory' else '100Gi'}}}
+                flannel = {'metadata': {'labels': {'app': 'flannel'}},
+                    'spec': {'nodeName': 'worker', 'hostNetwork': True, 'containers': [{}]},
+                    'status': {'phase': 'Running', 'conditions': [{'type': 'Ready',
+                        'status': 'False' if fault == 'ready' else 'True'}]}}
+                def kube(*args, **_kwargs):
+                    rows = [node] if args[1] == 'nodes' else [flannel]
+                    return json.dumps({'items': rows}).encode()
+                with (patch.object(run, 'kube', side_effect=kube),
+                      patch.object(run, 'command', return_value=(b'MemAvailable: 1 kB\n'
+                          if fault == 'available' else b'MemAvailable: 90000000 kB\n'))):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.dense_capacity()
+                    else:
+                        run.dense_capacity()
+                self.assertIn('dense-capacity.json', run.artifacts)
+                self.assertFalse(run.attempted)
+
+    def test_dense_completion_requires_exact_retained_start_identity_and_zero_exit(self):
+        start = b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
+        log = (start+b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n'
+               b'2026-11-23T12:01:00Z stdout F Goodbye, World!\n')
+        for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count, run.uid = 100, UID
+                run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
+                pod = pod_reply(run, phase='Succeeded')
+                uid = pod['metadata']['uid']
+                cid = pod['status']['containerStatuses'][0]['containerID']
+                run.cri[uid] = {'container_id': cid.removeprefix('containerd://')}
+                run.dense_starts[uid] = {'raw_sha256': hashlib.sha256(
+                    start.rstrip(b'\n')).hexdigest()}
+                if fault == 'cid':
+                    run.cri[uid]['container_id'] = 'f'*64
+                if fault == 'exit':
+                    pod['status']['containerStatuses'][0]['state']['terminated']['exitCode'] = False
+                consumed = set()
+                def command(_guest, _argv, *, payload):
+                    consumed.add(0)
+                    request = json.loads(payload)
+                    raw = log.replace(b'000000001Z', b'000000003Z') if fault == 'start' else log
+                    return json.dumps({'path': request['path'], 'boot_id':
+                        'foreign' if fault == 'boot' else UID, 'bytes': len(raw),
+                        'sha256': 'f'*64 if fault == 'hash' else hashlib.sha256(raw).hexdigest(),
+                        'data': base64.b64encode(raw).decode()}).encode()
+                with patch.object(run, 'dense_capture', return_value=(command, consumed, 1, {})):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.dense_complete([pod])
+                    else:
+                        run.dense_complete([pod])
+                        self.assertIn(uid+'.completed.application.cri', run.artifacts)
+
+    def test_dense_cleanup_uses_exact_job_precondition_and_bounded_proof_batches(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for fault in (None, 'boot', 'proof'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count, run.uid, run.attempted = 100, UID, True
+                run.nodes = {2: {'boot_id': UID}}
+                run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(100)}
+                for offset in range(0, 100, 8):
+                    proof = {'application_processes': {}, 'sandbox_processes': {},
+                             'runtime': {'shims': {}}}
+                    for index in range(offset, min(offset+8, 100)):
+                        cid, sid, uid = f'{index+1:064x}', f'{index+101:064x}', 'uid-'+str(index)
+                        run.cri[uid] = {'container_id': cid, 'sandbox_id': sid}
+                        proof['application_processes'][cid] = {'host_pid': 1000+index,
+                                                               'start_ticks': index+1}
+                        proof['sandbox_processes'][sid] = {'host_pid': 2000+index,
+                                                          'start_ticks': index+1}
+                        proof['runtime']['shims'][sid] = {'pid': 3000+index, 'start_ticks': index+1}
+                    raw = runtime.canonical_json(proof)
+                    name = 'proof-'+str(offset)+'.json'
+                    run.save(name, raw)
+                    run.dense_batches.append({'proof': {'file': run.artifacts[name],
+                        'sha256': 'f'*64 if fault == 'proof' else hashlib.sha256(raw).hexdigest()}})
+                deletes, checked = [], []
+                def kube(*args, payload=None, **_kwargs):
+                    deletes.append((args, json.loads(payload)))
+                    return b'{}'
+                def command(_guest, _argv, *, payload=None):
+                    if payload is None:
+                        return b'{"items":[{"id":"unrelated","metadata":{"uid":"foreign"}}]}'
+                    request = json.loads(payload)
+                    self.assertEqual(request['action'], 'gone')
+                    self.assertLessEqual(len(request['processes']), 30)
+                    checked.extend(row['pid'] for row in request['processes'])
+                    return json.dumps({'boot_id': 'foreign' if fault == 'boot' else UID,
+                                       'absent': True}).encode()
+                with (patch.object(run, 'get_job', side_effect=[{'metadata': {'uid': UID}}, None]),
+                      patch.object(run, 'pods', return_value=[]),
+                      patch.object(run, 'kube', side_effect=kube),
+                      patch.object(run, 'command', side_effect=command)):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.cleanup()
+                        self.assertNotIn('cleanup.json', run.artifacts)
+                    else:
+                        run.cleanup()
+                        self.assertEqual(set(checked), set(range(1000, 1100)) |
+                                         set(range(2000, 2100)) | set(range(3000, 3100)))
+                self.assertEqual(deletes[0][1]['preconditions']['uid'], UID)
+
     def test_wamr_executable_requires_stable_exact_installed_inode_for_both_paths(self):
         from modules.benchmarks.wasm_memory import runtime
         metadata = {'device': 64768, 'inode': 6981769, 'bytes': 3503016,
@@ -459,7 +787,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             self.assertEqual((len(software.images), len(software.actions)), (10, 3))
             self.assertEqual((len(benchmark.images), len(benchmark.actions)), (1, 1))
             self.assertEqual(benchmark.images[0].target_vm_ids, (2,))
-            for change in ({'pods': 100}, {'pass': 'memory'}, {'arm': 'crun-wamr'},
+            for change in ({'pods': 400}, {'pass': 'memory'}, {'arm': 'crun-wamr'},
                            {'sleep_time': 6000}):
                 experiment = lock.experiment
                 selection = replace(experiment.benchmark,
@@ -1193,7 +1521,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 with self.subTest(arm=arm, mutation=mutation), self.assertRaises(ValueError):
                     self._bind_ten(arm, mutation)
 
-    def _bind_ten(self, arm, mutation=None):
+    def _bind_ten(self, arm, mutation=None, *, dense=False):
         # pylint: disable=too-many-statements
         from modules.benchmarks.wasm_memory import runtime
         spec = (runtime.wamr.check_runtime.shim_spec(arm)
@@ -1204,17 +1532,62 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.arm = arm
+            width = 8 if dense else 10
+            if dense:
+                run.count = 100
             run.runtime_owner = 'software.module:wasmtime'
             run.uid = UID
             run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
-            pods = run.check_pods([pod_reply(run, i) for i in range(10)])
-            cids = [f'{i+10:064x}' for i in range(10)]
-            sids = [f'{i+100:064x}' for i in range(10)]
+            pods = run.check_pods([pod_reply(run, i) for i in range(width)])
+            cids = [f'{i+10:064x}' for i in range(width)]
+            sids = [f'{i+100:064x}' for i in range(width)]
             if mutation == 'id-overlap':
                 sids[0] = cids[0]
             def command(_guest, argv, *, payload=None, **_kwargs):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
+                if argv[-1] == runtime.DENSE_NATIVE:
+                    records = []
+                    def observe(arguments, request=None):
+                        output = command(_guest, arguments, payload=(
+                            runtime.canonical_json(request) if request is not None else None))
+                        actual = list(arguments)
+                        if actual[-1] == runtime.raw_trace.NATIVE:
+                            actual[-1] = runtime.DENSE_READER
+                        records.append({'argv': actual, 'input': request, 'returncode': 0,
+                                        'stdout': base64.b64encode(output).decode(), 'stderr': ''})
+                    observe(('sudo', '-n', 'crictl', 'info'))
+                    for i, cid in enumerate(cids):
+                        observe(('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid))
+                        observe(('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sids[i]))
+                        for identifier in (sids[i], cid):
+                            observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
+                                     '-n', 'k8s.io', 'containers', 'info', identifier))
+                        for pid in (1000+i, 2000+i):
+                            observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                                     runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
+                        metadata = pods[i]['metadata']
+                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                            runtime.raw_trace.NATIVE), {'action': 'log', 'path':
+                            '/var/log/pods/default_'+metadata['name']+'_'+metadata['uid']+
+                            '/empty/0.log'})
+                    observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
+                             '-n', 'k8s.io', 'tasks', 'list'))
+                    observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE),
+                        {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': '',
+                         'arm': 'runc-python', 'task_pids': list(range(1000, 1000+width)),
+                         'shim_path': ''})
+                    document = {'records': records}
+                    if mutation == 'dense-raw':
+                        records[-1]['stdout'] = 'invalid!'
+                    if mutation == 'dense-extra':
+                        records.append(deepcopy(records[-1]))
+                    if mutation == 'dense-error':
+                        document['error_type'] = 'TimeoutError'
+                    raw = runtime.canonical_json(document)
+                    run.serial += 1
+                    run.save(f'command-{run.serial:04d}.stdout', raw)
+                    return raw
                 if arm == 'crun-python':
                     if argv[:3] == ('sudo', '-n', 'cat'):
                         return (b'wrong wrapper' if mutation == 'wrapper' else
@@ -1233,6 +1606,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'containerd': {'defaultRuntimeName': 'runc',
                         'snapshotter': 'overlayfs', 'runtimes': {'runc': {
                             'runtimeType': 'io.containerd.runc.v2', 'options': {}}}}}}
+                    if mutation == 'dense-route':
+                        live['config']['containerd']['defaultRuntimeName'] = 'foreign'
                     if arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
                         live['config']['containerd']['runtimes'][arm] = {
                             'runtimeType': 'io.containerd.runc.v2',
@@ -1276,7 +1651,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 if argv[-2:] == ('tasks', 'list'):
                     tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
                         for i, cid in enumerate(cids))
-                    if spec or arm == 'crun-python':
+                    if spec or arm == 'crun-python' or dense:
                         tasks += ''.join(sid+' '+str(2000+i)+
                             (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
                             for i, sid in enumerate(sids))
@@ -1298,7 +1673,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         or mutation == 'competing-sid' and sandbox):
                         annotations['run.oci.handler'] = 'wasm'
                     entrypoint = '/pause' if sandbox else '/main.wasm'
-                    if arm == 'crun-python' and not sandbox:
+                    if (arm == 'crun-python' or dense) and not sandbox:
                         entrypoint = 'python3'
                     if (mutation == 'cid-entrypoint' and not sandbox
                         or mutation == 'sid-entrypoint' and sandbox):
@@ -1314,10 +1689,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                  'process': {'args': [entrypoint], 'env': environment}},
                         'Snapshotter': 'overlayfs',
                         'SnapshotKey': argv[-1]}
-                    if arm == 'crun-python':
+                    if arm == 'crun-python' or dense:
                         process = result['Spec']['process']
                         process.update(args=[entrypoint] if sandbox else [entrypoint, 'app.py'],
                                        cwd='/app')
+                    if arm == 'crun-python':
                         wrapper = crun['wrapper'].encode()
                         options = b'\x32'+bytes([len(wrapper)])+wrapper+b'\x48\x01'
                         if ((mutation == 'python-options' and not sandbox)
@@ -1333,7 +1709,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     path = crun['prefix']+'/bin/crun' if crun and arm != 'crun-python' \
                         else '/usr/local/bin/python3.9'
                     digest = crun['sha256'] if crun and arm != 'crun-python' else 'a'*64
-                    if arm == 'crun-python' and pause:
+                    if (arm == 'crun-python' or dense) and pause:
                         path = '/pause'
                     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                         path = spec['path']
@@ -1346,7 +1722,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         path = '/'
                     native = {'boot_id': 'foreign' if pause and mutation == 'pause-boot' else UID,
                         'host_pid': request['pid'],
-                        'namespace_pid': request['pid'] if pause and arm != 'crun-python' else 1,
+                        'namespace_pid': request['pid']
+                            if pause and arm != 'crun-python' and not dense else 1,
                         'start_ticks': (20 if pause else 10)+index, 'executable': path,
                         'executable_sha256': digest, 'cmdline_sha256': 'b'*64,
                         'cgroup': '0::/kubepods/'+(sids[index] if pause else cids[index])}
@@ -1414,6 +1791,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     api['metadata']['annotations']['io.continuum.environment-patch'] = 'f'*64
             with patch.object(runtime._Run, 'command', side_effect=command), \
                     patch.object(runtime._Run, 'kube', return_value=json.dumps(api).encode()):
+                if dense:
+                    run.dense_bind(pods)
+                    self.assertEqual(len(run.dense_starts), width)
+                    self.assertEqual(len(run.dense_batches), 1)
+                    return
                 run.bind(pods)
             self.assertEqual(len(run.cri), 10)
             self.assertEqual(len(run.proof['application_processes']), 10)

@@ -27,6 +27,23 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_native_dense_case_resolves_existing_provider_and_shared_dispatch_without_addon(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-runc-python-pods100.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            self.assertEqual(len(load_software_runtimes(locked.experiment, locked.plan,
+                                                      repo_root=ROOT)), 1)
+            phase, = (row for row in locked.plan.phases if row.phase == 'benchmark')
+            self.assertEqual(phase.images[0].platform, 'linux/amd64')
+            self.assertEqual(locked.experiment.benchmark.config['pods'], 100)
+
     def test_crun_python_exact_recovered_native_route_never_loads_engine(self):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
         pins = {'crun_python': {'path': '/private/crun_exec',
