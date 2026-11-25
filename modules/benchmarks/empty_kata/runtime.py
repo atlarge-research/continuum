@@ -291,6 +291,7 @@ class _Run:
     runtime: str = 'kata-qemu'
     snapshotter: str = 'overlayfs'
     node_artifact: NodeArtifact | None = None
+    causal_capture: object | None = None
 
     def save(self, name, raw, *, artifact_role=None):
         """Retain every receipt before interpreting it."""
@@ -852,11 +853,15 @@ class _Run:
         self.phase_deadline = time.monotonic()+OPTIONS['worker_ready_timeout_seconds']
         snapshots, peak, primary = [], 0, None
         try:
+            if self.causal_capture is not None:
+                self.causal_capture.start_window()
             self.current['attempted'] = True
             applied = self.check_job(json.loads(self.kube(
                 'create', '-f', '-', '-o', 'json', payload=canonical_json(request))))
             self.current['uid'] = applied['metadata']['uid']
             while time.monotonic() < self.phase_deadline:
+                if self.causal_capture is not None:
+                    self.causal_capture.check_window()
                 current_job = self.get_job()
                 trace.require(current_job is not None
                               and not current_job.get('status', {}).get('failed'),
@@ -923,8 +928,19 @@ class _Run:
                 self.peak_running = peak
                 snapshots.append({'monotonic_ns': time.monotonic_ns(), 'observed': len(rows),
                                   'running': running, 'completed': len(self.completed_ids)})
+                if self.causal_capture is not None:
+                    retry = [record for uid, record in self.current['records'].items()
+                             if uid not in self.completed_ids]
+                    for offset in range(0, len(retry), 16):
+                        self.causal_capture.observe_starts(retry[offset:offset+16])
                 for offset in range(0, len(pending), 16):
-                    self.bind_batch(pending[offset:offset+16])
+                    if self.causal_capture is not None:
+                        self.causal_capture.check_window()
+                    batch = pending[offset:offset+16]
+                    self.bind_batch(batch)
+                    if self.causal_capture is not None:
+                        self.causal_capture.observe_starts([
+                            self.current['records'][pod['metadata']['uid']] for pod, _cid in batch])
                 if len(self.completed_ids) == 100:
                     final = self.get_job()
                     if final.get('status', {}).get('succeeded') == 100:

@@ -3,12 +3,14 @@
 # Reuse the concrete R03 source-custody implementation, never its workload or analyzer.
 # pylint: disable=protected-access
 
+import base64
 import re
 import time
 from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty import runtime as r03, trace
+from modules.benchmarks.empty import clock
 from modules.software.kubecontrol.node_artifact import verify_node_artifact
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
@@ -18,6 +20,40 @@ LEGACY_CODES = ('0400', '0401', '0200', '0028', '0277', '0202', '0124', '0204',
                 '0500', '0504', '0505', '0514', '0517')
 R04_PATCH_SHA256 = 'bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1'
 R04_SOURCE_COMMIT = '1b4ffff113e941f5197a7161b86e04f85ce40795'
+
+# The existing one-file observer remains byte-stable. This fixed batch uses the
+# same regular-file/rotation checks, with tighter per-file and aggregate bounds.
+START_LOG_BATCH = r'''
+import base64,hashlib,json,os,pathlib,stat,sys
+q=json.load(sys.stdin)
+assert set(q)=={'paths'} and type(q['paths']) is list and 1<=len(q['paths'])<=16
+assert len(set(q['paths']))==len(q['paths'])
+boot=pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+out={'boot_id':boot,'logs':[]};remaining=1024*1024
+for path in q['paths']:
+ row={'path':path};out['logs'].append(row)
+ try:
+  assert type(path)is str and len(path)<=2048
+  assert path.startswith('/var/log/pods/') and path.endswith('/empty/0.log')
+  assert str(pathlib.PurePosixPath(path))==path and '..' not in path.split('/')
+  assert os.path.realpath(path)==path
+  assert sorted(os.listdir(os.path.dirname(path)))==['0.log'],'rotated log window'
+  fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+  with os.fdopen(fd,'rb') as stream:
+   before=os.fstat(stream.fileno())
+   assert stat.S_ISREG(before.st_mode) and 0<=before.st_size<=min(65536,remaining)
+   raw=stream.read(before.st_size);after=os.fstat(stream.fileno())
+   assert len(raw)==before.st_size and after.st_size>=before.st_size
+   assert (before.st_dev,before.st_ino)==(after.st_dev,after.st_ino)
+  remaining-=len(raw)
+  row.update(device=before.st_dev,inode=before.st_ino,bytes=len(raw),
+   sha256=hashlib.sha256(raw).hexdigest(),data=base64.b64encode(raw).decode())
+  assert sorted(os.listdir(os.path.dirname(path)))==['0.log'],'rotated log window'
+ except FileNotFoundError:row['missing']=True
+ except BaseException as error:row['error_type']=type(error).__name__
+assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==boot
+print(json.dumps(out,sort_keys=True))
+'''
 
 
 def successor_source(artifact):
@@ -90,7 +126,136 @@ class Capture(r03._Run):
         self.errors = []
         self.validated = []
         self.started = False
+        self.causal_window = None
+        self.causal_deadline = None
+        self.causal_errors = []
+        self.causal_starts = {}
+        self.causal_attempts = {}
+        self.causal_prefixes = {}
+        self.causal_read_bytes = 0
+        self.causal_batches = 0
+        self.driver.causal_capture = self
         self.listing = None
+
+    def causal_error(self, stage, error):
+        """Keep timing observation loss independent from raw source and functional verdicts."""
+        if len(self.causal_errors) < 16:
+            self.causal_errors.append({'stage': stage, 'type': type(error).__name__,
+                                       'detail': str(error)[:512]})
+
+    def finish_window(self):
+        """The shared Window independently finalizes both foreground observers."""
+        if self.causal_window is not None:
+            try:
+                self.causal_window.finish()
+                for observer in self.causal_window.observers:
+                    record = observer.snapshot()
+                    trace.require(record['remote_exit'] == 'normal_foreground_stop'
+                                  and not record['errors'], 'R04 clock observer incomplete')
+            except Exception as error:
+                self.causal_error('clock.finish', error)
+
+    def start_window(self):
+        """Arm both current guests after preflight and immediately before measured create."""
+        try:
+            trace.require(not self.errors, 'R04 timing preflight incomplete')
+            self.causal_deadline = time.monotonic()+150
+            self.causal_window = clock.Window(self.deployment,
+                ((guest, self.node(guest)) for guest in (self.controller, self.worker)),
+                self.directory.name, self.save)
+            self.causal_window.start()
+        except Exception as error:
+            self.causal_error('clock.start', error)
+            self.finish_window()
+
+    def observe_starts(self, records):
+        """Retry bound initial native paths under one finite window and byte/attempt budget."""
+        if not self.check_window():
+            return
+        try:
+            trace.require(not self.causal_errors and len(records) <= 16,
+                          'R04 causal batch unavailable/bound')
+            selected = [row for row in records
+                        if row['cri']['pod_uid'] not in self.causal_starts]
+            if not selected:
+                return
+            trace.require(self.causal_batches < 64, 'R04 native start command budget exhausted')
+            remaining = self.causal_deadline-time.monotonic()
+            trace.require(remaining > 0, 'R04 causal window exhausted before all starts')
+            paths = []
+            for row in selected:
+                uid = row['cri']['pod_uid']
+                trace.require(row['pod']['metadata']['uid'] == uid
+                              and row['cri']['container_attempt'] == row['cri']['sandbox_attempt']
+                              == 0 and row['seen_running'] is True
+                              and self.driver.proofs[uid]['current'] == row['cri']
+                              and self.driver.current['records'][uid] is row,
+                              'R04 causal initial Pod association differs')
+                self.causal_attempts[uid] = self.causal_attempts.get(uid, 0)+1
+                trace.require(self.causal_attempts[uid] <= 8 and len(self.causal_attempts) <= 100,
+                              'R04 finite start retries exhausted')
+                paths.append('/var/log/pods/default_'+row['pod']['metadata']['name']+'_'+uid+
+                             '/empty/0.log')
+            trace.require(len(set(paths)) == len(paths), 'R04 duplicate start paths')
+            suffix = 'start-batch-'+str(sum(self.causal_attempts.values()))
+            self.causal_batches += 1
+            before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            raw_document = self.command(self.worker,
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', START_LOG_BATCH),
+                payload=canonical_json({'paths': paths}), timeout=min(10, remaining),
+                receipt=suffix+'.json')
+            after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            document = analysis.decode(raw_document)
+            trace.require(document['boot_id'] == self.driver.boot
+                          and [row['path'] for row in document['logs']] == paths,
+                          'R04 native start batch boot/path differs')
+            for record, observation in zip(selected, document['logs']):
+                uid = record['cri']['pod_uid']
+                trace.require('error_type' not in observation, 'R04 native start read failed')
+                if observation.get('missing') is True:
+                    continue
+                raw = base64.b64decode(observation['data'], validate=True)
+                self.causal_read_bytes += len(raw)
+                trace.require(len(raw) == observation['bytes'] <= 65536
+                              and self.causal_read_bytes <= 16*1024*1024
+                              and analysis.sha(raw) == observation['sha256'],
+                              'R04 native start bytes/hash bound differs')
+                previous = self.causal_prefixes.get(uid)
+                if previous is not None:
+                    trace.require(previous[:2] == (observation['device'], observation['inode'])
+                                  and raw.startswith(previous[2]), 'R04 native start log changed')
+                self.causal_prefixes[uid] = (observation['device'], observation['inode'], raw)
+                trace.cri_messages(raw)
+                starts = [(number, line) for number, line in enumerate(raw.splitlines(), 1)
+                          if b'Start the application' in line]
+                if not starts:
+                    continue
+                trace.require(len(starts) == 1 and analysis.parse_event(starts[0][1].decode())
+                              ['event'] == 'application', 'R04 ambiguous native Start')
+                name = 'start-'+uid+'.cri'
+                self.save(name, raw)
+                self.causal_starts[uid] = {'pod_uid': uid, **record['cri'],
+                    'path': observation['path'], 'line': starts[0][0],
+                    'raw_sha256': analysis.sha(starts[0][1]), 'file': self.artifacts[name],
+                    'file_sha256': analysis.sha(raw), 'native_read': {
+                        'file': self.artifacts[suffix+'.json'],
+                        'file_sha256': analysis.sha(raw_document)},
+                    'owner_before_ns': before, 'owner_after_ns': after}
+            if len(self.causal_starts) == 100:
+                self.finish_window()
+        except Exception as error:
+            self.causal_error('application.start', error)
+            self.finish_window()
+
+    def check_window(self):
+        """Close an expired window even while no Pod has become bindable."""
+        if self.causal_window is None or self.causal_window.closed:
+            return False
+        if time.monotonic() >= self.causal_deadline:
+            self.causal_error('clock.deadline', TimeoutError('R04 causal window exhausted'))
+            self.finish_window()
+            return False
+        return True
 
     @property
     def root(self):
@@ -210,6 +375,24 @@ class Capture(r03._Run):
 
     def finish(self):
         """Attempt every final source within one separate sixty-second collection budget."""
+        self.finish_window()
+        if len(self.causal_starts) != 100:
+            self.causal_error('application.coverage',
+                              ValueError('Not all 100 native Starts observed'))
+        try:
+            self.driver.save('causal-inputs.json', canonical_json({
+                'kind': 'KataR04RawCausalInputs', 'complete': not self.causal_errors
+                    and len(self.causal_starts) == 100,
+                'starts': self.causal_starts, 'errors': self.causal_errors,
+                'clock_files': {key: {**row, 'path': self.artifacts[row['path']]}
+                                for key, row in self.causal_window.files.items()}
+                                if self.causal_window else {},
+                'read_bytes': self.causal_read_bytes, 'attempts': self.causal_attempts,
+                'batch_commands': self.causal_batches,
+                'clock_qualified': False, 'timing_qualified': False,
+                'fourteen_stages_qualified': False, 'csv_families_qualified': False}))
+        except Exception as error:
+            self.causal_error('causal.receipt', error)
         previous = self.driver.phase_deadline
         self.driver.phase_deadline = time.monotonic()+60
         self.listing = None
@@ -228,6 +411,8 @@ class Capture(r03._Run):
             self.driver.save('timing-inputs.json', canonical_json({
                 'kind': 'KataR04RawTimingInputs', 'raw_complete': complete,
                 'timing_qualified': False, 'errors': self.errors, 'validated': self.validated,
+                'causal_inputs': self.driver.artifacts.get('causal-inputs.json'),
+                'causal_errors': self.causal_errors,
                 'source': self.artifact.source if self.artifact else None,
                 'streams_base': 'benchmark/timing-inputs', 'streams': self.streams,
                 'processes': self.processes, 'raw_artifacts': self.artifacts,
@@ -240,4 +425,4 @@ class Capture(r03._Run):
                            if successor_source(self.driver.node_artifact) else
                            'Atomic create has no apply-only0401; no substituted timestamp'),
                           'Anonymous/name-only markers have no inferred Pod/attempt binding',
-                          'No causal clock window or calibrated timing qualification']}))
+                          'Contemporaneous causal capture is raw; calibrated timing remains held']}))

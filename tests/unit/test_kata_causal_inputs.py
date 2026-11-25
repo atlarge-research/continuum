@@ -1,0 +1,186 @@
+"""Bounded live native Start observations retain independent raw causal holds."""
+
+# pylint: disable=protected-access,missing-function-docstring,cell-var-from-loop
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from modules.benchmarks.empty_kata import timing_inputs
+from projects.columbo import analysis
+from tests.unit import test_kata_timing_inputs as fixtures
+
+
+class KataCausalInputTests(unittest.TestCase):
+    """Exercise the live collector using native record shapes and bounded batches."""
+
+    def setUp(self):
+        peer = fixtures.KataTimingInputTests()
+        peer.setUp()
+        self.addCleanup(peer.doCleanups)
+        self.capture, self.run = peer.capture, peer.run
+        self.run.boot = 'worker-boot'
+        self.window = SimpleNamespace(closed=False, files={}, observers=[], start=lambda: None)
+        def finish():
+            self.window.closed = True
+        self.window.finish = finish
+        self.capture.causal_window = self.window
+        self.capture.causal_deadline = timing_inputs.time.monotonic()+100
+
+    def records(self, count=100):
+        records = [{'pod': {'metadata': {'name': 'pod-'+str(i), 'uid': 'uid-'+str(i)}},
+                 'cri': {'pod_uid': 'uid-'+str(i), 'container_id': f'{i+1:064x}',
+                         'sandbox_id': f'{i+101:064x}', 'container_attempt': 0,
+                         'sandbox_attempt': 0}, 'seen_running': True} for i in range(count)]
+        self.run.proofs = {row['cri']['pod_uid']: {'current': row['cri']} for row in records}
+        self.run.current = {'records': {row['cri']['pod_uid']: row for row in records}}
+        return records
+
+    def response(self, paths, raw=b'2026-11-25T01:48:01Z stdout F Start the application\n'):
+        return {'boot_id': self.run.boot, 'logs': [{'path': path, 'device': 1, 'inode': 2,
+                'bytes': len(raw), 'sha256': analysis.sha(raw),
+                'data': base64.b64encode(raw).decode()} for path in paths]}
+
+    def reader(self, make_document):
+        def command(_guest, argv, *, payload, receipt, timeout):
+            self.assertEqual(argv[-1], timing_inputs.START_LOG_BATCH)
+            self.assertLessEqual(timeout, 10)
+            paths = json.loads(payload)['paths']
+            self.assertLessEqual(len(paths), 16)
+            document = make_document(paths)
+            raw = json.dumps(document).encode()
+            self.capture.save(receipt, raw)
+            return raw
+        return command
+
+    def test_retry_then_stop_after_all_hundred_owned_start_frames(self):
+        records = self.records()
+        with patch.object(self.capture, 'command', side_effect=self.reader(
+                lambda paths: self.response(paths, b''))):
+            self.capture.observe_starts(records[:16])
+        self.assertFalse(self.window.closed)
+        with patch.object(self.capture, 'command', side_effect=self.reader(self.response)):
+            for offset in range(0, 100, 16):
+                self.capture.observe_starts(records[offset:offset+16])
+        self.assertEqual(len(self.capture.causal_starts), 100)
+        self.assertFalse(self.capture.causal_errors)
+        self.assertTrue(self.window.closed)
+        start = self.capture.causal_starts['uid-0']
+        self.assertLessEqual(start['owner_before_ns'], start['owner_after_ns'])
+        self.assertEqual(start['line'], 1)
+        self.assertEqual(start['path'], '/var/log/pods/default_pod-0_uid-0/empty/0.log')
+        self.assertTrue((self.run.directory/start['file']).exists())
+        self.assertNotIn('measured-uid-0.application.cri', self.run.artifacts)
+
+    def test_missing_logs_exhaust_finite_retries_without_changing_raw_errors(self):
+        with patch.object(self.capture, 'command', side_effect=self.reader(lambda paths: {
+                'boot_id': self.run.boot, 'logs': [{'path': path, 'missing': True}
+                                                for path in paths]})):
+            for _ in range(9):
+                self.capture.observe_starts(self.records(1))
+        self.assertTrue(self.window.closed)
+        self.assertEqual(len(self.capture.causal_errors), 1)
+        self.assertFalse(self.capture.errors)
+        self.assertFalse(self.capture.causal_starts)
+
+    def test_wrong_boot_duplicate_marker_rotated_log_and_deadline_are_held(self):
+        for fault in ('boot', 'duplicate', 'rotation', 'deadline'):
+            with self.subTest(fault=fault):
+                self.capture.causal_errors.clear()
+                self.capture.causal_prefixes.clear()
+                self.window.closed = False
+                self.capture.causal_deadline = timing_inputs.time.monotonic()+100
+                def response(paths):
+                    raw = b'2026-11-25T01:48:01Z stdout F Start the application\n'
+                    document = self.response(paths, raw*2 if fault == 'duplicate' else raw)
+                    if fault == 'boot':
+                        document['boot_id'] = 'other'
+                    return document
+                if fault == 'rotation':
+                    self.capture.causal_prefixes['uid-0'] = (1, 99, b'')
+                if fault == 'deadline':
+                    self.capture.causal_deadline = 0
+                with patch.object(self.capture, 'command', side_effect=self.reader(response)):
+                    self.capture.observe_starts(self.records(1))
+                self.assertTrue(self.window.closed)
+                self.assertTrue(self.capture.causal_errors)
+                self.assertFalse(self.capture.errors)
+
+    def test_clock_start_failure_finalizes_window_and_remains_separate(self):
+        self.capture.nodes = {1: {}, 2: {}}
+        self.window.start = lambda: (_ for _ in ()).throw(TimeoutError('known deadline'))
+        with patch.object(timing_inputs.clock, 'Window', return_value=self.window):
+            self.capture.start_window()
+        self.assertTrue(self.window.closed)
+        self.assertEqual(self.capture.causal_errors[0]['stage'], 'clock.start')
+        self.assertFalse(self.capture.errors)
+
+    def test_transport_timeout_closes_window_with_explicit_incomplete_hold(self):
+        with patch.object(self.capture, 'command', side_effect=TimeoutError('capture deadline')):
+            self.capture.observe_starts(self.records(1))
+        self.assertTrue(self.window.closed)
+        self.assertEqual(self.capture.causal_errors[0]['type'], 'TimeoutError')
+        self.assertFalse(self.capture.errors)
+
+    def test_deadline_with_no_bound_records_and_global_batch_cap_close_before_effects(self):
+        for deadline in (True, False):
+            with self.subTest(deadline=deadline):
+                self.window.closed = False
+                self.capture.causal_deadline = 0 if deadline else timing_inputs.time.monotonic()+100
+                self.capture.causal_batches = 64
+                with patch.object(self.capture, 'command') as command:
+                    self.capture.observe_starts([] if deadline else self.records(1))
+                command.assert_not_called()
+                self.assertTrue(self.window.closed)
+                self.assertTrue(self.capture.causal_errors)
+
+    def test_final_clock_failure_keeps_raw_source_completeness_independent(self):
+        self.window.observers = [SimpleNamespace(snapshot=lambda: {
+            'remote_exit': 'unverified_until_owned_guest_teardown', 'errors': ['watch expired']})]
+        self.capture.streams = dict.fromkeys((*timing_inputs.COMPONENTS, 'kubelet'), {})
+        self.run.artifacts.update({f'measured-uid-{i}.application.cri': 'unused'
+                                   for i in range(100)})
+        with (patch.object(self.capture, 'ready_nodes'), patch.object(self.capture, 'component'),
+              patch.object(self.capture, 'collect_component_log'),
+              patch.object(self.capture, 'collect_kubelet')):
+            self.capture.finish()
+        native = json.loads((self.run.directory/'benchmark/timing-inputs.json').read_bytes())
+        causal = json.loads((self.run.directory/'benchmark/causal-inputs.json').read_bytes())
+        self.assertTrue(native['raw_complete'])
+        self.assertEqual(native['errors'], [])
+        self.assertTrue(native['causal_errors'])
+        self.assertFalse(causal['complete'])
+        self.assertFalse(causal['clock_qualified'])
+
+    def test_native_batch_rejects_unbounded_count_before_filesystem_reads(self):
+        # Execute the exact fixed helper with a supplied stream, never a subprocess.
+        with patch('sys.stdin', io.StringIO(json.dumps({'paths': ['x']*17}))):
+            with self.assertRaises(AssertionError):
+                exec(timing_inputs.START_LOG_BATCH, {})  # pylint: disable=exec-used
+
+    def test_native_batch_preserves_exact_regular_file_bytes_and_reports_size_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            local = Path(temporary)/'0.log'
+            path = '/var/log/pods/default_pod_uid/empty/0.log'
+            native_open = os.open
+            for raw in (b'2026-11-25T01:48:01Z stdout F Start the application\n', b'x'*65537):
+                local.write_bytes(raw)
+                output = io.StringIO()
+                with (patch('sys.stdin', io.StringIO(json.dumps({'paths': [path]}))),
+                      patch('os.open', side_effect=lambda _path, flags: native_open(local, flags)),
+                      patch('os.listdir', return_value=['0.log']),
+                      patch('os.path.realpath', side_effect=lambda value: value),
+                      contextlib.redirect_stdout(output)):
+                    exec(timing_inputs.START_LOG_BATCH, {})  # pylint: disable=exec-used
+                record = json.loads(output.getvalue())['logs'][0]
+                if len(raw) > 65536:
+                    self.assertEqual(record['error_type'], 'AssertionError')
+                else:
+                    self.assertEqual(base64.b64decode(record['data']), raw)
+                    self.assertEqual(record['sha256'], analysis.sha(raw))
