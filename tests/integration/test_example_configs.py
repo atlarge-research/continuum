@@ -13,7 +13,7 @@ from input import input as input_module
 from input.configuration import yaml_io, yaml_parser
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
-from modules.runtime_dispatch import load_benchmark_runtime
+from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit import test_empty_runtime, test_ops_serverless_retained
 
 
@@ -90,6 +90,20 @@ class ExampleConfigTests(unittest.TestCase):
                             repo_root=root).procedure_id, 'empty_kata')
                         self.assertEqual(prepared.experiment.benchmark.config[
                             'applications_per_worker'], 100)
+                    continue
+                if experiment_path == (root / 'configs/experiments/parity/qemu_k8s_nobench'
+                                       / '09_kubernetes_nobench.yaml'):
+                    # Explicit stock image pins belong to the canonical software runtime.
+                    prepared = prepare_lock(resolve_experiment(experiment_path))
+                    self.assertEqual(prepared.experiment.run.targets,
+                                     ('infrastructure', 'software'))
+                    runtimes = load_software_runtimes(prepared.experiment, prepared.plan,
+                                                      repo_root=root)
+                    self.assertEqual({owner.id: runtime.module_type
+                                      for owner, runtime in runtimes.items()}, {
+                        'k8s-main': 'kubernetes', 'endpoint-runtime': 'endpoint_runtime',
+                        'observability-main': 'observability',
+                    })
                     continue
                 if experiment_path in (test_ops_serverless_retained.SEED,
                                        test_ops_serverless_retained.BENCHMARK):
