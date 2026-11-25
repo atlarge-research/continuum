@@ -1,0 +1,904 @@
+--- a/pkg/kubelet/kubelet.go
++++ b/pkg/kubelet/kubelet.go
+@@ -1878,7 +1878,9 @@
+ 	}
+ 
+ 	// Make data directories for the pod
+-	klog.Infof("%s [CONTINUUM] 0504 Make data directories pod=%s", time.Now().UnixNano(), klog.KObj(pod))
++	continuumWall0504 := time.Now().UnixNano()
++	klog.Infof("%s [CONTINUUM] 0504 Make data directories pod=%s", continuumWall0504, klog.KObj(pod))
++	continuumEmitR04SyncRecord(continuumR04SyncRecord(ctx, pod, "0504", "make_pod_data_dirs", continuumWall0504))
+ 	if err := kl.makePodDataDirs(pod); err != nil {
+ 		kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToMakePodDataDirectories, "error making pod data directories: %v", err)
+ 		klog.ErrorS(err, "Unable to make pod data directories for pod", "pod", klog.KObj(pod))
+@@ -1918,7 +1920,9 @@
+ 	}
+ 
+ 	// Call the container runtime's SyncPod callback
+-	klog.Infof("%s [CONTINUUM] 0505 SyncPod pod=%s", time.Now().UnixNano(), klog.KObj(pod))
++	continuumWall0505 := time.Now().UnixNano()
++	klog.Infof("%s [CONTINUUM] 0505 SyncPod pod=%s", continuumWall0505, klog.KObj(pod))
++	continuumEmitR04SyncRecord(continuumR04SyncRecord(ctx, pod, "0505", "runtime_sync_pod", continuumWall0505))
+ 	result := kl.containerRuntime.SyncPod(ctx, pod, podStatus, pullSecrets, kl.backOff)
+ 	kl.reasonCache.Update(pod.UID, result)
+ 	if err := result.Error(); err != nil {
+--- a/pkg/kubelet/kuberuntime/kuberuntime_container.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_container.go
+@@ -262,7 +262,9 @@
+ 	m.recordContainerEvent(pod, container, containerID, v1.EventTypeNormal, events.CreatedContainer, fmt.Sprintf("Created container %s", container.Name))
+ 
+ 	// Step 3: start the container.
+-	klog.Infof("%s [CONTINUUM] 0517 Start container pod=%s container=%s", time.Now().UnixNano(), klog.KObj(pod), container.Name)
++	continuumWall0517 := time.Now().UnixNano()
++	klog.Infof("%s [CONTINUUM] 0517 Start container pod=%s container=%s", continuumWall0517, klog.KObj(pod), container.Name)
++	continuumEmitR04StartRecord(continuumR04StartRecord(ctx, pod, continuumWall0517, (&kubecontainer.ContainerID{Type: m.runtimeName, ID: containerID}).String(), container.Name, containerConfig.GetMetadata().GetAttempt(), podSandboxID, podSandboxConfig.GetMetadata().GetAttempt()))
+ 	err = m.runtimeService.StartContainer(ctx, containerID)
+ 	if err != nil {
+ 		s, _ := grpcstatus.FromError(err)
+--- a/pkg/kubelet/kuberuntime/kuberuntime_container_test.go
++++ b/pkg/kubelet/kuberuntime/kuberuntime_container_test.go
+@@ -352,6 +352,7 @@
+ 
+ 	testPod := &v1.Pod{
+ 		ObjectMeta: metav1.ObjectMeta{
++			UID:       "lifecycle-pod-uid",
+ 			Name:      "bar",
+ 			Namespace: "default",
+ 		},
+@@ -509,6 +510,19 @@
+ 		if traceRecords[0]["pod_uid"] != string(testPod.UID) || !strings.HasPrefix(traceRecords[0]["container_id"].(string), m.runtimeName+"://") {
+ 			t.Fatal("actual Pod/CRI binding missing")
+ 		}
++		r04Text := strings.ReplaceAll(traceLogs.String(), "[CONTINUUM-R04-CORRELATED-v1] ", "[CONTINUUM-R03-CORRELATED-v1] ")
++		allRecords := continuumRuntimeTestRecords(t, r04Text)
++		if len(allRecords) != 2 || allRecords[0]["event"] != "0517" || allRecords[1]["event"] != "container_start_result" {
++			t.Fatalf("pre-start and result ordering missing: %v", allRecords)
++		}
++		for _, key := range []string{"sync_id", "pod_uid", "container_id", "container_name", "container_attempt", "sandbox_id", "sandbox_attempt"} {
++			if allRecords[0][key] != allRecords[1][key] {
++				t.Fatalf("start/result %s mismatch", key)
++			}
++		}
++		if _, exists := allRecords[0]["success"]; exists {
++			t.Fatal("pre-start marker claims success")
++		}
+ 
+ 	})
+ }
+--- a/staging/src/k8s.io/kubectl/pkg/cmd/create/create.go
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/create/create.go
+@@ -23,6 +23,7 @@
+ 	"net/url"
+ 	"runtime"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/spf13/cobra"
+ 	"k8s.io/klog/v2"
+@@ -276,15 +277,16 @@
+ 		}
+ 
+ 		if o.DryRunStrategy != cmdutil.DryRunClient {
+-			obj, err := resource.
+-				NewHelper(info.Client, info.Mapping).
++			helper := resource.NewHelper(info.Client, info.Mapping).
+ 				DryRun(o.DryRunStrategy == cmdutil.DryRunServer).
+ 				WithFieldManager(o.fieldManager).
+-				WithFieldValidation(o.ValidationDirective).
+-				Create(info.Namespace, true, info.Object)
++				WithFieldValidation(o.ValidationDirective)
++			continuumWall0401 := time.Now().UnixNano()
++			obj, err := helper.Create(info.Namespace, true, info.Object)
+ 			if err != nil {
+ 				return cmdutil.AddSourceToErr("creating", info.Source, err)
+ 			}
++			continuumEmitR04CreateRecord(continuumR04CreateRecord(obj, o.DryRunStrategy, continuumWall0401))
+ 			info.Refresh(obj, true)
+ 		}
+ 
+--- a/staging/src/k8s.io/apiserver/pkg/server/filters/priority-and-fairness.go
++++ b/staging/src/k8s.io/apiserver/pkg/server/filters/priority-and-fairness.go
+@@ -140,6 +140,9 @@
+ 			return workEstimate
+ 		}
+ 
++		// Handle and its zero-argument execute closure must share this carrier.
++		ctx = apirequest.WithContinuumR04(ctx)
++		r = r.WithContext(ctx)
+ 		var served bool
+ 		isMutatingRequest := !nonMutatingRequestVerbs.Has(requestInfo.Verb)
+ 		noteExecutingDelta := func(delta int32) {
+--- a/staging/src/k8s.io/apiserver/pkg/util/flowcontrol/apf_filter.go
++++ b/staging/src/k8s.io/apiserver/pkg/util/flowcontrol/apf_filter.go
+@@ -188,7 +188,9 @@
+ 		//			UID:"",
+ 		// 			Groups:[]string{"system:masters", "system:authenticated"},
+ 		//			Extra:map[string][]string(nil)}}
+-		klog.Infof("%s [CONTINUUM] 0200", time.Now().UnixNano())
++		wall := time.Now().UnixNano()
++		klog.Infof("%s [CONTINUUM] 0200", wall)
++		endpointsrequest.CaptureContinuumR04(ctx, "0200", wall)
+ 	} else if requestDigest.RequestInfo.Verb == "create" &&
+ 		requestDigest.RequestInfo.Namespace == "default" &&
+ 		requestDigest.RequestInfo.Resource == "pods" &&
+@@ -215,12 +217,13 @@
+ 		// 			UID:"7f26f97f-9541-48d0-860e-a8517db5489d",
+ 		// 			Groups:[]string{"system:serviceaccounts", "system:serviceaccounts:kube-system", "system:authenticated"},
+ 		// 			Extra:map[string][]string(nil)}}
+-		klog.Infof("%s [CONTINUUM] 0202", time.Now().UnixNano())
++		wall := time.Now().UnixNano()
++		klog.Infof("%s [CONTINUUM] 0202", wall)
++		endpointsrequest.CaptureContinuumR04(ctx, "0202", wall)
+ 	} else if requestDigest.RequestInfo.Verb == "create" &&
+ 		requestDigest.RequestInfo.Namespace == "default" &&
+ 		requestDigest.RequestInfo.Resource == "pods" &&
+ 		requestDigest.RequestInfo.Subresource == "binding" &&
+-		strings.Contains(requestDigest.RequestInfo.Name, "empty") &&
+ 		requestDigest.User.GetName() == "system:kube-scheduler" {
+ 		// Scheduler creates the binding from pod to node
+ 		//
+@@ -242,7 +245,11 @@
+ 		// 			UID:"",
+ 		// 			Groups:[]string{"system:authenticated"},
+ 		// 			Extra:map[string][]string(nil)}}
+-		klog.Infof("%s [CONTINUUM] 0204", time.Now().UnixNano())
++		wall := time.Now().UnixNano()
++		if strings.Contains(requestDigest.RequestInfo.Name, "empty") {
++			klog.Infof("%s [CONTINUUM] 0204", wall)
++		}
++		endpointsrequest.CaptureContinuumR04(ctx, "0204", wall)
+ 	}
+ 
+ 	fs, pl, isExempt, req, startWaitingTime := cfgCtlr.startRequest(ctx, requestDigest, noteFn, workEstimator, queueNoteFn)
+--- a/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go
+@@ -223,6 +223,7 @@
+ 			return
+ 		}
+ 		span.AddEvent("Write to database call succeeded", attribute.Int("len", len(body)))
++		request.EmitContinuumR04Record(continuumR04CreatedRecord(ctx, scope, result, options))
+ 
+ 		code := http.StatusCreated
+ 		status, ok := result.(*metav1.Status)
+--- a/pkg/registry/core/pod/storage/storage.go
++++ b/pkg/registry/core/pod/storage/storage.go
+@@ -27,6 +27,7 @@
+ 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+ 	"k8s.io/apimachinery/pkg/runtime"
+ 	"k8s.io/apimachinery/pkg/types"
++	"k8s.io/apiserver/pkg/endpoints/request"
+ 	"k8s.io/apiserver/pkg/registry/generic"
+ 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
+ 	"k8s.io/apiserver/pkg/registry/rest"
+@@ -219,7 +220,8 @@
+ 		}
+ 	}
+ 
+-	err = r.store.Storage.GuaranteedUpdate(ctx, podKey, &api.Pod{}, false, preconditions, storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
++	storedPod := &api.Pod{}
++	err = r.store.Storage.GuaranteedUpdate(ctx, podKey, storedPod, false, preconditions, storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
+ 		pod, ok := obj.(*api.Pod)
+ 		if !ok {
+ 			return nil, fmt.Errorf("unexpected object: %#v", obj)
+@@ -248,6 +250,9 @@
+ 		finalPod = pod
+ 		return pod, nil
+ 	}), dryRun, nil)
++	if err == nil && !dryRun {
++		request.EmitContinuumR04Record(request.ContinuumR04Record(ctx, "0204", "Pod", storedPod))
++	}
+ 	return finalPod, err
+ }
+ 
+--- /dev/null
++++ b/pkg/kubelet/continuum_r04.go
+@@ -0,0 +1,36 @@
++package kubelet
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++
++	v1 "k8s.io/api/core/v1"
++	"k8s.io/klog/v2"
++	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
++)
++
++// Runtime identity is available only in later records for the same sync.
++func continuumR04SyncRecord(ctx context.Context, pod *v1.Pod, event, phase string, wallNS int64) map[string]interface{} {
++	id, ok := ctx.Value(kubetypes.ContinuumSyncTraceKey{}).(uint64)
++	if !ok || id == 0 || pod == nil || pod.UID == "" {
++		return nil
++	}
++	return map[string]interface{}{
++		"schema_version": 1, "event": event, "phase": phase, "wall_ns": wallNS,
++		"component": "kubelet", "pid": os.Getpid(), "local_event_id": id, "sync_id": id,
++		"namespace": pod.Namespace, "pod_name": pod.Name, "pod_uid": string(pod.UID), "resource_version": pod.ResourceVersion,
++	}
++}
++
++func continuumEmitR04SyncRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R04-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R04-CORRELATED-v1] %s", raw)
++}
+--- /dev/null
++++ b/pkg/kubelet/continuum_r04_test.go
+@@ -0,0 +1,29 @@
++package kubelet
++
++import (
++	"context"
++	"testing"
++
++	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
++)
++
++func TestContinuumR04SyncBoundIdentity(t *testing.T) {
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", UID: "uid"}}
++	ctx := context.WithValue(context.Background(), kubetypes.ContinuumSyncTraceKey{}, uint64(17))
++	for _, event := range []string{"0504", "0505"} {
++		r := continuumR04SyncRecord(ctx, pod, event, "pre_operation", 123)
++		if r["sync_id"] != uint64(17) || r["pod_uid"] != "uid" || r["wall_ns"] != int64(123) || r["event"] != event {
++			t.Fatalf("lost boundary identity: %v", r)
++		}
++		for _, absent := range []string{"container_id", "sandbox_id", "container_attempt", "sandbox_attempt", "success"} {
++			if _, ok := r[absent]; ok {
++				t.Fatalf("invented unavailable %s", absent)
++			}
++		}
++	}
++	if continuumR04SyncRecord(context.Background(), pod, "0504", "", 1) != nil || continuumR04SyncRecord(ctx, nil, "0504", "", 1) != nil {
++		t.Fatal("unbound record emitted")
++	}
++}
+--- /dev/null
++++ b/pkg/kubelet/kuberuntime/continuum_r04.go
+@@ -0,0 +1,35 @@
++package kuberuntime
++
++import (
++	"context"
++	"encoding/json"
++
++	v1 "k8s.io/api/core/v1"
++	"k8s.io/klog/v2"
++)
++
++func continuumR04StartRecord(ctx context.Context, pod *v1.Pod, wallNS int64, containerID, containerName string, containerAttempt uint32, sandboxID string, sandboxAttempt uint32) map[string]interface{} {
++	if pod == nil || pod.UID == "" || containerID == "" || sandboxID == "" {
++		return nil
++	}
++	record := continuumRuntimeRecord(ctx, pod, "0517", wallNS, false, "", containerID, containerName, containerAttempt, sandboxID, sandboxAttempt)
++	if record == nil {
++		return nil
++	}
++	delete(record, "success")
++	delete(record, "stage")
++	record["phase"] = "pre_start_container"
++	return record
++}
++
++func continuumEmitR04StartRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R04-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R04-CORRELATED-v1] %s", raw)
++}
+--- /dev/null
++++ b/pkg/kubelet/kuberuntime/continuum_r04_test.go
+@@ -0,0 +1,25 @@
++package kuberuntime
++
++import (
++	"context"
++	"testing"
++
++	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	continuumtypes "k8s.io/kubernetes/pkg/kubelet/types"
++)
++
++func TestContinuumR04StartBoundAttempt(t *testing.T) {
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "pod", UID: "uid"}}
++	ctx := context.WithValue(context.Background(), continuumtypes.ContinuumSyncTraceKey{}, uint64(17))
++	r := continuumR04StartRecord(ctx, pod, 123, "containerd://actual", "selected", 2, "sandbox", 3)
++	if r["sync_id"] != uint64(17) || r["pod_uid"] != "uid" || r["wall_ns"] != int64(123) || r["container_id"] != "containerd://actual" || r["container_attempt"] != uint32(2) || r["sandbox_id"] != "sandbox" || r["sandbox_attempt"] != uint32(3) {
++		t.Fatalf("lost exact attempt binding: %v", r)
++	}
++	if _, exists := r["success"]; exists {
++		t.Fatal("pre-start event claims result")
++	}
++	if continuumR04StartRecord(context.Background(), pod, 1, "actual", "selected", 0, "sandbox", 0) != nil || continuumR04StartRecord(ctx, pod, 1, "", "selected", 0, "sandbox", 0) != nil {
++		t.Fatal("unbound start emitted")
++	}
++}
+--- /dev/null
++++ b/pkg/registry/core/pod/storage/continuum_r04_test.go
+@@ -0,0 +1,113 @@
++package storage
++
++import (
++	"bytes"
++	"context"
++	"encoding/json"
++	"errors"
++	"strings"
++	"testing"
++
++	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apiserver/pkg/endpoints/request"
++	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
++	apistorage "k8s.io/apiserver/pkg/storage"
++	"k8s.io/klog/v2"
++	"k8s.io/kubernetes/pkg/api/legacyscheme"
++	api "k8s.io/kubernetes/pkg/apis/core"
++)
++
++// Embed the unused storage methods; these tests exercise only binding's update.
++type continuumR04BindingStorage struct {
++	apistorage.Interface
++	finalError bool
++	updates    int
++}
++
++func (f *continuumR04BindingStorage) Get(ctx context.Context, key string, opts apistorage.GetOptions, out runtime.Object) error {
++	*out.(*api.Pod) = api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kata-run-measured-pod", Namespace: "default", UID: "stored-uid", ResourceVersion: "1"}}
++	return nil
++}
++
++func (f *continuumR04BindingStorage) Versioner() apistorage.Versioner {
++	return apistorage.APIObjectVersioner{}
++}
++
++func (f *continuumR04BindingStorage) GuaranteedUpdate(ctx context.Context, key string, out runtime.Object, ignoreNotFound bool, preconditions *apistorage.Preconditions, update apistorage.UpdateFunc, cached runtime.Object) error {
++	for _, version := range []string{"1", "2"} {
++		pod := &api.Pod{ObjectMeta: metav1.ObjectMeta{Name: "kata-run-measured-pod", Namespace: "default", UID: "stored-uid", ResourceVersion: version}}
++		updated, _, err := update(pod, apistorage.ResponseMeta{})
++		if err != nil {
++			return err
++		}
++		f.updates++
++		if version == "2" {
++			*out.(*api.Pod) = *updated.(*api.Pod).DeepCopy()
++		}
++	}
++	if f.finalError {
++		return errors.New("terminal update failure after retry")
++	}
++	out.(*api.Pod).ResourceVersion = "99"
++	return nil
++}
++
++func TestContinuumR04BindingCommittedResult(t *testing.T) {
++	for _, tc := range []struct {
++		name               string
++		dryRun, finalError bool
++	}{{"commit_after_retry", false, false}, {"terminal_error_after_retry", false, true}, {"dry_run", true, false}} {
++		t.Run(tc.name, func(t *testing.T) {
++			state := klog.CaptureState()
++			defer state.Restore()
++			var logs bytes.Buffer
++			klog.ClearLogger()
++			klog.LogToStderr(false)
++			klog.SetOutput(&logs)
++			fake := &continuumR04BindingStorage{finalError: tc.finalError}
++			binding := &BindingREST{store: &genericregistry.Store{
++				KeyFunc: func(ctx context.Context, name string) (string, error) { return "/pods/default/" + name, nil },
++				Storage: genericregistry.DryRunnableStorage{Storage: fake, Codec: legacyscheme.Codecs.LegacyCodec(v1.SchemeGroupVersion)},
++			}}
++			ctx := request.WithContinuumR04(context.Background())
++			request.CaptureContinuumR04(ctx, "0204", 123)
++			returned, err := binding.setPodHostAndAnnotations(ctx, "", "", "kata-run-measured-pod", "worker", nil, tc.dryRun)
++			if (err != nil) != tc.finalError {
++				t.Fatalf("unexpected binding outcome: %v", err)
++			}
++			klog.Flush()
++			var records []map[string]interface{}
++			for _, line := range strings.Split(logs.String(), "\n") {
++				parts := strings.SplitN(line, "[CONTINUUM-R04-CORRELATED-v1] ", 2)
++				if len(parts) != 2 {
++					continue
++				}
++				var record map[string]interface{}
++				if err := json.Unmarshal([]byte(parts[1]), &record); err != nil {
++					t.Fatal(err)
++				}
++				records = append(records, record)
++			}
++			if tc.dryRun || tc.finalError {
++				if len(records) != 0 {
++					t.Fatalf("unsuccessful/dry binding emitted: %v", records)
++				}
++			} else {
++				if len(records) != 1 || records[0]["pod_uid"] != "stored-uid" || records[0]["resource_version"] != "99" || records[0]["event"] != "0204" || records[0]["wall_ns"] != float64(123) {
++					t.Fatalf("expected one committed-result association: %v", records)
++				}
++				if returned.ResourceVersion != "2" || returned.Spec.NodeName != "worker" {
++					t.Fatal("original callback return semantics changed")
++				}
++			}
++			if !tc.dryRun && fake.updates != 2 {
++				t.Fatal("retry path was not exercised")
++			}
++			if tc.dryRun && fake.updates != 0 {
++				t.Fatal("dry run reached persistent update")
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/continuum_r04.go
+@@ -0,0 +1,46 @@
++package handlers
++
++import (
++	"context"
++
++	"k8s.io/apimachinery/pkg/api/meta"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apiserver/pkg/endpoints/request"
++	"k8s.io/apiserver/pkg/util/dryrun"
++)
++
++func continuumR04CreatedRecord(ctx context.Context, scope *RequestScope, obj runtime.Object, options *metav1.CreateOptions) map[string]interface{} {
++	if scope.Subresource != "" || scope.Typer == nil || options == nil || dryrun.IsDryRun(options.DryRun) || obj == nil {
++		return nil
++	}
++	event := ""
++	if scope.Kind.Group == "batch" && scope.Kind.Kind == "Job" {
++		event = "0200"
++	}
++	if scope.Kind.Group == "" && scope.Kind.Kind == "Pod" {
++		event = "0202"
++	}
++	if event == "" {
++		return nil
++	}
++	kinds, _, err := scope.Typer.ObjectKinds(obj)
++	if err != nil {
++		return nil
++	}
++	matched := false
++	for _, kind := range kinds {
++		if kind.Group == scope.Kind.Group && kind.Kind == scope.Kind.Kind {
++			matched = true
++			break
++		}
++	}
++	if !matched {
++		return nil
++	}
++	accessor, err := meta.Accessor(obj)
++	if err != nil {
++		return nil
++	}
++	return request.ContinuumR04Record(ctx, event, scope.Kind.Kind, accessor)
++}
+--- /dev/null
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/continuum_r04_test.go
+@@ -0,0 +1,64 @@
++package handlers
++
++import (
++	"context"
++	"testing"
++
++	batchv1 "k8s.io/api/batch/v1"
++	v1 "k8s.io/api/core/v1"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/apimachinery/pkg/runtime/schema"
++	"k8s.io/apiserver/pkg/endpoints/request"
++)
++
++func TestContinuumR04SuccessfulTypedCreate(t *testing.T) {
++	scheme := runtime.NewScheme()
++	if err := batchv1.AddToScheme(scheme); err != nil {
++		t.Fatal(err)
++	}
++	if err := v1.AddToScheme(scheme); err != nil {
++		t.Fatal(err)
++	}
++	controller := true
++	pod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "actual-pod", UID: "pod-uid", ResourceVersion: "22", OwnerReferences: []metav1.OwnerReference{{APIVersion: "batch/v1", Kind: "Job", UID: "owner-job-uid", Controller: &controller}}}}
++	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Name: "actual-job", UID: "job-uid", ResourceVersion: "11"}}
++	for _, tc := range []struct {
++		event, group, kind, uidKey, uid string
++		obj                             runtime.Object
++	}{
++		{"0200", "batch", "Job", "job_uid", "job-uid", job},
++		{"0202", "", "Pod", "pod_uid", "pod-uid", pod},
++	} {
++		t.Run(tc.event, func(t *testing.T) {
++			scope := &RequestScope{Kind: schema.GroupVersionKind{Group: tc.group, Version: "v1", Kind: tc.kind}, Typer: scheme}
++			ctx := request.WithContinuumR04(context.Background())
++			request.CaptureContinuumR04(ctx, tc.event, 123)
++			if continuumR04CreatedRecord(ctx, scope, tc.obj, &metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}}) != nil {
++				t.Fatal("dry-run emitted")
++			}
++			if continuumR04CreatedRecord(ctx, scope, nil, &metav1.CreateOptions{}) != nil {
++				t.Fatal("missing successful result emitted")
++			}
++			scope.Subresource = "binding"
++			if continuumR04CreatedRecord(ctx, scope, tc.obj, &metav1.CreateOptions{}) != nil {
++				t.Fatal("subresource emitted ordinary-create event")
++			}
++			scope.Subresource = ""
++			wrong := runtime.Object(pod)
++			if tc.kind == "Pod" {
++				wrong = job
++			}
++			if continuumR04CreatedRecord(ctx, scope, wrong, &metav1.CreateOptions{}) != nil {
++				t.Fatal("route/result type mismatch accepted")
++			}
++			r := continuumR04CreatedRecord(ctx, scope, tc.obj, &metav1.CreateOptions{})
++			if r[tc.uidKey] != tc.uid || r["wall_ns"] != int64(123) {
++				t.Fatalf("actual result missing: %v", r)
++			}
++			if tc.kind == "Pod" && (r["owner_job_uid"] != "owner-job-uid" || r["owner_controller"] != true) {
++				t.Fatalf("owner binding missing: %v", r)
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/request/continuum_r04.go
+@@ -0,0 +1,93 @@
++package request
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"sync"
++	"sync/atomic"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/klog/v2"
++)
++
++type continuumR04Key struct{}
++
++type continuumR04State struct {
++	mu        sync.Mutex
++	event     string
++	wallNS    int64
++	id        uint64
++	completed bool
++}
++
++var continuumR04Sequence uint64
++
++// WithContinuumR04 installs fresh request-local state before APF dispatch.
++func WithContinuumR04(ctx context.Context) context.Context {
++	return context.WithValue(ctx, continuumR04Key{}, &continuumR04State{})
++}
++
++// CaptureContinuumR04 preserves the first selected APF arrival boundary.
++func CaptureContinuumR04(ctx context.Context, event string, wallNS int64) {
++	state, ok := ctx.Value(continuumR04Key{}).(*continuumR04State)
++	if !ok || ctx.Err() != nil || wallNS <= 0 || (event != "0200" && event != "0202" && event != "0204") {
++		return
++	}
++	state.mu.Lock()
++	defer state.mu.Unlock()
++	if state.event != "" {
++		return
++	}
++	state.event, state.wallNS = event, wallNS
++	state.id = atomic.AddUint64(&continuumR04Sequence, 1)
++}
++
++// ContinuumR04Record consumes a successful typed result once. Names are metadata,
++// never lookup keys; no body or cross-request object registry is retained.
++func ContinuumR04Record(ctx context.Context, event, kind string, obj metav1.Object) map[string]interface{} {
++	if event != "0200" && event != "0202" && event != "0204" {
++		return nil
++	}
++	state, ok := ctx.Value(continuumR04Key{}).(*continuumR04State)
++	if !ok || ctx.Err() != nil || obj == nil || obj.GetUID() == "" {
++		return nil
++	}
++	if (event == "0200" && kind != "Job") || ((event == "0202" || event == "0204") && kind != "Pod") {
++		return nil
++	}
++	state.mu.Lock()
++	defer state.mu.Unlock()
++	if state.event != event || state.completed {
++		return nil
++	}
++	state.completed = true
++	record := map[string]interface{}{
++		"schema_version": 1, "event": event, "phase": "apf_arrival", "wall_ns": state.wallNS,
++		"component": "apiserver", "pid": os.Getpid(), "local_event_id": state.id, "request_id": state.id,
++		"namespace": obj.GetNamespace(), "resource_version": obj.GetResourceVersion(),
++	}
++	if kind == "Job" {
++		record["job_name"], record["job_uid"] = obj.GetName(), string(obj.GetUID())
++	} else {
++		record["pod_name"], record["pod_uid"] = obj.GetName(), string(obj.GetUID())
++		record["owner_job_uid"], record["owner_kind"], record["owner_controller"] = nil, nil, nil
++		if owner := metav1.GetControllerOf(obj); owner != nil && owner.APIVersion == "batch/v1" && owner.Kind == "Job" && owner.UID != "" {
++			record["owner_job_uid"], record["owner_kind"], record["owner_controller"] = string(owner.UID), owner.Kind, true
++		}
++	}
++	return record
++}
++
++// EmitContinuumR04Record keeps the separately versioned producer stream.
++func EmitContinuumR04Record(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R04-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R04-CORRELATED-v1] %s", raw)
++}
+--- /dev/null
++++ b/staging/src/k8s.io/apiserver/pkg/endpoints/request/continuum_r04_test.go
+@@ -0,0 +1,78 @@
++package request
++
++import (
++	"context"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++)
++
++func TestContinuumR04RequestIsolationAndWriteOnce(t *testing.T) {
++	obj := &metav1.ObjectMeta{Name: "same-name", Namespace: "default", UID: "actual-uid", ResourceVersion: "17"}
++	first, second := WithContinuumR04(context.Background()), WithContinuumR04(context.Background())
++	CaptureContinuumR04(first, "0200", 123)
++	CaptureContinuumR04(first, "0202", 999)
++	if ContinuumR04Record(second, "0200", "Job", obj) != nil || ContinuumR04Record(first, "0202", "Pod", obj) != nil || ContinuumR04Record(first, "0200", "Pod", obj) != nil {
++		t.Fatal("request or event/type association crossed")
++	}
++	r := ContinuumR04Record(first, "0200", "Job", obj)
++	if r["wall_ns"] != int64(123) || r["job_uid"] != "actual-uid" || r["resource_version"] != "17" {
++		t.Fatalf("lost arrival/result association: %v", r)
++	}
++	if ContinuumR04Record(first, "0200", "Job", obj) != nil {
++		t.Fatal("duplicate result emitted")
++	}
++	CaptureContinuumR04(second, "0200", 456)
++	r2 := ContinuumR04Record(second, "0200", "Job", obj)
++	if r2["request_id"] == r["request_id"] || r2["wall_ns"] != int64(456) {
++		t.Fatal("separate requests shared state")
++	}
++}
++
++func TestContinuumR04ConcurrentCompletionAndCapture(t *testing.T) {
++	ctx := WithContinuumR04(context.Background())
++	var wg sync.WaitGroup
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); CaptureContinuumR04(ctx, "0204", 123) }()
++	}
++	wg.Wait()
++	obj := &metav1.ObjectMeta{Name: "kata-measured-pod", UID: "pod-uid"}
++	var emitted int32
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if ContinuumR04Record(ctx, "0204", "Pod", obj) != nil {
++				atomic.AddInt32(&emitted, 1)
++			}
++		}()
++	}
++	wg.Wait()
++	if emitted != 1 {
++		t.Fatalf("wanted one completion, got %d", emitted)
++	}
++}
++
++func TestContinuumR04CancellationAndMissingIdentity(t *testing.T) {
++	obj := &metav1.ObjectMeta{UID: "uid"}
++	ctx, cancel := context.WithCancel(WithContinuumR04(context.Background()))
++	CaptureContinuumR04(ctx, "0202", 123)
++	cancel()
++	if ContinuumR04Record(ctx, "0202", "Pod", obj) != nil {
++		t.Fatal("canceled request emitted")
++	}
++	ctx = WithContinuumR04(context.Background())
++	if ContinuumR04Record(ctx, "", "Pod", obj) != nil || ContinuumR04Record(ctx, "0202", "Pod", obj) != nil {
++		t.Fatal("unexecuted boundary emitted")
++	}
++	CaptureContinuumR04(ctx, "0202", 123)
++	if ContinuumR04Record(ctx, "0202", "Pod", &metav1.ObjectMeta{}) != nil {
++		t.Fatal("invented UID")
++	}
++	if ContinuumR04Record(ctx, "0202", "Pod", obj) == nil {
++		t.Fatal("invalid result consumed valid completion")
++	}
++}
+--- /dev/null
++++ b/staging/src/k8s.io/apiserver/pkg/server/filters/continuum_r04_test.go
+@@ -0,0 +1,73 @@
++package filters
++
++import (
++	"context"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++
++	flowcontrol "k8s.io/api/flowcontrol/v1beta3"
++	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
++	"k8s.io/apiserver/pkg/apis/flowcontrol/bootstrap"
++	"k8s.io/apiserver/pkg/authentication/user"
++	epmetrics "k8s.io/apiserver/pkg/endpoints/metrics"
++	apirequest "k8s.io/apiserver/pkg/endpoints/request"
++	utilflowcontrol "k8s.io/apiserver/pkg/util/flowcontrol"
++	fq "k8s.io/apiserver/pkg/util/flowcontrol/fairqueuing"
++	fcmetrics "k8s.io/apiserver/pkg/util/flowcontrol/metrics"
++	fcrequest "k8s.io/apiserver/pkg/util/flowcontrol/request"
++)
++
++type continuumR04APF struct {
++	fakeApfFilter
++	execute bool
++	cancel  context.CancelFunc
++}
++
++func (f *continuumR04APF) Handle(ctx context.Context, digest utilflowcontrol.RequestDigest, note func(*flowcontrol.FlowSchema, *flowcontrol.PriorityLevelConfiguration, string), estimate func() fcrequest.WorkEstimate, queue fq.QueueNoteFn, exec func()) {
++	note(bootstrap.MandatoryFlowSchemaCatchAll, bootstrap.MandatoryPriorityLevelConfigurationCatchAll, "")
++	apirequest.CaptureContinuumR04(ctx, "0200", 123)
++	if f.cancel != nil {
++		f.cancel()
++	}
++	if f.execute {
++		exec()
++	}
++}
++
++func TestContinuumR04APFRequestContextAndRejection(t *testing.T) {
++	epmetrics.Register()
++	fcmetrics.Register()
++	for _, tc := range []struct {
++		name            string
++		execute, cancel bool
++	}{{"executed", true, false}, {"rejected", false, false}, {"canceled", true, true}} {
++		t.Run(tc.name, func(t *testing.T) {
++			ctx, cancel := context.WithCancel(context.Background())
++			defer cancel()
++			f := &continuumR04APF{execute: tc.execute}
++			if tc.cancel {
++				f.cancel = cancel
++			}
++			var record map[string]interface{}
++			called := false
++			handler := WithPriorityAndFairness(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++				called = true
++				record = apirequest.ContinuumR04Record(r.Context(), "0200", "Job", &metav1.ObjectMeta{UID: "job-uid"})
++			}), nil, f, defaultRequestWorkEstimator)
++			ctx = apirequest.WithRequestInfo(ctx, &apirequest.RequestInfo{Verb: "create", Resource: "jobs"})
++			ctx = apirequest.WithUser(ctx, &user.DefaultInfo{Name: "kubernetes-admin"})
++			req := httptest.NewRequest(http.MethodPost, "/apis/batch/v1/namespaces/default/jobs", nil).WithContext(ctx)
++			handler.ServeHTTP(httptest.NewRecorder(), req)
++			if called != tc.execute {
++				t.Fatal("changed execution decision")
++			}
++			if (record != nil) != (tc.execute && !tc.cancel) {
++				t.Fatalf("wrong result after %s: %v", tc.name, record)
++			}
++			if record != nil && record["wall_ns"] != int64(123) {
++				t.Fatal("Handle and execute lost carrier")
++			}
++		})
++	}
++}
+--- /dev/null
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/create/continuum_r04.go
+@@ -0,0 +1,47 @@
++package create
++
++import (
++	"encoding/json"
++	"os"
++	"sync/atomic"
++
++	"k8s.io/apimachinery/pkg/api/meta"
++	"k8s.io/apimachinery/pkg/runtime"
++	"k8s.io/klog/v2"
++	cmdutil "k8s.io/kubectl/pkg/cmd/util"
++)
++
++var continuumR04CreateSequence uint64
++
++// Identity comes from the successful response; wallNS precedes the actual Create.
++func continuumR04CreateRecord(obj runtime.Object, dryRun cmdutil.DryRunStrategy, wallNS int64) map[string]interface{} {
++	if dryRun != cmdutil.DryRunNone || obj == nil {
++		return nil
++	}
++	gvk := obj.GetObjectKind().GroupVersionKind()
++	if gvk.Group != "batch" || gvk.Version != "v1" || gvk.Kind != "Job" {
++		return nil
++	}
++	accessor, err := meta.Accessor(obj)
++	if err != nil || accessor.GetUID() == "" {
++		return nil
++	}
++	id := atomic.AddUint64(&continuumR04CreateSequence, 1)
++	return map[string]interface{}{
++		"schema_version": 1, "event": "0401", "phase": "pre_create", "wall_ns": wallNS,
++		"component": "kubectl", "pid": os.Getpid(), "local_event_id": id,
++		"namespace": accessor.GetNamespace(), "job_name": accessor.GetName(), "job_uid": string(accessor.GetUID()), "resource_version": accessor.GetResourceVersion(),
++	}
++}
++
++func continuumEmitR04CreateRecord(record map[string]interface{}) {
++	if record == nil {
++		return
++	}
++	raw, err := json.Marshal(record)
++	if err != nil {
++		klog.ErrorS(err, "[CONTINUUM-R04-CORRELATED-v1] serialization failure")
++		return
++	}
++	klog.Infof("[CONTINUUM-R04-CORRELATED-v1] %s", raw)
++}
+--- /dev/null
++++ b/staging/src/k8s.io/kubectl/pkg/cmd/create/continuum_r04_test.go
+@@ -0,0 +1,37 @@
++package create
++
++import (
++	"testing"
++
++	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
++	cmdutil "k8s.io/kubectl/pkg/cmd/util"
++)
++
++func TestContinuumR04CreateSuccessfulJobOnly(t *testing.T) {
++	job := &unstructured.Unstructured{Object: map[string]interface{}{
++		"apiVersion": "batch/v1", "kind": "Job",
++		"metadata": map[string]interface{}{"namespace": "ns", "name": "job", "uid": "actual-uid", "resourceVersion": "42"},
++	}}
++	r := continuumR04CreateRecord(job, cmdutil.DryRunNone, 123)
++	if r["job_uid"] != "actual-uid" || r["wall_ns"] != int64(123) || r["event"] != "0401" || r["resource_version"] != "42" {
++		t.Fatalf("lost successful Job binding: %v", r)
++	}
++	for _, dryRun := range []cmdutil.DryRunStrategy{cmdutil.DryRunClient, cmdutil.DryRunServer} {
++		if continuumR04CreateRecord(job, dryRun, 123) != nil {
++			t.Fatal("dry run emitted")
++		}
++	}
++	if continuumR04CreateRecord(nil, cmdutil.DryRunNone, 123) != nil {
++		t.Fatal("missing response emitted")
++	}
++	job.SetUID("")
++	if continuumR04CreateRecord(job, cmdutil.DryRunNone, 123) != nil {
++		t.Fatal("missing UID emitted")
++	}
++	job.SetUID("pod-uid")
++	job.SetAPIVersion("v1")
++	job.SetKind("Pod")
++	if continuumR04CreateRecord(job, cmdutil.DryRunNone, 123) != nil {
++		t.Fatal("non-Job emitted")
++	}
++}

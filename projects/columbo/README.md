@@ -72,6 +72,12 @@ In this exact recovered source, `0514` occurs after sandbox handling and sandbox
 
 Before accepting a unique successful chain, analysis checks every terminal result for the selected process-local creation, queue and sync/container-name attempt. Duplicate or conflicting failure/success results hold, including pre-create failures with no container ID and creation failures with no Pod UID. A second result claiming the actual current container ID also holds even if its name or sync differs. Results missing the fields needed to distinguish their attempt cannot be assumed unrelated. Positively distinct create IDs, queue IDs, sync IDs or other container names remain raw auxiliary observations. The parser keeps all raw operands on rejection and returns `qualified=false`. Compilation, source-to-build, current identity, live collection and clock-discipline qualifications remain open.
 
+### R04 correlated successor
+
+Apply the R03 patch first and then the [R04 correlated successor patch](instrumentation/r04-correlated-v1.patch) against recovered Kubernetes upstream source `1b4ffff113e941f5197a7161b86e04f85ce40795`. The R03 patch SHA-256 is `142f104fbc21710a7cab6be3411fb66113e52fa730fbb4db112b9558bceeca1c`. The R04 patch contains 33,336 bytes and has SHA-256 `bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1`. This checked-in copy preserves the exact private successor bytes and patch context.
+
+The accepted controlled build reports `v1.27.0-16+1b4ffff113e941.r04corr1`. Its existing private source, build and artifact receipts retain their accepted scope. Native loading, clock bounds, complete timing joins, resource capture and all four CSV families remain due. [Private receipts and qualification limits](../../docs/rework_release_handoff.md#r04-raw-capture-and-r07-alternate-port-retry--november-24-2026)
+
 ## Portable artifact preparation
 
 The current `142f104f…` correlated derivative has a separately accepted source-functional candidate from the Go 1.20.3 clean build. The independent audit `6e4cf3aa…` records five package passes, seven selected tests and nine independently hashed outputs totaling 586,260,480 bytes. Root acceptance `6b6fc8b1…` is limited to those source outputs. Earlier formatting, partial-test and failed-build paragraphs retain their historical limits. Current Guest behavior, full Kubernetes tests, images, Ubuntu 22.04 physical-host acceptance and scientific timing remain open.
