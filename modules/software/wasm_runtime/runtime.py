@@ -47,6 +47,8 @@ def verify_artifacts(options):
     elif 'crun_wasmedge' in options:
         inputs = (('crun_wasmedge', descriptor.WASMEDGE_CRUN_BYTES),
                   ('libwasmedge', descriptor.WASMEDGE_LIBRARY_BYTES), ('libyajl', 51528))
+    elif 'crun_python' in options:
+        inputs = (('crun_python', descriptor.PYTHON_CRUN_BYTES), ('libyajl', 51528))
     else:
         inputs = (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528))
     for name, expected_size in inputs:
@@ -71,7 +73,8 @@ def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
     if 'benchmark' in plan.targets:
         benchmark = experiment.benchmark
-        arm = ('crun-wasmedge' if 'crun_wasmedge' in selection.config else
+        arm = ('crun-python' if 'crun_python' in selection.config else
+               'crun-wasmedge' if 'crun_wasmedge' in selection.config else
                'crun-wasmer' if 'crun_wasmer' in selection.config else
                'crun-wasmtime' if 'crun_wasmtime' in selection.config else
                'shim-wasmedge' if 'shim_wasmedge' in selection.config else
@@ -117,6 +120,11 @@ def base_recipe(selection, _registry_authority):
 
 def runtime_class(owner, *, arm='crun-wamr'):
     """One explicit name, created rather than updating or adopting an existing object."""
+    if arm == 'crun-python':
+        return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
+                'metadata': {'name': arm, 'annotations': {'io.continuum.owner': owner,
+                    'io.continuum.crun': descriptor.PYTHON_CRUN_SHA256,
+                    'io.continuum.embedded-commit': check_runtime.PYTHON_COMMIT}}, 'handler': arm}
     if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         shim = check_runtime.shim_spec(arm)
         return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
@@ -159,6 +167,7 @@ def prepare(context):
     shim = next((key for key in ('shim_wasmtime', 'shim_wasmer', 'shim_wasmedge')
                  if key in context.selection.config), None)
     arm = ('shim-'+shim.removeprefix('shim_') if shim else
+           'crun-python' if 'crun_python' in context.selection.config else
            'crun-wasmedge' if 'crun_wasmedge' in context.selection.config else
            'crun-wasmer' if 'crun_wasmer' in context.selection.config else
            'crun-wasmtime' if 'crun_wasmtime' in context.selection.config else 'crun-wamr')
@@ -166,6 +175,7 @@ def prepare(context):
     crun = check_runtime.crun_spec(arm) if not shim else None
     prefix = spec['prefix'] if shim else crun['prefix']
     files = (((shim, spec['name']),) if shim else
+             (('crun_python', 'crun'), ('libyajl', 'libyajl.so.2')) if arm == 'crun-python' else
              (('crun_wasmtime', 'crun'), ('libwasmtime', 'libwasmtime.so'),
               ('libyajl', 'libyajl.so.2')) if arm == 'crun-wasmtime' else
              (('crun_wasmer', 'crun'), ('libwasmer', 'libwasmer.so'),
@@ -185,7 +195,8 @@ def prepare(context):
                  'wasm_runtime_arm': arm,
                  'wasm_runtime_files': [{'name': name,
                      'mode': '0755' if key in (
-                         'crun', 'crun_wasmtime', 'crun_wasmer', 'crun_wasmedge', shim)
+                         'crun', 'crun_python', 'crun_wasmtime',
+                         'crun_wasmer', 'crun_wasmedge', shim)
                              else '0644'}
                      for key, name in files]}
 
@@ -273,7 +284,19 @@ def prepare(context):
                     'resolved_symbols': list(check_runtime.WASMEDGE_SYMBOLS),
                     'guest_runtime_qualified': False}.items()),
                     'Installed WasmEdge 0.14.0 provenance differs')
+            if arm == 'crun-python':
+                require(receipt['python_provenance'] == {
+                    'version': check_runtime.PYTHON_VERSION,
+                    'embedded_commit': check_runtime.PYTHON_COMMIT,
+                    'crun_sha256': descriptor.PYTHON_CRUN_SHA256, 'dirty_build': True,
+                    'source_correspondence_qualified': False, 'license_closure_qualified': False,
+                    'historical_equivalence': False, 'guest_runtime_qualified': False,
+                    'engine_library_loaded': False}, 'Installed native crun provenance differs')
             hashes = ((('bin/'+spec['name'], spec['sha256']),) if shim else
+                      (('bin/crun', crun['sha256']), ('lib/libyajl.so.2', descriptor.YAJL_SHA256),
+                       ('bin/crun-python', hashlib.sha256(check_runtime.WRAPPER_BYTES.replace(
+                           PREFIX.encode(), prefix.encode())).hexdigest()))
+                      if arm == 'crun-python' else
                       (('bin/crun', crun['sha256']),
                        ('lib/'+crun['library'], crun['library_sha256']),
                        ('lib/libyajl.so.2', descriptor.YAJL_SHA256)))
@@ -336,12 +359,13 @@ def check_loaded(live, *, arm='crun-wamr'):
                 and route.get('ContainerAnnotations', []) == []
                 and route.get('options') in (None, {}), 'Active Wasm shim handler differs')
         return
-    require(arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'),
+    require(arm in ('crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'),
             'Unsupported Wasm runtime arm')
     route = cri['runtimes'][arm]
     require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
             and route['runtimeType'] == 'io.containerd.runc.v2'
-            and route['PodAnnotations'] == ['module.wasm.image/variant']
+            and route['PodAnnotations'] == ([] if arm == 'crun-python'
+                                            else ['module.wasm.image/variant'])
             and route.get('ContainerAnnotations', []) == []
             and route['options']['BinaryName'] == check_runtime.crun_spec(arm)['wrapper']
             and route['options']['SystemdCgroup'] is True, 'Active WAMR handler differs')

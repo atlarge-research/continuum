@@ -23,7 +23,7 @@
             src: "{{ playbook_dir }}/yajl.LICENSE"
             dest: "{{ wasm_runtime_stage.path }}/yajl.LICENSE"
             mode: "0644"
-          when: wasm_runtime_arm in ['crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge']
+          when: wasm_runtime_arm in ['crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge']
 
         - name: Copy the exact Wasmtime v23 CAPI attribution
           ansible.builtin.copy:

@@ -79,6 +79,11 @@ WASMEDGE_PATCH = '0c3665aadcc79a958be8eeae5e19a5de1842bb0d92de950c01236586a9d8fb
 WASMEDGE_ARCHIVE_SHA256 = '06581fab7fbb7e8f07b5f867adadafbe6e33fa6d5f44d0ed23d52cd8aa83d559'
 WASMEDGE_NOTICE_SHA256 = 'c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4'
 WASMEDGE_NOTICE_SOURCE = '5b7a8deaacc1382d77676537daeb93fc9db8c756'
+PYTHON_CRUN_SHA256 = 'f9201099ae46573a30a30a7bf77b7ba1c4a0a97a690631784f805faf9fd871ad'
+PYTHON_CRUN_BYTES = 3473672
+PYTHON_PREFIX = '/opt/continuum/crun-python-f9201099ae46'
+PYTHON_VERSION = '1.15.0.0.0.55-a27ae-dirty'
+PYTHON_COMMIT = '2d478501c9e354480b3f9bf96a244b093e87bc94'
 WASMEDGE_SYMBOLS = (
     'WasmEdge_ModuleInstanceInitWASI', 'WasmEdge_ConfigureCreate', 'WasmEdge_ConfigureDelete',
     'WasmEdge_ConfigureAddProposal', 'WasmEdge_ConfigureAddHostRegistration',
@@ -111,6 +116,10 @@ WASMTIME_SYMBOLS = (
 
 def crun_spec(arm):
     """Select one closed derivative without changing the original WAMR defaults."""
+    if arm == 'crun-python':
+        return {'prefix': PYTHON_PREFIX, 'wrapper': PYTHON_PREFIX+'/bin/crun-python',
+                'sha256': PYTHON_CRUN_SHA256, 'bytes': PYTHON_CRUN_BYTES,
+                'version': PYTHON_VERSION, 'commit': PYTHON_COMMIT, 'feature': 'wamr'}
     if arm == 'crun-wamr':
         return {'prefix': PREFIX, 'wrapper': WRAPPER, 'sha256': CRUN_SHA256, 'bytes': 3503016,
                 'library': 'libiwasm.so', 'library_sha256': LIBRARY_SHA256,
@@ -250,9 +259,18 @@ def render(raw, *, arm='crun-wamr'):
                    'pod_annotations': ['module.wasm.image/variant'], 'container_annotations': [],
                    'options': {'BinaryName': selected['wrapper'], 'SystemdCgroup': True}}
         block = BLOCK if arm == 'crun-wamr' else BLOCK.replace('crun-wamr', arm).replace(
-            PREFIX, selected['prefix']).replace('0375d5e169e7', selected['patch']).replace(
+            PREFIX, selected['prefix']).replace('0375d5e169e7',
+                selected.get('patch', PYTHON_CRUN_SHA256[:12])).replace(
                 'WAMR', {'crun-wasmer': 'Wasmer 4.3.5', 'crun-wasmedge': 'WasmEdge 0.14.0'}
                 .get(arm, 'Wasmtime v23'))
+        if arm == 'crun-python':
+            handler['pod_annotations'] = []
+            block = (f'\n# Continuum recovered native crun Python {PYTHON_CRUN_SHA256[:12]}\n'
+                '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun-python]\n'
+                '  runtime_type = "io.containerd.runc.v2"\n'
+                '  pod_annotations = []\n  container_annotations = []\n'
+                '[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.crun-python.options]\n'
+                f'  BinaryName = "{selected["wrapper"]}"\n  SystemdCgroup = true\n')
     cri = before['plugins']['io.containerd.grpc.v1.cri']['containerd']
     require(before.get('version') == 2 and cri['default_runtime_name'] == 'runc'
             and cri['snapshotter'] == 'overlayfs'
@@ -268,6 +286,8 @@ def render(raw, *, arm='crun-wamr'):
 
 def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr'):
     """Validate native closure first; publish only new files and the additive stanza."""
+    # Keep the closed native-only branch beside the existing publication guards.
+    # pylint: disable=too-many-locals
     selected = crun_spec(arm)
     prefix = Path(selected['prefix'])
     require(not os.path.lexists(prefix), 'WAMR prefix already exists')
@@ -285,9 +305,11 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
         if arm == 'crun-wasmedge' and path.name == 'libwasmedge.so.0':
             return binary(path, digest, exact_size=WASMEDGE_LIBRARY_BYTES)
         return binary(path, digest)
-    artifacts = {name: admitted(stage/name, digest) for name, digest in (
+    members = ((('crun', selected['sha256']), ('libyajl.so.2', YAJL_SHA256))
+               if arm == 'crun-python' else (
         ('crun', selected['sha256']), (selected['library'], selected['library_sha256']),
-        ('libyajl.so.2', YAJL_SHA256))}
+        ('libyajl.so.2', YAJL_SHA256)))
+    artifacts = {name: admitted(stage/name, digest) for name, digest in members}
     notice = stage/'yajl.LICENSE'
     require(notice.lstat().st_size == 1197
             and hashlib.sha256(notice.read_bytes()).hexdigest() == YAJL_NOTICE_SHA256,
@@ -307,15 +329,18 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
     environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C', 'LC_ALL': 'C', 'LD_BIND_NOW': '1',
                    'LD_LIBRARY_PATH': str(stage)}
     probes = [checked(['/usr/bin/ldd', '-r', str(stage/name)], environment)
-              for name in ('crun', selected['library'], 'libyajl.so.2')]
+              for name in artifacts]
     private_yajl(probes[0]['stdout'], stage/'libyajl.so.2')
     version = checked([str(stage/'crun'), '--version'], environment)
-    require(version['stdout'].startswith(
+    version_prefix = ('crun version '+PYTHON_VERSION+'\ncommit: '+PYTHON_COMMIT+'\n'
+                      if arm == 'crun-python' else (
         'crun version '+selected['version']+'\n'
         'commit: bd480d8e2415102292a6484f76b6ed17e744d683+patch.'+selected['patch']+
-        ('+env.'+selected['env_patch'] if arm == 'crun-wasmer' else '')+'\n')
+        ('+env.'+selected['env_patch'] if arm == 'crun-wasmer' else '')+'\n'))
+    require(version['stdout'].startswith(version_prefix)
         and '+WASM:'+selected['feature'] in version['stdout'], 'WAMR version/features differ')
-    library = ctypes.CDLL(str(stage/selected['library']), mode=os.RTLD_NOW)
+    library = ctypes.CDLL(str(stage/selected['library']), mode=os.RTLD_NOW) \
+        if arm != 'crun-python' else None
     symbols = WASMEDGE_SYMBOLS if arm == 'crun-wasmedge' else (
         WASMER_SYMBOLS if arm == 'crun-wasmer' else (
         WASMTIME_SYMBOLS if arm == 'crun-wasmtime' else (
@@ -325,8 +350,9 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
                    'wasm_runtime_create_exec_env', 'wasm_runtime_call_wasm',
                    'wasm_runtime_get_exception', 'wasm_runtime_get_wasi_exit_code',
                    'wasm_runtime_destroy_exec_env', 'wasm_runtime_deinstantiate')))
-    for symbol in symbols:
-        getattr(library, symbol)
+    if arm != 'crun-python':
+        for symbol in symbols:
+            getattr(library, symbol)
     require(config.read_bytes() == raw, 'containerd config changed during WAMR admission')
     for parent in (prefix.parent, *prefix.parent.parents):
         if not os.path.lexists(parent):
@@ -338,10 +364,12 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
     prefix.mkdir(mode=0o755)
     for directory in ('bin', 'lib'):
         (prefix/directory).mkdir(mode=0o755)
-    for source, destination, mode in (('crun', 'bin/crun', 0o755),
-                                    (selected['library'], 'lib/'+selected['library'], 0o644),
+    files = (('crun', 'bin/crun', 0o755),
                                     ('libyajl.so.2', 'lib/libyajl.so.2', 0o644),
-                                    ('yajl.LICENSE', 'lib/yajl.LICENSE', 0o644)):
+                                    ('yajl.LICENSE', 'lib/yajl.LICENSE', 0o644))
+    if arm != 'crun-python':
+        files = (files[0], (selected['library'], 'lib/'+selected['library'], 0o644), *files[1:])
+    for source, destination, mode in files:
         target = prefix/destination
         shutil.copyfile(stage/source, target)
         target.chmod(mode)
@@ -389,6 +417,12 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
             'crun_sha256': WASMTIME_CRUN_SHA256, 'source_commit':
             'bd480d8e2415102292a6484f76b6ed17e744d683', 'patch_sha256': WASMTIME_PATCH,
             'resolved_symbols': list(symbols), 'guest_runtime_qualified': False}
+    if arm == 'crun-python':
+        receipt['python_provenance'] = {'version': PYTHON_VERSION, 'embedded_commit': PYTHON_COMMIT,
+            'crun_sha256': PYTHON_CRUN_SHA256, 'dirty_build': True,
+            'source_correspondence_qualified': False, 'license_closure_qualified': False,
+            'historical_equivalence': False, 'guest_runtime_qualified': False,
+            'engine_library_loaded': False}
     if arm == 'crun-wasmer':
         receipt['wasmer_provenance'] = {'version': '4.3.5', 'input_archive_sha256':
             WASMER_ARCHIVE_SHA256, 'library_member': 'lib/libwasmer.so',
@@ -471,10 +505,10 @@ def install_shim(stage, config=Path('/etc/containerd/config.toml'), *, arm='shim
 if __name__ == '__main__':
     require(len(sys.argv) in (2, 3), 'expected the owned staging directory and optional arm')
     cli_arm = sys.argv[2] if len(sys.argv) == 3 else 'crun-wamr'
-    require(cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge',
+    require(cli_arm in ('crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge',
                        'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
             'unsupported runtime arm')
-    if cli_arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
+    if cli_arm in ('crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
         install(Path(sys.argv[1]), arm=cli_arm)
     else:
         install_shim(Path(sys.argv[1]), arm=cli_arm)

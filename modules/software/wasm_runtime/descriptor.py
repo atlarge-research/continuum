@@ -36,6 +36,8 @@ WASMEDGE_CRUN_BYTES = 3487824
 WASMEDGE_LIBRARY_SHA256 = 'a4c384231f42795b8dfb475f553fc23f7a63db664fca7d6a13f649f2a8d2f7a7'
 WASMEDGE_LIBRARY_BYTES = 85256016
 WASMEDGE_PATCH = '0c3665aadcc79a958be8eeae5e19a5de1842bb0d92de950c01236586a9d8fb31'
+PYTHON_CRUN_SHA256 = 'f9201099ae46573a30a30a7bf77b7ba1c4a0a97a690631784f805faf9fd871ad'
+PYTHON_CRUN_BYTES = 3473672
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
@@ -61,6 +63,8 @@ def resolve_options(options, _path, _key):
     elif set(options) == {'crun_wasmedge', 'libwasmedge', 'libyajl'}:
         pins = (('crun_wasmedge', WASMEDGE_CRUN_SHA256),
                 ('libwasmedge', WASMEDGE_LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
+    elif set(options) == {'crun_python', 'libyajl'}:
+        pins = (('crun_python', PYTHON_CRUN_SHA256), ('libyajl', YAJL_SHA256))
     else:
         raise ValueError('wasm_runtime requires exactly one closed crun or shim artifact set')
     result = {}

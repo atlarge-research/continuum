@@ -24,7 +24,8 @@ def resolve_options(options, path, key):
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     expected = {**OPTIONS, 'arm': options.get('arm')}
     if (values != expected or expected['arm'] not in (
-            'runc-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge',
+            'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
+            'crun-wasmer', 'crun-wasmedge',
             'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
         or any(type(values[key]) is not type(value) for key, value in expected.items())):
         raise ValueError('wasm_memory admits only the exact ten-Pod startup arms')
@@ -34,11 +35,11 @@ def resolve_options(options, path, key):
                 for role, pin in pins.items()}
     pins = resolve_image_pins(pins, path, key+'.image_pins', {'worker'})
     pin = pins['worker']
-    selected = IMAGE_PIN if values['arm'] == 'runc-python' else WAMR_PIN
+    selected = IMAGE_PIN if values['arm'] in ('runc-python', 'crun-python') else WAMR_PIN
     if (pin['config_digest'] != selected['config_digest'] or
         pin['source_ref'].partition('@')[2] != selected['source_ref'].partition('@')[2] or
         (pin['source_ref'] != selected['source_ref'] and
-         (values['arm'] != 'runc-python' or
+         (values['arm'] not in ('runc-python', 'crun-python') or
           not pin['source_ref'].startswith('oci-archive:/')))):
         raise ValueError('wasm_memory requires its exact selected workload leaf/config')
     return {**values, 'image_pins': pins}
@@ -50,8 +51,9 @@ def _images(selection, owner, resources, _actions):
     if len(workers) != 1:
         raise ValueError('wasm_memory requires one assigned worker')
     pin = selection.config['image_pins']['worker']
-    wasm = selection.config['arm'] != 'runc-python'
+    wasm = selection.config['arm'] not in ('runc-python', 'crun-python')
     alias = {'runc-python': 'r12-python-control', 'crun-wamr': 'r12-wamr',
+             'crun-python': 'r12-crun-python',
              'crun-wasmtime': 'r12-crun-wasmtime',
              'crun-wasmer': 'r12-crun-wasmer',
              'crun-wasmedge': 'r12-crun-wasmedge',

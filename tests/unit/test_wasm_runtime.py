@@ -2,6 +2,7 @@
 
 # pylint: disable=missing-class-docstring,missing-function-docstring
 # pylint: disable=import-outside-toplevel
+# pylint: disable=too-many-public-methods
 from copy import deepcopy
 from dataclasses import replace
 import hashlib
@@ -26,6 +27,78 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_crun_python_exact_recovered_native_route_never_loads_engine(self):
+        from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
+        pins = {'crun_python': {'path': '/private/crun_exec',
+                               'sha256': descriptor.PYTHON_CRUN_SHA256},
+                'libyajl': {'path': '/private/libyajl', 'sha256': descriptor.YAJL_SHA256}}
+        self.assertEqual(descriptor.resolve_options(pins, 'fixture', 'config'), pins)
+        changed = deepcopy(pins)
+        changed['crun_python']['sha256'] = descriptor.CRUN_SHA256
+        with self.assertRaises(ValueError):
+            descriptor.resolve_options(changed, 'fixture', 'config')
+        before = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_bytes()
+        rendered = checker.render(before, arm='crun-python')
+        import tomllib
+        document = tomllib.loads(rendered.decode())
+        route = document['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes'].pop(
+            'crun-python')
+        self.assertEqual(route['pod_annotations'], [])
+        self.assertEqual(route['container_annotations'], [])
+        self.assertEqual(document, tomllib.loads(before.decode()))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-crun-python-pods010.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            software = yaml.safe_load((root/'software.yaml').read_bytes())
+            software['software']['modules'].append({'id': 'native-crun', 'type': 'wasm_runtime',
+                'assign_to': {'match': {'tier': 'cloud'}}, 'config': pins})
+            (root/'software.yaml').write_text(yaml.safe_dump(software))
+            (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
+            locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id,
+                             'wasm_memory')
+            stage, prefix = root/'stage', root/'private-python'
+            stage.mkdir()
+            for name in ('crun', 'libyajl.so.2'):
+                (stage/name).write_bytes(b'exact synthetic artifact')
+            (stage/'yajl.LICENSE').write_bytes((ROOT/
+                'modules/software/wasm_runtime/yajl.LICENSE').read_bytes())
+            config = root/'config.toml'
+            config.write_bytes(before)
+            original_stat = Path.lstat
+            def metadata(path):
+                info = original_stat(path)
+                if path == config or path in prefix.parents:
+                    return SimpleNamespace(st_mode=info.st_mode & ~0o022,
+                                           st_nlink=info.st_nlink, st_uid=0)
+                return info
+            def probe(argv, _environment):
+                if argv[0] == '/usr/bin/ldd':
+                    library = prefix/'lib' if Path(argv[-1]).parent.name == 'bin' else stage
+                    return {'stdout': 'libyajl.so.2 => '+str(library/'libyajl.so.2')+' (0x123)\n'}
+                return {'stdout': 'crun version 1.15.0.0.0.55-a27ae-dirty\n'
+                    'commit: 2d478501c9e354480b3f9bf96a244b093e87bc94\n+WASM:wamr\n'}
+            with patch.object(checker, 'PYTHON_PREFIX', str(prefix)), \
+                    patch.object(Path, 'lstat', metadata), \
+                    patch.object(checker, 'binary', side_effect=lambda _p, digest: {
+                        'sha256': digest, 'bytes': 1}), \
+                    patch.object(checker, 'checked', side_effect=probe), \
+                    patch.object(checker.ctypes, 'CDLL') as engine:
+                checker.install(stage, config, arm='crun-python')
+            engine.assert_not_called()
+            self.assertEqual((prefix/'bin/crun-python').read_bytes(), checker.WRAPPER_BYTES.replace(
+                checker.PREFIX.encode(), str(prefix).encode()))
+            provenance = json.loads((prefix/'receipt.json').read_bytes())['python_provenance']
+            self.assertFalse(provenance['source_correspondence_qualified'])
+            self.assertFalse(provenance['license_closure_qualified'])
+            self.assertFalse(provenance['historical_equivalence'])
+            self.assertNotIn('libiwasm.so', {row.name for row in (prefix/'lib').iterdir()})
+            self.assertEqual(runtime.runtime_class('owned', arm='crun-python')['handler'],
+                             'crun-python')
+
     def test_crun_wasmedge014_exact_soname_member_source_license_and_closure(self):
         # pylint: disable=too-many-locals
         from modules.software.wasm_runtime import descriptor, check_runtime as checker
