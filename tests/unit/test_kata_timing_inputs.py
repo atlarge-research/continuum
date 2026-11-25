@@ -41,7 +41,7 @@ class KataOfflineCoverageTests(unittest.TestCase):
                                    'process_pid': proof['processes'][row['path']]['pid']})
         return events, proof
 
-    def bundle_fixture(self, root):
+    def bundle_fixture(self, root, job_uid='fixture-job'):
         """A synthetic hundred-Pod portable bundle using actual native receipt formats."""
         # pylint: disable=too-many-locals
         paths, commands, records, proofs, applications = {}, [], [], [], {}
@@ -50,7 +50,7 @@ class KataOfflineCoverageTests(unittest.TestCase):
                  '2': {'node_uid': 'worker-node', 'boot_id': 'worker-boot'}}
         source = 'e'*64
         image = 'registry:5000/empty@sha256:'+'a'*64
-        job_name, job_uid = 'kata-fixture-measured', 'fixture-job'
+        job_name = 'kata-fixture-measured'
 
         def write(role, value):
             name = ('benchmark/timing-inputs/'+role[7:] if role.startswith('timing.')

@@ -16,8 +16,9 @@ from tests.unit import test_kata_timing_inputs as fixtures
 class KataSuccessorCoverageTests(unittest.TestCase):
     """Replay authenticated successor records, including unrelated sync attempts."""
 
-    def fixture(self, root, fault=None):
-        result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
+    def fixture(self, root, fault=None, submission_fault=None):
+        job_uid = '12345678-1234-4234-8234-123456789abc'
+        result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root, job_uid)
         timing = json.loads((root/paths['timing-inputs.json']).read_bytes())
         timing['source'] = {'patch_sha256': timing_inputs.R04_PATCH_SHA256,
                             'commit': timing_inputs.R04_SOURCE_COMMIT}
@@ -38,7 +39,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
                 'namespace': 'default', 'wall_ns': 10, 'phase': 'apf_arrival',
                 'local_event_id': 1, 'request_id': 1, 'resource_version': '1'}
         api = [{**base, 'event': '0200', 'job_name': 'kata-fixture-measured',
-                'job_uid': 'fixture-job'}]
+                'job_uid': job_uid}]
         kube = []
         for index in range(1, 101):
             pod = {'pod_uid': f'pod-{index}', 'pod_name': f'kata-fixture-measured-{index}'}
@@ -46,7 +47,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
                 request = index*2+offset
                 api.append({**base, **pod, 'event': code, 'request_id': request,
                     'local_event_id': request, 'resource_version': str(request),
-                    'owner_job_uid': 'fixture-job', 'owner_kind': 'Job', 'owner_controller': True})
+                    'owner_job_uid': job_uid, 'owner_kind': 'Job', 'owner_controller': True})
             common = {**base, **pod, 'component': 'kubelet', 'pid': 4809,
                       'sync_id': index, 'local_event_id': index}
             del common['request_id']
@@ -89,6 +90,24 @@ class KataSuccessorCoverageTests(unittest.TestCase):
                 write(role+'.journal.jsonl', journal)
                 timing['streams']['kubelet']['projection']['native_sha256'] = (
                     hashlib.sha256(journal).hexdigest())
+        commands = (root/paths['commands.jsonl']).read_bytes().splitlines()
+        submit = json.loads(commands[-1])['receipt']
+        response = json.loads((root/paths[submit+'.stdout']).read_bytes())
+        response['metadata']['resourceVersion'] = '1'
+        create = {'schema_version': 1, 'event': '0401', 'phase': 'pre_create',
+                  'wall_ns': 1794826800123456790,
+                  'component': 'kubectl', 'pid': 123, 'local_event_id': 1,
+                  'namespace': 'default', 'job_name': 'kata-fixture-measured',
+                  'job_uid': job_uid, 'resource_version': '1'}
+        prefix = b'I1125 01:48:01.123456 123 '
+        stderr = (prefix+b'kubectl.go:32] %!s(int64=1794826800123456789) [CONTINUUM] 0400\n'+
+                  prefix+b'continuum_r04.go:46] [CONTINUUM-R04-CORRELATED-v1] '+
+                  json.dumps(create).encode()+b'\n'+
+                  prefix+b'kubectl.go:38] %!s(int64=1794826800123456791) [CONTINUUM] 0402\n')
+        if submission_fault:
+            stderr = submission_fault(stderr, response)
+        (root/paths[submit+'.stdout']).write_text(json.dumps(response))
+        (root/paths[submit+'.stderr']).write_bytes(stderr)
         (root/paths['timing-inputs.json']).write_text(json.dumps(timing))
         (root/'result.json').unlink()
         result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
@@ -100,7 +119,13 @@ class KataSuccessorCoverageTests(unittest.TestCase):
             root.mkdir(mode=0o700)
             self.fixture(root)
             coverage = trace.r04_coverage(root)
-            self.assertEqual(coverage['unresolved_codes'], ['0400', '0401'])
+            self.assertEqual(coverage['unresolved_codes'], [])
+            create = coverage['submission']['create']
+            self.assertEqual(create['phase'], 'pre_create')
+            self.assertEqual(create['line'], 2)
+            self.assertEqual(create['process_pid'], 123)
+            raw_line = (root/create['file']).read_bytes().splitlines()[1]
+            self.assertEqual(create['raw_sha256'], hashlib.sha256(raw_line).hexdigest())
             self.assertEqual(set(coverage['events']), {'0200'})
             for pod in coverage['pods']:
                 self.assertTrue({'0202', '0204', '0504', '0505', '0517'} <= set(pod['events']))
@@ -136,6 +161,28 @@ class KataSuccessorCoverageTests(unittest.TestCase):
                 root = Path(temporary)
                 self.fixture(root, fault)
                 with self.assertRaises((ValueError, KeyError)):
+                    trace.r04_coverage(root)
+
+    def test_successor_requires_exact_atomic_create_stderr_and_response(self):
+        def response_fault(stderr, response):
+            response['metadata']['labels']['continuum.io/phase'] = 'warmup'
+            return stderr
+        faults = [lambda raw, response: b'',
+                  lambda raw, response: raw.splitlines(keepends=True)[0],
+                  lambda raw, response: raw+raw.splitlines(keepends=True)[1],
+                  lambda raw, response: raw.replace(b'pre_create', b'post_create'),
+                  lambda raw, response: raw.replace(b'"pid": 123', b'"pid": true'),
+                  lambda raw, response: raw.replace(b'continuum_r04.go:46', b'other.go:46'),
+                  lambda raw, response: raw.replace(b'"resource_version": "1"',
+                                                   b'"resource_version": "2"'),
+                  lambda raw, response: raw.replace(b'"job_uid": "12345678',
+                                                   b'"job_uid": "22345678'),
+                  response_fault]
+        for index, fault in enumerate(faults):
+            with self.subTest(fault=index), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.fixture(root, submission_fault=fault)
+                with self.assertRaises(ValueError):
                     trace.r04_coverage(root)
 
     def test_separate_parser_rejects_malformed_framing_and_unbounded_fields(self):

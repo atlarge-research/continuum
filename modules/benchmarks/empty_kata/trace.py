@@ -90,11 +90,12 @@ def _r04_ref(event):
         'component', 'node_uid', 'boot_id', 'source_sha256', 'process_pid')}
 
 
-def _r04_submission(inputs, job, controller, run_id):
+def _r04_submission(inputs, job, controller, run_id, successor=False):
     """Bind one retained create invocation and raw marker, without executable or clock proof."""
     # Native JSON operands use exact types so booleans cannot pass as integer identities/exits.
     # pylint: disable=unidiomatic-typecheck
     if 'measured.request.json' not in inputs.artifacts:
+        require(not successor, 'Missing R04 successor measured request')
         return None  # Older bundles retain their five joins without submission evidence.
     request_raw = inputs.read('measured.request.json')
     commands_raw = inputs.read('commands.jsonl')
@@ -131,6 +132,11 @@ def _r04_submission(inputs, job, controller, run_id):
                 'R04 measured submit Job/run/phase differs')
     require(response['metadata'].get('uid') == job['uid'], 'R04 measured submit Job UID differs')
     stderr = inputs.read(prefix+'.stderr')
+    if successor:
+        # pylint: disable-next=import-outside-toplevel
+        from modules.benchmarks.empty_kata.timing_inputs import accept_create_stderr
+        require(accept_create_stderr(stderr, inputs.read(prefix+'.stdout'), request),
+                'R04 successor measured create differs')
     markers = []
     for marker_number, line in enumerate(stderr.splitlines(), 1):
         require(len(line) <= analysis.LINE_CAP, 'R04 submit stderr line bound')
@@ -150,12 +156,22 @@ def _r04_submission(inputs, job, controller, run_id):
         """Reference one authenticated artifact without adding another read."""
         return {'file': inputs.artifacts[role]['path'],
                 'file_sha256': inputs.artifacts[role]['sha256'][7:]}
-    return {**source(prefix+'.stderr'), 'line': marker_number,
+    submission = {**source(prefix+'.stderr'), 'line': marker_number,
         'raw_sha256': analysis.sha(line), 'timestamp_ns': timestamp, 'vm_id': controller,
         'job_uid': job['uid'], 'command': {**source('commands.jsonl'), 'line': number,
             'raw_sha256': analysis.sha(command_line)},
         'request': source('measured.request.json'), 'stdin': source(prefix+'.stdin'),
         'response': source(prefix+'.stdout')}
+    if successor:
+        create_line = stderr.splitlines()[1]
+        create = analysis.decode(create_line.split(b'[CONTINUUM-R04-CORRELATED-v1] ', 1)[1])
+        submission['create'] = {**source(prefix+'.stderr'), 'line': 2,
+            'raw_sha256': analysis.sha(create_line), 'timestamp_ns': create['wall_ns'],
+            'event': '0401', 'phase': 'pre_create', 'component': 'kubectl',
+            'process_pid': create['pid'], 'job_uid': create['job_uid'],
+            'job_name': create['job_name'], 'namespace': create['namespace'],
+            'resource_version': create['resource_version']}
+    return submission
 
 
 def _r04_parse(text):
@@ -442,7 +458,7 @@ def r04_coverage(directory):
     worker = image['vm_id']
     node = runtime['nodes'][str(worker)]
     controller, = (int(vm_id) for vm_id in runtime['nodes'] if vm_id != str(worker))
-    submission = _r04_submission(inputs, job, controller, receipt['run_id'])
+    submission = _r04_submission(inputs, job, controller, receipt['run_id'], successor)
     paths = {uid: '/var/log/pods/default_'+row['pod']['metadata']['name']+'_'+uid+'/empty/0.log'
              for uid, row in pods.items()}
     bindings, logs = _r04_native(inputs, worker, set(paths.values()))
@@ -535,7 +551,7 @@ def r04_coverage(directory):
                             'association': 'native-UID-attempt-zero-log-path'}})
     proven = (['0400'] if submission is not None else [])+['0028', '0277', '0124', '0500', '0514']
     if successor:
-        proven += ['0200', '0202', '0204', '0504', '0505', '0517']
+        proven += ['0401', '0200', '0202', '0204', '0504', '0505', '0517']
     return {**({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',
         'run_id': receipt['run_id'],
