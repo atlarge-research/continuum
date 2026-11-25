@@ -420,7 +420,88 @@ def _r04_native(inputs, worker, expected_paths):
     return bindings, logs
 
 
-def _r04_causal_report(inputs, pods, nodes, worker):
+def _r04_adjacent_stages(pods, starts, clocks, nodes, worker, submission, job_events, staged):
+    """Retain raw adjacent bounds from already authenticated successor operands."""
+    # pylint: disable=too-many-locals
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata.timing_inputs import LEGACY_CODES
+    order = (*LEGACY_CODES, 'application')
+    controller, = (key for key in nodes if key != str(worker))
+    output = []
+    for pod in pods:
+        uid = pod['pod_uid']
+        points = []
+        for code in order:
+            point = {'code': code, 'status': 'held_identity'}
+            try:
+                if code == 'application':
+                    start = starts[uid]
+                    clock_id, source = start['clock_id'], start
+                    timestamp = start['interval']['raw_ns']
+                elif code in ('0400', '0401'):
+                    require(str(submission['vm_id']) == controller,
+                            'R04 submission controller clock differs')
+                    clock_id = 'node-'+controller
+                    source = submission if code == '0400' else submission['create']
+                    timestamp = source['timestamp_ns']
+                else:
+                    event = {**job_events, **staged[uid]}[code]
+                    clock_id = 'node-'+(str(worker) if event['component'] == 'kubelet'
+                                       else controller)
+                    source, timestamp = _r04_ref(event), event['timestamp_ns']
+                clock = clocks[clock_id]
+                point.update(clock_id=clock_id, source=source, timestamp_ns=timestamp,
+                             node_uid=clock['node_uid'], boot_id=clock['boot_id'])
+                if code not in ('0400', '0401'):
+                    require(source['node_uid'] == clock['node_uid']
+                            and source['boot_id'] == clock['boot_id'],
+                            'R04 stage Node/boot differs from its selected clock')
+                require({'node_uid': clock['node_uid'], 'boot_id': clock['boot_id']} ==
+                        nodes[clock_id.removeprefix('node-')], 'R04 stage clock identity differs')
+                analysis.integer(timestamp)
+                point['status'] = 'outside_enclosure'
+                point['interval'] = analysis.causal_event(timestamp, clock)
+                point['status'] = 'enclosed'
+            except (ValueError, KeyError, TypeError) as error:
+                point['detail'] = str(error)[:512]
+            points.append(point)
+        intervals = []
+        for before, after in zip(points, points[1:]):
+            row = {'before': before['code'], 'after': after['code']}
+            if any(point['status'] != 'enclosed' for point in (before, after)):
+                row['status'] = ('outside_enclosure' if any(
+                    point['status'] == 'outside_enclosure' for point in (before, after))
+                    else 'held_identity')
+            else:
+                first, last = before['interval'], after['interval']
+                same = before['clock_id'] == after['clock_id']
+                row['same_clock'] = same
+                if same:
+                    elapsed = last['raw_ns']-first['raw_ns']
+                    row['elapsed_ns'] = elapsed
+                    lower = upper = elapsed
+                else:
+                    lower = last['lower_ns']-first['upper_ns']
+                    upper = last['upper_ns']-first['lower_ns']
+                    row.update(elapsed_lower_ns=lower, elapsed_upper_ns=upper)
+                row['status'] = 'ordered' if lower > 0 else 'reversed' if upper < 0 else 'overlap'
+            intervals.append(row)
+        holds = [row['before']+'->'+row['after']+': '+row['status']
+                 for row in intervals if row['status'] != 'ordered']
+        output.append({'pod_uid': uid, 'status': 'held' if holds else 'ordered',
+                       'boundaries': points, 'intervals': intervals, 'holds': holds})
+    return {'kind': 'KataR04AdjacentStageBounds', 'boundary_order': list(order), 'pods': output,
+            'ordered_pods': sum(row['status'] == 'ordered' for row in output),
+            'held_pods': sum(row['status'] == 'held' for row in output),
+            'calibrated': False, 'scientific_qualified': False, 'legacy_csv_qualified': False,
+            'clock_qualified': False, 'timing_qualified': False,
+            'fourteen_stages_qualified': False, 'csv_families_qualified': False,
+            'scope': 'Raw causal ordering only; no calibrated timing '
+                     'or stage-semantics qualification'}
+
+
+def _r04_causal_report(inputs, pods, nodes, worker, *, submission=None,
+                       job_events=None, staged=None):
     """Replay optional raw causal operands; failure holds only this additional report."""
     # Exact JSON types and finite native operands are part of the evidence contract.
     # pylint: disable=too-many-locals,unidiomatic-typecheck
@@ -550,6 +631,9 @@ def _r04_causal_report(inputs, pods, nodes, worker):
                 'line': start['line'], 'raw_sha256': start['raw_sha256'],
                 'native_read': native, 'owner_before_ns': before, 'owner_after_ns': after})
         report.update(status='verified', starts=selected, clock_files=pins, reference=reference)
+        if staged is not None:
+            report['stages'] = _r04_adjacent_stages(pods, {row['pod_uid']: row for row in selected},
+                clocks, nodes, worker, submission, job_events, staged)
     except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
         report['errors'].append({'type': type(error).__name__, 'detail': str(error)[:512]})
     return report
@@ -601,7 +685,7 @@ def r04_coverage(directory):
     successor_events = [event for event in events if event['protocol'] == 'r04-correlated-v1']
     events = [event for event in events if event['protocol'] == 'r03-correlated-v1']
     job_events = _r04_successor_selection(successor_events, job) if successor else {}
-    output, cids, sids, names = [], set(), set(), set()
+    output, cids, sids, names, staged = [], set(), set(), set(), {}
     for uid, row in sorted(pods.items()):
         pod, proof = row['pod'], proofs[uid]
         name = pod['metadata']['name']
@@ -658,6 +742,7 @@ def r04_coverage(directory):
         if successor:
             selected.update(_r04_successor_selection(successor_events, job, uid, name,
                             results['container_result'], cri))
+            staged[uid] = selected
         app_role = 'measured-'+uid+'.application.cri'
         require(timing['applications'][app_role] == inputs.artifacts[app_role]['path'],
                 'R04 application artifact association differs')
@@ -687,7 +772,9 @@ def r04_coverage(directory):
     proven = (['0400'] if submission is not None else [])+['0028', '0277', '0124', '0500', '0514']
     if successor:
         proven += ['0401', '0200', '0202', '0204', '0504', '0505', '0517']
-    causal = ({'causal': _r04_causal_report(inputs, output, runtime['nodes'], worker)}
+    operands = ({'submission': submission, 'job_events': job_events, 'staged': staged}
+                if successor else {})
+    causal = ({'causal': _r04_causal_report(inputs, output, runtime['nodes'], worker, **operands)}
               if 'causal-inputs.json' in inputs.artifacts else {})
     return {**causal, **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',

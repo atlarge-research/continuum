@@ -2,6 +2,7 @@
 
 # pylint: disable=protected-access,missing-function-docstring,too-many-locals
 import base64
+from copy import deepcopy
 import json
 from pathlib import Path
 import tempfile
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty_kata import trace
-from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH
+from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH, LEGACY_CODES
 from projects.columbo import analysis
 from tests.unit import test_empty_clock as clocks
 from tests.unit import test_kata_timing_inputs as fixtures
@@ -18,6 +19,70 @@ from tests.unit import test_kata_timing_inputs as fixtures
 
 class KataCausalCoverageTests(unittest.TestCase):
     """Authenticate native frame pins and both finite node observers after relocation."""
+
+    def staged(self):
+        """Supply already-authenticated event shapes on two distinct raw-clock domains."""
+        nodes = {'1': {'node_uid': 'controller', 'boot_id': 'controller-boot'},
+                 '2': {'node_uid': 'worker', 'boot_id': 'worker-boot'}}
+        selected_clocks = {'node-'+vm: {**node, 'clock_id': 'node-'+vm, 'samples': [
+            {'wall_ns': value+(1000 if vm == '2' else 0), 'before_ns': value*10,
+             'after_ns': value*10+2} for value in range(0, 201, 10)]}
+            for vm, node in nodes.items()}
+        reference = {'file': 'raw', 'file_sha256': 'a'*64, 'line': 1, 'raw_sha256': 'b'*64}
+        submission = {**reference, 'vm_id': 1, 'timestamp_ns': 10,
+                      'create': {**reference, 'timestamp_ns': 20}}
+        events = {}
+        for index, code in enumerate(LEGACY_CODES[2:], 3):
+            worker = index >= 9
+            events[code] = {**reference, 'component': 'kubelet' if worker else 'apiserver',
+                **nodes['2' if worker else '1'], 'timestamp_ns': index*10+(1000 if worker else 0),
+                'source_sha256': 'c'*64, 'process_pid': 10, 'event': code}
+        start = {**reference, 'clock_id': 'node-2', **nodes['2'],
+                 'interval': analysis.causal_event(1140, selected_clocks['node-2'])}
+        return {'pods': [{'pod_uid': 'one'}, {'pod_uid': 'two'}],
+                'starts': {'one': deepcopy(start), 'two': deepcopy(start)},
+                'clocks': selected_clocks, 'nodes': nodes, 'worker': 2,
+                'submission': submission, 'job_events': {'0200': events.pop('0200')},
+                'staged': {'one': deepcopy(events), 'two': deepcopy(events)}}
+
+    def test_adjacent_stages_preserve_fourteen_boundaries_raw_and_signed_intervals(self):
+        operands = self.staged()
+        report = trace._r04_adjacent_stages(**operands)
+        self.assertEqual(report['ordered_pods'], 2)
+        pod = report['pods'][0]
+        self.assertEqual([point['code'] for point in pod['boundaries']],
+                         [*LEGACY_CODES, 'application'])
+        self.assertEqual(len(pod['intervals']), 13)
+        self.assertEqual(pod['intervals'][0], {'before': '0400', 'after': '0401',
+            'same_clock': True, 'elapsed_ns': 10, 'status': 'ordered'})
+        self.assertEqual(pod['intervals'][7], {'before': '0204', 'after': '0500',
+            'same_clock': False, 'elapsed_lower_ns': 98, 'elapsed_upper_ns': 102,
+            'status': 'ordered'})
+        self.assertEqual(pod['boundaries'][7]['source'],
+                         trace._r04_ref(operands['staged']['one']['0204']))
+        self.assertTrue(all(value is False for key, value in report.items()
+                            if key.endswith('qualified') or key == 'calibrated'))
+
+    def test_adjacent_holds_distinguish_overlap_reversal_enclosure_and_node_identity(self):
+        for code, field, value, pair, status in (
+                ('0500', 'timestamp_ns', 1080, 7, 'overlap'),
+                ('0500', 'timestamp_ns', 1070, 7, 'reversed'),
+                ('0504', 'timestamp_ns', 1085, 8, 'reversed'),
+                ('0504', 'timestamp_ns', 1090, 8, 'overlap'),
+                ('0500', 'timestamp_ns', 5000, 7, 'outside_enclosure'),
+                ('0204', 'boot_id', 'foreign', 7, 'held_identity'),
+                ('0204', 'node_uid', 'foreign', 7, 'held_identity'),
+                ('0204', 'timestamp_ns', True, 7, 'held_identity')):
+            with self.subTest(code=code, field=field, value=value):
+                operands = self.staged()
+                operands['staged']['one'][code][field] = value
+                report = trace._r04_adjacent_stages(**operands)
+                self.assertEqual((report['ordered_pods'], report['held_pods']), (1, 1))
+                self.assertEqual(report['pods'][0]['intervals'][pair]['status'], status)
+                self.assertEqual(len(report['pods'][0]['boundaries']), 14)
+                self.assertEqual(len(report['pods'][0]['intervals']), 13)
+                self.assertTrue(report['pods'][0]['holds'])
+                self.assertEqual(report['pods'][1]['status'], 'ordered')
 
     def fixture(self, root, fault=None):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
@@ -102,6 +167,7 @@ class KataCausalCoverageTests(unittest.TestCase):
             self.fixture(root)
             coverage = trace.r04_coverage(root)
             self.assertEqual(coverage['causal']['status'], 'verified')
+            self.assertNotIn('stages', coverage['causal'])
             self.assertEqual(len(coverage['causal']['starts']), 100)
             self.assertEqual(coverage['causal']['starts'][0]['interval']['raw_ns'],
                              analysis.timestamp('2026-11-24T00:00:01Z'))
