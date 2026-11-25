@@ -1,12 +1,17 @@
 """Pinned Kata metrics rendering and native-shaped readiness evidence, without guests."""
 
 from copy import deepcopy
+from dataclasses import replace
 import json
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import yaml
 
+from infrastructure import oci_image_identity as oci
+from infrastructure.pinned_image_registry import SharedRegistry, StagedImage
+from input.configuration.image_requirements import ImageDeclaration
 from modules.software.kube_kata import metrics
 
 
@@ -15,6 +20,71 @@ class KataMetricsTests(unittest.TestCase):
 
     reference = '127.0.0.1:5000/metrics-server@' + metrics.SOURCE.rpartition('@')[2]
     option = {'kubelet_insecure_tls': True}
+
+    def test_shared_registry_bind_render_and_readiness_keep_exact_software_mapping(self):
+        """The normal shared software destination reaches rendering and native readback."""
+        declaration = ImageDeclaration('software.module:kata', 'metrics-server', metrics.SOURCE,
+            'metrics-server:v0.7.2', (1, 2), 'linux/amd64', metrics.CONFIG)
+        identity = oci.ImageIdentity(oci.LeafManifest(declaration.source_manifest_digest,
+            oci.BlobDescriptor(metrics.CONFIG, 1, 'application/vnd.oci.image.config.v1+json'),
+            ()), 'linux/amd64')
+        for namespace in ('continuum/r04', 'continuum/team-a/pilot_1.run'):
+            with self.subTest(namespace=namespace):
+                registry = SharedRegistry('127.0.0.1:5000', namespace, (declaration,))
+                reference = (registry.software_repository + '/metrics-server@'
+                             + identity.manifest_digest)
+                staged = StagedImage(declaration.local_name, reference, identity,
+                                     ((declaration.owner, declaration.role),))
+                context = SimpleNamespace(selection=SimpleNamespace(
+                    id='kata', config={'resource_metrics': self.option}),
+                    targets=tuple((None, SimpleNamespace(vm_id=vm)) for vm in (1, 2)),
+                    images=(declaration,), staged_images=(staged,),
+                    forwards=SimpleNamespace(registry=registry))
+                bound, rendered = metrics.bind(context)
+                self.assertEqual(bound, reference)
+                deployment = next(row for row in yaml.safe_load_all(rendered)
+                                  if row['kind'] == 'Deployment')
+                self.assertEqual(deployment['spec']['template']['spec']['containers'][0]['image'],
+                                 reference)
+                calls = self.verify(self.native(reference=reference), reference=reference)
+                self.assertIn(['sudo', '-n', 'crictl', 'inspecti', reference], calls)
+                for wrong in (reference.replace(namespace, namespace + '/other'),
+                              reference.replace('/software/', '/workloads/'),
+                              reference.replace(registry.software_repository.rpartition('/')[2],
+                                                'b' * 64),
+                              reference.rpartition('@')[0] + '@sha256:' + 'b' * 64):
+                    context.staged_images = (replace(staged, immutable_ref=wrong),)
+                    with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                        metrics.bind(context)
+                wrong_manifest = replace(identity.manifest, config=replace(
+                    identity.manifest.config, digest='sha256:' + 'b' * 64))
+                context.staged_images = (replace(staged, identity=replace(
+                    identity, manifest=wrong_manifest)),)
+                with self.assertRaisesRegex(ValueError, 'staged image identity'):
+                    metrics.bind(context)
+
+    def test_render_rejects_nonsoftware_or_malformed_shared_references(self):
+        """Shared transport admits only legal namespaces, software cohorts and the exact leaf."""
+        prefix = '127.0.0.1:5000/'
+        suffix = '/metrics-server@' + metrics.SOURCE.rpartition('@')[2]
+        for repository in ('continuum/software/' + 'a' * 64,
+                           'continuum/team/workloads/' + 'a' * 64,
+                           'continuum/team/software/' + 'a' * 63,
+                           'continuum/team/software/' + 'A' * 64,
+                           'continuum/Team/software/' + 'a' * 64,
+                           'continuum/team//software/' + 'a' * 64,
+                           'continuum/../team/software/' + 'a' * 64,
+                           'continuum/team-/software/' + 'a' * 64):
+            with self.subTest(repository=repository), self.assertRaises(ValueError):
+                metrics.render_manifest(metrics.MANIFEST.read_bytes(),
+                                        prefix + repository + suffix, self.option)
+        reference = prefix + 'continuum/team/software/' + 'a' * 64 + suffix
+        for invalid in (reference.replace('127.0.0.1', '192.0.2.1'),
+                        reference.replace('/metrics-server@', '/foreign@'),
+                        reference.rpartition('@')[0] + '@sha256:' + 'b' * 64,
+                        reference + '/extra', reference + '\n'):
+            with self.subTest(reference=invalid), self.assertRaises(ValueError):
+                metrics.render_manifest(metrics.MANIFEST.read_bytes(), invalid, self.option)
 
     def test_render_changes_only_one_image_and_explicit_kubelet_tls_flag(self):
         """Preserve all supplied resources, probes, RBAC, ports and aggregation TLS."""
@@ -38,10 +108,11 @@ class KataMetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.render_manifest(source, 'registry.k8s.io/metrics-server:latest', self.option)
 
-    def native(self):
+    def native(self, *, reference=None):
         """A current Deployment/ReplicaSet/Pod/CRI chain plus real API-shaped samples."""
+        reference = self.reference if reference is None else reference
         documents = list(yaml.safe_load_all(metrics.render_manifest(
-            metrics.MANIFEST.read_bytes(), self.reference, self.option)))
+            metrics.MANIFEST.read_bytes(), reference, self.option)))
         deployment = next(row for row in documents if row['kind'] == 'Deployment')
         deployment['metadata'].update(uid='deployment-uid', generation=1)
         deployment['status'] = {'observedGeneration': 1, 'updatedReplicas': 1,
@@ -70,14 +141,15 @@ class KataMetricsTests(unittest.TestCase):
                              'kube-scheduler', 'etcd')]
         return {'deployment': deployment, 'pod': pod, 'replica': replica, 'api': api,
                 'core': core, 'inspect': {'status': {'id': 'a' * 64,
-                    'imageRef': self.reference,
+                    'imageRef': reference,
                     'state': 'CONTAINER_RUNNING', 'metadata': {'name': 'metrics-server',
                                                               'attempt': 0},
                     'labels': {'io.kubernetes.pod.uid': 'pod-uid'}}},
-                'image': {'status': {'id': metrics.CONFIG, 'repoDigests': [self.reference]}}}
+                'image': {'status': {'id': metrics.CONFIG, 'repoDigests': [reference]}}}
 
-    def verify(self, native, *, seconds=600):
+    def verify(self, native, *, seconds=600, reference=None):
         """Run the actual checker through finite native-shaped query responses."""
+        reference = self.reference if reference is None else reference
         calls = []
         guests = (type('Guest', (), {'name': 'controller', 'vm_id': 1})(),
                   type('Guest', (), {'name': 'worker', 'vm_id': 2})())
@@ -114,7 +186,7 @@ class KataMetricsTests(unittest.TestCase):
                     for row in native['core'] + [native['pod']]]}
             return [json.dumps(result)]
 
-        metrics.verify(query, guests[0], guests, self.reference, self.option, seconds=seconds)
+        metrics.verify(query, guests[0], guests, reference, self.option, seconds=seconds)
         return calls
 
     def test_actual_readback_joins_deployment_pod_cri_image_and_real_top(self):

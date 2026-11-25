@@ -52,7 +52,9 @@ def render_manifest(source, reference, option):
     require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == MANIFEST_SHA256,
             'manifest checksum differs from official v0.7.2 bytes')
     require(isinstance(reference, str) and re.fullmatch(
-        r'127\.0\.0\.1:[0-9]+/metrics-server@' + re.escape(SOURCE.rpartition('@')[2]), reference),
+        r'127\.0\.0\.1:[0-9]+/'
+        r'(?:continuum(?:/[a-z0-9]+(?:[-_.][a-z0-9]+)*)+/software/[0-9a-f]{64}/)?'
+        r'metrics-server@' + re.escape(SOURCE.rpartition('@')[2]), reference),
         'expected the verified loopback metrics-server leaf')
     documents = list(yaml.safe_load_all(source))
     require(tuple((row['kind'], row['metadata']['name'], row['metadata'].get('namespace'))
