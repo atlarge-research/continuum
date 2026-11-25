@@ -1580,7 +1580,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
                 run.memory, run.uid = True, UID
-                run.proof = {'application_processes': {'cid': {'start_ticks': 10}}}
+                run.proof = {'nodes': {run.worker.vm_id: {'node_uid': UID, 'boot_id': UID}},
+                             'application_processes': {'cid': {'start_ticks': 10}}}
                 def bind(_rows, **kwargs):
                     self.assertTrue(kwargs['after'])
                     if changed:
@@ -1590,7 +1591,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         patch.object(run, 'node_identities'), \
                         patch.object(run, 'bind', side_effect=bind):
                     if changed:
-                        with self.assertRaises(ValueError):
+                        with self.assertRaisesRegex(
+                                ValueError, 'memory native task/process/runtime identity changed'):
                             run.execute_memory()
                     else:
                         run.execute_memory()

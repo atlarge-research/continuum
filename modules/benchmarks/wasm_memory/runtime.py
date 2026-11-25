@@ -5,6 +5,7 @@
 # Dense batching stays in the existing procedure and validator implementation.
 # pylint: disable=too-many-lines,unidiomatic-typecheck
 import base64
+import copy
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
@@ -1678,7 +1679,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def execute_memory(self):
         """Pair exact native bindings around collection, then deliberately delete the hold."""
-        before = json.loads(canonical_json(self.proof))
+        before = copy.deepcopy(self.proof)
         self.memory_running()
         self.snapshot('loaded')
         rows = self.memory_running()
