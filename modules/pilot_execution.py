@@ -14,6 +14,7 @@ import os
 import pwd
 from pathlib import Path
 import re
+import shlex
 import stat
 import sys
 import tempfile
@@ -1167,6 +1168,31 @@ def read_fresh_phase_result(directory, prepared, *, run_id):
     return receipt
 
 
+def _observability_access_hints(experiment, plan, deployment):
+    """Show scoped forwards for the admitted monitoring actions' actual controllers."""
+    selections = tuple(selection for selection in experiment.software
+                       if selection.descriptor.name == "observability")
+    if not selections:
+        return
+    groups = software_action_groups(experiment, plan)
+    bindings = {binding.vm_id: binding for binding in deployment.bindings}
+    for selection in selections:
+        owner = next(owner for owner in groups if owner.id == selection.id)
+        controllers = dict.fromkeys(vm_id for entry in groups[owner]
+                                    for vm_id in entry.action.vm_ids)
+        for vm_id in controllers:
+            controller = bindings[vm_id]
+            for service, port in (("Grafana", 3000), ("Prometheus", 9090)):
+                command = shlex.join((
+                    "ssh", *scoped_ssh_options(deployment.known_hosts),
+                    "-i", str(deployment.ssh_key), "-N", "-o", "ExitOnForwardFailure=yes",
+                    "-L", f"127.0.0.1:{port}:{controller.ip}:{port}",
+                    f"{guest_login_name(controller.name)}@{controller.ip}",
+                ))
+                logging.info("%s (%s): open http://127.0.0.1:%s after running:\n%s",
+                             service, selection.id, port, command)
+
+
 def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
                                 run_id=None):
     """Execute admitted fresh infrastructure and optional software without a benchmark."""
@@ -1290,6 +1316,9 @@ def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_ro
             logging.error("Could not publish failed phase-leg evidence")
     if result.primary_failure is not None or result.cleanup_failures or result.uncertain_resources:
         raise PhaseLegFailure(result) from result.primary_failure
+    if (result.phase_completed == "software" and result.guests == "intentionally-retained"
+            and result.cleanup == "verified"):
+        _observability_access_hints(experiment, prepared.plan, deployment)
     return result
 
 

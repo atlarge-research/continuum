@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from pathlib import Path
 import shutil
 import sys
@@ -867,6 +868,93 @@ class PilotExecutionTests(unittest.TestCase):
                          (self.base / '.continuum/state.json').read_bytes())
         self.runtime_load.assert_not_called()
         self.effects['prepare_lock'].assert_called_once_with(self.selected_prepared.experiment)
+
+    def test_fresh_software_access_hints_follow_retention_and_receipt_publication(self):
+        source = self.fresh_case(software=True, delete=False)
+        observed = []
+
+        def hints(experiment, plan, deployment):
+            receipt, = self.evidence.glob('*/phase_leg.json')
+            self.assertEqual(json.loads(receipt.read_bytes())['phase_completed'], 'software')
+            self.assertIn('teardown', self.events)
+            self.assertIs(experiment, self.selected_prepared.experiment)
+            self.assertIs(plan, self.selected_prepared.plan)
+            self.assertIs(deployment, self.deployment)
+            observed.append(True)
+
+        with patch.object(pilot_execution, '_observability_access_hints', side_effect=hints):
+            self.invoke(installed_runtime=True, source=source)
+        self.assertEqual(observed, [True])
+
+    def test_fresh_access_hints_require_successful_retained_software(self):
+        for software, delete, failure in (
+            (False, False, None), (True, True, None), (True, False, 'software'),
+            (True, False, 'state sync'), (True, False, 'teardown'),
+        ):
+            with self.subTest(software=software, delete=delete, failure=failure):
+                case = PilotExecutionTests()
+                case.setUp()
+                self.addCleanup(case.doCleanups)
+                source = case.fresh_case(software=software, delete=delete)
+                with patch.object(pilot_execution, '_observability_access_hints') as hints:
+                    if failure:
+                        with self.assertRaises(pilot_execution.PhaseLegFailure):
+                            case.invoke(installed_runtime=True, source=source, fail=failure)
+                    else:
+                        case.invoke(installed_runtime=True, source=source)
+                hints.assert_not_called()
+
+    def test_fresh_access_hints_require_published_receipt(self):
+        source = self.fresh_case(software=True, delete=False)
+        publish = pilot_execution.write_private_receipt
+
+        def write(path, *args, **kwargs):
+            if path.name == 'phase_leg.json':
+                raise OSError('receipt publication failed')
+            return publish(path, *args, **kwargs)
+
+        with (patch.object(pilot_execution, 'write_private_receipt', side_effect=write),
+              patch.object(pilot_execution, '_observability_access_hints') as hints):
+            with self.assertRaises(pilot_execution.PhaseLegFailure):
+                self.invoke(installed_runtime=True, source=source)
+        hints.assert_not_called()
+
+    def test_observability_access_hints_use_exact_action_controller_and_scoped_ssh(self):
+        from resource_manager.owned_plan import build_plan
+        from infrastructure.ansible import scoped_ssh_options
+        from infrastructure.orchestration_schema import guest_login_name
+
+        repo = Path(__file__).resolve().parents[2]
+        experiment = pilot_execution.resolve_experiment(
+            repo / 'configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml')
+        controller = replace(self.deployment.bindings[0], vm_id=1,
+            name='cloud_controller_' + 'long_owner_name_' * 3, ip='192.0.2.23')
+        worker = replace(controller, vm_id=2, name='worker', ip='192.0.2.24')
+        deployment = replace(self.deployment, bindings=(worker, controller),
+            ssh_key=self.base / "run's key", known_hosts=self.base / 'run trust')
+        with self.assertLogs(level='INFO') as logs:
+            pilot_execution._observability_access_hints(experiment, build_plan(experiment),
+                                                       deployment)
+        self.assertEqual(len(logs.records), 2)
+        for record, service, port in zip(logs.records, ('Grafana', 'Prometheus'), (3000, 9090)):
+            message, command = record.getMessage().split('\n')
+            self.assertIn(service, message)
+            self.assertIn(f'http://127.0.0.1:{port}', message)
+            self.assertEqual(shlex.split(command), [
+                'ssh', *scoped_ssh_options(deployment.known_hosts),
+                '-i', str(deployment.ssh_key), '-N', '-o', 'ExitOnForwardFailure=yes',
+                '-L', f'127.0.0.1:{port}:{controller.ip}:{port}',
+                f'{guest_login_name(controller.name)}@{controller.ip}',
+            ])
+
+    def test_software_without_observability_has_no_access_hints(self):
+        from resource_manager.owned_plan import build_plan
+
+        self.fresh_case(software=True, delete=False)
+        with patch.object(pilot_execution.logging, 'info') as info:
+            pilot_execution._observability_access_hints(
+                self.experiment, build_plan(self.experiment), self.deployment)
+        info.assert_not_called()
 
     def test_fresh_network_evidence_survives_runtime_removal_and_result_move(self):
         source = self.fresh_case(network=True)
