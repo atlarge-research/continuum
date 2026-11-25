@@ -28,6 +28,42 @@ UID = "a0000000-0000-0000-0000-000000000001"
 REF = "127.0.0.1:15300/subscriber@" + LEAF
 
 
+# pylint: disable-next=protected-access
+def completion_deadline_run(root, run_type=runtime._Run):
+    """Exercise actual single-worker preparation with inert native probes and create replies."""
+    worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
+    controller = SimpleNamespace(vm_id=1, name='controller', ip='192.0.2.1')
+    endpoint = SimpleNamespace(vm_id=3, name='endpoint', ip='192.0.2.3')
+    scope = SimpleNamespace(controller=controller, worker=worker, endpoints=(endpoint,),
+        options={**resource_options(), 'duration': 300, 'frequency': 1},
+        images={'subscriber': (None, SimpleNamespace(immutable_ref=REF))})
+    run = run_type(root, scope, None, SimpleNamespace(assert_live=mock.Mock()), TOKEN)
+    (root/'benchmark').mkdir()
+    submitted = []
+    clock = [10]
+    def kube(*arguments, payload=None):
+        if arguments[:2] == ('get', 'nodes'):
+            clock[0] = 50
+            return json.dumps({'items': [{'metadata': {'name': guest.name}, 'status': {
+                'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
+                'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+                for guest in (controller, worker)]}).encode()
+        if arguments[0] == 'create':
+            submitted.append(json.loads(payload))
+            clock[0] = 120
+            return json.dumps({**submitted[-1], 'metadata': {
+                **submitted[-1]['metadata'], 'uid': UID}}).encode()
+        raise AssertionError(arguments)
+    def probe(*_arguments):
+        clock[0] = 100
+    with mock.patch.object(run, 'runtime_versions'), \
+            mock.patch.object(run, 'command', side_effect=probe), \
+            mock.patch.object(run, 'kube', side_effect=kube), \
+            mock.patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]):
+        run.prepare()
+    return run, submitted[0]
+
+
 def _worker_logs():
     return [
         "2026-11-07T00:00:00.000001Z [ForkPoolWorker-1] Read image and apply ML",
@@ -57,6 +93,52 @@ def _publisher_logs():
 
 class WorkloadEvidenceTests(unittest.TestCase):
     """Exercise the exact metrics and ownership checks used during execution."""
+
+    def test_single_worker_deadline_uses_submitted_job_and_keeps_elapsed_preparation(self):
+        """Keep the creation anchor through later launch, refusing expired or absent budgets."""
+        with tempfile.TemporaryDirectory() as temporary:
+            run, submitted = completion_deadline_run(Path(temporary))
+            self.assertEqual(submitted['spec']['activeDeadlineSeconds'], 780)
+            self.assertEqual(run.completion_deadline, 880)
+            with mock.patch.object(runtime.time, 'monotonic', return_value=250), \
+                    mock.patch.object(run, 'start_publishers') as start, \
+                    mock.patch.object(run, 'wait_complete') as wait:
+                run.execute()
+            start.assert_called_once_with()
+            wait.assert_called_once_with(880)
+            with mock.patch.object(runtime.time, 'monotonic', return_value=880), \
+                    mock.patch.object(run, 'start_publishers') as start, \
+                    mock.patch.object(run, 'wait_complete') as wait, \
+                    self.assertRaises(TimeoutError):
+                run.execute()
+            start.assert_not_called()
+            wait.assert_not_called()
+            run.completion_deadline = None
+            with mock.patch.object(run, 'start_publishers') as start, \
+                    self.assertRaises(ValueError):
+                run.execute()
+            start.assert_not_called()
+
+    def test_single_worker_wait_can_complete_after_the_old_window_without_extending_deadline(self):
+        """An active owned Job may finish inside its native budget after the old owner cutoff."""
+        with tempfile.TemporaryDirectory() as temporary:
+            run, _submitted = completion_deadline_run(Path(temporary))
+            run.cri_id = 'c'*64
+            clock = [250]
+            complete = {'status': {'succeeded': 1,
+                'conditions': [{'type': 'Complete', 'status': 'True'}]}}
+            pod = {'status': {'containerStatuses': [{'containerID': 'containerd://'+'c'*64,
+                                                   'state': {'terminated': {'exitCode': 0}}}]}}
+            def advance(_seconds):
+                clock[0] = 800
+            with mock.patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]), \
+                    mock.patch.object(runtime.time, 'sleep', side_effect=advance), \
+                    mock.patch.object(run, 'start_publishers'), \
+                    mock.patch.object(run, 'get_job', side_effect=[{'status': {}}, complete]), \
+                    mock.patch.object(run, 'check_job_resources'), \
+                    mock.patch.object(run, 'current_pod', return_value=pod):
+                run.execute()
+            self.assertEqual(run.completion_deadline, 880)
 
     def test_single_worker_scaling_uses_exact_resolved_participants_and_native_requirements(self):
         """Changing endpoint count must propagate through the real YAML/plan boundary."""

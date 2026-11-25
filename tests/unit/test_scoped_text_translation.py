@@ -247,6 +247,27 @@ class ScopedTextTranslationTests(unittest.TestCase):
             self.assertEqual((root/'benchmark/corpus.fixture.json').read_bytes(),
                              canonical_json(FIXTURE))
 
+    def test_inherited_prepare_and_execute_keep_the_submitted_job_deadline(self):
+        """Translation saves its fixture and uses the actual shared single-worker deadline."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run, submitted = lifecycle_fixture.completion_deadline_run(root, runtime._Run)
+            self.assertEqual((root/'benchmark/corpus.fixture.json').read_bytes(),
+                             canonical_json(FIXTURE))
+            self.assertEqual(run.completion_deadline,
+                             100+submitted['spec']['activeDeadlineSeconds'])
+            with patch.object(mqtt.time, 'monotonic', return_value=500), \
+                    patch.object(run, 'start_publishers') as start, \
+                    patch.object(run, 'wait_complete') as wait:
+                run.execute()
+            start.assert_called_once_with()
+            wait.assert_called_once_with(880)
+            with patch.object(mqtt.time, 'monotonic', return_value=881), \
+                    patch.object(run, 'start_publishers') as start, \
+                    self.assertRaises(TimeoutError):
+                run.execute()
+            start.assert_not_called()
+
     def test_moved_bundle_reextracts_text_and_raw_timing_and_rejects_corruption(self):
         """Portable replay checks archived bytes, not the original runtime directory."""
         with tempfile.TemporaryDirectory() as temporary:

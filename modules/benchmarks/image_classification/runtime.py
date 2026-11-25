@@ -493,6 +493,7 @@ class _Run:
     cri_log_path: str | None = None
     kernel_samples: dict = field(default_factory=dict)
     artifact_prefix: str = ''
+    completion_deadline: float | None = None
 
     @property
     def job_name(self):
@@ -848,9 +849,12 @@ class _Run:
         for endpoint in self.scope.endpoints:
             self.command(endpoint, (*probe, self.scope.worker.ip))
             self.command(self.scope.worker, (*probe, endpoint.ip))
+        request = self.job
+        payload = canonical_json(request)
         self.job_attempted = True
+        self.completion_deadline = time.monotonic() + request['spec']['activeDeadlineSeconds']
         job = json.loads(self.kube("create", "-f", "-", "-o", "json",
-                                   payload=canonical_json(self.job)))
+                                   payload=payload))
         self.check_job(job)
         self.job_uid = job["metadata"]["uid"]
         self.save("job.created.json", canonical_json(job))
@@ -1000,8 +1004,12 @@ class _Run:
             self.inspect_publisher(publisher, policy=True)
 
     def execute(self):
+        if self.completion_deadline is None:
+            raise ValueError('Subscriber Job completion deadline is not initialized')
+        if time.monotonic() >= self.completion_deadline:
+            raise TimeoutError('Owned Job or publisher completion timed out')
         self.start_publishers()
-        self.wait_complete(time.monotonic() + self.scope.options['duration'] + 180)
+        self.wait_complete(self.completion_deadline)
 
     def start_publishers(self):
         """Start without waiting so all admitted worker groups can overlap."""
