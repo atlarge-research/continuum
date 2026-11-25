@@ -1,0 +1,66 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: ccgrid-figure6-qemu-edge-large-local
+  software: ccgrid-figure6-kubeedge-local
+run:
+  targets:
+    - infrastructure
+    - software
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 4
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: edge-1
+      tier: edge
+      resources:
+        vms:
+          count: 10
+          spec:
+            cores: 4
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 40
+          spec:
+            cores: 1
+            memory_gb: 1
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g
+    overrides:
+      edge_endpoint_latency_avg: 30
+      edge_endpoint_latency_var: 5
+      edge_endpoint_throughput: 7.21
+benchmark:
+  id: r02-f06-edge-large
+  type: image_classification
+  assign_to:
+    match:
+      cluster: edge-1
+  tags:
+    benchmark.role: classify
+    legacy.config: edge_large
+  config:
+    frequency: 5
+    duration: 300
+    applications_per_worker: 1
+    application_worker_cpu: 3.5
+    application_worker_memory: 3.41796875
+    application_endpoint_cpu: 1
+    application_endpoint_memory: 1
+    # Supply exact private publisher/subscriber image pins.

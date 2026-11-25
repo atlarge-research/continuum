@@ -82,9 +82,10 @@ def _planned_groups(experiment, plan, *, procedure_id="image_classification"):
                and vm.tags.get("role") == "worker"}
     endpoints = {vm.vm_id for vm in resources.values() if vm.tier == "endpoint"}
     if edges and not ((len(edges) == 1 and 1 <= len(endpoints) <= 8)
-                      or (len(edges), len(endpoints)) == (2, 2)):
+                      or (len(edges), len(endpoints)) in ((2, 2), (10, 20), (10, 40))):
         raise ValueError('First classification slice for KubeEdge requires one edge with '
-                         'one through eight endpoints or two edge/endpoint pairs')
+                         'one through eight endpoints, two edge/endpoint pairs, or ten edges '
+                         'with twenty or forty endpoints')
     if edges and (experiment.provider.config.get('guest_release') != '22.04'
                   or plan.targets != ('infrastructure', 'software', 'benchmark')
                   or experiment.run.required_prior_phase is not None):

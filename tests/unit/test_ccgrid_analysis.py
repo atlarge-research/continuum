@@ -16,6 +16,119 @@ from input.configuration.resolved_lock import _intent, prepare_lock
 from tests.unit.test_fastcontinuum_analysis import ROOT, load_project, selection_fixture
 
 
+class DeploymentInputTests(unittest.TestCase):
+    """Keep complete deployment plans separate from their held physical qualification."""
+
+    def test_figure6_sources_resources_and_owned_plans(self):
+        """Historical declarations bind three managed shapes and ten explicit Mist pairs."""
+        # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
+        from modules.benchmarks.image_classification import paired_runtime, runtime
+        from tests.unit.test_distributed_classification import prepared_case as stock_case
+        catalog = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
+        cases = [case for case in catalog['cases'] if case['figure'] == 6]
+        self.assertEqual({case['case'] for case in cases}, {
+            'r02-f06-cloud', 'r02-f06-edge-large', 'r02-f06-edge-small', 'r02-f06-mist'})
+        baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
+        for case in cases:
+            with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
+                source = subprocess.check_output(
+                    ['git', 'show', catalog['source_commit'] + ':' + case['source']], cwd=ROOT)
+                for key in ('current_source_SHA256', 'historical_source_SHA256'):
+                    self.assertEqual(hashlib.sha256(source).hexdigest(), case[key])
+                declarations = configparser.ConfigParser()
+                declarations.read_string(source.decode())
+                for section, values in case['source_declarations'].items():
+                    for key, value in values.items():
+                        self.assertEqual(declarations[section][key], value)
+                self.assertEqual(case['published_runs'], 3)
+                experiment = yaml.safe_load((ROOT / 'projects/ccgrid-2023' /
+                                             (case['case'] + '.yaml')).read_bytes())
+                mist = case['case'].endswith('-mist')
+                small = case['case'].endswith('-edge-small')
+                edge = '-edge-' in case['case']
+                environment, software = copy.deepcopy(baseline[1:])
+                for document, kind in ((environment, 'Environment'), (software, 'Software')):
+                    document.update(schema_version=1, kind='Continuum' + kind)
+                environment['provider']['config'].update(
+                    guest_release='22.04', cpu_pin=False, delete_on_exit=True, netperf=False)
+                modules = software['software']['modules']
+                modules[-1]['assign_to'] = {'match': {'tier': 'endpoint'}}
+                if mist:
+                    software['software']['modules'] = [modules[-1]]
+                elif edge:
+                    modules[0]['type'] = 'kubeedge'
+                    modules[0]['assign_to'] = {'any_of': [{'tier': 'cloud'}, {'tier': 'edge'}]}
+                experiment['use'] = {'environment': './environment.yaml',
+                                     'software': './software.yaml'}
+                self.assertEqual(experiment['benchmark']['id'], case['case'])
+                self.assertEqual(experiment['run'], {
+                    'targets': ['infrastructure', 'software', 'benchmark'],
+                    'registry_refresh': 'missing'})
+                config = experiment['benchmark']['config']
+                expected = {'frequency': 5, 'duration': 300, 'applications_per_worker': 1,
+                    'application_worker_cpu': 1.5 if mist or small else 3.5,
+                    'application_worker_memory': 1.5 if mist else
+                    (1500 if small else 3500) / 1024,
+                    'application_endpoint_cpu': 1, 'application_endpoint_memory': 1}
+                if mist:
+                    expected['application_worker_processes'] = 2
+                self.assertEqual(config, expected)
+                config['image_pins'] = copy.deepcopy(
+                    baseline[0]['benchmark']['config']['image_pins'])
+                clusters = experiment['infrastructure']['clusters']
+                if mist:
+                    self.assertEqual([(c['id'], c['tier'], c['resources']['vms'])
+                                      for c in clusters],
+                        [('processing-endpoints', 'endpoint', {'count': 10, 'spec': {
+                            'cores': 2, 'memory_gb': 2, 'cpu_quota': 0.5}}),
+                         ('sender-endpoints', 'endpoint', {'count': 10, 'spec': {
+                             'cores': 1, 'memory_gb': 1, 'cpu_quota': 0.5}})])
+                else:
+                    source_infra = case['source_declarations']['infrastructure']
+                    self.assertEqual([c['tier'] for c in clusters], ['cloud', 'edge', 'endpoint']
+                                     if edge else ['cloud', 'endpoint'])
+                    for cluster in clusters:
+                        tier = cluster['tier']
+                        self.assertEqual(cluster['resources']['vms'], {
+                            'count': int(source_infra[tier + '_nodes']), 'spec': {
+                                'cores': int(source_infra[tier + '_cores']),
+                                'cpu_quota': float(source_infra[tier + '_quota']),
+                                'memory_gb': 1 if tier == 'endpoint' else
+                                2 if tier == 'edge' and small else 4}})
+                network = {'emulation': True, 'wireless_preset': '4g', 'overrides': {}}
+                if case['case'].endswith('-edge-large'):
+                    network['overrides'] = {'edge_endpoint_latency_avg': 30,
+                        'edge_endpoint_latency_var': 5, 'edge_endpoint_throughput': 7.21}
+                if mist:
+                    policy = {'delay_ms': 7.5, 'jitter_ms': 2.5, 'rate_mbps': 7.21}
+                    network['endpoint_pairs'] = [{'first_vm_id': index,
+                        'second_vm_id': index + 10, 'forward': policy, 'reverse': policy}
+                        for index in range(1, 11)]
+                self.assertEqual(experiment['infrastructure']['network'], network)
+                root = Path(temporary)
+                for name, document in (('experiment', experiment), ('environment', environment),
+                                       ('software', software)):
+                    (root / (name + '.yaml')).write_text(yaml.safe_dump(document))
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                runtime.preflight(prepared)
+                if mist:
+                    _owner, groups, images, options = paired_runtime.planned_pairs(
+                        prepared.experiment, prepared.plan)
+                    self.assertEqual(groups, tuple((index, index + 10) for index in range(1, 11)))
+                    self.assertEqual(paired_runtime.worker_processes(options), 2)
+                    workers, endpoints = tuple(range(1, 11)), tuple(range(11, 21))
+                else:
+                    _owner, controller, groups, images, _options = runtime._planned_groups(
+                        prepared.experiment, prepared.plan)
+                    self.assertEqual(controller, 1)
+                    width = 2 if small else 4
+                    self.assertEqual(groups, tuple((index + 2, tuple(range(
+                        12 + index * width, 12 + (index + 1) * width))) for index in range(10)))
+                    workers, endpoints = tuple(range(2, 12)), tuple(range(12, 32 if small else 52))
+                self.assertEqual(images['subscriber'].target_vm_ids, workers)
+                self.assertEqual(images['publisher'].target_vm_ids, endpoints)
+
+
 class ModelInputTests(unittest.TestCase):
     """Resolve model measurements separately from full-quota normalization inputs."""
 

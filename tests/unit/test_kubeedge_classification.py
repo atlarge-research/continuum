@@ -71,6 +71,25 @@ class KubeEdgeClassificationTests(unittest.TestCase):
             self.assertEqual(selected.run_benchmark(prepared.experiment, prepared.plan, None, None,
                                                     (), None, Path('unused')), 'grouped')
 
+    def test_ten_edges_admit_only_selected_twenty_or_forty_publisher_groups(self):
+        """The two larger study shapes reuse exact contiguous owned group planning."""
+        clusters = self.fixture.experiment['infrastructure']['clusters']
+        clusters[1]['resources']['vms']['count'] = 10
+        for endpoints in (20, 40):
+            with self.subTest(endpoints=endpoints):
+                clusters[2]['resources']['vms']['count'] = endpoints
+                prepared = self.prepared()
+                runtime.preflight(prepared)
+                _owner, controller, groups, images, _options = runtime._planned_groups(
+                    prepared.experiment, prepared.plan)
+                width = endpoints // 10
+                self.assertEqual(controller, 1)
+                self.assertEqual(groups, tuple((2 + index, tuple(range(
+                    12 + index * width, 12 + (index + 1) * width))) for index in range(10)))
+                self.assertEqual(images['subscriber'].target_vm_ids, tuple(range(2, 12)))
+                self.assertEqual(images['publisher'].target_vm_ids,
+                                 tuple(range(12, 12 + endpoints)))
+
     def test_two_edges_share_exact_targets_and_cleanup_after_partial_failure(self):
         """Real grouping starts both publishers and cleans both owned worker attempts."""
         prepared = self.two_edges()
@@ -136,7 +155,8 @@ class KubeEdgeClassificationTests(unittest.TestCase):
     def test_multiple_edges_endpoints_and_mixed_cloud_workers_fail_before_effects(self):
         """Unequal and unreviewed groups cannot enter the bounded edge procedure."""
         clusters = self.fixture.experiment['infrastructure']['clusters']
-        for edges, endpoints in ((2, 1), (1, 0), (1, 9), (3, 3), (2, 4)):
+        for edges, endpoints in ((2, 1), (1, 0), (1, 9), (3, 3), (2, 4),
+                                 (10, 10), (10, 30), (9, 36), (10, 41)):
             clusters[1]['resources']['vms']['count'] = edges
             clusters[2]['resources']['vms']['count'] = endpoints
             with self.subTest(edges=edges, endpoints=endpoints), self.assertRaises(ValueError):

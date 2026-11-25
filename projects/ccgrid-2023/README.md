@@ -8,6 +8,31 @@ Run `PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json rep
 
 Figure 6 requires three distinct complete run IDs for each deployment. Equal-weight component means form a run mean. Equal-weight run means and population standard deviation (`ddof=0`) form the proposed new study summary. The retained driver provides independent-minimum summaries for individual invocations. This project supplies the declared three-run aggregation. Each endpoint and within-run sample belongs to its containing run. The other figures require an explicitly selected repetition count because their exact published repeat counts remain unrecovered. Identical numeric values across distinct runs remain distinct observations. Sharing FAST scaling measurements requires matching the entire selected protocol, image/model/data, directed links, effective policy and repetition rules. Within this reader, cross-case run IDs must remain unique.
 
+## Figure 6 deployment inputs
+
+These four canonical inputs preserve the selected deployment cases and their source bindings. Mist uses the agreed Table III variant. Each case requires three distinct fresh complete run IDs and full-capacity, native resource, link and backend evidence before scientific qualification.
+
+| Input | Archived source | Selected deployment |
+| --- | --- | --- |
+| [r02-f06-cloud](r02-f06-cloud.yaml) | `configuration/experiment_large_deployments/cloud.cfg` | Eleven 4-vCPU cloud VMs at full quota, comprising one controller and ten workers. Forty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-edge-large](r02-f06-edge-large.yaml) | `configuration/experiment_large_deployments/edge_large.cfg` | One 4-vCPU controller and ten 4-vCPU edge workers at full quota. Forty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-edge-small](r02-f06-edge-small.yaml) | `configuration/experiment_large_deployments/edge_small.cfg` | One 4-vCPU full-quota controller, ten 2-vCPU edge workers at quota 0.75 and twenty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-mist](r02-f06-mist.yaml) | `configuration/experiment_large_deployments/mist.cfg` | Ten direct 2-vCPU endpoint workers and ten 1-vCPU endpoint senders, all at quota 0.5, paired one to one without a resource manager. |
+
+The archives omit VM memory. These inputs select 4 GiB for controllers, cloud workers and edge-large workers, 2 GiB for edge-small and Mist workers, and 1 GiB for senders. Cloud and edge-large each require 51 guests and 84 nominal vCPUs. Edge-small requires 31 guests and 44 nominal vCPUs. Mist requires 20 guests and 30 nominal vCPUs. Reserve a complete simultaneous allocation with host overhead before collection. Managed publisher groups are contiguous in canonical VM order, four per cloud or edge-large worker and two per edge-small worker. Mist's explicit pairs connect processing VMs 1–10 to sender VMs 11–20 respectively.
+
+All inputs select 5 Hz for 300 seconds and one application per worker, with publisher limits of 1 CPU/1 GiB. Cloud and edge-large request and limit each worker application to 3.5 CPUs and 3,500 MiB (3.41796875 GiB). Edge-small uses 1.5 CPUs and 1,500 MiB (1.46484375 GiB). These select three and one interpreter processes per managed worker respectively. Each managed worker receives 6,000 nominal images in the cloud or edge-large case, or 3,000 in edge-small. Mist selects 1.5 CPUs and 1.5 GiB per Docker worker with two interpreter processes and 1,500 nominal images per pair. Effective VM quotas, container limits and concurrency require independent native evidence.
+
+Every case retains archived `cpu_pin: false`, `netperf: false`, deletion and 4g emulation. Edge-large overrides edge–endpoint average latency, jitter and throughput to 30 ms, 5 ms and 7.21 Mbps. Edge-small and cloud use the unmodified preset. Mist replaces the archived edge-tier workers at quota 0.75 with the selected endpoint-tier workers at quota 0.5. Its explicit pairs use the archived edge–endpoint 4g values in both directions, with 7.5-ms delay, 2.5-ms jitter and 7.21 Mbps. Independent directed-link evidence remains required when netperf is disabled.
+
+Copy the selected YAML to private inputs and replace its `use` aliases with private environment and software profiles. Use Jammy QEMU guests (`guest_release: "22.04"`) with `cpu_pin: false`, `delete_on_exit: true`, `netperf: false`, an exclusive runtime root and separately admitted addresses. Cloud uses stock Kubernetes and endpoint runtime. Edge uses KubeEdge on cloud and edge with endpoint runtime on senders. Mist uses endpoint runtime on all twenty VMs. The current workflow uses `registry_refresh: missing` with immutable pins. Keep private profiles, allocations and OCI archives outside Git. [Private image pins and managed software assets](../fastcontinuum-2023/README.md#figure-5-endpoint-scaling-inputs)
+
+```sh
+python3 continuum.py /path/to/private/r02-f06-edge-small.yaml --output-dir /path/to/private/ccgrid-deployment-results
+```
+
+KubeEdge admits one worker with one through eight publishers, two worker/publisher pairs, and exactly ten workers with twenty or forty publishers. Ownership, capability, image, fresh Jammy and equal-group checks apply to every shape. Obtain and review all three complete runs per case before proposing qualification.
+
 ## Figure 8 model inputs
 
 The four canonical experiments preserve the archived model topologies. They supply normal CLI inputs for separate loaded observations and full-quota normalization measurements. Model and figure qualification remain open.
@@ -38,8 +63,6 @@ python3 continuum.py /path/to/private/r01-f05-edge-ep2.yaml --output-dir /path/t
 ```
 
 Sharing live data requires matching protocols and repetition counts. Whole-case native and scientific qualification remain due.
-
-The Mist Figure 6 target uses the agreed ten endpoint worker/sender pairs. This direct paired deployment operates without a resource manager. The archive places its workers on the edge tier. Table III selects worker cores/quotas of cloud 4/1, edge-large 4/1, edge-small 2/0.75 and Mist 2/0.5. Archive discrepancies require explicit overrides and effective kernel evidence. Full cloud/edge deployments need their own allocation and qualified native multi-worker observation bindings. A simultaneous larger deployment requires evidence from that deployment.
 
 The pure model helpers implement the paper's inclusive boundaries. Local viability is `Tproc * R <= Ce * Qe`. Offload viability requires `Tproc * R * E <= Co * Qo`, `Tpre * R <= Ce * Qe` and `D <= B`. Times are seconds, rate is Hz, cores count concurrent compute capacity and quota is its dimensionless fraction. The retained model script uses strict `<`. Equality fixtures preserve its boundary difference from the paper. Payload demand is `mean_payload_bytes * 8 * R / 1e6` decimal Mbps and includes the existing 35-byte application trailer. MQTT/IP overhead requires a separate transport observation. These functions calculate the equations. Measured coefficient qualification and Figure 8 restoration remain open.
 
