@@ -42,6 +42,7 @@ ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json
 DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json',
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
+MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 
 # Fixed, read-only guest observation. No package/configuration changes or persistent observer.
 NATIVE = r'''
@@ -473,7 +474,7 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
-def job(name, labels, worker, reference, *, arm='runc-python', count=10):
+def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=False):
     """Preserve the startup requests/hold; bound the maintained exact-count Job."""
     require(type(count) is int and count in (10, 100)
             and (count == 10 or arm == 'runc-python'), 'unsupported startup density')
@@ -501,6 +502,11 @@ def job(name, labels, worker, reference, *, arm='runc-python', count=10):
         template['spec']['runtimeClassName'] = arm
     if arm == 'crun-python':
         request['spec']['template']['spec']['runtimeClassName'] = arm
+    if memory:
+        require(arm == 'runc-python' and count == 10, 'unsupported memory pilot')
+        container = request['spec']['template']['spec']['containers'][0]
+        container.pop('resources')
+        container['env'][0]['value'] = '6000'
     return request
 
 
@@ -647,6 +653,25 @@ def resource_observation(node, pods, free, worker, names):
                       'no per-Pod memory claim')}
 
 
+def advancing_metrics(observations, names):
+    """Require distinct advancing producer samples without assuming wall-clock alignment."""
+    for name in [None, *sorted(names)]:
+        records = [row['node_metrics'] if name is None else row['pod_metrics'][name]
+                   for row in observations]
+        stamps = [analysis.timestamp(row['timestamp']) for row in records]
+        require(len(set(stamps)) >= 2 and stamps == sorted(stamps),
+                'missing advancing Node/Pod Metrics samples')
+        identities = {}
+        for stamp, record in zip(stamps, records):
+            # Metrics can wrap an unchanged scrape in a newly created response.
+            identity = {**record, 'metadata': {
+                key: value for key, value in record['metadata'].items()
+                if key != 'creationTimestamp'}}
+            require(stamp not in identities or identities[stamp] == identity,
+                    'conflicting duplicate Metrics source identity')
+            identities[stamp] = identity
+
+
 @dataclass
 class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-methods,method-hidden
     directory: Path
@@ -658,6 +683,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     arm: str = 'runc-python'
     runtime_owner: str | None = None
     count: int = 10
+    memory: bool = False
     artifacts: dict = field(default_factory=dict)
     uid: str | None = None
     attempted: bool = False
@@ -667,6 +693,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     proof: dict | None = None
     serial: int = 0
     completed: int = 0
+    started: int = 0
     native_bytes: int = 0
     dense_batches: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
@@ -687,7 +714,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def request(self):
         """Use the same immutable request for apply and every continuity check."""
         return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
-                   arm=self.arm, count=self.count)
+                   arm=self.arm, count=self.count, memory=self.memory)
 
     def save(self, name, raw):
         """Retain bounded original bytes before interpreting native responses."""
@@ -758,6 +785,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'Job scheduling differs')
         container = actual['containers'][0]
         require(all(container.get(key) == value for key, value in expected['containers'][0].items())
+                and (not self.memory or not container.get('resources'))
                 and not any(container.get(key) for key in
                             ('command', 'args', 'envFrom', 'lifecycle', 'volumeMounts',
                              'securityContext')),
@@ -803,6 +831,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             container = spec['containers'][0]
             require(all(container.get(key) == value
                         for key, value in wanted['containers'][0].items())
+                    and (not self.memory or not container.get('resources'))
                     and not any(container.get(key) for key in ('command', 'args', 'envFrom',
                                      'lifecycle', 'securityContext')), 'Pod workload differs')
             states = pod.get('status', {}).get('containerStatuses', [])
@@ -935,6 +964,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             raise TimeoutError('Ten concurrent Running Pods were not observed')
         self.save('running.json', canonical_json(rows))
         self.bind(rows)
+        if self.memory:
+            self.started = 10
+            self.execute_memory()
+            return
         loaded = self.pods()
         require(len(loaded) == 10 and all(row['status']['phase'] == 'Running' for row in loaded),
                 'loaded Pod membership/concurrency differs')
@@ -1276,7 +1309,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'worker lacks ten pod slots')
         return rows
 
-    def bind(self, rows, *, expected_count=10, native_batch=False):
+    def bind(self, rows, *, expected_count=10, native_batch=False, after=False):
         """Join current API UIDs through CRI/ctr to runtime daemons and live task handles."""
         # pylint: disable=too-many-locals
         require(type(expected_count) is int and type(native_batch) is bool,
@@ -1345,6 +1378,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid current sandbox ID')
             sandbox = json.loads(self.command(self.worker,
                 ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
+            if self.memory:
+                require(type(record['status']['metadata']['attempt']) is int
+                        and type(sandbox['status']['metadata']['attempt']) is int,
+                        'memory native attempt types differ')
             identity = kata.cri_identity(record, sandbox, pod, cid, self.reference,
                                          self.config_digest)
             require(record['status']['state'] == 'CONTAINER_RUNNING'
@@ -1361,7 +1398,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'actual containerd runtime/snapshot differs')
                 require(identifier == sid or info['Image'] == self.reference,
                         'actual container image differs')
-                if self.arm == 'crun-python' or native_batch:
+                if self.arm == 'crun-python' or native_batch or self.memory:
                     if self.arm == 'crun-python':
                         check_python_options(info)
                     annotation = info['Spec']['annotations']
@@ -1430,12 +1467,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 check_wamr_executable(process, arm=self.arm)
             elif self.arm in ('runc-python', 'crun-python'):
                 require(process['executable'] == '/usr/local/bin/python3.9'
-                        if self.arm == 'crun-python' or native_batch else
+                        if self.arm == 'crun-python' or native_batch or self.memory else
                         Path(process['executable']).name.startswith('python3'),
                         'Python process identity differs')
             processes[cid] = process
             if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python') \
-                    or native_batch:
+                    or native_batch or self.memory:
                 sandbox_pid = sandbox['info']['pid']
                 require(isinstance(sandbox_pid, int) and not isinstance(sandbox_pid, bool)
                         and sandbox_pid > 0, 'invalid sandbox task PID')
@@ -1443,15 +1480,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
                     payload=canonical_json({'action': 'process', 'pid': sandbox_pid})))
                 sandbox_processes[sid] = raw_trace.process_identity(sandbox_native, boot=boot,
-                    container_id=sid if self.arm == 'crun-python' or native_batch else None)
+                    container_id=sid if self.arm == 'crun-python' or native_batch
+                        or self.memory else None)
                 require(sandbox_processes[sid]['host_pid'] == sandbox_pid,
                         'sandbox task PID differs')
-                if self.arm == 'crun-python' or native_batch:
+                if self.arm == 'crun-python' or native_batch or self.memory:
                     require(sandbox_processes[sid]['namespace_pid'] == 1
                             and sandbox_processes[sid]['executable'] == '/pause',
                             'native crun sandbox process differs')
-            require(self.application_log(pod, stage='started') == [
-                'Hello, World!', 'Sleeping for 60 seconds'], 'application start markers differ')
+            require(self.application_log(pod, stage='after' if after else 'started') == [
+                'Hello, World!', f'Sleeping for {6000 if self.memory else 60} seconds'],
+                'application start markers differ')
         require(len(self.cri) == expected_count
                 and len({row['sandbox_id'] for row in self.cri.values()}) == expected_count
                 and len({row['host_pid'] for row in processes.values()}) == expected_count,
@@ -1479,7 +1518,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else ''})))
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in (
-                          all_tasks if self.arm == 'crun-python' or native_batch
+                          all_tasks if self.arm == 'crun-python' or native_batch or self.memory
                           else processes).values()},
                       sandbox_processes=sandbox_processes)
         if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
@@ -1503,11 +1542,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                       'containerd': containers, 'loaded_configuration': config}
         if self.arm == 'crun-python':
             self.proof['native_crun'] = native_crun
-        self.save('runtime-proof.json', canonical_json(self.proof))
+        self.save('after.runtime-proof.json' if after else 'runtime-proof.json',
+                  canonical_json(self.proof))
 
     def snapshot(self, phase):
         """Capture native resource responses between exact current-set readbacks."""
         require(phase in ('baseline', 'loaded'), 'unknown resource phase')
+        if self.memory:
+            self.memory_samples(phase)
+            return
         self.node_identities()
         names = set(self.pod_uids) if phase == 'loaded' else set()
         worker = shared._hostname(self.worker)
@@ -1532,6 +1575,102 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                            pod_uids=dict(self.pod_uids) if phase == 'loaded' else {})
         self.node_identities()
         self.save(phase+'.json', canonical_json(observation))
+
+    def memory_running(self):
+        """Recheck the exact owned live initial set; terminal states are fatal."""
+        record = self.get_job()
+        require(record is not None and not record.get('metadata', {}).get('deletionTimestamp')
+                and not record.get('status', {}).get('failed')
+                and not record.get('status', {}).get('succeeded')
+                and not any(row['type'] in ('Failed', 'Complete') and row['status'] == 'True'
+                            for row in record.get('status', {}).get('conditions', [])),
+                'memory Job exited/deleting/failed')
+        rows = self.pods()
+        require(len(rows) == 10 and all(row['status']['phase'] == 'Running'
+                and not row['metadata'].get('deletionTimestamp')
+                and len(row['status'].get('containerStatuses', [])) == 1
+                and 'running' in row['status']['containerStatuses'][0]['state'] for row in rows),
+                'memory initial live Pod membership differs')
+        return rows
+
+    def memory_samples(self, phase):
+        """Collect one fixed 40-second development interval, at most nine attempts."""
+        self.node_identities()
+        names = set(self.pod_uids) if phase == 'loaded' else set()
+        worker = shared._hostname(self.worker)
+        start = time.monotonic()
+        previous_deadline = self.deadline
+        self.deadline = min(previous_deadline, start+40)
+        bounds = {'owner_boot_id': owner_boot(), 'wall_start_ns': time.time_ns(),
+                  'monotonic_start_ns': time.monotonic_ns()}
+        observations = []
+        try:
+            for attempt in range(9):
+                if time.monotonic() >= start+40:
+                    break
+                if names:
+                    self.memory_running()
+                before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}
+                node = worker_metrics(self.kube, worker, min(self.deadline, start+40),
+                                      baseline=phase == 'baseline')
+                pods = json.loads(self.kube('get', '--raw',
+                    '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
+                free = self.command(self.worker,
+                    ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
+                meminfo = self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
+                for key in ('MemTotal', 'MemFree', 'MemAvailable'):
+                    require(len(re.findall(rb'^'+key.encode()+rb':\s+[0-9]+ kB$',
+                                           meminfo, re.MULTILINE)) == 1,
+                            'incomplete or duplicate meminfo read')
+                # Initial PodMetrics can lag startup; keep every raw acquisition receipt.
+                available = {row['metadata']['name'] for row in pods['items']}
+                if names <= available:
+                    observation = resource_observation(node, pods, free, worker, names)
+                    observation.update(capture_before=before,
+                        capture_after={'wall_ns': time.time_ns(),
+                                       'monotonic_ns': time.monotonic_ns()},
+                        free_raw=free.decode('ascii'), meminfo_raw=meminfo.decode('ascii'),
+                        attempt=attempt+1)
+                    observations.append(observation)
+                if names:
+                    self.memory_running()
+                remaining = start+40-time.monotonic()
+                require(self.deadline > time.monotonic(), 'memory acquisition deadline expired')
+                if remaining <= 0:
+                    break
+                time.sleep(min(5, remaining))
+            require(time.monotonic()-start >= 40, 'memory interval attempts exhausted early')
+            advancing_metrics(observations, names)
+        finally:
+            self.deadline = previous_deadline
+            bounds.update(wall_end_ns=time.time_ns(), monotonic_end_ns=time.monotonic_ns())
+            self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
+                'requested_duration_seconds': 40, 'max_attempts': 9,
+                'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
+                'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
+                'clock_qualified': False, 'producer_window_enclosed': False,
+                'limit': 'discrete running-state readbacks; gaps between queries are unobserved; '
+                         'producer timestamps/windows are unqualified and may precede capture'}))
+        self.node_identities()
+
+    def execute_memory(self):
+        """Pair exact native bindings around collection, then deliberately delete the hold."""
+        before = json.loads(canonical_json(self.proof))
+        self.memory_running()
+        self.snapshot('loaded')
+        rows = self.memory_running()
+        self.node_identities()
+        self.bind(rows, after=True)
+        require(self.proof == before, 'memory native task/process/runtime identity changed')
+        self.memory_running()
+        self.save('memory-window.json', canonical_json({'job_uid': self.uid,
+            'pod_uids': self.pod_uids, 'application_started': 10,
+            'natural_completion_observed': False,
+            'planned_termination': 'UID-guarded owned Job deletion; see cleanup.json for outcome',
+            'continuous_coverage': False, 'scientific_qualified': False,
+            'limit': 'paired running-state and native process bindings; no continuous observer'}))
+        self.save('completed.json', canonical_json({'application_started': 10,
+            'applications_naturally_completed': 0, 'termination': 'deliberate owned Job deletion'}))
 
     def cleanup(self):
         """Delete only a bound Job UID; then require all exact owned sandboxes absent."""
@@ -1641,10 +1780,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
                    count=experiment.benchmark.config['pods'],
+                   memory=experiment.benchmark.config['pass'] == 'memory',
                    arm=experiment.benchmark.config['arm'],
                    runtime_owner=next(('software.module:'+row.id for row in experiment.software
                        if row.descriptor.name == 'wasm_runtime'), None))
-        options = {**OPTIONS, 'arm': experiment.benchmark.config['arm'], 'pods': run.count}
+        options = {key: experiment.benchmark.config[key] for key in OPTIONS}
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
             'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
@@ -1653,7 +1793,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'crun-python': 'R12CrunPythonStartupControl',
             'shim-wasmer': 'R12WasmerStartupControl',
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
-            'runc-python': 'R12PythonRuncStartupControl'}[run.arm],
+            'runc-python': 'R12PythonRuncStartupControl'}[run.arm]
+                if not run.memory else 'R12PythonRuncMemoryDevelopmentPilot',
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
             'job_change': (f'explicit completions={run.count}/backoffLimit=0; '
                            'no historical workqueue equivalence'),
@@ -1661,7 +1802,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                        'not historical runtime binaries')}))
         run.save('qualification.json', canonical_json({'functional_control_only': True,
             'clock_qualified': False, 'scientific_qualified': False, 'matrix_qualified': False,
-            'memory_window_qualified': False, 'historical_equivalence': False}))
+            'memory_window_qualified': False, 'historical_equivalence': False,
+            'continuous_coverage': False}))
         status = 'launch_failed'
         run.node_identities()
         run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
@@ -1691,12 +1833,14 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
     evidence = execution.BenchmarkExecution('wasm_memory',
-        {**OPTIONS, 'arm': experiment.benchmark.config['arm'],
-         'pods': experiment.benchmark.config['pods']},
+        {key: experiment.benchmark.config[key] for key in OPTIONS},
+        MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
         DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES,
         dict(run.artifacts) if run else {}, images, placements,
         {'applications.requested': experiment.benchmark.config['pods'],
          'applications.completed': run.completed if run else 0,
+         **({'applications.started': run.started if run else 0}
+            if experiment.benchmark.config['pass'] == 'memory' else {}),
          'runtime.bound_sandboxes': len(run.cri) if run else 0},
         {'runtime.bound_sandboxes': float(len(run.cri) if run else 0)},
         status, detail, cleanup, cleanup_detail)

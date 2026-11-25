@@ -821,8 +821,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 path.parent.mkdir(parents=True)
                 path.write_bytes((root/(kind+'.yaml')).read_bytes())
             with patch.object(yaml_io.Path, 'home', return_value=home):
-                lock = prepare_lock(resolve_experiment(
-                    ROOT/'projects/wasm-memory/r12-runc-python-pods010.yaml'))
+                for case in ('r12-runc-python-pods010.yaml',
+                             'r12-runc-python-memory-pods010.yaml'):
+                    lock = prepare_lock(resolve_experiment(ROOT/'projects/wasm-memory'/case))
+                    self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                                     'wasm_memory')
             self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                              'wasm_memory')
             self.assertEqual(lock.experiment.benchmark.config['pods'], 10)
@@ -1378,6 +1381,115 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                 runtime.resource_observation(node, changed, raw, 'worker',
                                               {'pod-'+str(i) for i in range(10)})
+
+    def test_memory_pilot_selector_preserves_startup_and_rejects_other_arms(self):
+        from modules.benchmarks.wasm_memory import descriptor
+        options = {**descriptor.MEMORY_OPTIONS, 'image_pins': {'worker': PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        for change in ({'arm': 'crun-python'}, {'pods': 100}, {'sleep_time': 60},
+                       {'pass': 'startup'}, {'pods': True}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            startup = deepcopy(run.request)
+            run.memory = True
+            container = run.request['spec']['template']['spec']['containers'][0]
+            self.assertNotIn('resources', container)
+            self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+            record = job_reply(run)
+            record['spec']['template']['spec']['containers'][0]['resources'] = {
+                'requests': {'memory': '200Mi'}}
+            with self.assertRaises(ValueError):
+                run.check_job(record)
+            run.memory = False
+            self.assertEqual(run.request, startup)
+
+    def test_memory_collection_advances_and_retains_partial_failures(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for fault in (None, 'stale', 'missing', 'meminfo', 'duplicate', 'window', 'regression'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.memory, run.deadline = True, 1000
+                run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
+                run.pod_uids = {'pod-'+str(i): str(i) for i in range(10)}
+                clock, attempt = [0], [0]
+                def kube(*args, **_kwargs):
+                    if args[-1].endswith('/nodes'):
+                        attempt[0] += 1
+                        second = 0 if fault == 'stale' else (attempt[0]-1)//3*15
+                        if fault == 'regression':
+                            second = 20-attempt[0]
+                        node = {'metadata': {'name': 'worker',
+                            'creationTimestamp': f'2026-11-23T12:01:{attempt[0]:02d}Z'},
+                            'timestamp': f'2026-11-23T12:00:{second:02d}Z', 'window': '15s',
+                            'usage': {'cpu': '1m', 'memory': '200Mi'}}
+                        if fault == 'duplicate':
+                            node['usage']['memory'] = str(attempt[0])+'Mi'
+                        if fault == 'window':
+                            node['window'] = str(attempt[0]+14)+'s'
+                        return json.dumps({'items': [node]}).encode()
+                    pods = [{'metadata': {'name': name, 'namespace': 'default',
+                        'creationTimestamp': f'2026-11-23T12:01:{attempt[0]:02d}Z'},
+                        'timestamp': f'2026-11-23T12:00:{(attempt[0]-1)//3*15:02d}Z',
+                        'window': '15s',
+                        'containers': [{'name': 'empty', 'usage': {'cpu': '1m', 'memory': '12Mi'}}]}
+                        for name in run.pod_uids]
+                    return json.dumps({'items': [] if fault == 'missing' else pods}).encode()
+                def command(_guest, args, **_kwargs):
+                    if args[-1] == '/proc/meminfo':
+                        return b'MemTotal: 1000 kB\n' if fault == 'meminfo' else (
+                            b'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n')
+                    return b'Mem: 1000 200 500 0 300 700\n'
+                def sleep(seconds):
+                    clock[0] += seconds
+                with patch.object(run, 'node_identities'), \
+                        patch.object(run, 'memory_running'), \
+                        patch.object(run, 'kube', side_effect=kube), \
+                        patch.object(run, 'command', side_effect=command), \
+                        patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(runtime.time, 'sleep', side_effect=sleep):
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.snapshot('loaded')
+                    else:
+                        run.snapshot('loaded')
+                saved = json.loads((run.directory/'benchmark/loaded.json').read_bytes())
+                self.assertFalse(saved['continuous_coverage'])
+                self.assertFalse(saved['producer_window_enclosed'])
+                if fault is None:
+                    self.assertEqual(len(saved['observations']), 8)
+                    self.assertEqual(clock[0], 40)
+                    self.assertEqual(saved['pod_uids'], run.pod_uids)
+                    self.assertIn('meminfo_raw', saved['observations'][0])
+                    first, second = (row['node_metrics'] for row in saved['observations'][:2])
+                    self.assertEqual(first['timestamp'], second['timestamp'])
+                    self.assertNotEqual(first['metadata']['creationTimestamp'],
+                                        second['metadata']['creationTimestamp'])
+
+    def test_memory_pass_rechecks_native_identity_and_does_not_wait_for_goodbye(self):
+        for changed in (False, True):
+            with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.memory, run.uid = True, UID
+                run.proof = {'application_processes': {'cid': {'start_ticks': 10}}}
+                def bind(_rows, **kwargs):
+                    self.assertTrue(kwargs['after'])
+                    if changed:
+                        run.proof['application_processes']['cid']['start_ticks'] += 1
+                with patch.object(run, 'memory_running', return_value=[{}]*10), \
+                        patch.object(run, 'snapshot') as snapshot, \
+                        patch.object(run, 'node_identities'), \
+                        patch.object(run, 'bind', side_effect=bind):
+                    if changed:
+                        with self.assertRaises(ValueError):
+                            run.execute_memory()
+                    else:
+                        run.execute_memory()
+                        self.assertEqual(run.completed, 0)
+                        saved = json.loads((run.directory/'benchmark/completed.json').read_bytes())
+                        self.assertEqual(saved['application_started'], 10)
+                    snapshot.assert_called_once_with('loaded')
 
     def test_local_archive_pin_preserves_exact_python_leaf_and_rejects_wrong_identity(self):
         from modules.benchmarks.wasm_memory import descriptor

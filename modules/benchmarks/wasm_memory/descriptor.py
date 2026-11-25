@@ -9,6 +9,7 @@ from input.configuration.image_requirements import ImageDeclaration
 from resource_manager.owned_plan import ModuleInvocation
 
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
+MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'
@@ -24,7 +25,9 @@ def resolve_options(options, path, key):
     # JSON booleans cannot act as a requested Pod count.
     # pylint: disable=unidiomatic-typecheck
     values = {name: value for name, value in options.items() if name != 'image_pins'}
-    expected = {**OPTIONS, 'arm': options.get('arm'), 'pods': options.get('pods')}
+    memory = options.get('pass') == 'memory'
+    expected = (MEMORY_OPTIONS if memory else
+                {**OPTIONS, 'arm': options.get('arm'), 'pods': options.get('pods')})
     if (values != expected or expected['arm'] not in (
             'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
             'crun-wasmer', 'crun-wasmedge',
