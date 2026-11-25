@@ -15,13 +15,15 @@ import statistics
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import yaml
+
 from application.image_classification.src import knative_protocol as http_protocol
 from input.configuration.resolved_lock import load_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
 from modules.benchmarks.image_classification import (
-    local_measurements, local_runtime, paired_runtime, resources,
+    local_measurements, local_runtime, paired_runtime, resources, runtime,
 )
 from modules.benchmarks.knative_image_classification import contract as http_contract
 from modules.benchmarks.knative_image_classification import measurements as http_measurements
@@ -712,6 +714,59 @@ def _http_observations(metadata, metrics, inputs):
                 'Numerical completeness does not qualify effective resources, links or backend.']}
 
 
+def _figure6_case_settings(directory, result, case, protocol):
+    """Replay only the shipped FAST delay/CPU cells; effective policy remains held."""
+    # pylint: disable=too-many-locals,too-many-boolean-expressions,protected-access
+    path = _contained(directory, result['artifacts']['experiment.lock']['path'])
+    if 'sha256:' + digest(path.read_bytes()) != result['lock_sha256']:
+        raise ValueError('Figure 6 lock SHA-256 differs')
+    experiment, plan = load_lock(path)
+    selected = yaml.safe_load(Path(__file__).with_name(case['case'] + '.yaml').read_bytes())
+    run, provider = experiment.run, experiment.provider
+    wanted = selected['infrastructure']['network']
+    if (provider.descriptor.name != 'qemu'
+        or any(provider.config.get(key) != value for key, value in {
+            'guest_release': '22.04', 'cpu_pin': True, 'delete_on_exit': True,
+            'netperf': wanted['emulation']}.items())
+        or run.targets != ('infrastructure', 'software', 'benchmark')
+        or run.prepare_for_resume or run.required_prior_phase is not None
+        or experiment.benchmark.id != case['case']):
+        raise ValueError('Figure 6 requires its pinned fresh deleted Jammy QEMU case')
+    expected = [(cluster['tier'], spec['cores'], spec['memory_gb'], spec['cpu_quota'])
+                for cluster in selected['infrastructure']['clusters']
+                for spec in [cluster['resources']['vms']['spec']]
+                for _ in range(cluster['resources']['vms']['count'])]
+    actual = [(vm.tier, vm.spec.cores, vm.spec.memory_gb, vm.spec.cpu_quota)
+              for vm in experiment.infrastructure.resources]
+    network = experiment.infrastructure.network
+    options = {key: value for key, value in experiment.benchmark.config.items()
+               if key != 'image_pins'}
+    if (actual != expected or options != selected['benchmark']['config']
+        or result['resolved_inputs'] != options
+        or network.emulation != wanted['emulation']
+        or network.wireless_preset != wanted['wireless_preset']
+        or dict(network.overrides) != wanted['overrides'] or network.endpoint_pairs):
+        raise ValueError('Figure 6 configured VM, application or network policy differs')
+    _, _, groups, declarations, _ = runtime._planned_groups(experiment, plan)
+    if (len(groups) != 1 or type(protocol.get('worker_processes')) is not int
+        or protocol['worker_processes'] != max(1, int(options['application_worker_cpu']))):
+        raise ValueError('Figure 6 configured interpreter count differs')
+    images = result['observed_images']
+    if (len(images) != sum(len(image.target_vm_ids) for image in declarations.values())
+        or {image['role'] for image in images} != set(declarations)):
+        raise ValueError('Figure 6 native image roles/counts differ')
+    for role, declared in declarations.items():
+        observed = [image for image in images if image['role'] == role]
+        if (len(observed) != len(declared.target_vm_ids)
+            or {image['vm_id'] for image in observed} != set(declared.target_vm_ids)):
+            raise ValueError('Figure 6 native image participants differ')
+        if any(image['source_ref'] != declared.source_ref
+               or image['manifest_digest'] != declared.source_digest
+               or image['config_digest'] != declared.expected_config_digest for image in observed):
+            raise ValueError('Figure 6 native image declaration differs')
+    return experiment, plan
+
+
 def _run(root, selection, protocol, metrics, case):
     if case.get('backend') == 'knative' and set(metrics) - HTTP_METRICS:
         raise ValueError('Unknown HTTP metric family')
@@ -771,12 +826,14 @@ def _run(root, selection, protocol, metrics, case):
         or result["resolved_inputs"].get("frequency") != frequency
         or result["resolved_inputs"].get("duration") != duration):
         raise ValueError("Source case topology/frequency/duration differs")
-    authenticated = None
+    authenticated = (_figure6_case_settings(directory, result, case, protocol)
+                     if case['study'] == 'FAST' and case['figure'] == 6 else None)
     if 'experiment.lock' in result['artifacts']:
         lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
         if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
             raise ValueError('Case lock SHA-256 differs')
-        authenticated = load_lock(lock)
+        if authenticated is None:
+            authenticated = load_lock(lock)
         experiment, plan = authenticated
         options = experiment.benchmark.config
         field = 'application_worker_processes'
@@ -916,6 +973,8 @@ def analyze(selection, root, *, case_catalog=None):
             if (not metrics or len(set(metrics)) != len(metrics) or set(metrics) - allowed):
                 raise ValueError("Unknown, missing or duplicate selected metrics")
             values = [(run["run_id"], _run(root, run, protocol, metrics, case)) for run in runs]
+            if case['study'] == 'FAST' and case['figure'] == 6:
+                record['configured_case_lock_replayed'] = True
             record["selected_runs"] = [{key: run[key] for key in
                                         ("run_id", "directory", "result_sha256", "evidence")}
                                        for run in runs]
@@ -1150,6 +1209,89 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
         ('EndpointScaling_load_development.json', serialized.encode('utf-8'))))
 
 
+def render_figure6(report, output_dir):
+    """Render the 55 admitted delay/paired-budget cells with scientific holds intact."""
+    # pylint: disable=too-many-locals,too-many-boolean-expressions,import-outside-toplevel
+    expected = {f'r01-f06-lat{delay:03d}-cpu{cpu:03d}': (delay, cpu / 100)
+                for delay in range(0, 101, 10) for cpu in (50, 100, 200, 400, 800)}
+    records = [row for row in report['cases'] if row['figure'] == 6]
+    if len(records) != 55 or {row['case'] for row in records} != set(expected):
+        raise ValueError('Figure 6 requires the exact 55 delay/CPU cells')
+    cohort = report.get('input_cohorts', {}).get('mqtt')
+    if not cohort or cohort.get('status') == 'incompatible':
+        raise ValueError('Figure 6 requires one compatible admitted MQTT producer cohort')
+    sources = {row['case']: row for row in catalog()['cases'] if row['figure'] == 6}
+    rows, seen = [], set()
+    for record in sorted(records, key=lambda row: expected[row['case']][::-1]):
+        identity = record['case']
+        source, protocol = sources[identity], record['protocol']
+        canonical = json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode()
+        if (record.get('configured_case_lock_replayed') is not True
+            or record.get('measurement_family') != 'mqtt' or record['input_identity'] != cohort
+            or digest(canonical) != record['protocol_sha256'] or protocol['case'] != identity
+            or protocol['source_sha256'] != source['current_source_SHA256']
+            or protocol['decisions'] != source['required_decisions']
+            or not record.get('selected_runs') or not record.get('limitations')):
+            raise ValueError('Figure 6 requires native configured-lock and source provenance')
+        run_ids = {run['run_id'] for run in record['selected_runs']}
+        if any(set(record[key]) != run_ids for key in
+               ('run_metrics', 'input_identities', 'limitations', 'native_series')):
+            raise ValueError('Figure 6 per-run provenance coverage differs')
+        values = []
+        for run in record['selected_runs']:
+            run_id = run['run_id']
+            if (not all(run.get(key) for key in
+                        ('run_id', 'directory', 'result_sha256', 'evidence'))
+                or run_id in seen or record['input_identities'][run_id] != cohort):
+                raise ValueError('Figure 6 requires distinct provenance-bound runs')
+            seen.add(run_id)
+            values.append((run_id, _number(record['run_metrics'][run_id]['rtt_ms'], positive=True)))
+        metric = aggregate_runs(values, len(values))
+        if (record['metrics']['rtt_ms']['mean'] != metric['mean']
+            or record['metrics']['rtt_ms']['runs'] != len(values)):
+            raise ValueError('Figure 6 RTT aggregate differs from complete selected runs')
+        delay, cpu = expected[identity]
+        rows.append({'case': identity, 'configured_delay_ms': delay,
+                     'application_cpu': cpu, 'application_memory_gib': cpu,
+                     'rtt_ms': metric, 'per_run_rtt_ms': dict(values),
+                     'source': source, 'analysis': record})
+    qualification = 'Development delay/CPU observations; scientific qualification remains held.'
+    sidecar = {'schema_version': 1, 'study': 'FAST', 'figure': 6,
+        'qualification': qualification, 'policy': report['policy'],
+        'catalog_sha256': report['catalog_sha256'], 'input_cohort': cohort,
+        'axes': {'x': 'configured cloud-endpoint delay (ms)', 'y': 'MQTT RTT (ms, log scale)'},
+        'limits': 'CPU and memory vary together in paired CPU/GiB budgets; '
+            'these observations do not isolate a CPU-only effect. Configured policy replay '
+            'does not qualify effective VM/container resources, directed links or backend. '
+            'Load and selected queue values remain in analysis provenance; queue availability '
+            'does not gate this RTT artifact.', 'rows': rows}
+    serialized = json.dumps(sidecar, indent=2, allow_nan=False) + '\n'
+    from matplotlib.backends.backend_pdf import FigureCanvasPdf
+    from matplotlib.figure import Figure
+    figure = Figure(figsize=(7, 5))
+    FigureCanvasPdf(figure)
+    axis = figure.add_subplot(111)
+    for cpu in (.5, 1, 2, 4, 8):
+        series = [row for row in rows if row['application_cpu'] == cpu]
+        axis.plot([row['configured_delay_ms'] for row in series],
+                  [row['rtt_ms']['mean'] for row in series], marker='o',
+                  label=f'{cpu:g} CPU / {cpu:g} GiB')
+    axis.set_yscale('log')
+    axis.set(xlabel=sidecar['axes']['x'], ylabel=sidecar['axes']['y'],
+             title='FAST Figure 6 — development delay/CPU observations')
+    axis.set_xticks(list(range(0, 101, 10)))
+    axis.legend(fontsize=8)
+    figure.text(.5, .02, 'Scientific qualification held. CPU/GiB budgets vary together.\n'
+                'Zero-delay emulation off; nonzero delay uses the selected 4g overrides.',
+                ha='center', fontsize=8)
+    figure.subplots_adjust(bottom=.22)
+    pdf = io.BytesIO()
+    figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
+    _write_artifact_pair(output_dir, (
+        ('LatencyCPUVariation_development.pdf', pdf.getvalue()),
+        ('LatencyCPUVariation_development.json', serialized.encode('utf-8'))))
+
+
 def render_figure7(report, output_dir):
     """Render complete HTTP numerical observations without changing qualification gates."""
     expected = {f'r01-f07-knative-ep{ep}-cpu{cpu}': (ep, cpu)
@@ -1230,6 +1372,8 @@ def main(argv=None, *, case_catalog=None):
     parser.add_argument("selection", type=Path)
     parser.add_argument("output", type=Path)
     renders = parser.add_mutually_exclusive_group()
+    renders.add_argument('--figure6-dir', type=Path,
+                         help='fresh directory for development latency/CPU PDF and provenance')
     renders.add_argument('--figure7-dir', type=Path,
                         help='fresh directory for development Figure 7 PDF and source/value table')
     renders.add_argument('--endpoint-scaling-dir', type=Path,
@@ -1237,6 +1381,9 @@ def main(argv=None, *, case_catalog=None):
     args = parser.parse_args(argv)
     selected = read_json(args.selection.read_bytes())
     report = analyze(selected, args.selection.parent, case_catalog=case_catalog)
+    if args.figure6_dir is not None:
+        check_render_paths(args.output, (args.figure6_dir,))
+        render_figure6(report, args.figure6_dir)
     if args.endpoint_scaling_dir is not None:
         check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure7_dir))
         render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=case_catalog)

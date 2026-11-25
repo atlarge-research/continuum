@@ -192,6 +192,112 @@ class EndpointScalingRenderTests(unittest.TestCase):
                     self.assertFalse((root / 'unused.json').exists())
 
 
+class Figure6RenderTests(unittest.TestCase):
+    """Synthetic 55-cell RTT artifacts preserve source and held qualification evidence."""
+
+    def setUp(self):
+        self.analysis = load_project('fastcontinuum-2023')
+
+    def report(self):
+        """Exercise the real report route at its separately tested native admission seam."""
+        selection = {'schema_version': 1, 'cases': {}}
+        for case in self.analysis.catalog()['cases']:
+            if case['figure'] != 6:
+                continue
+            protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
+                        'decisions': case['required_decisions']}
+            selection['cases'][case['case']] = {'protocol': protocol,
+                'protocol_sha256': self.analysis.digest(json.dumps(protocol,
+                    sort_keys=True, separators=(',', ':')).encode()),
+                'metrics': ['rtt_ms', 'load_percent', 'queue_ms'], 'repetitions': 1,
+                'runs': [{'run_id': case['case'], 'directory': case['case'],
+                          'result_sha256': 'a' * 64,
+                          'evidence': {'path': 'proof', 'sha256': 'b' * 64}}]}
+        def observed(_root, _run, _protocol, _metrics, case):
+            delay = int(case['case'].split('-lat')[1].split('-')[0])
+            return {'metrics': {'rtt_ms': 0.01 if delay == 0 else delay * 1000,
+                                'load_percent': 123},
+                    'unavailable': {'queue_ms': 'synthetic missing queue'},
+                    'series': {}, 'recorder_windows': {}, 'limitations': ['synthetic seam'],
+                    'input_identity': {'fixture': 'same admitted producer cohort'}}
+        with mock.patch.object(self.analysis, '_run', side_effect=observed):
+            return self.analysis.analyze(selection, Path('/unused'))
+
+    def test_pdf_55_cells_five_series_and_held_queue_provenance(self):
+        """All RTT observations fit log axes; unavailable queue does not gate RTT output."""
+        # pylint: disable=import-outside-toplevel
+        from matplotlib.figure import Figure
+        report = self.report()
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'figure6'
+            savefig = Figure.savefig
+            with mock.patch.object(Figure, 'savefig', autospec=True, side_effect=savefig) as save:
+                self.analysis.render_figure6(report, output)
+            axis = save.call_args.args[0].axes[0]
+            self.assertEqual(axis.get_yscale(), 'log')
+            self.assertLess(axis.get_ylim()[0], .01)
+            self.assertGreater(axis.get_ylim()[1], 100000)
+            self.assertEqual(len(axis.lines), 5)
+            self.assertTrue(all(list(line.get_xdata()) == list(range(0, 101, 10))
+                                for line in axis.lines))
+            self.assertTrue((output / 'LatencyCPUVariation_development.pdf').read_bytes(
+                ).startswith(b'%PDF'))
+            table = json.loads((output / 'LatencyCPUVariation_development.json').read_bytes())
+            self.assertEqual(len(table['rows']), 55)
+            self.assertEqual({row['application_cpu'] for row in table['rows']}, {.5, 1, 2, 4, 8})
+            self.assertTrue(all(row['analysis']['status'] == 'incomplete' for row in table['rows']))
+            self.assertEqual(table['rows'][0]['analysis']['metrics']['load_percent']['mean'], 123)
+            self.assertIn('queue_ms', table['rows'][0]['analysis']['unavailable_metrics'])
+            with self.assertRaises(FileExistsError):
+                self.analysis.render_figure6(report, output)
+
+    def test_missing_nonfinite_unreplayed_and_conflicting_provenance_reject(self):
+        """No rejected report leaves a partial output directory."""
+        report = self.report()
+        index = next(index for index, row in enumerate(report['cases']) if row['figure'] == 6)
+        variants = []
+        missing = copy.deepcopy(report)
+        missing['cases'].pop(index)
+        variants.append(missing)
+        for key, value in (('configured_case_lock_replayed', False), ('protocol_sha256', 'bad')):
+            bad = copy.deepcopy(report)
+            bad['cases'][index][key] = value
+            variants.append(bad)
+        bad = copy.deepcopy(report)
+        row = bad['cases'][index]
+        row['run_metrics'][row['selected_runs'][0]['run_id']]['rtt_ms'] = float('inf')
+        variants.append(bad)
+        bad = copy.deepcopy(report)
+        bad['input_cohorts']['mqtt'] = {'status': 'incompatible'}
+        variants.append(bad)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'invalid'
+            for variant in variants:
+                with self.assertRaises((ValueError, KeyError)):
+                    self.analysis.render_figure6(variant, output)
+                self.assertFalse(output.exists())
+
+    def test_cli_fresh_path_guard_and_render_exclusion(self):
+        """The optional renderer retains exit 2 and fails before conflicting writes."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, output, plots = root / 'selection.json', root / 'report.json', root / 'plots'
+            selection.write_text('{"schema_version":1,"cases":{}}')
+            with mock.patch.object(self.analysis, 'analyze', return_value=self.report()), \
+                 mock.patch.object(self.analysis, 'render_figure6') as render:
+                self.assertEqual(self.analysis.main([str(selection), str(output),
+                    '--figure6-dir', str(plots)]), 2)
+                render.assert_called_once()
+                with self.assertRaises(FileExistsError):
+                    self.analysis.main([str(selection), str(output), '--figure6-dir', str(plots)])
+                with self.assertRaisesRegex(ValueError, 'conflict'):
+                    self.analysis.main([str(selection), str(plots / 'report.json'),
+                        '--figure6-dir', str(plots)])
+                with mock.patch.object(sys, 'stderr'), self.assertRaises(SystemExit):
+                    self.analysis.main([str(selection), str(root / 'unused.json'),
+                        '--figure6-dir', str(plots), '--figure7-dir', str(root / 'other')])
+
+
 class Figure7RenderTests(unittest.TestCase):
     """Synthetic plotting inputs never confer physical or scientific qualification."""
 
@@ -442,6 +548,52 @@ class ScalingInputTests(unittest.TestCase):
                 self.assertEqual(images['subscriber'].target_vm_ids, (2,))
                 self.assertEqual(images['publisher'].target_vm_ids, (3, 4, 5, 6))
                 self.assertFalse(runtime._distributed_intent(prepared.experiment))
+                analysis = load_project('fastcontinuum-2023')
+                lock = root / 'experiment.lock'
+                lock.write_bytes(prepared.serialized)
+                result = {'artifacts': {'experiment.lock': {'path': lock.name}},
+                    'lock_sha256': 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest(),
+                    'resolved_inputs': {key: value for key, value in config.items()
+                                        if key != 'image_pins'},
+                    'observed_images': [{'role': role, 'vm_id': vm_id,
+                        'source_ref': image.source_ref, 'manifest_digest': image.source_digest,
+                        'config_digest': image.expected_config_digest}
+                        for role, image in images.items() for vm_id in image.target_vm_ids]}
+                protocol = {'worker_processes': max(1, int(config['application_worker_cpu']))}
+                analysis._figure6_case_settings(root, result, case, protocol)
+                if case['case'] in ('r01-f06-lat000-cpu050', 'r01-f06-lat010-cpu050'):
+                    with self.assertRaisesRegex(ValueError, 'interpreter count'):
+                        analysis._figure6_case_settings(root, result, case, {'worker_processes': 2})
+                    bad = copy.deepcopy(result)
+                    bad['observed_images'][0]['manifest_digest'] = 'sha256:' + 'f' * 64
+                    with self.assertRaisesRegex(ValueError, 'image declaration'):
+                        analysis._figure6_case_settings(root, bad, case, protocol)
+                    for change in ('pin', 'netperf', 'memory', 'application', 'network'):
+                        altered_experiment, altered_environment = copy.deepcopy(
+                            (experiment, environment))
+                        if change in ('pin', 'netperf'):
+                            key = 'cpu_pin' if change == 'pin' else 'netperf'
+                            altered_environment['provider']['config'][key] = (
+                                False if change == 'pin' else not enabled)
+                        elif change == 'memory':
+                            altered_experiment['infrastructure']['clusters'][-1][
+                                'resources']['vms']['spec']['memory_gb'] = 2
+                        elif change == 'application':
+                            altered_experiment['benchmark']['config'][
+                                'application_worker_memory'] = 1.5
+                        else:
+                            altered_experiment['infrastructure']['network']['overrides'][
+                                'cloud_endpoint_latency_avg'] = 99
+                        (root / 'experiment.yaml').write_text(yaml.safe_dump(altered_experiment))
+                        (root / 'environment.yaml').write_text(yaml.safe_dump(altered_environment))
+                        altered = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                        lock.write_bytes(altered.serialized)
+                        bad = copy.deepcopy(result)
+                        bad['lock_sha256'] = 'sha256:' + hashlib.sha256(
+                            lock.read_bytes()).hexdigest()
+                        with self.subTest(change=change), self.assertRaisesRegex(
+                                ValueError, 'Figure 6'):
+                            analysis._figure6_case_settings(root, bad, case, protocol)
                 resources = prepared.experiment.infrastructure.resources
                 guests = tuple(GuestAllocation(vm.vm_id, 'local', f'guest{vm.vm_id}',
                                                f'192.168.100.{vm.vm_id}') for vm in resources)
