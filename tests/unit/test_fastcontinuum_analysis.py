@@ -38,6 +38,163 @@ def load_project(name):
     return module
 
 
+class Figure7RenderTests(unittest.TestCase):
+    """Synthetic plotting inputs never confer physical or scientific qualification."""
+
+    def setUp(self):
+        self.analysis = load_project('fastcontinuum-2023')
+        self.selection = {'schema_version': 1, 'cases': {}}
+        for case in self.analysis.catalog()['cases']:
+            if case['figure'] != 7:
+                continue
+            protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
+                        'decisions': case['required_decisions']}
+            self.selection['cases'][case['case']] = {
+                'protocol': protocol, 'protocol_sha256': self.analysis.digest(json.dumps(
+                    protocol, sort_keys=True, separators=(',', ':')).encode()),
+                'repetitions': 1, 'metrics': ['http_round_trip_ms'], 'runs': [{
+                    'run_id': case['case'], 'directory': case['case'],
+                    'result_sha256': 'a' * 64, 'evidence': {'path': 'proof', 'sha256': 'b' * 64}}]}
+
+    def observed(self, _root, _run, _protocol, _metrics, case):
+        """Supply synthetic HTTP observations at the independently tested native-reader seam."""
+        return {'metrics': {'http_round_trip_ms': case['target']['publishers'] * 10},
+                'unavailable': {}, 'series': {}, 'recorder_windows': {},
+                'limitations': ['synthetic numerical seam'],
+                'input_identity': {'fixture': 'flower60'}}
+
+    def report(self):
+        """Keep real selection, aggregation and held qualification behavior."""
+        with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
+            return self.analysis.analyze(self.selection, Path('/unused'))
+
+    def test_grid_pdf_table_and_scientific_hold(self):
+        """The real PDF plots all cells with retained source data and held statuses."""
+        # pylint: disable=import-outside-toplevel
+        from matplotlib.figure import Figure
+        report = self.report()
+        before = copy.deepcopy(report)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'figure7'
+            savefig = Figure.savefig
+            with mock.patch.object(Figure, 'savefig', autospec=True, side_effect=savefig) as save:
+                self.analysis.render_figure7(report, output)
+            axis = save.call_args.args[0].axes[0]
+            self.assertEqual(axis.get_xscale(), 'log')
+            self.assertEqual(list(axis.get_xticks()), [1, 2, 4, 8])
+            self.assertEqual(len(axis.lines), 3)
+            self.assertFalse(axis.collections)  # No invented uncertainty/error bars.
+            for line in axis.lines:
+                self.assertEqual(list(line.get_xdata()), [1, 2, 4, 8])
+                self.assertEqual(list(line.get_ydata()), [10, 20, 40, 80])
+            self.assertTrue((output / 'figure7.pdf').read_bytes().startswith(b'%PDF'))
+            table = json.loads((output / 'figure7-values.json').read_bytes())
+            self.assertEqual(len(table['rows']), 12)
+            self.assertEqual({(r['endpoints_per_worker'], r['worker_vcpus'])
+                              for r in table['rows']},
+                             {(ep, cpu) for ep in (1, 2, 4, 8) for cpu in (2, 4, 8)})
+            self.assertEqual(table['units'], 'ms')
+            self.assertIn('Knative', table['qualification'])
+            self.assertIn('flower60', table['qualification'])
+            self.assertEqual(table['input_cohort'], {'fixture': 'flower60'})
+            for row in table['rows']:
+                self.assertEqual(row['http_round_trip_ms'], row['endpoints_per_worker'] * 10)
+                self.assertEqual(row['analysis']['status'], 'incomplete')
+                self.assertEqual(row['analysis']['selected_runs'][0]['run_id'], row['case'])
+                self.assertTrue(row['held_gates'])
+                self.assertNotIn('native_series', row['analysis'])
+                self.assertNotIn('recorder_windows', row['analysis'])
+            with self.assertRaises(FileExistsError):
+                self.analysis.render_figure7(report, output)
+        self.assertEqual(report, before)
+
+    def test_invalid_or_missing_cells_fail_before_outputs(self):
+        """No invalid grid can leave even an output directory behind."""
+        base = self.report()
+        index = next(i for i, row in enumerate(base['cases']) if row['figure'] == 7)
+        changes = [lambda r: r['cases'].pop(index),
+                   lambda r: r['input_cohorts'].update(http={'status': 'incompatible'}),
+                   lambda r: r['cases'][index].update(observations_complete=False),
+                   lambda r: r['cases'][index].update(measurement_family='mqtt'),
+                   lambda r: r['cases'][index]['selected_runs'].clear(),
+                   lambda r: r['cases'][index]['metrics']['http_round_trip_ms'].update(runs=2)]
+        for value in (float('nan'), float('inf'), 0, -1, True):
+            changes.append(lambda r, value=value: r['cases'][index]['metrics'][
+                'http_round_trip_ms'].update(mean=value))
+        for change in changes:
+            report = copy.deepcopy(base)
+            change(report)
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                output = Path(temporary) / 'figure7'
+                with self.assertRaises(ValueError):
+                    self.analysis.render_figure7(report, output)
+                self.assertFalse(output.exists())
+
+    def test_cli_uses_analysis_and_retains_held_exit_status(self):
+        """Successful development rendering preserves the CLI's incomplete-study exit."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text(json.dumps(self.selection), encoding='utf-8')
+            with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
+                status = self.analysis.main([str(selection), str(root / 'report.json'),
+                                             '--figure7-dir', str(root / 'figure7')])
+            self.assertEqual(status, 2)
+            report = json.loads((root / 'report.json').read_bytes())
+            self.assertTrue(any(row['status'] == 'missing' for row in report['cases']))
+            self.assertTrue((root / 'figure7' / 'figure7.pdf').exists())
+
+    def test_cli_missing_selection_leaves_all_outputs_absent(self):
+        """A native selection failure blocks both the report and figure artifacts."""
+        self.selection['cases'].pop(next(iter(self.selection['cases'])))
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text(json.dumps(self.selection), encoding='utf-8')
+            with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
+                with self.assertRaises(ValueError):
+                    self.analysis.main([str(selection), str(root / 'report.json'),
+                                        '--figure7-dir', str(root / 'figure7')])
+            self.assertFalse((root / 'report.json').exists())
+            self.assertFalse((root / 'figure7').exists())
+
+    def test_cli_report_collision_leaves_figure_directory_absent(self):
+        """Reserve each output path for exactly one artifact."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text(json.dumps(self.selection), encoding='utf-8')
+            figure = root / 'figure7'
+            for report in (figure, figure / 'figure7.pdf', figure / 'figure7-values.json'):
+                with self.subTest(report=report):
+                    with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
+                        with self.assertRaisesRegex(ValueError, 'conflicts with Figure 7 outputs'):
+                            self.analysis.main([str(selection), str(report),
+                                                '--figure7-dir', str(figure)])
+                    self.assertFalse(figure.exists())
+
+    def test_drawing_or_output_write_failure_leaves_no_destination(self):
+        """A failed draw or second-file write cleans only this invocation's outputs."""
+        report = self.report()
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'figure7'
+            with mock.patch('matplotlib.figure.Figure.savefig', side_effect=OSError('draw')):
+                with self.assertRaisesRegex(OSError, 'draw'):
+                    self.analysis.render_figure7(report, output)
+            self.assertFalse(output.exists())
+            original_open = Path.open
+
+            def open_output(path, *args, **kwargs):
+                if path.name == 'figure7-values.json':
+                    raise OSError('table write')
+                return original_open(path, *args, **kwargs)
+
+            with mock.patch.object(Path, 'open', new=open_output):
+                with self.assertRaisesRegex(OSError, 'table write'):
+                    self.analysis.render_figure7(report, output)
+            self.assertFalse(output.exists())
+
+
 class ScalingInputTests(unittest.TestCase):
     """Resolve maintained study inputs through the real lock and benchmark admission."""
 

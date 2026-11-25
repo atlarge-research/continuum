@@ -973,14 +973,112 @@ def analyze(selection, root, *, case_catalog=None):
     return report
 
 
+def render_figure7(report, output_dir):
+    """Render complete HTTP numerical observations without changing qualification gates."""
+    expected = {f'r01-f07-knative-ep{ep}-cpu{cpu}': (ep, cpu)
+                for cpu in (2, 4, 8) for ep in (1, 2, 4, 8)}
+    records = [row for row in report['cases'] if row['figure'] == 7]
+    if len(records) != 12 or {row['case'] for row in records} != set(expected):
+        raise ValueError('Figure 7 requires the exact twelve selected Knative cells')
+    cohort = report.get('input_cohorts', {}).get('http')
+    if not cohort or cohort.get('status') == 'incompatible':
+        raise ValueError('Figure 7 requires one compatible HTTP input cohort')
+    sources = {row['case']: row for row in catalog()['cases'] if row['figure'] == 7}
+    rows, run_ids = [], set()
+    for record in sorted(records, key=lambda row: expected[row['case']][::-1]):
+        identity = record['case']
+        metric = record['metrics'].get('http_round_trip_ms', {})
+        runs = record.get('selected_runs', [])
+        complete = (record.get('observations_complete') is True
+                    and record.get('measurement_family') == 'http'
+                    and record.get('input_identity') == cohort)
+        one_run = (type(metric.get('runs')) is int and metric['runs'] == 1
+                   and len(runs) == 1 and bool(runs[0].get('run_id')))
+        if not complete or not one_run or runs[0]['run_id'] in run_ids:
+            raise ValueError(f'Figure 7 requires one complete compatible HTTP run: {identity}')
+        value = _number(metric.get('mean'), positive=True)
+        run_ids.add(runs[0]['run_id'])
+        endpoints, cpu = expected[identity]
+        source = sources[identity]
+        rows.append({'case': identity, 'endpoints_per_worker': endpoints, 'worker_vcpus': cpu,
+                     'http_round_trip_ms': value,
+                     'analysis': {key: record[key] for key in (
+                         'status', 'reasons', 'observations_complete', 'selected_runs',
+                         'protocol_sha256', 'between_run_variance')},
+                     'source': source['source'],
+                     'historical_source_SHA256': source['historical_source_SHA256'],
+                     'current_source_SHA256': source['current_source_SHA256'],
+                     'target': source['target'], 'selected_protocol': source['selected_protocol'],
+                     'held_gates': source['held_gates'],
+                     'required_decisions': source['required_decisions']})
+    qualification = ('Development observations with scientific qualification pending. Knative replaces '
+                     'OpenFaaS and flower60 replaces historical ImageNet inputs. '
+                     'One deployment per cell leaves between-run uncertainty unavailable.')
+    table = {'schema_version': 1, 'figure': 7, 'metric': 'http_round_trip_ms', 'units': 'ms',
+             'qualification': qualification, 'input_cohort': cohort, 'policy': report['policy'],
+             'catalog_sha256': report['catalog_sha256'], 'rows': rows}
+    # Validate serializability before creating any output, including nested source records.
+    table_json = json.dumps(table, indent=2, allow_nan=False) + '\n'
+    # Use the existing matplotlib dependency directly, with no display/backend side effects.
+    # pylint: disable=import-outside-toplevel
+    from matplotlib.backends.backend_pdf import FigureCanvasPdf
+    from matplotlib.figure import Figure
+    figure = Figure(figsize=(7, 4.8))
+    FigureCanvasPdf(figure)
+    axis = figure.add_subplot(111)
+    for cpu in (2, 4, 8):
+        series = [row for row in rows if row['worker_vcpus'] == cpu]
+        axis.plot([row['endpoints_per_worker'] for row in series],
+                  [row['http_round_trip_ms'] for row in series],
+                  marker='o', label=f'{cpu} worker vCPUs')
+    axis.set_xscale('log', base=2)
+    axis.set_xticks([1, 2, 4, 8], labels=['1', '2', '4', '8'])
+    axis.set_xlabel('Endpoints per worker')
+    axis.set_ylabel('HTTP round trip (ms)')
+    axis.set_title('FAST Figure 7 — development observations')
+    axis.legend()
+    figure.text(.5, .02, 'Scientific qualification pending. Knative and flower60 inputs.\n'
+                'One deployment per cell. Between-run uncertainty unavailable.',
+                ha='center', fontsize=9)
+    figure.subplots_adjust(bottom=.24)
+    pdf = io.BytesIO()
+    figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
+    output_dir = Path(output_dir)
+    output_dir.mkdir()  # A fresh directory prevents overwrites of either artifact.
+    created = []
+    try:
+        for name, content in (('figure7.pdf', pdf.getvalue()),
+                              ('figure7-values.json', table_json.encode('utf-8'))):
+            path = output_dir / name
+            with path.open('xb') as stream:
+                created.append(path)
+                stream.write(content)
+    except OSError:
+        for path in created:
+            path.unlink()
+        output_dir.rmdir()
+        raise
+
+
 def main(argv=None, *, case_catalog=None):
     """Write an offline completeness report; no benchmark or package side effects."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("selection", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument('--figure7-dir', type=Path,
+                        help='fresh directory for development Figure 7 PDF and source/value table')
     args = parser.parse_args(argv)
     selected = read_json(args.selection.read_bytes())
     report = analyze(selected, args.selection.parent, case_catalog=case_catalog)
+    if args.figure7_dir is not None:
+        report_path = args.output.resolve()
+        figure_path = args.figure7_dir.resolve()
+        if report_path in (figure_path, figure_path / 'figure7.pdf',
+                           figure_path / 'figure7-values.json'):
+            raise ValueError('The report path conflicts with Figure 7 outputs')
+        if args.output.exists():
+            raise FileExistsError(args.output)
+        render_figure7(report, args.figure7_dir)
     with args.output.open("x", encoding="utf-8") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
