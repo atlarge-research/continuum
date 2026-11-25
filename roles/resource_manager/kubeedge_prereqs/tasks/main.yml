@@ -127,6 +127,7 @@
       }}/keadm-{{ rm_kubeedge_prereqs_kubeedge_version }}-linux-amd64.tar.gz
     dest: "/tmp/keadm-{{ rm_kubeedge_prereqs_kubeedge_version }}-linux-amd64.tar.gz"
     checksum: "sha256:{{ rm_kubeedge_prereqs_keadm_sha256 }}"
+    timeout: 60
     mode: "0600"
 
 - name: Extract verified keadm archive
