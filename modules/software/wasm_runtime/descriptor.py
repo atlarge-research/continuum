@@ -1,4 +1,4 @@
-"""Closed WAMR or recovered Wasmtime shim inputs on the maintained runc cohort."""
+"""Closed WAMR or recovered Wasmtime/Wasmer shim inputs on the maintained runc cohort."""
 
 from collections.abc import Mapping
 from pathlib import Path
@@ -16,6 +16,8 @@ SOURCE = 'bd480d8e2415102292a6484f76b6ed17e744d683'
 PATCH = '0375d5e169e7f15cd686300a3a3068f9e52044d189eb0c16060075b2cdae5830'
 SHIM_SHA256 = '8445d5e4c8ccaf5331aba3408e25889beed2b5630f5fec065250ad9b32ae4cf6'
 SHIM_BYTES = 22964168
+WASMER_SHIM_SHA256 = 'c7c69af80c9389c99b222e94e568d57e11726beb947bb24ba8e7b761bba77fb9'
+WASMER_SHIM_BYTES = 26176888
 PLAYBOOKS = ('modules/software/wasm_runtime/install.yml',
              'modules/software/wasm_runtime/runtimeclass.yml')
 
@@ -26,10 +28,12 @@ def resolve_options(options, _path, _key):
         raise ValueError('wasm_runtime requires exact artifact records')
     if set(options) == {'shim_wasmtime'}:
         pins = (('shim_wasmtime', SHIM_SHA256),)
+    elif set(options) == {'shim_wasmer'}:
+        pins = (('shim_wasmer', WASMER_SHIM_SHA256),)
     elif set(options) == {'crun', 'libiwasm', 'libyajl'}:
         pins = (('crun', CRUN_SHA256), ('libiwasm', LIBRARY_SHA256), ('libyajl', YAJL_SHA256))
     else:
-        raise ValueError('wasm_runtime requires exactly WAMR artifacts or the Wasmtime shim')
+        raise ValueError('wasm_runtime requires exactly WAMR artifacts or one closed shim')
     result = {}
     for name, digest in pins:
         row = options[name]

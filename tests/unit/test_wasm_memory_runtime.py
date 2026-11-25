@@ -346,6 +346,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                       task_pids={300, 400}, sandbox_processes=changed)
 
     def test_shim_native_census_retains_missing_and_duplicate_operands_before_rejection(self):
+        for arm in ('shim-wasmtime', 'shim-wasmer'):
+            self._shim_census(arm)
+
+    def _shim_census(self, arm):
         from modules.benchmarks.wasm_memory import runtime
         for scenario in ('missing', 'duplicate', 'overflow', 'shared-sandbox-daemon'):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
@@ -355,7 +359,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 (proc/'sys/kernel/random/boot_id').write_text(UID)
                 (proc/'1/ns').mkdir(parents=True)
                 (proc/'1/ns/pid').symlink_to('host')
-                shim = root/'containerd-shim-wasmtime-v1'
+                shim = root/runtime.wamr.check_runtime.shim_spec(arm)['name']
                 shim.write_bytes(b'shim')
                 daemon = root/'containerd'
                 daemon.write_bytes(b'daemon')
@@ -386,7 +390,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     for pid in range(204, 240):
                         candidate(pid, shim, 'task', argv)
                 output = io.StringIO()
-                request = {'action': 'runtime', 'arm': 'shim-wasmtime', 'sandboxes': [sid],
+                request = {'action': 'runtime', 'arm': arm, 'sandboxes': [sid],
                            'task_pids': [201], 'shim_path': str(shim)}
                 source = runtime.NATIVE.replace("'/proc", repr(str(proc))[:-1])
                 with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
@@ -411,8 +415,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(proof['shims'][sid]['pid'], 204)
                     self.assertEqual(census['accepted_sandboxes'], [sid])
                     continue
-                with self.assertRaisesRegex(ValueError, 'Wasmtime shim census'):
-                    runtime.check_runtime(proof, UID, {sid}, arm='shim-wasmtime', task_pids={201})
+                with self.assertRaisesRegex(ValueError, 'shim census'):
+                    runtime.check_runtime(proof, UID, {sid}, arm=arm, task_pids={201})
 
     def test_wamr_arm_uses_existing_benchmark_and_explicit_smart_pod_annotation(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
@@ -1092,17 +1096,20 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 self._bind_ten('crun-wamr', mutation)
 
     def test_shim_bind_joins_both_task_sets_and_rejects_foreign_runtime_and_processes(self):
-        self._bind_ten('shim-wasmtime')
-        for mutation in ('cid-compat', 'sid-compat', 'competing-cid', 'competing-sid',
+        for arm in ('shim-wasmtime', 'shim-wasmer'):
+            self._bind_ten(arm)
+            for mutation in ('cid-compat', 'sid-compat', 'competing-cid', 'competing-sid',
                          'cid-entrypoint', 'sid-entrypoint', 'executable', 'runtime-name',
                          'pause-image', 'pause-task', 'pause-boot', 'task-overlap',
                          'shim-hash', 'runtime-owner', 'runtime-artifact', 'id-overlap',
                          'unrelated-shim', 'shim-start-ticks'):
-            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                self._bind_ten('shim-wasmtime', mutation)
+                with self.subTest(arm=arm, mutation=mutation), self.assertRaises(ValueError):
+                    self._bind_ten(arm, mutation)
 
     def _bind_ten(self, arm, mutation=None):
         from modules.benchmarks.wasm_memory import runtime
+        spec = (runtime.wamr.check_runtime.shim_spec(arm)
+                if arm in ('shim-wasmtime', 'shim-wasmer') else None)
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.arm = arm
@@ -1130,10 +1137,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             'ContainerAnnotations': (['module.wasm.image/variant']
                                                      if mutation == 'old-allowances' else []),
                             'options': {'BinaryName': runtime.wamr.WRAPPER, 'SystemdCgroup': True}}
-                    if arm == 'shim-wasmtime':
-                        live['config']['containerd']['runtimes']['wasmtime'] = {
-                            'runtimeType': 'io.containerd.wasmtime.v1',
-                            'runtimePath': runtime.wamr.check_runtime.SHIM_PATH}
+                    if arm in ('shim-wasmtime', 'shim-wasmer'):
+                        live['config']['containerd']['runtimes'][spec['handler']] = {
+                            'runtimeType': spec['runtime_type'],
+                            'runtimePath': spec['path']}
                     return json.dumps(live).encode()
                 if argv[2:4] == ('crictl', 'inspect'):
                     cid = argv[-1]
@@ -1155,10 +1162,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'info': {'pid': (1000+index if mutation == 'task-overlap'
                                          else 2000+index)}}).encode()
                 if argv[-2:] == ('tasks', 'list'):
-                    return ('TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
-                        for i, cid in enumerate(cids))+(''.join(sid+' '+str(2000+i)+
-                        (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
-                        for i, sid in enumerate(sids)) if arm == 'shim-wasmtime' else '')).encode()
+                    tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
+                        for i, cid in enumerate(cids))
+                    if spec:
+                        tasks += ''.join(sid+' '+str(2000+i)+
+                            (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
+                            for i, sid in enumerate(sids))
+                    return tasks.encode()
                 if 'containers' in argv:
                     sandbox = argv[-1] in sids
                     annotations = {'io.kubernetes.cri.container-type':
@@ -1180,7 +1190,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         or mutation == 'sid-entrypoint' and sandbox):
                         entrypoint = '/main.wasm' if sandbox else '/pause'
                     return json.dumps({'ID': argv[-1], 'Runtime': {'Name':
-                        'io.containerd.wasmtime.v1' if arm == 'shim-wasmtime'
+                        spec['runtime_type'] if arm in ('shim-wasmtime', 'shim-wasmer')
                         and mutation != 'runtime-name' else 'io.containerd.runc.v2'},
                         'Image': ('foreign-pause' if mutation == 'pause-image' else 'pinned-pause')
                             if sandbox else REF,
@@ -1194,9 +1204,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     path = runtime.wamr.PREFIX+'/bin/crun' if arm == 'crun-wamr' \
                         else '/usr/local/bin/python3.9'
                     digest = runtime.wamr_descriptor.CRUN_SHA256 if arm == 'crun-wamr' else 'a'*64
-                    if arm == 'shim-wasmtime':
-                        path = runtime.wamr.check_runtime.SHIM_PATH
-                        digest = runtime.wamr_descriptor.SHIM_SHA256
+                    if arm in ('shim-wasmtime', 'shim-wasmer'):
+                        path = spec['path']
+                        digest = spec['sha256']
                     if mutation == 'executable':
                         digest = 'a'*64
                     if mutation == 'detached-executable':
@@ -1237,23 +1247,21 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'library_path': runtime.wamr.PREFIX+'/lib/libiwasm.so',
                         'mapped_inode': 100, 'mapped_device': 8, 'maps': 'native maps'}
                         for cid, row in request['processes'].items()}}).encode()
-                if arm == 'shim-wasmtime':
+                if arm in ('shim-wasmtime', 'shim-wasmer'):
                     self.assertEqual(request['task_pids'], list(range(1000, 1010)))
                 return json.dumps({'boot_id': UID, 'containerd': {'pid': 100, 'start_ticks': 10,
                     'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
                     'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'},
                     'shims': {sid: {'pid': (2000+i if mutation != 'unrelated-shim' else 3000+i)
-                        if arm == 'shim-wasmtime' else 200+i,
+                        if arm in ('shim-wasmtime', 'shim-wasmer') else 200+i,
                         'start_ticks': (21 if mutation == 'shim-start-ticks' else 20)+i,
-                        'sha256': runtime.wamr_descriptor.SHIM_SHA256
-                            if arm == 'shim-wasmtime' and mutation != 'shim-hash' else 'c'*64,
-                        'executable': runtime.wamr.check_runtime.SHIM_PATH
-                            if arm == 'shim-wasmtime' else '/usr/bin/containerd-shim-runc-v2',
+                        'sha256': spec['sha256'] if spec and mutation != 'shim-hash' else 'c'*64,
+                        'executable': spec['path'] if spec else '/usr/bin/containerd-shim-runc-v2',
                         'host_pid_namespace': True,
                         'argv': ['containerd-shim-runc-v2', '-id', sid, '-namespace', 'k8s.io']}
                         for i, sid in enumerate(sids)}}).encode()
             api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
-            if arm == 'shim-wasmtime':
+            if arm in ('shim-wasmtime', 'shim-wasmer'):
                 api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
                 api['metadata']['uid'] = UID
                 if mutation == 'runtime-owner':
@@ -1270,7 +1278,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                   run.proof['application_processes'].values()}, {'/'})
             self.assertEqual(len(run.proof['containerd']), 20)
             self.assertEqual(len(run.proof['sandbox_processes']),
-                             10 if arm == 'shim-wasmtime' else 0)
+                             10 if arm in ('shim-wasmtime', 'shim-wasmer') else 0)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')
             compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')

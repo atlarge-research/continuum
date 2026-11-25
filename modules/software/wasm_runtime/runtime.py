@@ -34,8 +34,12 @@ def verify_artifacts(options):
     """Read bounded exact bytes before QEMU, registry or software effects."""
     options = descriptor.resolve_options(options, 'wasm_runtime', 'config')
     result = {}
-    inputs = ((('shim_wasmtime', descriptor.SHIM_BYTES),) if 'shim_wasmtime' in options else
-              (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528)))
+    if 'shim_wasmtime' in options or 'shim_wasmer' in options:
+        key, = options
+        shim = check_runtime.shim_spec('shim-'+key.removeprefix('shim_'))
+        inputs = ((key, shim['bytes']),)
+    else:
+        inputs = (('crun', descriptor.CRUN_BYTES), ('libiwasm', 599896), ('libyajl', 51528))
     for name, expected_size in inputs:
         path = Path(options[name]['path'])
         with path.open('rb') as stream:
@@ -58,7 +62,8 @@ def preflight(experiment, plan, selection, actions):
     """Bind the one addon to the complete maintained runc provider, in normal order."""
     if 'benchmark' in plan.targets:
         benchmark = experiment.benchmark
-        arm = 'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr'
+        arm = ('shim-wasmer' if 'shim_wasmer' in selection.config else
+               'shim-wasmtime' if 'shim_wasmtime' in selection.config else 'crun-wamr')
         require(benchmark is not None and benchmark.descriptor.name == 'wasm_memory'
                 and benchmark.config.get('arm') == arm
                 and benchmark.assigned_vm_ids == selection.assigned_vm_ids,
@@ -99,12 +104,13 @@ def base_recipe(selection, _registry_authority):
 
 def runtime_class(owner, *, arm='crun-wamr'):
     """One explicit name, created rather than updating or adopting an existing object."""
-    if arm == 'shim-wasmtime':
+    if arm in ('shim-wasmtime', 'shim-wasmer'):
+        shim = check_runtime.shim_spec(arm)
         return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
-                'metadata': {'name': 'wasmtime-rc', 'annotations': {'io.continuum.owner': owner,
-                    'io.continuum.artifact': descriptor.SHIM_SHA256,
-                    'io.continuum.engine-observation': 'wasmtime-17.0.2'}},
-                'handler': 'wasmtime'}
+                'metadata': {'name': shim['class'], 'annotations': {'io.continuum.owner': owner,
+                    'io.continuum.artifact': shim['sha256'],
+                    'io.continuum.engine-observation': shim['engine_annotation']}},
+                'handler': shim['handler']}
     require(arm == 'crun-wamr', 'Unsupported Wasm runtime arm')
     return {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
             'metadata': {'name': 'crun-wamr', 'annotations': {'io.continuum.owner': owner,
@@ -115,10 +121,12 @@ def runtime_class(owner, *, arm='crun-wamr'):
 def prepare(context):
     """Materialize bounded immutable inputs before any software playbook starts."""
     artifacts = verify_artifacts(context.selection.config)
-    shim = 'shim_wasmtime' in context.selection.config
-    arm = 'shim-wasmtime' if shim else 'crun-wamr'
-    prefix = check_runtime.SHIM_PREFIX if shim else PREFIX
-    files = ((('shim_wasmtime', check_runtime.SHIM_NAME),) if shim else
+    shim = next((key for key in ('shim_wasmtime', 'shim_wasmer')
+                 if key in context.selection.config), None)
+    arm = 'shim-'+shim.removeprefix('shim_') if shim else 'crun-wamr'
+    spec = check_runtime.shim_spec(arm) if shim else None
+    prefix = spec['prefix'] if shim else PREFIX
+    files = (((shim, spec['name']),) if shim else
              (('crun', 'crun'), ('libiwasm', 'libiwasm.so'), ('libyajl', 'libyajl.so.2')))
     for key, name in files:
         write_private_receipt(context.scratch/name, artifacts[key], 'Wasm prepared artifact')
@@ -131,7 +139,7 @@ def prepare(context):
                  'wasm_runtime_class': json.dumps(runtime_class(owner, arm=arm)),
                  'wasm_runtime_arm': arm,
                  'wasm_runtime_files': [{'name': name,
-                     'mode': '0755' if key in ('crun', 'shim_wasmtime') else '0644'}
+                     'mode': '0755' if key in ('crun', 'shim_wasmtime', 'shim_wasmer') else '0644'}
                      for key, name in files]}
 
     def inventory(guest, group):
@@ -175,7 +183,7 @@ def prepare(context):
             raw = '\n'.join(query(worker, ['sudo', '-n', 'cat', '/etc/containerd/config.toml']))
             require(tomllib.loads(raw) == tomllib.loads(receipt['after']),
                     'Installed Wasm config differs')
-            hashes = ((('bin/'+check_runtime.SHIM_NAME, descriptor.SHIM_SHA256),) if shim else
+            hashes = ((('bin/'+spec['name'], spec['sha256']),) if shim else
                       (('bin/crun', descriptor.CRUN_SHA256),
                        ('lib/libiwasm.so', descriptor.LIBRARY_SHA256),
                        ('lib/libyajl.so.2', descriptor.YAJL_SHA256)))
@@ -184,8 +192,14 @@ def prepare(context):
                 require(len(output) == 1 and output[0].split() == [digest, prefix+'/'+relative],
                         'Installed Wasm hash differs')
             if shim:
-                require(query(worker, ['sudo', '-n', 'test', '-x', check_runtime.SHIM_PATH]) == [],
-                        'Installed Wasmtime shim is not executable')
+                expected_artifact = {'sha256': spec['sha256'], 'bytes': spec['bytes'],
+                                     'mode': 0o755}
+                require(receipt['engine_observation'] == spec['engine']
+                        and receipt['artifacts'] == {spec['name']: expected_artifact}
+                        and receipt['installed'] == expected_artifact,
+                        'Installed shim artifact/mode or selected engine observation differs')
+                require(query(worker, ['sudo', '-n', 'test', '-x', spec['path']]) == [],
+                        'Installed Wasm shim is not executable')
             else:
                 closure = '\n'.join(query(worker, ['/usr/bin/env', '-i', 'PATH=/usr/bin:/bin',
                     'LANG=C', 'LC_ALL=C', 'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+PREFIX+'/lib',
@@ -216,14 +230,15 @@ def prepare(context):
 def check_loaded(live, *, arm='crun-wamr'):
     """Compare effective fields without treating normal containerd defaults as extra changes."""
     cri = live['config']['containerd']
-    if arm == 'shim-wasmtime':
-        route = cri['runtimes']['wasmtime']
+    if arm in ('shim-wasmtime', 'shim-wasmer'):
+        shim = check_runtime.shim_spec(arm)
+        route = cri['runtimes'][shim['handler']]
         require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
-                and route['runtimeType'] == 'io.containerd.wasmtime.v1'
-                and route['runtimePath'] == check_runtime.SHIM_PATH
+                and route['runtimeType'] == shim['runtime_type']
+                and route['runtimePath'] == shim['path']
                 and route.get('PodAnnotations', []) == []
                 and route.get('ContainerAnnotations', []) == []
-                and route.get('options') in (None, {}), 'Active Wasmtime shim handler differs')
+                and route.get('options') in (None, {}), 'Active Wasm shim handler differs')
         return
     require(arm == 'crun-wamr', 'Unsupported Wasm runtime arm')
     route = cri['runtimes']['crun-wamr']
