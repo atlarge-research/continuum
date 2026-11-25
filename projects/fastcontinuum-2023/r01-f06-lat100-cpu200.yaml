@@ -1,0 +1,56 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: fast-figure6-qemu-cloud-local
+  software: fast-figure6-k8s-local
+run:
+  targets:
+    - infrastructure
+    - software
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 9
+            memory_gb: 9
+            cpu_quota: 1.0
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 4
+          spec:
+            cores: 1
+            memory_gb: 1
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g
+    overrides:
+      cloud_endpoint_latency_avg: 100
+      cloud_endpoint_latency_var: 10
+benchmark:
+  id: r01-f06-lat100-cpu200
+  type: image_classification
+  assign_to:
+    match:
+      cluster: cloud-1
+  tags:
+    benchmark.role: classify
+    legacy.config: cloud_100ms_cpu200
+  config:
+    frequency: 5
+    duration: 300
+    applications_per_worker: 1
+    application_worker_cpu: 2
+    application_worker_memory: 2
+    application_endpoint_cpu: 1
+    application_endpoint_memory: 1
+    # Supply exact private publisher/subscriber image pins.

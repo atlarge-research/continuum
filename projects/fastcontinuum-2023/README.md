@@ -103,6 +103,18 @@ The first archived cloud case explicitly declares `docker_pull = True`; both cat
 python3 continuum.py /path/to/private/r01-f05-cloud-ep1.yaml --output-dir /path/to/private/results
 ```
 
+## Figure 6 latency and application allocation inputs
+
+The 55 canonical `r01-f06-lat{000,010,…,100}-cpu{050,100,200,400,800}.yaml` inputs bind the eleven archived latency levels and five paired application CPU/memory levels in `cases.json`. Copy the selected YAML to private inputs and replace its `use` aliases with private Jammy QEMU and stock Kubernetes plus endpoint-runtime profiles, following the Figure 5 private-input workflow above. Supply the exact software assets and publisher/subscriber image pins. Select `guest_release: "22.04"`, `cpu_pin: true`, `delete_on_exit: true`, an exclusive runtime root and separately admitted addresses. Pinning is a selected policy because these archived cases omit it. Keep private profiles, archives and allocations out of Git.
+
+Each cell uses two full-quota 9-vCPU/9-GiB cloud VMs, one controller and one worker, plus four 1-vCPU/1-GiB endpoints at quota 0.5. The six guests total 22 vCPUs and 22 GiB before host overhead. The worker application receives matching CPU and GiB allocations of 0.5, 1, 2, 4 or 8. The historical launcher encoded memory as `int(value * 1000)` MiB. Publishers use 1-CPU/1-GiB Docker budgets independently of their VM half quota. All cells select one application per worker and 5 Hz for the recovered 300-second application default, yielding 1,500 nominal images per publisher and 6,000 per worker. Select repetitions explicitly before live collection.
+
+Nonzero-latency inputs enable the archived 4g preset. In both directions, cloud–endpoint links use the archived one-way delay, jitter equal to one tenth of that delay and preset throughput of 7.21 Mbit/s. Other directed profiles retain the preset. Set `netperf: true` in these private environments to collect network observations. The zero-latency archive omits emulation. Its YAML selects `emulation: false` and its private environment selects `netperf: false` for the unshaped baseline. Record effective resources and links, process counts, achieved counts and rates, and teardown for each cell. The archived `docker_pull = True` remains source provenance. The current workflow uses `registry_refresh: missing` with immutable pins. Whole-case native and scientific qualification remain due.
+
+```sh
+python3 continuum.py /path/to/private/r01-f06-lat010-cpu050.yaml --output-dir /path/to/private/results
+```
+
 ## Run the offline reader
 
 From the repository root, with the qualified development dependencies present, run `PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json`. Choose a fresh output path. Exit status 2 means one or more catalog cases are missing or incomplete. The report accounts for all 80 cases. Empty selection `{"schema_version": 1, "cases": {}}` produces a complete inventory of missing cases. The CLI performs offline receipt verification and numerical analysis.

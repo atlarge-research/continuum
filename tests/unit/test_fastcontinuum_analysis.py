@@ -41,6 +41,112 @@ def load_project(name):
 class ScalingInputTests(unittest.TestCase):
     """Resolve maintained study inputs through the real lock and benchmark admission."""
 
+    def test_figure6_grid_sources_resources_and_owned_plans(self):
+        """All 55 selected cells retain their source policy and admit real closed plans."""
+        # Synthetic pins and guest addresses only; this performs no deployment or probes.
+        # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
+        import configparser
+        from infrastructure.directed_links import LinkProfile, plan_static_links
+        from modules.benchmarks.image_classification import runtime
+        from modules.infrastructure.qemu.deployment_state import GuestAllocation
+        from tests.unit.test_distributed_classification import prepared_case as stock_case
+        project = ROOT / 'projects/fastcontinuum-2023'
+        catalog = json.loads((project / 'cases.json').read_bytes())
+        cases = [row for row in catalog['cases'] if row['figure'] == 6]
+        expected = {f'r01-f06-lat{latency:03d}-cpu{cpu:03d}'
+                    for latency in range(0, 101, 10) for cpu in (50, 100, 200, 400, 800)}
+        self.assertEqual({case['case'] for case in cases}, expected)
+        self.assertEqual({path.stem for path in project.glob('r01-f06-*.yaml')}, expected)
+        baseline = _intent(json.loads(stock_case(1, 4).serialized)['payload']['settings'])
+        for case in cases:
+            with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
+                source = subprocess.check_output(
+                    ['git', 'show', f"{catalog['source_commit']}:{case['source']}"], cwd=ROOT)
+                self.assertEqual(hashlib.sha256(source).hexdigest(),
+                                 case['historical_source_SHA256'])
+                self.assertEqual(hashlib.sha256(source).hexdigest(),
+                                 case['current_source_SHA256'])
+                declarations = configparser.ConfigParser()
+                declarations.read_string(source.decode('utf-8'))
+                for section, values in case['source_declarations'].items():
+                    for key, value in values.items():
+                        self.assertEqual(declarations[section][key], value)
+                self.assertFalse(case['runtime_ready'])
+                self.assertTrue(case['held_gates'])
+                experiment = yaml.safe_load((project / (case['case'] + '.yaml')).read_bytes())
+                self.assertEqual(experiment['benchmark']['id'], case['case'])
+                self.assertEqual(experiment['benchmark']['assign_to'],
+                                 {'match': {'cluster': 'cloud-1'}})
+                config = experiment['benchmark']['config']
+                source_benchmark = declarations['benchmark']
+                self.assertEqual(config, {
+                    'frequency': int(source_benchmark['frequency']), 'duration': 300,
+                    'applications_per_worker': 1, 'application_endpoint_cpu': 1,
+                    'application_endpoint_memory': 1,
+                    'application_worker_cpu': float(source_benchmark['application_worker_cpu']),
+                    'application_worker_memory': float(
+                        source_benchmark['application_worker_memory'])})
+                self.assertEqual(experiment['run'], {
+                    'targets': ['infrastructure', 'software', 'benchmark'],
+                    'registry_refresh': 'missing'})
+                for cluster in experiment['infrastructure']['clusters']:
+                    tier = cluster['tier']
+                    vms = cluster['resources']['vms']
+                    self.assertEqual(vms['count'],
+                                     int(declarations['infrastructure'][tier + '_nodes']))
+                    self.assertEqual(vms['spec'], {
+                        'cores': int(declarations['infrastructure'][tier + '_cores']),
+                        'memory_gb': float(declarations['infrastructure'][tier + '_memory']),
+                        'cpu_quota': float(declarations['infrastructure'][tier + '_quota'])})
+                source_infra = declarations['infrastructure']
+                enabled = source_infra.getboolean('network_emulation', fallback=False)
+                latency = source_infra.getfloat('cloud_endpoint_latency_avg', fallback=0)
+                jitter = source_infra.getfloat('cloud_endpoint_latency_var', fallback=0)
+                self.assertEqual(jitter, latency / 10)
+                self.assertEqual(experiment['infrastructure']['network'], {
+                    'emulation': enabled, 'wireless_preset': '4g', 'overrides': {
+                        'cloud_endpoint_latency_avg': latency,
+                        'cloud_endpoint_latency_var': jitter} if enabled else {}})
+                environment, software = copy.deepcopy(baseline[1:])
+                for document, kind in ((environment, 'Environment'), (software, 'Software')):
+                    document.update(schema_version=1, kind='Continuum' + kind)
+                environment['provider']['config'].update(
+                    cpu_pin=True, guest_release='22.04', delete_on_exit=True, netperf=enabled)
+                software['software']['modules'][0]['assign_to'] = {'match': {'tier': 'cloud'}}
+                software['software']['modules'][-1]['assign_to'] = {
+                    'match': {'cluster': 'endpoint-1'}}
+                experiment['use'] = {'environment': './environment.yaml',
+                                     'software': './software.yaml'}
+                config['image_pins'] = copy.deepcopy(
+                    baseline[0]['benchmark']['config']['image_pins'])
+                root = Path(temporary)
+                for name, document in (('experiment', experiment), ('environment', environment),
+                                       ('software', software)):
+                    (root / (name + '.yaml')).write_text(yaml.safe_dump(document))
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                runtime.preflight(prepared)
+                _owner, controller, groups, images, _options = runtime._planned_groups(
+                    prepared.experiment, prepared.plan)
+                self.assertEqual((controller, groups), (1, ((2, (3, 4, 5, 6)),)))
+                self.assertEqual(images['subscriber'].target_vm_ids, (2,))
+                self.assertEqual(images['publisher'].target_vm_ids, (3, 4, 5, 6))
+                self.assertFalse(runtime._distributed_intent(prepared.experiment))
+                resources = prepared.experiment.infrastructure.resources
+                guests = tuple(GuestAllocation(vm.vm_id, 'local', f'guest{vm.vm_id}',
+                                               f'192.168.100.{vm.vm_id}') for vm in resources)
+                links = plan_static_links(prepared.experiment.infrastructure.network,
+                                          resources, guests)
+                # Endpoint peers are absent; only cloud peers and cloud–endpoint links exist.
+                self.assertEqual(len(links), 18)
+                if enabled:
+                    endpoint_links = [link for link in links
+                                      if (link.source.vm_id <= 2) != (link.target.vm_id <= 2)]
+                    self.assertEqual(len(endpoint_links), 16)
+                    self.assertTrue(all(link.profile == LinkProfile(latency, jitter, 7.21)
+                                        for link in endpoint_links))
+                else:
+                    self.assertTrue(all(link.profile is None for link in links))
+
     def test_figure5_figure7_sources_resources_and_owned_plans(self):
         """All source pairs retain literal topology while private pins close real plans."""
         # Existing synthetic pins are only parser/planner fixtures, never native evidence.
