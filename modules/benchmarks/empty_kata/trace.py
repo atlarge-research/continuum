@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from types import SimpleNamespace
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import trace as raw_trace
@@ -157,12 +158,115 @@ def _r04_submission(inputs, job, controller, run_id):
         'response': source(prefix+'.stdout')}
 
 
-def _r04_streams(inputs, timing, nodes, worker):
+def _r04_parse(text):
+    """Accept only the separately versioned successor's exact producer boundaries."""
+    # pylint: disable=unidiomatic-typecheck,too-many-locals
+    match = re.fullmatch(
+        r'I(?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]) '
+        r'(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6} +'
+        r'([1-9][0-9]*) continuum_r04\.go:(92|35|34)\] '
+        r'\[CONTINUUM-R04-CORRELATED-v1\] (\{[^\r\n]+\})', text)
+    require(match is not None and len(match[3].encode()) <= 8192,
+            'R04 successor producer framing differs')
+    body = analysis.decode(match[3])
+    common = {'schema_version', 'event', 'wall_ns', 'component', 'pid', 'local_event_id',
+              'namespace', 'resource_version', 'phase'}
+    pod = {'pod_name', 'pod_uid'}
+    fields = {
+        '0200': ({'request_id', 'job_name', 'job_uid'}, 'apiserver', 'apf_arrival', '92'),
+        '0202': (pod | {'request_id', 'owner_job_uid', 'owner_kind', 'owner_controller'},
+                 'apiserver', 'apf_arrival', '92'),
+        '0204': (pod | {'request_id', 'owner_job_uid', 'owner_kind', 'owner_controller'},
+                 'apiserver', 'apf_arrival', '92'),
+        '0504': (pod | {'sync_id'}, 'kubelet', 'make_pod_data_dirs', '35'),
+        '0505': (pod | {'sync_id'}, 'kubelet', 'runtime_sync_pod', '35'),
+        '0517': (pod | {'sync_id', 'container_id', 'container_name', 'container_attempt',
+                       'sandbox_id', 'sandbox_attempt'}, 'kubelet', 'pre_start_container', '34')}
+    require(type(body) is dict and body.get('event') in fields, 'Unknown R04 successor event')
+    extra, component, phase, source_line = fields[body['event']]
+    require(set(body) == common | extra and type(body['schema_version']) is int
+            and body['schema_version'] == 1 and body['component'] == component
+            and body['phase'] == phase and match[2] == source_line
+            and body['pid'] == int(match[1]), 'R04 successor schema/producer differs')
+    numbers = {'wall_ns', 'pid', 'local_event_id', 'request_id', 'sync_id'} & set(body)
+    for key in numbers:
+        require(analysis.integer(body[key]) > 0, 'R04 successor integer identity differs')
+    for key in ('container_attempt', 'sandbox_attempt'):
+        if key in body:
+            require(analysis.integer(body[key]) <= 4294967295, 'R04 successor attempt differs')
+    for key in set(body) - numbers - {'schema_version', 'container_attempt', 'sandbox_attempt',
+                                     'owner_controller', 'owner_kind', 'owner_job_uid'}:
+        require(type(body[key]) is str and 0 < len(body[key].encode()) <= 512,
+                'R04 successor string differs')
+    if component == 'apiserver':
+        require(body['request_id'] == body['local_event_id'], 'R04 request/local ID differs')
+        if body['event'] != '0200':
+            require((body['owner_kind'] is None and body['owner_controller'] is None
+                     and body['owner_job_uid'] is None) or
+                    (body['owner_kind'] == 'Job' and body['owner_controller'] is True
+                     and type(body['owner_job_uid']) is str
+                     and 0 < len(body['owner_job_uid'].encode()) <= 512),
+                    'R04 successor owner schema differs')
+    else:
+        require(body['sync_id'] == body['local_event_id'], 'R04 sync/local ID differs')
+    return {'event': body['event'], 'timestamp_ns': body['wall_ns'], 'structured': body,
+            'protocol': 'r04-correlated-v1', 'lexical_payload': ''}
+
+
+def _r04_successor_selection(events, job, uid=None, name=None, terminal=None, cri=None):
+    """Join independent API requests and only the successfully selected runtime sync."""
+    def unique(code, identity):
+        candidates = [event for event in events if event['event'] == code
+                      and all(event['structured'].get(key) == value
+                              for key, value in identity.items())]
+        require(len(candidates) == 1, 'R04 missing/ambiguous successor '+code)
+        return candidates[0]
+    if uid is None:
+        event = unique('0200', {'job_uid': job['uid']})
+        require(event['structured']['namespace'] == 'default'
+                and event['structured']['job_name'] == job['name'], 'R04 successor Job differs')
+        return {'0200': event}
+    selected = {code: unique(code, {'pod_uid': uid}) for code in ('0202', '0204')}
+    for event in selected.values():
+        body = event['structured']
+        require(body['owner_job_uid'] == job['uid'] and body['owner_kind'] == 'Job'
+                and body['owner_controller'] is True, 'R04 successor Pod owner differs')
+    require(selected['0202']['structured']['request_id'] !=
+            selected['0204']['structured']['request_id'] and
+            selected['0202']['structured']['resource_version'] !=
+            selected['0204']['structured']['resource_version'], 'R04 independent requests differ')
+    sync = terminal['structured']['sync_id']
+    for code in ('0504', '0505', '0517'):
+        candidates = [event for event in events if event['event'] == code
+                      and event['file'] == terminal['file']
+                      and event['process_pid'] == terminal['process_pid']
+                      and (event['structured']['sync_id'] == sync or
+                           (code == '0517' and event['structured']['container_id'] ==
+                            cri['container_id']))]
+        require(len(candidates) == 1, 'R04 missing/ambiguous successor sync '+code)
+        event = candidates[0]
+        require(event['structured']['sync_id'] == sync
+                and event['structured']['pod_uid'] == uid, 'R04 successor sync Pod differs')
+        selected[code] = event
+    for event in selected.values():
+        require(event['structured']['namespace'] == 'default'
+                and event['structured']['pod_name'] == name, 'R04 successor Pod differs')
+    start = selected['0517']['structured']
+    for key in ('container_id', 'sandbox_id', 'container_name',
+                'container_attempt', 'sandbox_attempt'):
+        require(type(start[key]) is type(cri[key]) and start[key] == cri[key],
+                'R04 successor current CRI '+key+' differs')
+    return selected
+
+
+def _r04_streams(inputs, timing, nodes, worker, successor=False):
     """Recheck raw projection and the original component process continuity."""
+    # pylint: disable=too-many-locals
     events = []
     require(len(nodes) == 2 and str(worker) in nodes, 'R04 node allocation differs')
     controller, = (node for key, node in nodes.items() if key != str(worker))
-    for component in ('controller-manager', 'scheduler', 'kubelet'):
+    components = ('controller-manager', 'scheduler', 'kubelet')
+    for component in components + (('apiserver',) if successor else ()):
         row, process = timing['streams'][component], timing['processes'][component]
         require({'node_uid': row['node_uid'], 'boot_id': row['boot_id']} ==
                 (nodes[str(worker)] if component == 'kubelet' else controller),
@@ -220,9 +324,12 @@ def _r04_streams(inputs, timing, nodes, worker):
         for number, line in enumerate(lines, 1):
             require(len(line) <= analysis.LINE_CAP, 'R04 event line bound')
             text = line.decode()
-            if '[CONTINUUM-R03-CORRELATED-v1]' not in text:
+            if successor and '[CONTINUUM-R04-CORRELATED-v1]' in text:
+                parsed = _r04_parse(text)
+            elif '[CONTINUUM-R03-CORRELATED-v1]' in text:
+                parsed = analysis.parse_event(text)
+            else:
                 continue
-            parsed = analysis.parse_event(text)
             body = parsed['structured']
             require(body['component'] == component and body['pid'] == process['pid'],
                     'R04 typed component/process differs')
@@ -232,6 +339,11 @@ def _r04_streams(inputs, timing, nodes, worker):
                 'node_uid': row['node_uid'], 'boot_id': row['boot_id'],
                 'source_sha256': row['source_sha256']})
     require(len(events) <= 10000, 'R04 typed event bound')
+    if successor:
+        requests = [event['structured']['request_id'] for event in events
+                    if event['protocol'] == 'r04-correlated-v1'
+                    and event['component'] == 'apiserver']
+        require(len(set(requests)) == len(requests), 'R04 duplicate request identity')
     return events
 
 
@@ -299,6 +411,8 @@ def r04_coverage(directory):
     # Import lazily: runtime consumes the live trace helpers defined below.
     # pylint: disable-next=import-outside-toplevel
     from modules.benchmarks.empty_kata.runtime import cri_identity
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata.timing_inputs import successor_source
     inputs = _R04Inputs(directory)
     inputs.lock()
     receipt = inputs.receipt
@@ -308,9 +422,10 @@ def r04_coverage(directory):
             and receipt['counts']['applications.completed'] == 100,
             'Not an R04 hundred-Pod result')
     timing = inputs.document('timing-inputs.json')
+    successor = successor_source(SimpleNamespace(source=timing['source']))
     require(timing['kind'] == 'KataR04RawTimingInputs' and timing['raw_complete'] is True
             and timing['errors'] == []
-            and timing['source']['patch_sha256'] == raw_trace.PATCH_SHA256,
+            and (timing['source']['patch_sha256'] == raw_trace.PATCH_SHA256 or successor),
             'R04 raw timing/source incomplete')
     completed = inputs.document('measured.completed.json')
     runtime = inputs.document('runtime-proof.json')
@@ -331,7 +446,10 @@ def r04_coverage(directory):
     paths = {uid: '/var/log/pods/default_'+row['pod']['metadata']['name']+'_'+uid+'/empty/0.log'
              for uid, row in pods.items()}
     bindings, logs = _r04_native(inputs, worker, set(paths.values()))
-    events = _r04_streams(inputs, timing, runtime['nodes'], worker)
+    events = _r04_streams(inputs, timing, runtime['nodes'], worker, successor)
+    successor_events = [event for event in events if event['protocol'] == 'r04-correlated-v1']
+    events = [event for event in events if event['protocol'] == 'r03-correlated-v1']
+    job_events = _r04_successor_selection(successor_events, job) if successor else {}
     output, cids, sids, names = [], set(), set(), set()
     for uid, row in sorted(pods.items()):
         pod, proof = row['pod'], proofs[uid]
@@ -386,6 +504,9 @@ def r04_coverage(directory):
                         'R04 typed Pod identity differs')
             if event['component'] == 'scheduler':
                 require(body['owner_job_uid'] == job['uid'], 'R04 scheduler owner differs')
+        if successor:
+            selected.update(_r04_successor_selection(successor_events, job, uid, name,
+                            results['container_result'], cri))
         app_role = 'measured-'+uid+'.application.cri'
         require(timing['applications'][app_role] == inputs.artifacts[app_role]['path'],
                 'R04 application artifact association differs')
@@ -412,14 +533,18 @@ def r04_coverage(directory):
                             'cri_timestamp': starts[0][2].split(b' ', 1)[0].decode(),
                             'native_source': logs[paths[uid]]['source'],
                             'association': 'native-UID-attempt-zero-log-path'}})
-    return {'kind': 'KataR04OfflineIdentityCoverage', 'run_id': receipt['run_id'],
+    proven = (['0400'] if submission is not None else [])+['0028', '0277', '0124', '0500', '0514']
+    if successor:
+        proven += ['0200', '0202', '0204', '0504', '0505', '0517']
+    return {**({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
+              if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',
+        'run_id': receipt['run_id'],
         'lock_sha256': receipt['lock_sha256'],
         'instrumentation_patch_sha256': timing['source']['patch_sha256'],
         'pods': output, 'applications': len(output), 'submission': submission,
-        'proven_codes': (['0400'] if submission is not None else [])+
-                        ['0028', '0277', '0124', '0500', '0514'],
-        'unresolved_codes': [code for code in R04_UNRESOLVED
-                             if code != '0400' or submission is None], 'timing_qualified': False,
+        'proven_codes': proven,
+        'unresolved_codes': [code for code in R04_UNRESOLVED if code not in proven],
+        'timing_qualified': False,
         'fourteen_stages_qualified': False, 'csv_families_qualified': False,
         'clock_qualified': False, 'selected_read_bytes': R04_READ_CAP-inputs.remaining,
         'scope': 'Offline native identity/coverage only; no new acceptance or calibrated timings'}
