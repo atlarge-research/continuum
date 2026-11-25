@@ -20,7 +20,9 @@ This development increment keeps the two 8-vCPU/64-GiB cloud guests, Kata QEMU/o
 
 Current worker Pod slots, Ready Flannel, usable IPv4 PodCIDR headroom after its gateway and existing allocations, allocatable requests and available guest memory are checked before the workload. These checks establish admission headroom rather than predicting actual Kata memory use. For the measured hundred-pod case, the exact running container and ready sandbox must report the same host VMM PID before the process check. Bounded native and loopback trace batches preserve raw responses. Replacement, missing while-running identity, incomplete logs, missing anchors or uncertain cleanup hold the functional result. The singleton path retains its separate task-list check.
 
-This increment provides no full R04 acceptance. The fourteen control-plane phases, Kata phase timings, whole-window clock discipline, four legacy CSV families, resource measurements and scientific comparisons remain held. Fixture tests establish software contracts only. A future coordinated physical run must establish the actual hundred-Pod behavior and preserve its portable result and protected inventory.
+The normal run on `1a87a2f` completed all 100 measured Pods with exact native runtime identities, a portable result and verified cleanup of the test guests. The offline replay at `9d500fa` binds all 13 selected marker identities on that bundle. [Native result and replay](rework_release_handoff.md#r04-raw-capture-and-r07-alternate-port-retry--november-24-2026)
+
+Reviewed `3397d14` extends the measured startup with a separate `causal-inputs.json` receipt for raw observer files, attested attempt-zero Starts and controller read brackets. The 91 affected tests cover the collector contracts. Contemporaneous capture requires a fresh coordinated run. Clock calibration, fourteen-stage timing semantics, Kata phase timings, all four legacy CSV families, resource measurements and scientific comparisons remain open.
 
 ## Canonical maintained software inputs
 
