@@ -8,6 +8,16 @@ Run `PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json rep
 
 Figure 6 requires three distinct complete run IDs for each deployment. Equal-weight component means form a run mean. Equal-weight run means and population standard deviation (`ddof=0`) form the proposed new study summary. The retained driver provides independent-minimum summaries for individual invocations. This project supplies the declared three-run aggregation. Each endpoint and within-run sample belongs to its containing run. The other figures require an explicitly selected repetition count because their exact published repeat counts remain unrecovered. Identical numeric values across distinct runs remain distinct observations. Sharing FAST scaling measurements requires matching the entire selected protocol, image/model/data, directed links, effective policy and repetition rules. Within this reader, cross-case run IDs must remain unique.
 
+## Figure 7 endpoint scaling inputs
+
+Cloud and edge each have cases with 1/2/4/8 publishers, plus a shared endpoint-local baseline. The mapping pairs every `r02-f07-*` case with its `r01-f05-*` input and archived source. Copy the selected YAML to private inputs. Retain its experiment identity in the resolved lock and select the corresponding CCGRID case identity in the analysis protocol. Complete the private Jammy profiles and exact publisher/subscriber or combined pins, with pinning, cleanup and the historical 4g policy enabled. Select repetitions explicitly before live collection. [FAST Figure 5 mapping and private-input workflow](../fastcontinuum-2023/README.md#figure-5-endpoint-scaling-inputs)
+
+```sh
+python3 continuum.py /path/to/private/r01-f05-edge-ep2.yaml --output-dir /path/to/private/ccgrid-results
+```
+
+Sharing live data requires matching protocols and repetition counts. Whole-case native and scientific qualification remain due.
+
 The Mist Figure 6 target uses the agreed ten endpoint worker/sender pairs. This direct paired deployment operates without a resource manager. The archive places its workers on the edge tier. Table III selects worker cores/quotas of cloud 4/1, edge-large 4/1, edge-small 2/0.75 and Mist 2/0.5. Archive discrepancies require explicit overrides and effective kernel evidence. Full cloud/edge deployments need their own allocation and qualified native multi-worker observation bindings. A simultaneous larger deployment requires evidence from that deployment.
 
 The pure model helpers implement the paper's inclusive boundaries. Local viability is `Tproc * R <= Ce * Qe`. Offload viability requires `Tproc * R * E <= Co * Qo`, `Tpre * R <= Ce * Qe` and `D <= B`. Times are seconds, rate is Hz, cores count concurrent compute capacity and quota is its dimensionless fraction. The retained model script uses strict `<`. Equality fixtures preserve its boundary difference from the paper. Payload demand is `mean_payload_bytes * 8 * R / 1e6` decimal Mbps and includes the existing 35-byte application trailer. MQTT/IP overhead requires a separate transport observation. These functions calculate the equations. Measured coefficient qualification and Figure 8 restoration remain open.

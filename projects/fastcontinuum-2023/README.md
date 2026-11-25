@@ -75,6 +75,34 @@ Use the accepted A3 publisher/subscriber exports and the separately accepted com
 
 The exact OCI archive SHA-256 values are publisher `fd6e5c1eeb91ab5ad2e83572eb41e4d87708460ca2392f718ccc73e69cf0b983`, subscriber `2b05dc9648fe5f73bad59fa8f3ffb39964fa51ee6dfba89f3435cc7a20a0efcc` and combined `ddb0fda4bbf8f3edeec93d7e1991b7bfaef4d6bd45e6d53badc89205e9acc2ba`. The combined archive is preserved under `combined-image-6ebfda8`; it is not one of the two A3 MQTT builds. These identities retain the accepted cached input cohort without claiming another cold build, historical input equivalence or publication rights. All four Figure 4 examples still require their own normal native deployment and independent evidence review.
 
+## Figure 5 endpoint scaling inputs
+
+These nine canonical inputs preserve Figure 5 source topologies. Each case shares its source path, hashes, declarations and targets with the matching CCGRID case. Native and scientific qualification require live evidence under the selected study protocols. [CCGRID Figure 7 inputs](../ccgrid-2023/README.md#figure-7-endpoint-scaling-inputs)
+
+| FAST canonical input | CCGRID case | Archived source |
+| --- | --- | --- |
+| [r01-f05-cloud-ep1](r01-f05-cloud-ep1.yaml) | `r02-f07-cloud-ep1` | `configuration/experiment_endpoint_scaling/cloud_endpoint1.cfg` |
+| [r01-f05-cloud-ep2](r01-f05-cloud-ep2.yaml) | `r02-f07-cloud-ep2` | `configuration/experiment_endpoint_scaling/cloud_endpoint2.cfg` |
+| [r01-f05-cloud-ep4](r01-f05-cloud-ep4.yaml) | `r02-f07-cloud-ep4` | `configuration/experiment_endpoint_scaling/cloud_endpoint4.cfg` |
+| [r01-f05-cloud-ep8](r01-f05-cloud-ep8.yaml) | `r02-f07-cloud-ep8` | `configuration/experiment_endpoint_scaling/cloud_endpoint8.cfg` |
+| [r01-f05-edge-ep1](r01-f05-edge-ep1.yaml) | `r02-f07-edge-ep1` | `configuration/experiment_endpoint_scaling/edge_endpoint1.cfg` |
+| [r01-f05-edge-ep2](r01-f05-edge-ep2.yaml) | `r02-f07-edge-ep2` | `configuration/experiment_endpoint_scaling/edge_endpoint2.cfg` |
+| [r01-f05-edge-ep4](r01-f05-edge-ep4.yaml) | `r02-f07-edge-ep4` | `configuration/experiment_endpoint_scaling/edge_endpoint4.cfg` |
+| [r01-f05-edge-ep8](r01-f05-edge-ep8.yaml) | `r02-f07-edge-ep8` | `configuration/experiment_endpoint_scaling/edge_endpoint8.cfg` |
+| [r01-f05-endpoint-local](r01-f05-endpoint-local.yaml) | `r02-f07-endpoint-local` | `configuration/experiment_endpoint_scaling/endpoint1.cfg` |
+
+Copy a selected YAML to private inputs and replace its `use` aliases with private environment/software paths. Select a qualified Jammy QEMU environment with `guest_release: "22.04"`, `cpu_pin: true`, `delete_on_exit: true`, an exclusive runtime root and separately admitted addresses. Set `netperf: true` for cloud/edge and `netperf: false` for local. Start cloud software from [stock Kubernetes with endpoint runtime](../../configs/profiles/software/k8s-endpoint-runtime.yaml), edge from [KubeEdge with endpoint runtime](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml), and local from the one-module endpoint runtime shape above. Supply exact accepted stock Kubernetes image pins, Flannel hash and backend-owned assets for managed software. Supply exact publisher/subscriber pins for cloud/edge or only the combined pin for local under `benchmark.config.image_pins`, using the preserved private classification inputs above. Keep private profiles, archives and allocations out of Git.
+
+Cloud selects two 4-vCPU/4-GiB full-quota VMs, one controller and one worker. Edge selects one 4-vCPU/4-GiB full-quota cloud controller and one 2-vCPU/2-GiB edge worker at quota 0.75. Each managed case selects 1, 2, 4 or 8 endpoint VMs with 1 vCPU/1 GiB at quota 0.5. Worker requests and limits are 3.5 CPUs/3.41796875 GiB for cloud and 1.5 CPUs/1.46484375 GiB for edge, preserving 3,500 and 1,500 MiB respectively. Publisher Docker limits use the legacy defaults of 1 CPU/1 GiB. All inputs select one application per worker and 5 Hz for the recovered legacy default of 300 seconds. This configures 1,500 nominal images per publisher and 1,500, 3,000, 6,000 or 12,000 per managed worker. Select repetitions explicitly before collection.
+
+Local selects exactly one 1-vCPU/1-GiB VM at quota 0.5 and one combined container with a 1-CPU/1-GiB budget. Its required worker fields are placeholders. Every input retains `emulation: true` and the unmodified `4g` preset. The single local guest yields zero directed links and uses `netperf: false`. Set `protocol.local_policy` to the combined budget in this case when selecting results. Record effective VM and container resources separately.
+
+The first archived cloud case explicitly declares `docker_pull = True`; both catalogs preserve that source provenance. The maintained workflow selects `registry_refresh: missing` with immutable pins, without claiming to reproduce a mutable historical registry pull. Use the ordinary CLI with the completed private input and preserve its resolved lock, producer bindings, effective resources/links, achieved counts/rates and teardown before proposing qualification.
+
+```sh
+python3 continuum.py /path/to/private/r01-f05-cloud-ep1.yaml --output-dir /path/to/private/results
+```
+
 ## Run the offline reader
 
 From the repository root, with the qualified development dependencies present, run `PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json`. Choose a fresh output path. Exit status 2 means one or more catalog cases are missing or incomplete. The report accounts for all 80 cases. Empty selection `{"schema_version": 1, "cases": {}}` produces a complete inventory of missing cases. The CLI performs offline receipt verification and numerical analysis.

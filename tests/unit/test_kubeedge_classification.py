@@ -136,7 +136,7 @@ class KubeEdgeClassificationTests(unittest.TestCase):
     def test_multiple_edges_endpoints_and_mixed_cloud_workers_fail_before_effects(self):
         """Unequal and unreviewed groups cannot enter the bounded edge procedure."""
         clusters = self.fixture.experiment['infrastructure']['clusters']
-        for edges, endpoints in ((2, 1), (1, 2), (3, 3), (2, 4)):
+        for edges, endpoints in ((2, 1), (1, 0), (1, 9), (3, 3), (2, 4)):
             clusters[1]['resources']['vms']['count'] = edges
             clusters[2]['resources']['vms']['count'] = endpoints
             with self.subTest(edges=edges, endpoints=endpoints), self.assertRaises(ValueError):

@@ -38,6 +38,105 @@ def load_project(name):
     return module
 
 
+class ScalingInputTests(unittest.TestCase):
+    """Resolve maintained study inputs through the real lock and benchmark admission."""
+
+    def test_figure5_figure7_sources_resources_and_owned_plans(self):
+        """All source pairs retain literal topology while private pins close real plans."""
+        # Existing synthetic pins are only parser/planner fixtures, never native evidence.
+        # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
+        import configparser
+        from modules.benchmarks.image_classification import local_runtime, runtime
+        from tests.unit.test_distributed_classification import prepared_case as stock_case
+        fast = json.loads((ROOT / 'projects/fastcontinuum-2023/cases.json').read_bytes())
+        ccgrid = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
+        cases = [row for row in fast['cases'] if row['figure'] == 5]
+        self.assertEqual(len(cases), 9)
+        baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
+        for case in cases:
+            with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
+                counterpart = next(row for row in ccgrid['cases']
+                                   if row['case'] == case['case'].replace('r01-f05', 'r02-f07'))
+                for key in ('source', 'current_source_SHA256', 'historical_source_SHA256',
+                            'source_declarations', 'target'):
+                    self.assertEqual(case[key], counterpart[key])
+                source_ref = f"{fast['source_commit']}:{case['source']}"
+                source = subprocess.check_output(['git', 'show', source_ref], cwd=ROOT)
+                self.assertEqual(hashlib.sha256(source).hexdigest(),
+                                 case['current_source_SHA256'])
+                declarations = configparser.ConfigParser()
+                declarations.read_string(source.decode('utf-8'))
+                for section, values in case['source_declarations'].items():
+                    for key, value in values.items():
+                        self.assertEqual(declarations[section][key], value)
+                experiment = yaml.safe_load((ROOT / 'projects/fastcontinuum-2023' /
+                                             (case['case'] + '.yaml')).read_bytes())
+                environment, software = copy.deepcopy(baseline[1:])
+                for document, kind in ((environment, 'Environment'), (software, 'Software')):
+                    document.update(schema_version=1, kind='Continuum' + kind)
+                local = case.get('backend') == 'local_combined'
+                edge = '-edge-' in case['case']
+                environment['provider']['config'].update(
+                    cpu_pin=True, guest_release='22.04', delete_on_exit=True, netperf=not local)
+                modules = software['software']['modules']
+                modules[-1]['assign_to'] = {'match': {'cluster': 'endpoint-1'}}
+                if local:
+                    software['software']['modules'] = [modules[-1]]
+                else:
+                    modules[0]['type'] = 'kubeedge' if edge else 'kubernetes'
+                    modules[0]['assign_to'] = (
+                        {'any_of': [{'tier': 'cloud'}, {'tier': 'edge'}]} if edge
+                        else {'match': {'tier': 'cloud'}})
+                experiment['use'] = {'environment': './environment.yaml',
+                                     'software': './software.yaml'}
+                config = experiment['benchmark']['config']
+                pins = copy.deepcopy(baseline[0]['benchmark']['config']['image_pins'])
+                config['image_pins'] = {'combined': pins['subscriber']} if local else pins
+                self.assertEqual({key: config[key] for key in (
+                    'frequency', 'duration', 'applications_per_worker',
+                    'application_endpoint_cpu', 'application_endpoint_memory')}, {
+                        'frequency': 5, 'duration': 300, 'applications_per_worker': 1,
+                        'application_endpoint_cpu': 1, 'application_endpoint_memory': 1})
+                self.assertEqual((config['application_worker_cpu'],
+                                  config['application_worker_memory']),
+                                 (1, 1) if local else (1.5, 1500 / 1024) if edge
+                                 else (3.5, 3500 / 1024))
+                self.assertEqual(experiment['run'], {
+                    'targets': ['infrastructure', 'software', 'benchmark'],
+                    'registry_refresh': 'missing'})
+                self.assertEqual(experiment['infrastructure']['network'], {
+                    'emulation': True, 'wireless_preset': '4g', 'overrides': {}})
+                for cluster in experiment['infrastructure']['clusters']:
+                    tier = cluster['tier']
+                    vms = cluster['resources']['vms']
+                    source_infra = case['source_declarations']['infrastructure']
+                    self.assertEqual(vms['count'], int(source_infra[tier + '_nodes']))
+                    self.assertEqual(vms['spec'], {
+                        'cores': int(source_infra[tier + '_cores']),
+                        'memory_gb': float(source_infra[tier + '_memory']),
+                        'cpu_quota': float(source_infra[tier + '_quota'])})
+                root = Path(temporary)
+                for name, document in (('experiment', experiment), ('environment', environment),
+                                       ('software', software)):
+                    (root / (name + '.yaml')).write_text(yaml.safe_dump(document))
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                runtime.preflight(prepared)
+                if local:
+                    _owner, vm, images, _options = local_runtime.planned_scope(
+                        prepared.experiment, prepared.plan)
+                    self.assertEqual(vm, 1)
+                    self.assertEqual(images['combined'].target_vm_ids, (1,))
+                    self.assertFalse(prepared.experiment.infrastructure.network.endpoint_pairs)
+                else:
+                    _owner, controller, groups, images, _options = runtime._planned_groups(
+                        prepared.experiment, prepared.plan)
+                    endpoints = tuple(range(3, 3 + case['target']['publishers']))
+                    self.assertEqual((controller, groups), (1, ((2, endpoints),)))
+                    self.assertEqual(images['subscriber'].target_vm_ids, (2,))
+                    self.assertEqual(images['publisher'].target_vm_ids, endpoints)
+                    self.assertFalse(runtime._distributed_intent(prepared.experiment))
+
+
 def fixture(directory, *, run_id="pilot-01", subscriber_first=False):
     """Use the real bundle writer and native extractor, with fake log bytes only."""
     directory.mkdir(mode=0o700)
@@ -894,7 +993,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         self.assertEqual({f: sum(c["figure"] == f for c in catalog["cases"])
                           for f in (4, 5, 6, 7)}, {4: 4, 5: 9, 6: 55, 7: 12})
         for case in catalog["cases"]:
-            if case["figure"] == 7:
+            if case["figure"] in (5, 7):
                 source_ref = f"{catalog['source_commit']}:{case['source']}"
                 source = subprocess.check_output(["git", "show", source_ref], cwd=ROOT)
                 self.assertEqual(case["historical_source_SHA256"], case["current_source_SHA256"])
