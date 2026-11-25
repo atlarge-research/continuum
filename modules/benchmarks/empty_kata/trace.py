@@ -3,6 +3,7 @@
 import hashlib
 import json
 import base64
+from copy import copy
 import os
 from pathlib import Path
 import re
@@ -18,7 +19,15 @@ CID = re.compile(r'[0-9a-f]{64}')
 R04_BUNDLE_CAP = 256 * 1024 * 1024
 R04_READ_CAP = 64 * 1024 * 1024
 R04_NATIVE_CAP = 32 * 1024 * 1024
+R04_PHASE_READ_CAP = 32 * 1024 * 1024
 R04_UNRESOLVED = ('0400', '0401', '0200', '0202', '0204', '0504', '0505', '0517')
+R04_CLOUD_SLOTS = ('kubectl_start', 'kubectl_parsed', 'api_workload_arrived',
+    'controller_read_workload', 'controller_unpacked_workload', 'api_pod_created',
+    'scheduler_read_pod', 'scheduled_pod', 'kubelet_pod_received',
+    'kubelet_created_cgroup', 'kubelet_mounted_volume', 'kubelet_applied_sandbox',
+    'kubelet_created_container', 'started_application')
+R04_KATA_SLOTS = ('kata_create_runtime', 'kata_create_vm', 'kata_connect_to_vm',
+                  'kata_create_container_and_launch')
 
 
 class _R04Inputs:
@@ -76,6 +85,13 @@ class _R04Inputs:
     def document(self, role):
         """Decode only an authenticated explicitly bounded artifact."""
         return analysis.decode(self.read(role))
+
+    def phase_projection(self):
+        """Reuse authenticated inputs; bound additional phase-source reads independently."""
+        projection = copy(self)
+        projection.cache = dict(self.cache)
+        projection.remaining = R04_PHASE_READ_CAP
+        return projection
 
     def lock(self):
         """Bind the adjacent portable lock bytes, without renewing their runtime claims."""
@@ -639,6 +655,154 @@ def _r04_causal_report(inputs, pods, nodes, worker, *, submission=None,
     return report
 
 
+def _r04_kata_operands(document, current):
+    """Select historical span operands within one authenticated CID/SID trace."""
+    require(isinstance(document, dict), 'R04 exact trace response is not an object')
+    selected = anchor(document, current['container_id'], current['sandbox_id'])
+    require(selected == current, 'R04 exact trace proof changed')
+    record, = document['data']
+    spans = record['spans']
+    for span in spans:
+        require(analysis.integer(span['startTime']) > 0
+                and analysis.integer(span['duration']) >= 0,
+                'R04 Kata span time/unit differs')
+    ordered = sorted(spans, key=lambda span: span['startTime'])
+    root = ordered[0]
+    require(root['operationName'] == 'rootSpan' and not root.get('references')
+            and sum(span['startTime'] == root['startTime'] for span in spans) == 1,
+            'R04 earliest span is not an unambiguous rootSpan')
+    groups = {name: [span for span in ordered if span['operationName'] == name]
+              for name in ('StartVM', 'connect', 'ttrpc.StartContainer')}
+    require([len(rows) for rows in groups.values()] == [2, 1, 2],
+            'R04 missing/duplicate Kata phase operations')
+    for name in ('StartVM', 'ttrpc.StartContainer'):
+        require(groups[name][0]['startTime'] < groups[name][1]['startTime'],
+                'R04 ambiguous chronological Kata operation')
+    vm, connect, container = (groups['StartVM'][0], groups['connect'][0],
+                               groups['ttrpc.StartContainer'][1])
+    require(vm['startTime'] < connect['startTime']
+            < groups['ttrpc.StartContainer'][0]['startTime'],
+            'R04 Kata chronological selection differs from pinned helper')
+    operands = {}
+    for label, span, edge in (('T0', root, 'start'), ('T1', vm, 'start'),
+                              ('T2', vm, 'end'), ('T3', connect, 'end'),
+                              ('T4', container, 'end')):
+        require(record['processes'][span['processID']]['serviceName'] == 'kata',
+                'R04 Kata operand service differs')
+        operands[label] = {'span_id': span['spanID'], 'operation': span['operationName'],
+            'edge': edge, 'start_time_us': span['startTime'], 'duration_us': span['duration'],
+            'timestamp_us': span['startTime']+(span['duration'] if edge == 'end' else 0)}
+    require([row['timestamp_us'] for row in operands.values()] == sorted(
+        row['timestamp_us'] for row in operands.values()), 'R04 Kata operands reversed')
+    return operands
+
+
+def _r04_phase_export(inputs, pods, worker, causal):
+    """Add optional identity-preserving phase rows; older/partial bundles remain held."""
+    # pylint: disable=too-many-locals,unidiomatic-typecheck
+    report = {'kind': 'KataR04IdentityPhaseExport', 'cloud': {'status': 'held', 'rows': []},
+        'kata': {'status': 'held', 'rows': []}, 'errors': [],
+        'calibrated': False, 'scientific_qualified': False, 'clock_qualified': False,
+        'fourteen_stages_qualified': False, 'csv_families_qualified': False,
+        'semantics': {'commit': '2e1d6ed1022b660beb5b859fb8d21e327d8e97c7',
+            'cloud': {'path': 'application/empty_kata/empty_kata.py',
+                'sha256': '86dd64f6d30e392efa3a4aae879a852c22a83fe75abc4410d3365056669753b4'},
+            'kata': {'path': 'resource_manager/kube_kata/kube_kata.py',
+                'sha256': '79b12db078fcf35ce73dcf00f9252b78e6cc22a1074981d3146e426f71e7f310'}},
+        'scope': 'Raw timestamp slots and signed differences, not legacy elapsed-second CSVs; '
+                 'no positional Pod/trace join or cross-clock midpoint'}
+    identities = {row['pod_uid']: {key: row[key] for key in
+                  ('pod_uid', 'pod_name', 'container_id', 'sandbox_id')} for row in pods}
+    stages = causal.get('stages', {})
+    if stages.get('ordered_pods') == 100 and len(stages.get('pods', [])) == 100:
+        report['cloud'] = {'status': 'identity_verified', 'timestamp_unit': 'ns',
+            'slot_order': list(R04_CLOUD_SLOTS), 'rows': [
+                {**identities[row['pod_uid']], 'slots': dict(zip(R04_CLOUD_SLOTS,
+                    row['boundaries'])), 'adjacent_intervals': row['intervals']}
+                for row in stages['pods']]}
+    else:
+        report['errors'].append('CLOUD requires all 100 authenticated ordered boundary sets')
+    inputs = inputs.phase_projection()
+    try:
+        proof = inputs.document('trace-proof.json')['pods']
+        require(type(proof) is dict and set(proof) == set(identities),
+                'R04 trace proof Pod coverage differs')
+        by_trace = {}
+        for uid, row in proof.items():
+            require(all(row[key] == identities[uid][key]
+                        for key in ('container_id', 'sandbox_id'))
+                    and row['trace_id'] not in by_trace, 'R04 trace proof CID/SID reused/differs')
+            by_trace[row['trace_id']] = uid
+        commands_raw = inputs.read('commands.jsonl')
+        commands = commands_raw.splitlines()
+        require(len(commands) <= 2048, 'R04 trace command count bound')
+        rows = {}
+        for number, line in enumerate(commands, 1):
+            command = analysis.decode(line)
+            prefix = command['receipt']
+            if prefix+'.stdin' not in inputs.artifacts:
+                continue
+            try:
+                request = inputs.document(prefix+'.stdin')
+            except ValueError:
+                continue
+            if not isinstance(request, dict) or set(request) != {'paths'}:
+                continue
+            paths = request['paths']
+            require(type(paths) is list and 1 <= len(paths) <= 100
+                    and all(type(path) is str and len(path) <= 2048 for path in paths)
+                    and len(set(paths)) == len(paths), 'R04 trace request paths differ')
+            exact = [path for path in paths if path.startswith('/api/traces/')]
+            if not exact:
+                continue
+            require(type(command['vm_id']) is int and command['vm_id'] == worker
+                    and type(command['returncode']) is int and command['returncode'] == 0
+                    and command['argv'] == ['sudo', '-n', '/usr/bin/python3', '-I', '-B',
+                                            '-c', TRACES]
+                    and not inputs.read(prefix+'.stderr'), 'R04 trace native command differs')
+            raw = inputs.read(prefix+'.stdout', R04_NATIVE_CAP)
+            document = analysis.decode(raw)
+            require('error_type' not in document and len(document['responses']) == len(paths)
+                    and [response['path'] for response in document['responses']] == paths,
+                    'R04 exact trace native response differs/incomplete')
+            for index, response in enumerate(document['responses']):
+                if response['path'] not in exact:
+                    continue
+                trace_id = response['path'].removeprefix('/api/traces/')
+                require(trace_id in by_trace and trace_id not in rows,
+                        'R04 missing/duplicate/foreign exact trace identity')
+                uid = by_trace[trace_id]
+                body = base64.b64decode(response['body'], validate=True)
+                require(len(body) <= 1024*1024, 'R04 trace body bound')
+                operands = _r04_kata_operands(analysis.decode(body), proof[uid])
+                rows[trace_id] = {**identities[uid], 'trace_id': trace_id, 'operands': operands,
+                    'slots': {name: {'before': 'T'+str(i), 'after': 'T'+str(i+1),
+                        'timestamp_us': operands['T'+str(i+1)]['timestamp_us'],
+                        'raw_delta_us': operands['T'+str(i+1)]['timestamp_us']-
+                                        operands['T'+str(i)]['timestamp_us']}
+                              for i, name in enumerate(R04_KATA_SLOTS)},
+                    'source': {'file': inputs.artifacts[prefix+'.stdout']['path'],
+                        'file_sha256': analysis.sha(raw), 'response_index': index,
+                        'body_sha256': analysis.sha(body),
+                        'trace_sha256': proof[uid]['trace_sha256'],
+                        'request_file': inputs.artifacts[prefix+'.stdin']['path'],
+                        'request_sha256': inputs.artifacts[prefix+'.stdin']['sha256'][7:],
+                        'command_line': number, 'command_raw_sha256': analysis.sha(line),
+                        'commands_file': inputs.artifacts['commands.jsonl']['path'],
+                        'commands_sha256': analysis.sha(commands_raw)}}
+        require(set(rows) == set(by_trace), 'R04 incomplete exact trace response coverage')
+        report['kata'] = {'status': 'identity_verified', 'timestamp_unit': 'us',
+            'slot_order': list(R04_KATA_SLOTS), 'rows': sorted(rows.values(),
+                key=lambda row: row['pod_uid']),
+            'proof': {'file': inputs.artifacts['trace-proof.json']['path'],
+                      'file_sha256': inputs.artifacts['trace-proof.json']['sha256'][7:]}}
+    except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
+        report['errors'].append('KATA: '+str(error)[:512])
+    report['kata'].update(incremental_read_cap_bytes=R04_PHASE_READ_CAP,
+                         incremental_read_bytes=R04_PHASE_READ_CAP-inputs.remaining)
+    return report
+
+
 def r04_coverage(directory):
     """Read a moved hundred-Pod bundle: identity joins, no timing/CSV qualification."""
     # The explicit source/identity operands remain local to this single offline replay.
@@ -776,7 +940,9 @@ def r04_coverage(directory):
                 if successor else {})
     causal = ({'causal': _r04_causal_report(inputs, output, runtime['nodes'], worker, **operands)}
               if 'causal-inputs.json' in inputs.artifacts else {})
-    return {**causal, **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
+    phases = _r04_phase_export(inputs, output, worker, causal.get('causal', {}))
+    return {'phase_export': phases, **causal,
+            **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',
         'run_id': receipt['run_id'],
         'lock_sha256': receipt['lock_sha256'],

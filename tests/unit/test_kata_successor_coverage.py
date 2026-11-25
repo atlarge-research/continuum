@@ -2,19 +2,165 @@
 
 # pylint: disable=protected-access,missing-function-docstring,too-many-locals
 import base64
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty_kata import timing_inputs, trace
 from tests.unit import test_kata_timing_inputs as fixtures
+from tests.unit import test_kata_causal_coverage as causal_fixtures
 
 
 class KataSuccessorCoverageTests(unittest.TestCase):
     """Replay authenticated successor records, including unrelated sync attempts."""
+
+    def phase_trace(self, cid, sid, trace_id):
+        operations = [('rootSpan', 1000, 1000), ('StartVM', 1100, 10),
+                      ('StartVM', 1200, 20), ('CreateContainer', 1250, 10),
+                      ('connect', 1300, 10), ('ttrpc.StartContainer', 1400, 10),
+                      ('ttrpc.StartContainer', 1500, 10)]
+        spans = []
+        for index, (operation, start, duration) in enumerate(operations, 1):
+            spans.append({'traceID': trace_id, 'spanID': f'{index:016x}',
+                'operationName': operation, 'processID': 'p1', 'startTime': start,
+                'duration': duration, 'references': [] if index == 1 else [{
+                    'refType': 'CHILD_OF', 'traceID': trace_id, 'spanID': f'{1:016x}'}],
+                'tags': [] if operation != 'CreateContainer' else [
+                    {'key': key, 'type': 'string', 'value': value} for key, value in {
+                        'container_id': cid, 'sandbox_id': sid, 'source': 'runtime',
+                        'package': 'katautils', 'subsystem': 'sandbox'}.items()]})
+        return {'data': [{'traceID': trace_id, 'spans': spans,
+                          'processes': {'p1': {'serviceName': 'kata'}}}]}
+
+    def phase_fixture(self, root, fault=None):
+        result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
+        completed = json.loads((root/paths['measured.completed.json']).read_bytes())
+        proofs, responses = {}, []
+        for index, row in enumerate(completed['pods'], 1):
+            current, uid = row['cri'], row['pod']['metadata']['uid']
+            document = self.phase_trace(current['container_id'], current['sandbox_id'],
+                                        f'{index:032x}')
+            proofs[uid] = trace.anchor(document, current['container_id'], current['sandbox_id'])
+            responses.append({'path': '/api/traces/'+proofs[uid]['trace_id'],
+                              'body': base64.b64encode(json.dumps(document).encode()).decode()})
+        command = {'receipt': 'command-9000', 'vm_id': 2, 'returncode': 0,
+                   'argv': ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.TRACES]}
+        documents = {'trace-proof.json': {'pods': proofs},
+            'command-9000.stdin': {'paths': [row['path'] for row in responses]},
+            'command-9000.stdout': {'responses': responses}, 'command-9000.stderr': b''}
+        if fault:
+            fault(documents, command)
+        commands = (root/paths['commands.jsonl']).read_bytes()+json.dumps(command).encode()+b'\n'
+        (root/paths['commands.jsonl']).write_bytes(commands)
+        for role, value in documents.items():
+            paths[role] = 'benchmark/'+role
+            (root/paths[role]).write_bytes(value if isinstance(value, bytes) else
+                                         json.dumps(value).encode())
+        (root/'result.json').unlink()
+        result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
+                                         artifact_paths=paths)
+
+    def test_phase_operands_use_earliest_root_first_vm_and_second_container(self):
+        document = self.phase_trace('a'*64, 'b'*64, 'c'*32)
+        current = trace.anchor(document, 'a'*64, 'b'*64)
+        operands = trace._r04_kata_operands(document, current)
+        self.assertEqual([row['timestamp_us'] for row in operands.values()],
+                         [1000, 1100, 1110, 1310, 1510])
+        for change in ('missing', 'duplicate', 'tie', 'wrong-root', 'bool', 'foreign-ref'):
+            changed = deepcopy(document)
+            spans = changed['data'][0]['spans']
+            if change == 'missing':
+                spans.pop()
+            elif change == 'duplicate':
+                spans.append({**spans[-1], 'spanID': 'f'*16})
+            elif change == 'tie':
+                spans[-1]['startTime'] = spans[-2]['startTime']
+            elif change == 'wrong-root':
+                spans[0]['operationName'] = 'other'
+            elif change == 'bool':
+                spans[1]['duration'] = True
+            else:
+                spans[-1]['references'][0]['traceID'] = 'f'*32
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                # Reauthenticate the new trace hash so the semantic check is exercised.
+                proof = trace.anchor(changed, 'a'*64, 'b'*64)
+                trace._r04_kata_operands(changed, proof)
+
+    def test_phase_export_replays_exact_trace_custody_after_move_with_separate_cap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/'original'
+            root.mkdir(mode=0o700)
+            self.phase_fixture(root)
+            coverage = trace.r04_coverage(root)
+            report = coverage['phase_export']
+            self.assertEqual(report['cloud']['status'], 'held')
+            self.assertEqual(report['kata']['status'], 'identity_verified')
+            self.assertEqual(len(report['kata']['rows']), 100)
+            row = report['kata']['rows'][0]
+            self.assertEqual(row['slots']['kata_create_vm']['raw_delta_us'], 10)
+            self.assertEqual(row['operands']['T4']['span_id'], f'{7:016x}')
+            native = json.loads((root/row['source']['file']).read_bytes())
+            body = base64.b64decode(native['responses'][row['source']['response_index']]['body'])
+            self.assertEqual(row['source']['body_sha256'], hashlib.sha256(body).hexdigest())
+            self.assertFalse(report['clock_qualified'])
+            operands = causal_fixtures.KataCausalCoverageTests().staged()
+            stages = trace._r04_adjacent_stages(**operands)
+            stages['pods'] = [{**deepcopy(stages['pods'][0]), 'pod_uid': pod['pod_uid']}
+                              for pod in coverage['pods']]
+            stages['ordered_pods'] = 100
+            projected = trace._r04_phase_export(trace._R04Inputs(root), coverage['pods'], 2,
+                                                 {'stages': stages})
+            cloud = projected['cloud']
+            self.assertEqual(cloud['status'], 'identity_verified')
+            self.assertEqual(len(cloud['rows']), 100)
+            first = cloud['rows'][0]
+            self.assertEqual(first['slots']['kubelet_created_cgroup']['code'], '0504')
+            self.assertEqual(first['slots']['kubelet_applied_sandbox']['code'], '0514')
+            cross = first['adjacent_intervals'][7]
+            self.assertNotIn('elapsed_ns', cross)
+            self.assertEqual((cross['elapsed_lower_ns'], cross['elapsed_upper_ns']), (98, 102))
+            with patch.object(trace, 'R04_PHASE_READ_CAP', 10000):
+                held = trace.r04_coverage(root)
+            self.assertEqual(held['applications'], 100)
+            self.assertEqual(held['phase_export']['kata']['status'], 'held')
+            moved = root.with_name('moved')
+            root.rename(moved)
+            self.assertEqual(trace.r04_coverage(moved), coverage)
+
+    def test_rehashed_trace_proof_and_native_response_faults_hold_only_new_projection(self):
+        def wrong_program(_documents, command):
+            command['argv'][-1] = 'other'
+        def non_object(documents, _command):
+            documents['command-9000.stdout']['responses'][0]['body'] = (
+                base64.b64encode(b'null').decode())
+        def changed_body(documents, _command):
+            response = documents['command-9000.stdout']['responses'][0]
+            body = json.loads(base64.b64decode(response['body']))
+            body['data'][0]['spans'][1]['duration'] += 1
+            response['body'] = base64.b64encode(json.dumps(body).encode()).decode()
+        faults = [lambda d, c: d['trace-proof.json']['pods'].pop('pod-1'),
+                  lambda d, c: d['trace-proof.json']['pods']['pod-1'].update(container_id='f'*64),
+                  lambda d, c: d['trace-proof.json']['pods']['pod-1'].update(trace_id='f'*32),
+                  lambda d, c: d['command-9000.stdout']['responses'].pop(),
+                  lambda d, c: d['command-9000.stdout']['responses'].append(
+                      d['command-9000.stdout']['responses'][0]),
+                  lambda d, c: c.update(returncode=1),
+                  lambda d, c: c.update(vm_id=1),
+                  lambda d, c: d['command-9000.stdin'].update(paths=[None]),
+                  wrong_program, changed_body, non_object]
+        for index, fault in enumerate(faults):
+            with self.subTest(fault=index), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.phase_fixture(root, fault)
+                coverage = trace.r04_coverage(root)
+                self.assertEqual(coverage['applications'], 100)
+                self.assertEqual(coverage['phase_export']['kata']['status'], 'held')
+                self.assertEqual(coverage['phase_export']['kata']['rows'], [])
 
     def fixture(self, root, fault=None, submission_fault=None):
         job_uid = '12345678-1234-4234-8234-123456789abc'
