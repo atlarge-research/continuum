@@ -1,6 +1,6 @@
 ---
 name: continuum-research-scripts
-description: Use when invoking or modifying Continuum scripts outside scripts/test, including migrate_cfg_to_yaml.py, kube_analyzer.py, replicate_kubecontrol*.py, replicate_model.py, replicate_paper.py, fig1.py, or scripts/kata batch runners.
+description: Use when invoking or modifying Continuum scripts outside scripts/test, including migrate_cfg_to_yaml.py, kube_analyzer.py, replicate_kubecontrol*.py, replicate_model.py, replicate_paper.py, or scripts/kata batch runners.
 ---
 
 # Continuum Research Scripts
@@ -13,7 +13,7 @@ Use this skill for the legacy/research helper scripts under `scripts/` that are 
 - `scripts/kube_analyzer.py`: analysis layer over kubecontrol replication logs. It assumes existing benchmark CSV/log artifacts.
 - `scripts/replicate_kubecontrol.py` and `scripts/replicate_kubecontrol_combine.py`: legacy Kubernetes control-plane benchmark reproduction and result aggregation.
 - `scripts/replicate_model.py` and `scripts/replicate_paper.py`: legacy paper reproduction/model scripts that may run Continuum configurations repeatedly.
-- `scripts/fig1.py`: plotting/figure helper over existing data.
+- [Archived Figure 1 helper](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/scripts/fig1.py): historical plotting helper over an assumed Google Cloud CSV.
 - `scripts/kata/run_all_kata_*.sh`: batch runners for Kata experiments; these are VM-backed and should not be run casually from an agent.
 
 ## Guardrails
