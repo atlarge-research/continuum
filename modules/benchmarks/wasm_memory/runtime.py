@@ -1853,7 +1853,7 @@ def finalize_result(completion):
     """Publish functional observations and independent cleanup through the portable bundle."""
     return execution.publish_completion(completion, procedure_id='wasm_memory',
         expected_artifact_roles=ROLES, missing_detail='R12 control evidence is missing',
-        label='R12 ten-Pod maintained startup control')
+        label='R12 Wasm benchmark')
 
 
 RUNTIME = BenchmarkRuntime('wasm_memory', preflight, run_benchmark, finalize_result)
