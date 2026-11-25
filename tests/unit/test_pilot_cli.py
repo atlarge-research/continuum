@@ -9,10 +9,13 @@ import io
 import os
 from pathlib import Path
 import tempfile
+import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
 import continuum
+from input import input as legacy_input
 from tests.unit import test_pilot_execution as coordinator_fixture
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 from input.configuration.resolve_experiment import resolve_experiment
@@ -20,6 +23,55 @@ from input.configuration.resolved_lock import prepare_lock
 
 
 class PilotCLITests(unittest.TestCase):
+    def test_fresh_process_canonical_failure_does_not_import_compatibility_runtime(self):
+        """Exercise real coordinator imports without an earlier test warming sys.modules."""
+        script = """
+import sys
+import continuum
+assert continuum.cli([sys.argv[1]]) == 1
+retired = {
+    'input.input', 'input.configuration.yaml_parser',
+    'input.configuration.legacy_projection', 'resource_manager.plans',
+    'resource_manager.resource_manager',
+}
+assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "retired.yaml"
+            source.write_text("schema_version: 1\nkind: ContinuumExperiment\ndomains: {}\n")
+            with patch.dict(os.environ, {}, clear=True):
+                completed = subprocess.run(
+                    [sys.executable, "-c", script, str(source)],
+                    cwd=Path(__file__).resolve().parents[2],
+                    text=True, capture_output=True, check=False, timeout=30,
+                )
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("domains", completed.stderr)
+
+    def test_canonical_cli_refuses_retired_run_flags_before_invocation(self):
+        import yaml
+
+        fixture = coordinator_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(software=False, delete=False)
+        original = yaml.safe_load(source.read_text())
+        for key in ("dry_run", "clean"):
+            for value in (False, True):
+                with self.subTest(key=key, value=value):
+                    document = dict(original, run=dict(original["run"], **{key: value}))
+                    source.write_text(yaml.safe_dump(document))
+                    with (
+                        patch.dict(os.environ, {}, clear=True),
+                        patch("modules.pilot_execution.prepare_invocation") as prepare,
+                        patch.object(legacy_input, "start") as legacy,
+                        self.assertLogs(level="ERROR") as logs,
+                    ):
+                        self.assertEqual(continuum.cli([str(source)]), 1)
+                    self.assertIn(key, logs.output[0])
+                    prepare.assert_not_called()
+                    legacy.assert_not_called()
+
     def test_runner_handoff_rejects_unpaired_or_nonadmitted_fields_before_legacy_parse(self):
         """Private handoff scalars cannot select the legacy executor or stand alone."""
         fields = {'CONTINUUM_PILOT_RUN_ID': 'a0000000000040008000000000000001',
@@ -28,7 +80,7 @@ class PilotCLITests(unittest.TestCase):
                                     'CONTINUUM_PILOT_RUN_ID': fields['CONTINUUM_PILOT_RUN_ID']}):
             with self.subTest(environment=environment), patch.dict(os.environ, environment,
                                                                    clear=True), \
-                    patch.object(continuum.input, 'start') as legacy, \
+                    patch.object(legacy_input, 'start') as legacy, \
                     self.assertRaises(SystemExit):
                 continuum.cli(['experiment.yaml'])
             legacy.assert_not_called()
@@ -57,7 +109,7 @@ class PilotCLITests(unittest.TestCase):
                 fixture = coordinator_fixture.PilotExecutionTests()
                 fixture.setUp()
                 self.addCleanup(fixture.doCleanups)
-                with patch.object(continuum.input, "start") as legacy:
+                with patch.object(legacy_input, "start") as legacy:
                     self.assertEqual(fixture.benchmark_continuation(
                         ordinary=True, delete=delete, cli=True), 0)
                 legacy.assert_not_called()
@@ -69,7 +121,7 @@ class PilotCLITests(unittest.TestCase):
                     fixture.setUp()
                     self.addCleanup(fixture.doCleanups)
                     source = fixture.fresh_case(software=software, delete=delete)
-                    with patch.object(continuum.input, 'start') as legacy:
+                    with patch.object(legacy_input, 'start') as legacy:
                         self.assertEqual(fixture.invoke(installed_runtime=True, source=source,
                                                         cli=True), 0)
                     legacy.assert_not_called()
@@ -136,7 +188,7 @@ class PilotCLITests(unittest.TestCase):
                 source = fixture.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
                 with (
                     patch.object(continuum, "_report_pilot_result", return_value=0) as report,
-                    patch.object(continuum.input, "start") as legacy,
+                    patch.object(legacy_input, "start") as legacy,
                 ):
                     self.assertEqual(fixture.invoke(
                         installed_runtime=True, source=source, cli=True,
@@ -163,7 +215,7 @@ class PilotCLITests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(continuum, "_run_canonical", return_value=0) as run,
-            patch.object(continuum.input, "start") as legacy,
+            patch.object(legacy_input, "start") as legacy,
             patch.object(continuum, "set_logging") as legacy_logging,
         ):
             self.assertEqual(continuum.cli(["experiment.yml", "-v"]), 0)
@@ -181,7 +233,7 @@ class PilotCLITests(unittest.TestCase):
         with (
             patch.dict(os.environ, {}, clear=True),
             patch.object(continuum, "_run_canonical", side_effect=ValueError("bad inputs")),
-            patch.object(continuum.input, "start") as legacy,
+            patch.object(legacy_input, "start") as legacy,
             self.assertLogs(level="ERROR") as logs,
         ):
             self.assertEqual(continuum.cli(["experiment.yml"]), 1)

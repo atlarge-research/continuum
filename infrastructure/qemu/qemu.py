@@ -33,7 +33,6 @@ from input.configuration import config_access
 from input.configuration.runtime_receipt import canonical_json
 from modules.infrastructure.qemu.placement import Placement
 from modules.infrastructure.qemu.guest_images import guest_image
-from resource_manager import plans as rm_plans
 
 from . import generate, host_cache_helper
 
@@ -286,6 +285,8 @@ def _base_install_playbooks_for_base_names(config, machines, normalized_base_nam
     machine schedule in that compatibility path so retained infra-only runs can
     still bake orchestrator prerequisites into shared base images.
     """
+    from resource_manager import plans as rm_plans
+
     try:
         playbooks = rm_plans.build_base_image_playbooks(config, normalized_base_names)
     except (KeyError, TypeError, ValueError):

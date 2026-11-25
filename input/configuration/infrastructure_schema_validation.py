@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 import os
 
-from . import legacy_projection, validation_utils
+from . import validation_utils
 from .resolved_experiment import EndpointPair, LinkProfile, TraceFile, TracePair
 from .replay_inputs import BUILTIN_TRACE_PAIRS
 
@@ -353,6 +353,8 @@ def validate_infrastructure(
         network_override_numeric_keys,
         network_override_string_keys,
     )
+    from . import legacy_projection
+
     legacy_projection.aggregate_clusters_for_legacy(normalized_clusters, allowed_tiers)
     infrastructure["clusters"] = normalized_clusters
     infrastructure["network"] = normalized_network

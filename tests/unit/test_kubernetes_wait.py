@@ -7,6 +7,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 import continuum as continuum_module
+from application import application as application_module
+from infrastructure import ansible, image_registry, machine as machine_module, state as infra_state
+from input.configuration import yaml_parser
+from resource_manager import resource_manager as resource_manager_module
 from resource_manager.kubernetes import kubernetes
 
 
@@ -367,29 +371,29 @@ class KubernetesWaitStateBoundaryTests(unittest.TestCase):
 
         with self.assertLogs(level="WARNING") as captured_logs:
             with mock.patch.object(
-                continuum_module.yaml_parser,
+                yaml_parser,
                 "write_experiment_lock",
                 return_value="/tmp/continuum-kubernetes-wait-test/experiment_lock.yaml",
             ), mock.patch.object(
-                continuum_module.infra_state,
+                infra_state,
                 "load_resume_state",
                 return_value=({"phase_completed": "infrastructure"}, [machine]),
             ), mock.patch.object(
-                continuum_module.machine_utils,
+                machine_module,
                 "validate_resume_ssh_reachability",
                 return_value=["controller@192.0.2.10"],
             ), mock.patch.object(
-                continuum_module.image_registry, "prepare_runtime_images"
+                image_registry, "prepare_runtime_images"
             ), mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner", return_value=runner
+                ansible, "AnsibleRunner", return_value=runner
             ), mock.patch.object(
-                continuum_module.resource_manager,
+                resource_manager_module,
                 "start",
                 side_effect=start_resource_manager,
             ) as mock_resource_manager_start, mock.patch.object(
-                continuum_module.infra_state, "save_state"
+                infra_state, "save_state"
             ) as mock_save_state, mock.patch.object(
-                continuum_module.application, "start"
+                application_module, "start"
             ) as mock_application_start, mock.patch.object(
                 continuum_module, "_log_vm_access_hints"
             ), mock.patch.object(

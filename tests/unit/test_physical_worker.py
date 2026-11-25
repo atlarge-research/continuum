@@ -9,6 +9,8 @@ import unittest
 from unittest import mock
 
 import continuum
+from input.configuration import yaml_parser
+from infrastructure import image_registry, state as infra_state
 from infrastructure import infrastructure, machine as machine_module
 from infrastructure.machine import Machine, make_machine_objects
 from infrastructure.qemu import qemu
@@ -71,14 +73,14 @@ class PhysicalWorkerTests(unittest.TestCase):
             "domains": {"run": {"targets": ["software"]}},
         }
         with (
-            mock.patch.object(continuum.yaml_parser, "write_experiment_lock", return_value=None),
-            mock.patch.object(continuum.infra_state, "load_resume_state", return_value=({}, [owner])),
+            mock.patch.object(yaml_parser, "write_experiment_lock", return_value=None),
+            mock.patch.object(infra_state, "load_resume_state", return_value=({}, [owner])),
             mock.patch.object(
                 machine_module, "_run_bounded_command",
                 return_value=[[[], ["Host key verification failed."]]],
             ) as run,
             mock.patch.object(machine_module, "validate_resume_ssh_reachability") as guest_check,
-            mock.patch.object(continuum.image_registry, "prepare_runtime_images") as images,
+            mock.patch.object(image_registry, "prepare_runtime_images") as images,
             self.assertRaises(SystemExit),
         ):
             continuum.main(Namespace(config=config))

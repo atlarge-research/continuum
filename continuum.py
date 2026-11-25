@@ -11,24 +11,7 @@ import logging
 import os
 import os.path
 import sys
-import time
 from pathlib import Path
-
-from application import application
-from infrastructure import (
-    ansible,
-    image_registry,
-    infrastructure,
-    machine as machine_utils,
-    state as infra_state,
-)
-
-# pylint: disable-next=redefined-builtin
-from input import input
-from input.configuration import (
-    config_access, run_schema_validation, runtime_phase_targets, yaml_parser,
-)
-from resource_manager import resource_manager
 
 
 def make_wide(formatter, w=120, h=36):
@@ -62,6 +45,9 @@ def set_logging(args):
     Returns:
         (timestamp): Timestamp of the log file, used for all saved files
     """
+    import time
+    from input.configuration import config_access
+
     # Log to file parameters
     log_dir = config_access.runtime_logs_dir(args.config)
     if not os.path.exists(log_dir):
@@ -143,6 +129,15 @@ def main(args):
     Args:
         args (Namespace): Argparse object
     """
+    from application import application
+    from infrastructure import (
+        ansible, image_registry, infrastructure, machine as machine_utils, state as infra_state,
+    )
+    from input.configuration import (
+        config_access, run_schema_validation, runtime_phase_targets, yaml_parser,
+    )
+    from resource_manager import resource_manager
+
     try:
         run_infrastructure, run_software, run_application = (
             runtime_phase_targets.resolve_runtime_targets(args.config)

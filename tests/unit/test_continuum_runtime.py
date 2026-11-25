@@ -16,6 +16,9 @@ import unittest
 from unittest import mock
 
 import continuum as continuum_module
+from application import application as application_module
+from input.configuration import yaml_parser
+from resource_manager import resource_manager as resource_manager_module
 
 from infrastructure.qemu import host_cache_helper
 from infrastructure.qemu import qemu as qemu_module
@@ -66,7 +69,7 @@ class RuntimeTargetResolutionTests(unittest.TestCase):
                 }
                 with (
                     self.subTest(target=target, key=key, value=value),
-                    mock.patch.object(continuum_module.yaml_parser, "write_experiment_lock") as lock,
+                    mock.patch.object(yaml_parser, "write_experiment_lock") as lock,
                     mock.patch.object(infrastructure_module, "start") as start,
                     mock.patch.object(infra_state, "load_resume_state") as resume,
                     self.assertLogs(level="ERROR") as logs,
@@ -1179,17 +1182,17 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                continuum_module.infrastructure, "start", return_value=machines
+                infrastructure_module, "start", return_value=machines
             ),
-            mock.patch.object(continuum_module.resource_manager, "start"),
-            mock.patch.object(continuum_module.ansible, "AnsibleRunner"),
+            mock.patch.object(resource_manager_module, "start"),
+            mock.patch.object(infrastructure_ansible, "AnsibleRunner"),
             mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+                yaml_parser, "write_experiment_lock", return_value=None
             ),
             mock.patch.object(
-                continuum_module.infra_state, "save_state", return_value="/tmp/state.json"
+                infra_state, "save_state", return_value="/tmp/state.json"
             ),
-            mock.patch.object(continuum_module.application, "start") as application_start,
+            mock.patch.object(application_module, "start") as application_start,
             self.assertLogs(level="INFO") as logs,
         ):
             continuum_module.main(args)
@@ -1219,27 +1222,27 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
 
         with (
             mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock"
+                yaml_parser, "write_experiment_lock"
             ) as mock_write_lock,
             mock.patch.object(
-                continuum_module.infrastructure, "start"
+                infrastructure_module, "start"
             ) as mock_infrastructure_start,
             mock.patch.object(
-                continuum_module.infra_state, "load_resume_state"
+                infra_state, "load_resume_state"
             ) as mock_load_resume_state,
             mock.patch.object(
-                continuum_module.machine_utils, "validate_resume_ssh_reachability"
+                machine_module, "validate_resume_ssh_reachability"
             ) as mock_resume_preflight,
             mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner"
+                infrastructure_ansible, "AnsibleRunner"
             ) as mock_ansible_runner,
             mock.patch.object(
-                continuum_module.resource_manager, "start"
+                resource_manager_module, "start"
             ) as mock_resource_manager_start,
             mock.patch.object(
-                continuum_module.application, "start"
+                application_module, "start"
             ) as mock_application_start,
-            mock.patch.object(continuum_module.infra_state, "save_state") as mock_save_state,
+            mock.patch.object(infra_state, "save_state") as mock_save_state,
         ):
             with self.assertRaises(SystemExit) as exc:
                 continuum_module.main(args)
@@ -1261,11 +1264,11 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
                 config["infrastructure"]["provider"] = provider_name
                 args = argparse.Namespace(config=config)
                 with mock.patch.object(
-                    continuum_module.yaml_parser, "write_experiment_lock"
+                    yaml_parser, "write_experiment_lock"
                 ) as write_lock, mock.patch.object(
-                    continuum_module.infra_state, "load_resume_state"
+                    infra_state, "load_resume_state"
                 ) as load_state, mock.patch.object(
-                    continuum_module.image_registry, "prepare_runtime_images"
+                    image_registry_module, "prepare_runtime_images"
                 ) as prepare_images:
                     with self.assertRaises(SystemExit) as exc:
                         continuum_module.main(args)
@@ -1281,28 +1284,28 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
         machines = [mock.Mock()]
         runner = mock.Mock()
 
-        with mock.patch.object(continuum_module.infrastructure, "start") as mock_infra_start, mock.patch.object(
-            continuum_module.infra_state,
+        with mock.patch.object(infrastructure_module, "start") as mock_infra_start, mock.patch.object(
+            infra_state,
             "load_resume_state",
             return_value=({"phase_completed": "software"}, machines),
         ) as mock_load_resume_state, mock.patch.object(
-            continuum_module.machine_utils,
+            machine_module,
             "validate_resume_ssh_reachability",
             return_value=["cloud0@192.0.2.10"],
         ) as mock_preflight, mock.patch.object(
-            continuum_module.image_registry, "prepare_runtime_images"
+            image_registry_module, "prepare_runtime_images"
         ) as mock_prepare_images, mock.patch.object(
-            continuum_module.ansible, "AnsibleRunner", return_value=runner
+            infrastructure_ansible, "AnsibleRunner", return_value=runner
         ) as mock_ansible_runner, mock.patch.object(
-            continuum_module.yaml_parser,
+            yaml_parser,
             "write_experiment_lock",
             return_value="/tmp/continuum-smoke/.continuum/experiment_lock.yaml",
         ), mock.patch.object(
-            continuum_module.resource_manager, "start"
+            resource_manager_module, "start"
         ) as mock_resource_manager_start, mock.patch.object(
-            continuum_module.application, "start"
+            application_module, "start"
         ) as mock_application_start, mock.patch.object(
-            continuum_module.infra_state,
+            infra_state,
             "save_state",
             return_value="/tmp/continuum-smoke/.continuum/state.json",
         ) as mock_save_state, mock.patch.object(
@@ -1330,19 +1333,19 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
             state_path.write_text("last-known-state", encoding="utf-8")
 
             with mock.patch.object(
-                continuum_module.infrastructure, "start", return_value=machines
+                infrastructure_module, "start", return_value=machines
             ), mock.patch.object(
-                continuum_module.infra_state, "load_resume_state"
+                infra_state, "load_resume_state"
             ) as mock_load, mock.patch.object(
-                continuum_module.machine_utils, "validate_resume_ssh_reachability"
+                machine_module, "validate_resume_ssh_reachability"
             ) as mock_preflight, mock.patch.object(
-                continuum_module.infra_state,
+                infra_state,
                 "save_state",
                 return_value=str(state_path),
             ), mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner", return_value=mock.Mock()
+                infrastructure_ansible, "AnsibleRunner", return_value=mock.Mock()
             ), mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+                yaml_parser, "write_experiment_lock", return_value=None
             ), mock.patch.object(continuum_module, "_log_vm_access_hints"):
                 continuum_module.main(args)
 
@@ -1355,28 +1358,28 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
         machines = [mock.Mock()]
         runner = mock.Mock()
 
-        with mock.patch.object(continuum_module.infrastructure, "start") as mock_infra_start, mock.patch.object(
-            continuum_module.infra_state,
+        with mock.patch.object(infrastructure_module, "start") as mock_infra_start, mock.patch.object(
+            infra_state,
             "load_resume_state",
             return_value=({"phase_completed": "infrastructure"}, machines),
         ) as mock_load_resume_state, mock.patch.object(
-            continuum_module.machine_utils,
+            machine_module,
             "validate_resume_ssh_reachability",
             return_value=["cloud0@192.0.2.10"],
         ) as mock_preflight, mock.patch.object(
-            continuum_module.image_registry, "prepare_runtime_images"
+            image_registry_module, "prepare_runtime_images"
         ) as mock_prepare_images, mock.patch.object(
-            continuum_module.ansible, "AnsibleRunner", return_value=runner
+            infrastructure_ansible, "AnsibleRunner", return_value=runner
         ) as mock_ansible_runner, mock.patch.object(
-            continuum_module.yaml_parser,
+            yaml_parser,
             "write_experiment_lock",
             return_value="/tmp/continuum-smoke/.continuum/experiment_lock.yaml",
         ), mock.patch.object(
-            continuum_module.resource_manager, "start"
+            resource_manager_module, "start"
         ) as mock_resource_manager_start, mock.patch.object(
-            continuum_module.application, "start"
+            application_module, "start"
         ) as mock_application_start, mock.patch.object(
-            continuum_module.infra_state,
+            infra_state,
             "save_state",
             return_value="/tmp/continuum-smoke/.continuum/state.json",
         ) as mock_save_state, mock.patch.object(
@@ -1406,30 +1409,30 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
         machines = [mock.Mock()]
         runner = mock.Mock()
 
-        with mock.patch.object(continuum_module.infrastructure, "start"), mock.patch.object(
-            continuum_module.infra_state,
+        with mock.patch.object(infrastructure_module, "start"), mock.patch.object(
+            infra_state,
             "load_resume_state",
             return_value=({"phase_completed": "software"}, machines),
         ), mock.patch.object(
-            continuum_module.machine_utils,
+            machine_module,
             "validate_resume_ssh_reachability",
             return_value=["cloud0@192.0.2.10"],
         ), mock.patch.object(
-            continuum_module.image_registry, "prepare_runtime_images"
+            image_registry_module, "prepare_runtime_images"
         ), mock.patch.object(
-            continuum_module.ansible, "AnsibleRunner", return_value=runner
+            infrastructure_ansible, "AnsibleRunner", return_value=runner
         ), mock.patch.object(
-            continuum_module.yaml_parser,
+            yaml_parser,
             "write_experiment_lock",
             return_value="/tmp/continuum-smoke/.continuum/experiment_lock.yaml",
         ), mock.patch.object(
-            continuum_module.resource_manager, "start"
+            resource_manager_module, "start"
         ) as mock_resource_manager_start, mock.patch.object(
-            continuum_module.application,
+            application_module,
             "start",
             side_effect=SystemExit(1),
         ) as mock_application_start, mock.patch.object(
-            continuum_module.infra_state,
+            infra_state,
             "save_state",
         ) as mock_save_state, mock.patch.object(
             continuum_module, "_log_vm_access_hints"
@@ -1459,17 +1462,17 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
                 self.assertEqual(state_path.read_text(encoding="utf-8"), "current-state")
 
             with mock.patch.object(
-                continuum_module.infrastructure, "start", return_value=machines
+                infrastructure_module, "start", return_value=machines
             ), mock.patch.object(
-                continuum_module.infra_state, "save_state", side_effect=save_current_state
+                infra_state, "save_state", side_effect=save_current_state
             ), mock.patch.object(
-                continuum_module.infrastructure,
+                infrastructure_module,
                 "delete_vms",
                 side_effect=assert_state_is_persistent,
             ) as mock_delete, mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner", return_value=mock.Mock()
+                infrastructure_ansible, "AnsibleRunner", return_value=mock.Mock()
             ), mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+                yaml_parser, "write_experiment_lock", return_value=None
             ), mock.patch.object(continuum_module, "_log_vm_access_hints"):
                 continuum_module.main(args)
 
@@ -1492,15 +1495,15 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
 
             provider_error = RuntimeError("provider teardown failed")
             with mock.patch.object(
-                continuum_module.infrastructure, "start", return_value=machines
+                infrastructure_module, "start", return_value=machines
             ), mock.patch.object(
-                continuum_module.infra_state, "save_state", side_effect=save_current_state
+                infra_state, "save_state", side_effect=save_current_state
             ), mock.patch.object(
-                continuum_module.infrastructure, "delete_vms", side_effect=provider_error
+                infrastructure_module, "delete_vms", side_effect=provider_error
             ), mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner", return_value=mock.Mock()
+                infrastructure_ansible, "AnsibleRunner", return_value=mock.Mock()
             ), mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+                yaml_parser, "write_experiment_lock", return_value=None
             ), mock.patch.object(continuum_module, "_log_vm_access_hints"):
                 with self.assertRaises(RuntimeError) as exc:
                     continuum_module.main(args)
@@ -1519,25 +1522,25 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
             state_path.write_text("last-known-state", encoding="utf-8")
 
             with mock.patch.object(
-                continuum_module.infra_state,
+                infra_state,
                 "load_resume_state",
                 return_value=({"phase_completed": "infrastructure"}, machines),
             ), mock.patch.object(
-                continuum_module.machine_utils,
+                machine_module,
                 "validate_resume_ssh_reachability",
                 side_effect=RuntimeError("cloud0@192.0.2.10 (missing exact marker)"),
             ), mock.patch.object(
-                continuum_module.image_registry, "prepare_runtime_images"
+                image_registry_module, "prepare_runtime_images"
             ) as mock_prepare_images, mock.patch.object(
-                continuum_module.ansible, "AnsibleRunner"
+                infrastructure_ansible, "AnsibleRunner"
             ) as mock_ansible_runner, mock.patch.object(
-                continuum_module.resource_manager, "start"
+                resource_manager_module, "start"
             ) as mock_resource_manager_start, mock.patch.object(
-                continuum_module.application, "start"
+                application_module, "start"
             ) as mock_application_start, mock.patch.object(
-                continuum_module.infra_state, "save_state"
+                infra_state, "save_state"
             ) as mock_save_state, mock.patch.object(
-                continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+                yaml_parser, "write_experiment_lock", return_value=None
             ), mock.patch.object(continuum_module, "_log_vm_access_hints"):
                 with self.assertRaises(SystemExit):
                     continuum_module.main(args)
@@ -1560,27 +1563,27 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
             raise SystemExit(1)
 
         with mock.patch.object(
-            continuum_module.yaml_parser, "write_experiment_lock", return_value=None
+            yaml_parser, "write_experiment_lock", return_value=None
         ), mock.patch.object(
-            continuum_module.infra_state,
+            infra_state,
             "load_resume_state",
             return_value=({"phase_completed": "infrastructure"}, machines),
         ), mock.patch.object(
-            continuum_module.machine_utils,
+            machine_module,
             "validate_resume_ssh_reachability",
             side_effect=lambda *_args: events.append("preflight") or ["cloud0@192.0.2.10"],
         ), mock.patch.object(
-            continuum_module.image_registry,
+            image_registry_module,
             "prepare_runtime_images",
             side_effect=fail_image_preparation,
         ), mock.patch.object(
-            continuum_module.ansible, "AnsibleRunner"
+            infrastructure_ansible, "AnsibleRunner"
         ) as ansible_runner, mock.patch.object(
-            continuum_module.resource_manager, "start"
+            resource_manager_module, "start"
         ) as resource_manager_start, mock.patch.object(
-            continuum_module.application, "start"
+            application_module, "start"
         ) as application_start, mock.patch.object(
-            continuum_module.infra_state, "save_state"
+            infra_state, "save_state"
         ) as save_state, mock.patch.object(
             continuum_module, "_log_vm_access_hints"
         ):
@@ -4510,17 +4513,17 @@ class ResumeStateTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "State schema mismatch"):
                         infra_state.load_resume_state(config, "infrastructure")
                     with (
-                        mock.patch.object(continuum_module.yaml_parser, "write_experiment_lock"),
+                        mock.patch.object(yaml_parser, "write_experiment_lock"),
                         mock.patch.object(infra_state.machine_utils, "gather_ssh") as gather_ssh,
                         mock.patch.object(infra_state.machine_utils, "gather_ips") as gather_ips,
                         mock.patch.object(
-                            continuum_module.machine_utils, "validate_resume_ssh_reachability"
+                            machine_module, "validate_resume_ssh_reachability"
                         ) as probe,
                         mock.patch.object(
-                            continuum_module.image_registry, "prepare_runtime_images"
+                            image_registry_module, "prepare_runtime_images"
                         ),
-                        mock.patch.object(continuum_module.ansible, "AnsibleRunner"),
-                        mock.patch.object(continuum_module.resource_manager, "start"),
+                        mock.patch.object(infrastructure_ansible, "AnsibleRunner"),
+                        mock.patch.object(resource_manager_module, "start"),
                         mock.patch.object(infra_state, "save_state"),
                         self.assertLogs(level="ERROR") as logs,
                     ):
