@@ -1,0 +1,64 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: ccgrid-figure8-qemu-edge-local
+  software: ccgrid-figure8-kubeedge-local
+run:
+  targets:
+    - infrastructure
+    - software
+    - benchmark
+  registry_refresh: missing
+infrastructure:
+  clusters:
+    - id: cloud-1
+      tier: cloud
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 4
+            memory_gb: 4
+            cpu_quota: 1.0
+    - id: edge-1
+      tier: edge
+      resources:
+        vms:
+          count: 1
+          spec:
+            cores: 2
+            memory_gb: 2
+            cpu_quota: 0.75
+    - id: endpoint-1
+      tier: endpoint
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 1
+            memory_gb: 1
+            cpu_quota: 0.5
+  network:
+    emulation: true
+    wireless_preset: 4g
+    overrides:
+      edge_endpoint_throughput: 8.0
+benchmark:
+  id: r02-f08-offload
+  type: image_classification
+  assign_to:
+    match:
+      cluster: edge-1
+  tags:
+    benchmark.role: classify
+    legacy.config: offload
+  config:
+    frequency: 5
+    duration: 300
+    applications_per_worker: 1
+    application_worker_cpu: 1.5
+    application_worker_memory: 1.46484375
+    application_endpoint_cpu: 1
+    application_endpoint_memory: 1
+    # Supply exact private publisher/subscriber image pins.

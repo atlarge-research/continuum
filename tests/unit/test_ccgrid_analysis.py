@@ -1,12 +1,111 @@
 """CCGRID mathematical/catalog fixtures, never physical measurements."""
 
 import unittest
+import configparser
+import copy
 import hashlib
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import _intent, prepare_lock
 from tests.unit.test_fastcontinuum_analysis import ROOT, load_project, selection_fixture
+
+
+class ModelInputTests(unittest.TestCase):
+    """Resolve model measurements separately from full-quota normalization inputs."""
+
+    def test_figure8_sources_resources_and_owned_plans(self):
+        """Private fixture profiles close all four literal historical topologies."""
+        # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
+        from modules.benchmarks.image_classification import local_runtime, runtime
+        from tests.unit.test_distributed_classification import prepared_case as stock_case
+        catalog = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
+        cases = [case for case in catalog['cases'] if case['figure'] == 8]
+        self.assertEqual({case['case'] for case in cases}, {
+            'r02-f08-local', 'r02-f08-local-normalize',
+            'r02-f08-offload', 'r02-f08-offload-normalize'})
+        baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
+        for case in cases:
+            with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
+                source = subprocess.check_output(
+                    ['git', 'show', catalog['source_commit'] + ':' + case['source']], cwd=ROOT)
+                for key in ('current_source_SHA256', 'historical_source_SHA256'):
+                    self.assertEqual(hashlib.sha256(source).hexdigest(), case[key])
+                declarations = configparser.ConfigParser()
+                declarations.read_string(source.decode())
+                for section, values in case['source_declarations'].items():
+                    for key, value in values.items():
+                        self.assertEqual(declarations[section][key], value)
+                experiment = yaml.safe_load((ROOT / 'projects/ccgrid-2023' /
+                                             (case['case'] + '.yaml')).read_bytes())
+                local = case.get('backend') == 'local_combined'
+                normalize = case['case'].endswith('-normalize')
+                environment, software = copy.deepcopy(baseline[1:])
+                for document, kind in ((environment, 'Environment'), (software, 'Software')):
+                    document.update(schema_version=1, kind='Continuum' + kind)
+                environment['provider']['config'].update(
+                    guest_release='22.04', cpu_pin=True, delete_on_exit=True, netperf=False)
+                modules = software['software']['modules']
+                modules[-1]['assign_to'] = {'match': {'cluster': 'endpoint-1'}}
+                if local:
+                    software['software']['modules'] = [modules[-1]]
+                else:
+                    modules[0]['type'] = 'kubeedge'
+                    modules[0]['assign_to'] = {'any_of': [{'tier': 'cloud'}, {'tier': 'edge'}]}
+                experiment['use'] = {'environment': './environment.yaml',
+                                     'software': './software.yaml'}
+                self.assertEqual(experiment['benchmark']['id'], case['case'])
+                self.assertEqual(experiment['run'], {
+                    'targets': ['infrastructure', 'software', 'benchmark'],
+                    'registry_refresh': 'missing'})
+                config = experiment['benchmark']['config']
+                self.assertEqual(config, {
+                    'frequency': 5, 'duration': 300, 'applications_per_worker': 1,
+                    'application_worker_cpu': 1 if local else 3.5 if normalize else 1.5,
+                    'application_worker_memory': 1 if local else
+                    3500 / 1024 if normalize else 1500 / 1024,
+                    'application_endpoint_cpu': 1, 'application_endpoint_memory': 1})
+                pins = copy.deepcopy(baseline[0]['benchmark']['config']['image_pins'])
+                config['image_pins'] = {'combined': pins['subscriber']} if local else pins
+                source_infra = case['source_declarations']['infrastructure']
+                clusters = experiment['infrastructure']['clusters']
+                self.assertEqual([cluster['tier'] for cluster in clusters],
+                                 ['endpoint'] if local else ['cloud', 'edge', 'endpoint'])
+                for cluster in clusters:
+                    tier = cluster['tier']
+                    self.assertEqual(cluster['resources']['vms'], {
+                        'count': int(source_infra[tier + '_nodes']),
+                        'spec': {'cores': int(source_infra[tier + '_cores']),
+                                 'cpu_quota': float(source_infra[tier + '_quota']),
+                                 'memory_gb': 4 if tier == 'cloud' else
+                                 (4 if normalize else 2) if tier == 'edge' else 1}})
+                self.assertEqual(experiment['infrastructure']['network'], {
+                    'emulation': not local and not normalize, 'wireless_preset': '4g',
+                    'overrides': {'edge_endpoint_throughput': 8.0}
+                    if not local and not normalize else {}})
+                root = Path(temporary)
+                for name, document in (('experiment', experiment), ('environment', environment),
+                                       ('software', software)):
+                    (root / (name + '.yaml')).write_text(yaml.safe_dump(document))
+                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                runtime.preflight(prepared)
+                if local:
+                    _owner, vm, images, _options = local_runtime.planned_scope(
+                        prepared.experiment, prepared.plan)
+                    self.assertEqual(vm, 1)
+                    self.assertEqual(images['combined'].target_vm_ids, (1,))
+                else:
+                    _owner, controller, groups, images, _options = runtime._planned_groups(
+                        prepared.experiment, prepared.plan)
+                    endpoints = (3,) if normalize else (3, 4)
+                    self.assertEqual((controller, groups), (1, ((2, endpoints),)))
+                    self.assertEqual(images['subscriber'].target_vm_ids, (2,))
+                    self.assertEqual(images['publisher'].target_vm_ids, endpoints)
 
 
 class CcgridAnalysisTests(unittest.TestCase):

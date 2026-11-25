@@ -8,6 +8,27 @@ Run `PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json rep
 
 Figure 6 requires three distinct complete run IDs for each deployment. Equal-weight component means form a run mean. Equal-weight run means and population standard deviation (`ddof=0`) form the proposed new study summary. The retained driver provides independent-minimum summaries for individual invocations. This project supplies the declared three-run aggregation. Each endpoint and within-run sample belongs to its containing run. The other figures require an explicitly selected repetition count because their exact published repeat counts remain unrecovered. Identical numeric values across distinct runs remain distinct observations. Sharing FAST scaling measurements requires matching the entire selected protocol, image/model/data, directed links, effective policy and repetition rules. Within this reader, cross-case run IDs must remain unique.
 
+## Figure 8 model inputs
+
+The four canonical experiments preserve the archived model topologies. They supply normal CLI inputs for separate loaded observations and full-quota normalization measurements. Model and figure qualification remain open.
+
+| Input | Archived source | Selected VM and workload policy |
+| --- | --- | --- |
+| [r02-f08-local](r02-f08-local.yaml) | `configuration/model/local.cfg` | One 1-vCPU endpoint at quota 0.5. Combined container uses 1 CPU/1 GiB. Emulation is off. |
+| [r02-f08-local-normalize](r02-f08-local-normalize.yaml) | `configuration/model/local_normalize.cfg` | One 1-vCPU endpoint at full quota. Combined container uses 1 CPU/1 GiB. Emulation is off. |
+| [r02-f08-offload](r02-f08-offload.yaml) | `configuration/model/offload.cfg` | One 4-vCPU full-quota controller, one 2-vCPU edge worker at quota 0.75 and two 1-vCPU endpoints at quota 0.5. Worker uses 1.5 CPUs/1,500 MiB. 4g limits edge–endpoint throughput to 8 decimal Mbps. |
+| [r02-f08-offload-normalize](r02-f08-offload-normalize.yaml) | `configuration/model/offload_normalize.cfg` | One 4-vCPU controller, one 4-vCPU edge worker and one 1-vCPU endpoint, all full quota. Worker uses 3.5 CPUs/3,500 MiB. Emulation is off. |
+
+The archives omit VM memory. These inputs select 4 GiB for cloud controllers, 2 GiB for the loaded edge worker, 4 GiB for its normalization worker and 1 GiB for endpoints. All select one application per worker, 5 Hz and 300 seconds, yielding 1,500 nominal images per endpoint and 3,000 per loaded offload worker. Publisher limits are 1 CPU/1 GiB. The local worker fields are required placeholders. The combined container uses the endpoint allocation. Offload worker requests and limits preserve 1,500/3,500 MiB as 1.46484375/3.41796875 GiB. Verify the configured interpreter counts when qualifying coefficients. Local and loaded offload use one interpreter, while offload normalization uses three.
+
+Copy a selected YAML to private inputs and replace its `use` aliases with private profiles. Select Jammy QEMU guests with `guest_release: "22.04"`, `cpu_pin: true`, `delete_on_exit: true` and `netperf: false` for every case, using an exclusive runtime root and separately admitted addresses. Local uses only the endpoint runtime. Offload uses KubeEdge on cloud and edge with endpoint runtime on the publishers. Supply the combined pin for local or publisher and subscriber pins with managed software assets for offload. Keep private profiles, OCI archives and allocations outside Git. The current workflow uses `registry_refresh: missing` with immutable pins. Select repetitions explicitly before live collection. [Private profiles and image pins](../fastcontinuum-2023/README.md#figure-5-endpoint-scaling-inputs)
+
+```sh
+python3 continuum.py /path/to/private/r02-f08-offload.yaml --output-dir /path/to/private/ccgrid-model-results
+```
+
+Preserve local A and edge/two-sender B as separate loaded observations. Obtain normalization coefficients from the separately bound full-quota runs. Compare Figure 7 measurements only after verifying matching topology, quotas, process counts and directed network policy. Qualification requires independent directed-link evidence for the 8-Mbps offload policy and effective VM and container resources for every case. Native measurements and figure generation remain due.
+
 ## Figure 7 endpoint scaling inputs
 
 Cloud and edge each have cases with 1/2/4/8 publishers, plus a shared endpoint-local baseline. The mapping pairs every `r02-f07-*` case with its `r01-f05-*` input and archived source. Copy the selected YAML to private inputs. Retain its experiment identity in the resolved lock and select the corresponding CCGRID case identity in the analysis protocol. Complete the private Jammy profiles and exact publisher/subscriber or combined pins, with pinning, cleanup and the historical 4g policy enabled. Select repetitions explicitly before live collection. [FAST Figure 5 mapping and private-input workflow](../fastcontinuum-2023/README.md#figure-5-endpoint-scaling-inputs)
