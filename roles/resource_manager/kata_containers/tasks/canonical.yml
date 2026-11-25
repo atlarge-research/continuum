@@ -9,7 +9,11 @@
       - (rm_kata_containers_use_overlayfs | bool) == (rm_kata_containers_runtime_filesystem == 'overlayfs')
       - rm_kata_containers_archive is match('^/')
       - rm_kata_containers_archive_sha256 == '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'
-      - rm_kata_containers_jaeger_image_ref is match('^127[.]0[.]0[.]1:[0-9]+/jaeger@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf$')
+      - >-
+        rm_kata_containers_jaeger_image_ref is match(
+          '^127[.]0[.]0[.]1:[0-9]+' ~
+          '(/continuum(/[a-z0-9]+([-_.][a-z0-9]+)*)+/software/[0-9a-f]{64})?' ~
+          '/jaeger@sha256:232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf$')
       - rm_kata_containers_owner is match('^software[.]module:[A-Za-z0-9_-]+$')
       - rm_kata_containers_guest_uuid is match('^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$')
       - rm_kata_containers_jaeger_container_name == 'continuum-kata-' ~ rm_kata_containers_guest_uuid

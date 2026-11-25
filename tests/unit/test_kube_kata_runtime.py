@@ -367,6 +367,61 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             self.assertNotIn("TASK [kata_containers : Extract", result.stdout)
             self.assertFalse(marker.exists())
 
+    def test_real_canonical_input_assert_accepts_shared_jaeger_and_refuses_wrong_refs(self):
+        """Exercise only the actual inert input assertion, never installation tasks."""
+        role = ROOT / "roles/resource_manager/kata_containers/tasks/canonical.yml"
+        guard = yaml.safe_load(role.read_text())[0]
+        digest = '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf'
+        direct = '127.0.0.1:5000/jaeger@sha256:' + digest
+        prefix = '127.0.0.1:5000/continuum/group/research-04.test_owner/software/'
+        shared = prefix + 'a' * 64 + '/jaeger@sha256:' + digest
+        cases = [('direct', direct, True), ('shared', shared, True),
+                 ('foreign_authority', shared.replace('127.0.0.1', '192.0.2.1'), False),
+                 ('foreign_root', shared.replace('/continuum/', '/foreign/'), False),
+                 ('wrong_digest', shared[:-1] + '0', False),
+                 ('tag', shared.split('@')[0] + ':1.47', False),
+                 ('missing_namespace', '127.0.0.1:5000/continuum/software/' + 'a' * 64
+                  + '/jaeger@sha256:' + digest, False),
+                 ('uppercase_namespace', shared.replace('/group/', '/Group/'), False),
+                 ('empty_component', shared.replace('/group/', '/group//'), False),
+                 ('bad_component', shared.replace('/group/', '/group-/'), False),
+                 ('uppercase_cohort', prefix + 'A' * 64 + '/jaeger@sha256:' + digest, False),
+                 ('short_cohort', prefix + 'a' * 63 + '/jaeger@sha256:' + digest, False),
+                 ('wrong_image', shared.replace('/jaeger@', '/pause@'), False),
+                 ('trailing_path', shared + '/extra', False)]
+        tasks = []
+        for label, reference, accepted in cases:
+            tasks.extend([{**guard, 'name': label, 'vars': {
+                'rm_kata_containers_jaeger_image_ref': reference},
+                'register': 'observed_guard', 'ignore_errors': True},
+                {'name': 'Check ' + label, 'ansible.builtin.assert': {
+                    'that': ['observed_guard.failed == ' + str(not accepted).lower()]}}])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            play = [{'hosts': 'localhost', 'connection': 'local', 'gather_facts': False,
+                     'become': False, 'vars': {
+                         'rm_kata_containers_version': '3.1.3',
+                         'rm_kata_containers_runtime_filesystem': 'overlayfs',
+                         'rm_kata_containers_runtime': 'kata-qemu',
+                         'rm_kata_containers_use_overlayfs': True,
+                         'rm_kata_containers_archive': '/inert/not-used.tar.xz',
+                         'rm_kata_containers_archive_sha256':
+                             self.options()['kata_artifact']['sha256'],
+                         'rm_kata_containers_owner': 'software.module:owned',
+                         'rm_kata_containers_guest_uuid': '00000000-0000-0000-0000-000000000002',
+                         'rm_kata_containers_jaeger_container_name':
+                             'continuum-kata-00000000-0000-0000-0000-000000000002',
+                     }, 'tasks': tasks}]
+            path = root / 'play.yml'
+            path.write_text(yaml.safe_dump(play, sort_keys=False))
+            environment = {**os.environ, 'ANSIBLE_LOCAL_TEMP': str(root / 'local'),
+                           'ANSIBLE_STDOUT_CALLBACK': 'default', 'ANSIBLE_NOCOLOR': '1'}
+            executable = Path(sys.executable).with_name('ansible-playbook')
+            result = subprocess.run([str(executable), '-i', 'localhost,', str(path)],
+                                    env=environment, capture_output=True, text=True,
+                                    check=False, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_real_jaeger_guard_accepts_exact_absence_and_refuses_foreign_or_errors(self):
         role = ROOT / "roles/resource_manager/kata_containers/tasks/canonical.yml"
         block = yaml.safe_load(role.read_text())[2]["block"]
