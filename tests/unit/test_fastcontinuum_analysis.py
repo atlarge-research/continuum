@@ -38,6 +38,160 @@ def load_project(name):
     return module
 
 
+class EndpointScalingRenderTests(unittest.TestCase):
+    """Synthetic observations exercise shared plots, never scientific qualification."""
+
+    def report(self, project):
+        """Use normal selection validation and equal-run aggregation at the native seam."""
+        # pylint: disable=protected-access
+        analysis = load_project(project)
+        reader = analysis if project == 'fastcontinuum-2023' else analysis._FAST
+        selection = {'schema_version': 1, 'cases': {}}
+        data = {'src/images/photo': {'sha256': 'a' * 64, 'size': 10},
+                'src/model.tflite': {'sha256': 'b' * 64, 'size': 20}}
+        local_inputs = {'input_set': 'fixture', 'asset_manifest_sha256': 'c' * 64,
+                        'producers': {'combined': {'data': data, 'program': 'combined'}}}
+        mqtt_inputs = {'input_set': 'fixture', 'asset_manifest_sha256': 'c' * 64,
+            'producers': {'publisher': {'data': {'src/images/photo': data['src/images/photo']},
+                                        'program': 'publisher'},
+                          'subscriber': {'data': {'src/model.tflite': data['src/model.tflite']},
+                                         'program': 'subscriber'}}}
+        figure_id = 5 if project == 'fastcontinuum-2023' else 7
+        for case in analysis.catalog()['cases']:
+            if case['figure'] != figure_id or case.get('backend') == 'knative':
+                continue
+            protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
+                'decisions': case['required_decisions'], 'worker_processes': 3,
+                'resolved_inputs': {'application_worker_cpu': 3.5},
+                'local_policy': {'application_cpu_millicores': 500, 'frequency_hz': 5,
+                                 'vm_cores': 1, 'vm_cpu_quota': 0.5}}
+            selection['cases'][case['case']] = {'protocol': protocol,
+                'protocol_sha256': reader.digest(json.dumps(protocol, sort_keys=True,
+                    separators=(',', ':')).encode()), 'repetitions': 2,
+                'metrics': ['local_latency_ms'] if case.get('backend') == 'local_combined' else
+                           ['rtt_ms', 'load_percent'],
+                'runs': [{'run_id': case['case'] + str(index), 'directory': case['case'],
+                          'result_sha256': 'd' * 64,
+                          'evidence': {'path': 'proof', 'sha256': 'e' * 64}}
+                         for index in range(2)]}
+        def observed(_root, run, _protocol, _metrics, case):
+            local = case.get('backend') == 'local_combined'
+            processing = 100 if run['run_id'].endswith('0') else 300
+            metrics = ({'local_latency_ms': processing * 10} if local else
+                       {'load_percent': case['target']['publishers'] * 70,
+                        'rtt_ms': case['target']['publishers'] * 10000})
+            return {'metrics': metrics, 'unavailable': {},
+                'series': {'combined': {'local_processing_ms': {'mean': processing}}},
+                'recorder_windows': {}, 'limitations': ['synthetic native seam'],
+                'input_identity': local_inputs if local else mqtt_inputs}
+        with mock.patch.object(reader, '_run', side_effect=observed):
+            report = analysis.analyze(selection, Path('/unused'))
+        return analysis, reader, report
+
+    def test_both_studies_pdf_provenance_and_local_equal_run_load(self):
+        """Shared plots fit all observations and retain holds and family distinctions."""
+        # pylint: disable=import-outside-toplevel
+        from matplotlib.figure import Figure
+        for project in ('fastcontinuum-2023', 'ccgrid-2023'):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as temporary:
+                analysis, reader, report = self.report(project)
+                output = Path(temporary) / 'render'
+                savefig = Figure.savefig
+                with mock.patch.object(Figure, 'savefig', autospec=True,
+                                       side_effect=savefig) as save:
+                    reader.render_endpoint_scaling(report, output, case_catalog=analysis.catalog())
+                axis = save.call_args.args[0].axes[0]
+                latency_axis = save.call_args.args[0].axes[1]
+                self.assertEqual(latency_axis.get_yscale(), 'log')
+                self.assertGreater(latency_axis.get_ylim()[1], 80000)
+                self.assertGreater(axis.get_ylim()[1], 560)
+                self.assertEqual(len(axis.patches), 9)
+                self.assertEqual(len(axis.lines), 3)
+                self.assertEqual(len(latency_axis.lines), 3)
+                self.assertEqual([line.get_ydata()[0] for line in axis.lines], [100, 200, 300])
+                self.assertTrue((output / 'EndpointScaling_load_development.pdf').read_bytes(
+                    ).startswith(b'%PDF'))
+                table = json.loads((output / 'EndpointScaling_load_development.json').read_bytes())
+                self.assertEqual(len(table['rows']), 9)
+                local = next(row for row in table['rows'] if row['group'] == 'local')
+                self.assertEqual(local['load_percent']['mean'], 100)
+                self.assertEqual([row['load_percent'] for row in local['per_run']], [50, 150])
+                self.assertEqual(local['latency_ms']['mean'], 2000)
+                self.assertEqual(local['analysis']['status'], 'incomplete')
+                self.assertIn('nominal VM-core', table['load_definition'])
+                with self.assertRaises(FileExistsError):
+                    reader.render_endpoint_scaling(report, output, case_catalog=analysis.catalog())
+
+    def test_incomplete_nonfinite_policy_and_provenance_reject_before_files(self):
+        """Each evidence gate rejects independently without leaving plot artifacts."""
+        analysis, reader, report = self.report('fastcontinuum-2023')
+        local = next(row for row in report['cases'] if row['case'].endswith('endpoint-local'))
+        index = report['cases'].index(local)
+        variants = []
+        missing = copy.deepcopy(report)
+        missing['cases'][index]['observations_complete'] = False
+        variants.append(missing)
+        for key, value in (('frequency_hz', 6), ('application_cpu_millicores', 2000)):
+            bad = copy.deepcopy(report)
+            record = bad['cases'][index]
+            record['protocol']['local_policy'][key] = value
+            record['protocol_sha256'] = reader.digest(json.dumps(record['protocol'],
+                sort_keys=True, separators=(',', ':')).encode())
+            variants.append(bad)
+        bad = copy.deepcopy(report)
+        bad['cases'][index]['selected_runs'][0]['evidence'] = {}
+        variants.append(bad)
+        bad = copy.deepcopy(report)
+        bad['input_cohorts']['mqtt']['producers']['subscriber']['data'][
+            'src/model.tflite'] = {'sha256': 'f' * 64, 'size': 20}
+        variants.append(bad)
+        bad = copy.deepcopy(report)
+        first = next(row for row in bad['cases'] if row.get('run_metrics')
+                     and row['measurement_family'] == 'mqtt')
+        first['run_metrics'][first['selected_runs'][0]['run_id']]['rtt_ms'] = float('inf')
+        variants.append(bad)
+        bad = copy.deepcopy(report)
+        first = next(row for row in bad['cases'] if row.get('run_metrics')
+                     and row['measurement_family'] == 'mqtt')
+        first['selected_runs'][0]['run_id'] = local['selected_runs'][0]['run_id']
+        variants.append(bad)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'invalid'
+            for index, variant in enumerate(variants):
+                with self.subTest(variant=index):
+                    with self.assertRaises((ValueError, KeyError)):
+                        reader.render_endpoint_scaling(variant, output,
+                                                       case_catalog=analysis.catalog())
+                    self.assertFalse(output.exists())
+
+    def test_optional_cli_routes_and_report_overlap(self):
+        """Both CLIs call the shared renderer and retain held exit codes and fresh files."""
+        for project in ('fastcontinuum-2023', 'ccgrid-2023'):
+            with self.subTest(project=project), tempfile.TemporaryDirectory() as temporary:
+                analysis, reader, report = self.report(project)
+                root = Path(temporary)
+                selection = root / 'selection.json'
+                selection.write_text('{"schema_version":1,"cases":{}}')
+                output, plots = root / 'report.json', root / 'plots'
+                with mock.patch.object(analysis, 'analyze', return_value=report), \
+                     mock.patch.object(reader, 'render_endpoint_scaling') as render:
+                    self.assertEqual(analysis.main([str(selection), str(output),
+                        '--endpoint-scaling-dir', str(plots)]), 2)
+                    render.assert_called_once()
+                    with self.assertRaises(FileExistsError):
+                        analysis.main([str(selection), str(output),
+                            '--endpoint-scaling-dir', str(plots)])
+                    with self.assertRaisesRegex(ValueError, 'conflict'):
+                        analysis.main([str(selection), str(plots / 'report.json'),
+                            '--endpoint-scaling-dir', str(plots)])
+                    other = '--figure7-dir' if project == 'fastcontinuum-2023' else '--figure8-dir'
+                    with mock.patch.object(sys, 'stderr'), self.assertRaises(SystemExit) as stopped:
+                        analysis.main([str(selection), str(root / 'unused.json'),
+                            '--endpoint-scaling-dir', str(plots), other, str(root / 'other')])
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertFalse((root / 'unused.json').exists())
+
+
 class Figure7RenderTests(unittest.TestCase):
     """Synthetic plotting inputs never confer physical or scientific qualification."""
 
@@ -821,6 +975,9 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertEqual(record['status'], 'incomplete')
             self.assertEqual(record['measurement_family'], 'local_combined')
             self.assertEqual(set(record['metrics']), {'local_processing_ms','local_latency_ms'})
+            self.assertEqual(record['protocol'], chosen['protocol'])
+            run_id = chosen['runs'][0]['run_id']
+            self.assertEqual(record['run_metrics'][run_id]['local_latency_ms'], 0.0001)
             for summary in record['metrics'].values():
                 self.assertEqual(summary['mean'], 0.0001)
                 self.assertIsNone(summary['std_ddof0'])

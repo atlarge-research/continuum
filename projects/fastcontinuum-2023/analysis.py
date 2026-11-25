@@ -501,6 +501,19 @@ def producer_binding(root, references, observed_images):
             "producers": inputs}
 
 
+def workload_data(identity):
+    """Compare admitted photo/model fingerprints while retaining family provenance elsewhere."""
+    producers = identity['producers']
+    if set(producers) == {'combined'}:
+        data = producers['combined']['data']
+    elif set(producers) == {'publisher', 'subscriber'}:
+        data = {**producers['publisher']['data'], **producers['subscriber']['data']}
+    else:
+        raise ValueError('Endpoint scaling producer family differs')
+    return {'input_set': identity['input_set'],
+            'asset_manifest_sha256': identity['asset_manifest_sha256'], 'data': data}
+
+
 def _local_case_settings(directory, result, case, selected):
     """Replay declared local policy and each literal source setting without physical promotion."""
     # Keep the complete fixed ownership/policy predicates visible, as in the native executor.
@@ -907,6 +920,8 @@ def analyze(selection, root, *, case_catalog=None):
                                         ("run_id", "directory", "result_sha256", "evidence")}
                                        for run in runs]
             record["protocol_sha256"] = chosen["protocol_sha256"]
+            record['protocol'] = protocol
+            record['run_metrics'] = {run_id: value['metrics'] for run_id, value in values}
             record["native_series"] = {run_id: value["series"] for run_id, value in values}
             record["recorder_windows"] = {run_id: value["recorder_windows"]
                                           for run_id, value in values}
@@ -971,6 +986,168 @@ def analyze(selection, root, *, case_catalog=None):
     report['input_cohort'] = (next(iter(report['input_cohorts'].values()))
                               if len(report['input_cohorts']) == 1 else None)
     return report
+
+
+def _write_artifact_pair(output_dir, artifacts):
+    """Write a pair exclusively in a fresh directory, rolling back failed writes."""
+    output_dir = Path(output_dir)
+    output_dir.mkdir()
+    created = []
+    try:
+        for name, content in artifacts:
+            path = output_dir / name
+            with path.open('xb') as stream:
+                created.append(path)
+                stream.write(content)
+    except OSError:
+        for path in created:
+            path.unlink()
+        output_dir.rmdir()
+        raise
+
+
+def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
+    """Plot nine admitted development load/latency cases without joining timing families."""
+    # pylint: disable=too-many-locals,too-many-boolean-expressions,import-outside-toplevel
+    case_catalog = catalog() if case_catalog is None else case_catalog
+    figure_id = 5 if case_catalog['study'] == 'FAST' else 7
+    sources = {row['case']: row for row in case_catalog['cases']
+               if row['figure'] == figure_id and row.get('backend') != 'knative'}
+    records = [row for row in report['cases'] if row['case'] in sources]
+    if len(sources) != 9 or len(records) != 9 or {r['case'] for r in records} != set(sources):
+        raise ValueError('Endpoint scaling requires the exact nine cloud/edge/local cases')
+    cohorts = report['input_cohorts']
+    families = ('mqtt', 'local_combined')
+    if any(not cohorts.get(family) or cohorts[family].get('status') == 'incompatible'
+           for family in families):
+        raise ValueError('Endpoint scaling requires one admitted cohort per timing family')
+    if workload_data(cohorts['mqtt']) != workload_data(cohorts['local_combined']):
+        raise ValueError('Endpoint scaling photo/model fingerprints differ across families')
+    rows, seen = [], set()
+    for record in records:
+        identity, family = record['case'], record['measurement_family']
+        source, protocol = sources[identity], record['protocol']
+        local = source.get('backend') == 'local_combined'
+        expected_family = 'local_combined' if local else 'mqtt'
+        canonical = json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode()
+        if (record.get('observations_complete') is not True or family != expected_family
+            or record['input_identity'] != cohorts[family]
+            or digest(canonical) != record['protocol_sha256']
+            or protocol['case'] != identity
+            or protocol['source_sha256'] != source['current_source_SHA256']
+            or protocol['decisions'] != source['required_decisions']
+            or not record.get('selected_runs') or not record.get('limitations')
+            or record.get('status') not in ('complete', 'incomplete')):
+            raise ValueError('Endpoint scaling requires complete source/protocol provenance')
+        if local:
+            policy = protocol['local_policy']
+            frequency = _number(policy['frequency_hz'], positive=True)
+            if (max(1, int(policy['application_cpu_millicores'] / 1000)) != 1
+                or frequency != source['target']['frequency_hz']
+                or policy['vm_cores'] != int(source['source_declarations'][
+                    'infrastructure']['endpoint_cores'])
+                or policy['vm_cpu_quota'] != float(source['source_declarations'][
+                    'infrastructure']['endpoint_quota'])):
+                raise ValueError('Endpoint scaling requires replayed one-interpreter local policy')
+        else:
+            inputs = protocol['resolved_inputs']
+            expected_processes = max(1, int(inputs['application_worker_cpu'])) * source['target'][
+                'workers']
+            if (type(protocol['worker_processes']) is not int
+                or protocol['worker_processes'] != expected_processes):
+                raise ValueError('Endpoint scaling interpreter count differs from configured CPU')
+        per_run = []
+        selected_ids = {run['run_id'] for run in record['selected_runs']}
+        if any(set(record[key]) != selected_ids for key in
+               ('run_metrics', 'input_identities', 'limitations', 'native_series')):
+            raise ValueError('Endpoint scaling per-run provenance coverage differs')
+        for run in record['selected_runs']:
+            run_id = run['run_id']
+            if (not all(run.get(key) for key in
+                        ('run_id', 'directory', 'result_sha256', 'evidence'))
+                or run_id in seen or record['input_identities'][run_id] != cohorts[family]
+                or run_id not in record['limitations']):
+                raise ValueError('Endpoint scaling requires distinct provenance-bound runs')
+            seen.add(run_id)
+            measured = record['run_metrics'][run_id]
+            if local:
+                processing = _number(record['native_series'][run_id]['combined'][
+                    'local_processing_ms']['mean'], positive=True)
+                load = 100 * frequency * processing / 1000
+                latency = measured['local_latency_ms']
+            else:
+                load, latency = measured['load_percent'], measured['rtt_ms']
+            per_run.append({'run_id': run_id, 'load_percent': _number(load, positive=True),
+                            'latency_ms': _number(latency, positive=True)})
+        load = aggregate_runs([(row['run_id'], row['load_percent']) for row in per_run],
+                              len(per_run))
+        latency = aggregate_runs([(row['run_id'], row['latency_ms']) for row in per_run],
+                                 len(per_run))
+        latency_metric = 'local_latency_ms' if local else 'rtt_ms'
+        if (record['metrics'][latency_metric]['runs'] != len(per_run)
+            or _number(record['metrics'][latency_metric]['mean'], positive=True) != latency['mean']
+            or (not local and record['metrics']['load_percent']['mean'] != load['mean'])):
+            raise ValueError('Endpoint scaling equal-run aggregates differ')
+        rows.append({'case': identity, 'group': 'local' if local else
+                     'cloud' if '-cloud-' in identity else 'edge',
+                     'publishers': source['target']['publishers'], 'load_percent': load,
+                     'latency_ms': latency, 'per_run': per_run,
+                     'timing_family': family, 'latency_metric': latency_metric,
+                     'source': source, 'analysis': record})
+    qualification = ('Development endpoint scaling observations; '
+                     'scientific qualification remains held.')
+    sidecar = {'schema_version': 1, 'figure': figure_id, 'study': case_catalog['study'],
+        'qualification': qualification, 'policy': report['policy'],
+        'catalog_sha256': report['catalog_sha256'], 'input_cohorts': cohorts,
+        'chart': {'x': 'endpoint count grouped by cloud, edge and local',
+                  'left_y': 'load percent bars', 'right_y': 'latency ms lines, log scale',
+                  'connections': 'within each deployment group only'},
+        'load_definition': 'Managed load_percent uses configured interpreter counts, unlike the '
+            'historical nominal VM-core denominator. Local load is per-run '
+            '100 * frequency_hz * processing_ms / 1000 for one replayed interpreter. '
+            'Neither is measured CPU utilization.',
+        'timing_limit': 'Managed MQTT round trip and local combined latency are distinct timing '
+            'families; no timing equivalence is asserted.',
+        'selection_limit': 'CCGRID archived driver plotted seven cases; this explicitly selected '
+            'development view includes all nine cloud/edge 1/2/4/8 and endpoint-local cases.',
+        'saturation_references_percent': [100, 200, 300], 'rows': rows}
+    serialized = json.dumps(sidecar, indent=2, allow_nan=False) + '\n'
+    from matplotlib.backends.backend_pdf import FigureCanvasPdf
+    from matplotlib.figure import Figure
+    figure = Figure(figsize=(7, 5))
+    FigureCanvasPdf(figure)
+    axis = figure.add_subplot(111)
+    latency_axis = axis.twinx()
+    positions, labels = [], []
+    for group, marker in (('cloud', 'o'), ('edge', 's'), ('local', '^')):
+        selected = sorted((row for row in rows if row['group'] == group),
+                          key=lambda row: row['publishers'])
+        offset = {'cloud': 0, 'edge': 5, 'local': 10}[group]
+        group_positions = [offset + index for index in range(len(selected))]
+        positions.extend(group_positions)
+        labels.extend(str(row['publishers']) + '\n' + group for row in selected)
+        axis.bar(group_positions, [row['load_percent']['mean'] for row in selected],
+                 alpha=.45, label=group + ' load')
+        latency_axis.plot(group_positions, [row['latency_ms']['mean'] for row in selected],
+                          marker=marker, color='black', label=group + ' latency')
+    for saturation in (100, 200, 300):
+        axis.axhline(saturation, color='gray', linestyle=':', linewidth=.8)
+    latency_axis.set_yscale('log')
+    latency_axis.set_ylabel('Latency (ms, log scale)')
+    axis.set_xticks(positions, labels=labels)
+    axis.set(xlabel='Endpoints per deployment group', ylabel='Configured service load (%)',
+             title=case_catalog['study'] + ' — development endpoint scaling')
+    axis.legend(loc='upper left', fontsize=8)
+    latency_axis.legend(loc='upper right', fontsize=8)
+    figure.text(.5, .02, 'Scientific qualification held. Local and MQTT timing families differ.\n'
+                'Managed load uses interpreters; local load uses one replayed interpreter.',
+                ha='center', fontsize=8)
+    figure.subplots_adjust(bottom=.26, right=.86)
+    pdf = io.BytesIO()
+    figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
+    _write_artifact_pair(output_dir, (
+        ('EndpointScaling_load_development.pdf', pdf.getvalue()),
+        ('EndpointScaling_load_development.json', serialized.encode('utf-8'))))
 
 
 def render_figure7(report, output_dir):
@@ -1043,21 +1220,8 @@ def render_figure7(report, output_dir):
     figure.subplots_adjust(bottom=.24)
     pdf = io.BytesIO()
     figure.savefig(pdf, format='pdf', metadata={'Subject': qualification})
-    output_dir = Path(output_dir)
-    output_dir.mkdir()  # A fresh directory prevents overwrites of either artifact.
-    created = []
-    try:
-        for name, content in (('figure7.pdf', pdf.getvalue()),
-                              ('figure7-values.json', table_json.encode('utf-8'))):
-            path = output_dir / name
-            with path.open('xb') as stream:
-                created.append(path)
-                stream.write(content)
-    except OSError:
-        for path in created:
-            path.unlink()
-        output_dir.rmdir()
-        raise
+    _write_artifact_pair(output_dir, (('figure7.pdf', pdf.getvalue()),
+                                     ('figure7-values.json', table_json.encode('utf-8'))))
 
 
 def main(argv=None, *, case_catalog=None):
@@ -1065,11 +1229,17 @@ def main(argv=None, *, case_catalog=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("selection", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument('--figure7-dir', type=Path,
+    renders = parser.add_mutually_exclusive_group()
+    renders.add_argument('--figure7-dir', type=Path,
                         help='fresh directory for development Figure 7 PDF and source/value table')
+    renders.add_argument('--endpoint-scaling-dir', type=Path,
+                        help='fresh directory for development endpoint scaling PDF and provenance')
     args = parser.parse_args(argv)
     selected = read_json(args.selection.read_bytes())
     report = analyze(selected, args.selection.parent, case_catalog=case_catalog)
+    if args.endpoint_scaling_dir is not None:
+        check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure7_dir))
+        render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=case_catalog)
     if args.figure7_dir is not None:
         report_path = args.output.resolve()
         figure_path = args.figure7_dir.resolve()
@@ -1083,6 +1253,18 @@ def main(argv=None, *, case_catalog=None):
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
     return 0 if all(case["status"] == "complete" for case in report["cases"]) else 2
+
+
+def check_render_paths(report, directories):
+    """Reject report/render overlap and existing outputs before creating artifacts."""
+    paths = [Path(report).resolve()] + [Path(path).resolve() for path in directories
+                                      if path is not None]
+    if any(first == second or first in second.parents or second in first.parents
+           for index, first in enumerate(paths) for second in paths[index + 1:]):
+        raise ValueError('The report path or render directories conflict')
+    for path in paths:
+        if path.exists():
+            raise FileExistsError(path)
 
 
 if __name__ == "__main__":

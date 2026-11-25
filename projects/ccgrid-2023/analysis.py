@@ -160,15 +160,7 @@ def _model_settings(directory, result, identity, protocol):
 
 def _workload_data(identity):
     """Project admitted producer fingerprints across families, preserving their provenance."""
-    producers = identity['producers']
-    if set(producers) == {'combined'}:
-        data = producers['combined']['data']
-    elif set(producers) == {'publisher', 'subscriber'}:
-        data = {**producers['publisher']['data'], **producers['subscriber']['data']}
-    else:
-        raise ValueError('Figure 8 producer family differs')
-    return {'input_set': identity['input_set'],
-            'asset_manifest_sha256': identity['asset_manifest_sha256'], 'data': data}
+    return _FAST.workload_data(identity)
 
 
 def _prepare_figure8(report, selection, root):
@@ -377,10 +369,16 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('selection', type=Path)
     parser.add_argument('output', type=Path)
-    parser.add_argument('--figure8-dir', type=Path,
+    renders = parser.add_mutually_exclusive_group()
+    renders.add_argument('--figure8-dir', type=Path,
                         help='fresh directory for development Figure 8 PNG and provenance JSON')
+    renders.add_argument('--endpoint-scaling-dir', type=Path,
+                        help='fresh directory for development endpoint scaling PDF and provenance')
     args = parser.parse_args(argv)
     report = analyze(_FAST.read_json(args.selection.read_bytes()), args.selection.parent)
+    if args.endpoint_scaling_dir is not None:
+        _FAST.check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure8_dir))
+        _FAST.render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=catalog())
     if args.figure8_dir is not None:
         report_path, figure_path = args.output.resolve(), args.figure8_dir.resolve()
         if (report_path == figure_path or figure_path in report_path.parents
