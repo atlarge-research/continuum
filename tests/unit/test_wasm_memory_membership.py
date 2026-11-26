@@ -31,7 +31,7 @@ def frames(*events):
                     for event, obj in events)
 
 
-def portable_membership(root, fault=None):  # pylint: disable=too-many-locals
+def portable_membership(root, fault=None, *, early=False):  # pylint: disable=too-many-locals
     """Seal actual-shaped routed command receipts for both phase fences."""
     (root/'benchmark').mkdir(mode=0o700)
     paths, log = {}, []
@@ -83,21 +83,31 @@ def portable_membership(root, fault=None):  # pylint: disable=too-many-locals
             pod_at(i, 'init-'+str(i)) for i in range(10)]
         final = [job_at('final')] if resource == 'jobs' else [
             pod_at(i, 'final-'+str(i)) for i in range(10)]
-        for phase, items, when in (('baseline', [], 1), ('loaded', first, 30),
+        for phase, items, when in (('baseline', [], 1), ('loaded', first, 33),
                                    ('final', final, 52)):
             version = phase+'-list'
             lists[phase][resource] = {**command(['get', '--raw', membership.route(RUN, resource)],
                 {'kind': kind+'List', 'apiVersion': api, 'metadata': {'resourceVersion': version},
-                 'items': items}, when+offset), 'version': version}
+                 'items': items}, when+2*offset), 'version': version}
         added = job_at('created') if resource == 'jobs' else pod_at(0, 'added')
+        when = (27 if early else 60)+offset
+        if fault == 'idle_before_create':
+            when = 23+offset
+        if fault == 'idle_after_loaded' and resource == 'pods':
+            when = 34
+        raw_idle = frames(('ADDED', added))
+        if fault == 'expired' and resource == 'pods':
+            raw_idle = frames(('ERROR', {'kind': 'Status', 'apiVersion': 'v1',
+                                          'code': 410, 'reason': 'Expired'}))
         watches['baseline'][resource] = command(['get', '--raw',
-            membership.route(RUN, resource, 'baseline-list')], frames(('ADDED', added)), 60+offset)
+            membership.route(RUN, resource, 'baseline-list')], raw_idle, when)
         tail = final[:-1] if resource == 'pods' and fault == 'tail' else final
         version = 'foreign' if resource == 'pods' and fault == 'version' else 'loaded-list'
         raw = frames(*[('MODIFIED', obj) for obj in final], *[('DELETED', obj) for obj in tail])
         watches['loaded'][resource] = command(['get', '--raw',
             membership.route(RUN, resource, version)], raw, 62+offset)
-    save(membership.ROLE, {'kind': 'R12MemoryMembershipV1', 'owner_boot': 'boot',
+    save(membership.ROLE, {'kind': 'R12MemoryMembershipV2' if early else 'R12MemoryMembershipV1',
+        'owner_boot': 'boot',
         'commands': {'create': create, 'delete': delete}, 'lists': lists, 'watches': watches,
         'errors': []})
     for phase, begin, end, population in (('baseline', 100, 200, {}), ('loaded', 400, 500, pods)):
@@ -174,3 +184,33 @@ class WasmMemoryMembershipTests(unittest.TestCase):
                                  report)
                 self.assertEqual(report['loaded_running'], None if fault else 10)
                 self.assertEqual(report['idle_absence'], fault is None)
+
+    def test_early_idle_watches_are_between_create_and_both_loaded_lists(self):
+        """Read early watches and retain explicit native expiration or out-of-order holds."""
+        for fault in (None, 'idle_before_create', 'idle_after_loaded', 'expired'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                portable_membership(root, fault, early=True)
+                report = membership.replay(root)
+                if fault is None:
+                    self.assertEqual(report['status'], 'api_membership_verified', report)
+                else:
+                    self.assertEqual(report['status'], 'held', report)
+                    self.assertIn('410 Expired' if fault == 'expired' else 'order or time',
+                                  report['holds'][0])
+
+    def test_watch_preserves_deadline_and_attempts_other_scope_after_failure(self):
+        """Skip unsafe optional calls and isolate a failed Job watch from the Pod watch."""
+        run = SimpleNamespace(deadline=115, directory=Path(RUN))
+        capture = membership.Capture(run)
+        capture.lists['baseline'] = {key: {'version': key+'-rv'} for key in membership.RESOURCES}
+        with (patch.object(membership.time, 'monotonic', return_value=0),
+              patch.object(capture, 'command') as observe):
+            capture.watch('baseline', reserve=100)
+            observe.assert_not_called()
+            run.deadline = 200
+            observe.side_effect = (OSError('transport'), b'pod bytes')
+            capture.watch('baseline', reserve=100)
+        self.assertEqual(observe.call_count, 2)
+        self.assertEqual(observe.call_args.args[1], 'pods')
+        self.assertIn('baseline jobs', capture.errors[-1])

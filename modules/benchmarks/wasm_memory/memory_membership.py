@@ -15,6 +15,8 @@ from projects.columbo.analysis import require
 
 ROLE = 'memory-membership.json'
 LIST_TIMEOUT = 5
+WATCH_TIMEOUT = 8
+CURRENT_KIND = 'R12MemoryMembershipV2'
 RESOURCES = {'jobs': ('/apis/batch/v1/namespaces/default/jobs', 'batch/v1', 'Job'),
              'pods': ('/api/v1/namespaces/default/pods', 'v1', 'Pod')}
 
@@ -78,19 +80,26 @@ class Capture:
         except Exception as error:
             self.errors.append(phase+': '+str(error)[:240])
 
+    def watch(self, phase, *, reserve=0):
+        """Read exact historical versions with bounded EOF and independent stream receipts."""
+        rows = self.watches[phase] = {}
+        if self.run.deadline-time.monotonic() <= reserve+WATCH_TIMEOUT*len(RESOURCES):
+            self.errors.append(phase+': insufficient deadline for optional watches')
+            return
+        for resource in RESOURCES:
+            try:
+                version = self.lists[phase][resource]['version']
+                self.command(rows, resource, 'get', '--raw',
+                             route(self.run.directory.name, resource, version),
+                             timeout=WATCH_TIMEOUT)
+            except Exception as error:
+                self.errors.append(f'{phase} {resource} watch: '+str(error)[:240])
+
     def finish(self):
-        """Read historical watches after owned cleanup. Finite server EOF is expected."""
+        """Read the loaded deletion tails after cleanup and retain both phase receipts."""
+        self.watch('loaded')
         try:
-            for phase in ('baseline', 'loaded'):
-                rows = self.watches[phase] = {}
-                for resource in RESOURCES:
-                    version = self.lists[phase][resource]['version']
-                    self.command(rows, resource, 'get', '--raw',
-                                 route(self.run.directory.name, resource, version), timeout=8)
-        except Exception as error:
-            self.errors.append('watch: '+str(error)[:240])
-        try:
-            self.run.save(ROLE, canonical_json({'kind': 'R12MemoryMembershipV1',
+            self.run.save(ROLE, canonical_json({'kind': CURRENT_KIND,
                 'owner_boot': owner_boot(), 'lists': self.lists, 'watches': self.watches,
                 'commands': self.commands, 'errors': self.errors}))
         except Exception:
@@ -139,6 +148,12 @@ def _frames(raw, resource):
     for line in lines:
         event = analysis.decode(line)
         obj = event['object']
+        if event['type'] == 'ERROR' and obj.get('kind') == 'Status':
+            code = analysis.integer(obj['code'])
+            reason = obj['reason']
+            require(isinstance(reason, str) and re.fullmatch(r'[A-Za-z]{1,64}', reason),
+                    'R12 watch API error status is malformed')
+            raise ValueError(f'R12 watch API {code} {reason}')
         require(event['type'] in ('ADDED', 'MODIFIED', 'DELETED')
                 and obj['kind'] == kind and obj['apiVersion'] == api,
                 'R12 watch error or event kind differs')
@@ -229,7 +244,7 @@ def _phase_fence(data, phase, boot):
 def _verify(read, result, receipt):
     # Replay joins original list, watch, create, cleanup and capture roles.
     # pylint: disable=too-many-locals
-    require(receipt['kind'] == 'R12MemoryMembershipV1' and not receipt['errors'],
+    require(receipt['kind'] in ('R12MemoryMembershipV1', CURRENT_KIND) and not receipt['errors'],
             'R12 API membership capture failed')
     run_id = result['run_id'].replace('-', '')
     before = analysis.decode(read('runtime-proof.json'))
@@ -269,6 +284,7 @@ def _verify(read, result, receipt):
     require(baseline[1] <= creation[1] < creation[2] <= loaded[0] < loaded[1] <= deletion[1]
             and not phase_data['baseline']['pod_uids']
             and phase_data['loaded']['pod_uids'] == pod_uids, 'R12 membership lifecycle differs')
+    early_watches, loaded_lists = [], []
     for resource in RESOURCES:
         context = (name, uid, pods, worker['runtime_node'])
         lists, brackets, streams = _read_watches(read, log,
@@ -280,17 +296,26 @@ def _verify(read, result, receipt):
         _before(final_list, deletion)
         require(baseline_list[2] <= baseline[0] and loaded_list[2] <= loaded[0]
                 and loaded[1] <= final_list[1], 'R12 membership list is outside its phase fence')
-        for _, watch_command in streams:
-            _before(deletion, watch_command)
-        idle_stream, loaded_stream = (raw for raw, _ in streams)
+        idle_stream, idle_watch = streams['baseline']
+        loaded_stream, loaded_watch = streams['loaded']
+        _before(deletion, loaded_watch)
+        if receipt['kind'] == CURRENT_KIND:
+            _before(creation, idle_watch)
+            early_watches.append(idle_watch)
+            loaded_lists.append(loaded_list)
+        else:
+            _before(deletion, idle_watch)
         verify_watch(idle_stream, resource, lists['baseline'], None, *context,
                      created_version=created_version if resource == 'jobs' else None)
         verify_watch(loaded_stream, resource, lists['loaded'], lists['final'], *context)
+    for idle_watch in early_watches:
+        for loaded_list in loaded_lists:
+            _before(idle_watch, loaded_list)
 
 
 def _read_watches(read, log, context, receipt):
     controller, run_id, resource = context
-    lists, brackets, watches = {}, {}, []
+    lists, brackets, watches = {}, {}, {}
     for phase in (*memory_clock.PHASES, 'final'):
         binding = receipt['lists'][phase][resource]
         raw, bounds = _native(read, log, controller, binding,
@@ -300,8 +325,8 @@ def _read_watches(read, log, context, receipt):
         lists[phase] = items
         brackets[phase] = bounds
         if phase != 'final':
-            watches.append(_native(read, log, controller, receipt['watches'][phase][resource],
-                            ['get', '--raw', route(run_id, resource, version)]))
+            watches[phase] = _native(read, log, controller, receipt['watches'][phase][resource],
+                                     ['get', '--raw', route(run_id, resource, version)])
     return lists, brackets, watches
 
 

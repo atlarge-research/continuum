@@ -1581,14 +1581,19 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(changed=changed), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
                 run.memory, run.uid = True, UID
+                run.membership = Mock()
                 run.proof = {'nodes': {run.worker.vm_id: {'node_uid': UID, 'boot_id': UID}},
                              'application_processes': {'cid': {'start_ticks': 10}}}
                 def bind(_rows, **kwargs):
                     self.assertTrue(kwargs['after'])
                     if changed:
                         run.proof['application_processes']['cid']['start_ticks'] += 1
+                def snapshot_after_idle(phase):
+                    self.assertEqual(phase, 'loaded')
+                    run.membership.watch.assert_called_once()
+                    self.assertEqual(run.membership.watch.call_args.args, ('baseline',))
                 with patch.object(run, 'memory_running', return_value=[{}]*10), \
-                        patch.object(run, 'snapshot') as snapshot, \
+                        patch.object(run, 'snapshot', side_effect=snapshot_after_idle), \
                         patch.object(run, 'node_identities'), \
                         patch.object(run, 'bind', side_effect=bind):
                     if changed:
@@ -1600,7 +1605,6 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         self.assertEqual(run.completed, 0)
                         saved = json.loads((run.directory/'benchmark/completed.json').read_bytes())
                         self.assertEqual(saved['application_started'], 10)
-                    snapshot.assert_called_once_with('loaded')
 
     def test_local_archive_pin_preserves_exact_python_leaf_and_rejects_wrong_identity(self):
         from modules.benchmarks.wasm_memory import descriptor

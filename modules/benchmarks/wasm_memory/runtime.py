@@ -1704,6 +1704,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Pair exact native bindings around collection, then deliberately delete the hold."""
         before = copy.deepcopy(self.proof)
         self.memory_running()
+        if self.membership is not None:
+            # Preserve the loaded phase, clock setup and required native readbacks.
+            self.membership.watch('baseline', reserve=memory_clock.WINDOW_SECONDS+50)
         self.snapshot('loaded')
         rows = self.memory_running()
         self.node_identities()
