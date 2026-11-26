@@ -83,8 +83,12 @@ class MachineDeadlineTests(unittest.TestCase):
         self.assertIn("timed out", " ".join(result[0][1]).lower())
         pid = int(pid_file.read_text())
         status = Path("/proc/%d/stat" % pid)
-        if status.exists():
-            self.assertEqual(status.read_text(encoding="utf-8").split()[2], "Z")
+        try:
+            stat = status.read_text(encoding="utf-8")
+        except (FileNotFoundError, ProcessLookupError):
+            return  # The descendant's /proc entry disappeared on exit.
+        state = stat.rpartition(")")[2].split()[0]
+        self.assertIn(state, ("X", "Z"))
 
     def test_success_and_nonzero_preserve_result_shape(self):
         """Bounded mode retains ordinary stdout/stderr and nonzero diagnostics."""
