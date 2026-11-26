@@ -27,7 +27,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
-from modules.benchmarks.wasm_memory import memory_clock
+from modules.benchmarks.wasm_memory import memory_clock, memory_membership
 from modules.benchmarks.wasm_memory.descriptor import DENSE_ARMS, OPTIONS, resolve_options
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -694,6 +694,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     runtime_owner: str | None = None
     count: int = 10
     memory: bool = False
+    membership: memory_membership.Capture | None = None
     artifacts: dict = field(default_factory=dict)
     uid: str | None = None
     attempted: bool = False
@@ -957,7 +958,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         prior = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
         require(not prior['items'], 'preexisting labelled Pods')
         self.attempted = True
-        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+        created = self.check_job(json.loads(self.owned_job_command('create', 'create',
+                                                     '-f', '-', '-o', 'json',
                                                      payload=canonical_json(self.request))))
         self.uid = created['metadata']['uid']
         self.deadline = min(self.deadline, time.monotonic()+300)
@@ -1619,7 +1621,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return rows
 
     def memory_samples(self, phase):
-        """Collect one fixed 40-second development interval, at most nine attempts."""
+        """Collect one bounded 80-second development interval."""
         nodes = self.node_identities()
         names = set(self.pod_uids) if phase == 'loaded' else set()
         worker = shared._hostname(self.worker)
@@ -1633,19 +1635,24 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
         try:
             worker_clock.start(nodes, worker)
+            if self.membership is not None:
+                self.membership.snapshot(phase, reserve=memory_clock.WINDOW_SECONDS+20)
             start = time.monotonic()
-            self.deadline = min(previous_deadline, start+40)
+            end = start+memory_clock.WINDOW_SECONDS
+            require(end <= previous_deadline, 'memory phase cannot fit the native deadline')
             bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
                           monotonic_start_ns=time.monotonic_ns())
             phase_start = worker_clock.stamp()
-            for attempt in range(9):
-                if time.monotonic() >= start+40:
+            for attempt in range(memory_clock.MAX_ATTEMPTS):
+                tick = time.monotonic()
+                if end-tick < 5:
                     break
+                self.deadline = min(end, tick+12)
                 if names:
                     self.memory_running()
                 before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}
                 worker_clock.commands.clear()
-                node = worker_metrics(node_request, worker, min(self.deadline, start+40),
+                node = worker_metrics(node_request, worker, self.deadline,
                                       baseline=phase == 'baseline')
                 pods = json.loads(worker_clock.measure('pods', self.kube, 'get', '--raw',
                                                        memory_clock.METRICS_PODS))
@@ -1668,12 +1675,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     observations.append(observation)
                 if names:
                     self.memory_running()
-                remaining = start+40-time.monotonic()
-                require(self.deadline > time.monotonic(), 'memory acquisition deadline expired')
+                remaining = end-time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(5, remaining))
-            require(time.monotonic()-start >= 40, 'memory interval attempts exhausted early')
+            time.sleep(max(0, end-time.monotonic()))
             advancing_metrics(observations, names)
         finally:
             self.deadline = previous_deadline
@@ -1685,7 +1691,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             clock_capture = worker_clock.receipt(phase_start, phase_end)
             self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
                 'clock_capture': clock_capture,
-                'requested_duration_seconds': 40, 'max_attempts': 9,
+                'requested_duration_seconds': memory_clock.WINDOW_SECONDS,
+                'max_attempts': memory_clock.MAX_ATTEMPTS,
                 'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
                 'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
                 'clock_qualified': False, 'producer_window_enclosed': False,
@@ -1708,9 +1715,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'natural_completion_observed': False,
             'planned_termination': 'UID-guarded owned Job deletion; see cleanup.json for outcome',
             'continuous_coverage': False, 'scientific_qualified': False,
-            'limit': 'paired running-state and native process bindings; no continuous observer'}))
+            'limit': 'paired native bindings; check the separate API membership replay'}))
         self.save('completed.json', canonical_json({'application_started': 10,
             'applications_naturally_completed': 0, 'termination': 'deliberate owned Job deletion'}))
+
+    def owned_job_command(self, operation, *args, **kwargs):
+        """Preserve the original native write and optionally bind its membership fence."""
+        if self.membership is None:
+            return self.kube(*args, **kwargs)
+        return self.membership.command(self.membership.commands, operation, *args, **kwargs)
 
     def cleanup(self):
         """Delete only a bound Job UID; then require all exact owned sandboxes absent."""
@@ -1723,8 +1736,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.deadline = time.monotonic()+120
         if self.get_job() is not None:
             uri = '/apis/batch/v1/namespaces/default/jobs/'+self.name
-            self.kube('delete', '--raw', uri, '-f', '-',
-                      payload=canonical_json(shared._delete_options(self.uid)))
+            self.owned_job_command('delete', 'delete', '--raw', uri, '-f', '-',
+                                   payload=canonical_json(shared._delete_options(self.uid)))
         deadline = time.monotonic()+120
         while time.monotonic() < deadline:
             api_gone = self.get_job() is None and not self.pods(deleting=True)
@@ -1824,6 +1837,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    arm=experiment.benchmark.config['arm'],
                    runtime_owner=next(('software.module:'+row.id for row in experiment.software
                        if row.descriptor.name == 'wasm_runtime'), None))
+        if run.memory:
+            run.membership = memory_membership.Capture(run)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
@@ -1861,8 +1876,12 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         status = 'execution_failed'
         run.execute()
         run.node_identities()
+        if run.membership is not None:
+            run.membership.snapshot('final')
         run.cleanup()
         cleanup, status = 'succeeded', 'succeeded'
+        if run.membership is not None:
+            run.membership.finish()
     except BaseException as error:
         cause, detail = error, str(error) or type(error).__name__
     finally:

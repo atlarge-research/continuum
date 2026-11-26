@@ -17,6 +17,8 @@ METRICS_PODS = '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'
 FREE = ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes')
 MEMINFO = ('/usr/bin/cat', '/proc/meminfo')
 ROLE_CAP = 2*1024*1024
+WINDOW_SECONDS = 80
+MAX_ATTEMPTS = 16
 
 
 class PhaseClock:
@@ -209,18 +211,23 @@ def _replay_phase(read, result, phase, report):
               'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
     _replay_observations(read, log, data['observations'], routes,
                          (start, end, name, identity['node_uid'], pods, observer),
-                         report=report, submission=job)
+                         report=report, submission=job, contract=(
+                             data.get('requested_duration_seconds', 40),
+                             data.get('max_attempts', 9)))
 
 
-def _replay_observations(read, log, observations, routes, context, *, report, submission):
+def _replay_observations(read, log, observations, routes, context, *, report, submission, contract):
     start, end, worker, node_uid, pods, observer = context
     previous = start, submission if pods else ''
     counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
-    analysis.require(0 < len(observations) <= 9, 'R12 memory observation cap differs')
+    analysis.require(contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)),
+                     'R12 memory phase duration or attempt limit differs')
+    analysis.require(0 < len(observations) <= contract[1], 'R12 memory observation cap differs')
     last_attempt = 0
     for row in observations:
         attempt = analysis.integer(row['attempt'])
-        analysis.require(last_attempt < attempt <= 9, 'R12 memory observation order differs')
+        analysis.require(last_attempt < attempt <= contract[1],
+                         'R12 memory observation order differs')
         last_attempt = attempt
         raw, previous = _native_observation(read, log, row, routes, previous)
         analysis.require(previous[0] <= end and (pods or previous[1] < submission)

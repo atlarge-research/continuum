@@ -1525,7 +1525,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 def kube(*args, **_kwargs):
                     if args[-1].endswith('/nodes'):
                         attempt[0] += 1
-                        second = 0 if fault == 'stale' else (attempt[0]-1)//3*15
+                        second = 0 if fault == 'stale' else (attempt[0]-1)//3*10
                         if fault == 'regression':
                             second = 20-attempt[0]
                         node = {'metadata': {'name': 'worker',
@@ -1539,7 +1539,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         return json.dumps({'items': [node]}).encode()
                     pods = [{'metadata': {'name': name, 'namespace': 'default',
                         'creationTimestamp': f'2026-11-23T12:01:{attempt[0]:02d}Z'},
-                        'timestamp': f'2026-11-23T12:00:{(attempt[0]-1)//3*15:02d}Z',
+                        'timestamp': f'2026-11-23T12:00:{(attempt[0]-1)//3*10:02d}Z',
                         'window': '15s',
                         'containers': [{'name': 'empty', 'usage': {'cpu': '1m', 'memory': '12Mi'}}]}
                         for name in run.pod_uids]
@@ -1567,8 +1567,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 self.assertFalse(saved['producer_window_enclosed'])
                 self.assertEqual(saved['clock_capture']['reference'], 'CLOCK_MONOTONIC_RAW')
                 if fault is None:
-                    self.assertEqual(len(saved['observations']), 8)
-                    self.assertEqual(clock[0], 40)
+                    self.assertEqual(len(saved['observations']), 16)
+                    self.assertEqual(clock[0], 80)
                     self.assertEqual(saved['pod_uids'], run.pod_uids)
                     self.assertIn('meminfo_raw', saved['observations'][0])
                     first, second = (row['node_metrics'] for row in saved['observations'][:2])
