@@ -216,13 +216,31 @@ def _replay_phase(read, result, phase, report):
                              data.get('max_attempts', 9)))
 
 
+def _sample_enclosures(row, context):
+    """Return normalized timestamps for the sources enclosed in one sample."""
+    start, _, worker, node_uid, pods, observer = context
+    sources = [('node/'+worker, node_uid, 'node', row['node_metrics'])]
+    sources.extend(('pod/'+name, uid, 'pods', row['pod_metrics'][name])
+                   for name, uid in pods.items())
+    enclosed = {}
+    for name, uid, role, observation in sources:
+        analysis.require(observation['metadata'].get('uid', uid) == uid,
+                         'R12 Metrics source UID differs')
+        read_end = row['raw_commands'][role]['after_ns']
+        if _enclosed_metric(observation, observer, start, read_end):
+            enclosed[name] = analysis.timestamp(observation['timestamp'])
+    return enclosed
+
+
 def _replay_observations(read, log, observations, routes, context, *, report, submission, contract):
-    start, end, worker, node_uid, pods, observer = context
+    start, end, worker, _, pods, _ = context
     previous = start, submission if pods else ''
     counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
+    joint = {name: set() for name in counts}
     analysis.require(contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)),
                      'R12 memory phase duration or attempt limit differs')
     analysis.require(0 < len(observations) <= contract[1], 'R12 memory observation cap differs')
+    report['distinct_joint_metrics'] = dict.fromkeys(joint, 0)
     last_attempt = 0
     for row in observations:
         attempt = analysis.integer(row['attempt'])
@@ -246,31 +264,32 @@ def _replay_observations(read, log, observations, routes, context, *, report, su
         node = row['node_metrics']
         _exact_metrics(raw['node'], {worker: node}, namespace=None)
         _exact_metrics(raw['pods'], row['pod_metrics'], namespace='default')
-        sources = [('node/'+worker, node_uid, 'node', node)]
-        sources.extend(('pod/'+name, uid, 'pods', row['pod_metrics'][name])
-                       for name, uid in pods.items())
-        outside = []
-        for name, uid, role, observation in sources:
-            analysis.require(observation['metadata'].get('uid', uid) == uid,
-                             'R12 Metrics source UID differs')
-            read_end = row['raw_commands'][role]['after_ns']
-            if _enclosed_metric(observation, observer, start, read_end):
-                counts[name].add(analysis.timestamp(observation['timestamp']))
-            else:
-                outside.append(name)
+        enclosed = _sample_enclosures(row, context)
+        outside = [name for name in counts if name not in enclosed]
         report['samples'].append({'attempt': attempt, 'linux_enclosed': True,
                                   'metrics_outside_provisional_range': outside})
+        for name, stamp in enclosed.items():
+            counts[name].add(stamp)
+        if not outside:
+            report['joint_attempts'].append(attempt)
+            for name, stamp in enclosed.items():
+                joint[name].add(stamp)
+            report['distinct_joint_metrics'] = {name: len(stamps) for name, stamps in joint.items()}
         report['distinct_enclosed_metrics'] = {name: len(stamps) for name, stamps in counts.items()}
-    if len(report['samples']) >= 2 and min(report['distinct_enclosed_metrics'].values()) >= 2:
-        report['status'] = 'provisional_enclosures_observed'
-    else:
+    if min(report['distinct_enclosed_metrics'].values()) < 2:
         report['holds'].append('R12 fewer than two enclosed observations for a required source')
+    if min(report['distinct_joint_metrics'].values()) < 2:
+        report['holds'].append(
+            'R12 fewer than two jointly enclosed intervals for a required source')
+    else:
+        report['status'] = 'provisional_enclosures_observed'
 
 
 def replay(directory, phase):
     """Authenticate a portable result and report only provisional, discrete enclosures."""
     report = {'phase': phase, 'status': 'held', 'holds': [], 'samples': [],
-              'distinct_enclosed_metrics': {}, 'continuous_coverage': False,
+              'distinct_enclosed_metrics': {}, 'joint_attempts': [], 'distinct_joint_metrics': {},
+              'continuous_coverage': False,
               'scientific_qualified': False, 'producer_clock_qualified': False}
     try:
         directory = Path(directory).absolute()

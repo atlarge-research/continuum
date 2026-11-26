@@ -64,12 +64,18 @@ def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
     commands.append({'receipt': job, 'vm_id': 1, 'returncode': 0,
                      'argv': mc.KUBE+['create', '-f', '-', '-o', 'json']})
     tick = 2
-    for index, (second, owner) in enumerate(((28, 32), (39, 42), (50, 62)), 1):
+    sequence = ((28, 42), (45, 52), (50, 62)) if fault == 'joint' else (
+        (28, 32), (39, 42), (50, 62))
+    for index, (second, owner) in enumerate(sequence, 1):
         stamp = f'2026-11-26T00:00:{second:02d}Z'
         node = {'metadata': {'name': 'worker', 'uid': NODE['node_uid']},
                 'timestamp': stamp, 'window': '5s'}
         pod_rows = {name: {'metadata': {'name': name, 'namespace': 'default'},
                            'timestamp': stamp, 'window': '5s'} for name in pods}
+        if fault == 'joint' and index == 1:
+            pod_rows['pod-0']['timestamp'] = '2026-11-26T00:00:39Z'
+        if fault == 'joint' and index == 2:
+            pod_rows['pod-0']['window'] = '25s'
         free = 'Mem: 1000 200 500 0 300 700\n'
         meminfo = 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
         raw_commands = {}
@@ -125,11 +131,24 @@ class WasmMemoryClockTests(unittest.TestCase):
                 self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
                 self.assertTrue(all(row['linux_enclosed'] for row in report['samples']))
                 self.assertEqual(set(report['distinct_enclosed_metrics'].values()), {2})
+                self.assertEqual(report['joint_attempts'], [2, 3])
+                self.assertEqual(set(report['distinct_joint_metrics'].values()), {2})
                 outside = report['samples'][0]['metrics_outside_provisional_range']
                 self.assertIn('node/worker', outside)
                 self.assertFalse(report['producer_clock_qualified'])
                 self.assertFalse(report['continuous_coverage'])
                 self.assertFalse(report['scientific_qualified'])
+
+    def test_separate_source_advances_do_not_establish_joint_repeats(self):
+        """Hold when each source advances but their enclosed attempts differ."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sealed_memory_bundle(root, 'loaded', 'joint')
+            report = mc.replay(root, 'loaded')
+            self.assertEqual(set(report['distinct_enclosed_metrics'].values()), {2})
+            self.assertEqual(report['status'], 'held', report)
+            self.assertEqual(report['joint_attempts'], [3])
+            self.assertEqual(set(report['distinct_joint_metrics'].values()), {1})
 
     def test_clock_identity_copied_rows_and_post_manifest_change_hold(self):
         """Reject changed clocks, copied values, and corrupted native files."""
