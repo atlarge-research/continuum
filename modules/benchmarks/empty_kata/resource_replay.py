@@ -6,9 +6,10 @@ from types import SimpleNamespace
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty.trace import require
 from modules.benchmarks.empty_kata.timing_inputs import (
-    RAW_CLOCK, RESOURCE_CLOCK_DEADLINE, RESOURCE_CLOCK_EXTENDED_KIND, RESOURCE_CLOCK_KIND,
-    RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT,
-    RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT, Resources)
+    RAW_CLOCK, RESOURCE_CLOCK_CUTOFF_KIND, RESOURCE_CLOCK_DEADLINE, RESOURCE_CLOCK_EXTENDED_KIND,
+    RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_CUTOFF_NS, RESOURCE_KINDS,
+    RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT,
+    Resources, full_population)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -16,6 +17,9 @@ READ_CAP = 8 * 1024 * 1024
 STDOUT_CAP = RESOURCE_READ_LIMIT
 STREAM_CAP = RESOURCE_STREAM_LIMIT
 RECEIPT = re.compile(r'command-[0-9]{4}')
+POPULATION_REPLAY_CAP = 128 * 1024 * 1024
+POPULATION_LIST_CAP = 4 * 1024 * 1024
+KUBE_GET = ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s', 'get']
 
 
 
@@ -168,7 +172,7 @@ def _metrics_range(observation):
     return analysis.metrics_interval(observation)
 
 
-def _clock_projection(inputs, nodes, reader, report, completed_job):
+def _clock_projection(inputs, nodes, reader, report, *, completed_job, measured_pods):
     """Check the separate clock receipts and report measured acquisition fences."""
     result = {'status': 'held', 'samples': [], 'holds': [], 'producer_clock_qualified': False}
     try:
@@ -178,7 +182,8 @@ def _clock_projection(inputs, nodes, reader, report, completed_job):
         pins = receipt['clock_files']
         errors = receipt['errors']
         deadline = errors == [RESOURCE_CLOCK_DEADLINE]
-        extended = receipt['kind'] == RESOURCE_CLOCK_EXTENDED_KIND
+        cutoff = receipt['kind'] == RESOURCE_CLOCK_CUTOFF_KIND
+        extended = cutoff or receipt['kind'] == RESOURCE_CLOCK_EXTENDED_KIND
         require((extended or receipt['kind'] == RESOURCE_CLOCK_KIND) and (errors == [] or deadline)
                 and set(pins) == {'node-'+key for key in nodes},
                 'R04 resource clock window incomplete')
@@ -204,6 +209,10 @@ def _clock_projection(inputs, nodes, reader, report, completed_job):
                                    completion=receipt['completion'], job=completed_job)
         _clock_coverage(result, windows, reader.driver, report['samples'],
                         attempts=report.get('sample_attempts'))
+        if cutoff:
+            result['historical_cutoff'] = _historical_cutoff(
+                inputs, reader, report, result, cutoff=receipt['cutoff'],
+                job=completed_job, measured_pods=measured_pods, fences=_owner_fences(windows))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
         result['holds'].append((str(error) or type(error).__name__)[:512])
     return result
@@ -215,30 +224,36 @@ def _owner_fences(windows):
             min(right['before_ns'] for _left, right in windows.values()))
 
 
+def _controller_query(projection, reader, label, argv, *, cap, stage):
+    """Verify an exact successful native controller query and its original streams."""
+    line, command = reader.index[label]
+    # Reject booleans as JSON VM IDs and exit codes.
+    # pylint: disable-next=unidiomatic-typecheck
+    exact_types = type(command['vm_id']) is int and type(command['returncode']) is int
+    require(RECEIPT.fullmatch(label) is not None and line > reader.submission_line
+            and exact_types and command['vm_id'] == reader.driver.controller.vm_id
+            and command['returncode'] == 0 and command['argv'] == argv,
+            f'R04 {stage} command differs')
+    body = analysis.decode(projection.read(label+'.stdout', cap))
+    stderr = projection.read(label+'.stderr', 64*1024)
+    require(not stderr or accept_kubectl_trace_stderr(stderr), f'R04 {stage} stderr differs')
+    return line, body
+
+
 def _completion_projection(result, projection, windows, reader, report, *, completion, job):
     """Bind the optional completion fence to the exact retained Job read."""
     if completion is None:
         result['holds'].append('R04 measured completion clock fence unavailable')
         return
     label = completion['command']
-    line, command = reader.index[label]
-    name = job['metadata']['name']
-    # Reject booleans as JSON VM IDs and exit codes.
-    # pylint: disable-next=unidiomatic-typecheck
-    exact_types = type(command['vm_id']) is int and type(command['returncode']) is int
-    require(RECEIPT.fullmatch(label) is not None and line > reader.submission_line
-            and completion['job_uid'] == job['metadata']['uid']
-            and command['vm_id'] == reader.driver.controller.vm_id
-            and exact_types and command['returncode'] == 0 and command['argv'] == [
-                '/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
-                'get', 'job', name, '--ignore-not-found', '-o', 'json'],
+    argv = KUBE_GET+['job', job['metadata']['name'], '--ignore-not-found', '-o', 'json']
+    require(completion['job_uid'] == job['metadata']['uid'],
             'R04 measured completion command differs')
-    require(analysis.decode(projection.read(label+'.stdout', 64*1024)) == job
+    line, response = _controller_query(projection, reader, label, argv, cap=64*1024,
+                                       stage='measured completion')
+    require(response == job
             and analysis.integer(job['status']['succeeded']) == 100,
             'R04 measured completion Job differs')
-    stderr = projection.read(label+'.stderr', 64*1024)
-    require(not stderr or accept_kubectl_trace_stderr(stderr),
-            'R04 measured completion stderr differs')
     owner = analysis.integer(completion['owner_ns'])
     begin, end = _owner_fences(windows)
     attempts = report.get('sample_attempts', range(1, len(report['samples'])+1))
@@ -258,6 +273,126 @@ def _completion_projection(result, projection, windows, reader, report, *, compl
                                      'owner_enclosed': enclosed, 'sample_after': after}
     if not enclosed:
         result['holds'].append('R04 measured completion outside owner clock fences')
+
+
+def _first_full_poll(projection, reader, population, job, measured_pods):
+    """Replay each exact measured list through the proposed first full population."""
+    meta = job['metadata']
+    label = population['command']
+    candidate, _command = reader.index[label]
+    labels = {name: meta['labels'][name] for name in ('continuum.io/phase', 'continuum.io/run')}
+    selector = ','.join(key+'='+value for key, value in sorted(labels.items()))
+    argv = KUBE_GET+['pods', '-l', selector, '-o', 'json']
+    previous = reader.submission_label
+    require(RECEIPT.fullmatch(previous) is not None, 'R04 population submission serial differs')
+    prior_lists = 0
+    for key, (line, command) in reader.index.items():
+        if not reader.submission_line < line <= candidate or command['argv'] != argv:
+            continue
+        require(previous < key <= label, 'R04 measured population serial order differs')
+        _line, body = _controller_query(projection, reader, key, argv, cap=POPULATION_LIST_CAP,
+                                        stage='measured population')
+        previous = key
+        require(body['kind'] == 'List' and body['apiVersion'] == 'v1',
+                'R04 measured population List differs')
+        rows = body['items']
+        uids = {row['metadata']['uid'] for row in rows}
+        names = {row['metadata']['name'] for row in rows}
+        require(len(rows) == len(uids) == len(names) <= 100
+                and all(_population_member(row['metadata'], meta, labels, measured_pods)
+                        for row in rows),
+                'R04 measured population Pod scope differs')
+        if full_population(rows):
+            require(key == label and uids == measured_pods.keys(),
+                    'R04 first full measured population differs')
+            return candidate, prior_lists
+        prior_lists += 1
+    raise ValueError('R04 first full measured population missing')
+
+
+def _population_member(metadata, job, labels, measured_pods):
+    """Require native Pod ownership and invocation labels for one retained list row."""
+    owners = [ref for ref in metadata.get('ownerReferences', []) if ref.get('controller') is True]
+    return (metadata['namespace'] == 'default'
+            and measured_pods.get(metadata['uid']) == metadata['name']
+            and all(metadata['labels'].get(key) == value for key, value in labels.items())
+            and len(owners) == 1 and owners[0].get('kind') == 'Job'
+            and owners[0].get('uid') == job['uid'] and owners[0].get('name') == job['name'])
+
+
+def _historical_cutoff(inputs, reader, report, clocks, *, cutoff, job, measured_pods, fences):
+    """Check acquisition at the right edge without qualifying the historical CSV."""
+    result = {'status': 'held', 'holds': []}
+    try:
+        result['holds'].extend(cutoff['holds'])
+        population = cutoff['population']
+        require(population is not None, 'R04 first full population unavailable')
+        label = population['command']
+        before, after = (analysis.integer(population[key]) for key in
+                         ('owner_before_ns', 'owner_after_ns'))
+        result['candidate'] = {'command': label, 'owner_before_ns': before, 'owner_after_ns': after}
+        completion = clocks['measured_completion']
+        require(0 < fences[0] <= before <= after <= completion['owner_ns'] <= fences[1]
+                and population['job_uid'] == job['metadata']['uid'],
+                'R04 first full population owner fence differs')
+        projection = inputs.projection(POPULATION_REPLAY_CAP)
+        line, prior_lists = _first_full_poll(projection, reader, population, job, measured_pods)
+        completion_line = reader.index[completion['command']][0]
+        require(line < completion_line and label < completion['command'],
+                'R04 first full population follows completion')
+        begin = before+RESOURCE_CUTOFF_NS
+        end = after+RESOURCE_CUTOFF_NS
+        result.update(prior_lists_verified=prior_lists, cutoff_begin_owner_ns=begin,
+                      cutoff_end_owner_ns=end)
+        edge = _cutoff_sample(reader, report, clocks,
+                              population_fence=(label, line, before, after), target=end)
+        require(edge is not None, 'R04 historical cutoff lacks enclosed right-edge sample')
+        if edge['owner_before_ns'] >= completion['owner_ns']:
+            _cutoff_job(projection, reader, cutoff['job_recheck'], job,
+                        completion_label=completion['command'], edge=edge,
+                        not_before=max(end, completion['owner_ns']))
+        else:
+            require(cutoff['job_recheck'] is None, 'R04 unexpected cutoff Job recheck')
+        result['right_edge_attempt'] = edge['attempt']
+        if not result['holds']:
+            result['status'] = 'right_edge_observed'
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
+        result['holds'].append((str(error) or type(error).__name__)[:512])
+    return result
+
+
+def _cutoff_sample(reader, report, clocks, *, population_fence, target):
+    """Verify acquisition order against the original population query's position."""
+    label, line, before, after = population_fence
+    edge = None
+    for indexed, sample in zip(clocks['samples'], report['samples']):
+        first, last = sample['commands'][0]['receipt'], sample['commands'][-1]['receipt']
+        if reader.index[last][0] < line:
+            require(last < label and sample['owner_after_ns'] <= before,
+                    'R04 cutoff population sample order differs')
+        else:
+            require(first > label and reader.index[first][0] > line
+                    and sample['owner_before_ns'] >= after,
+                    'R04 cutoff population sample order differs')
+        if edge is None and indexed['owner_enclosed'] and sample['owner_before_ns'] >= target:
+            edge = {**sample, 'attempt': indexed['sample']}
+    return edge
+
+
+def _cutoff_job(projection, reader, recheck, job, *, completion_label, edge, not_before):
+    """Authenticate the retained successful Job before any post-completion tail sample."""
+    require(recheck is not None, 'R04 cutoff Job recheck missing')
+    argv = KUBE_GET+['job', job['metadata']['name'], '--ignore-not-found', '-o', 'json']
+    line, row = _controller_query(projection, reader, recheck['command'], argv, cap=64*1024,
+                                  stage='cutoff Job recheck')
+    first = edge['commands'][0]['receipt']
+    require(completion_label < recheck['command'] < first
+            and reader.index[completion_label][0] < line < reader.index[first][0]
+            and not_before <= analysis.integer(recheck['owner_ns']) <= edge['owner_before_ns']
+            and row['spec'] == job['spec'] and analysis.integer(row['status']['succeeded']) == 100
+            and all(row['metadata'][key] == job['metadata'][key]
+                    for key in ('namespace', 'name', 'uid', 'labels')),
+            'R04 cutoff Job recheck identity or order differs')
 
 
 def _clock_coverage(result, windows, driver, samples, *, attempts=None):
@@ -282,7 +417,8 @@ def _clock_coverage(result, windows, driver, samples, *, attempts=None):
         result['status'] = 'enclosures_observed'
 
 
-def replay(inputs, nodes, controller, worker, *, submission, owner_boot, completed_job):
+def replay(inputs, nodes, controller, worker, *, submission, owner_boot, completed_job,
+           measured_pods):
     """Recover complete discrete samples and retain any partial tail as a hold."""
     projection = inputs.projection(READ_CAP)
     reader = None
@@ -377,5 +513,7 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot, complet
             report['clock_window'] = {'status': 'held', 'samples': [],
                 'producer_clock_qualified': False, 'holds': ['R04 resource input unavailable']}
         else:
-            report['clock_window'] = _clock_projection(inputs, nodes, reader, report, completed_job)
+            report['clock_window'] = _clock_projection(
+                inputs, nodes, reader, report, completed_job=completed_job,
+                measured_pods=measured_pods)
     return report

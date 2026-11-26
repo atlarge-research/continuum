@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.execution import CaptureFailure
-from modules.benchmarks.empty_kata import timing_inputs, trace
+from modules.benchmarks.empty_kata import resource_replay, timing_inputs, trace
 from projects.columbo import analysis
 from tests.unit.test_empty_clock import observation
 from tests.unit import test_kata_timing_inputs as fixtures
@@ -436,6 +436,9 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                    'clock_files': files}
         if completion:
             receipt.update(kind=timing_inputs.RESOURCE_CLOCK_EXTENDED_KIND, completion=completion)
+        if fault == 'clock-completion-v3':
+            receipt.update(kind=timing_inputs.RESOURCE_CLOCK_CUTOFF_KIND,
+                           cutoff={'population': None, 'job_recheck': None, 'holds': []})
         (root/paths[role]).write_text(json.dumps(receipt))
 
     def test_resource_clock_replay_reports_precision_fences_and_custody(self):
@@ -483,6 +486,7 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
     def test_extended_clock_validates_completed_job_without_inventing_a_final_sample(self):
         for fault, hold in (('clock-completion', None),
                             ('clock-completion-final', None),
+                            ('clock-completion-v3', None),
                             ('clock-completion-wrong-order', 'R04 completion sample order differs'),
                             ('clock-completion-foreign', 'R04 measured completion command differs'),
                             ('clock-completion-legacy-source', 'causal clock protocol/run differs')):
@@ -503,6 +507,10 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                     self.assertTrue(completion['owner_enclosed'])
                     expected = 3 if fault == 'clock-completion-final' else None
                     self.assertEqual(completion['sample_after'], expected)
+                    if fault == 'clock-completion-v3':
+                        self.assertEqual(window['historical_cutoff']['status'], 'held')
+                        self.assertEqual(window['historical_cutoff']['holds'],
+                                         ['R04 first full population unavailable'])
 
     def test_resource_timeout_replay_preserves_ordinals_and_later_observations(self):
         for fault, error in (('transport-timeout', None),
@@ -664,6 +672,143 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         self.assertEqual(close.call_args.kwargs['completion']['command'], 'command-0011')
         self.resources.due()
         self.assertEqual(len(self.calls), 14)
+
+    def test_historical_population_pins_first_exact_full_poll(self):
+        resources = self.capture.resources
+        self.run.current = {'uid': 'fixture-job'}
+        pods = [{'status': {'phase': 'Running'}} for _ in range(99)]
+        full = pods + [{'status': {'phase': 'Succeeded'}}]
+        with (patch.object(self.run, 'pods', side_effect=[pods, full, full]),
+              patch.object(resources, 'owner_now', side_effect=[10, 20, 21])):
+            self.assertEqual(resources.read_population(), pods)
+            self.assertIsNone(resources.cutoff['population'])
+            self.run.serial = 9
+            self.assertEqual(resources.read_population(), full)
+            self.run.serial = 10
+            self.assertEqual(resources.read_population(), full)
+        self.assertEqual(resources.cutoff['population'], {
+            'command': 'command-0009', 'job_uid': 'fixture-job',
+            'owner_before_ns': 20, 'owner_after_ns': 21})
+
+    def test_historical_cutoff_wait_is_bounded_and_rechecks_owned_job_once(self):
+        for admitted in (True, False):
+            with self.subTest(admitted=admitted):
+                resources = timing_inputs.Resources(self.run)
+                resources.started = True
+                resources.clock_deadline = 300
+                resources.cutoff['population'] = {'owner_after_ns': 5_000_000_000}
+                self.now[0] = 195
+                self.run.phase_deadline = 250 if admitted else 210
+                job = {'metadata': {'uid': 'fixture-job'}, 'status': {'succeeded': 100}}
+                self.run.serial = 40
+
+                def job_read():
+                    self.run.serial += 1
+                    return job
+
+                def sleep(seconds):
+                    self.now[0] += seconds
+
+                def sample(relation):
+                    resources.samples.append({'relation': relation})
+                    self.assertEqual(self.now[0], 205)
+
+                with (patch.object(resources, 'owner_now',
+                                   side_effect=lambda: int(self.now[0]*10**9)),
+                      patch.object(timing_inputs.time, 'sleep', side_effect=sleep),
+                      patch.object(self.run, 'get_job', side_effect=job_read) as query,
+                      patch.object(resources, 'acquire', side_effect=sample) as acquire):
+                    resources.complete(job, self.run.serial)
+                if admitted:
+                    query.assert_called_once_with()
+                    acquire.assert_called_once_with('measured_boundary')
+                    self.assertEqual(resources.cutoff['job_recheck']['command'],
+                                     'command-0041')
+                    self.assertEqual(resources.final_relation, 'historical_cutoff_sample')
+                else:
+                    query.assert_not_called()
+                    acquire.assert_not_called()
+                    self.assertEqual(self.now[0], 195)
+
+    def test_historical_cutoff_replay_verifies_first_list_and_post_completion_job(self):
+        labels = {'continuum.io/phase': 'measured', 'continuum.io/run': 'r04-fixture'}
+        job_meta = {'namespace': 'default', 'name': 'fixture-job', 'uid': 'fixture-uid',
+                    'labels': labels}
+        job = {'metadata': job_meta, 'spec': {'completions': 100}, 'status': {'succeeded': 100}}
+        pods = [{'metadata': {'namespace': 'default', 'name': f'pod-{index}',
+                              'uid': f'uid-{index}', 'labels': labels,
+                              'ownerReferences': [{'kind': 'Job', 'controller': True,
+                                  'name': job_meta['name'], 'uid': job_meta['uid']}]},
+                 'status': {'phase': 'Succeeded' if index == 0 else 'Running'}}
+                for index in range(100)]
+        argv = resource_replay.KUBE_GET
+        pod_read = argv+['pods', '-l', 'continuum.io/phase=measured,continuum.io/run=r04-fixture',
+                         '-o', 'json']
+        job_read = argv+['job', job_meta['name'], '--ignore-not-found', '-o', 'json']
+        index = {f'command-{serial:04d}': (serial, {'vm_id': 1, 'returncode': 0,
+                     'argv': args}) for serial, args in enumerate(
+                        ([], pod_read, pod_read, job_read, job_read, []), 1)}
+        reader = SimpleNamespace(index=index, submission_line=1, submission_label='command-0001',
+                                 driver=SimpleNamespace(controller=SimpleNamespace(vm_id=1)))
+        cutoff = {'population': {'command': 'command-0003', 'job_uid': job_meta['uid'],
+                                  'owner_before_ns': 10, 'owner_after_ns': 11},
+                  'job_recheck': {'command': 'command-0005',
+                                  'owner_ns': timing_inputs.RESOURCE_CUTOFF_NS+11}, 'holds': []}
+        target = timing_inputs.RESOURCE_CUTOFF_NS+11
+        report = {'samples': [{'owner_before_ns': target+1, 'owner_after_ns': target+2,
+                               'commands': [{'receipt': 'command-0006'}]}]}
+        foreign_job = {**job, 'metadata': {**job_meta, 'uid': 'foreign'}}
+        for fault in (None, 'earlier-full', 'foreign-job', 'wrong-serial', 'rename',
+                      'extra-controller', 'early-recheck'):
+            with self.subTest(fault=fault):
+                label = 'command-0010' if fault == 'wrong-serial' else 'command-0005'
+                cutoff['job_recheck']['command'] = label
+                reader.index = {key if key != 'command-0005' else label: item
+                                for key, item in index.items()}
+                candidate = deepcopy(pods)
+                if fault == 'rename':
+                    candidate[0]['metadata']['name'] = 'foreign-name'
+                if fault == 'extra-controller':
+                    candidate[0]['metadata']['ownerReferences'].append(
+                        {'controller': True, 'kind': 'Job', 'name': 'other', 'uid': 'foreign'})
+                completion = target+1 if fault == 'early-recheck' else 12
+                clocks = {'samples': [{'sample': 1, 'owner_enclosed': True}],
+                          'measured_completion': {'command': 'command-0004',
+                                                  'owner_ns': completion}}
+                sources = {'command-0002': {'kind': 'List', 'apiVersion': 'v1',
+                                             'items': pods if fault == 'earlier-full' else pods[:-1]},
+                           'command-0003': {'kind': 'List', 'apiVersion': 'v1', 'items': candidate},
+                           label: foreign_job if fault == 'foreign-job' else job}
+                projection = SimpleNamespace(read=lambda role, _cap: (
+                    json.dumps(sources[role.split('.')[0]]).encode()
+                    if role.endswith('.stdout') else b''))
+                inputs = SimpleNamespace(projection=lambda _cap: projection)
+                result = resource_replay._historical_cutoff(
+                    inputs, reader, report, clocks, cutoff=cutoff, job=job,
+                    measured_pods={row['metadata']['uid']: row['metadata']['name']
+                                   for row in pods}, fences=(1, target+3))
+                if fault:
+                    self.assertEqual(result['status'], 'held')
+                    self.assertNotIn('right_edge_attempt', result)
+                else:
+                    self.assertEqual(result['status'], 'right_edge_observed')
+                    self.assertEqual(result['prior_lists_verified'], 1)
+                    self.assertEqual(result['right_edge_attempt'], 1)
+
+    def test_historical_cutoff_interrupt_finalizes_without_reading_again(self):
+        resources = timing_inputs.Resources(self.run)
+        resources.started = True
+        resources.clock_deadline = 300
+        resources.cutoff['population'] = {'owner_after_ns': 5_000_000_000}
+        self.now[0] = 195
+        with (patch.object(resources, 'owner_now', return_value=195_000_000_000),
+              patch.object(timing_inputs.time, 'sleep', side_effect=KeyboardInterrupt),
+              patch.object(resources, 'finish_clock_window') as finish,
+              patch.object(self.run, 'get_job') as job_read):
+            with self.assertRaises(KeyboardInterrupt):
+                resources.complete({'metadata': {'uid': 'fixture-job'}}, 40)
+        job_read.assert_not_called()
+        self.assertEqual(finish.call_args.kwargs['completion']['command'], 'command-0040')
 
     def test_fixed_count_and_byte_caps_stop_resources_without_widening_driver_limits(self):
         self.resources.begin()

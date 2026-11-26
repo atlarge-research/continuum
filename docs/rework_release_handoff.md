@@ -84,6 +84,10 @@ The companion's four measured API-server proxy calls to the worker timed out awa
 
 SCOPE `r04-extended-a2813c3-node2.9lmZ7y5G/native-evidence.tar` contains 2,399 files and hashes to `d3651bc43fd0922ba998c097a2b4444c6049e19b4d6f284bb2e9b3c1b14eb5f3`. In the same directory, `readback-terminal.json` hashes to `e7ff7c975b85270391ab0a3b6d9e1ed5c2f78d72f0baed4754495fc765d9536f`, `r04-timing-replay.json` to `0278172b207011b0b7169403ff6a3e124082d749daa3d011e0cc444a2807502c`, and `os-series.json` to `42c248f55f1a3271251808092e2ba6c4ae8b628f6c7a17f020c48fd6f9f96290`. [R04 CSV qualification](kube_kata_on_continuum.md#r04-csv-qualification)
 
+Offline readback checked nine earlier original lists in the same archive and verified that `command-0245` first reported the exact full measured Pod population. Its owner RAW acquisition bracket awaits fresh capture. SCOPE `r04-extended-a2813c3-node2.9lmZ7y5G/first-population.json` hashes to `0430566b39365af40addabfea77e97ae89c033af73ad87c71e2b171212db695b`.
+
+The versioned R04 resource receipt now binds the first full population to its original controller list and owner RAW bracket. Replay authenticates earlier matching lists within its read budget and maps the cutoff to the full bracket plus 200 seconds. If active sampling ends short after a successful Job, the collector can wait within its existing deadlines, recheck that exact completed Job and collect one additional resource sample before owned cleanup. That sample can establish the acquisition boundary beyond the cutoff. The historical CSV uses the open interval. Native cutoff capture, producer clocks, calibrated timing and all four CSV qualifications remain open.
+
 ### R12 memory qualification
 
 For the next R12 development packet, qualify one ten-Pod memory control by binding worker clock observations and Linux readbacks to the producer intervals and preserving continuous API-observed membership through the existing Job lifecycle. Current discrete results and the nine accepted startup proofs remain usable at their recorded scope. Complete this window check before expanding densities or producing scientific figures.

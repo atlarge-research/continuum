@@ -52,6 +52,7 @@ RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 RESOURCE_CLOCK_ROLE = 'resource-clock-window.json'
 RESOURCE_CLOCK_KIND = 'KataR04ResourceClockWindow'
 RESOURCE_CLOCK_EXTENDED_KIND = 'KataR04ResourceClockWindowV2'
+RESOURCE_CLOCK_CUTOFF_KIND = 'KataR04ResourceClockWindowV3'
 RESOURCE_SETTLE_SECONDS = 45
 RESOURCE_TIMEOUT_LIMIT = 2
 RESOURCE_STREAM_LIMIT = 256*1024
@@ -59,6 +60,7 @@ RESOURCE_READ_LIMIT = 4*1024*1024
 RESOURCE_TIMEOUT_KIND = 'KataR04ResourceCommandTimeout'
 RESOURCE_CLOCK_SECONDS = 900
 RESOURCE_SAMPLE_SECONDS = 45
+RESOURCE_CUTOFF_NS = 200 * 10**9
 RESOURCE_CLOCK_DEADLINE = 'R04 resource clock deadline reached'
 OS_READS = ('stat', 'meminfo', 'free')
 RESOURCE_OS_CLOCKED = r'''
@@ -97,7 +99,13 @@ def _owner_raw_ns():
     return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
 
 
-class Resources:
+def full_population(pods):
+    """Count the initial Job's full observed Running-or-Succeeded set."""
+    return len(pods) == 100 and all(
+        row.get('status', {}).get('phase') in ('Running', 'Succeeded') for row in pods)
+
+
+class Resources:  # pylint: disable=too-many-instance-attributes
     """Finite raw resource reads at serial hundred-Pod workload boundaries."""
 
     def __init__(self, driver, *, clocked=True):
@@ -123,6 +131,7 @@ class Resources:
         self.stop_reason = None
         self.starts_observed = 0
         self.final_relation = 'not_requested'
+        self.cutoff = {'population': None, 'job_recheck': None, 'holds': []}
 
     def command(self, arguments, *, guest=None):
         """Keep original scoped receipts, with no duplicate raw artifact aliases."""
@@ -364,9 +373,9 @@ class Resources:
         except RuntimeError as error:
             self.clock_errors.append('clock.timer: '+str(error)[:512])
         finally:
-            self.finish_clock_observers(completion)
+            self._finish_clock_observers(completion)
 
-    def finish_clock_observers(self, completion):
+    def _finish_clock_observers(self, completion):
         """Retire observers and retain their receipts even if the timer was interrupted."""
         if self.clock_expired.is_set():
             self.clock_errors.append(RESOURCE_CLOCK_DEADLINE)
@@ -378,8 +387,8 @@ class Resources:
         files = self.clock_window.files if self.clock_window is not None else {}
         try:
             self.driver.save(RESOURCE_CLOCK_ROLE, canonical_json({
-                'kind': RESOURCE_CLOCK_EXTENDED_KIND, 'errors': self.clock_errors,
-                'completion': completion,
+                'kind': RESOURCE_CLOCK_CUTOFF_KIND, 'errors': self.clock_errors,
+                'completion': completion, 'cutoff': self.cutoff,
                 'clock_files': {key: {**pin, 'path': 'benchmark/resource-'+pin['path']}
                                 for key, pin in files.items()}}))
         except Exception as error:
@@ -480,6 +489,62 @@ class Resources:
             elif time.monotonic() < deadline:
                 self.acquire('measured_boundary', deadline)
 
+    def read_population(self):
+        """Retain the exact first full Pod-list read without adding an API call."""
+        if self.cutoff['population'] or self.cutoff['holds']:
+            return self.driver.pods()
+        try:
+            before = self.owner_now()
+        except (OSError, ValueError):
+            self.cutoff['holds'].append('R04 first population owner clock unavailable')
+            return self.driver.pods()
+        pods = self.driver.pods()
+        if full_population(pods):
+            try:
+                after = self.owner_now()
+                trace.require(0 < before <= after, 'R04 first population owner fence differs')
+                self.cutoff['population'] = {
+                    'command': f'command-{self.driver.serial:04d}',
+                    'job_uid': self.driver.current['uid'],
+                    'owner_before_ns': before, 'owner_after_ns': after}
+            except (OSError, ValueError) as error:
+                self.cutoff['holds'].append(str(error)[:512])
+        return pods
+
+    def _sample_cutoff(self, job, target):
+        """Acquire at most one right-edge sample after success and before owned cleanup."""
+        if any('error' not in row and row['owner_before_ns'] >= target for row in self.samples):
+            return
+        available = (self.started and not self.stopped and not self.clock_finished
+                     and self.clock_deadline is not None)
+        budget = (len(self.samples) < 32 and self.read_bytes < RESOURCE_READ_LIMIT
+                  and self.driver.serial+self.command_count+1 <= 4096-512)
+        if not available or not budget:
+            self.cutoff['holds'].append('R04 cutoff sample budget unavailable')
+            return
+        deadline = min(self.driver.phase_deadline or float('inf'), self.clock_deadline)
+        while True:
+            remaining = max(0, target-self.owner_now())/10**9
+            if time.monotonic()+remaining+10 > deadline or not self.clock_within_deadline():
+                self.cutoff['holds'].append('R04 cutoff sample exceeds acquisition deadline')
+                return
+            if remaining == 0:
+                break
+            time.sleep(min(remaining, 1))
+        previous = self.driver.phase_deadline
+        self.driver.phase_deadline = min(deadline, time.monotonic()+5)
+        try:
+            retained = self.driver.get_job()
+            trace.require(retained is not None
+                          and retained['metadata']['uid'] == job['metadata']['uid']
+                          and retained.get('status', {}).get('succeeded') == 100,
+                          'R04 cutoff Job identity or completion differs')
+            self.cutoff['job_recheck'] = {
+                'command': f'command-{self.driver.serial:04d}', 'owner_ns': self.owner_now()}
+        finally:
+            self.driver.phase_deadline = previous
+        self.acquire('measured_boundary')
+
     def complete(self, job, serial):
         """Record the final owned Job read and close this optional clock window."""
         completion = None
@@ -488,13 +553,19 @@ class Resources:
                           'command': f'command-{serial:04d}',
                           'owner_ns': self.owner_now()}
             before = len(self.samples)
-            self.due()
+            population = self.cutoff['population']
+            if population is None:
+                self.due()
+            else:
+                self._sample_cutoff(job, population['owner_after_ns'] + RESOURCE_CUTOFF_NS)
             if not self.stopped:
                 self.stopped, self.stop_reason = True, 'measured_completed'
-            self.final_relation = ('measured_completion_sample' if len(self.samples) > before
-                                   and 'error' not in self.samples[-1]
-                                   else 'no_additional_completion_sample')
-        except (OSError, ValueError) as error:
+            if len(self.samples) > before and 'error' not in self.samples[-1]:
+                self.final_relation = ('historical_cutoff_sample' if self.cutoff['job_recheck']
+                                       else 'measured_completion_sample')
+            else:
+                self.final_relation = 'no_additional_completion_sample'
+        except Exception as error:
             self.acquisition_failed(error)
         finally:
             self.finish_clock_window(completion=completion)

@@ -866,7 +866,8 @@ class _Run:
                 trace.require(current_job is not None
                               and not current_job.get('status', {}).get('failed'),
                               'Current measured Job disappeared or failed')
-                rows = self.pods()
+                rows = (self.causal_capture.resources.read_population()
+                        if self.causal_capture is not None else self.pods())
                 ids = {pod['metadata']['uid'] for pod in rows}
                 trace.require(set(self.current['observed'].values()) <= ids,
                               'An initial Kata Pod disappeared')
