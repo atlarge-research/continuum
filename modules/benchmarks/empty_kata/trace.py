@@ -86,11 +86,11 @@ class _R04Inputs:
         """Decode only an authenticated explicitly bounded artifact."""
         return analysis.decode(self.read(role))
 
-    def phase_projection(self):
+    def projection(self, budget):
         """Reuse authenticated inputs; bound additional phase-source reads independently."""
         projection = copy(self)
         projection.cache = dict(self.cache)
-        projection.remaining = R04_PHASE_READ_CAP
+        projection.remaining = budget
         return projection
 
     def lock(self):
@@ -722,7 +722,7 @@ def _r04_phase_export(inputs, pods, worker, causal):
                 for row in stages['pods']]}
     else:
         report['errors'].append('CLOUD requires all 100 authenticated ordered boundary sets')
-    inputs = inputs.phase_projection()
+    inputs = inputs.projection(R04_PHASE_READ_CAP)
     try:
         proof = inputs.document('trace-proof.json')['pods']
         require(type(proof) is dict and set(proof) == set(identities),
@@ -812,6 +812,8 @@ def r04_coverage(directory):
     from modules.benchmarks.empty_kata.runtime import cri_identity
     # pylint: disable-next=import-outside-toplevel
     from modules.benchmarks.empty_kata.timing_inputs import successor_source
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata import resource_replay
     inputs = _R04Inputs(directory)
     inputs.lock()
     receipt = inputs.receipt
@@ -941,7 +943,13 @@ def r04_coverage(directory):
     causal = ({'causal': _r04_causal_report(inputs, output, runtime['nodes'], worker, **operands)}
               if 'causal-inputs.json' in inputs.artifacts else {})
     phases = _r04_phase_export(inputs, output, worker, causal.get('causal', {}))
-    return {'phase_export': phases, **causal,
+    resources = {}
+    if 'resource-inputs.json' in inputs.artifacts:
+        reference = causal.get('causal', {}).get('reference') or {}
+        resources['resource_replay'] = resource_replay.replay(
+            inputs, runtime['nodes'], controller, worker, submission=submission,
+            owner_boot=reference.get('boot_id'))
+    return {'phase_export': phases, **causal, **resources,
             **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',
         'run_id': receipt['run_id'],

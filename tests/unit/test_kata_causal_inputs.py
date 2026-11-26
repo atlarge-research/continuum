@@ -13,7 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from modules.benchmarks.empty_kata import timing_inputs
+from modules.benchmarks import result_bundle
+from modules.benchmarks.empty_kata import timing_inputs, trace
 from projects.columbo import analysis
 from tests.unit import test_kata_timing_inputs as fixtures
 
@@ -60,6 +61,7 @@ class KataResourceInputTests(unittest.TestCase):
             document = {'boot_id': 'controller-boot', 'stat': 'cpu 1 2 3 4 5 6 7 8 9 10\n',
                 'boot_id_after': 'controller-boot',
                 'clock_ticks_per_second': 100,
+                'free_returncode': 0, 'free_stderr': '',
                 'free': 'Mem: 1000 200 500 0 300 700\n',
                 'meminfo': 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'}
             if self.fault == 'os-boot':
@@ -121,6 +123,98 @@ class KataResourceInputTests(unittest.TestCase):
         self.assertEqual(set(saved['advancing_scrapes'].values()), {2})
         self.assertFalse(saved['cpu_delta_derived'])
         self.assertIsNone(self.run.phase_deadline)
+
+    def resource_bundle(self, root, fault):
+        result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
+        result['placements'] = [{'vm_id': 2, 'runtime_node': 'worker',
+                                 'guest_name': 'worker', 'role': 'worker'}]
+        for node in self.nodes['items']:
+            name = node['metadata']['name']
+            node['metadata']['uid'] = name+'-node'
+        for identity in self.run.node_identities.values():
+            identity['node_uid'] = identity['node_uid'].replace('-uid', '-node')
+        commands = root/paths['commands.jsonl']
+        original = commands.read_bytes().splitlines(keepends=True)
+        submit = json.loads(original[-1])['receipt']
+        (root/paths[submit+'.stderr']).write_bytes(
+            b'I1124 11:43:43.277588   22601 kubectl.go:32] '
+            b'%!s(int64=1795517023277576043) [CONTINUUM] 0400\n')
+        self.run.serial = len(original)
+        self.resources = timing_inputs.Resources(self.run)
+        self.run.artifacts.clear()
+        self.calls.clear()
+        self.now[0] = 0
+        self.run.current = None
+        self.fault = None
+        self.resources.begin()
+        self.now[0] = 10
+        self.run.current = {'uid': 'fixture-job'}
+        self.fault = fault if fault in {'missing', 'timeout'} else None
+        self.resources.acquire('measured_boundary')
+        self.resources.stop('all_starts', clocks_closed=True)
+        self.resources.finish()
+        for index, row in enumerate(self.resources.commands):
+            for suffix, name in row['streams'].items():
+                paths[row['receipt']+'.'+suffix] = name
+                raw = (self.run.directory/name).read_bytes()
+                if fault == 'free-failure' and index == 11 and suffix == 'stdout':
+                    raw = json.dumps({**json.loads(raw), 'free_returncode': 1}).encode()
+                (root/name).write_bytes(raw)
+        paths['resource-inputs.json'] = 'benchmark/resource-inputs.json'
+        (root/paths['resource-inputs.json']).write_bytes(
+            (self.run.directory/paths['resource-inputs.json']).read_bytes())
+        with commands.open('wb') as stream:
+            stream.writelines(original[:-1])
+            for index, (row, argv) in enumerate(zip(self.resources.commands, self.calls)):
+                if index == 7 and fault != 'late-submission':
+                    stream.write(original[-1])
+                if index == 8 and fault == 'split-sample':
+                    stream.write(b'{"receipt":"command-4000"}\n')
+                if fault == 'timeout' and index == 7:
+                    break  # Native capture failure saves partial bytes without a log row.
+                stream.write(json.dumps({'receipt': row['receipt'],
+                    'vm_id': 2 if fault == 'foreign-command' and index == 0 else 1,
+                    'returncode': 0, 'argv': argv}).encode()+b'\n')
+            if fault == 'late-submission':
+                stream.write(original[-1])
+        (root/'result.json').unlink()
+        result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
+                                         artifact_paths=paths)
+
+    def test_resource_replay_authenticates_raw_rows_after_move(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)/'original'
+            root.mkdir(mode=0o700)
+            self.resource_bundle(root, None)
+            moved = root.rename(root.with_name('moved'))
+            report = trace.r04_coverage(moved)['resource_replay']
+            self.assertEqual(report['status'], 'observations_verified')
+            self.assertEqual(len(report['samples']), 2)
+            self.assertEqual(set(report['advancing_scrapes'].values()), {2})
+            self.assertFalse(report['csv_families_qualified'])
+            self.assertEqual(report['samples'][0]['controller_os'], {
+                'cpu_ticks': list(range(1, 11)),
+                'free_mem_row_bytes': [1000, 200, 500, 0, 300, 700]})
+
+    def test_resource_replay_retains_verified_prefix_and_holds_invalid_samples(self):
+        for fault, accepted in (('missing', 2), ('timeout', 1), ('foreign-command', 0),
+                                ('late-submission', 1), ('split-sample', 1), ('free-failure', 1)):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                self.resource_bundle(Path(temporary), fault)
+                result = trace.r04_coverage(Path(temporary))
+                self.assertEqual(result['applications'], 100)
+                report = result['resource_replay']
+                self.assertEqual(report['status'], 'held')
+                self.assertEqual(len(report['samples']), accepted)
+                self.assertTrue(report['holds'])
+                if fault == 'missing':
+                    self.assertEqual(len(report['samples'][1]['missing']), 2)
+                if fault == 'timeout':
+                    self.assertEqual(report['partial_sample'], 2)
+                if fault == 'split-sample':
+                    self.assertIn('not contiguous', report['holds'][0])
+                if fault == 'free-failure':
+                    self.assertIn('free read failed', report['holds'][0])
 
     def test_missing_equal_metadata_and_conflicting_duplicate_samples_remain_explicit(self):
         self.fault = 'metadata-only'

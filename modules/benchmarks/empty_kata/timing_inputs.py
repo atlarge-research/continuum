@@ -173,6 +173,37 @@ class Resources:
             sample['sources'][source] = {'timestamp_ns': stamp, 'timestamp': record['timestamp'],
                 'window': record['window'], 'usage': usages[0], 'advancing': advancing}
 
+    def read_sample(self, sample):
+        """Read and validate one complete identity-bracketed resource sample."""
+        sample['identities'] = self.identity()
+        self.metrics(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'),
+                     'nodes', sample)
+        self.metrics(self.kube('get', '--raw',
+            '/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods'), 'pods', sample)
+        os_record = self.command(('/usr/bin/python3', '-I', '-B', '-c', RESOURCE_OS))
+        trace.require('error_type' not in os_record, 'R04 controller resource OS read failed')
+        trace.require(analysis.integer(os_record['free_returncode']) == 0
+                      and os_record['free_stderr'] == '', 'R04 controller free read failed')
+        trace.require(os_record['boot_id'] == os_record['boot_id_after']
+            == self.identities['nodes'][
+            r03.shared._hostname(self.driver.controller)]['boot_id'],
+            'R04 controller resource OS boot changed')
+        trace.require(analysis.integer(os_record['clock_ticks_per_second']) > 0,
+                      'R04 resource CPU counter unit missing')
+        cpu, = re.findall(r'^cpu\s+([0-9 ]+)$', os_record['stat'], re.MULTILINE)
+        trace.require(len(cpu.split()) >= 8, 'R04 incomplete /proc/stat CPU read')
+        for key in ('MemTotal', 'MemFree', 'MemAvailable'):
+            trace.require(len(re.findall(r'^'+key+r':\s+[0-9]+ kB$', os_record['meminfo'],
+                                         re.MULTILINE)) == 1, 'R04 incomplete meminfo')
+        memory, = re.findall(r'^Mem:\s+([0-9 ]+)$', os_record['free'], re.MULTILINE)
+        trace.require(len(memory.split()) == 6, 'R04 incomplete free byte output')
+        sample['os_units'] = {'stat': 'USER_HZ counters',
+            'clock_ticks_per_second': os_record['clock_ticks_per_second'],
+            'free': 'bytes', 'meminfo': 'native kB'}
+        self.identity()
+        return {'cpu_ticks': [int(value) for value in cpu.split()],
+                'free_mem_row_bytes': [int(value) for value in memory.split()]}
+
     def acquire(self, relation, deadline=None):
         """One three-second aggregate acquisition; errors hold only resource evidence."""
         if len(self.samples) >= 32:
@@ -191,30 +222,7 @@ class Resources:
         try:
             trace.require(self.driver.serial+7 <= 4096-512,
                           'R04 resource capture leaves native command reserve')
-            sample['identities'] = self.identity()
-            self.metrics(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'),
-                         'nodes', sample)
-            self.metrics(self.kube('get', '--raw',
-                '/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods'), 'pods', sample)
-            os_record = self.command(('/usr/bin/python3', '-I', '-B', '-c', RESOURCE_OS))
-            trace.require('error_type' not in os_record, 'R04 controller resource OS read failed')
-            trace.require(os_record['boot_id'] == os_record['boot_id_after']
-                == self.identities['nodes'][
-                r03.shared._hostname(self.driver.controller)]['boot_id'],
-                'R04 controller resource OS boot changed')
-            trace.require(analysis.integer(os_record['clock_ticks_per_second']) > 0,
-                          'R04 resource CPU counter unit missing')
-            cpu, = re.findall(r'^cpu\s+([0-9 ]+)$', os_record['stat'], re.MULTILINE)
-            trace.require(len(cpu.split()) >= 8, 'R04 incomplete /proc/stat CPU read')
-            for key in ('MemTotal', 'MemFree', 'MemAvailable'):
-                trace.require(len(re.findall(r'^'+key+r':\s+[0-9]+ kB$', os_record['meminfo'],
-                                             re.MULTILINE)) == 1, 'R04 incomplete meminfo')
-            memory, = re.findall(r'^Mem:\s+([0-9 ]+)$', os_record['free'], re.MULTILINE)
-            trace.require(len(memory.split()) == 6, 'R04 incomplete free byte output')
-            sample['os_units'] = {'stat': 'USER_HZ counters',
-                'clock_ticks_per_second': os_record['clock_ticks_per_second'],
-                'free': 'bytes', 'meminfo': 'native kB'}
-            self.identity()
+            self.read_sample(sample)
         except Exception as error:
             sample['error'] = {'type': type(error).__name__, 'detail': str(error)[:512]}
             self.errors.append(sample['error'])
