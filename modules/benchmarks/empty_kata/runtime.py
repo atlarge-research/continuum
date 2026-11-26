@@ -1211,24 +1211,32 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                        'runtime_node': shared._hostname(run.worker)},)
         run.execute(warmup=True)
         run.cleanup()
-        time.sleep(10)
         status = 'execution_failed'
         capture = timing_inputs.Capture(run, software, phase, staged, forwards) \
             if run.applications == 100 else None
         primary = None
         try:
             if capture is not None:
+                time.sleep(capture.resources.start_clock_window())
                 capture.resources.begin()
                 capture.begin()
+            else:
+                time.sleep(10)
             run.execute(warmup=False)
             run.nodes()
         except BaseException as error:
             primary = error
             raise
         finally:
-            if capture is not None and capture.started:
+            if capture is not None:
                 try:
-                    capture.finish()
+                    try:
+                        if capture.started:
+                            capture.finish()
+                        else:
+                            capture.resources.finish()
+                    finally:
+                        capture.resources.finish_clock_window()
                 except BaseException as error:
                     if primary is None:
                         raise

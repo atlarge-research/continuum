@@ -3,8 +3,10 @@
 import re
 from types import SimpleNamespace
 
+from modules.benchmarks.empty import clock
 from modules.benchmarks.empty.trace import require
-from modules.benchmarks.empty_kata.timing_inputs import RAW_CLOCK, RESOURCE_KINDS, Resources
+from modules.benchmarks.empty_kata.timing_inputs import (
+    RAW_CLOCK, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, Resources)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -12,6 +14,8 @@ READ_CAP = 8 * 1024 * 1024
 STDOUT_CAP = 4 * 1024 * 1024
 STREAM_CAP = 256 * 1024
 RECEIPT = re.compile(r'command-[0-9]{4}')
+WINDOW_UNITS_NS = {'ns': 1, 'us': 1000, 'ms': 10**6, 's': 10**9,
+                   'm': 60*10**9, 'h': 3600*10**9}
 
 
 class _Replay(Resources):
@@ -102,9 +106,79 @@ def _driver(identities, nodes, controller, worker, placement):
         node_identities={vm_id: nodes[str(vm_id)] for vm_id in names})
 
 
+def _metrics_range(observation):
+    """Cover all endpoints possible at the encoded Metrics timestamp precision."""
+    value, unit = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)',
+                               observation['window']).groups()
+    whole, _, fraction = value.partition('.')
+    duration, remainder = divmod(int(whole+fraction)*WINDOW_UNITS_NS[unit], 10**len(fraction))
+    require(duration > 0 and remainder == 0, 'R04 Metrics window precision differs')
+    stamp = observation['timestamp_ns']
+    seconds = re.fullmatch(r'[^.]+(?:\.(\d{1,9}))?(?:Z|[+-]\d\d:\d\d)',
+                           observation['timestamp'])
+    precision = 10**(9-len(seconds[1] or ''))
+    return stamp-duration, stamp+precision-1
+
+
+def _clock_projection(inputs, nodes, reader, report):
+    """Check the separate clock receipts and report measured acquisition fences."""
+    result = {'status': 'held', 'samples': [], 'holds': [], 'producer_clock_qualified': False}
+    try:
+        require(reader.clocked and report['samples'], 'R04 clocked resource samples missing')
+        projection = inputs.projection(2*clock.CAP+32*1024)
+        receipt = analysis.decode(projection.read(RESOURCE_CLOCK_ROLE, 32*1024))
+        pins = receipt['clock_files']
+        require(receipt['kind'] == RESOURCE_CLOCK_KIND and receipt['errors'] == []
+                and set(pins) == {'node-'+key for key in nodes},
+                'R04 resource clock window incomplete')
+        windows = {}
+        for vm_id, identity in nodes.items():
+            name = 'node-'+vm_id
+            role = 'resource-clock-'+name+'.json'
+            artifact = projection.artifacts[role]
+            raw = projection.read(role, clock.CAP)
+            require(pins[name] == {'path': 'benchmark/'+role, 'bytes': len(raw),
+                                   'sha256': artifact['sha256'][7:]}
+                    and artifact['path'] == 'benchmark/'+role, 'R04 resource clock pin differs')
+            observer = analysis.validate_causal_clock(analysis.decode(raw),
+                inputs.receipt['run_id'].replace('-', ''), name)
+            require(all(observer[key] == value for key, value in identity.items())
+                    and observer['reference']['boot_id'] == report['owner_boot_id'],
+                    'R04 resource clock Node/boot differs')
+            windows[vm_id] = observer['samples'][0], observer['samples'][-1]
+        _clock_coverage(result, windows, reader.driver, report['samples'])
+    except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
+        result['holds'].append((str(error) or type(error).__name__)[:512])
+    return result
+
+
+def _clock_coverage(result, windows, driver, samples):
+    """Keep numeric Metrics coverage explicitly separate from clock attribution."""
+    begin = max(left['after_ns'] for left, _right in windows.values())
+    end = min(right['before_ns'] for _left, right in windows.values())
+    for index, sample in enumerate(samples, 1):
+        owner = begin <= sample['owner_before_ns'] <= sample['owner_after_ns'] <= end
+        outside = []
+        for source, observation in sorted(sample['sources'].items()):
+            guest = driver.worker if source == 'nodes/'+driver.worker.name else driver.controller
+            left, right = windows[str(guest.vm_id)]
+            lower, upper = _metrics_range(observation)
+            if not left['wall_ns'] <= lower <= upper <= right['wall_ns']:
+                outside.append(source)
+        result['samples'].append({'sample': index, 'owner_enclosed': owner,
+                                  'metrics_outside_provisional_wall_range': outside})
+    if not all(row['owner_enclosed'] for row in result['samples']):
+        result['holds'].append('R04 resource acquisition outside owner clock fences')
+    elif any(row['metrics_outside_provisional_wall_range'] for row in result['samples']):
+        result['holds'].append('R04 Metrics windows outside provisional wall ranges')
+    else:
+        result['status'] = 'enclosures_observed'
+
+
 def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
     """Recover complete discrete samples and retain any partial tail as a hold."""
     projection = inputs.projection(READ_CAP)
+    reader = None
     report = {'status': 'held', 'samples': [], 'advancing_scrapes': {}, 'holds': [],
               'continuous_coverage': False, 'clock_qualified': False,
               'csv_families_qualified': False}
@@ -175,4 +249,10 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
     except (KeyError, TypeError, ValueError, AttributeError, OSError, StopIteration,
             UnicodeError, RecursionError) as error:
         report['holds'].append((str(error) or type(error).__name__)[:512])
+    if RESOURCE_CLOCK_ROLE in inputs.artifacts:
+        if reader is None:
+            report['clock_window'] = {'status': 'held', 'samples': [],
+                'producer_clock_qualified': False, 'holds': ['R04 resource input unavailable']}
+        else:
+            report['clock_window'] = _clock_projection(inputs, nodes, reader, report)
     return report

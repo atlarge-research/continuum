@@ -335,6 +335,11 @@ class Window:
         for observer in self.observers:
             observer.start()
 
+    def request_stop(self):
+        """Signal both foreground observers without joining threads or writing receipts."""
+        for observer in self.observers:
+            observer.stop.set()
+
     def finish(self):
         """Attempt both independent stops and receipts even when one finalizer fails."""
         if self.closed:

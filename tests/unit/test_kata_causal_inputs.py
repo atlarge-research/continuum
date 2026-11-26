@@ -16,6 +16,7 @@ from unittest.mock import patch
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty_kata import timing_inputs, trace
 from projects.columbo import analysis
+from tests.unit.test_empty_clock import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
 
@@ -132,6 +133,71 @@ class KataResourceInputTests(unittest.TestCase):
         self.assertFalse(saved['cpu_delta_derived'])
         self.assertIsNone(self.run.phase_deadline)
 
+    def test_resource_observers_lead_baseline_and_close_at_separate_deadline(self):
+        resources = self.capture.resources
+        with patch.object(timing_inputs.clock, 'Window') as create:
+            window = create.return_value
+            window.closed = False
+            window.files = {}
+            self.assertEqual(resources.start_clock_window(), 30)
+            window.start.assert_called_once_with()
+            resources.begin()
+            self.now[0] = 150
+            resources.due(self.capture)
+            window.finish.assert_called_once_with()
+        receipt = json.loads((self.run.directory/'benchmark/resource-clock-window.json')
+                             .read_bytes())
+        self.assertEqual(receipt['errors'], ['R04 resource clock deadline reached'])
+        self.assertEqual(len(resources.samples), 1)
+
+    def test_resource_clock_timer_signals_both_observers_before_owner_poll(self):
+        resources = self.capture.resources
+        with (patch.object(timing_inputs.clock, 'Window') as create,
+              patch.object(timing_inputs.threading, 'Timer') as timer):
+            window = create.return_value
+            window.files = {}
+            self.assertEqual(resources.start_clock_window(), 30)
+            delay, callback = timer.call_args.args
+            self.assertEqual(delay, 150)
+            callback(*timer.call_args.kwargs['args'])
+            window.request_stop.assert_called_once_with()
+            window.finish.assert_not_called()
+            self.assertNotIn(timing_inputs.RESOURCE_CLOCK_ROLE, self.run.artifacts)
+            resources.finish()
+            timer.return_value.cancel.assert_called_once_with()
+            timer.return_value.join.assert_called_once_with(timeout=1)
+            window.finish.assert_called_once_with()
+            self.assertEqual(resources.clock_errors, ['R04 resource clock deadline reached'])
+
+    def test_resource_clock_join_interruption_still_finalizes_observers(self):
+        resources = self.capture.resources
+        with (patch.object(timing_inputs.clock, 'Window') as create,
+              patch.object(timing_inputs.threading, 'Timer') as timer):
+            window = create.return_value
+            window.files = {}
+            timer.return_value.join.side_effect = KeyboardInterrupt
+            resources.start_clock_window()
+            with self.assertRaises(KeyboardInterrupt):
+                resources.finish_clock_window()
+            resources.finish_clock_window()
+        window.finish.assert_called_once_with()
+        self.assertIn(timing_inputs.RESOURCE_CLOCK_ROLE, self.run.artifacts)
+
+    def test_resource_clock_partial_start_and_prebaseline_stop_are_finalized(self):
+        for failed in (True, False):
+            with self.subTest(failed=failed), patch.object(timing_inputs.clock, 'Window') as create:
+                resources = timing_inputs.Resources(self.run)
+                self.run.artifacts.pop(timing_inputs.RESOURCE_CLOCK_ROLE, None)
+                window = create.return_value
+                window.files = {}
+                if failed:
+                    window.start.side_effect = OSError('worker observer not ready')
+                self.assertEqual(resources.start_clock_window(), 10 if failed else 30)
+                resources.finish()  # Also used when settling is interrupted before baseline.
+                window.finish.assert_called_once_with()
+                self.assertEqual(bool(resources.clock_errors), failed)
+                self.assertFalse(resources.samples)
+
     def test_current_capture_brackets_both_guest_os_reads_on_raw_owner_clock(self):
         resources = self.capture.resources
         resources.begin()
@@ -163,7 +229,7 @@ class KataResourceInputTests(unittest.TestCase):
         self.assertEqual(sample['error']['detail'], 'read failed')
         self.assertIsNone(self.run.phase_deadline)
 
-    def resource_bundle(self, root, fault, *, clocked=False):
+    def resource_bundle(self, root, fault, *, clocked=False, with_window=False):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
         result['placements'] = [{'vm_id': 2, 'runtime_node': 'worker',
                                  'guest_name': 'worker', 'role': 'worker'}]
@@ -224,6 +290,8 @@ class KataResourceInputTests(unittest.TestCase):
             record['samples'][1]['commands'][5]['owner_raw_after_ns'] = 2**63-1
             receipt = json.dumps(record).encode()
         (root/paths['resource-inputs.json']).write_bytes(receipt)
+        if with_window:
+            self.add_resource_clock_receipts(root, paths, result, json.loads(receipt), fault=fault)
         with commands.open('wb') as stream:
             stream.writelines(original[:-1])
             for index, (row, argv) in enumerate(zip(self.resources.commands, self.calls)):
@@ -243,6 +311,62 @@ class KataResourceInputTests(unittest.TestCase):
         (root/'result.json').unlink()
         result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
                                          artifact_paths=paths)
+
+    def add_resource_clock_receipts(self, root, paths, result, resource, *, fault):
+        base = analysis.timestamp('2026-11-25T00:00:00Z')
+        left = resource['samples'][0]['owner_before_ns']-10**9
+        right = resource['samples'][-1]['owner_after_ns']+10**9
+        if fault == 'clock-fence':
+            left += 10**9
+        files = {}
+        for vm_id, identity in self.run.node_identities.items():
+            name = 'node-'+str(vm_id)
+            body = observation(name, identity['node_uid'], identity['boot_id'])
+            boot = resource['owner_boot_id']
+            body['run_id'] = result['run_id'].replace('-', '')
+            body['reference']['boot_id'] = body['owner_boot_id_after'] = boot
+            for index, row in enumerate(body['samples']):
+                raw = left+(right-left)*index//9
+                step = 3 if fault == 'clock-precision' else 4
+                wall = base+(-20+step*index)*10**9
+                if index == 9 and fault == 'clock-precision':
+                    wall = base+10_500_000_000
+                row.update(before_ns=raw, after_ns=raw+5)
+                row['response'] = json.dumps({**json.loads(row['response']), 'wall_ns': wall})+'\n'
+            body['final']['wall_ns'] = base+17*10**9
+            body['final_raw'] = json.dumps(body['final'])+'\n'
+            role = 'resource-clock-'+name+'.json'
+            paths[role] = 'benchmark/'+role
+            raw = json.dumps(body).encode()
+            (root/paths[role]).write_bytes(raw)
+            files[name] = {'path': paths[role], 'bytes': len(raw), 'sha256': analysis.sha(raw)}
+        if fault == 'clock-pin':
+            files['node-1'] = files['node-2']
+        role = timing_inputs.RESOURCE_CLOCK_ROLE
+        paths[role] = 'benchmark/'+role
+        (root/paths[role]).write_text(json.dumps({'kind': timing_inputs.RESOURCE_CLOCK_KIND,
+                                                'errors': [], 'clock_files': files}))
+
+    def test_resource_clock_replay_reports_precision_fences_and_custody(self):
+        for fault, text in ((None, ''), ('clock-pin', 'pin differs'),
+                            ('clock-fence', 'outside owner clock fences'),
+                            ('clock-precision', 'outside provisional wall ranges')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.resource_bundle(root, fault, clocked=True, with_window=True)
+                report = trace.r04_coverage(root)['resource_replay']
+                self.assertEqual(report['status'], 'observations_verified')
+                result = report['clock_window']
+                self.assertFalse(result['producer_clock_qualified'])
+                if fault:
+                    self.assertEqual(result['status'], 'held')
+                    self.assertIn(text, result['holds'][0])
+                else:
+                    self.assertEqual(result['status'], 'enclosures_observed')
+                    self.assertEqual(result['samples'][1]['sample'], 2)
+                if fault == 'clock-precision':
+                    self.assertEqual(len(result['samples'][1]
+                                         ['metrics_outside_provisional_wall_range']), 6)
 
     def test_resource_replay_authenticates_raw_rows_after_move(self):
         with tempfile.TemporaryDirectory() as temporary:
