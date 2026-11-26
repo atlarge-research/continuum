@@ -930,7 +930,7 @@ class KataTimingInputTests(unittest.TestCase):
                         run.proofs = dict.fromkeys(range(100))
                 def start_resources():
                     events.append('resources.clock.start')
-                    return 30
+                    return 45
                 collector = SimpleNamespace(started=False, resources=SimpleNamespace(
                     start_clock_window=start_resources,
                     finish_clock_window=lambda: events.append('resources.clock.finish'),
@@ -995,8 +995,8 @@ class KataTimingInputTests(unittest.TestCase):
                 self.assertLess(events.index('warmup'), events.index('cleanup'))
                 self.assertLess(events.index('cleanup'), events.index('resources.clock.start'))
                 self.assertLess(events.index('resources.clock.start'),
-                                events.index(('settle', 30)))
-                self.assertLess(events.index(('settle', 30)), events.index('resources.baseline'))
+                                events.index(('settle', 45)))
+                self.assertLess(events.index(('settle', 45)), events.index('resources.baseline'))
                 self.assertLess(events.index('resources.baseline'), begin_index)
                 self.assertLess(begin_index, events.index('measured'))
                 self.assertEqual(events[end_index+1:end_index+3],

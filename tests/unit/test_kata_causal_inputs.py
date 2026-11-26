@@ -14,13 +14,14 @@ import unittest
 from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
+from modules.benchmarks.execution import CaptureFailure
 from modules.benchmarks.empty_kata import timing_inputs, trace
 from projects.columbo import analysis
 from tests.unit.test_empty_clock import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
 
-class KataResourceInputTests(unittest.TestCase):
+class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
     """Boundary resource reads never delay binding with a catch-up sampler."""
 
     def setUp(self):
@@ -49,15 +50,22 @@ class KataResourceInputTests(unittest.TestCase):
         patch.object(self.run, 'command', side_effect=self.command).start()
 
     def command(self, guest, arguments, *, timeout):
-        self.assertEqual(guest, self.run.worker if len(self.calls) % 8 == 5
-                         and arguments[-1] == timing_inputs.RESOURCE_OS_CLOCKED
-                         else self.run.controller)
+        if guest == self.run.worker:
+            self.assertEqual(arguments[-1], timing_inputs.RESOURCE_OS_CLOCKED)
         self.assertLessEqual(timeout, 3)
-        self.assertLessEqual(self.run.phase_deadline, self.now[0]+3)
+        self.assertLessEqual(self.run.phase_deadline, self.now[0]+5)
         self.calls.append(arguments)
         self.guests.append(guest.vm_id)
         self.run.serial += 1
         prefix = f'command-{self.run.serial:04d}'
+        worker_timeout = self.fault == 'transport-timeout' and guest == self.run.worker
+        first_timeout = self.fault == 'timeout-before-submit' and arguments[-3:] == (
+            'nodes', '-o', 'json')
+        if worker_timeout or first_timeout:
+            self.run.save(prefix+'.stdout', b'partial')
+            self.run.save(prefix+'.stderr', b'')
+            error = TimeoutError('scoped worker transport timeout')
+            raise CaptureFailure(error, b'partial', b'') from error
         if self.fault == 'timeout':
             self.run.save(prefix+'.stdout', b'partial')
             raise TimeoutError('finite resource command deadline')
@@ -139,7 +147,7 @@ class KataResourceInputTests(unittest.TestCase):
             window = create.return_value
             window.closed = False
             window.files = {}
-            self.assertEqual(resources.start_clock_window(), 30)
+            self.assertEqual(resources.start_clock_window(), 45)
             window.start.assert_called_once_with()
             resources.begin()
             self.now[0] = 150
@@ -156,7 +164,7 @@ class KataResourceInputTests(unittest.TestCase):
               patch.object(timing_inputs.threading, 'Timer') as timer):
             window = create.return_value
             window.files = {}
-            self.assertEqual(resources.start_clock_window(), 30)
+            self.assertEqual(resources.start_clock_window(), 45)
             delay, callback = timer.call_args.args
             self.assertEqual(delay, 150)
             callback(*timer.call_args.kwargs['args'])
@@ -192,11 +200,31 @@ class KataResourceInputTests(unittest.TestCase):
                 window.files = {}
                 if failed:
                     window.start.side_effect = OSError('worker observer not ready')
-                self.assertEqual(resources.start_clock_window(), 10 if failed else 30)
+                self.assertEqual(resources.start_clock_window(), 10 if failed else 45)
                 resources.finish()  # Also used when settling is interrupted before baseline.
                 window.finish.assert_called_once_with()
                 self.assertEqual(bool(resources.clock_errors), failed)
                 self.assertFalse(resources.samples)
+
+    def test_clocked_capture_resumes_at_next_boundary_after_native_timeout(self):
+        resources = self.capture.resources
+        resources.begin()
+        self.run.current = {'uid': 'fixture-job'}
+        self.fault = 'transport-timeout'
+        self.now[0] = 10
+        capture = SimpleNamespace(causal_starts={}, check_window=lambda: True, causal_deadline=100)
+        resources.due(capture)
+        self.assertFalse(resources.stopped)
+        self.assertEqual({item['distinct'] for item in resources.sources.values()}, {1})
+        self.fault = None
+        self.now[0] = 11
+        resources.due(capture)
+        self.assertEqual(len(resources.samples), 2)
+        self.now[0] = 15
+        resources.due(capture)
+        self.assertEqual(len(resources.samples), 3)
+        self.assertEqual({item['distinct'] for item in resources.sources.values()}, {2})
+        self.assertIsNone(self.run.phase_deadline)
 
     def test_current_capture_brackets_both_guest_os_reads_on_raw_owner_clock(self):
         resources = self.capture.resources
@@ -245,6 +273,11 @@ class KataResourceInputTests(unittest.TestCase):
             b'I1124 11:43:43.277588   22601 kubectl.go:32] '
             b'%!s(int64=1795517023277576043) [CONTINUUM] 0400\n')
         self.run.serial = len(original)
+        if fault == 'timeout-before-submit':
+            late = 'command-3999'
+            for suffix in ('stdin', 'stdout', 'stderr'):
+                paths[late+'.'+suffix] = paths.pop(submit+'.'+suffix)
+            original[-1] = json.dumps({**json.loads(original[-1]), 'receipt': late}).encode()+b'\n'
         self.resources = timing_inputs.Resources(self.run, clocked=clocked)
         self.run.artifacts.clear()
         self.calls.clear()
@@ -255,7 +288,9 @@ class KataResourceInputTests(unittest.TestCase):
         self.resources.begin()
         self.now[0] = 10
         self.run.current = {'uid': 'fixture-job'}
-        self.fault = fault if fault in {'missing', 'timeout'} else None
+        recovering = fault in {'transport-timeout', 'timeout-binding', 'timeout-before-submit'}
+        self.fault = 'transport-timeout' if recovering and fault != 'timeout-before-submit' else (
+            fault if fault in {'missing', 'timeout', 'timeout-before-submit'} else None)
         clock_ticks = iter(range(1, 19))
 
         def owner_now():
@@ -267,9 +302,20 @@ class KataResourceInputTests(unittest.TestCase):
             if fault == 'owner-end':
                 guards.enter_context(patch.object(self.resources, 'owner_now', owner_now))
             self.resources.acquire('measured_boundary')
+        if recovering:
+            self.fault = None
+            self.now[0] = 15
+            self.resources.acquire('measured_boundary')
         self.resources.stop('all_starts', clocks_closed=True)
         self.resources.finish()
         for index, row in enumerate(self.resources.commands):
+            if 'timeout' in row:
+                name = row['timeout']
+                paths[row['receipt']+'.timeout.json'] = name
+                raw = (self.run.directory/name).read_bytes()
+                if fault == 'timeout-binding':
+                    raw = json.dumps({**json.loads(raw), 'vm_id': 1}).encode()
+                (root/name).write_bytes(raw)
             for suffix, name in row['streams'].items():
                 paths[row['receipt']+'.'+suffix] = name
                 raw = (self.run.directory/name).read_bytes()
@@ -301,6 +347,8 @@ class KataResourceInputTests(unittest.TestCase):
                     stream.write(b'{"receipt":"command-4000"}\n')
                 if fault == 'timeout' and index == 7:
                     break  # Native capture failure saves partial bytes without a log row.
+                if 'timeout' in row:
+                    continue
                 stream.write(json.dumps({'receipt': row['receipt'],
                     'vm_id': 3-self.guests[index] if (fault == 'foreign-command' and index == 0
                                   or fault == 'wrong-worker-vm' and index == 13)
@@ -367,6 +415,56 @@ class KataResourceInputTests(unittest.TestCase):
                 if fault == 'clock-precision':
                     self.assertEqual(len(result['samples'][1]
                                          ['metrics_outside_provisional_wall_range']), 6)
+
+    def test_resource_timeout_replay_preserves_ordinals_and_later_observations(self):
+        for fault, error in (('transport-timeout', None),
+                             ('timeout-binding', 'R04 resource timeout command differs'),
+                             ('timeout-before-submit',
+                              'R04 resource timeout precedes measured submission')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.resource_bundle(root, fault, clocked=True, with_window=True)
+                report = trace.r04_coverage(root)['resource_replay']
+                self.assertEqual(report['status'], 'held')
+                self.assertFalse(report['continuous_coverage'])
+                if error:
+                    self.assertEqual(len(report['samples']), 1)
+                    self.assertIn(error, report['holds'])
+                    continue
+                self.assertEqual(report['timeout_gaps'], [2])
+                self.assertEqual(report['sample_attempts'], [1, 3])
+                self.assertEqual(set(report['advancing_scrapes'].values()), {2})
+                self.assertEqual([row['sample'] for row in report['clock_window']['samples']],
+                                 [1, 3])
+
+    def test_clock_loss_during_scoped_timeout_ends_capture(self):
+        resources = self.capture.resources
+        resources.begin()
+        self.run.current = {'uid': 'fixture-job'}
+        self.fault = 'transport-timeout'
+        self.now[0] = 10
+        anchor = resources.samples[0]['owner_after_ns']
+        stamps = [anchor+index for index in range(1, 14)]+[OSError('owner clock lost')]
+        with patch.object(resources, 'owner_now', side_effect=stamps):
+            resources.acquire('measured_boundary')
+        self.assertTrue(resources.stopped)
+        self.assertEqual(resources.recovered_timeouts, 0)
+        self.assertNotIn('owner_after_ns', resources.samples[-1])
+        self.assertEqual([error['type'] for error in resources.errors],
+                         ['CaptureFailure', 'OSError'])
+
+    def test_third_scoped_timeout_ends_resource_capture(self):
+        resources = self.capture.resources
+        resources.begin()
+        self.run.current = {'uid': 'fixture-job'}
+        self.fault = 'transport-timeout'
+        for index, tick in enumerate((10, 15, 20)):
+            self.now[0] = tick
+            resources.acquire('measured_boundary')
+            self.assertEqual(resources.stopped, index == 2)
+        self.assertEqual(resources.recovered_timeouts, 2)
+        self.assertEqual(len(resources.errors), 3)
+        self.assertFalse(resources.samples[-1].get('resume_after_timeout'))
 
     def test_resource_replay_authenticates_raw_rows_after_move(self):
         with tempfile.TemporaryDirectory() as temporary:

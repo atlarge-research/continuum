@@ -6,16 +6,21 @@ from types import SimpleNamespace
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty.trace import require
 from modules.benchmarks.empty_kata.timing_inputs import (
-    RAW_CLOCK, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, Resources)
+    RAW_CLOCK, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, RESOURCE_READ_LIMIT,
+    RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT, Resources)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
 READ_CAP = 8 * 1024 * 1024
-STDOUT_CAP = 4 * 1024 * 1024
-STREAM_CAP = 256 * 1024
+STDOUT_CAP = RESOURCE_READ_LIMIT
+STREAM_CAP = RESOURCE_STREAM_LIMIT
 RECEIPT = re.compile(r'command-[0-9]{4}')
 WINDOW_UNITS_NS = {'ns': 1, 'us': 1000, 'ms': 10**6, 's': 10**9,
                    'm': 60*10**9, 'h': 3600*10**9}
+
+
+class _RecordedTimeout(Exception):
+    """End one replayed attempt after its authenticated partial command."""
 
 
 class _Replay(Resources):
@@ -25,8 +30,11 @@ class _Replay(Resources):
         super().__init__(driver, clocked=clocked)
         self.inputs = inputs
         self.submission_line = submission_line
+        self.submission_label = None
         self.baseline = False
         self.last_line = -1
+        self.last_serial = 0
+        self.timeout_label = None
         lines = inputs.read('commands.jsonl').splitlines()
         require(len(lines) <= 2048, 'R04 resource command index bound')
         self.index = {}
@@ -35,6 +43,8 @@ class _Replay(Resources):
             label = command['receipt']
             require(label not in self.index, 'R04 duplicate resource command receipt')
             self.index[label] = (number, command)
+            if number == submission_line:
+                self.submission_label = label
         self.responses = iter(())
 
     def command(self, arguments, *, guest=None):
@@ -42,6 +52,12 @@ class _Replay(Resources):
         guest = guest or self.driver.controller
         label = binding['receipt']
         require(RECEIPT.fullmatch(label) is not None, 'R04 resource command name differs')
+        serial = int(label[-4:])
+        require(serial > self.last_serial, 'R04 resource command serial differs')
+        self.last_serial = serial
+        if label == self.timeout_label:
+            self.replay_timeout(binding, guest.vm_id, arguments)
+        require('timeout' not in binding, 'R04 timeout binding on successful command')
         number, command = self.index[label]
         in_phase = (number < self.submission_line if self.baseline
                     else number > self.submission_line)
@@ -52,18 +68,43 @@ class _Replay(Resources):
                 and type(command['returncode']) is int and command['returncode'] == 0
                 and command['argv'] == list(arguments), 'R04 resource command differs')
         self.last_line = number
+        raw, error = self.streams(binding)
+        require(not error or arguments[0] == '/usr/bin/kubectl'
+                and accept_kubectl_trace_stderr(error), 'R04 resource command stderr differs')
+        return analysis.decode(raw)
+
+    def streams(self, binding):
+        """Authenticate and charge both normal and partial streams."""
+        label = binding['receipt']
         roles = {suffix: label+'.'+suffix for suffix in ('stdout', 'stderr')}
         paths = {suffix: self.inputs.artifacts[role]['path'] for suffix, role in roles.items()}
         require(binding['streams'] == paths, 'R04 resource command stream paths differ')
         raw = self.inputs.read(roles['stdout'], STREAM_CAP)
         error = self.inputs.read(roles['stderr'], STREAM_CAP)
-        require(not error or arguments[0] == '/usr/bin/kubectl'
-                and accept_kubectl_trace_stderr(error), 'R04 resource command stderr differs')
         self.read_bytes += len(raw)
         require(self.read_bytes <= STDOUT_CAP, 'R04 resource stdout budget exceeded')
-        return analysis.decode(raw)
+        return raw, error
 
-    def sample(self, recorded):
+    def replay_timeout(self, binding, vm_id, arguments):
+        """Verify only the failed command's scope and bytes, then skip its observations."""
+        label = binding['receipt']
+        require(self.submission_label is not None and RECEIPT.fullmatch(self.submission_label)
+                and int(label[-4:]) > int(self.submission_label[-4:]),
+                'R04 resource timeout precedes measured submission')
+        role = label+'.timeout.json'
+        require(label not in self.index
+                and binding['timeout'] == self.inputs.artifacts[role]['path'],
+                'R04 resource timeout stream binding differs')
+        recorded = analysis.decode(self.inputs.read(role, 8192))
+        counterpart = {'kind': RESOURCE_TIMEOUT_KIND, 'receipt': label,
+                       'vm_id': vm_id, 'argv': list(arguments)}
+        # pylint: disable-next=unidiomatic-typecheck
+        require(recorded == counterpart and type(recorded['vm_id']) is int,
+            'R04 resource timeout command differs')
+        self.streams(binding)
+        raise _RecordedTimeout
+
+    def sample(self, recorded, *, gap=False):
         """Rebuild one sample from its original bracket responses."""
         require(not {'controller_os', 'worker_os'} & recorded.keys(),
                 'R04 embedded guest OS projection differs')
@@ -71,9 +112,19 @@ class _Replay(Resources):
                 'R04 legacy resource sample contains clocked fields')
         self.baseline = recorded['relation'] == 'baseline_before_timing_begin'
         commands = recorded['commands']
-        require(len(commands) == self.command_count, 'R04 resource bracket command count differs')
-        lines = [self.index[row['receipt']][0] for row in commands]
-        require(lines == list(range(lines[0], lines[0]+self.command_count)),
+        if gap:
+            require(1 <= len(commands) <= self.command_count,
+                    'R04 partial resource command count differs')
+            serials = [int(row['receipt'][-4:]) for row in commands]
+            require(serials == list(range(serials[0], serials[0]+len(serials))),
+                    'R04 partial resource commands are not contiguous')
+        else:
+            require(len(commands) == self.command_count,
+                    'R04 resource bracket command count differs')
+        self.timeout_label = commands[-1]['receipt'] if gap else None
+        successful = commands[:-1] if gap else commands
+        lines = [self.index[row['receipt']][0] for row in successful]
+        require(not lines or lines == list(range(lines[0], lines[0]+len(lines))),
                 'R04 resource bracket commands are not contiguous')
         if self.clocked:
             require(recorded['owner_clock'] == RAW_CLOCK, 'R04 resource owner clock differs')
@@ -85,7 +136,13 @@ class _Replay(Resources):
                 end = after
         self.responses = iter(commands)
         replayed = {'sources': {}, 'missing': []}
-        os_values = self.read_sample(replayed)
+        snapshot = self.observation_state() if gap else None
+        try:
+            os_values = self.read_sample(replayed)
+        except _RecordedTimeout:
+            self.restore_observations(snapshot)
+            return {}
+        require(not gap, 'R04 missing replayed timeout')
         require(all(recorded[key] == value for key, value in replayed.items()),
                 'R04 recorded resource observations differ from raw responses')
         return os_values
@@ -146,17 +203,18 @@ def _clock_projection(inputs, nodes, reader, report):
                     and observer['reference']['boot_id'] == report['owner_boot_id'],
                     'R04 resource clock Node/boot differs')
             windows[vm_id] = observer['samples'][0], observer['samples'][-1]
-        _clock_coverage(result, windows, reader.driver, report['samples'])
+        _clock_coverage(result, windows, reader.driver, report['samples'],
+                        attempts=report.get('sample_attempts'))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
         result['holds'].append((str(error) or type(error).__name__)[:512])
     return result
 
 
-def _clock_coverage(result, windows, driver, samples):
+def _clock_coverage(result, windows, driver, samples, *, attempts=None):
     """Keep numeric Metrics coverage explicitly separate from clock attribution."""
     begin = max(left['after_ns'] for left, _right in windows.values())
     end = min(right['before_ns'] for _left, right in windows.values())
-    for index, sample in enumerate(samples, 1):
+    for index, sample in zip(attempts or range(1, len(samples)+1), samples):
         owner = begin <= sample['owner_before_ns'] <= sample['owner_after_ns'] <= end
         outside = []
         for source, observation in sorted(sample['sources'].items()):
@@ -179,6 +237,7 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
     """Recover complete discrete samples and retain any partial tail as a hold."""
     projection = inputs.projection(READ_CAP)
     reader = None
+    gaps, attempts = [], []
     report = {'status': 'held', 'samples': [], 'advancing_scrapes': {}, 'holds': [],
               'continuous_coverage': False, 'clock_qualified': False,
               'csv_families_qualified': False}
@@ -216,7 +275,8 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
                     and (relation == 'measured_boundary'
                     or relation == 'after_causal_clock_shutdown'
                     and index == len(recorded['samples']) - 1), 'R04 resource Job or phase differs')
-            if 'error' in sample:
+            gap = sample.get('resume_after_timeout') is True
+            if 'error' in sample and not gap:
                 require(index == len(recorded['samples']) - 1,
                         'R04 resource error must end capture')
                 report['holds'].append('Native resource sample ended with an error')
@@ -225,10 +285,20 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
             before, after = (analysis.integer(sample[key]) for key in
                              ('owner_before_ns', 'owner_after_ns'))
             require(0 < before <= after and end <= before, 'R04 resource brackets differ')
+            if gap:
+                require(clocked and attempts and relation == 'measured_boundary'
+                        and sample['error']['type'] == 'CaptureFailure'
+                        and sample['error'] in recorded['errors']
+                        and len(gaps) < RESOURCE_TIMEOUT_LIMIT, 'R04 resource timeout gap differs')
+                reader.sample(sample, gap=True)
+                gaps.append(index+1)
+                end, starts = after, observed
+                continue
             os_values = reader.sample(sample)
             require(reader.identities == recorded['identities'],
                     'R04 resource summary identity differs')
             report['samples'].append({**sample, **os_values})
+            attempts.append(index+1)
             end, starts = after, observed
             report['advancing_scrapes'] = {
                 source: row['distinct'] for source, row in reader.sources.items()
@@ -249,6 +319,10 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
     except (KeyError, TypeError, ValueError, AttributeError, OSError, StopIteration,
             UnicodeError, RecursionError) as error:
         report['holds'].append((str(error) or type(error).__name__)[:512])
+    if gaps:
+        report['timeout_gaps'] = gaps
+        report['sample_attempts'] = attempts
+        report['holds'].append('Resource capture skipped timed-out attempts')
     if RESOURCE_CLOCK_ROLE in inputs.artifacts:
         if reader is None:
             report['clock_window'] = {'status': 'held', 'samples': [],

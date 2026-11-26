@@ -5,11 +5,13 @@
 
 import base64
 import re
+from subprocess import TimeoutExpired
 import threading
 import time
 from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks.execution import CaptureFailure
 from modules.benchmarks.empty import runtime as r03, trace
 from modules.benchmarks.empty import clock
 from modules.software.kubecontrol.node_artifact import verify_node_artifact
@@ -49,7 +51,11 @@ RESOURCE_KINDS = ('KataR04RawResourceInputs', 'KataR04RawResourceInputsV2')
 RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 RESOURCE_CLOCK_ROLE = 'resource-clock-window.json'
 RESOURCE_CLOCK_KIND = 'KataR04ResourceClockWindow'
-RESOURCE_SETTLE_SECONDS = 30
+RESOURCE_SETTLE_SECONDS = 45
+RESOURCE_TIMEOUT_LIMIT = 2
+RESOURCE_STREAM_LIMIT = 256*1024
+RESOURCE_READ_LIMIT = 4*1024*1024
+RESOURCE_TIMEOUT_KIND = 'KataR04ResourceCommandTimeout'
 RESOURCE_CLOCK_SECONDS = 150
 OS_READS = ('stat', 'meminfo', 'free')
 RESOURCE_OS_CLOCKED = r'''
@@ -101,6 +107,7 @@ class Resources:
         self.clock_deadline = None
         self.clock_finished = False
         self.clock_errors = []
+        self.recovered_timeouts = 0
         self.clock_expired = threading.Event()
         self.clock_timer = None
         self.os_ends = {}
@@ -117,13 +124,28 @@ class Resources:
     def command(self, arguments, *, guest=None):
         """Keep original scoped receipts, with no duplicate raw artifact aliases."""
         serial, raw = self.driver.serial, None
+        timeout = False
         guest = guest or self.driver.controller
         before = self.owner_now() if self.clocked else None
         try:
             raw = self.driver.command(guest, arguments, timeout=3)
+        except CaptureFailure as failure:
+            timeout = (self.clocked
+                       and isinstance(failure.__cause__, (TimeoutError, TimeoutExpired))
+                       and max(len(failure.stdout), len(failure.stderr)) <= RESOURCE_STREAM_LIMIT)
+            raise
         finally:
             self.record_command(serial, before, raw is not None)
-        trace.require(len(raw) <= 256*1024 and self.read_bytes <= 4*1024*1024,
+            if timeout and self.driver.serial > serial and self.read_bytes <= RESOURCE_READ_LIMIT:
+                binding = self.commands[-1]
+                if ('owner_raw_after_ns' in binding
+                        and set(binding['streams']) == {'stdout', 'stderr'}):
+                    role = binding['receipt']+'.timeout.json'
+                    receipt = {'kind': RESOURCE_TIMEOUT_KIND, 'receipt': binding['receipt'],
+                               'vm_id': guest.vm_id, 'argv': list(arguments)}
+                    self.driver.save(role, canonical_json(receipt))
+                    binding['timeout'] = self.driver.artifacts[role]
+        trace.require(len(raw) <= RESOURCE_STREAM_LIMIT and self.read_bytes <= RESOURCE_READ_LIMIT,
                       'R04 resource read budget exceeded')
         return analysis.decode(raw)
 
@@ -378,7 +400,7 @@ class Resources:
         self.stopped, self.stop_reason = True, 'resource_capture_failed'
 
     def acquire(self, relation, deadline=None):
-        """One three-second aggregate acquisition; errors hold only resource evidence."""
+        """Sample within the phase fences; a proved transport timeout can leave a gap."""
         if len(self.samples) >= 32:
             self.stopped, self.stop_reason = True, 'fixed_sample_cap'
             return
@@ -389,10 +411,13 @@ class Resources:
                   'job_uid': self.driver.current.get('uid') if self.driver.current
                       and relation != 'baseline_before_timing_begin' else None}
         previous, start = self.driver.phase_deadline, len(self.commands)
+        snapshot = self.observation_state()
+        previous_errors = len(self.errors)
         if self.clocked:
             sample['owner_clock'] = RAW_CLOCK
         self.driver.phase_deadline = min(previous or float('inf'), deadline or float('inf'),
-                                         self.clock_deadline or float('inf'), before+3)
+                                         self.clock_deadline or float('inf'),
+                                         before+(5 if self.clocked else 3))
         try:
             sample.update(owner_before_ns=self.owner_now(), owner_wall_before_ns=time.time_ns())
             trace.require(self.driver.serial+self.command_count <= 4096-512,
@@ -407,7 +432,25 @@ class Resources:
             except Exception as error:
                 self.acquisition_failed(error, sample)
             sample['commands'] = self.commands[start:]
+            verified_baseline = self.samples and 'error' not in self.samples[0]
+            confirmed_timeout = (len(self.errors) == previous_errors+1
+                                 and 'owner_after_ns' in sample and sample['commands']
+                                 and 'timeout' in sample['commands'][-1])
+            if (relation == 'measured_boundary' and verified_baseline and confirmed_timeout
+                    and self.recovered_timeouts < RESOURCE_TIMEOUT_LIMIT):
+                self.restore_observations(snapshot)
+                self.recovered_timeouts += 1
+                sample['resume_after_timeout'] = True
+                self.stopped, self.stop_reason = False, None
             self.samples.append(sample)
+
+    def observation_state(self):
+        """Snapshot accepted producer and OS progress before any new reads."""
+        return self.identities, self.sources.copy(), self.os_ends.copy()
+
+    def restore_observations(self, snapshot):
+        """Discard incomplete observations while retaining command receipts and byte charges."""
+        self.identities, self.sources, self.os_ends = snapshot
 
     def begin(self):
         """Baseline after warmup settling, before the measured timing preflight."""
