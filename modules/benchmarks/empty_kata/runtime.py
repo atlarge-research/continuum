@@ -1080,7 +1080,7 @@ class _Run:
         for start in range(0, len(paths), 16):
             batch = paths[start:start+16]
             value = json.loads(self.command(self.worker,
-                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.TRACES),
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.R04_RAW_TRACES),
                 payload=canonical_json({'paths': batch}), timeout=30))
             trace.require('error_type' not in value and len(value['responses']) == len(batch),
                           'Current collector batch failed or is incomplete')
@@ -1111,7 +1111,8 @@ class _Run:
                             current['container_id'], current['sandbox_id'])))
                 if selected:
                     documents = self.trace_documents([
-                        '/api/traces/'+anchor['trace_id'] for _uid, _current, anchor in selected])
+                        '/api/traces/'+anchor['trace_id']+'?raw=true'
+                        for _uid, _current, anchor in selected])
                     for (uid, current, anchor), document in zip(selected, documents):
                         final = trace.anchor(document, current['container_id'],
                                              current['sandbox_id'])

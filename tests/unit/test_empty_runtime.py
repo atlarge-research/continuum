@@ -14,6 +14,7 @@ import io
 import base64
 import hashlib
 import json
+import shlex
 import sys
 from pathlib import Path
 import tempfile
@@ -247,14 +248,15 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 def open(self, url, timeout):
                     self_test.assertLessEqual(timeout, 5)
                     parsed = urlsplit(url)
-                    if parsed.query:
+                    if parsed.path == '/api/traces':
                         tags = json.loads(parse_qs(parsed.query)['tags'][0])
                         tid = f'{int(tags["container_id"], 16):032x}'
                     else:
+                        self_test.assertEqual(parsed.query, 'raw=true')
                         tid = parsed.path.rsplit('/', 1)[-1]
                     return Response(json.dumps(documents[tid]).encode())
             self_test = self
-            def capture(_argv, payload, timeout):
+            def capture(argv, payload, timeout):
                 self.assertLessEqual(timeout, 30)
                 paths = json.loads(payload)['paths']
                 calls.append(paths)
@@ -262,7 +264,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 with (patch('sys.stdin', io.StringIO(payload.decode())),
                       patch('sys.stdout', output),
                       patch('urllib.request.build_opener', return_value=Opener())):
-                    exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+                    program = shlex.split(argv[-1])[-1]
+                    exec(compile(program, '<fixed trace reads>', 'exec'), {})
                 return 0, output.getvalue().encode(), b''
             with (patch.object(run, 'collector'),
                   patch.object(kata_runtime.execution, 'capture', side_effect=capture)):
@@ -289,9 +292,9 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 worker = SimpleNamespace(vm_id=2, name='worker_user', ip='192.0.2.2')
                 run = kata_runtime._Run(root, deployment, None, worker, REF,
                                        PIN['config_digest'], {}, REF, 'owner', applications=100)
-                paths = ['/api/traces/'+f'{index+1:032x}' for index in range(20)]
+                paths = ['/api/traces/'+f'{index+1:032x}'+'?raw=true' for index in range(20)]
                 captured = []
-                def capture(_argv, payload, _timeout):
+                def capture(argv, payload, _timeout):
                     requested = json.loads(payload)['paths']
                     captured.append(requested)
                     rows = [{'path': path, 'body': base64.b64encode(b'{}').decode()}
@@ -310,7 +313,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                         with (patch('sys.stdin', io.StringIO(payload.decode())),
                               patch('sys.stdout', output),
                               patch('urllib.request.build_opener', return_value=opener)):
-                            exec(compile(kata_trace.TRACES, '<fixed trace reads>', 'exec'), {})
+                            program = shlex.split(argv[-1])[-1]
+                            exec(compile(program, '<fixed trace reads>', 'exec'), {})
                         value = json.loads(output.getvalue())
                         self.assertEqual(value['error_type'], 'AssertionError')
                         self.assertEqual(len(base64.b64decode(value['responses'][0]['body'])),

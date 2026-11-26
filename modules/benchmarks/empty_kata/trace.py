@@ -16,7 +16,7 @@ from modules.benchmarks.empty.trace import require
 from projects.columbo import analysis
 
 CID = re.compile(r'[0-9a-f]{64}')
-R04_BUNDLE_CAP = 256 * 1024 * 1024
+R04_BUNDLE_CAP = 320 * 1024 * 1024
 R04_READ_CAP = 64 * 1024 * 1024
 R04_NATIVE_CAP = 32 * 1024 * 1024
 R04_PHASE_READ_CAP = 32 * 1024 * 1024
@@ -736,29 +736,19 @@ def _r04_phase_export(inputs, pods, worker, causal):
         commands_raw = inputs.read('commands.jsonl')
         commands = commands_raw.splitlines()
         require(len(commands) <= 2048, 'R04 trace command count bound')
-        rows = {}
+        rows, raw_query = {}, None
         for number, line in enumerate(commands, 1):
             command = analysis.decode(line)
             prefix = command['receipt']
-            if prefix+'.stdin' not in inputs.artifacts:
+            request = _r04_trace_request(inputs, command, worker)
+            if request is None:
                 continue
-            try:
-                request = inputs.document(prefix+'.stdin')
-            except ValueError:
-                continue
-            if not isinstance(request, dict) or set(request) != {'paths'}:
-                continue
-            paths = request['paths']
-            require(type(paths) is list and 1 <= len(paths) <= 100
-                    and all(type(path) is str and len(path) <= 2048 for path in paths)
-                    and len(set(paths)) == len(paths), 'R04 trace request paths differ')
-            exact = [path for path in paths if path.startswith('/api/traces/')]
+            paths, is_raw, exact = request
             if not exact:
                 continue
-            require(type(command['vm_id']) is int and command['vm_id'] == worker
-                    and type(command['returncode']) is int and command['returncode'] == 0
-                    and command['argv'] == ['sudo', '-n', '/usr/bin/python3', '-I', '-B',
-                                            '-c', TRACES]
+            require(raw_query is None or raw_query == is_raw, 'R04 mixed exact trace query modes')
+            raw_query = is_raw
+            require(type(command['returncode']) is int and command['returncode'] == 0
                     and not inputs.read(prefix+'.stderr'), 'R04 trace native command differs')
             raw = inputs.read(prefix+'.stdout', R04_NATIVE_CAP)
             document = analysis.decode(raw)
@@ -768,7 +758,7 @@ def _r04_phase_export(inputs, pods, worker, causal):
             for index, response in enumerate(document['responses']):
                 if response['path'] not in exact:
                     continue
-                trace_id = response['path'].removeprefix('/api/traces/')
+                trace_id = exact[response['path']]
                 require(trace_id in by_trace and trace_id not in rows,
                         'R04 missing/duplicate/foreign exact trace identity')
                 uid = by_trace[trace_id]
@@ -796,11 +786,54 @@ def _r04_phase_export(inputs, pods, worker, causal):
                 key=lambda row: row['pod_uid']),
             'proof': {'file': inputs.artifacts['trace-proof.json']['path'],
                       'file_sha256': inputs.artifacts['trace-proof.json']['sha256'][7:]}}
+        if raw_query:
+            report['kata']['jaeger_query'] = 'raw'
     except (ValueError, KeyError, TypeError, OSError, UnicodeError, RecursionError) as error:
         report['errors'].append('KATA: '+str(error)[:512])
     report['kata'].update(incremental_read_cap_bytes=R04_PHASE_READ_CAP,
                          incremental_read_bytes=R04_PHASE_READ_CAP-inputs.remaining)
     return report
+
+
+def _r04_trace_request(inputs, command, worker):
+    """Bind each recorded path to the fixed legacy or raw Jaeger command."""
+    # Native command JSON must reject booleans as integer VM identifiers.
+    # pylint: disable=unidiomatic-typecheck
+    argv = command['argv']
+    known = argv and argv[-1] in (TRACES, R04_RAW_TRACES)
+    role = command['receipt']+'.stdin'
+    if role not in inputs.artifacts:
+        require(not known, 'R04 trace request missing')
+        return None
+    try:
+        request = inputs.document(role)
+    except ValueError:
+        require(not known, 'R04 trace request unreadable')
+        return None
+    if not isinstance(request, dict) or set(request) != {'paths'}:
+        require(not known, 'R04 trace request shape differs')
+        return None
+    paths = request['paths']
+    require(type(paths) is list and 1 <= len(paths) <= 100
+            and all(type(path) is str and len(path) <= 2048 for path in paths)
+            and len(set(paths)) == len(paths), 'R04 trace request paths differ')
+    if not known and not any(path.startswith('/api/traces/') for path in paths):
+        return None
+    require(argv[:-1] == ['sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c']
+            and known
+            and type(command['vm_id']) is int and command['vm_id'] == worker,
+            'R04 trace native command differs')
+    raw = argv[-1] == R04_RAW_TRACES
+    pattern = r'/api/traces/([0-9a-f]{16}|[0-9a-f]{32})' + (r'\?raw=true' if raw else '')
+    exact = {}
+    for path in paths:
+        match = re.fullmatch(pattern, path)
+        if match:
+            exact[path] = match[1]
+        else:
+            require(re.fullmatch(r'/api/traces\?[A-Za-z0-9%_.~=&+-]+', path),
+                    'R04 trace request path differs from native program')
+    return paths, raw, exact
 
 
 def r04_coverage(directory):
@@ -998,6 +1031,10 @@ try:
 except BaseException as error:out['error_type']=type(error).__name__
 print(json.dumps(out))
 '''
+
+# Keep the original program bytes for archived native command receipts.
+R04_RAW_TRACES = TRACES.replace(
+    '[0-9a-f]{32})|', r'[0-9a-f]{32})\\?raw=true|', 1)
 
 # One finite read batch, run as the existing guest root observer. The caller still
 # validates every native response and retains this exact complete response.

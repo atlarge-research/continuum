@@ -3,6 +3,7 @@
 # pylint: disable=protected-access,missing-function-docstring,too-many-locals
 import base64
 from copy import deepcopy
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -37,7 +38,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
         return {'data': [{'traceID': trace_id, 'spans': spans,
                           'processes': {'p1': {'serviceName': 'kata'}}}]}
 
-    def phase_fixture(self, root, fault=None):
+    def phase_fixture(self, root, fault=None, *, extra_commands=()):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
         completed = json.loads((root/paths['measured.completed.json']).read_bytes())
         proofs, responses = {}, []
@@ -56,6 +57,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
         if fault:
             fault(documents, command)
         commands = (root/paths['commands.jsonl']).read_bytes()+json.dumps(command).encode()+b'\n'
+        commands += b''.join(json.dumps(row).encode()+b'\n' for row in extra_commands)
         (root/paths['commands.jsonl']).write_bytes(commands)
         for role, value in documents.items():
             paths[role] = 'benchmark/'+role
@@ -161,6 +163,55 @@ class KataSuccessorCoverageTests(unittest.TestCase):
                 self.assertEqual(coverage['applications'], 100)
                 self.assertEqual(coverage['phase_export']['kata']['status'], 'held')
                 self.assertEqual(coverage['phase_export']['kata']['rows'], [])
+
+    def test_raw_query_requires_consistent_program_paths_and_trace_identity(self):
+        for variant in ('raw', 'old_program', 'plain', 'mixed', 'wrong_query',
+                        'escaped', 'wrong_response', 'duplicate_id', 'foreign_only'):
+            with self.subTest(variant=variant), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                extra_commands = []
+
+                def change(documents, command, *, mode, extra):
+                    command['argv'][-1] = (trace.TRACES if mode == 'old_program'
+                                           else trace.R04_RAW_TRACES)
+                    responses = documents['command-9000.stdout']['responses']
+                    if mode == 'mixed':
+                        response = responses.pop()
+                        documents['command-9001.stdin'] = {'paths': [response['path']]}
+                        documents['command-9001.stdout'] = {'responses': [response]}
+                        documents['command-9001.stderr'] = b''
+                        extra.append({**command, 'receipt': 'command-9001',
+                                      'argv': [*command['argv'][:-1], trace.TRACES]})
+                    if mode != 'plain':
+                        for row in responses:
+                            row['path'] += '?raw=true'
+                    if mode == 'wrong_query':
+                        responses[0]['path'] += '&other=1'
+                    if mode == 'escaped':
+                        responses[0]['path'] = responses[0]['path'].replace('traces/', 'traces%2F')
+                    if mode == 'duplicate_id':
+                        responses[0]['path'] = responses[1]['path']
+                    documents['command-9000.stdin']['paths'] = [row['path'] for row in responses]
+                    if mode == 'wrong_response':
+                        responses[0]['path'] = responses[0]['path'].removesuffix('?raw=true')
+                    if mode == 'foreign_only':
+                        documents['command-9001.stdin'] = {'paths': ['//foreign.example']}
+                        extra.append({**command, 'receipt': 'command-9001'})
+
+                self.phase_fixture(root, partial(change, mode=variant, extra=extra_commands),
+                                   extra_commands=extra_commands)
+                coverage = trace.r04_coverage(root)
+                report = coverage['phase_export']['kata']
+                self.assertEqual(coverage['applications'], 100)
+                if variant == 'raw':
+                    self.assertEqual(report.get('jaeger_query'), 'raw')
+                    self.assertEqual(len(report['rows']), 100)
+                else:
+                    self.assertEqual(report['status'], 'held')
+                    self.assertEqual(report['rows'], [])
+                    self.assertNotIn('jaeger_query', report)
+                self.assertFalse(coverage['clock_qualified'])
+                self.assertFalse(coverage['csv_families_qualified'])
 
     def fixture(self, root, fault=None, submission_fault=None):
         job_uid = '12345678-1234-4234-8234-123456789abc'

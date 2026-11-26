@@ -444,6 +444,24 @@ class KataOfflineCoverageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'bound'):
                 kata_trace.r04_coverage(root)
 
+    def test_manifest_aggregate_cap_includes_real_pilot_size_but_remains_finite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            artifacts = {str(i): {'size': 32*1024*1024} for i in range(10)}
+            for extra in (0, 1):
+                with self.subTest(extra=extra):
+                    declared = {'artifacts': {**artifacts, 'tail': {'size': extra}}}
+                    (root/'result.json').write_text(json.dumps(declared))
+                    with patch.object(result_bundle, 'load_result_bundle',
+                                      return_value=declared) as authenticate:
+                        if extra:
+                            with self.assertRaisesRegex(ValueError, 'R04 bundle byte bound'):
+                                kata_trace._R04Inputs(root)
+                            authenticate.assert_not_called()
+                        else:
+                            self.assertEqual(kata_trace._R04Inputs(root).receipt, declared)
+                            authenticate.assert_called_once_with(root)
+
 
 class KataTimingInputTests(unittest.TestCase):
     def setUp(self):
