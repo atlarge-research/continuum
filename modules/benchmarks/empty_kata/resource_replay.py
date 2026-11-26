@@ -1,10 +1,10 @@
-"""Authenticate R04 Kubernetes and controller OS resource observations offline."""
+"""Authenticate R04 Kubernetes and guest OS resource observations offline."""
 
 import re
 from types import SimpleNamespace
 
 from modules.benchmarks.empty.trace import require
-from modules.benchmarks.empty_kata.timing_inputs import Resources
+from modules.benchmarks.empty_kata.timing_inputs import RAW_CLOCK, RESOURCE_KINDS, Resources
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -17,8 +17,8 @@ RECEIPT = re.compile(r'command-[0-9]{4}')
 class _Replay(Resources):
     """Use the live sample checks with bounded, authenticated command responses."""
 
-    def __init__(self, inputs, driver, submission_line):
-        super().__init__(driver)
+    def __init__(self, inputs, driver, submission_line, *, clocked):
+        super().__init__(driver, clocked=clocked)
         self.inputs = inputs
         self.submission_line = submission_line
         self.baseline = False
@@ -33,8 +33,9 @@ class _Replay(Resources):
             self.index[label] = (number, command)
         self.responses = iter(())
 
-    def command(self, arguments):
+    def command(self, arguments, *, guest=None):
         binding = next(self.responses)
+        guest = guest or self.driver.controller
         label = binding['receipt']
         require(RECEIPT.fullmatch(label) is not None, 'R04 resource command name differs')
         number, command = self.index[label]
@@ -43,7 +44,7 @@ class _Replay(Resources):
         # Reject booleans as JSON VM IDs and exit codes.
         # pylint: disable=unidiomatic-typecheck
         require(number > self.last_line and in_phase and type(command['vm_id']) is int
-                and command['vm_id'] == self.driver.controller.vm_id
+                and command['vm_id'] == guest.vm_id
                 and type(command['returncode']) is int and command['returncode'] == 0
                 and command['argv'] == list(arguments), 'R04 resource command differs')
         self.last_line = number
@@ -60,12 +61,24 @@ class _Replay(Resources):
 
     def sample(self, recorded):
         """Rebuild one sample from its original bracket responses."""
+        require(not {'controller_os', 'worker_os'} & recorded.keys(),
+                'R04 embedded guest OS projection differs')
+        require(self.clocked or not {'owner_clock', 'worker_os_units'} & recorded.keys(),
+                'R04 legacy resource sample contains clocked fields')
         self.baseline = recorded['relation'] == 'baseline_before_timing_begin'
         commands = recorded['commands']
-        require(len(commands) == 7, 'R04 resource bracket command count differs')
+        require(len(commands) == self.command_count, 'R04 resource bracket command count differs')
         lines = [self.index[row['receipt']][0] for row in commands]
-        require(lines == list(range(lines[0], lines[0]+7)),
+        require(lines == list(range(lines[0], lines[0]+self.command_count)),
                 'R04 resource bracket commands are not contiguous')
+        if self.clocked:
+            require(recorded['owner_clock'] == RAW_CLOCK, 'R04 resource owner clock differs')
+            end, ceiling = recorded['owner_before_ns'], recorded['owner_after_ns']
+            for command in commands:
+                before, after = (analysis.integer(command[key]) for key in
+                                 ('owner_raw_before_ns', 'owner_raw_after_ns'))
+                require(end <= before <= after <= ceiling, 'R04 owner command bracket differs')
+                end = after
         self.responses = iter(commands)
         replayed = {'sources': {}, 'missing': []}
         os_values = self.read_sample(replayed)
@@ -99,26 +112,27 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
         raw = projection.read('resource-inputs.json', 512 * 1024)
         recorded = analysis.decode(raw)
         report['resource_inputs_sha256'] = analysis.sha(raw)
-        require(recorded['kind'] == 'KataR04RawResourceInputs'
+        require(recorded['kind'] in RESOURCE_KINDS
                 and isinstance(recorded['samples'], list) and 1 <= len(recorded['samples']) <= 32
                 and isinstance(recorded['errors'], list)
                 and isinstance(recorded['owner_boot_id'], str) and recorded['owner_boot_id']
                 and (owner_boot is None or recorded['owner_boot_id'] == owner_boot),
                 'R04 resource receipt shape or owner boot differs')
         report['owner_boot_id'] = recorded['owner_boot_id']
+        clocked = recorded['kind'] == RESOURCE_KINDS[1]
+        if clocked:
+            require(recorded['owner_clock'] == RAW_CLOCK, 'R04 resource owner clock differs')
+            report['owner_clock'] = RAW_CLOCK
         placement, = [row['runtime_node'] for row in inputs.receipt['placements']
                       if row['role'] == 'worker' and row['vm_id'] == worker]
         driver = _driver(recorded['identities'], nodes, controller, worker, placement)
         require(submission is not None, 'Missing authenticated R04 resource Job submission')
-        reader = _Replay(projection, driver, submission['command']['line'])
+        reader = _Replay(projection, driver, submission['command']['line'], clocked=clocked)
         end = starts = 0
         for index, sample in enumerate(recorded['samples']):
             relation = sample['relation']
-            before, after = (analysis.integer(sample[key]) for key in
-                             ('owner_before_ns', 'owner_after_ns'))
             observed = analysis.integer(sample['authenticated_starts_observed'])
-            require(0 < before <= after and end <= before and starts <= observed <= 100,
-                    'R04 resource observation brackets differ')
+            require(starts <= observed <= 100, 'R04 resource observed Start count differs')
             if index == 0:
                 require(relation == 'baseline_before_timing_begin' and sample['job_uid'] is None
                         and observed == 0,
@@ -134,10 +148,13 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
                 report['holds'].append('Native resource sample ended with an error')
                 report['partial_sample'] = index + 1
                 break
+            before, after = (analysis.integer(sample[key]) for key in
+                             ('owner_before_ns', 'owner_after_ns'))
+            require(0 < before <= after and end <= before, 'R04 resource brackets differ')
             os_values = reader.sample(sample)
             require(reader.identities == recorded['identities'],
                     'R04 resource summary identity differs')
-            report['samples'].append({**sample, 'controller_os': os_values})
+            report['samples'].append({**sample, **os_values})
             end, starts = after, observed
             report['advancing_scrapes'] = {
                 source: row['distinct'] for source, row in reader.sources.items()

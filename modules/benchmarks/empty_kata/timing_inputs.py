@@ -44,11 +44,55 @@ print(json.dumps(out,sort_keys=True))
 '''
 
 
+RESOURCE_KINDS = ('KataR04RawResourceInputs', 'KataR04RawResourceInputsV2')
+RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
+OS_READS = ('stat', 'meminfo', 'free')
+RESOURCE_OS_CLOCKED = r'''
+import json,os,subprocess,time
+def read(path):
+ with open(path,'rb') as stream: raw=stream.read(65537)
+ assert 0<len(raw)<=65536
+ return raw.decode('ascii')
+def raw():
+ return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+def timed(key,reader):
+ lower=raw(); before=time.time_ns()
+ value=reader()
+ after=time.time_ns(); upper=raw()
+ out['read_brackets'][key]=[lower,before,after,upper]
+ return value
+out={'read_brackets':{}}
+try:
+ boot=read('/proc/sys/kernel/random/boot_id').strip();out['boot_id']=boot
+ out['stat']=timed('stat',lambda:read('/proc/stat'))
+ out['meminfo']=timed('meminfo',lambda:read('/proc/meminfo'))
+ out['clock_ticks_per_second']=os.sysconf('SC_CLK_TCK')
+ result=timed('free',lambda:subprocess.run(['/usr/bin/env','LC_ALL=C','/usr/bin/free','--bytes'],
+  stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=1,check=False))
+ out['free']=result.stdout.decode('ascii');out['free_stderr']=result.stderr.decode('ascii')
+ out['free_returncode']=result.returncode
+ assert result.returncode==0 and not result.stderr and 0<len(result.stdout)<=65536
+ out['boot_id_after']=read('/proc/sys/kernel/random/boot_id').strip()
+ assert out['boot_id_after']==boot
+except Exception as error:out['error_type']=type(error).__name__
+print(json.dumps(out,sort_keys=True))
+'''
+
+
+def _owner_raw_ns():
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+
 class Resources:
     """Finite raw resource reads subordinate to the existing hundred-Pod Start capture."""
 
-    def __init__(self, driver):
+    def __init__(self, driver, *, clocked=True):
         self.driver = driver
+        self.clocked = clocked
+        self.command_count = 8 if clocked else 7
+        self.owner_now = _owner_raw_ns if clocked else time.monotonic_ns
+        self.owner_boot_id = None
+        self.os_ends = {}
         self.started = self.stopped = False
         self.identities = None
         self.samples, self.errors, self.sources = [], [], {}
@@ -59,24 +103,37 @@ class Resources:
         self.starts_observed = 0
         self.final_relation = 'not_requested'
 
-    def command(self, arguments):
+    def command(self, arguments, *, guest=None):
         """Keep original scoped receipts, with no duplicate raw artifact aliases."""
         serial, raw = self.driver.serial, None
+        guest = guest or self.driver.controller
+        before = self.owner_now() if self.clocked else None
         try:
-            raw = self.driver.command(self.driver.controller, arguments, timeout=3)
+            raw = self.driver.command(guest, arguments, timeout=3)
         finally:
-            if self.driver.serial > serial:
-                prefix = f'command-{self.driver.serial:04d}'
-                self.commands.append({'receipt': prefix, 'streams': {
-                    suffix: self.driver.artifacts[prefix+'.'+suffix]
-                    for suffix in ('stdout', 'stderr')
-                    if prefix+'.'+suffix in self.driver.artifacts}})
-                if prefix+'.stdout' in self.driver.artifacts:
-                    self.read_bytes += (self.driver.directory/
-                        self.driver.artifacts[prefix+'.stdout']).stat().st_size
+            self.record_command(serial, before, raw is not None)
         trace.require(len(raw) <= 256*1024 and self.read_bytes <= 4*1024*1024,
                       'R04 resource read budget exceeded')
         return analysis.decode(raw)
+
+    def record_command(self, serial, before, succeeded):
+        """Keep native streams even when the owner clock cannot close their bracket."""
+        if self.driver.serial == serial:
+            return
+        prefix = f'command-{self.driver.serial:04d}'
+        binding = {'receipt': prefix, 'streams': {
+            suffix: self.driver.artifacts[prefix+'.'+suffix]
+            for suffix in ('stdout', 'stderr') if prefix+'.'+suffix in self.driver.artifacts}}
+        self.commands.append(binding)
+        if 'stdout' in binding['streams']:
+            self.read_bytes += (self.driver.directory/binding['streams']['stdout']).stat().st_size
+        if self.clocked:
+            binding['owner_raw_before_ns'] = before
+            try:
+                binding['owner_raw_after_ns'] = self.owner_now()
+            except OSError:
+                if succeeded:
+                    raise
 
     def kube(self, *arguments):
         """Fresh controller API reads bypass the timing component listing cache."""
@@ -173,23 +230,18 @@ class Resources:
             sample['sources'][source] = {'timestamp_ns': stamp, 'timestamp': record['timestamp'],
                 'window': record['window'], 'usage': usages[0], 'advancing': advancing}
 
-    def read_sample(self, sample):
-        """Read and validate one complete identity-bracketed resource sample."""
-        sample['identities'] = self.identity()
-        self.metrics(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'),
-                     'nodes', sample)
-        self.metrics(self.kube('get', '--raw',
-            '/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods'), 'pods', sample)
-        os_record = self.command(('/usr/bin/python3', '-I', '-B', '-c', RESOURCE_OS))
-        trace.require('error_type' not in os_record, 'R04 controller resource OS read failed')
+    def read_os(self, guest):
+        """Bind original OS values and local read brackets to this guest boot."""
+        script = RESOURCE_OS_CLOCKED if self.clocked else RESOURCE_OS
+        os_record = self.command(('/usr/bin/python3', '-I', '-B', '-c', script), guest=guest)
+        trace.require('error_type' not in os_record, 'R04 guest resource OS read failed')
         trace.require(analysis.integer(os_record['free_returncode']) == 0
-                      and os_record['free_stderr'] == '', 'R04 controller free read failed')
+                      and os_record['free_stderr'] == '', 'R04 guest free read failed')
         trace.require(os_record['boot_id'] == os_record['boot_id_after']
-            == self.identities['nodes'][
-            r03.shared._hostname(self.driver.controller)]['boot_id'],
-            'R04 controller resource OS boot changed')
-        trace.require(analysis.integer(os_record['clock_ticks_per_second']) > 0,
-                      'R04 resource CPU counter unit missing')
+            == self.identities['nodes'][r03.shared._hostname(guest)]['boot_id'],
+            'R04 guest resource OS boot changed')
+        ticks = analysis.integer(os_record['clock_ticks_per_second'])
+        trace.require(ticks > 0, 'R04 resource CPU counter unit missing')
         cpu, = re.findall(r'^cpu\s+([0-9 ]+)$', os_record['stat'], re.MULTILINE)
         trace.require(len(cpu.split()) >= 8, 'R04 incomplete /proc/stat CPU read')
         for key in ('MemTotal', 'MemFree', 'MemAvailable'):
@@ -197,12 +249,48 @@ class Resources:
                                          re.MULTILINE)) == 1, 'R04 incomplete meminfo')
         memory, = re.findall(r'^Mem:\s+([0-9 ]+)$', os_record['free'], re.MULTILINE)
         trace.require(len(memory.split()) == 6, 'R04 incomplete free byte output')
-        sample['os_units'] = {'stat': 'USER_HZ counters',
-            'clock_ticks_per_second': os_record['clock_ticks_per_second'],
+        units = {'stat': 'USER_HZ counters', 'clock_ticks_per_second': ticks,
             'free': 'bytes', 'meminfo': 'native kB'}
+        values = {'cpu_ticks': [int(value) for value in cpu.split()],
+                  'free_mem_row_bytes': [int(value) for value in memory.split()]}
+        if self.clocked:
+            brackets = os_record['read_brackets']
+            trace.require(set(brackets) == set(OS_READS), 'R04 guest OS reads differ')
+            raw_end, wall_end = self.os_ends.get(guest.vm_id, (0, 0))
+            for key in OS_READS:
+                bracket = brackets[key]
+                raw_before, wall_before, wall_after, raw_after = map(analysis.integer, bracket)
+                trace.require(0 < raw_before <= raw_after and raw_end <= raw_before
+                    and 0 < wall_before <= wall_after and wall_end <= wall_before,
+                    'R04 guest OS read bracket differs')
+                raw_end, wall_end = raw_after, wall_after
+            self.os_ends[guest.vm_id] = raw_end, wall_end
+            values.update(boot_id=os_record['boot_id'], read_brackets=brackets)
+        return units, values
+
+    def read_sample(self, sample):
+        """Read and validate one complete identity-bracketed resource sample."""
+        sample['identities'] = self.identity()
+        self.metrics(self.kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'),
+                     'nodes', sample)
+        self.metrics(self.kube('get', '--raw',
+            '/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods'), 'pods', sample)
+        units, values = self.read_os(self.driver.controller)
+        sample['os_units'] = units
+        observations = {'controller_os': values}
+        if self.clocked:
+            worker_units, observations['worker_os'] = self.read_os(self.driver.worker)
+            sample['worker_os_units'] = worker_units
         self.identity()
-        return {'cpu_ticks': [int(value) for value in cpu.split()],
-                'free_mem_row_bytes': [int(value) for value in memory.split()]}
+        return observations
+
+    def acquisition_failed(self, error, sample=None):
+        """Retain the first sample failure and hold subsequent resource reads."""
+        failure = {'type': type(error).__name__, 'detail': str(error)[:512]}
+        if sample is not None:
+            sample.setdefault('error', failure)
+        self.errors.append(failure)
+        self.stopped, self.stop_reason = True, 'resource_capture_failed'
 
     def acquire(self, relation, deadline=None):
         """One three-second aggregate acquisition; errors hold only resource evidence."""
@@ -211,31 +299,41 @@ class Resources:
             return
         before = time.monotonic()
         self.next_due = before+5
-        sample = {'relation': relation, 'owner_before_ns': time.monotonic_ns(),
-                  'owner_wall_before_ns': time.time_ns(), 'commands': [], 'missing': [],
+        sample = {'relation': relation, 'commands': [], 'missing': [],
                   'sources': {}, 'authenticated_starts_observed': self.starts_observed,
                   'job_uid': self.driver.current.get('uid') if self.driver.current
                       and relation != 'baseline_before_timing_begin' else None}
         previous, start = self.driver.phase_deadline, len(self.commands)
+        if self.clocked:
+            sample['owner_clock'] = RAW_CLOCK
         self.driver.phase_deadline = min(previous or float('inf'), deadline or float('inf'),
                                          before+3)
         try:
-            trace.require(self.driver.serial+7 <= 4096-512,
+            sample.update(owner_before_ns=self.owner_now(), owner_wall_before_ns=time.time_ns())
+            trace.require(self.driver.serial+self.command_count <= 4096-512,
                           'R04 resource capture leaves native command reserve')
             self.read_sample(sample)
         except Exception as error:
-            sample['error'] = {'type': type(error).__name__, 'detail': str(error)[:512]}
-            self.errors.append(sample['error'])
-            self.stopped, self.stop_reason = True, 'resource_capture_failed'
+            self.acquisition_failed(error, sample)
         finally:
             self.driver.phase_deadline = previous
-            sample.update(owner_after_ns=time.monotonic_ns(), owner_wall_after_ns=time.time_ns(),
-                          commands=self.commands[start:])
+            try:
+                sample.update(owner_after_ns=self.owner_now(), owner_wall_after_ns=time.time_ns())
+            except Exception as error:
+                self.acquisition_failed(error, sample)
+            sample['commands'] = self.commands[start:]
             self.samples.append(sample)
 
     def begin(self):
         """Baseline after warmup settling, before the measured timing preflight."""
         self.started = True
+        if self.clocked:
+            try:
+                self.owner_boot_id = clock.owner_boot()
+                trace.require(self.owner_boot_id, 'R04 resource owner boot missing')
+            except (OSError, ValueError) as error:
+                self.acquisition_failed(error)
+                return
         self.acquire('baseline_before_timing_begin')
 
     def due(self, capture):
@@ -261,6 +359,12 @@ class Resources:
         """Retain partial/gapped sources without deriving CPU or aligned CSVs."""
         if not self.started:
             return
+        if self.clocked:
+            try:
+                trace.require(self.owner_boot_id == clock.owner_boot(),
+                              'R04 resource owner boot changed')
+            except (OSError, ValueError) as error:
+                self.errors.append({'type': type(error).__name__, 'detail': str(error)[:512]})
         sources = self.sources
         expected = ([kind+'/'+name for kind in ('nodes', 'pods')
                      for name in self.identities[kind]] if self.identities else [])
@@ -274,14 +378,16 @@ class Resources:
                     and not holds)
         try:
             self.driver.save('resource-inputs.json', canonical_json({
-                'kind': 'KataR04RawResourceInputs', 'complete': complete,
+                'kind': RESOURCE_KINDS[self.clocked], 'complete': complete,
+                **({'owner_clock': RAW_CLOCK} if self.clocked else {}),
                 'samples': self.samples, 'identities': self.identities, 'errors': self.errors,
                 'holds': holds,
                 'advancing_scrapes': {key: row['distinct'] for key, row in sources.items()},
                 'stop_reason': self.stop_reason, 'max_samples': 32, 'minimum_spacing_seconds': 5,
                 'final_relation': self.final_relation,
                 'read_bytes': self.read_bytes, 'read_cap_bytes': 4*1024*1024,
-                'owner_boot_id': clock.owner_boot(), 'continuous_coverage': False,
+                'owner_boot_id': self.owner_boot_id if self.clocked else clock.owner_boot(),
+                'continuous_coverage': False,
                 'cpu_estimator': 'raw /proc/stat counters; legacy used top -bn1',
                 'cpu_delta_derived': False, 'first_cpu_delta': None,
                 'counter_policy': 'No deltas derived; later calculations must distinguish '

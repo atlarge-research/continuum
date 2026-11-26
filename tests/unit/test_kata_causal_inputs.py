@@ -28,8 +28,8 @@ class KataResourceInputTests(unittest.TestCase):
         self.addCleanup(peer.doCleanups)
         self.run, self.capture = peer.run, peer.capture
         self.run.controller.name, self.run.worker.name = 'controller', 'worker'
-        self.resources = self.capture.resources
-        self.now, self.calls, self.fault = [0], [], None
+        self.resources = timing_inputs.Resources(self.run, clocked=False)
+        self.now, self.calls, self.guests, self.fault = [0], [], [], None
         self.run.node_identities = {1: {'node_uid': 'controller-uid', 'boot_id': 'controller-boot'},
                                     2: {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}}
         self.nodes = {'items': [{'metadata': {'name': name, 'uid': name+'-uid'},
@@ -48,24 +48,32 @@ class KataResourceInputTests(unittest.TestCase):
         patch.object(self.run, 'command', side_effect=self.command).start()
 
     def command(self, guest, arguments, *, timeout):
-        self.assertEqual(guest, self.run.controller)
+        self.assertEqual(guest, self.run.worker if len(self.calls) % 8 == 5
+                         and arguments[-1] == timing_inputs.RESOURCE_OS_CLOCKED
+                         else self.run.controller)
         self.assertLessEqual(timeout, 3)
         self.assertLessEqual(self.run.phase_deadline, self.now[0]+3)
         self.calls.append(arguments)
+        self.guests.append(guest.vm_id)
         self.run.serial += 1
         prefix = f'command-{self.run.serial:04d}'
         if self.fault == 'timeout':
             self.run.save(prefix+'.stdout', b'partial')
             raise TimeoutError('finite resource command deadline')
-        if arguments[-1] == timing_inputs.RESOURCE_OS:
-            document = {'boot_id': 'controller-boot', 'stat': 'cpu 1 2 3 4 5 6 7 8 9 10\n',
-                'boot_id_after': 'controller-boot',
+        if arguments[-1] in (timing_inputs.RESOURCE_OS, timing_inputs.RESOURCE_OS_CLOCKED):
+            boot = guest.name+'-boot'
+            document = {'boot_id': boot, 'stat': 'cpu 1 2 3 4 5 6 7 8 9 10\n',
+                'boot_id_after': boot,
                 'clock_ticks_per_second': 100,
                 'free_returncode': 0, 'free_stderr': '',
                 'free': 'Mem: 1000 200 500 0 300 700\n',
                 'meminfo': 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'}
             if self.fault == 'os-boot':
                 document['boot_id'] = 'foreign'
+            if arguments[-1] == timing_inputs.RESOURCE_OS_CLOCKED:
+                base = 1000+100*int(self.now[0])
+                document['read_brackets'] = {key: list(range(base+4*i, base+4*i+4))
+                                             for i, key in enumerate(timing_inputs.OS_READS)}
         elif '--raw' not in arguments:
             document = deepcopy(self.pods if 'pods' in arguments else self.nodes)
             if (self.fault == 'changed' or self.fault == 'after-change'
@@ -124,7 +132,38 @@ class KataResourceInputTests(unittest.TestCase):
         self.assertFalse(saved['cpu_delta_derived'])
         self.assertIsNone(self.run.phase_deadline)
 
-    def resource_bundle(self, root, fault):
+    def test_current_capture_brackets_both_guest_os_reads_on_raw_owner_clock(self):
+        resources = self.capture.resources
+        resources.begin()
+        self.assertEqual(len(resources.samples[0]['commands']), 8)
+        self.assertIn('owner_raw_before_ns', resources.samples[0]['commands'][5])
+        self.assertEqual(resources.samples[0]['owner_clock'], 'CLOCK_MONOTONIC_RAW')
+        self.assertEqual(self.guests, [1, 1, 1, 1, 1, 2, 1, 1])
+
+    def test_unavailable_owner_clock_holds_optional_baseline(self):
+        resources = self.capture.resources
+        with patch.object(resources, 'owner_now', side_effect=OSError('raw clock unavailable')):
+            resources.begin()
+        self.assertTrue(resources.stopped)
+        self.assertEqual(self.calls, [])
+        self.assertIsNone(self.run.phase_deadline)
+        self.assertNotIn('owner_before_ns', resources.samples[0])
+        self.assertNotIn('owner_after_ns', resources.samples[0])
+        self.assertIn('raw clock unavailable', resources.samples[0]['error']['detail'])
+
+    def test_unavailable_owner_clock_keeps_collected_command_streams(self):
+        resources = self.capture.resources
+        with patch.object(resources, 'owner_now', side_effect=[1, 2, OSError('read failed'), 4]):
+            resources.begin()
+        sample, = resources.samples
+        command, = sample['commands']
+        self.assertEqual(set(command['streams']), {'stdout', 'stderr'})
+        self.assertEqual(command['owner_raw_before_ns'], 2)
+        self.assertNotIn('owner_raw_after_ns', command)
+        self.assertEqual(sample['error']['detail'], 'read failed')
+        self.assertIsNone(self.run.phase_deadline)
+
+    def resource_bundle(self, root, fault, *, clocked=False):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
         result['placements'] = [{'vm_id': 2, 'runtime_node': 'worker',
                                  'guest_name': 'worker', 'role': 'worker'}]
@@ -140,9 +179,10 @@ class KataResourceInputTests(unittest.TestCase):
             b'I1124 11:43:43.277588   22601 kubectl.go:32] '
             b'%!s(int64=1795517023277576043) [CONTINUUM] 0400\n')
         self.run.serial = len(original)
-        self.resources = timing_inputs.Resources(self.run)
+        self.resources = timing_inputs.Resources(self.run, clocked=clocked)
         self.run.artifacts.clear()
         self.calls.clear()
+        self.guests.clear()
         self.now[0] = 0
         self.run.current = None
         self.fault = None
@@ -150,7 +190,17 @@ class KataResourceInputTests(unittest.TestCase):
         self.now[0] = 10
         self.run.current = {'uid': 'fixture-job'}
         self.fault = fault if fault in {'missing', 'timeout'} else None
-        self.resources.acquire('measured_boundary')
+        clock_ticks = iter(range(1, 19))
+
+        def owner_now():
+            if next(clock_ticks) == 18:
+                raise OSError('raw clock unavailable after native reads')
+            return self.resources.samples[0]['owner_after_ns']+100
+
+        with contextlib.ExitStack() as guards:
+            if fault == 'owner-end':
+                guards.enter_context(patch.object(self.resources, 'owner_now', owner_now))
+            self.resources.acquire('measured_boundary')
         self.resources.stop('all_starts', clocks_closed=True)
         self.resources.finish()
         for index, row in enumerate(self.resources.commands):
@@ -159,21 +209,34 @@ class KataResourceInputTests(unittest.TestCase):
                 raw = (self.run.directory/name).read_bytes()
                 if fault == 'free-failure' and index == 11 and suffix == 'stdout':
                     raw = json.dumps({**json.loads(raw), 'free_returncode': 1}).encode()
+                if index == 13 and suffix == 'stdout' and fault in {'worker-boot', 'worker-read'}:
+                    record = json.loads(raw)
+                    if fault == 'worker-boot':
+                        record['boot_id'] = 'foreign'
+                    else:
+                        record['read_brackets']['free'].reverse()
+                    raw = json.dumps(record).encode()
                 (root/name).write_bytes(raw)
         paths['resource-inputs.json'] = 'benchmark/resource-inputs.json'
-        (root/paths['resource-inputs.json']).write_bytes(
-            (self.run.directory/paths['resource-inputs.json']).read_bytes())
+        receipt = (self.run.directory/paths['resource-inputs.json']).read_bytes()
+        if fault == 'owner-bracket':
+            record = json.loads(receipt)
+            record['samples'][1]['commands'][5]['owner_raw_after_ns'] = 2**63-1
+            receipt = json.dumps(record).encode()
+        (root/paths['resource-inputs.json']).write_bytes(receipt)
         with commands.open('wb') as stream:
             stream.writelines(original[:-1])
             for index, (row, argv) in enumerate(zip(self.resources.commands, self.calls)):
-                if index == 7 and fault != 'late-submission':
+                if index == self.resources.command_count and fault != 'late-submission':
                     stream.write(original[-1])
                 if index == 8 and fault == 'split-sample':
                     stream.write(b'{"receipt":"command-4000"}\n')
                 if fault == 'timeout' and index == 7:
                     break  # Native capture failure saves partial bytes without a log row.
                 stream.write(json.dumps({'receipt': row['receipt'],
-                    'vm_id': 2 if fault == 'foreign-command' and index == 0 else 1,
+                    'vm_id': 3-self.guests[index] if (fault == 'foreign-command' and index == 0
+                                  or fault == 'wrong-worker-vm' and index == 13)
+                             else self.guests[index],
                     'returncode': 0, 'argv': argv}).encode()+b'\n')
             if fault == 'late-submission':
                 stream.write(original[-1])
@@ -216,6 +279,32 @@ class KataResourceInputTests(unittest.TestCase):
                 if fault == 'free-failure':
                     self.assertIn('free read failed', report['holds'][0])
 
+    def test_clocked_resource_replay_binds_both_guests_and_native_brackets(self):
+        for fault, detail in ((None, ''), ('wrong-worker-vm', 'command differs'),
+                              ('worker-boot', 'OS boot changed'),
+                              ('worker-read', 'OS read bracket differs'),
+                              ('owner-bracket', 'owner command bracket differs'),
+                              ('owner-end', 'Native resource sample ended with an error')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                self.resource_bundle(Path(temporary), fault, clocked=True)
+                result = trace.r04_coverage(Path(temporary))
+                self.assertEqual(result['applications'], 100)
+                report = result['resource_replay']
+                self.assertEqual(report['owner_clock'], 'CLOCK_MONOTONIC_RAW')
+                self.assertFalse(report['clock_qualified'])
+                self.assertFalse(report['csv_families_qualified'])
+                self.assertEqual(len(report['samples']), 1 if fault else 2)
+                baseline = report['samples'][0]
+                self.assertEqual(baseline['controller_os']['boot_id'], 'controller-boot')
+                self.assertEqual(baseline['worker_os']['boot_id'], 'worker-boot')
+                self.assertEqual(baseline['worker_os']['read_brackets']['free'],
+                                 [1008, 1009, 1010, 1011])
+                if fault:
+                    self.assertEqual(report['status'], 'held')
+                    self.assertIn(detail, report['holds'][0])
+                else:
+                    self.assertEqual(report['status'], 'observations_verified')
+
     def test_missing_equal_metadata_and_conflicting_duplicate_samples_remain_explicit(self):
         self.fault = 'metadata-only'
         self.resources.begin()
@@ -234,7 +323,7 @@ class KataResourceInputTests(unittest.TestCase):
                       'os-boot',
                       'conflict'):
             with self.subTest(fault=fault):
-                self.resources = timing_inputs.Resources(self.run)
+                self.resources = timing_inputs.Resources(self.run, clocked=False)
                 self.fault = 'metadata-only'
                 self.now[0] = 0
                 self.resources.begin()
@@ -268,7 +357,7 @@ class KataResourceInputTests(unittest.TestCase):
         self.resources.acquire('measured_boundary')
         self.assertEqual(len(self.calls), 7)
         self.assertEqual(self.resources.stop_reason, 'fixed_sample_cap')
-        self.resources = timing_inputs.Resources(self.run)
+        self.resources = timing_inputs.Resources(self.run, clocked=False)
         self.resources.read_bytes = 4*1024*1024
         self.resources.begin()
         self.assertEqual(len(self.calls), 8)
