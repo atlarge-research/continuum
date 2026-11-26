@@ -74,7 +74,29 @@ The independently reviewed development refresh on exact `3397d14` accounts for a
 
 The approved archive of the Figure 1 helper brings the exact v2 list to 289 absent and 130 tracked paths. Its bytes match historical blob `0178956e255557c0fde445ae0b5e8880b5665f3f`. The archived comparison used an assumed Google Cloud CSV. The selected Columbo R03 slice has its own maintained trace procedure. [Archived helper](https://github.com/atlarge-research/continuum/blob/862b42139564b959596f762fe848b57ddd124c9e/scripts/fig1.py) · [Columbo project](../projects/columbo/README.md)
 
-Refresh the inventory for the final candidate. After `dd744c2`, `f1fd0d7` removed two obsolete flags from all 30 shipped experiment YAMLs and changed test carriers. Subsequent cleanup work changed test carriers again. Reclassify new reproduction and platform inputs, verify each required equivalent, and resolve the historical dispositions against the approved scope. Keep each earlier inventory bound to its original source. [Clean-cut packet](rework_kickoff.md#integration-and-release)
+### CUT readback on 8c769c3
+
+The readback verified all 419 v2 candidate blobs and all 11 separately approved OpenFaaS image-build addendum blobs against their pinned Git sources. Of the v2 paths, 289 are absent, 127 have their approved blob and three have changed blobs. All 11 addendum paths are absent. The 130 tracked v2 paths comprise 120 ports and ten archives, including the three changed blobs below. Of the 133 port rows in v2, 13 are already absent. Each port still requires the replacement and consumer evidence specified by its row. [Approval rules](rework_milestone_release_plan.md#2-approved-consolidated-policies)
+
+| Changed archive path | Current dependency or evidence required |
+| --- | --- |
+| `legacy/input/configuration/ini_parser.py` | Retain while the model reproduction driver imports the historical INI reader and runtime tests exercise its provider boundary. |
+| `scripts/replicate_paper.py` | Retain historical source attribution pending owner review of the selected replacement measurements and provenance. |
+| `tests/unit/test_legacy_execution.py` | Retain inventory projection and software/benchmark envelope coverage while the planner and application still call the guards. |
+
+The seven matching archive paths include the projection and execution adapters and the projection tests, which still serve current callers or coverage. The remaining files are the historical Kata notes, its two batch drivers and the model reproduction driver. Their selected reproduction and attribution checks remain open. The private record preserves the exact conditions and targets for each approval row.
+
+All 257 historical source blobs verified, including 131 proposed ports and 126 proposed archives. At their original checkout paths, 139 are absent and 118 retain their original blobs. Of the 46 tracked experiment and profile YAMLs, 43 carry forward their proposed treatment. The remaining three have these retained dispositions. [Operator workflow](configuration_reference.md#seven-vm-retained-knative-release-case)
+
+| Added shipped YAML | Retained role |
+| --- | --- |
+| `configs/experiments/ops-serverless-retained-knative-seed.yaml` | Seven-VM operator template for the infrastructure and software predecessor. |
+| `configs/experiments/ops-serverless-retained-knative.yaml` | Benchmark-only operator template for the authenticated predecessor and 600 matched outcomes. |
+| `configs/profiles/software/k8s-knative135.yaml` | Pinned Kubernetes v1.35.0 and Serving/Kourier 1.24.0 profile used by retained Knative and FAST Figure 7. |
+
+The node4 SCOPE evidence is `day1-dadeebd-20261126.bPotFQUT/cut-8c769c3/reconciliation.json`, SHA-256 `7c8aae0b5de78a53b3721de39109105c91d5e050210409f174664b143d0f379c`. The sibling readbacks preserve source identities, path status and shipped YAML coverage. The OpenFaaS addendum source SHA-256 is `6ec4e1b7db2589078300873d12cb54fa10cd5c0cef6abcc2b1658dce4d426e11`. Native qualification and independently reviewed removal eligibility remain open.
+
+Refresh the inventory for the final candidate. Verify each required equivalent and resolve the historical dispositions against the approved scope. Keep each earlier inventory bound to its original source. [Clean-cut packet](rework_kickoff.md#integration-and-release)
 
 The QEMU-20261106 engineering refresh binds clean `dd744c20c23c5a6364785da231cf38055584150e` and accounts for 363 rows and 135 exclusions, with zero unaccounted paths. All 310 input hashes, raw declarations and parser facts match v15 after comparing the three source paths relative to their respective checkouts. Nine existing fixture/support carriers changed, four were added and the only changed exclusion was `ansible.cfg`. All four preserved extractor tests passed. The original worktree evidence location was `logs/overnight-qemu-20261106/configuration-inventory-dd744c2/`. Its manifest SHA-256 is `662b53e2c9c8c427d035b102ee905225a63f2ef5ef54d61e2c73163a8d00e63a`. The 257 historical dispositions remain open, and the table above continues to describe the frozen v15 release snapshot. [Overnight evidence availability](rework_release_handoff.md#engineering-checkpoint--november-6-2026)
 
