@@ -131,6 +131,23 @@ def timestamp(text):
                    + int((match[2] or "").ljust(9, "0")))
 
 
+def metrics_interval(observation):
+    """Return all possible endpoints of an encoded Kubernetes Metrics window."""
+    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)', observation['window'])
+    require(match is not None, 'Metrics window unit differs')
+    value, unit = match.groups()
+    units = {'ns': 1, 'us': 1000, 'ms': 10**6, 's': 10**9,
+             'm': 60*10**9, 'h': 3600*10**9}
+    whole, _, fraction = value.partition('.')
+    duration, remainder = divmod(int(whole+fraction)*units[unit], 10**len(fraction))
+    require(duration > 0 and remainder == 0, 'Metrics window precision differs')
+    text = observation['timestamp']
+    stamp = timestamp(text)
+    decimals = re.search(r'\.(\d{1,9})', text)
+    precision = 10**(9-len(decimals[1])) if decimals else 10**9
+    return stamp-duration, stamp+precision-1
+
+
 def parse_event(text):
     """Preserve actual recovered payload shapes, including Go's int64 format wrapper."""
     klog = (r"[IWEF](?:0[1-9]|1[0-2])(?:0[1-9]|[12][0-9]|3[01]) "

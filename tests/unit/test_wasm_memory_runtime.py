@@ -1565,6 +1565,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 saved = json.loads((run.directory/'benchmark/loaded.json').read_bytes())
                 self.assertFalse(saved['continuous_coverage'])
                 self.assertFalse(saved['producer_window_enclosed'])
+                self.assertEqual(saved['clock_capture']['reference'], 'CLOCK_MONOTONIC_RAW')
                 if fault is None:
                     self.assertEqual(len(saved['observations']), 8)
                     self.assertEqual(clock[0], 40)

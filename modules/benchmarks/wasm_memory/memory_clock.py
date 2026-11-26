@@ -1,0 +1,277 @@
+"""Capture and replay provisional clock enclosure for the R12 memory control."""
+
+from pathlib import Path
+import re
+import time
+
+from modules.benchmarks import result_bundle
+from modules.benchmarks.empty import clock
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from projects.columbo import analysis
+
+RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
+PHASES = ('baseline', 'loaded')
+KUBE = ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s']
+METRICS_NODE = '/apis/metrics.k8s.io/v1beta1/nodes'
+METRICS_PODS = '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'
+FREE = ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes')
+MEMINFO = ('/usr/bin/cat', '/proc/meminfo')
+ROLE_CAP = 2*1024*1024
+
+
+class PhaseClock:
+    """One optional, finite foreground window on the phase's exact worker."""
+
+    def __init__(self, run, phase):
+        self.run, self.phase = run, phase
+        self.name = 'node-'+str(run.worker.vm_id)
+        self.window = None
+        self.errors = []
+        self.commands = {}
+
+    def start(self, nodes, worker):
+        """Start before the phase deadline so observers cannot shorten collection."""
+        try:
+            node, = [row for row in nodes if row['metadata']['name'] == worker]
+            self.window = clock.Window(self.run.deployment, [(self.run.worker, node)],
+                self.run.directory.name,
+                lambda name, raw: self.run.save(self.phase+'-'+name, raw), sample_interval=.25)
+            self.window.start()
+        except Exception as error:
+            self.errors.append('clock.start: '+str(error)[:240])
+            self.retire()
+
+    def stamp(self):
+        """Leave the existing functional sampler available on owner clock failure."""
+        try:
+            return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        except OSError as error:
+            if not self.errors:
+                self.errors.append('owner.clock: '+str(error)[:240])
+            return None
+
+    def measure(self, key, command, *args, **kwargs):
+        """Bracket one original native receipt and return its bytes unchanged."""
+        before, serial = self.stamp(), self.run.serial
+        raw = command(*args, **kwargs)
+        after = self.stamp()
+        if self.run.serial == serial+1 and before is not None and after is not None:
+            self.commands[key] = {'receipt': f'command-{self.run.serial:04d}',
+                                  'before_ns': before, 'after_ns': after}
+        else:
+            self.commands.pop(key, None)
+        return raw
+
+    def retire(self):
+        """Preserve independent observer failures and let the phase keep its evidence."""
+        if self.window is not None and not self.window.closed:
+            try:
+                self.window.finish()
+            except Exception as error:
+                self.errors.append('clock.finish: '+str(error)[:240])
+
+    def receipt(self, before, after):
+        """Return a phase-local pin to the closed foreground observer."""
+        pin = self.window.files.get(self.name) if self.window is not None else None
+        return {'reference': RAW_CLOCK, 'before_ns': before, 'after_ns': after,
+                'errors': self.errors,
+                'clock': {**pin, 'path': 'benchmark/'+self.phase+'-'+pin['path']} if pin else None}
+
+
+def _artifact_reader(directory, result):
+    """Read selected roles within one bounded replay budget and recheck their digests."""
+    remaining = 8*1024*1024
+
+    def read(role):
+        nonlocal remaining
+        record = result['artifacts'][role]
+        analysis.require(record['path'] == 'benchmark/'+role, 'R12 memory artifact path differs')
+        raw = analysis.read_input(directory, {'path': record['path'], 'bytes': record['size'],
+            'sha256': record['sha256'][7:]}, remaining, ROLE_CAP)
+        remaining -= len(raw)
+        return raw
+
+    return read
+
+
+def _native_observation(read, log, observation, routes, previous):
+    """Verify selected raw requests, exact guest routing, ordered brackets and streams."""
+    receipts, output = observation['raw_commands'], {}
+    previous_end, previous_label = previous
+    analysis.require(set(receipts) == set(routes), 'R12 memory command set incomplete')
+    for key, (vm, argv) in routes.items():
+        row = receipts[key]
+        label = row['receipt']
+        before, after = (analysis.integer(row[name]) for name in ('before_ns', 'after_ns'))
+        record = log[label]
+        analysis.require(re.fullmatch(r'command-[0-9]{4}', label) is not None
+            and analysis.integer(record['vm_id']) == vm and record['argv'] == argv
+            and analysis.integer(record['returncode']) == 0
+            and previous_end <= before < after and previous_label < label,
+            'R12 memory command scope/bracket differs')
+        error = read(label+'.stderr')
+        analysis.require(not error or (argv[0] == KUBE[0] and accept_kubectl_trace_stderr(error)),
+                         'R12 memory command stderr differs')
+        output[key] = read(label+'.stdout')
+        previous_end, previous_label = after, label
+    return output, (previous_end, previous_label)
+
+
+def _exact_metrics(raw, rows, *, namespace):
+    """Rebind each projected Metrics row to the unique matching native source."""
+    records = analysis.decode(raw)['items']
+    for name, row in rows.items():
+        selected, = [item for item in records if item['metadata']['name'] == name]
+        analysis.require(selected == row and (not namespace
+                         or row['metadata']['namespace'] == namespace),
+                         'R12 copied Metrics row differs from native')
+
+
+def _enclosed_metric(row, observer, phase_start, read_end):
+    """Require the full encoded uncertainty interval before the native response fence."""
+    lower, upper = analysis.metrics_interval(row)
+    try:
+        start = analysis.causal_event(lower, observer)
+        end = analysis.causal_event(upper, observer)
+    except ValueError:
+        return False
+    return phase_start <= start['lower_ns'] <= end['upper_ns'] <= read_end
+
+
+def _running_population(read, proof, job, worker, pods):
+    """Join the claimed loaded sources to the Running snapshot and native proof."""
+    running = analysis.decode(read('running.json'))
+    observed = {}
+    for pod in running:
+        metadata = pod['metadata']
+        owners = [ref for ref in metadata['ownerReferences'] if ref.get('controller') is True]
+        analysis.require(len(owners) == 1 and owners[0]['kind'] == 'Job'
+            and owners[0]['name'] == job['name'] and owners[0]['uid'] == job['uid']
+            and metadata['namespace'] == job['namespace'] == 'default'
+            and pod['status']['phase'] == 'Running' and pod['spec']['nodeName'] == worker,
+            'R12 loaded Running Pod ownership differs')
+        observed[metadata['name']] = metadata['uid']
+    analysis.require(len(running) == len(observed) == 10 and observed == pods
+                     and set(observed.values()) == set(proof['pods']),
+                     'R12 loaded Running population differs')
+
+
+def _replay_phase(read, result, phase, report):
+    """Verify one clock and bound each measured source to its native command sequence."""
+    data = analysis.decode(read(phase+'.json'))
+    analysis.require('clock_capture' in data, 'R12 memory phase has no clock capture receipt')
+    capture = data['clock_capture']
+    analysis.require(data['phase'] == phase and capture['reference'] == RAW_CLOCK
+                     and capture['errors'] == [], 'R12 phase clock unavailable')
+    placement, = [row for row in result['placements'] if row['role'] == 'worker']
+    worker, name = placement['vm_id'], placement['runtime_node']
+    proof = analysis.decode(read('runtime-proof.json'))
+    nodes = proof['nodes']
+    controller, = [int(vm) for vm in nodes if vm != str(worker)]
+    identity = nodes[str(worker)]
+    analysis.require(data['node'] == identity, 'R12 memory worker Node/boot differs')
+    pods = data['pod_uids']
+    if phase == 'loaded':
+        window = analysis.decode(read('memory-window.json'))
+        analysis.require(pods == window['pod_uids'] and len(pods) == len(set(pods.values())) == 10
+                         and proof['job_uid'] == window['job_uid'], 'R12 loaded population differs')
+    else:
+        analysis.require(not pods, 'R12 idle phase contains workload Pods')
+    clock_id = 'node-'+str(worker)
+    role = phase+'-clock-'+clock_id+'.json'
+    raw = read(role)
+    pin = {'path': 'benchmark/'+role, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
+    analysis.require(capture['clock'] == pin, 'R12 phase clock pin differs')
+    observer = analysis.validate_causal_clock(analysis.decode(raw),
+        result['run_id'].replace('-', ''), clock_id)
+    start, end = (analysis.integer(capture[key]) for key in ('before_ns', 'after_ns'))
+    samples = observer['samples']
+    analysis.require(all(observer[key] == value for key, value in identity.items())
+        and observer['reference']['boot_id'] == data['capture_bounds']['owner_boot_id']
+        and samples[0]['after_ns'] <= start < end <= samples[-1]['before_ns'],
+        'R12 phase outside authenticated owner clock fences')
+    log = {}
+    for line in read('commands.jsonl').splitlines():
+        command = analysis.decode(line)
+        label = command['receipt']
+        analysis.require(label not in log and len(log) < 512, 'R12 command index differs')
+        log[label] = command
+    job, = [key for key, command in log.items() if command['vm_id'] == controller
+            and command['argv'] == KUBE+['create', '-f', '-', '-o', 'json']
+            and command['returncode'] == 0]
+    submitted = analysis.decode(read(job+'.stdout'))['metadata']
+    analysis.require(submitted['uid'] == proof['job_uid'],
+                     'R12 phase Job submission differs')
+    if pods:
+        _running_population(read, proof, submitted, name, pods)
+    routes = {'node': (controller, KUBE+['get', '--raw', METRICS_NODE]),
+              'pods': (controller, KUBE+['get', '--raw', METRICS_PODS]),
+              'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
+    _replay_observations(read, log, data['observations'], routes,
+                         (start, end, name, identity['node_uid'], pods, observer),
+                         report=report, submission=job)
+
+
+def _replay_observations(read, log, observations, routes, context, *, report, submission):
+    start, end, worker, node_uid, pods, observer = context
+    previous = start, submission if pods else ''
+    counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
+    analysis.require(0 < len(observations) <= 9, 'R12 memory observation cap differs')
+    last_attempt = 0
+    for row in observations:
+        attempt = analysis.integer(row['attempt'])
+        analysis.require(last_attempt < attempt <= 9, 'R12 memory observation order differs')
+        last_attempt = attempt
+        raw, previous = _native_observation(read, log, row, routes, previous)
+        analysis.require(previous[0] <= end and (pods or previous[1] < submission)
+                         and set(row['pod_metrics']) == set(pods)
+                         and raw['free'].decode('ascii') == row['free_raw']
+                         and raw['meminfo'].decode('ascii') == row['meminfo_raw'],
+                         'R12 paired Linux read or memory phase fence differs')
+        fields, = (line.split()[1:] for line in row['free_raw'].splitlines()
+                   if line.startswith('Mem:'))
+        analysis.require(len(fields) == 6 and all(value.isdecimal() for value in fields)
+                         and analysis.integer(row['free_memory_bytes']) == int(fields[2]),
+                         'R12 native Linux free memory differs')
+        for key in ('MemTotal', 'MemFree', 'MemAvailable'):
+            analysis.require(len(re.findall(r'^'+key+r':\s+[0-9]+ kB$', row['meminfo_raw'],
+                                            re.MULTILINE)) == 1, 'R12 native meminfo differs')
+        node = row['node_metrics']
+        _exact_metrics(raw['node'], {worker: node}, namespace=None)
+        _exact_metrics(raw['pods'], row['pod_metrics'], namespace='default')
+        sources = [('node/'+worker, node_uid, 'node', node)]
+        sources.extend(('pod/'+name, uid, 'pods', row['pod_metrics'][name])
+                       for name, uid in pods.items())
+        outside = []
+        for name, uid, role, observation in sources:
+            analysis.require(observation['metadata'].get('uid', uid) == uid,
+                             'R12 Metrics source UID differs')
+            read_end = row['raw_commands'][role]['after_ns']
+            if _enclosed_metric(observation, observer, start, read_end):
+                counts[name].add(analysis.timestamp(observation['timestamp']))
+            else:
+                outside.append(name)
+        report['samples'].append({'attempt': attempt, 'linux_enclosed': True,
+                                  'metrics_outside_provisional_range': outside})
+        report['distinct_enclosed_metrics'] = {name: len(stamps) for name, stamps in counts.items()}
+    if len(report['samples']) >= 2 and min(report['distinct_enclosed_metrics'].values()) >= 2:
+        report['status'] = 'provisional_enclosures_observed'
+    else:
+        report['holds'].append('R12 fewer than two enclosed observations for a required source')
+
+
+def replay(directory, phase):
+    """Authenticate a portable result and report only provisional, discrete enclosures."""
+    report = {'phase': phase, 'status': 'held', 'holds': [], 'samples': [],
+              'distinct_enclosed_metrics': {}, 'continuous_coverage': False,
+              'scientific_qualified': False, 'producer_clock_qualified': False}
+    try:
+        directory = Path(directory).absolute()
+        result = result_bundle.load_result_bundle(directory)
+        analysis.require(phase in PHASES and result['procedure_id'] == 'wasm_memory'
+                         and result['resolved_inputs'] == {'arm': 'runc-python', 'pods': 10,
+                             'pass': 'memory', 'sleep_time': 6000}, 'R12 memory control differs')
+        _replay_phase(_artifact_reader(directory, result), result, phase, report)
+    except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+        report['holds'].append((str(error) or type(error).__name__)[:512])
+    return report

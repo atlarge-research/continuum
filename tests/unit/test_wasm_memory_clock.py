@@ -1,0 +1,196 @@
+"""Focused native-clock receipt and provisional R12 enclosure regressions."""
+
+import json
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from modules.benchmarks import result_bundle
+from modules.benchmarks.wasm_memory import memory_clock as mc
+from projects.columbo import analysis
+from tests.unit.test_empty_clock import observation
+
+RUN = 'a'*32
+NODE = {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}
+SECOND = 10**9
+
+
+def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
+    """Produce one portable memory result with a partially enclosed source history."""
+    (root/'benchmark').mkdir(mode=0o700)
+    paths = {}
+
+    def save(role, value):
+        raw = value if isinstance(value, bytes) else json.dumps(value).encode()
+        path = 'benchmark/'+role
+        (root/path).write_bytes(raw)
+        paths[role] = path
+        return {'bytes': len(raw), 'sha256': analysis.sha(raw), 'path': path}
+
+    epoch = analysis.timestamp('2026-11-26T00:00:00Z')
+    observer = observation('node-2', NODE['node_uid'], NODE['boot_id'])
+    observer['run_id'] = RUN
+    for i, row in enumerate(observer['samples']):
+        row.update(before_ns=i*10*SECOND+100, after_ns=i*10*SECOND+200)
+        record = json.loads(row['response'])
+        row['response'] = json.dumps({**record, 'wall_ns': epoch+i*10*SECOND})+'\n'
+    observer['final']['wall_ns'] = epoch+100*SECOND
+    observer['final_raw'] = json.dumps(observer['final'])+'\n'
+    if fault == 'boot':
+        observer['owner_boot_id_after'] = 'other-boot'
+    pin = save(phase+'-clock-node-2.json', observer)
+    pods = {'pod-'+str(i): 'pod-uid-'+str(i) for i in range(10)} if phase == 'loaded' else {}
+    runtime = {'nodes': {'1': {}, '2': NODE}, 'job_uid': 'owned-job',
+               'pods': {uid: {} for uid in pods.values()}}
+    save('runtime-proof.json', runtime)
+    if pods:
+        save('memory-window.json', {'pod_uids': pods, 'job_uid': runtime['job_uid']})
+        owner = {'kind': 'Job', 'controller': True, 'uid': runtime['job_uid'], 'name': 'run-job'}
+        running = [{'metadata': {'name': name, 'namespace': 'default', 'uid': uid,
+                                'ownerReferences': [owner]},
+                    'status': {'phase': 'Running'}, 'spec': {'nodeName': 'worker'}}
+                   for name, uid in pods.items()]
+        if fault == 'running':
+            running[0]['metadata']['uid'] = 'another-uid'
+        if fault == 'native':
+            save('runtime-proof.json', {**runtime, 'pods': {}})
+        save('running.json', running)
+    commands, observations = [], []
+    job = 'command-0001' if pods else 'command-0050'
+    save(job+'.stdout', {'metadata': {'uid': runtime['job_uid'], 'name': 'run-job',
+                                      'namespace': 'default'}})
+    commands.append({'receipt': job, 'vm_id': 1, 'returncode': 0,
+                     'argv': mc.KUBE+['create', '-f', '-', '-o', 'json']})
+    tick = 2
+    for index, (second, owner) in enumerate(((28, 32), (39, 42), (50, 62)), 1):
+        stamp = f'2026-11-26T00:00:{second:02d}Z'
+        node = {'metadata': {'name': 'worker', 'uid': NODE['node_uid']},
+                'timestamp': stamp, 'window': '5s'}
+        pod_rows = {name: {'metadata': {'name': name, 'namespace': 'default'},
+                           'timestamp': stamp, 'window': '5s'} for name in pods}
+        free = 'Mem: 1000 200 500 0 300 700\n'
+        meminfo = 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
+        raw_commands = {}
+        native = (
+            ('node', 1, mc.KUBE+['get', '--raw', mc.METRICS_NODE], {'items': [node]}),
+            ('pods', 1, mc.KUBE+['get', '--raw', mc.METRICS_PODS],
+             {'items': list(pod_rows.values())}),
+            ('free', 2, list(mc.FREE), free.encode()),
+            ('meminfo', 2, list(mc.MEMINFO), meminfo.encode()),
+        )
+        for offset, (kind, vm, argv, body) in enumerate(native):
+            label = f'command-{tick:04d}'
+            save(label+'.stdout', body)
+            save(label+'.stderr', b'')
+            commands.append({'receipt': label, 'vm_id': vm, 'argv': argv, 'returncode': 0})
+            raw_commands[kind] = {'receipt': label, 'before_ns': owner*SECOND+offset*10,
+                                  'after_ns': owner*SECOND+offset*10+5}
+            tick += 1
+        if fault == 'copied':
+            node = {**node, 'window': '6s'}
+        observations.append({'attempt': index, 'raw_commands': raw_commands,
+            'node_metrics': node, 'pod_metrics': pod_rows, 'free_raw': free,
+            'meminfo_raw': meminfo, 'free_memory_bytes': 500})
+    commands.sort(key=lambda row: row['receipt'])
+    save('commands.jsonl', b''.join(json.dumps(row).encode()+b'\n' for row in commands))
+    save(phase+'.json', {'phase': phase, 'node': NODE, 'pod_uids': pods,
+        'capture_bounds': {'owner_boot_id': 'owner-boot'},
+        'clock_capture': {'clock': pin, 'reference': mc.RAW_CLOCK, 'errors': [],
+                          'before_ns': 23*SECOND, 'after_ns': 63*SECOND},
+        'observations': observations})
+    result_bundle.write_result_bundle(root, result={
+        'run_id': RUN, 'procedure_id': 'wasm_memory', 'lock_sha256': 'sha256:'+'b'*64,
+        'resolved_inputs': {'arm': 'runc-python', 'pods': 10, 'pass': 'memory', 'sleep_time': 6000},
+        'observed_images': [], 'placements': [{'role': 'worker', 'vm_id': 2,
+            'runtime_node': 'worker', 'guest_name': 'worker'}], 'counts': {}, 'metrics': {},
+        'outcome': {'status': 'succeeded', 'detail': None},
+        'workload_cleanup': {'status': 'succeeded', 'detail': None},
+        'deployment_teardown': {'status': 'succeeded', 'requested': True, 'detail': None}},
+        expected_artifact_roles=(phase+'.json',), artifact_paths=paths)
+
+
+class WasmMemoryClockTests(unittest.TestCase):
+    """Replay native window boundaries without a live Kubernetes dependency."""
+
+    def test_same_attempt_native_linux_and_distinct_metrics_from_moved_bundle(self):
+        """Replay both phases and retain an early row without counting its source."""
+        for phase in mc.PHASES:
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)/'original'
+                root.mkdir(mode=0o700)
+                sealed_memory_bundle(root, phase, None)
+                report = mc.replay(root.rename(root.with_name('moved')), phase)
+                self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
+                self.assertTrue(all(row['linux_enclosed'] for row in report['samples']))
+                self.assertEqual(set(report['distinct_enclosed_metrics'].values()), {2})
+                outside = report['samples'][0]['metrics_outside_provisional_range']
+                self.assertIn('node/worker', outside)
+                self.assertFalse(report['producer_clock_qualified'])
+                self.assertFalse(report['continuous_coverage'])
+                self.assertFalse(report['scientific_qualified'])
+
+    def test_clock_identity_copied_rows_and_post_manifest_change_hold(self):
+        """Reject changed clocks, copied values, and corrupted native files."""
+        for fault in ('boot', 'copied', 'tampered'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, 'loaded', fault)
+                if fault == 'tampered':
+                    (root/'benchmark'/'command-0002.stdout').write_bytes(b'changed')
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(report['status'], 'held')
+                self.assertTrue(report['holds'])
+
+    def test_loaded_population_must_match_running_and_runtime_proof(self):
+        """Hold when other role bytes disagree with UID-less Metrics responses."""
+        for fault in ('running', 'native'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, 'loaded', fault)
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(report['status'], 'held')
+                self.assertIn('R12 loaded Running population differs', report['holds'])
+
+    def test_partial_observer_start_retires_once_and_keeps_phase_receipt(self):
+        """A partially started clock must close while leaving its hold accessible."""
+        run = SimpleNamespace(worker=SimpleNamespace(vm_id=2), directory=Path(RUN),
+                              deployment=None)
+        phase = mc.PhaseClock(run, 'loaded')
+        with patch.object(mc.clock, 'Window') as create:
+            window = create.return_value
+            window.closed = False
+            window.files = {}
+            window.start.side_effect = OSError('observer unavailable')
+            window.finish.side_effect = lambda: setattr(window, 'closed', True)
+            phase.start([{'metadata': {'name': 'worker'}}], 'worker')
+            receipt = phase.receipt(1, 2)
+            window.finish.assert_called_once_with()
+        self.assertIsNone(receipt['clock'])
+        self.assertIn('observer unavailable', receipt['errors'][0])
+
+    def test_capture_pins_only_worker_and_brackets_original_receipt(self):
+        """Pin the clock's exact worker and keep the underlying command bytes."""
+        run = SimpleNamespace(worker=SimpleNamespace(vm_id=2), directory=Path(RUN),
+                              deployment=None, serial=10)
+        phase = mc.PhaseClock(run, 'baseline')
+        worker = {'metadata': {'name': 'worker'}}
+
+        def command():
+            run.serial += 1
+            return b'original native bytes'
+
+        with (patch.object(mc.clock, 'Window') as create,
+              patch.object(phase, 'stamp', side_effect=[20, 30])):
+            window = create.return_value
+            window.closed = False
+            window.files = {'node-2': {'path': 'clock-node-2.json', 'bytes': 42, 'sha256': 'a'*64}}
+            phase.start([{'metadata': {'name': 'other'}}, worker], 'worker')
+            self.assertEqual(create.call_args.args[1], [(run.worker, worker)])
+            self.assertEqual(phase.measure('node', command), b'original native bytes')
+            phase.retire()
+            capture = phase.receipt(10, 40)
+        self.assertEqual(phase.commands['node'],
+                         {'receipt': 'command-0011', 'before_ns': 20, 'after_ns': 30})
+        self.assertEqual(capture['clock']['path'], 'benchmark/baseline-clock-node-2.json')

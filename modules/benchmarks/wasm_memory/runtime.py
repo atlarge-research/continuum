@@ -27,6 +27,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
+from modules.benchmarks.wasm_memory import memory_clock
 from modules.benchmarks.wasm_memory.descriptor import DENSE_ARMS, OPTIONS, resolve_options
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -1619,29 +1620,38 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def memory_samples(self, phase):
         """Collect one fixed 40-second development interval, at most nine attempts."""
-        self.node_identities()
+        nodes = self.node_identities()
         names = set(self.pod_uids) if phase == 'loaded' else set()
         worker = shared._hostname(self.worker)
-        start = time.monotonic()
         previous_deadline = self.deadline
-        self.deadline = min(previous_deadline, start+40)
-        bounds = {'owner_boot_id': owner_boot(), 'wall_start_ns': time.time_ns(),
-                  'monotonic_start_ns': time.monotonic_ns()}
+        worker_clock = memory_clock.PhaseClock(self, phase)
+        phase_start, bounds = None, {}
         observations = []
+
+        def node_request(*args, **kwargs):
+            return worker_clock.measure('node', self.kube, *args, **kwargs)
+
         try:
+            worker_clock.start(nodes, worker)
+            start = time.monotonic()
+            self.deadline = min(previous_deadline, start+40)
+            bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
+                          monotonic_start_ns=time.monotonic_ns())
+            phase_start = worker_clock.stamp()
             for attempt in range(9):
                 if time.monotonic() >= start+40:
                     break
                 if names:
                     self.memory_running()
                 before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}
-                node = worker_metrics(self.kube, worker, min(self.deadline, start+40),
+                worker_clock.commands.clear()
+                node = worker_metrics(node_request, worker, min(self.deadline, start+40),
                                       baseline=phase == 'baseline')
-                pods = json.loads(self.kube('get', '--raw',
-                    '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
-                free = self.command(self.worker,
-                    ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
-                meminfo = self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
+                pods = json.loads(worker_clock.measure('pods', self.kube, 'get', '--raw',
+                                                       memory_clock.METRICS_PODS))
+                free = worker_clock.measure('free', self.command, self.worker, memory_clock.FREE)
+                meminfo = worker_clock.measure('meminfo', self.command, self.worker,
+                                               memory_clock.MEMINFO)
                 for key in ('MemTotal', 'MemFree', 'MemAvailable'):
                     require(len(re.findall(rb'^'+key.encode()+rb':\s+[0-9]+ kB$',
                                            meminfo, re.MULTILINE)) == 1,
@@ -1654,7 +1664,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         capture_after={'wall_ns': time.time_ns(),
                                        'monotonic_ns': time.monotonic_ns()},
                         free_raw=free.decode('ascii'), meminfo_raw=meminfo.decode('ascii'),
-                        attempt=attempt+1)
+                        raw_commands=dict(worker_clock.commands), attempt=attempt+1)
                     observations.append(observation)
                 if names:
                     self.memory_running()
@@ -1667,8 +1677,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             advancing_metrics(observations, names)
         finally:
             self.deadline = previous_deadline
-            bounds.update(wall_end_ns=time.time_ns(), monotonic_end_ns=time.monotonic_ns())
+            try:
+                phase_end = worker_clock.stamp()
+                bounds.update(wall_end_ns=time.time_ns(), monotonic_end_ns=time.monotonic_ns())
+            finally:
+                worker_clock.retire()
+            clock_capture = worker_clock.receipt(phase_start, phase_end)
             self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
+                'clock_capture': clock_capture,
                 'requested_duration_seconds': 40, 'max_attempts': 9,
                 'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
                 'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,

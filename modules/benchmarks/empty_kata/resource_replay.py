@@ -15,8 +15,7 @@ READ_CAP = 8 * 1024 * 1024
 STDOUT_CAP = RESOURCE_READ_LIMIT
 STREAM_CAP = RESOURCE_STREAM_LIMIT
 RECEIPT = re.compile(r'command-[0-9]{4}')
-WINDOW_UNITS_NS = {'ns': 1, 'us': 1000, 'ms': 10**6, 's': 10**9,
-                   'm': 60*10**9, 'h': 3600*10**9}
+
 
 
 class _RecordedTimeout(Exception):
@@ -165,16 +164,7 @@ def _driver(identities, nodes, controller, worker, placement):
 
 def _metrics_range(observation):
     """Cover all endpoints possible at the encoded Metrics timestamp precision."""
-    value, unit = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)',
-                               observation['window']).groups()
-    whole, _, fraction = value.partition('.')
-    duration, remainder = divmod(int(whole+fraction)*WINDOW_UNITS_NS[unit], 10**len(fraction))
-    require(duration > 0 and remainder == 0, 'R04 Metrics window precision differs')
-    stamp = observation['timestamp_ns']
-    seconds = re.fullmatch(r'[^.]+(?:\.(\d{1,9}))?(?:Z|[+-]\d\d:\d\d)',
-                           observation['timestamp'])
-    precision = 10**(9-len(seconds[1] or ''))
-    return stamp-duration, stamp+precision-1
+    return analysis.metrics_interval(observation)
 
 
 def _clock_projection(inputs, nodes, reader, report):
