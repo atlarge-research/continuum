@@ -6,8 +6,9 @@ from types import SimpleNamespace
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty.trace import require
 from modules.benchmarks.empty_kata.timing_inputs import (
-    RAW_CLOCK, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, RESOURCE_READ_LIMIT,
-    RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT, Resources)
+    RAW_CLOCK, RESOURCE_CLOCK_DEADLINE, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS,
+    RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT,
+    Resources)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -175,7 +176,9 @@ def _clock_projection(inputs, nodes, reader, report):
         projection = inputs.projection(2*clock.CAP+32*1024)
         receipt = analysis.decode(projection.read(RESOURCE_CLOCK_ROLE, 32*1024))
         pins = receipt['clock_files']
-        require(receipt['kind'] == RESOURCE_CLOCK_KIND and receipt['errors'] == []
+        errors = receipt['errors']
+        deadline = errors == [RESOURCE_CLOCK_DEADLINE]
+        require(receipt['kind'] == RESOURCE_CLOCK_KIND and (errors == [] or deadline)
                 and set(pins) == {'node-'+key for key in nodes},
                 'R04 resource clock window incomplete')
         windows = {}
@@ -193,6 +196,8 @@ def _clock_projection(inputs, nodes, reader, report):
                     and observer['reference']['boot_id'] == report['owner_boot_id'],
                     'R04 resource clock Node/boot differs')
             windows[vm_id] = observer['samples'][0], observer['samples'][-1]
+        if deadline:
+            result['holds'].append(RESOURCE_CLOCK_DEADLINE)
         _clock_coverage(result, windows, reader.driver, report['samples'],
                         attempts=report.get('sample_attempts'))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
@@ -219,7 +224,7 @@ def _clock_coverage(result, windows, driver, samples, *, attempts=None):
         result['holds'].append('R04 resource acquisition outside owner clock fences')
     elif any(row['metrics_outside_provisional_wall_range'] for row in result['samples']):
         result['holds'].append('R04 Metrics windows outside provisional wall ranges')
-    else:
+    elif not result['holds']:
         result['status'] = 'enclosures_observed'
 
 

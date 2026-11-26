@@ -57,6 +57,7 @@ RESOURCE_STREAM_LIMIT = 256*1024
 RESOURCE_READ_LIMIT = 4*1024*1024
 RESOURCE_TIMEOUT_KIND = 'KataR04ResourceCommandTimeout'
 RESOURCE_CLOCK_SECONDS = 150
+RESOURCE_CLOCK_DEADLINE = 'R04 resource clock deadline reached'
 OS_READS = ('stat', 'meminfo', 'free')
 RESOURCE_OS_CLOCKED = r'''
 import json,os,subprocess,time
@@ -365,7 +366,7 @@ class Resources:
     def finish_clock_observers(self):
         """Retire observers and retain their receipts even if the timer was interrupted."""
         if self.clock_expired.is_set():
-            self.clock_errors.append('R04 resource clock deadline reached')
+            self.clock_errors.append(RESOURCE_CLOCK_DEADLINE)
         if self.clock_window is not None:
             try:
                 self.clock_window.finish()

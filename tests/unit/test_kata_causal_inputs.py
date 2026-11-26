@@ -388,12 +388,17 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             raw = json.dumps(body).encode()
             (root/paths[role]).write_bytes(raw)
             files[name] = {'path': paths[role], 'bytes': len(raw), 'sha256': analysis.sha(raw)}
-        if fault == 'clock-pin':
+        if fault in ('clock-pin', 'clock-deadline-pin'):
             files['node-1'] = files['node-2']
+        errors = []
+        if fault in ('clock-deadline', 'clock-deadline-pin', 'clock-deadline-finish'):
+            errors.append('R04 resource clock deadline reached')
+        if fault == 'clock-deadline-finish':
+            errors.append('clock.finish: fixture failure')
         role = timing_inputs.RESOURCE_CLOCK_ROLE
         paths[role] = 'benchmark/'+role
         (root/paths[role]).write_text(json.dumps({'kind': timing_inputs.RESOURCE_CLOCK_KIND,
-                                                'errors': [], 'clock_files': files}))
+                                                'errors': errors, 'clock_files': files}))
 
     def test_resource_clock_replay_reports_precision_fences_and_custody(self):
         for fault, text in ((None, ''), ('clock-pin', 'pin differs'),
@@ -415,6 +420,27 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                 if fault == 'clock-precision':
                     self.assertEqual(len(result['samples'][1]
                                          ['metrics_outside_provisional_wall_range']), 6)
+
+    def test_resource_clock_deadline_retains_only_authenticated_clock_rows(self):
+        deadline = 'R04 resource clock deadline reached'
+        for fault, hold in (('clock-deadline', deadline),
+                            ('clock-deadline-pin', 'R04 resource clock pin differs'),
+                            ('clock-deadline-finish', 'R04 resource clock window incomplete')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.resource_bundle(root, fault, clocked=True, with_window=True)
+                report = trace.r04_coverage(root)['resource_replay']
+                window = report['clock_window']
+                self.assertEqual(window['status'], 'held')
+                self.assertEqual(window['holds'], [hold])
+                self.assertFalse(window['producer_clock_qualified'])
+                self.assertFalse(report['clock_qualified'])
+                self.assertFalse(report['continuous_coverage'])
+                self.assertFalse(report['csv_families_qualified'])
+                expected = [{'sample': index, 'owner_enclosed': True,
+                             'metrics_outside_provisional_wall_range': []}
+                            for index in (1, 2)] if fault == 'clock-deadline' else []
+                self.assertEqual(window['samples'], expected)
 
     def test_resource_timeout_replay_preserves_ordinals_and_later_observations(self):
         for fault, error in (('transport-timeout', None),
