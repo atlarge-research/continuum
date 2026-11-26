@@ -98,6 +98,8 @@ Both preserved v1 captures verify all 1,300 adjacent deployment intervals. The c
 
 The next hundred-Pod acquisition needs to demonstrate v2 OS collection on both guests and to preserve native or boot-bound producer timestamps for the Kubernetes CPU windows. Verify that the observer lead-in encloses the earliest retained producer window and that the observed interval covers the declared collection interval. Bind Kata span producers to the observed worker clock. Verify workload and deployment cleanup and replay the exact portable bundle. Keep all four families held until those operands support the declared time and measurement semantics.
 
+The current exact-ID Kata readback uses the Jaeger UI query with adjustment enabled. Jaeger 1.47.0 skips its adjustment step when the exact-ID request includes `?raw=true`. Preserve that request and its response for the next timing capture, alongside the producer identity and worker boot evidence. The existing query route alone cannot establish that the returned timestamps are the original producer values. [Pinned query handler](https://github.com/jaegertracing/jaeger/blob/ee6cc41ef62ba8f04de8a16431b43b620bdf571c/cmd/query/app/http_handler.go#L423-L459)
+
 ## Module Mapping
 
 | Legacy Concern | Rework Surface |
