@@ -6,9 +6,9 @@ from types import SimpleNamespace
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty.trace import require
 from modules.benchmarks.empty_kata.timing_inputs import (
-    RAW_CLOCK, RESOURCE_CLOCK_DEADLINE, RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_KINDS,
-    RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT,
-    Resources)
+    RAW_CLOCK, RESOURCE_CLOCK_DEADLINE, RESOURCE_CLOCK_EXTENDED_KIND, RESOURCE_CLOCK_KIND,
+    RESOURCE_CLOCK_ROLE, RESOURCE_KINDS, RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT,
+    RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT, Resources)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -168,17 +168,18 @@ def _metrics_range(observation):
     return analysis.metrics_interval(observation)
 
 
-def _clock_projection(inputs, nodes, reader, report):
+def _clock_projection(inputs, nodes, reader, report, completed_job):
     """Check the separate clock receipts and report measured acquisition fences."""
     result = {'status': 'held', 'samples': [], 'holds': [], 'producer_clock_qualified': False}
     try:
         require(reader.clocked and report['samples'], 'R04 clocked resource samples missing')
-        projection = inputs.projection(2*clock.CAP+32*1024)
+        projection = inputs.projection(2*clock.CAP+160*1024)
         receipt = analysis.decode(projection.read(RESOURCE_CLOCK_ROLE, 32*1024))
         pins = receipt['clock_files']
         errors = receipt['errors']
         deadline = errors == [RESOURCE_CLOCK_DEADLINE]
-        require(receipt['kind'] == RESOURCE_CLOCK_KIND and (errors == [] or deadline)
+        extended = receipt['kind'] == RESOURCE_CLOCK_EXTENDED_KIND
+        require((extended or receipt['kind'] == RESOURCE_CLOCK_KIND) and (errors == [] or deadline)
                 and set(pins) == {'node-'+key for key in nodes},
                 'R04 resource clock window incomplete')
         windows = {}
@@ -191,13 +192,16 @@ def _clock_projection(inputs, nodes, reader, report):
                                    'sha256': artifact['sha256'][7:]}
                     and artifact['path'] == 'benchmark/'+role, 'R04 resource clock pin differs')
             observer = analysis.validate_causal_clock(analysis.decode(raw),
-                inputs.receipt['run_id'].replace('-', ''), name)
+                inputs.receipt['run_id'].replace('-', ''), name, resource=extended)
             require(all(observer[key] == value for key, value in identity.items())
                     and observer['reference']['boot_id'] == report['owner_boot_id'],
                     'R04 resource clock Node/boot differs')
             windows[vm_id] = observer['samples'][0], observer['samples'][-1]
         if deadline:
             result['holds'].append(RESOURCE_CLOCK_DEADLINE)
+        if extended:
+            _completion_projection(result, projection, windows, reader, report,
+                                   completion=receipt['completion'], job=completed_job)
         _clock_coverage(result, windows, reader.driver, report['samples'],
                         attempts=report.get('sample_attempts'))
     except (KeyError, TypeError, ValueError, AttributeError, OSError, RecursionError) as error:
@@ -205,10 +209,60 @@ def _clock_projection(inputs, nodes, reader, report):
     return result
 
 
+def _owner_fences(windows):
+    """Intersect the independently closed guest observation ranges."""
+    return (max(left['after_ns'] for left, _right in windows.values()),
+            min(right['before_ns'] for _left, right in windows.values()))
+
+
+def _completion_projection(result, projection, windows, reader, report, *, completion, job):
+    """Bind the optional completion fence to the exact retained Job read."""
+    if completion is None:
+        result['holds'].append('R04 measured completion clock fence unavailable')
+        return
+    label = completion['command']
+    line, command = reader.index[label]
+    name = job['metadata']['name']
+    # Reject booleans as JSON VM IDs and exit codes.
+    # pylint: disable-next=unidiomatic-typecheck
+    exact_types = type(command['vm_id']) is int and type(command['returncode']) is int
+    require(RECEIPT.fullmatch(label) is not None and line > reader.submission_line
+            and completion['job_uid'] == job['metadata']['uid']
+            and command['vm_id'] == reader.driver.controller.vm_id
+            and exact_types and command['returncode'] == 0 and command['argv'] == [
+                '/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                'get', 'job', name, '--ignore-not-found', '-o', 'json'],
+            'R04 measured completion command differs')
+    require(analysis.decode(projection.read(label+'.stdout', 64*1024)) == job
+            and analysis.integer(job['status']['succeeded']) == 100,
+            'R04 measured completion Job differs')
+    stderr = projection.read(label+'.stderr', 64*1024)
+    require(not stderr or accept_kubectl_trace_stderr(stderr),
+            'R04 measured completion stderr differs')
+    owner = analysis.integer(completion['owner_ns'])
+    begin, end = _owner_fences(windows)
+    attempts = report.get('sample_attempts', range(1, len(report['samples'])+1))
+    after = None
+    for attempt, sample in zip(attempts, report['samples']):
+        first, last = sample['commands'][0]['receipt'], sample['commands'][-1]['receipt']
+        if sample['owner_before_ns'] >= owner:
+            require(first > label and reader.index[first][0] > line and after is None,
+                    'R04 completion sample order differs')
+            after = attempt
+        else:
+            require(sample['owner_after_ns'] <= owner and last < label
+                    and reader.index[last][0] < line,
+                    'R04 completion sample order differs')
+    enclosed = begin <= owner <= end
+    result['measured_completion'] = {'command': label, 'owner_ns': owner,
+                                     'owner_enclosed': enclosed, 'sample_after': after}
+    if not enclosed:
+        result['holds'].append('R04 measured completion outside owner clock fences')
+
+
 def _clock_coverage(result, windows, driver, samples, *, attempts=None):
     """Keep numeric Metrics coverage explicitly separate from clock attribution."""
-    begin = max(left['after_ns'] for left, _right in windows.values())
-    end = min(right['before_ns'] for _left, right in windows.values())
+    begin, end = _owner_fences(windows)
     for index, sample in zip(attempts or range(1, len(samples)+1), samples):
         owner = begin <= sample['owner_before_ns'] <= sample['owner_after_ns'] <= end
         outside = []
@@ -228,7 +282,7 @@ def _clock_coverage(result, windows, driver, samples, *, attempts=None):
         result['status'] = 'enclosures_observed'
 
 
-def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
+def replay(inputs, nodes, controller, worker, *, submission, owner_boot, completed_job):
     """Recover complete discrete samples and retain any partial tail as a hold."""
     projection = inputs.projection(READ_CAP)
     reader = None
@@ -323,5 +377,5 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot):
             report['clock_window'] = {'status': 'held', 'samples': [],
                 'producer_clock_qualified': False, 'holds': ['R04 resource input unavailable']}
         else:
-            report['clock_window'] = _clock_projection(inputs, nodes, reader, report)
+            report['clock_window'] = _clock_projection(inputs, nodes, reader, report, completed_job)
     return report

@@ -957,6 +957,8 @@ class _Run:
                             'job': final, 'pods': [self.current['records'][uid]
                                                   for uid in sorted(self.completed_ids)],
                             'observed_peak_running': peak, 'applications_completed': 100}))
+                        if self.causal_capture is not None:
+                            self.causal_capture.resources.complete(final, self.serial)
                         return
                 time.sleep(1)
             raise TimeoutError('Hundred-pod Job did not complete within its bound')

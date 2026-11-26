@@ -51,12 +51,14 @@ RESOURCE_KINDS = ('KataR04RawResourceInputs', 'KataR04RawResourceInputsV2')
 RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 RESOURCE_CLOCK_ROLE = 'resource-clock-window.json'
 RESOURCE_CLOCK_KIND = 'KataR04ResourceClockWindow'
+RESOURCE_CLOCK_EXTENDED_KIND = 'KataR04ResourceClockWindowV2'
 RESOURCE_SETTLE_SECONDS = 45
 RESOURCE_TIMEOUT_LIMIT = 2
 RESOURCE_STREAM_LIMIT = 256*1024
 RESOURCE_READ_LIMIT = 4*1024*1024
 RESOURCE_TIMEOUT_KIND = 'KataR04ResourceCommandTimeout'
-RESOURCE_CLOCK_SECONDS = 150
+RESOURCE_CLOCK_SECONDS = 900
+RESOURCE_SAMPLE_SECONDS = 45
 RESOURCE_CLOCK_DEADLINE = 'R04 resource clock deadline reached'
 OS_READS = ('stat', 'meminfo', 'free')
 RESOURCE_OS_CLOCKED = r'''
@@ -96,7 +98,7 @@ def _owner_raw_ns():
 
 
 class Resources:
-    """Finite raw resource reads subordinate to the existing hundred-Pod Start capture."""
+    """Finite raw resource reads at serial hundred-Pod workload boundaries."""
 
     def __init__(self, driver, *, clocked=True):
         self.driver = driver
@@ -329,7 +331,8 @@ class Resources:
                     'status': {'nodeInfo': {'bootID': identity['boot_id']}}}))
             self.clock_window = clock.Window(self.driver.deployment, guests,
                 self.driver.directory.name,
-                lambda name, raw: self.driver.save('resource-'+name, raw), sample_interval=.25)
+                lambda name, raw: self.driver.save('resource-'+name, raw),
+                sample_interval=1, resource=True)
             self.clock_window.start()
             delay = max(0, self.clock_deadline-time.monotonic())
             self.clock_timer = threading.Timer(delay, self.expire_clock_window,
@@ -348,7 +351,7 @@ class Resources:
         self.clock_expired.set()
         window.request_stop()
 
-    def finish_clock_window(self):
+    def finish_clock_window(self, *, completion=None):
         """Finalize the optional resource window independently of causal timing."""
         if self.clock_deadline is None or self.clock_finished:
             return
@@ -361,9 +364,9 @@ class Resources:
         except RuntimeError as error:
             self.clock_errors.append('clock.timer: '+str(error)[:512])
         finally:
-            self.finish_clock_observers()
+            self.finish_clock_observers(completion)
 
-    def finish_clock_observers(self):
+    def finish_clock_observers(self, completion):
         """Retire observers and retain their receipts even if the timer was interrupted."""
         if self.clock_expired.is_set():
             self.clock_errors.append(RESOURCE_CLOCK_DEADLINE)
@@ -375,7 +378,8 @@ class Resources:
         files = self.clock_window.files if self.clock_window is not None else {}
         try:
             self.driver.save(RESOURCE_CLOCK_ROLE, canonical_json({
-                'kind': RESOURCE_CLOCK_KIND, 'errors': self.clock_errors,
+                'kind': RESOURCE_CLOCK_EXTENDED_KIND, 'errors': self.clock_errors,
+                'completion': completion,
                 'clock_files': {key: {**pin, 'path': 'benchmark/resource-'+pin['path']}
                                 for key, pin in files.items()}}))
         except Exception as error:
@@ -406,7 +410,7 @@ class Resources:
             self.stopped, self.stop_reason = True, 'fixed_sample_cap'
             return
         before = time.monotonic()
-        self.next_due = before+5
+        self.next_due = before+(RESOURCE_SAMPLE_SECONDS if self.clocked else 5)
         sample = {'relation': relation, 'commands': [], 'missing': [],
                   'sources': {}, 'authenticated_starts_observed': self.starts_observed,
                   'job_uid': self.driver.current.get('uid') if self.driver.current
@@ -466,28 +470,34 @@ class Resources:
         if self.clock_within_deadline():
             self.acquire('baseline_before_timing_begin')
 
-    def due(self, capture):
+    def due(self, *, deadline=None):
         """Poll at existing boundaries; missed deadlines never generate catch-up reads."""
-        self.starts_observed = len(capture.causal_starts)
         if not self.started or self.stopped or not self.clock_within_deadline():
             return
-        if capture.check_window() and (self.next_due is None or time.monotonic() >= self.next_due):
-            self.acquire('measured_boundary', capture.causal_deadline)
+        if self.next_due is None or time.monotonic() >= self.next_due:
+            if deadline is None:
+                self.acquire('measured_boundary')
+            elif time.monotonic() < deadline:
+                self.acquire('measured_boundary', deadline)
 
-    def stop(self, reason, *, clocks_closed):
-        """A final read can follow clock shutdown, never postpone it."""
+    def complete(self, job, serial):
+        """Record the final owned Job read and close this optional clock window."""
+        completion = None
         try:
-            if self.started and not self.stopped:
-                self.stopped, self.stop_reason = True, reason
-                if not clocks_closed or not self.clock_within_deadline():
-                    self.final_relation = 'skipped_unverified_clock_shutdown'
-                elif time.monotonic() < self.next_due:
-                    self.final_relation = 'skipped_minimum_spacing'
-                else:
-                    self.final_relation = 'after_causal_clock_shutdown'
-                    self.acquire('after_causal_clock_shutdown')
+            completion = {'job_uid': job['metadata']['uid'],
+                          'command': f'command-{serial:04d}',
+                          'owner_ns': self.owner_now()}
+            before = len(self.samples)
+            self.due()
+            if not self.stopped:
+                self.stopped, self.stop_reason = True, 'measured_completed'
+            self.final_relation = ('measured_completion_sample' if len(self.samples) > before
+                                   and 'error' not in self.samples[-1]
+                                   else 'no_additional_completion_sample')
+        except (OSError, ValueError) as error:
+            self.acquisition_failed(error)
         finally:
-            self.finish_clock_window()
+            self.finish_clock_window(completion=completion)
 
     def finish(self):
         """Retain partial/gapped sources without deriving CPU or aligned CSVs."""
@@ -518,7 +528,8 @@ class Resources:
                 'samples': self.samples, 'identities': self.identities, 'errors': self.errors,
                 'holds': holds,
                 'advancing_scrapes': {key: row['distinct'] for key, row in sources.items()},
-                'stop_reason': self.stop_reason, 'max_samples': 32, 'minimum_spacing_seconds': 5,
+                'stop_reason': self.stop_reason, 'max_samples': 32,
+                'minimum_spacing_seconds': RESOURCE_SAMPLE_SECONDS if self.clocked else 5,
                 'final_relation': self.final_relation,
                 'read_bytes': self.read_bytes, 'read_cap_bytes': 4*1024*1024,
                 'owner_boot_id': self.owner_boot_id if self.clocked else clock.owner_boot(),
@@ -659,7 +670,6 @@ class Capture(r03._Run):
 
     def finish_window(self):
         """The shared Window independently finalizes both foreground observers."""
-        shutdown_verified = False
         if self.causal_window is not None and not self.causal_window.closed:
             try:
                 self.causal_window.finish()
@@ -667,16 +677,13 @@ class Capture(r03._Run):
                     record = observer.snapshot()
                     trace.require(record['remote_exit'] == 'normal_foreground_stop'
                                   and not record['errors'], 'R04 clock observer incomplete')
-                shutdown_verified = True
             except Exception as error:
                 self.causal_error('clock.finish', error)
-        self.resources.starts_observed = len(self.causal_starts)
-        self.resources.stop('all_starts' if len(self.causal_starts) == 100 else
-            'causal_window_closed', clocks_closed=shutdown_verified)
 
     def resource_due(self):
         """Keep optional resource acquisition behind task/Start proof at batch boundaries."""
-        self.resources.due(self)
+        self.resources.starts_observed = len(self.causal_starts)
+        self.resources.due(deadline=self.causal_deadline if self.check_window() else None)
 
     def start_window(self):
         """Arm both current guests after preflight and immediately before measured create."""

@@ -98,8 +98,10 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             for name in names:
                 usage = {'cpu': '1m', 'memory': '20Mi'}
                 second = 0 if self.fault in ('metadata-only', 'conflict') else int(self.now[0])
+                minute, second = divmod(second, 60)
                 row = {'metadata': {'name': name, 'creationTimestamp': str(self.now[0]),
-                    'namespace': 'kube-system'}, 'timestamp': f'2026-11-25T00:00:{second:02d}Z',
+                    'namespace': 'kube-system'},
+                    'timestamp': f'2026-11-25T00:{minute:02d}:{second:02d}Z',
                     'window': '15s'}
                 if node:
                     row['usage'] = usage
@@ -122,17 +124,16 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
 
     def test_due_spacing_never_catches_up_and_preserves_advancing_raw_sources(self):
         self.resources.begin()
-        capture = SimpleNamespace(check_window=lambda: True, causal_deadline=150, causal_starts={})
         self.assertEqual(len(self.calls), 7)
         self.now[0] = 4
-        self.resources.due(capture)
+        self.resources.due(deadline=150)
         self.assertEqual(len(self.calls), 7)
         self.now[0] = 35
-        self.resources.due(capture)
-        self.resources.due(capture)
+        self.resources.due(deadline=150)
+        self.resources.due(deadline=150)
         self.assertEqual(len(self.calls), 14)
         self.assertEqual(self.resources.next_due, 40)
-        self.resources.stop('all_starts', clocks_closed=True)
+        self.resources.complete({'metadata': {'uid': 'fixture-job'}}, self.run.serial)
         self.assertEqual(len(self.calls), 14)  # No final read inside the minimum spacing.
         self.resources.finish()
         saved = json.loads((self.run.directory/'benchmark/resource-inputs.json').read_bytes())
@@ -150,8 +151,8 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             self.assertEqual(resources.start_clock_window(), 45)
             window.start.assert_called_once_with()
             resources.begin()
-            self.now[0] = 150
-            resources.due(self.capture)
+            self.now[0] = 900
+            resources.due()
             window.finish.assert_called_once_with()
         receipt = json.loads((self.run.directory/'benchmark/resource-clock-window.json')
                              .read_bytes())
@@ -166,7 +167,7 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             window.files = {}
             self.assertEqual(resources.start_clock_window(), 45)
             delay, callback = timer.call_args.args
-            self.assertEqual(delay, 150)
+            self.assertEqual(delay, 900)
             callback(*timer.call_args.kwargs['args'])
             window.request_stop.assert_called_once_with()
             window.finish.assert_not_called()
@@ -211,17 +212,16 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         resources.begin()
         self.run.current = {'uid': 'fixture-job'}
         self.fault = 'transport-timeout'
-        self.now[0] = 10
-        capture = SimpleNamespace(causal_starts={}, check_window=lambda: True, causal_deadline=100)
-        resources.due(capture)
+        self.now[0] = 45
+        resources.due(deadline=150)
         self.assertFalse(resources.stopped)
         self.assertEqual({item['distinct'] for item in resources.sources.values()}, {1})
         self.fault = None
-        self.now[0] = 11
-        resources.due(capture)
+        self.now[0] = 46
+        resources.due(deadline=150)
         self.assertEqual(len(resources.samples), 2)
-        self.now[0] = 15
-        resources.due(capture)
+        self.now[0] = 90
+        resources.due(deadline=150)
         self.assertEqual(len(resources.samples), 3)
         self.assertEqual({item['distinct'] for item in resources.sources.values()}, {2})
         self.assertIsNone(self.run.phase_deadline)
@@ -306,7 +306,15 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             self.fault = None
             self.now[0] = 15
             self.resources.acquire('measured_boundary')
-        self.resources.stop('all_starts', clocks_closed=True)
+        completion_serial = self.run.serial+1
+        completion_owner = self.resources.samples[-1].get('owner_after_ns', 0)+1
+        final_poll = fault in ('clock-completion-final', 'clock-completion-wrong-order')
+        if final_poll:
+            self.run.serial = completion_serial
+            self.now[0] = 14
+            self.resources.acquire('measured_boundary')
+        self.resources.stopped = True
+        self.resources.stop_reason = self.resources.stop_reason or 'all_starts'
         self.resources.finish()
         for index, row in enumerate(self.resources.commands):
             if 'timeout' in row:
@@ -336,8 +344,28 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             record['samples'][1]['commands'][5]['owner_raw_after_ns'] = 2**63-1
             receipt = json.dumps(record).encode()
         (root/paths['resource-inputs.json']).write_bytes(receipt)
+        completion = None
+        completion_command = None
+        if (fault or '').startswith('clock-completion'):
+            label = f'command-{completion_serial:04d}'
+            path = root/paths['measured.completed.json']
+            completed = json.loads(path.read_bytes())
+            job = completed['job']
+            job['status'] = {'succeeded': 100}
+            path.write_text(json.dumps(completed))
+            completion = {'command': label, 'job_uid': job['metadata']['uid'],
+                          'owner_ns': completion_owner}
+            completion_command = {'receipt': label, 'returncode': 0,
+                'vm_id': 2 if fault == 'clock-completion-foreign' else 1,
+                'argv': ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
+                         'get', 'job', job['metadata']['name'], '--ignore-not-found', '-o', 'json']}
+            for suffix, raw in (('stdout', json.dumps(job).encode()), ('stderr', b'')):
+                role = label+'.'+suffix
+                paths[role] = 'benchmark/'+role
+                (root/paths[role]).write_bytes(raw)
         if with_window:
-            self.add_resource_clock_receipts(root, paths, result, json.loads(receipt), fault=fault)
+            self.add_resource_clock_receipts(root, paths, result, json.loads(receipt),
+                                             fault=fault, completion=completion)
         with commands.open('wb') as stream:
             stream.writelines(original[:-1])
             for index, (row, argv) in enumerate(zip(self.resources.commands, self.calls)):
@@ -349,6 +377,8 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                     break  # Native capture failure saves partial bytes without a log row.
                 if 'timeout' in row:
                     continue
+                if fault == 'clock-completion-final' and index == 2*self.resources.command_count:
+                    stream.write(json.dumps(completion_command).encode()+b'\n')
                 stream.write(json.dumps({'receipt': row['receipt'],
                     'vm_id': 3-self.guests[index] if (fault == 'foreign-command' and index == 0
                                   or fault == 'wrong-worker-vm' and index == 13)
@@ -356,11 +386,13 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                     'returncode': 0, 'argv': argv}).encode()+b'\n')
             if fault == 'late-submission':
                 stream.write(original[-1])
+            if completion_command and fault != 'clock-completion-final':
+                stream.write(json.dumps(completion_command).encode()+b'\n')
         (root/'result.json').unlink()
         result_bundle.write_result_bundle(root, result=result, expected_artifact_roles=tuple(paths),
                                          artifact_paths=paths)
 
-    def add_resource_clock_receipts(self, root, paths, result, resource, *, fault):
+    def add_resource_clock_receipts(self, root, paths, result, resource, *, fault, completion):
         base = analysis.timestamp('2026-11-25T00:00:00Z')
         left = resource['samples'][0]['owner_before_ns']-10**9
         right = resource['samples'][-1]['owner_after_ns']+10**9
@@ -370,6 +402,9 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         for vm_id, identity in self.run.node_identities.items():
             name = 'node-'+str(vm_id)
             body = observation(name, identity['node_uid'], identity['boot_id'])
+            if completion and fault != 'clock-completion-legacy-source':
+                body.update(protocol=timing_inputs.clock.R04_RESOURCE_PROTOCOL,
+                            observer_source_sha256=analysis.R04_RESOURCE_OBSERVER_SHA256)
             boot = resource['owner_boot_id']
             body['run_id'] = result['run_id'].replace('-', '')
             body['reference']['boot_id'] = body['owner_boot_id_after'] = boot
@@ -397,8 +432,11 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
             errors.append('clock.finish: fixture failure')
         role = timing_inputs.RESOURCE_CLOCK_ROLE
         paths[role] = 'benchmark/'+role
-        (root/paths[role]).write_text(json.dumps({'kind': timing_inputs.RESOURCE_CLOCK_KIND,
-                                                'errors': errors, 'clock_files': files}))
+        receipt = {'kind': timing_inputs.RESOURCE_CLOCK_KIND, 'errors': errors,
+                   'clock_files': files}
+        if completion:
+            receipt.update(kind=timing_inputs.RESOURCE_CLOCK_EXTENDED_KIND, completion=completion)
+        (root/paths[role]).write_text(json.dumps(receipt))
 
     def test_resource_clock_replay_reports_precision_fences_and_custody(self):
         for fault, text in ((None, ''), ('clock-pin', 'pin differs'),
@@ -441,6 +479,30 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                              'metrics_outside_provisional_wall_range': []}
                             for index in (1, 2)] if fault == 'clock-deadline' else []
                 self.assertEqual(window['samples'], expected)
+
+    def test_extended_clock_validates_completed_job_without_inventing_a_final_sample(self):
+        for fault, hold in (('clock-completion', None),
+                            ('clock-completion-final', None),
+                            ('clock-completion-wrong-order', 'R04 completion sample order differs'),
+                            ('clock-completion-foreign', 'R04 measured completion command differs'),
+                            ('clock-completion-legacy-source', 'causal clock protocol/run differs')):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                self.resource_bundle(root, fault, clocked=True, with_window=True)
+                report = trace.r04_coverage(root)['resource_replay']
+                window = report['clock_window']
+                self.assertEqual(window['holds'], [hold] if hold else [])
+                self.assertFalse(window['producer_clock_qualified'])
+                self.assertFalse(report['csv_families_qualified'])
+                if hold:
+                    self.assertEqual(window['status'], 'held')
+                    self.assertNotIn('measured_completion', window)
+                else:
+                    self.assertEqual(window['status'], 'enclosures_observed')
+                    completion = window['measured_completion']
+                    self.assertTrue(completion['owner_enclosed'])
+                    expected = 3 if fault == 'clock-completion-final' else None
+                    self.assertEqual(completion['sample_after'], expected)
 
     def test_resource_timeout_replay_preserves_ordinals_and_later_observations(self):
         for fault, error in (('transport-timeout', None),
@@ -588,15 +650,19 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                     partial = self.resources.samples[-1]['commands'][0]['streams']['stdout']
                     self.assertEqual((self.run.directory/partial).read_bytes(), b'partial')
 
-    def test_closed_window_stops_due_reads_and_final_read_is_after_clock_shutdown(self):
+    def test_completion_records_serial_and_closes_the_resource_window(self):
         self.resources.begin()
         self.now[0] = 5
-        self.resources.due(SimpleNamespace(check_window=lambda: False, causal_starts={}))
+        self.resources.due(deadline=5)
         self.assertEqual(len(self.calls), 7)
-        self.resources.stop('causal_window_closed', clocks_closed=True)
+        with patch.object(self.resources, 'finish_clock_window') as close:
+            self.resources.complete({'metadata': {'uid': 'fixture-job'}}, 11)
+        close.assert_called_once()
         self.assertEqual(len(self.calls), 14)
-        self.assertEqual(self.resources.samples[-1]['relation'], 'after_causal_clock_shutdown')
-        self.resources.due(SimpleNamespace(check_window=lambda: True, causal_starts={}))
+        self.assertEqual(self.resources.samples[-1]['relation'], 'measured_boundary')
+        self.assertEqual(self.resources.final_relation, 'measured_completion_sample')
+        self.assertEqual(close.call_args.kwargs['completion']['command'], 'command-0011')
+        self.resources.due()
         self.assertEqual(len(self.calls), 14)
 
     def test_fixed_count_and_byte_caps_stop_resources_without_widening_driver_limits(self):
@@ -767,24 +833,25 @@ class KataCausalInputTests(unittest.TestCase):
         self.assertFalse(causal['complete'])
         self.assertFalse(causal['clock_qualified'])
         resources = json.loads((self.run.directory/'benchmark/resource-inputs.json').read_bytes())
-        self.assertEqual(resources['final_relation'], 'skipped_unverified_clock_shutdown')
+        self.assertEqual(resources['final_relation'], 'not_requested')
         self.assertFalse(resources['complete'])
         count = len(self.capture.causal_errors)
         self.capture.finish_window()
         self.assertEqual(len(self.capture.causal_errors), count)
 
-    def test_final_resource_read_follows_prompt_clock_shutdown(self):
+    def test_resource_polling_and_clock_lifetime_continue_after_causal_shutdown(self):
         resources = self.capture.resources
-        resources.started, resources.next_due = True, 0
+        resources.started = True
         self.capture.causal_starts = dict.fromkeys(range(100))
-        def acquire(relation):
-            self.assertTrue(self.window.closed)
-            self.assertEqual(relation, 'after_causal_clock_shutdown')
-            self.assertEqual(resources.starts_observed, 100)
-        with patch.object(resources, 'acquire', side_effect=acquire) as final:
+        with patch.object(resources, 'acquire') as acquire:
             self.capture.finish_window()
-        final.assert_called_once()
-        self.assertEqual(resources.stop_reason, 'all_starts')
+            self.assertTrue(self.window.closed)
+            self.assertFalse(resources.stopped)
+            self.assertFalse(resources.clock_finished)
+            acquire.assert_not_called()
+            self.capture.resource_due()
+        acquire.assert_called_once_with('measured_boundary')
+        self.assertEqual(resources.starts_observed, 100)
 
     def test_native_batch_rejects_unbounded_count_before_filesystem_reads(self):
         # Execute the exact fixed helper with a supplied stream, never a subprocess.

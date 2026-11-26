@@ -17,6 +17,8 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.runtime_receipt import canonical_json
 
 PROTOCOL = 'r03-causal-envelope-v1'
+R04_RESOURCE_PROTOCOL = 'r04-resource-envelope-v1'
+R04_RESOURCE_OBSERVER_SECONDS = 960
 CAP = 4*1024*1024
 OBSERVER = r'''
 import ctypes,json,os,pathlib,select,sys,time
@@ -76,6 +78,13 @@ if primary is not None:
  print(type(primary).__name__,file=sys.stderr);raise SystemExit(1)
 '''
 
+# Preserve the exact causal source and its archived pin. Only R04 resource reads use
+# the longer foreground step watch, with the same request and terminal framing.
+R04_RESOURCE_OBSERVER = (OBSERVER
+    .replace('remaining=180-', f'remaining={R04_RESOURCE_OBSERVER_SECONDS}-')
+    .replace('<=180,', f'<={R04_RESOURCE_OBSERVER_SECONDS},')
+    .replace('+240,0', f'+{R04_RESOURCE_OBSERVER_SECONDS + 60},0'))
+
 
 def owner_boot():
     """Bind the monotonic reference to this controller invocation's current boot."""
@@ -102,7 +111,8 @@ def _initial_sampling(value):
 class _Observer:
     """One fixed request/response child with independently retained terminal failures."""
 
-    def __init__(self, argv, identity, reference, *, sample_interval=.001, initial_sampling=None):
+    def __init__(self, argv, identity, reference, *, sample_interval=.001, initial_sampling=None,
+                 resource=False):
         self.sample_interval = _sample_interval(sample_interval)
         self.initial_sampling = _initial_sampling(initial_sampling)
         self.argv, self.identity, self.reference = argv, identity, reference
@@ -114,7 +124,9 @@ class _Observer:
         self.ready, self.final = {}, {}
         self.ready_raw, self.final_raw, self.stop_request = '', '', ''
         self.bytes = 0
-        self.deadline = time.monotonic()+180
+        self.deadline = time.monotonic()+(R04_RESOURCE_OBSERVER_SECONDS if resource else 180)
+        self.protocol = R04_RESOURCE_PROTOCOL if resource else PROTOCOL
+        self.observer_source = R04_RESOURCE_OBSERVER if resource else OBSERVER
         self.stop = threading.Event()
         self.started = threading.Event()
         self.thread = None
@@ -289,9 +301,9 @@ class _Observer:
 
     def snapshot(self):
         """Preserve partial operands without reading another clock or starting a child."""
-        return {'protocol': PROTOCOL, **self.identity, 'reference': self.reference,
+        return {'protocol': self.protocol, **self.identity, 'reference': self.reference,
             'owner_boot_id_after': self.final_boot,
-            'observer_source_sha256': hashlib.sha256(OBSERVER.encode()).hexdigest(),
+            'observer_source_sha256': hashlib.sha256(self.observer_source.encode()).hexdigest(),
             'argv': self.argv, 'ready': self.ready, 'ready_raw': self.ready_raw,
             'samples': self.rows, 'final': self.final, 'final_raw': self.final_raw,
             'stop_request': self.stop_request, 'returncode': self.returncode,
@@ -307,7 +319,7 @@ class Window:
     """The two admitted R03 guests share exactly one controller RAW reference."""
 
     def __init__(self, deployment, guests, run_id, save, *, sample_interval=.001,
-                 initial_sampling=None):
+                 initial_sampling=None, resource=False):
         sample_interval = _sample_interval(sample_interval)
         initial_sampling = _initial_sampling(initial_sampling)
         self.save, self.observers, self.files, self.closed = save, [], {}, False
@@ -316,12 +328,14 @@ class Window:
             for guest, node in guests:
                 argv = ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
                     str(deployment.ssh_key), '--', guest_login_name(guest.name)+'@'+guest.ip,
-                    shlex.join(('/usr/bin/python3', '-I', '-B', '-c', OBSERVER))]
+                    shlex.join(('/usr/bin/python3', '-I', '-B', '-c',
+                                R04_RESOURCE_OBSERVER if resource else OBSERVER))]
                 identity = {'run_id': run_id, 'clock_id': 'node-'+str(guest.vm_id),
                             'node_uid': node['metadata']['uid'],
                             'boot_id': node['status']['nodeInfo']['bootID']}
                 self.observers.append(_Observer(argv, identity, reference,
-                    sample_interval=sample_interval, initial_sampling=initial_sampling))
+                    sample_interval=sample_interval, initial_sampling=initial_sampling,
+                    resource=resource))
         except BaseException as primary:
             for observer in self.observers:
                 try:

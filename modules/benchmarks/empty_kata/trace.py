@@ -981,7 +981,7 @@ def r04_coverage(directory):
         reference = causal.get('causal', {}).get('reference') or {}
         resources['resource_replay'] = resource_replay.replay(
             inputs, runtime['nodes'], controller, worker, submission=submission,
-            owner_boot=reference.get('boot_id'))
+            owner_boot=reference.get('boot_id'), completed_job=completed['job'])
     return {'phase_export': phases, **causal, **resources,
             **({'events': {code: _r04_ref(event) for code, event in job_events.items()}}
               if successor else {}), 'kind': 'KataR04OfflineIdentityCoverage',

@@ -17,6 +17,7 @@ FILE_CAP, TOTAL_CAP, LINE_CAP = 16, 33554432, 65536
 EVENT_CAP, OUTPUT_CAP, PROOF_CAP = 100000, 4194304, 1048576
 MAX_NS = 9223372036854775807
 CAUSAL_OBSERVER_SHA256 = 'dd4cca2827617bfeae40a6c9a4d3bd5a328219cea9326113d0e9d4ec16006bc4'
+R04_RESOURCE_OBSERVER_SHA256 = '28e6520180fc189c36f5dd292a2ddf7ce3907845bb7750519e7c47e9552cb965'
 FIELDS = (
     ("0028", "controller_read_workload (s)", "controller-manager"),
     ("0277", "controller_unpacked_workload (s)", "controller-manager"),
@@ -209,16 +210,18 @@ def mapped_time(value, clock_id, node, boot, proof):
     return integer(value + integer(clock["offset_ns"], signed=True)), uncertainty
 
 
-def validate_causal_clock(record, run_id, clock_id):
+def validate_causal_clock(record, run_id, clock_id, *, resource=False):
     """Replay explicit clock handshakes without interpolation or a guessed clock rate."""
     # JSON scalar types are exact so booleans cannot impersonate integer operands.
     # pylint: disable=unidiomatic-typecheck
-    require(type(record) is dict and record['protocol'] == 'r03-causal-envelope-v1'
+    protocol = 'r04-resource-envelope-v1' if resource else 'r03-causal-envelope-v1'
+    expected_sha = R04_RESOURCE_OBSERVER_SHA256 if resource else CAUSAL_OBSERVER_SHA256
+    require(type(record) is dict and record['protocol'] == protocol
             and record['run_id'] == run_id and record['clock_id'] == clock_id,
             'causal clock protocol/run differs')
     for key in ('node_uid', 'boot_id'):
         require(type(record[key]) is str and record[key], 'causal clock identity missing')
-    require(digest(record['observer_source_sha256']) == CAUSAL_OBSERVER_SHA256,
+    require(digest(record['observer_source_sha256']) == expected_sha,
             'causal observer source differs')
     reference = record['reference']
     require(type(reference) is dict and reference['clock'] == 'CLOCK_MONOTONIC_RAW'

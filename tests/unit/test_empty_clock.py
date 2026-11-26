@@ -78,6 +78,23 @@ def causal_fixture(root):
 
 
 class EmptyClockTests(unittest.TestCase):
+    def test_r04_resource_observer_has_a_separate_source_and_protocol(self):
+        from modules.benchmarks.empty import clock
+        import hashlib
+        record = observation()
+        record['protocol'] = clock.R04_RESOURCE_PROTOCOL
+        record['observer_source_sha256'] = hashlib.sha256(
+            clock.R04_RESOURCE_OBSERVER.encode()).hexdigest()
+        with self.assertRaises(ValueError):
+            analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+        verified = analysis.validate_causal_clock(
+            record, 'synthetic-only', 'clock', resource=True)
+        self.assertEqual(len(verified['samples']), 10)
+        with self.assertRaises(ValueError):
+            analysis.validate_causal_clock(observation(), 'synthetic-only', 'clock', resource=True)
+        self.assertEqual(hashlib.sha256(clock.OBSERVER.encode()).hexdigest(),
+                         analysis.CAUSAL_OBSERVER_SHA256)
+
     def test_observer_cadence_preserves_default_and_rejects_nonfinite_nonpositive_values(self):
         from modules.benchmarks.empty import clock
         observer = clock._Observer([], {}, {})
