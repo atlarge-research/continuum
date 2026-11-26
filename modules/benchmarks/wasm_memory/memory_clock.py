@@ -18,7 +18,9 @@ FREE = ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes')
 MEMINFO = ('/usr/bin/cat', '/proc/meminfo')
 ROLE_CAP = 2*1024*1024
 WINDOW_SECONDS = 80
+LOADED_WINDOW_SECONDS = 110
 MAX_ATTEMPTS = 16
+LOADED_RESERVE_STOP = 'loaded_command_reserve'
 
 
 class PhaseClock:
@@ -158,6 +160,19 @@ def _running_population(read, proof, job, worker, pods):
                      'R12 loaded Running population differs')
 
 
+def _phase_attempt_limit(data, phase, report):
+    """Validate the encoded acquisition contract and preserve a reserve stop."""
+    contract = data.get('requested_duration_seconds', 40), data.get('max_attempts', 9)
+    extended = phase == 'loaded' and contract == (LOADED_WINDOW_SECONDS, MAX_ATTEMPTS)
+    analysis.require(contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)) or extended,
+                     'R12 memory phase duration or attempt limit differs')
+    if 'sample_stop_reason' in data:
+        analysis.require(extended and data['sample_stop_reason'] == LOADED_RESERVE_STOP,
+                         'R12 memory sample stop reason differs')
+        report['holds'].append('R12 loaded sampling stopped to reserve native commands')
+    return contract[1]
+
+
 def _replay_phase(read, result, phase, report):
     """Verify one clock and bound each measured source to its native command sequence."""
     data = analysis.decode(read(phase+'.json'))
@@ -165,6 +180,7 @@ def _replay_phase(read, result, phase, report):
     capture = data['clock_capture']
     analysis.require(data['phase'] == phase and capture['reference'] == RAW_CLOCK
                      and capture['errors'] == [], 'R12 phase clock unavailable')
+    max_attempts = _phase_attempt_limit(data, phase, report)
     placement, = [row for row in result['placements'] if row['role'] == 'worker']
     worker, name = placement['vm_id'], placement['runtime_node']
     proof = analysis.decode(read('runtime-proof.json'))
@@ -187,11 +203,16 @@ def _replay_phase(read, result, phase, report):
     observer = analysis.validate_causal_clock(analysis.decode(raw),
         result['run_id'].replace('-', ''), clock_id)
     start, end = (analysis.integer(capture[key]) for key in ('before_ns', 'after_ns'))
-    samples = observer['samples']
     analysis.require(all(observer[key] == value for key, value in identity.items())
         and observer['reference']['boot_id'] == data['capture_bounds']['owner_boot_id']
-        and samples[0]['after_ns'] <= start < end <= samples[-1]['before_ns'],
+        and observer['samples'][0]['after_ns'] <= start < end
+        <= observer['samples'][-1]['before_ns'],
         'R12 phase outside authenticated owner clock fences')
+    # Scheduling uses MONOTONIC, while portable bounds use MONOTONIC_RAW.
+    # Allow one second for clock rate differences and the phase-start read.
+    if (data.get('requested_duration_seconds') == LOADED_WINDOW_SECONDS
+            and end - start < (LOADED_WINDOW_SECONDS - 1)*10**9):
+        report['holds'].append('R12 loaded memory phase ended before the requested duration')
     log = {}
     for line in read('commands.jsonl').splitlines():
         command = analysis.decode(line)
@@ -211,9 +232,7 @@ def _replay_phase(read, result, phase, report):
               'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
     _replay_observations(read, log, data['observations'], routes,
                          (start, end, name, identity['node_uid'], pods, observer),
-                         report=report, submission=job, contract=(
-                             data.get('requested_duration_seconds', 40),
-                             data.get('max_attempts', 9)))
+                         report=report, submission=job, max_attempts=max_attempts)
 
 
 def _sample_enclosures(row, context):
@@ -232,19 +251,18 @@ def _sample_enclosures(row, context):
     return enclosed
 
 
-def _replay_observations(read, log, observations, routes, context, *, report, submission, contract):
+def _replay_observations(read, log, observations, routes, context, *, report, submission,
+                         max_attempts):
     start, end, worker, _, pods, _ = context
     previous = start, submission if pods else ''
     counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
     joint = {name: set() for name in counts}
-    analysis.require(contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)),
-                     'R12 memory phase duration or attempt limit differs')
-    analysis.require(0 < len(observations) <= contract[1], 'R12 memory observation cap differs')
+    analysis.require(0 < len(observations) <= max_attempts, 'R12 memory observation cap differs')
     report['distinct_joint_metrics'] = dict.fromkeys(joint, 0)
     last_attempt = 0
     for row in observations:
         attempt = analysis.integer(row['attempt'])
-        analysis.require(last_attempt < attempt <= contract[1],
+        analysis.require(last_attempt < attempt <= max_attempts,
                          'R12 memory observation order differs')
         last_attempt = attempt
         raw, previous = _native_observation(read, log, row, routes, previous)
@@ -281,7 +299,7 @@ def _replay_observations(read, log, observations, routes, context, *, report, su
     if min(report['distinct_joint_metrics'].values()) < 2:
         report['holds'].append(
             'R12 fewer than two jointly enclosed intervals for a required source')
-    else:
+    elif not report['holds']:
         report['status'] = 'provisional_enclosures_observed'
 
 

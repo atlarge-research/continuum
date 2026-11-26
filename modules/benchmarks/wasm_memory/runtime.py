@@ -45,6 +45,11 @@ DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baselin
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
+NATIVE_COMMAND_LIMIT = 512
+# A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
+# pilot used 231 more commands after its last attempt to verify and clean up.
+LOADED_ATTEMPT_COMMANDS = 8
+LOADED_COMMAND_RESERVE = 240
 
 # Fixed, read-only guest observation. No package/configuration changes or persistent observer.
 NATIVE = r'''
@@ -739,7 +744,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def command(self, guest, arguments, *, payload=None, timeout=30):
         """Use existing capture and preserve raw streams/status before strict validation."""
         self.serial += 1
-        require(self.serial <= 512, 'command count exceeded')
+        require(self.serial <= NATIVE_COMMAND_LIMIT, 'command count exceeded')
         remaining = self.deadline-time.monotonic()
         require(remaining > 0, 'native work deadline expired')
         name = f'command-{self.serial:04d}'
@@ -1621,14 +1626,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return rows
 
     def memory_samples(self, phase):
-        """Collect one bounded 80-second development interval."""
+        """Pace idle and loaded readbacks within their separate finite intervals."""
+        loaded = phase == 'loaded'
+        duration = memory_clock.LOADED_WINDOW_SECONDS if loaded else memory_clock.WINDOW_SECONDS
+        pause = 7 if loaded else 5
         nodes = self.node_identities()
-        names = set(self.pod_uids) if phase == 'loaded' else set()
+        names = set(self.pod_uids) if loaded else set()
         worker = shared._hostname(self.worker)
         previous_deadline = self.deadline
         worker_clock = memory_clock.PhaseClock(self, phase)
         phase_start, bounds = None, {}
         observations = []
+        stop = {}
 
         def node_request(*args, **kwargs):
             return worker_clock.measure('node', self.kube, *args, **kwargs)
@@ -1636,9 +1645,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         try:
             worker_clock.start(nodes, worker)
             if self.membership is not None:
-                self.membership.snapshot(phase, reserve=memory_clock.WINDOW_SECONDS+20)
+                self.membership.snapshot(phase, reserve=duration+20)
             start = time.monotonic()
-            end = start+memory_clock.WINDOW_SECONDS
+            end = start+duration
             require(end <= previous_deadline, 'memory phase cannot fit the native deadline')
             bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
                           monotonic_start_ns=time.monotonic_ns())
@@ -1646,6 +1655,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             for attempt in range(memory_clock.MAX_ATTEMPTS):
                 tick = time.monotonic()
                 if end-tick < 5:
+                    break
+                if loaded and self.serial + LOADED_ATTEMPT_COMMANDS > (
+                        NATIVE_COMMAND_LIMIT - LOADED_COMMAND_RESERVE):
+                    stop['sample_stop_reason'] = memory_clock.LOADED_RESERVE_STOP
                     break
                 self.deadline = min(end, tick+12)
                 if names:
@@ -1678,7 +1691,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 remaining = end-time.monotonic()
                 if remaining <= 0:
                     break
-                time.sleep(min(5, remaining))
+                time.sleep(min(pause, remaining))
             time.sleep(max(0, end-time.monotonic()))
             advancing_metrics(observations, names)
         finally:
@@ -1691,9 +1704,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             clock_capture = worker_clock.receipt(phase_start, phase_end)
             self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
                 'clock_capture': clock_capture,
-                'requested_duration_seconds': memory_clock.WINDOW_SECONDS,
+                'requested_duration_seconds': duration,
                 'max_attempts': memory_clock.MAX_ATTEMPTS,
                 'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
+                **stop,
                 'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
                 'clock_qualified': False, 'producer_window_enclosed': False,
                 'limit': 'discrete running-state readbacks; gaps between queries are unobserved; '
@@ -1706,7 +1720,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.memory_running()
         if self.membership is not None:
             # Preserve the loaded phase, clock setup and required native readbacks.
-            self.membership.watch('baseline', reserve=memory_clock.WINDOW_SECONDS+50)
+            self.membership.watch('baseline', reserve=memory_clock.LOADED_WINDOW_SECONDS+50)
         self.snapshot('loaded')
         rows = self.memory_running()
         self.node_identities()

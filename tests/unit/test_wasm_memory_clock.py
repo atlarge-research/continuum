@@ -17,7 +17,7 @@ NODE = {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}
 SECOND = 10**9
 
 
-def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
+def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=too-many-locals
     """Produce one portable memory result with a partially enclosed source history."""
     (root/'benchmark').mkdir(mode=0o700)
     paths = {}
@@ -32,11 +32,13 @@ def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
     epoch = analysis.timestamp('2026-11-26T00:00:00Z')
     observer = observation('node-2', NODE['node_uid'], NODE['boot_id'])
     observer['run_id'] = RUN
+    long_phase = contract == (110, 16) and fault != 'short'
     for i, row in enumerate(observer['samples']):
-        row.update(before_ns=i*10*SECOND+100, after_ns=i*10*SECOND+200)
+        elapsed = 140*SECOND if long_phase and i == 9 else i*10*SECOND
+        row.update(before_ns=elapsed+100, after_ns=elapsed+200)
         record = json.loads(row['response'])
-        row['response'] = json.dumps({**record, 'wall_ns': epoch+i*10*SECOND})+'\n'
-    observer['final']['wall_ns'] = epoch+100*SECOND
+        row['response'] = json.dumps({**record, 'wall_ns': epoch+elapsed})+'\n'
+    observer['final']['wall_ns'] = epoch+(150 if long_phase else 100)*SECOND
     observer['final_raw'] = json.dumps(observer['final'])+'\n'
     if fault == 'boot':
         observer['owner_boot_id_after'] = 'other-boot'
@@ -46,7 +48,8 @@ def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
                'pods': {uid: {} for uid in pods.values()}}
     save('runtime-proof.json', runtime)
     if pods:
-        save('memory-window.json', {'pod_uids': pods, 'job_uid': runtime['job_uid']})
+        if fault != 'budget_missing_window':
+            save('memory-window.json', {'pod_uids': pods, 'job_uid': runtime['job_uid']})
         owner = {'kind': 'Job', 'controller': True, 'uid': runtime['job_uid'], 'name': 'run-job'}
         running = [{'metadata': {'name': name, 'namespace': 'default', 'uid': uid,
                                 'ownerReferences': [owner]},
@@ -102,9 +105,13 @@ def sealed_memory_bundle(root, phase, fault):  # pylint: disable=too-many-locals
     commands.sort(key=lambda row: row['receipt'])
     save('commands.jsonl', b''.join(json.dumps(row).encode()+b'\n' for row in commands))
     save(phase+'.json', {'phase': phase, 'node': NODE, 'pod_uids': pods,
+        **({'requested_duration_seconds': contract[0], 'max_attempts': contract[1]}
+           if contract else {}),
+        **({'sample_stop_reason': 'loaded_command_reserve'}
+           if fault in ('budget', 'budget_missing_window') else {}),
         'capture_bounds': {'owner_boot_id': 'owner-boot'},
         'clock_capture': {'clock': pin, 'reference': mc.RAW_CLOCK, 'errors': [],
-                          'before_ns': 23*SECOND, 'after_ns': 63*SECOND},
+                          'before_ns': 23*SECOND, 'after_ns': (133 if long_phase else 63)*SECOND},
         'observations': observations})
     result_bundle.write_result_bundle(root, result={
         'run_id': RUN, 'procedure_id': 'wasm_memory', 'lock_sha256': 'sha256:'+'b'*64,
@@ -149,6 +156,24 @@ class WasmMemoryClockTests(unittest.TestCase):
             self.assertEqual(report['status'], 'held', report)
             self.assertEqual(report['joint_attempts'], [3])
             self.assertEqual(set(report['distinct_joint_metrics'].values()), {1})
+
+    def test_extended_contract_is_limited_to_loaded_phase(self):
+        """Reserve the longer acquisition for the exact loaded phase."""
+        for phase, fault, expected in (('loaded', None, 'provisional_enclosures_observed'),
+                                      ('baseline', None, 'held'), ('loaded', 'budget', 'held'),
+                                      ('loaded', 'budget_missing_window', 'held'),
+                                      ('loaded', 'short', 'held')):
+            with self.subTest(phase=phase, fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, phase, fault, contract=(110, 16))
+                report = mc.replay(root, phase)
+                self.assertEqual(report['status'], expected)
+                if fault in ('budget', 'budget_missing_window'):
+                    self.assertIn('R12 loaded sampling stopped to reserve native commands',
+                                  report['holds'])
+                if fault == 'short':
+                    self.assertIn('R12 loaded memory phase ended before the requested duration',
+                                  report['holds'])
 
     def test_clock_identity_copied_rows_and_post_manifest_change_hold(self):
         """Reject changed clocks, copied values, and corrupted native files."""

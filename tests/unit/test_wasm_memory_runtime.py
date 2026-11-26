@@ -1515,10 +1515,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
 
     def test_memory_collection_advances_and_retains_partial_failures(self):
         from modules.benchmarks.wasm_memory import runtime
-        for fault in (None, 'stale', 'missing', 'meminfo', 'duplicate', 'window', 'regression'):
+        for fault in (None, 'stale', 'missing', 'meminfo', 'duplicate', 'window', 'regression',
+                      'budget'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
                 run.memory, run.deadline = True, 1000
+                if fault == 'budget':
+                    run.serial = 265
                 run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
                 run.pod_uids = {'pod-'+str(i): str(i) for i in range(10)}
                 clock, attempt = [0], [0]
@@ -1556,6 +1559,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         patch.object(run, 'kube', side_effect=kube), \
                         patch.object(run, 'command', side_effect=command), \
                         patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]), \
+                        patch.object(runtime.time, 'monotonic_ns',
+                                     side_effect=lambda: int(clock[0]*10**9)), \
                         patch.object(runtime.time, 'sleep', side_effect=sleep):
                     if fault:
                         with self.assertRaises(ValueError):
@@ -1566,9 +1571,18 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 self.assertFalse(saved['continuous_coverage'])
                 self.assertFalse(saved['producer_window_enclosed'])
                 self.assertEqual(saved['clock_capture']['reference'], 'CLOCK_MONOTONIC_RAW')
+                if fault == 'budget':
+                    self.assertEqual(saved['sample_stop_reason'], 'loaded_command_reserve')
+                    self.assertEqual(saved['observations'], [])
+                    self.assertEqual(clock[0], 110)
                 if fault is None:
                     self.assertEqual(len(saved['observations']), 16)
-                    self.assertEqual(clock[0], 80)
+                    self.assertEqual(clock[0], 110)
+                    self.assertEqual(saved['requested_duration_seconds'], 110)
+                    self.assertEqual(saved['max_attempts'], 16)
+                    first_read, second_read = saved['observations'][:2]
+                    self.assertEqual(second_read['capture_before']['monotonic_ns']
+                                     - first_read['capture_before']['monotonic_ns'], 7 * 10**9)
                     self.assertEqual(saved['pod_uids'], run.pod_uids)
                     self.assertIn('meminfo_raw', saved['observations'][0])
                     first, second = (row['node_metrics'] for row in saved['observations'][:2])
