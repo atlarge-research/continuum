@@ -30,6 +30,9 @@ R04_CLOUD_SLOTS = ('kubectl_start', 'kubectl_parsed', 'api_workload_arrived',
     'kubelet_created_container', 'started_application')
 R04_KATA_SLOTS = ('kata_create_runtime', 'kata_create_vm', 'kata_connect_to_vm',
                   'kata_create_container_and_launch')
+R04_KATA_DEPLOYMENT_SLOTS = ('kubelet_pod_received', 'kubelet_created_cgroup',
+                             'kubelet_mounted_volume', 'started_application')
+R04_EXPORT_IDENTITIES = ('pod_uid', 'pod_name', 'container_id', 'sandbox_id')
 
 
 class _R04Inputs:
@@ -1017,8 +1020,13 @@ def r04_os_resource_csv(directory):
     return resource_replay.os_resource_csv(_r04_coverage(inputs), inputs.artifacts)
 
 
-def _r04_deployment_bounds_csv(coverage):
-    """Express each marker relative to the same controller create event on owner RAW."""
+def r04_kata_operands_csv(directory):
+    """Serialize the exact historical field selection with separate native clock domains."""
+    return _r04_kata_operands_csv(r04_coverage(directory))
+
+
+def _r04_cloud_export_operands(coverage):
+    """Resolve the authenticated deployment slots and their common 0400 origin."""
     causal = coverage.get('causal', {})
     cloud = coverage['phase_export']['cloud']
     rows = cloud['rows']
@@ -1034,6 +1042,24 @@ def _r04_deployment_bounds_csv(coverage):
     origin_lower = analysis.integer(origin['interval']['lower_ns'])
     origin_upper = analysis.integer(origin['interval']['upper_ns'])
     require(origin_lower <= origin_upper, 'R04 deployment origin bounds differ')
+    for row in rows:
+        slots = row['slots']
+        require(set(slots) == set(R04_CLOUD_SLOTS), 'R04 deployment slot set differs')
+        require(slots['kubectl_start'] == origin, 'R04 deployment common 0400 origin differs')
+    return rows, reference, origin, (origin_lower, origin_upper)
+
+
+def _r04_elapsed(point, origin_ns):
+    require(point['status'] == 'enclosed', 'R04 deployment marker outside enclosure')
+    lower = analysis.integer(point['interval']['lower_ns'])
+    upper = analysis.integer(point['interval']['upper_ns'])
+    require(lower <= upper, 'R04 deployment marker bounds differ')
+    return lower-origin_ns[1], upper-origin_ns[0]
+
+
+def _r04_deployment_bounds_csv(coverage):
+    """Express each marker relative to the same controller create event on owner RAW."""
+    rows, reference, _origin, origin_ns = _r04_cloud_export_operands(coverage)
     out = io.StringIO(newline='')
     writer = csv.writer(out, lineterminator='\n')
     writer.writerow(('run_id', 'pod_uid', 'pod_name', 'container_id', 'sandbox_id', 'slot',
@@ -1042,22 +1068,78 @@ def _r04_deployment_bounds_csv(coverage):
         'event_raw_sha256', 'elapsed_lower_ns', 'elapsed_upper_ns', 'scientific_qualified'))
     for row in rows:
         slots = row['slots']
-        require(set(slots) == set(R04_CLOUD_SLOTS), 'R04 deployment slot set differs')
-        require(slots['kubectl_start'] == origin, 'R04 deployment common 0400 origin differs')
         for slot in R04_CLOUD_SLOTS:
             point = slots[slot]
-            require(point['status'] == 'enclosed', 'R04 deployment marker outside enclosure')
-            interval, source = point['interval'], point['source']
-            lower = analysis.integer(interval['lower_ns'])
-            upper = analysis.integer(interval['upper_ns'])
-            require(lower <= upper, 'R04 deployment marker bounds differ')
-            elapsed = (0, 0) if slot == 'kubectl_start' else (
-                lower-origin_upper, upper-origin_lower)
+            source = point['source']
+            elapsed = (0, 0) if slot == 'kubectl_start' else _r04_elapsed(point, origin_ns)
             writer.writerow((coverage['run_id'], row['pod_uid'], row['pod_name'],
                 row['container_id'], row['sandbox_id'], slot, point['code'], '0400',
                 reference['clock'], reference['boot_id'], point['clock_id'], point['node_uid'],
                 point['boot_id'], source['file'], source['file_sha256'], source['line'],
                 source['raw_sha256'], *elapsed, 'false'))
+    return out.getvalue()
+
+
+_R04_SPAN_FIELDS = ('span_id', 'operation', 'edge', 'start_time_us', 'duration_us', 'timestamp_us')
+_R04_EVENT_SOURCE_FIELDS = ('file', 'file_sha256', 'line', 'raw_sha256')
+_R04_TRACE_SOURCE_FIELDS = ('response_index', 'body_sha256', 'trace_sha256', 'request_file',
+                            'request_sha256', 'command_line', 'command_raw_sha256',
+                            'commands_file', 'commands_sha256')
+
+
+def _r04_kata_operands_csv(coverage):
+    """Join four deployment points and four raw span endpoints by exact runtime identity."""
+    # pylint: disable=too-many-locals
+    cloud, reference, origin, origin_ns = _r04_cloud_export_operands(coverage)
+    kata = coverage['phase_export']['kata']
+    require(kata['status'] == 'identity_verified' and kata.get('jaeger_query') == 'raw'
+            and kata['slot_order'] == list(R04_KATA_SLOTS), 'R04 export requires raw Jaeger traces')
+    by_uid = {row['pod_uid']: row for row in kata['rows']}
+    require(len(kata['rows']) == len(by_uid) == len({row['trace_id'] for row in kata['rows']})
+            == 100 and set(by_uid) == {row['pod_uid'] for row in cloud},
+            'R04 Kata export trace identities differ')
+    out = io.StringIO(newline='')
+    fields = ('run_id', *R04_EXPORT_IDENTITIES, 'trace_id', 'slot', 'kind', 'marker',
+        'native_clock', 'event_node_uid', 'event_boot_id', 'owner_clock', 'owner_boot_id',
+        'origin_marker', 'origin_file', 'origin_file_sha256', 'origin_line', 'origin_raw_sha256',
+        'elapsed_lower_ns', 'elapsed_upper_ns', 'raw_delta_us',
+        *(prefix+'_'+key for prefix in ('before', 'after') for key in _R04_SPAN_FIELDS),
+        'source_file', 'source_file_sha256', 'source_line', 'source_raw_sha256',
+        *_R04_TRACE_SOURCE_FIELDS, 'scientific_qualified')
+    writer = csv.DictWriter(out, fields, lineterminator='\n')
+    writer.writeheader()
+    slot_order = (*R04_KATA_DEPLOYMENT_SLOTS[:3], *R04_KATA_SLOTS,
+                  R04_KATA_DEPLOYMENT_SLOTS[-1])
+    origin_source = origin['source']
+    for deployment in cloud:
+        native = by_uid[deployment['pod_uid']]
+        identities = {key: deployment[key] for key in R04_EXPORT_IDENTITIES}
+        require(all(native[key] == value for key, value in identities.items()),
+                'R04 Kata export Pod identity differs')
+        common = {**identities, 'run_id': coverage['run_id'], 'trace_id': native['trace_id'],
+                  'scientific_qualified': 'false'}
+        for slot in slot_order:
+            if slot in R04_KATA_DEPLOYMENT_SLOTS:
+                point = deployment['slots'][slot]
+                lower, upper = _r04_elapsed(point, origin_ns)
+                writer.writerow({**common, 'slot': slot, 'kind': 'deployment',
+                    'marker': point['code'], 'native_clock': point['clock_id'],
+                    'event_node_uid': point['node_uid'], 'event_boot_id': point['boot_id'],
+                    'owner_clock': reference['clock'], 'owner_boot_id': reference['boot_id'],
+                    'origin_marker': '0400', 'elapsed_lower_ns': lower, 'elapsed_upper_ns': upper,
+                    **{'origin_'+key: origin_source[key] for key in _R04_EVENT_SOURCE_FIELDS},
+                    **{'source_'+key: point['source'][key]
+                       for key in _R04_EVENT_SOURCE_FIELDS}})
+                continue
+            point = native['slots'][slot]
+            before, after = (native['operands'][point[label]] for label in ('before', 'after'))
+            source = native['source']
+            writer.writerow({**common, 'slot': slot, 'kind': 'kata',
+                'native_clock': 'unaligned_jaeger_us', 'raw_delta_us': point['raw_delta_us'],
+                **{prefix+'_'+key: operand[key] for prefix, operand in (
+                    ('before', before), ('after', after)) for key in _R04_SPAN_FIELDS},
+                'source_file': source['file'], 'source_file_sha256': source['file_sha256'],
+                **{key: source[key] for key in _R04_TRACE_SOURCE_FIELDS}})
     return out.getvalue()
 
 # Fixed local collector reads keep a hundred identity queries inside one SSH

@@ -187,6 +187,54 @@ class KataCausalCoverageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'complete authenticated resource replay'):
             resource_replay.os_resource_csv(coverage, artifacts)
 
+    def test_kata_operands_csv_joins_reversed_trace_input_and_holds_the_span_clock(self):
+        slots = dict(zip(trace.R04_CLOUD_SLOTS,
+                         trace._r04_adjacent_stages(**self.staged())['pods'][0]['boundaries']))
+        cloud_rows, kata_rows = [], []
+        for index in range(100):
+            identity = {'pod_uid': f'pod-{index:03}', 'pod_name': 'name-'+str(index),
+                        'container_id': f'{index+100:064x}', 'sandbox_id': f'{index+200:064x}'}
+            cloud_rows.append({**identity, 'slots': deepcopy(slots)})
+            operands = {f'T{ordinal}': {
+                'span_id': f'span-{index}-{ordinal}', 'operation': f'operation-{ordinal}',
+                'edge': 'start', 'start_time_us': 100+ordinal, 'duration_us': 0,
+                'timestamp_us': 100+ordinal} for ordinal in range(5)}
+            kata_rows.append({**identity, 'trace_id': f'{index+1:032x}', 'operands': operands,
+                'slots': {name: {'before': f'T{ordinal}', 'after': f'T{ordinal+1}', 'raw_delta_us': 1,
+                                 'timestamp_us': 101+ordinal}
+                          for ordinal, name in enumerate(trace.R04_KATA_SLOTS)},
+                'source': {'file': 'native', 'file_sha256': '1'*64, 'response_index': index,
+                           'body_sha256': '2'*64, 'trace_sha256': '3'*64, 'request_file': 'stdin',
+                           'request_sha256': '4'*64, 'command_line': 10,
+                           'command_raw_sha256': '5'*64, 'commands_file': 'commands.jsonl',
+                           'commands_sha256': '6'*64}})
+        kata_rows.reverse()
+        report = {'run_id': 'fixture', 'causal': {'status': 'verified', 'reference': {
+            'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner-boot'}}, 'phase_export': {
+                'cloud': {'status': 'identity_verified', 'rows': cloud_rows,
+                          'slot_order': list(trace.R04_CLOUD_SLOTS)},
+                'kata': {'status': 'identity_verified', 'rows': kata_rows,
+                         'slot_order': list(trace.R04_KATA_SLOTS), 'jaeger_query': 'raw'}}}
+        rows = list(csv.DictReader(trace._r04_kata_operands_csv(report).splitlines()))
+        self.assertEqual(len(rows), 800)
+        self.assertEqual([row['slot'] for row in rows[:8]], [
+            'kubelet_pod_received', 'kubelet_created_cgroup', 'kubelet_mounted_volume',
+            *trace.R04_KATA_SLOTS, 'started_application'])
+        self.assertEqual(rows[0]['origin_marker'], '0400')
+        self.assertNotEqual(rows[0]['elapsed_lower_ns'], '')
+        self.assertEqual(rows[3]['trace_id'], f'{1:032x}')
+        self.assertEqual(rows[3]['before_span_id'], 'span-0-0')
+        self.assertEqual(rows[3]['raw_delta_us'], '1')
+        self.assertEqual(rows[3]['response_index'], '0')
+        self.assertEqual(rows[3]['elapsed_lower_ns'], '')
+        self.assertEqual(rows[3]['scientific_qualified'], 'false')
+        kata_rows[0]['sandbox_id'] = 'foreign'
+        with self.assertRaisesRegex(ValueError, 'Kata export Pod identity differs'):
+            trace._r04_kata_operands_csv(report)
+        report['phase_export']['kata'].pop('jaeger_query')
+        with self.assertRaisesRegex(ValueError, 'raw Jaeger'):
+            trace._r04_kata_operands_csv(report)
+
     def fixture(self, root, fault=None):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
         documents = {}
