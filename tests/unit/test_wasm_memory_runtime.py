@@ -294,6 +294,39 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             run.save(metrics_producer.DENSE_ROLE, b'{"capture_status":"held"}', producer=True)
             self.assertIn(metrics_producer.DENSE_ROLE, run.artifacts)
 
+    def test_dense_portable_samples_replay_both_exact_active_guards(self):
+        from modules.benchmarks.wasm_memory import dense_memory_replay as replay
+        from input.configuration.runtime_receipt import canonical_json
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.count, run.memory, run.uid = 100, True, UID
+            data = run.request
+            data['metadata']['uid'] = UID
+            data['status'] = {'active': 100}
+            roles = ('node', 'pods', 'free', 'meminfo')
+            sample = {'raw_commands': {role: {'receipt': f'command-{number:04d}'}
+                                       for number,role in enumerate(roles, 12)}}
+            checks = {'before_loaded': {'pods_receipt': 'command-0010'},
+                      'after_loaded': {'job_receipt': 'command-0017'}}
+            calls = []
+            current = {'command-0011': 100, 'command-0016': 100}
+
+            def native(_ledger, label, guest, argv):
+                self.assertEqual(guest, run.controller)
+                self.assertEqual(tuple(argv), tuple(replay._job_args(run)))
+                calls.append(label)
+                return canonical_json({**data, 'status': {'active': current[label]}})
+
+            inputs = SimpleNamespace(native=native)
+            replay._sample_guards(inputs, {}, run, [sample], checks)
+            self.assertEqual(calls, ['command-0011', 'command-0016'])
+            current['command-0016'] = 99
+            with self.assertRaisesRegex(ValueError, 'active count differs'):
+                replay._sample_guards(inputs, {}, run, [sample], checks)
+            sample['raw_commands']['pods']['receipt'] = 'command-0014'
+            with self.assertRaisesRegex(ValueError, 'guard order differs'):
+                replay._sample_guards(inputs, {}, run, [sample], checks)
+
     def test_dense_native_startup_count_is_closed_without_widening_other_arms(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'pods': 100, 'image_pins': {'worker': PIN}}

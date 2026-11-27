@@ -79,7 +79,7 @@ def _open_root(directory, *, publishing=False):
     return descriptor
 
 
-def _fingerprint_artifact(root, relative, *, sync):
+def _fingerprint_artifact(root, relative, *, sync, expected_size=None):
     parts = _relative_path(relative)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
@@ -94,10 +94,13 @@ def _fingerprint_artifact(root, relative, *, sync):
         before = os.fstat(fd)
         if not stat.S_ISREG(before.st_mode):
             raise ValueError(f"Benchmark artifact {relative!r} must be a regular file")
+        if expected_size is not None and before.st_size != expected_size:
+            raise ValueError(f"Benchmark artifact {relative!r} differs from its recorded bytes")
         digest = hashlib.sha256()
         size = 0
-        with os.fdopen(fd, "rb", closefd=False) as stream:
-            for chunk in iter(lambda: stream.read(256 * 1024), b""):
+        limit = before.st_size + 1
+        with os.fdopen(fd, "rb", buffering=0, closefd=False) as stream:
+            while size < limit and (chunk := stream.read(min(256 * 1024, limit - size))):
                 size += len(chunk)
                 digest.update(chunk)
         after = os.fstat(fd)
@@ -327,7 +330,8 @@ def _verify_artifacts(root, artifacts):
         if not is_valid_sha256_digest(record["sha256"]):
             raise ValueError(f"Invalid benchmark artifact digest for {role!r}")
         try:
-            verified = _fingerprint_artifact(root, record["path"], sync=False)
+            verified = _fingerprint_artifact(root, record["path"], sync=False,
+                                             expected_size=record["size"])
         except OSError as exc:
             raise ValueError(f"Cannot read benchmark artifact {role!r}: {exc}") from exc
         if verified != record:
@@ -337,21 +341,26 @@ def _verify_artifacts(root, artifacts):
 class _OpenedManifest:
     """Give the shared strict JSON reader access to the already opened file."""
 
-    def __init__(self, path, stream):
+    def __init__(self, path, stream, max_bytes):
         self.path = path
         self.stream = stream
+        self.max_bytes = max_bytes
 
     def __str__(self):
         return str(self.path)
 
     def read_text(self, *, encoding):
         """Read from the verified descriptor without reopening the path."""
-        if encoding != self.stream.encoding:
+        if encoding != "utf-8":
             raise ValueError("Unexpected benchmark result text encoding")
-        return self.stream.read()
+        raw = (self.stream.read() if self.max_bytes is None
+               else self.stream.read(self.max_bytes + 1))
+        if self.max_bytes is not None and len(raw) > self.max_bytes:
+            raise ValueError("Benchmark result manifest exceeds its byte limit")
+        return raw.decode(encoding)
 
 
-def _read_manifest(root, directory):
+def _read_manifest(root, directory, *, max_bytes=None):
     with ExitStack() as stack:
         flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
@@ -359,11 +368,34 @@ def _read_manifest(root, directory):
         except OSError as exc:
             raise ValueError("Cannot open benchmark result manifest") from exc
         stack.callback(os.close, descriptor)
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("Benchmark result manifest must be a regular file")
-        with os.fdopen(descriptor, "r", encoding="utf-8", closefd=False) as stream:
-            return read_json_object(_OpenedManifest(directory / _MANIFEST, stream),
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise ValueError("Benchmark result manifest exceeds its byte limit")
+        with os.fdopen(descriptor, "rb", buffering=0, closefd=False) as stream:
+            return read_json_object(_OpenedManifest(directory / _MANIFEST, stream, max_bytes),
                                     "benchmark result")
+
+
+def _validate_receipt(root, receipt):
+    _fields(receipt, _RECEIPT_KEYS, "receipt")
+    version = receipt["schema_version"]
+    if not _id(version) or version != _SCHEMA_VERSION or receipt["kind"] != _KIND:
+        raise ValueError("Unsupported benchmark result schema")
+    expected = _expected_roles(receipt["expected_artifact_roles"])
+    if expected != receipt["expected_artifact_roles"]:
+        raise ValueError("Benchmark artifact roles are not canonical")
+    result = {key: receipt[key] for key in _RESULT_KEYS}
+    images, placements = _check_result(result)
+    artifacts = receipt["artifacts"]
+    _verify_artifacts(root, artifacts)
+    acceptance = receipt["acceptance"]
+    _fields(acceptance, {"passed", "missing_evidence"}, "acceptance")
+    if not isinstance(acceptance["passed"], bool) or acceptance != _acceptance(
+        result, expected, artifacts, images, placements,
+    ):
+        raise ValueError("Benchmark result acceptance differs from the verified evidence")
 
 
 def load_result_bundle(directory: Path) -> dict:
@@ -372,23 +404,7 @@ def load_result_bundle(directory: Path) -> dict:
     root = _open_root(directory)
     try:
         receipt = _read_manifest(root, directory)
-        _fields(receipt, _RECEIPT_KEYS, "receipt")
-        version = receipt["schema_version"]
-        if not _id(version) or version != _SCHEMA_VERSION or receipt["kind"] != _KIND:
-            raise ValueError("Unsupported benchmark result schema")
-        expected = _expected_roles(receipt["expected_artifact_roles"])
-        if expected != receipt["expected_artifact_roles"]:
-            raise ValueError("Benchmark artifact roles are not canonical")
-        result = {key: receipt[key] for key in _RESULT_KEYS}
-        images, placements = _check_result(result)
-        artifacts = receipt["artifacts"]
-        _verify_artifacts(root, artifacts)
-        acceptance = receipt["acceptance"]
-        _fields(acceptance, {"passed", "missing_evidence"}, "acceptance")
-        if not isinstance(acceptance["passed"], bool) or acceptance != _acceptance(
-            result, expected, artifacts, images, placements,
-        ):
-            raise ValueError("Benchmark result acceptance differs from the verified evidence")
+        _validate_receipt(root, receipt)
         return receipt
     finally:
         os.close(root)
