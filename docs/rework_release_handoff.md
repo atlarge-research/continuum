@@ -110,6 +110,12 @@ The successor Kata operand CSV joins all 100 raw Jaeger traces to the exact CLOU
 
 The successor Kubernetes resource CSV for the same result contains 30 rows from attempts 2–6, covering both Nodes and four system containers. It preserves the Metrics API quantities, exact rational millicores and binary MiB, the encoded CPU windows and possible end timestamps at the recorded precision. The exported Kubernetes identities come from the surrounding native API reads and each row references its original aggregate response. Producer attribution and scientific qualification remain held. Replay with `modules.benchmarks.empty_kata.trace.r04_metrics_resource_csv`. The private `kubernetes-resource-operands.csv` in the same SCOPE directory hashes to `4994e16763b3abda00facbb770e1178ad56005a3348c5e6836826d00931ae2ad`.
 
+### Private R04 dual-node Metrics Server build
+
+The reviewed derivative of Metrics Server v0.7.2 at `096960107da4a1b2e2ec83b2ac3424248cfc0ad5` accepts two distinct Node targets and records actual decoder inputs plus the latest and previous storage operands. The two targets share one exclusive private file, a 128-scrape ceiling and the existing selection ceiling. Both resource-client and storage tests passed. The verified cases include two distinct HTTPS routes through the resource-client test transport, exclusion of a foreign target from capture, and a Pod selection held when its operands come from different Node UIDs. A pinned offline Go 1.22.5 build from the retained source and patch reproduced the ELF and OCI archive byte for byte.
+
+SCOPE `r04-metrics-dual-build-20261127.qb8jQwtx/r04-private-dual-selection-observer.oci.tar` hashes to `a1040e9d1c96f1a9405ac57a150820cd45fb91846bd2e561a90770c4deb8b4bf`. The leaf is `sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84` and the config is `sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f`. The build receipt hashes to `4b8564f997387e8e6686dcdbf23e45885cc414549debb4cf2cfa82e6e7a96029`. Native admission and the run that binds all six producers remain pending.
+
 ### R12 memory qualification
 
 For the next R12 development packet, qualify one ten-Pod memory control by binding worker clock observations and Linux readbacks to the producer intervals and preserving continuous API-observed membership through the existing Job lifecycle. Current discrete results and the nine accepted startup proofs remain usable at their recorded scope. Complete this window check before expanding densities or producing scientific figures.
@@ -126,7 +132,11 @@ The clean `3fb4585d0798540b2cb1e5f082c40d3c2af5a5df` snapshot passed all ten req
 
 ### Pinned development audit on `6f85e12`
 
-The clean `6f85e12210bccde7fc4f69f9e6d7219542fd877c` snapshot passed nine of ten required gates on node3 under the same normal-user environment. Combined discovery ran 3,008 tests in 489.385 seconds with one error. The staggered hundred-Pod Kata fixture lacked the V3 resource-population and Job-completion callbacks. The correction routes population through the original guarded Pod read and verifies that the successful Job reaches the completion callback once. SCOPE `cloud-static-6f85e12-20261127.9jMT2cs7/cloud_static_audit_2026-11-27T094305Z.md` hashes to `2878eda4b59763178f37a7280a80019ce421367a3821cd0c4c0bdc8ae6eea60b`. The corrected clean source requires its own canonical audit.
+The clean `6f85e12210bccde7fc4f69f9e6d7219542fd877c` snapshot passed nine of ten required gates on node3 under the same normal-user environment. Combined discovery ran 3,008 tests in 489.385 seconds with one error. The staggered hundred-Pod Kata fixture lacked the V3 resource-population and Job-completion callbacks. The correction routes population through the original guarded Pod read and verifies that the successful Job reaches the completion callback once. SCOPE `cloud-static-6f85e12-20261127.9jMT2cs7/cloud_static_audit_2026-11-27T094305Z.md` hashes to `2878eda4b59763178f37a7280a80019ce421367a3821cd0c4c0bdc8ae6eea60b`.
+
+### Pinned development audit on `34dd254`
+
+The corrected clean `34dd254a2c3924ccf99ca68b7346634957057618` snapshot passed all ten required gates as the normal node3 user on Python 3.12.16 and Ansible Core 2.21.6. Combined discovery passed all 3,010 tests in 504.293 seconds. The native audit and enclosing SSH session both exited zero. SCOPE `cloud-static-34dd254-20261127.GDvSUv9T/cloud_static_audit_2026-11-27T100325Z.md` hashes to `4313fc838cfec3e558def06c1a698ca722855d2ed96a2e5aa32f47de644337f4`. The native exit, console, runner and source environment receipts are in the same directory. The frozen post-maintenance candidate requires its own audit.
 
 ### Physical R12 membership pilot on `d5a1816`
 
