@@ -26,6 +26,9 @@ _PHASE_WINDOWS = {'baseline': memory_clock.WINDOW_SECONDS,
 _FAILURES = (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError)
 _MAX_ARTIFACTS = 2048
 _TOTAL_CAP = runtime.DENSE_MEMORY_BYTE_LIMIT+metrics_producer.DENSE_BYTE_LIMIT+8*1024*1024
+_PORTABLE_PATHS = {'experiment.lock': 'experiment_lock.json',
+                   'infrastructure.invocation': 'invocation.json',
+                   'infrastructure.guest_known_hosts': 'guest_known_hosts'}
 
 
 class Inputs:
@@ -52,7 +55,7 @@ class Inputs:
     def read(self, role, cap=runtime.NATIVE_STREAM_LIMIT):
         """Read only an explicitly bound portable role under the selected local cap."""
         pin = self.result['artifacts'][role]
-        path = 'experiment_lock.json' if role == 'experiment.lock' else 'benchmark/'+role
+        path = _PORTABLE_PATHS.get(role, 'benchmark/'+role)
         analysis.require(pin['path'] == path and pin['size'] <= cap,
                          'R12 dense artifact path or bound differs')
         if role not in self.cache:
@@ -65,7 +68,7 @@ class Inputs:
         """Decode one authenticated structured artifact."""
         return analysis.decode(self.read(role, cap))
 
-    def native(self, ledger, label, guest, argv, *, payload=None):
+    def native(self, ledger, label, guest, argv, *, payload=None, cap=runtime.NATIVE_STREAM_LIMIT):
         """Verify the exact command route, status, and original request/response."""
         row = ledger[label]
         analysis.require(row['argv'] == list(argv) and analysis.integer(row['vm_id']) == guest.vm_id
@@ -76,7 +79,7 @@ class Inputs:
                          accept_kubectl_trace_stderr(error)), 'R12 dense native stderr differs')
         if payload is not None:
             analysis.require(self.read(label+'.stdin') == payload, 'R12 dense native input differs')
-        return self.read(label+'.stdout')
+        return self.read(label+'.stdout', cap)
 
 
 def _ledger(inputs):
