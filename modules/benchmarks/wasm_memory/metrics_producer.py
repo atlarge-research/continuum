@@ -1,0 +1,257 @@
+"""Bound acquisition of the opted-in R12 Metrics Server selection receipt."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+from pathlib import PurePosixPath
+import time
+
+import yaml
+
+from input.configuration.image_requirements import verified_image_ref
+from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks.empty.clock import owner_boot
+from modules.benchmarks.image_classification.runtime import _hostname, _uid
+from modules.software.kube_kata import metrics
+
+ROLES = ('producer-commands.jsonl', 'producer-selection.json')
+COMMAND_LIMIT = 16
+BYTE_LIMIT = 6 * 1024 * 1024
+PREFIX_LIMIT = 1900000
+_MOUNT_PREFIX = '/var/lib/kubelet/pods/'
+_MOUNT_SUFFIX = '/volumes/kubernetes.io~empty-dir/tmp-dir'
+
+# Execute a fixed read on the attested producer guest. Frame the original bytes
+# after one JSON header so the normal stream receipt contains exactly one copy.
+READ_PREFIX = r'''
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import sys
+import time
+
+request = json.load(sys.stdin)
+proc = Path('/proc') / str(request['pid'])
+boot = Path('/proc/sys/kernel/random/boot_id')
+container_tmp = proc / 'root/tmp'
+source = Path(request['mount'])
+
+def require(condition, reason):
+    if not condition:
+        raise ValueError(reason)
+
+def ticks():
+    data = (proc / 'stat').read_bytes()
+    return int(data[data.rindex(b')')+2:].split()[19])
+
+def identify(info):
+    return info.st_dev, info.st_ino
+
+def file_identity(info):
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 1000
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1,
+            'unexpected producer file permissions or type')
+    return identify(info)
+
+def writer_fd(identity):
+    descriptors = list((proc / 'fd').iterdir())
+    require(len(descriptors) <= 1024, 'producer descriptor read bound exceeded')
+    writers = []
+    for descriptor in descriptors:
+        try:
+            if identify(descriptor.stat()) != identity:
+                continue
+            info = (proc / 'fdinfo' / descriptor.name).read_text().splitlines()
+            flags, = (int(line.split()[1], 8) for line in info if line.startswith('flags:'))
+            if flags & os.O_ACCMODE in (os.O_WRONLY, os.O_RDWR):
+                writers.append(int(descriptor.name))
+        except FileNotFoundError:
+            continue
+    require(len(writers) == 1, 'private file has no unique live producer writer')
+    return writers[0]
+
+raw_start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+wall_start = time.time_ns()
+require(boot.read_text().strip() == request['boot_id'], 'producer guest boot changed')
+start = ticks()
+directory = os.open(container_tmp, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    mount = identify(os.fstat(directory))
+    require(mount == identify(source.lstat()), 'CRI mount and process /tmp differ')
+    descriptor = os.open(request['filename'], os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW,
+                         dir_fd=directory)
+    try:
+        initial = os.fstat(descriptor)
+        identity = file_identity(initial)
+        writer = writer_fd(identity)
+        size = initial.st_size
+        require(0 < size <= request['limit'], 'producer prefix out of bounds')
+        body = os.pread(descriptor, size, 0)
+        end = os.fstat(descriptor)
+        visible = os.stat(request['filename'], dir_fd=directory, follow_symlinks=False)
+        require(len(body) == size and body.endswith(b'\n')
+                and body == os.pread(descriptor, size, 0)
+                and file_identity(end) == file_identity(visible) == identity
+                and size <= end.st_size <= request['limit']
+                and writer == writer_fd(identity), 'producer prefix or writer changed')
+    finally:
+        os.close(descriptor)
+    require(mount == identify(container_tmp.stat()) == identify(source.lstat())
+            and ticks() == start and boot.read_text().strip() == request['boot_id'],
+            'producer mount, process or boot changed')
+finally:
+    os.close(directory)
+wall_end = time.time_ns()
+raw_end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+header = {'boot_id': request['boot_id'], 'pid': request['pid'], 'start_ticks': start,
+          'writer_fd': writer, 'device': identity[0], 'inode': identity[1],
+          'prefix_bytes': size, 'size_after': end.st_size,
+          'sha256': hashlib.sha256(body).hexdigest(), 'raw_ns': [raw_start, raw_end],
+          'realtime_ns': [wall_start, wall_end]}
+sys.stdout.buffer.write(json.dumps(header, sort_keys=True).encode('ascii') + b'\n' + body)
+'''
+
+
+def _require(condition, reason):
+    if not condition:
+        raise ValueError('R12 Metrics producer: ' + reason)
+
+
+@dataclass(frozen=True)
+class Snapshot:
+    """Verified live identity and referenced raw prefix."""
+
+    identity: dict
+    evidence: dict
+    body: bytes
+
+
+def decode_prefix(raw, boot, pid):
+    """Verify framing, exact bytes and the live guest clock/PID envelope."""
+    header, delimiter, body = raw.partition(b'\n')
+    _require(delimiter and 0 < len(header) <= 4096 and 0 < len(body) <= PREFIX_LIMIT
+             and body.endswith(b'\n'), 'incomplete producer prefix')
+    frame = json.loads(header)
+    _require(isinstance(frame, dict) and frame.get('boot_id') == boot and frame.get('pid') == pid
+             and frame.get('prefix_bytes') == len(body)
+             and frame.get('sha256') == hashlib.sha256(body).hexdigest()
+             and all(type(frame.get(key)) is int and frame[key] > 0 for key in (
+                 'pid', 'start_ticks', 'writer_fd', 'inode', 'device', 'size_after'))
+             and len(body) <= frame['size_after'] <= PREFIX_LIMIT, 'producer frame differs')
+    for key in ('raw_ns', 'realtime_ns'):
+        values = frame.get(key)
+        _require(isinstance(values, list) and len(values) == 2
+                 and all(type(value) is int and value > 0 for value in values),
+                 'producer clock frame differs')
+    _require(frame['raw_ns'][0] <= frame['raw_ns'][1], 'producer RAW clock regressed')
+    return frame, body
+
+
+def bind_image(experiment, plan, staged, forwards):
+    """Resolve the exact ordinary software registry mapping from the fresh execution."""
+    software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
+    option = software.config['resource_metrics']
+    if not option.get('r12_selection_capture'):
+        return None
+    owner = 'software.module:' + software.id
+    phase, = (row for row in plan.phases if row.phase == 'software')
+    declaration, = (row for row in phase.images if row.owner == owner
+                    and row.role == 'metrics-server')
+    metrics.validate_pin(declaration.source_ref, declaration.expected_config_digest, option)
+    image, = (row for row in staged if (owner, 'metrics-server') in row.bindings)
+    reference = verified_image_ref(
+        phase.images, {image.local_name: image.immutable_ref}, forwards.registry.guest_authority,
+        owner, 'metrics-server', mapped_repository=forwards.registry.destination(declaration))
+    _require((image.identity.manifest_digest, image.identity.config_digest, image.identity.platform)
+             == (metrics.CAPTURE_LEAF, metrics.CAPTURE_CONFIG, 'linux/amd64'),
+             'staged private image differs')
+    return reference, option
+
+
+def _private_mount(pod, inspected):
+    container, = pod['spec']['containers']
+    status, = pod['status']['containerStatuses']
+    mount, = (row for row in container['volumeMounts'] if row['mountPath'] == '/tmp')
+    volume, = (row for row in pod['spec']['volumes'] if row['name'] == 'tmp-dir')
+    _require(not any(container.get(key) for key in ('command', 'envFrom'))
+             and not any(pod['spec'].get(key) for key in ('initContainers', 'ephemeralContainers'))
+             and mount == {'name': 'tmp-dir', 'mountPath': '/tmp'}
+             and volume == {'name': 'tmp-dir', 'emptyDir': {}}
+             and type(status['restartCount']) is int and status['restartCount'] == 0
+             and 'running' in status['state'], 'private live Pod settings differ')
+    uid = pod['metadata']['uid']
+    _require(_uid(uid), 'invalid producer Pod UID')
+    source = _MOUNT_PREFIX+uid+_MOUNT_SUFFIX
+    native, = (row for row in inspected['status']['mounts'] if row['containerPath'] == '/tmp')
+    _require(native['hostPath'] == source and native['readonly'] is False,
+             'private CRI mount differs')
+    return source
+
+
+def capture(run, reference, option):
+    """Capture one read-only prefix on the guest actually running Metrics Server."""
+    deadline = min(run.deadline, time.monotonic()+20)
+
+    def call(guest, arguments, *, payload=None):
+        remaining = deadline-time.monotonic()
+        _require(remaining > 0, 'producer acquisition deadline expired')
+        return run.command(guest, arguments, payload=payload, timeout=min(7, remaining),
+                           producer=True)
+
+    def document(*arguments):
+        return json.loads(call(run.controller, ('/usr/bin/kubectl', '--request-timeout=5s',
+                                                *arguments)))
+
+    deployment = document('-n', 'kube-system', 'get', 'deployment', 'metrics-server', '-o', 'json')
+    expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
+        metrics.MANIFEST.read_bytes(), reference, option, capture_node=_hostname(run.worker)))
+                    if row['kind'] == 'Deployment')
+    metadata, spec = deployment['metadata'], deployment['spec']
+    uid = metadata['uid']
+    expected_pod = expected['spec']['template']['spec']
+    _require(_uid(uid) and metadata['name'] == 'metrics-server'
+             and metadata['namespace'] == 'kube-system' and spec.get('replicas', 1) == 1
+             and metrics._contains(spec['template']['spec'], expected_pod),
+             'private Deployment identity or spec differs')
+    names = {_hostname(guest): guest for guest in (run.controller, run.worker)}
+    observed = metrics.producer(document, lambda guest, argv: call(guest, argv).decode().splitlines(),
+                                names, uid=uid, pod_spec=expected_pod, reference=reference,
+                                config=metrics.CAPTURE_CONFIG)
+    _require(observed is not None, 'private producer Pod unavailable')
+    pod, guest, inspected, replica = observed
+    _require(_uid(replica), 'invalid producer ReplicaSet UID')
+    source = _private_mount(pod, inspected)
+    pid = inspected['info']['pid']
+    _require(type(pid) is int and pid > 1, 'invalid live producer PID')
+    node = run.nodes[guest.vm_id]
+    request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': source,
+                              'filename': PurePosixPath(metrics.CAPTURE_PATH).name,
+                              'limit': PREFIX_LIMIT})
+    owner = owner_boot()
+    start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    raw = call(guest, ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', READ_PREFIX),
+               payload=request)
+    end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    _require(owner_boot() == owner and end >= start, 'producer acquisition owner clock changed')
+    frame, body = decode_prefix(raw, node['boot_id'], pid)
+    identity = {'deployment_uid': uid, 'replicaset_uid': replica,
+                'pod_uid': pod['metadata']['uid'], 'pod_name': pod['metadata']['name'],
+                'container_id': inspected['status']['id'], 'reference': reference,
+                'config_digest': metrics.CAPTURE_CONFIG, 'vm_id': guest.vm_id,
+                'node': _hostname(guest), **node, 'mount': source, 'path': metrics.CAPTURE_PATH,
+                **{key: frame[key] for key in ('pid', 'start_ticks', 'writer_fd', 'device', 'inode')}}
+    return Snapshot(identity, {'command': f'producer-command-{run.producer_serial:04d}',
+                              'owner_boot_id': owner, 'owner_raw_ns': [start, end], **frame}, body)
+
+
+def reconcile(before, after):
+    """Prove growth across the two phases without interpreting storage selections."""
+    _require(before.identity == after.identity, 'private producer identity changed')
+    _require(len(after.body) > len(before.body) and after.body.startswith(before.body),
+             'producer output did not preserve a growing prefix')
+    return {'kind': 'R12MetricsProducerSelectionV1', 'producer': after.identity,
+            'before': before.evidence, 'after': after.evidence,
+            'http_attribution_qualified': False, 'producer_clock_qualified': False,
+            'scientific_qualified': False}

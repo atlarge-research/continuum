@@ -27,7 +27,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
-from modules.benchmarks.wasm_memory import memory_clock, memory_membership
+from modules.benchmarks.wasm_memory import memory_clock, memory_membership, metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import DENSE_ARMS, OPTIONS, resolve_options
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -46,6 +46,8 @@ DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baselin
                'submission.json', 'completed.json', 'cleanup.json')
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 NATIVE_COMMAND_LIMIT = 512
+NATIVE_BYTE_LIMIT = 32 * 1024 * 1024
+NATIVE_STREAM_LIMIT = 2 * 1024 * 1024
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
 LOADED_ATTEMPT_COMMANDS = 8
@@ -711,6 +713,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     completed: int = 0
     started: int = 0
     native_bytes: int = 0
+    producer_serial: int = 0
+    producer_bytes: int = 0
     dense_batches: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
     dense_processes: set = field(default_factory=set)
@@ -732,39 +736,71 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
                    arm=self.arm, count=self.count, memory=self.memory)
 
-    def save(self, name, raw):
+    def save(self, name, raw, *, producer=False):
         """Retain bounded original bytes before interpreting native responses."""
-        require(name not in self.artifacts and len(raw) <= 2*1024*1024
-                and self.native_bytes+len(raw) <= 32*1024*1024, 'native receipt bound exceeded')
-        self.native_bytes += len(raw)
+        require(name not in self.artifacts and len(raw) <= NATIVE_STREAM_LIMIT,
+                'native receipt bound exceeded')
+        if producer:
+            self.account_producer_bytes(len(raw))
+        else:
+            require(self.native_bytes+len(raw) <= NATIVE_BYTE_LIMIT, 'native receipt bound exceeded')
+            self.native_bytes += len(raw)
         (self.directory/'benchmark'/name).write_bytes(raw)
         self.artifacts[name] = 'benchmark/'+name
         return raw
 
-    def command(self, guest, arguments, *, payload=None, timeout=30):
+    def account_producer_bytes(self, size):
+        """Reserve producer-only artifact capacity before storing private bytes."""
+        require(self.producer_bytes+size <= metrics_producer.BYTE_LIMIT,
+                'Metrics producer receipt bound exceeded')
+        self.producer_bytes += size
+
+    def command(self, guest, arguments, *, payload=None, timeout=30, producer=False):
         """Use existing capture and preserve raw streams/status before strict validation."""
-        self.serial += 1
-        require(self.serial <= NATIVE_COMMAND_LIMIT, 'command count exceeded')
+        if producer:
+            require(self.producer_serial < metrics_producer.COMMAND_LIMIT,
+                    'producer command count exceeded')
+            self.producer_serial += 1
+            name, ledger = f'producer-command-{self.producer_serial:04d}', 'producer-commands.jsonl'
+        else:
+            require(self.serial < NATIVE_COMMAND_LIMIT, 'command count exceeded')
+            self.serial += 1
+            name, ledger = f'command-{self.serial:04d}', 'commands.jsonl'
+
+        def record_result(code, failure=None):
+            row = {'receipt': name, 'vm_id': guest.vm_id, 'argv': list(arguments),
+                   'returncode': code}
+            if failure is not None:
+                row['capture_failure'] = str(failure)[:256]
+            record = canonical_json(row)+b'\n'
+            if producer:
+                self.account_producer_bytes(len(record))
+            path = 'benchmark/'+ledger
+            with (self.directory/path).open('ab') as stream:
+                stream.write(record)
+            self.artifacts[ledger] = path
+
         remaining = self.deadline-time.monotonic()
         require(remaining > 0, 'native work deadline expired')
-        name = f'command-{self.serial:04d}'
         if payload is not None:
-            self.save(name+'.stdin', payload)
+            self.save(name+'.stdin', payload, producer=producer)
         argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
                 str(self.deployment.ssh_key), '--',
                 guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
         try:
             code, output, error = execution.capture(argv, payload, min(timeout, remaining))
         except execution.CaptureFailure as failure:
-            self.save(name+'.stdout', failure.stdout)
-            self.save(name+'.stderr', failure.stderr)
+            if producer:
+                record_result(None, failure)
+            self.save(name+'.stdout', failure.stdout, producer=producer)
+            self.save(name+'.stderr', failure.stderr, producer=producer)
             raise
-        self.save(name+'.stdout', output)
-        self.save(name+'.stderr', error)
-        with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
-            stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
-                                         'argv': list(arguments), 'returncode': code})+b'\n')
-        self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
+        if producer:
+            record_result(code)
+        self.save(name+'.stdout', output, producer=producer)
+        self.save(name+'.stderr', error, producer=producer)
+        if not producer:
+            record_result(code)
         require(code == 0, 'native command failed')
         if error:
             if guest.vm_id == self.controller.vm_id and arguments[0] == '/usr/bin/kubectl':
@@ -1834,6 +1870,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     # pylint: disable=too-many-positional-arguments
     del runner
     run, cause, detail = None, None, None
+    producer_image = None
     status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
     images, placements = (), ()
     try:
@@ -1846,6 +1883,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     'runc-python', 'crun-python')
                 else 'linux/amd64'))
         image = bound['worker'][1]
+        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards)
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
@@ -1889,10 +1927,16 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'observed_image_id': inspected['status']['id']},)
         placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': run.worker.name,
                        'runtime_node': shared._hostname(run.worker)},)
+        if producer_image is not None:
+            producer_before = metrics_producer.capture(run, *producer_image)
         run.snapshot('baseline')
         status = 'execution_failed'
         run.execute()
         run.node_identities()
+        if producer_image is not None:
+            producer_after = metrics_producer.capture(run, *producer_image)
+            producer = metrics_producer.reconcile(producer_before, producer_after)
+            run.save('producer-selection.json', canonical_json(producer), producer=True)
         if run.membership is not None:
             run.membership.snapshot('final')
         run.cleanup()
@@ -1908,10 +1952,12 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup = 'succeeded'
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
+    roles = (MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
+             DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES)
+    if producer_image is not None:
+        roles = (*roles, *metrics_producer.ROLES)
     evidence = execution.BenchmarkExecution('wasm_memory',
-        {key: experiment.benchmark.config[key] for key in OPTIONS},
-        MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
-        DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES,
+        {key: experiment.benchmark.config[key] for key in OPTIONS}, roles,
         dict(run.artifacts) if run else {}, images, placements,
         {'applications.requested': experiment.benchmark.config['pods'],
          'applications.completed': run.completed if run else 0,

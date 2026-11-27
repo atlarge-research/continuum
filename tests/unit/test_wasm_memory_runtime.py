@@ -131,6 +131,58 @@ def prepared(root, *, arm='runc-python'):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_private_producer_requires_complete_growing_same_process_prefixes(self):
+        from modules.benchmarks.wasm_memory import metrics_producer
+
+        body = b'{"ordinal":1}\n'
+        frame = {'boot_id': UID, 'pid': 8, 'start_ticks': 3, 'writer_fd': 7,
+                 'device': 21, 'inode': 12, 'prefix_bytes': len(body),
+                 'size_after': len(body)+4, 'sha256': hashlib.sha256(body).hexdigest(),
+                 'raw_ns': [100, 111], 'realtime_ns': [200, 211]}
+        raw = json.dumps(frame).encode()+b'\n'+body
+        self.assertEqual(metrics_producer.decode_prefix(raw, UID, 8), (frame, body))
+        for invalid in (raw[:-1], raw.replace(b'"ordinal":1', b'"ordinal":2'),
+                        raw.replace(UID.encode(), b'a'*36)):
+            with self.subTest(raw=invalid), self.assertRaises(ValueError):
+                metrics_producer.decode_prefix(invalid, UID, 8)
+        before = metrics_producer.Snapshot({'producer': UID}, {'command': 'one'}, body)
+        after = metrics_producer.Snapshot({'producer': UID}, {'command': 'two'},
+                                          body+b'{"ordinal":2}\n')
+        self.assertEqual(metrics_producer.reconcile(before, after)['after']['command'], 'two')
+        for invalid in (before, replace(after, identity={'producer': 'replacement'}),
+                        replace(after, body=b'{"ordinal":3}\n'+after.body)):
+            with self.subTest(snapshot=invalid), self.assertRaises(ValueError):
+                metrics_producer.reconcile(before, invalid)
+
+    def test_private_producer_reads_use_an_independent_command_and_artifact_budget(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.native_bytes = runtime.NATIVE_BYTE_LIMIT
+            run.serial = runtime.NATIVE_COMMAND_LIMIT
+            with patch.object(runtime.execution, 'capture', return_value=(0, b'body', b'')):
+                self.assertEqual(run.command(run.worker, ('read',), producer=True), b'body')
+                with self.assertRaisesRegex(ValueError, 'command count'):
+                    run.command(run.worker, ('read',))
+            self.assertEqual(run.native_bytes, runtime.NATIVE_BYTE_LIMIT)
+            self.assertEqual(run.serial, runtime.NATIVE_COMMAND_LIMIT)
+            receipts = run.directory/'benchmark'
+            self.assertFalse((receipts/'commands.jsonl').exists())
+            self.assertEqual(json.loads((receipts/'producer-commands.jsonl').read_bytes()),
+                {'receipt': 'producer-command-0001', 'vm_id': 2, 'argv': ['read'],
+                 'returncode': 0})
+            self.assertEqual((receipts/'producer-command-0001.stdout').read_bytes(), b'body')
+            timeout = runtime.execution.CaptureFailure(TimeoutError('scoped timeout'),
+                                                       b'partial', b'')
+            with patch.object(runtime.execution, 'capture', side_effect=timeout), \
+                    self.assertRaises(runtime.execution.CaptureFailure):
+                run.command(run.worker, ('read',), producer=True)
+            line = (receipts/'producer-commands.jsonl').read_bytes().splitlines()[1]
+            self.assertEqual(json.loads(line),
+                {'receipt': 'producer-command-0002', 'vm_id': 2, 'argv': ['read'],
+                 'returncode': None, 'capture_failure': 'scoped timeout'})
+            self.assertEqual((receipts/'producer-command-0002.stdout').read_bytes(), b'partial')
+
     def test_dense_native_startup_count_is_closed_without_widening_other_arms(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'pods': 100, 'image_pins': {'worker': PIN}}

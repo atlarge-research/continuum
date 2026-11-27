@@ -173,8 +173,8 @@ def _top(lines, names, *, nodes):
                 for row in rows), 'top contains invalid or nonfinite quantities')
 
 
-def _workload(document, call, names, *, uid, pod_spec, reference, config):
-    """Join the ready Deployment to its current Pod, native container and pinned image."""
+def producer(document, call, names, *, uid, pod_spec, reference, config):
+    """Join the Deployment to its current Pod, native container and pinned image."""
     pods = document('-n', 'kube-system', 'get', 'pods', '-l', 'k8s-app=metrics-server', '-o',
                     'json')['items']
     if not pods:
@@ -207,6 +207,15 @@ def _workload(document, call, names, *, uid, pod_spec, reference, config):
             'current CRI pod/container binding differs')
     image = json.loads('\n'.join(call(guest, ['sudo', '-n', 'crictl', 'inspecti', reference])))
     check_cri_image(image, reference, config)
+    return pod, guest, inspected, next(iter(owners))
+
+
+def _workload(document, call, names, *, uid, pod_spec, reference, config):
+    observed = producer(document, call, names, uid=uid, pod_spec=pod_spec,
+                        reference=reference, config=config)
+    if observed is None:
+        return None
+    pod, _, _, _ = observed
     all_pods = document('-n', 'kube-system', 'get', 'pods', '-o', 'json')['items']
     core = [(row['metadata']['name'], row['metadata'].get('labels', {}).get('component'))
             for row in all_pods if row['metadata'].get('labels', {}).get('component') in _CORE]
