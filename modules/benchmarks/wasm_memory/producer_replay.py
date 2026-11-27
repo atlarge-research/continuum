@@ -246,6 +246,21 @@ def _producer_prefixes(read, proof, controller, worker, option):
     return final
 
 
+def _decode_input(row, endpoint):
+    """Recover the exact complete response supplied to the private decoder."""
+    request, end = (analysis.integer(row[key])
+                    for key in ('request_time_ns', 'observed_time_ns'))
+    analysis.require(0 < request <= end and row['http_status'] == 200
+                     and row['endpoint'] == endpoint, 'Metrics decoder request binding differs')
+    compressed = base64.b64decode(row['decoder_input_gzip'], validate=True)
+    with gzip.GzipFile(fileobj=BytesIO(compressed)) as source:
+        decoded = source.read(_BODY_LIMIT+1)
+    analysis.require(0 < len(decoded) == row['decoder_input_bytes'] <= _BODY_LIMIT
+                     and analysis.sha(decoded) == row['decoder_input_sha256'],
+                     'Metrics decoder input bytes differ')
+    return {**row, 'series': _series(decoded, request)}
+
+
 def _inputs_and_selections(body, identity, endpoint):
     scrapes, selected = {}, defaultdict(list)
     series_count = selection_count = 0
@@ -267,18 +282,7 @@ def _inputs_and_selections(body, identity, endpoint):
                          'R12 scrape ledger identity, limit or order differs')
         if row['status'] != 'decoder_input':
             continue
-        request, end = (analysis.integer(row[key])
-                        for key in ('request_time_ns', 'observed_time_ns'))
-        analysis.require(0 < request <= end and row['http_status'] == 200
-                         and row['endpoint'] == endpoint,
-                         'R12 decoder request binding differs')
-        compressed = base64.b64decode(row['decoder_input_gzip'], validate=True)
-        with gzip.GzipFile(fileobj=BytesIO(compressed)) as source:
-            decoded = source.read(_BODY_LIMIT+1)
-        analysis.require(0 < len(decoded) == row['decoder_input_bytes'] <= _BODY_LIMIT
-                         and analysis.sha(decoded) == row['decoder_input_sha256'],
-                         'R12 decoder input bytes differ')
-        scrapes[series_count] = {**row, 'series': _series(decoded, request)}
+        scrapes[series_count] = _decode_input(row, endpoint)
     analysis.require(scrapes and selected, 'R12 decoder or storage evidence unavailable')
     return scrapes, selected
 
