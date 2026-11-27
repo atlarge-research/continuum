@@ -1051,11 +1051,36 @@
   "derived_cpu_overhead": {
     "figure": "7.2",
     "baseline": "runc",
-    "candidate_source_figures": [
-      "5.8",
-      "5.9"
-    ],
-    "requires": "Bind each published comparison to the exact scaling mode, worker count and qualified observations before aggregation."
+    "source_figure": "5.9",
+    "source_pdf_sha256": "1d674f299dce30571ddf82d7040965503db008650924bd4234ac295916a143a2",
+    "source_mapping": "Inferred from all six printed percentages matching ratios of weak-scaling bar durations at the same worker count.",
+    "calculation": "100 times observed Kata Job duration divided by observed runc Job duration for the same worker count.",
+    "pairs": [
+      {
+        "workers": 1,
+        "baseline_case": "r07-cpu-weak-runc-w1",
+        "comparisons": [
+          {"case": "r07-cpu-weak-kata-qemu-overlayfs-w1", "published_percent_of_baseline": 112},
+          {"case": "r07-cpu-weak-kata-fc-devmapper-w1", "published_percent_of_baseline": 118}
+        ]
+      },
+      {
+        "workers": 2,
+        "baseline_case": "r07-cpu-weak-runc-w2",
+        "comparisons": [
+          {"case": "r07-cpu-weak-kata-qemu-overlayfs-w2", "published_percent_of_baseline": 110},
+          {"case": "r07-cpu-weak-kata-fc-devmapper-w2", "published_percent_of_baseline": 114}
+        ]
+      },
+      {
+        "workers": 4,
+        "baseline_case": "r07-cpu-weak-runc-w4",
+        "comparisons": [
+          {"case": "r07-cpu-weak-kata-qemu-overlayfs-w4", "published_percent_of_baseline": 105},
+          {"case": "r07-cpu-weak-kata-fc-devmapper-w4", "published_percent_of_baseline": 109}
+        ]
+      }
+    ]
   },
   "historical_equivalence_candidates": [
     [
