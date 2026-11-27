@@ -45,9 +45,17 @@ DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baselin
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
+DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
+                      'dense-memory-checkpoints.json')
 NATIVE_COMMAND_LIMIT = 512
 NATIVE_BYTE_LIMIT = 32 * 1024 * 1024
 NATIVE_STREAM_LIMIT = 2 * 1024 * 1024
+DENSE_MEMORY_BYTE_LIMIT = 96 * 1024 * 1024
+DENSE_MEMORY_CLEANUP_RESERVE = 12 * 1024 * 1024
+DENSE_MEMORY_SAMPLE_LIMIT = 64 * 1024 * 1024
+DENSE_MEMORY_JOB_SECONDS = 480
+DENSE_MEMORY_RECHECK_SECONDS = 200
+DENSE_MEMORY_PHASE_CLOSE_SECONDS = 30
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
 LOADED_ATTEMPT_COMMANDS = 8
@@ -468,6 +476,10 @@ def planned_scope(experiment, plan):
             and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
             == {controller, worker},
             'requires the maintained runc/overlayfs cohort and explicit resource metrics')
+    if selection.config['pass'] == 'memory' and selection.config['pods'] == 100:
+        require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
+                and not software.config['resource_metrics'].get('r12_selection_capture'),
+                'dense memory requires the 500-Pod /22 cohort and stock Metrics Server')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     entry, = phase.actions
     require(plan.targets == experiment.run.targets and 'benchmark' in plan.targets
@@ -520,7 +532,9 @@ def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=
     if arm == 'crun-python':
         request['spec']['template']['spec']['runtimeClassName'] = arm
     if memory:
-        require(arm == 'runc-python' and count == 10, 'unsupported memory pilot')
+        require(arm == 'runc-python' and count in (10, 100), 'unsupported memory pilot')
+        if count == 100:
+            request['spec']['activeDeadlineSeconds'] = DENSE_MEMORY_JOB_SECONDS
         container = request['spec']['template']['spec']['containers'][0]
         container.pop('resources')
         container['env'][0]['value'] = '6000'
@@ -713,11 +727,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     completed: int = 0
     started: int = 0
     native_bytes: int = 0
+    native_byte_limit: int = NATIVE_BYTE_LIMIT
     producer_serial: int = 0
     producer_bytes: int = 0
     dense_batches: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
     dense_processes: set = field(default_factory=set)
+    dense_idle_empty: int | None = None
     deadline: float = field(default_factory=lambda: time.monotonic()+600)
 
     @property
@@ -729,6 +745,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def labels(self):
         """Select only the unique invocation, never a latest/name-prefix scan."""
         return {'io.continuum.run': self.directory.name, 'io.continuum.procedure': 'wasm-memory'}
+
+    @property
+    def dense_memory(self):
+        """Select the bounded development memory path for the exact dense case."""
+        return self.memory and self.arm == 'runc-python' and self.count == 100
 
     @property
     def request(self):
@@ -743,7 +764,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if producer:
             self.account_producer_bytes(len(raw))
         else:
-            require(self.native_bytes+len(raw) <= NATIVE_BYTE_LIMIT, 'native receipt bound exceeded')
+            require(self.native_bytes+len(raw) <= self.native_byte_limit,
+                    'native receipt bound exceeded')
             self.native_bytes += len(raw)
         (self.directory/'benchmark'/name).write_bytes(raw)
         self.artifacts[name] = 'benchmark/'+name
@@ -991,6 +1013,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def execute(self):
         """Require all ten current containers concurrently Running before native binding."""
+        if self.dense_memory:
+            self.execute_dense_memory()
+            return
         if self.count != 10:
             self.execute_dense()
             return
@@ -1059,16 +1084,19 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.save('completed.json', canonical_json({'job': record, 'pods': rows}))
 
     def dense_capacity(self):
-        """Admit the exact request footprint and current IPv4/slot allocation before create."""
+        """Admit the capacity allowance and current IPv4/slot allocation before create."""
         name = shared._hostname(self.worker)
         node, = (row for row in json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
                  if row['metadata']['name'] == name)
         assigned = [row for row in json.loads(self.kube('get', 'pods', '--all-namespaces',
                     '-o', 'json'))['items'] if row['spec'].get('nodeName') == name]
         memory = self.command(self.worker, ('cat', '/proc/meminfo')).decode()
+        basis = ({'conservative_per_pod_allowance': {'cpu': '15m', 'memory': '200Mi'},
+                  'declared_workload_requests': {}} if self.dense_memory
+                 else {'cpu_per_pod': '15m', 'memory_per_pod': '200Mi'})
         self.save('dense-capacity.json', canonical_json({'node': node, 'assigned_pods': assigned,
-            'meminfo': memory, 'requested_pods': self.count, 'cpu_per_pod': '15m',
-            'memory_per_pod': '200Mi', 'scope': 'admission headroom; no memory-window claim'}))
+            'meminfo': memory, 'requested_pods': self.count, **basis,
+            'scope': 'admission headroom; no memory-window claim'}))
         require(self.nodes[self.worker.vm_id] == {'node_uid': node['metadata']['uid'],
             'boot_id': node['status']['nodeInfo']['bootID']}, 'capacity Node/boot changed')
         active = [row for row in assigned if row.get('status', {}).get('phase')
@@ -1091,6 +1119,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(pool.num_addresses-3-len(consumers) >= self.count,
                 'insufficient current IPv4 PodCIDR headroom')
         allocated = node['status']['allocatable']
+        if self.dense_memory:
+            require(int(allocated['pods']) == 500 and pool.prefixlen == 22,
+                    'dense memory worker does not expose the admitted 500-Pod /22 capacity')
         require(int(allocated['pods'])-len(active) >= self.count,
                 'insufficient current worker Pod slots')
         totals = {'cpu': _quantity('15m')*self.count, 'memory': _quantity('200Mi')*self.count}
@@ -1158,22 +1189,27 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'file': self.artifacts[f'command-{serial:04d}.stdout'],
             'sha256': hashlib.sha256(raw).hexdigest()}
 
-    def dense_bind(self, rows):
-        """Reuse current validators on a closed batch, then merge initial identities."""
+    def dense_binding(self, rows, prefix, *, after=False):
+        """Validate one exact batch without merging it into the invocation ledger."""
         command, used, total, native = self.dense_capture(rows, 'bind')
         child = _Run(self.directory, self.deployment, self.controller, self.worker,
                      self.reference, self.config_digest, arm=self.arm, count=self.count,
+                     memory=self.memory,
                      runtime_owner=self.runtime_owner,
                      uid=self.uid, nodes=self.nodes, deadline=self.deadline)
-        prefix = f'dense-{len(self.dense_batches)+1:03d}.'
         def save(name, raw):
             self.save(prefix+name, raw)
             child.artifacts[name] = self.artifacts[prefix+name]
             return raw
         child.command, child.save = command, save
         child.kube = self.kube
-        child.bind(rows, expected_count=len(rows), native_batch=True)
+        child.bind(rows, expected_count=len(rows), native_batch=True, after=after)
         require(len(used) == total, 'dense batch has unexpected/unconsumed native records')
+        return child, native
+
+    def dense_bind(self, rows):
+        """Merge exactly one native batch into the initial cleanup and startup ledger."""
+        child, native = self.dense_binding(rows, f'dense-{len(self.dense_batches)+1:03d}.')
         require(not set(self.cri) & set(child.cri)
                 and not {row['container_id'] for row in self.cri.values()} &
                         {row['container_id'] for row in child.cri.values()}
@@ -1216,8 +1252,93 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.cri.update(child.cri)
         self.dense_processes.update(process_keys)
         self.dense_starts.update(starts)
-        self.proof = {'kind': 'R12DenseStartupProofIndex', 'batches': self.dense_batches,
+        kind = 'R12DenseMemoryProofIndex' if self.dense_memory else 'R12DenseStartupProofIndex'
+        self.proof = {'kind': kind, 'batches': self.dense_batches,
                       'starts': self.dense_starts, 'memory_window_qualified': False}
+
+    def dense_memory_rebind(self, rows):
+        """Reobserve every initial native batch under a separate immutable artifact prefix."""
+        by_uid = {row['metadata']['uid']: row for row in rows}
+        require(set(by_uid) == set(self.cri), 'dense memory current Pod union differs')
+        repeated = []
+        for index, initial in enumerate(self.dense_batches, 1):
+            batch = [by_uid[uid] for uid in initial['pod_uids']]
+            current, native = self.dense_binding(batch, f'dense-after-{index:03d}.', after=True)
+            before = (self.directory/initial['proof']['file']).read_bytes()
+            file = current.artifacts['after.runtime-proof.json']
+            after = (self.directory/file).read_bytes()
+            require(hashlib.sha256(before).hexdigest() == initial['proof']['sha256']
+                    and before == after == canonical_json(current.proof),
+                    'dense memory native container or process binding changed')
+            repeated.append({'pod_uids': initial['pod_uids'], 'native': native,
+                             'proof': {'file': file, 'sha256': hashlib.sha256(after).hexdigest()}})
+        return repeated
+
+    def dense_memory_empty(self):
+        """Observe no owned Job or Pods at the idle and pre-create checkpoints."""
+        selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
+        require(self.get_job() is None and not json.loads(self.kube(
+            'get', 'pods', '-l', selector, '-o', 'json'))['items'],
+            'dense memory workload already exists')
+        return self.serial
+
+    def dense_memory_checkpoint(self):
+        """Capture a full current API Pod set and point it at the native command ledger."""
+        rows = self.memory_running()
+        return rows, {'job_receipt': f'command-{self.serial-1:04d}',
+                      'pods_receipt': f'command-{self.serial:04d}'}
+
+    def execute_dense_memory(self):
+        """Pair the first hundred-Pod stock resource phase with native identity checkpoints."""
+        require(self.dense_idle_empty is not None, 'dense memory idle checkpoint unavailable')
+        self.dense_capacity()
+        empty = self.dense_memory_empty()
+        self.attempted = True
+        started = time.monotonic()
+        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+                                                     payload=canonical_json(self.request))))
+        self.uid = created['metadata']['uid']
+        self.deadline = min(self.deadline, started + DENSE_MEMORY_JOB_SECONDS)
+        minimum = (memory_clock.LOADED_WINDOW_SECONDS + DENSE_MEMORY_RECHECK_SECONDS
+                   + DENSE_MEMORY_PHASE_CLOSE_SECONDS)
+        while time.monotonic()+minimum < self.deadline:
+            self.memory_job()
+            rows = self.pods()
+            require(not any(row['status']['phase'] == 'Succeeded' for row in rows),
+                    'dense memory Pod completed before the Running checkpoint')
+            if len(rows) == self.count and all(row['status']['phase'] == 'Running' for row in rows):
+                break
+            time.sleep(1)
+        else:
+            raise TimeoutError('Dense memory Running set could not fit the Job deadline')
+        rows, initial = self.dense_memory_checkpoint()
+        self.save('running.json', canonical_json(rows))
+        rows.sort(key=lambda row: row['metadata']['uid'])
+        for offset in range(0, len(rows), 8):
+            self.dense_bind(rows[offset:offset+8])
+        require(len(self.cri) == len(self.pod_uids) == self.count
+                and set(self.cri) == set(self.pod_uids.values()), 'dense memory initial union differs')
+        self.started = self.count
+        binding = {'kind': 'R12DenseMemoryNativeCohort', 'job_uid': self.uid,
+                   'pods': self.cri, 'nodes': self.nodes}
+        self.save('runtime-proof.json', canonical_json(binding))
+        _rows, before = self.dense_memory_checkpoint()
+        require(self.deadline > time.monotonic()+minimum,
+                'dense memory phase and rebind do not fit the Job deadline')
+        self.snapshot('loaded')
+        rows, after = self.dense_memory_checkpoint()
+        self.node_identities()
+        repeated = self.dense_memory_rebind(rows)
+        _rows, final = self.dense_memory_checkpoint()
+        self.save('after.runtime-proof.json', canonical_json(binding))
+        self.save('dense-proofs.json', canonical_json({**self.proof, 'repeated': repeated}))
+        self.save('dense-memory-checkpoints.json', canonical_json({
+            'kind': 'R12DenseMemoryCheckpointsV1',
+            'idle_absent_pods_receipt': f'command-{self.dense_idle_empty:04d}',
+            'precreate_absent_pods_receipt': f'command-{empty:04d}', 'initial': initial,
+            'before_loaded': before, 'after_loaded': after, 'final': final,
+            'continuous_coverage': False}))
+        self.memory_completion()
 
     def dense_complete(self, rows):
         """Retain final native frames, with the same bound initial Start in each completed log."""
@@ -1644,8 +1765,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.node_identities()
         self.save(phase+'.json', canonical_json(observation))
 
-    def memory_running(self):
-        """Recheck the exact owned live initial set; terminal states are fatal."""
+    def memory_job(self, *, active=None):
+        """Verify exact owned Job liveness and an optional reported active count."""
         record = self.get_job()
         require(record is not None and not record.get('metadata', {}).get('deletionTimestamp')
                 and not record.get('status', {}).get('failed')
@@ -1653,13 +1774,26 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and not any(row['type'] in ('Failed', 'Complete') and row['status'] == 'True'
                             for row in record.get('status', {}).get('conditions', [])),
                 'memory Job exited/deleting/failed')
+        require(active is None or record.get('status', {}).get('active') == active,
+                'dense memory Job active count differs')
+
+    def memory_running(self):
+        """Recheck the exact owned live initial Pod set."""
+        self.memory_job()
         rows = self.pods()
-        require(len(rows) == 10 and all(row['status']['phase'] == 'Running'
+        require(len(rows) == self.count and all(row['status']['phase'] == 'Running'
                 and not row['metadata'].get('deletionTimestamp')
                 and len(row['status'].get('containerStatuses', [])) == 1
                 and 'running' in row['status']['containerStatuses'][0]['state'] for row in rows),
                 'memory initial live Pod membership differs')
         return rows
+
+    def memory_sample_checkpoint(self):
+        """Keep dense sample polls bounded while retaining full Pod phase fences."""
+        if self.dense_memory:
+            self.memory_job(active=self.count)
+        else:
+            self.memory_running()
 
     def memory_samples(self, phase):
         """Pace idle and loaded readbacks within their separate finite intervals."""
@@ -1670,6 +1804,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         names = set(self.pod_uids) if loaded else set()
         worker = shared._hostname(self.worker)
         previous_deadline = self.deadline
+        previous_byte_limit = self.native_byte_limit
         worker_clock = memory_clock.PhaseClock(self, phase)
         phase_start, bounds = None, {}
         observations = []
@@ -1679,12 +1814,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             return worker_clock.measure('node', self.kube, *args, **kwargs)
 
         try:
+            if self.dense_memory:
+                self.native_byte_limit = min(self.native_byte_limit, DENSE_MEMORY_SAMPLE_LIMIT)
             worker_clock.start(nodes, worker)
             if self.membership is not None:
                 self.membership.snapshot(phase, reserve=duration+20)
             start = time.monotonic()
             end = start+duration
-            require(end <= previous_deadline, 'memory phase cannot fit the native deadline')
+            reserve = (DENSE_MEMORY_RECHECK_SECONDS+DENSE_MEMORY_PHASE_CLOSE_SECONDS
+                       if loaded and self.dense_memory else 0)
+            require(end+reserve <= previous_deadline, 'memory phase cannot fit the native deadline')
             bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
                           monotonic_start_ns=time.monotonic_ns())
             phase_start = worker_clock.stamp()
@@ -1696,9 +1835,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         NATIVE_COMMAND_LIMIT - LOADED_COMMAND_RESERVE):
                     stop['sample_stop_reason'] = memory_clock.LOADED_RESERVE_STOP
                     break
+                # Allow six ordinary reads and both bounded phase-finalization artifacts.
+                if loaded and self.dense_memory and self.native_bytes+8*NATIVE_STREAM_LIMIT > (
+                        self.native_byte_limit):
+                    stop['sample_stop_reason'] = 'dense_memory_sample_byte_reserve'
+                    break
                 self.deadline = min(end, tick+12)
                 if names:
-                    self.memory_running()
+                    self.memory_sample_checkpoint()
                 before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}
                 worker_clock.commands.clear()
                 node = worker_metrics(node_request, worker, self.deadline,
@@ -1723,7 +1867,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         raw_commands=dict(worker_clock.commands), attempt=attempt+1)
                     observations.append(observation)
                 if names:
-                    self.memory_running()
+                    self.memory_sample_checkpoint()
                 remaining = end-time.monotonic()
                 if remaining <= 0:
                     break
@@ -1733,21 +1877,27 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         finally:
             self.deadline = previous_deadline
             try:
-                phase_end = worker_clock.stamp()
-                bounds.update(wall_end_ns=time.time_ns(), monotonic_end_ns=time.monotonic_ns())
+                try:
+                    phase_end = worker_clock.stamp()
+                    bounds.update(wall_end_ns=time.time_ns(), monotonic_end_ns=time.monotonic_ns())
+                finally:
+                    worker_clock.retire()
+                clock_capture = worker_clock.receipt(phase_start, phase_end)
+                scope = ('dense Job active-count checks and separately bound Pod phase fences; '
+                         if self.dense_memory else
+                         'discrete running-state readbacks; gaps between queries are unobserved; ')
+                self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
+                    'clock_capture': clock_capture,
+                    'requested_duration_seconds': duration,
+                    'max_attempts': memory_clock.MAX_ATTEMPTS,
+                    'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
+                    **stop,
+                    'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
+                    'clock_qualified': False, 'producer_window_enclosed': False,
+                    'limit': scope+'producer timestamps/windows are unqualified '
+                                   'and may precede capture'}))
             finally:
-                worker_clock.retire()
-            clock_capture = worker_clock.receipt(phase_start, phase_end)
-            self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
-                'clock_capture': clock_capture,
-                'requested_duration_seconds': duration,
-                'max_attempts': memory_clock.MAX_ATTEMPTS,
-                'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
-                **stop,
-                'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
-                'clock_qualified': False, 'producer_window_enclosed': False,
-                'limit': 'discrete running-state readbacks; gaps between queries are unobserved; '
-                         'producer timestamps/windows are unqualified and may precede capture'}))
+                self.native_byte_limit = previous_byte_limit
         self.node_identities()
 
     def execute_memory(self):
@@ -1763,13 +1913,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.bind(rows, after=True)
         require(self.proof == before, 'memory native task/process/runtime identity changed')
         self.memory_running()
+        self.memory_completion()
+
+    def memory_completion(self):
+        """Record starts, the deliberate Job hold and the remaining measurement limits."""
+        limit = ('paired dense native bindings and discrete API checkpoints'
+                 if self.dense_memory else
+                 'paired native bindings; check the separate API membership replay')
         self.save('memory-window.json', canonical_json({'job_uid': self.uid,
-            'pod_uids': self.pod_uids, 'application_started': 10,
+            'pod_uids': self.pod_uids, 'application_started': self.count,
             'natural_completion_observed': False,
             'planned_termination': 'UID-guarded owned Job deletion; see cleanup.json for outcome',
             'continuous_coverage': False, 'scientific_qualified': False,
-            'limit': 'paired native bindings; check the separate API membership replay'}))
-        self.save('completed.json', canonical_json({'application_started': 10,
+            'limit': limit}))
+        self.save('completed.json', canonical_json({'application_started': self.count,
             'applications_naturally_completed': 0, 'termination': 'deliberate owned Job deletion'}))
 
     def owned_job_command(self, operation, *args, **kwargs):
@@ -1827,6 +1984,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         self.deadline = time.monotonic()+120
+        if self.dense_memory:
+            self.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT
         if self.get_job() is not None:
             self.kube('delete', '--raw', '/apis/batch/v1/namespaces/default/jobs/'+self.name,
                       '-f', '-', payload=canonical_json(shared._delete_options(self.uid)))
@@ -1892,7 +2051,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    arm=experiment.benchmark.config['arm'],
                    runtime_owner=next(('software.module:'+row.id for row in experiment.software
                        if row.descriptor.name == 'wasm_runtime'), None))
-        if run.memory:
+        if run.dense_memory:
+            run.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT-DENSE_MEMORY_CLEANUP_RESERVE
+        elif run.memory:
             run.membership = memory_membership.Capture(run)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
         run.save('protocol.json', canonical_json({'kind': {
@@ -1904,7 +2065,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'shim-wasmer': 'R12WasmerStartupControl',
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm]
-                if not run.memory else 'R12PythonRuncMemoryDevelopmentPilot',
+                if not run.memory else ('R12DensePythonRuncMemoryDevelopmentPilot'
+                    if run.dense_memory else 'R12PythonRuncMemoryDevelopmentPilot'),
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
             'job_change': (f'explicit completions={run.count}/backoffLimit=0; '
                            'no historical workqueue equivalence'),
@@ -1929,6 +2091,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                        'runtime_node': shared._hostname(run.worker)},)
         if producer_image is not None:
             producer_before = metrics_producer.capture(run, *producer_image)
+        if run.dense_memory:
+            run.dense_idle_empty = run.dense_memory_empty()
         run.snapshot('baseline')
         status = 'execution_failed'
         run.execute()
@@ -1954,6 +2118,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup, cleanup_detail = 'failed', str(error)
     roles = (MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
              DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES)
+    if roles == MEMORY_ROLES and experiment.benchmark.config['pods'] == 100:
+        roles = DENSE_MEMORY_ROLES
     if producer_image is not None:
         roles = (*roles, *metrics_producer.ROLES)
     evidence = execution.BenchmarkExecution('wasm_memory',

@@ -131,6 +131,71 @@ def prepared(root, *, arm='runc-python'):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_dense_native_memory_uses_exact_capacity_hold_and_extended_job(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+
+        options = {**descriptor.MEMORY_OPTIONS, 'pods': 100,
+                   'image_pins': {'worker': PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        request = runtime.job('owned', {}, 'worker', REF, count=100, memory=True)
+        self.assertEqual(request['spec']['activeDeadlineSeconds'], 480)
+        self.assertEqual(request['spec']['completions'], 100)
+        container, = request['spec']['template']['spec']['containers']
+        self.assertNotIn('resources', container)
+        self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+        self.assertEqual(runtime.job('owned', {}, 'worker', REF, memory=True)
+                         ['spec']['activeDeadlineSeconds'], 300)
+        for changes in ({'pods': 400}, {'arm': 'crun-python'}, {'sleep_time': 60}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            path = root/'experiment.yaml'
+            experiment = yaml.safe_load(path.read_bytes())
+            experiment['benchmark']['config'] = options
+            path.write_text(yaml.safe_dump(experiment))
+            with self.assertRaisesRegex(ValueError, 'requires the 500-Pod /22 cohort'):
+                load_benchmark_runtime(prepare_lock(resolve_experiment(path)), repo_root=ROOT)
+            software_path = root/'software.yaml'
+            software = yaml.safe_load(software_path.read_bytes())
+            software['software']['modules'][0]['config']['pod_capacity'] = {
+                'max_pods': 500, 'node_cidr_prefix': 22}
+            software_path.write_text(yaml.safe_dump(software))
+            self.assertEqual(load_benchmark_runtime(
+                prepare_lock(resolve_experiment(path)), repo_root=ROOT).procedure_id, 'wasm_memory')
+
+    def test_dense_memory_rebind_preserves_initial_cleanup_and_rejects_changed_task(self):
+        from input.configuration.runtime_receipt import canonical_json
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.memory, run.count = True, 100
+            rows = [{'metadata': {'uid': UID}}]
+            run.cri = {UID: {'container_id': 'a'*64}}
+            before = {'application_processes': {'a'*64: {'host_pid': 90, 'start_ticks': 77}},
+                      'nodes': {2: {'boot_id': UID}}}
+            file = 'benchmark/dense-001.runtime-proof.json'
+            raw = canonical_json(before)
+            (run.directory/file).write_bytes(raw)
+            initial = {'pod_uids': [UID], 'proof': {'file': file,
+                        'sha256': hashlib.sha256(raw).hexdigest()}}
+            run.dense_batches = [initial]
+            after_path = 'benchmark/dense-after-001.after.runtime-proof.json'
+            (run.directory/after_path).write_bytes(raw)
+            observed = SimpleNamespace(proof=deepcopy(before),
+                artifacts={'after.runtime-proof.json': after_path})
+            with patch.object(run, 'dense_binding',
+                              return_value=(observed, {'file': 'native-after'})) as capture:
+                repeated = run.dense_memory_rebind(rows)
+                capture.assert_called_once_with(rows, 'dense-after-001.', after=True)
+                self.assertEqual(repeated[0]['proof']['sha256'], initial['proof']['sha256'])
+                self.assertEqual(run.dense_batches, [initial])
+                observed.proof['application_processes']['a'*64]['start_ticks'] = 78
+                with self.assertRaisesRegex(ValueError, 'native container or process binding'):
+                    run.dense_memory_rebind(rows)
+                self.assertEqual(run.dense_batches, [initial])
+
     def test_private_producer_requires_complete_growing_same_process_prefixes(self):
         from modules.benchmarks.wasm_memory import metrics_producer
 
@@ -1546,7 +1611,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         from modules.benchmarks.wasm_memory import descriptor
         options = {**descriptor.MEMORY_OPTIONS, 'image_pins': {'worker': PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        for change in ({'arm': 'crun-python'}, {'pods': 100}, {'sleep_time': 60},
+        for change in ({'arm': 'crun-python'}, {'pods': 400}, {'sleep_time': 60},
                        {'pass': 'startup'}, {'pods': True}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
