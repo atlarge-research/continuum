@@ -572,6 +572,35 @@ def _os_cpu_fraction(before, after):
     return total-delta[3], total
 
 
+def _resource_origin(coverage):
+    """Find the same native submission point in every authenticated Pod trace."""
+    stages = coverage['causal'].get('stages', {})
+    submission = coverage.get('submission', {})
+    pods = coverage.get('pods', [])
+    rows = stages.get('pods', [])
+    cohort = {row['pod_uid'] for row in pods}
+    require(stages.get('kind') == 'KataR04AdjacentStageBounds'
+            and len(pods) == len(cohort) == len(rows) == 100
+            and {row['pod_uid'] for row in rows} == cohort,
+            'R04 export requires a complete 0400 origin cohort')
+    controller = f"node-{analysis.integer(submission.get('vm_id'))}"
+    submitted_ns = analysis.integer(submission.get('timestamp_ns'))
+    common = None
+    for row in rows:
+        candidates = [boundary for boundary in row['boundaries'] if boundary['code'] == '0400']
+        require(len(candidates) == 1, 'R04 export requires one 0400 origin per Pod')
+        point, = candidates
+        interval = point.get('interval', {})
+        require(point.get('status') == 'enclosed' and point.get('clock_id') == controller
+                and point.get('boot_id') and point.get('node_uid')
+                and point.get('timestamp_ns') == interval.get('raw_ns') == submitted_ns
+                and point.get('source') == submission,
+                'R04 export requires the authenticated 0400 submission origin')
+        require(common is None or point == common, 'R04 export common 0400 origin differs')
+        common = point
+    return common
+
+
 def _resource_export(coverage, artifacts):
     """Select fully enclosed authenticated acquisitions from one V3 window."""
     # pylint: disable=too-many-locals
@@ -584,12 +613,7 @@ def _resource_export(coverage, artifacts):
             and reference.get('clock') == resource.get('owner_clock') == RAW_CLOCK
             and reference.get('boot_id') == resource.get('owner_boot_id'),
             'R04 export requires verified resource replay on the same owner clock')
-    cloud = coverage['phase_export']['cloud']
-    require(cloud['status'] == 'identity_verified' and cloud['rows'],
-            'R04 export origin is unavailable')
-    origin = cloud['rows'][0]['slots']['kubectl_start']
-    require(origin['status'] == 'enclosed' and origin['code'] == '0400',
-            'R04 export origin is unavailable')
+    origin = _resource_origin(coverage)
     left_min = analysis.integer(origin['interval']['lower_ns'])-10**9
     left_max = analysis.integer(origin['interval']['upper_ns'])-10**9
     clock_window = resource.get('clock_window', {})

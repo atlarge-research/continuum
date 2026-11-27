@@ -130,10 +130,12 @@ class KataCausalCoverageTests(unittest.TestCase):
 
     def test_os_resource_csv_preserves_exact_operands_without_crossing_window_or_gap(self):
         second = 10**9
-        origin = {'status': 'enclosed', 'code': '0400',
-                  'interval': {'lower_ns': 2*second, 'upper_ns': 2*second+1},
-                  'source': {'file': 'native-origin', 'file_sha256': 'a'*64, 'line': 1,
-                             'raw_sha256': 'b'*64}}
+        submission = {'file': 'native-origin', 'file_sha256': 'a'*64, 'line': 1,
+                      'raw_sha256': 'b'*64, 'timestamp_ns': 2*second, 'vm_id': 1}
+        origin = {'status': 'enclosed', 'code': '0400', 'clock_id': 'node-1',
+                  'node_uid': 'controller-uid', 'boot_id': 'controller-boot',
+                  'timestamp_ns': 2*second, 'source': deepcopy(submission),
+                  'interval': {'lower_ns': 2*second, 'upper_ns': 2*second+1, 'raw_ns': 2*second}}
         attempts = list(range(1, 8))
         samples, artifacts = [], {}
 
@@ -162,9 +164,13 @@ class KataCausalCoverageTests(unittest.TestCase):
                                                100*attempt+3, 10*attempt+3]}}
             samples.append(sample)
         reference = {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner-boot'}
-        coverage = {'run_id': 'fixture', 'causal': {'status': 'verified', 'reference': reference},
-                    'phase_export': {'cloud': {'status': 'identity_verified',
-                                     'rows': [{'slots': {'kubectl_start': origin}}]}},
+        identities = [{'pod_uid': str(index)} for index in range(100)]
+        stages = [{**row, 'boundaries': [deepcopy(origin)]} for row in identities]
+        coverage = {'run_id': 'fixture', 'pods': identities, 'submission': submission,
+                    'causal': {'status': 'verified', 'reference': reference,
+                        'stages': {'kind': 'KataR04AdjacentStageBounds', 'pods': stages,
+                                   'ordered_pods': 98, 'held_pods': 2}},
+                    'phase_export': {'cloud': {'status': 'held', 'rows': []}},
                     'resource_replay': {'status': 'observations_verified', 'samples': samples,
                         'sample_attempts': attempts, 'owner_clock': reference['clock'],
                         'owner_boot_id': reference['boot_id'], 'clock_window': {
@@ -186,6 +192,26 @@ class KataCausalCoverageTests(unittest.TestCase):
         self.assertEqual((memory[0]['numerator'], memory[0]['denominator']), ('4', '100'))
         self.assertEqual(memory[0]['end_stdout_sha256'], 'c'*64)
         self.assertTrue(all(row['scientific_qualified'] == 'false' for row in rows))
+        for failure in ('identity', 'absent', 'duplicate', 'interval', 'source', 'clock', 'time'):
+            tampered = deepcopy(coverage)
+            stage = tampered['causal']['stages']['pods'][1]
+            point = stage['boundaries'][0]
+            if failure == 'identity':
+                stage['pod_uid'] = 'foreign'
+            elif failure == 'absent':
+                stage['boundaries'].clear()
+            elif failure == 'duplicate':
+                stage['boundaries'].append(deepcopy(point))
+            elif failure == 'interval':
+                point['interval']['upper_ns'] += 1
+            elif failure == 'source':
+                point['source']['raw_sha256'] = 'd'*64
+            elif failure == 'clock':
+                point['clock_id'] = 'node-2'
+            else:
+                tampered['submission']['timestamp_ns'] += 1
+            with self.subTest(failure=failure), self.assertRaisesRegex(ValueError, '0400'):
+                resource_replay.os_resource_csv(tampered, artifacts)
         replay = coverage['resource_replay']
         replay['owner_boot_id'] = 'other'
         with self.assertRaisesRegex(ValueError, 'owner clock'):
