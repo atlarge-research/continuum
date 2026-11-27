@@ -22,6 +22,25 @@ All 100 Pod traces contained the required operands. Two Pods had overlapping own
 
 SCOPE `r04-metrics-transport-node2-20261127.fExgMUbV/native-evidence.tar` hashes to `0c29e657b2215be36e768f183b8bd43e512c4dca78d8c6084610d330acadc824`. The companion `coverage-diagnosis.json` verifies both native lines for each held edge and hashes to `9c574e4caf68ec0a51367dff941d25b252604f387bee18b2d737cb81de912f87`.
 
+### R04 repeat and native resource origin
+
+The bounded repeat `fcb6af89-1df2-4124-84a8-a36d4c8d5ec0` ran on exact `16e7eb5db8579a4e03492d3a188b30539973664e` on node2 in `r04-metrics-transport-20261127.Oslii2e8`. Four-host admission cleared `192.168.194.2`, `192.168.194.3` and `192.168.195.2`. The repeat used the same private transport OCI SHA-256 `cef9f0e26882b38d05b1497364c9da189ed502c7376ffb56a407fdbed7fdab65`. The CLI exited zero after 1,826.836 seconds with 100 applications complete. Both owned guests and all nine seeds were absent, pins retired and the invocation registry gone. The protected VM inventory and shared registry matched preflight.
+
+Offline readback on exact `c25a0ee8c3bdb20d72d5f6e68c70eacc273eae41` authenticated 2,355 portable artifacts, all 100 strictly ordered stage sets and all 48 selected Metrics values. Twenty-three producer rows met the historical-interior filter. All 64 client transport controls succeeded, 32 on each node. The earlier omitted worker row and transport error did not recur, and their causal relationship remains unresolved. Independent replay regenerated 1,400 deployment, 800 Kata, 30 Kubernetes resource and 18 OS resource operand rows byte for byte. The files carry clock bounds and native identifiers. Calibration and scientific qualification remain open.
+
+SCOPE `r04-metrics-transport-repeat-node2-20261127.EhMMBeJ6/native-evidence.tar` contains 2,529 files and hashes to `4f7121975a5f868f49dacf14aacdd1780b2f2d17ee455414471ae4f7416bdf62`. The `readback/` subdirectory holds all four CSV families and their digests. Its terminal readback hashes to `019eef729eb93511e25202d6a89963699f4ba64892d7d373a2da7d0c67f86cde`.
+
+The same reader independently binds the common native `0400` origin to the measured submission and all 100 Pod traces. On the first transport archive, it exports 22 OS operands and 36 Kubernetes resource operands, including 31 producer rows inside the historical window. The two later clock overlaps still hold deployment and Kata on that first run. All four files from the earlier stock invocation `fe36ee09-0997-47c2-ba97-8647a232a4d1` remain byte-identical. All 99 focused tests passed. SCOPE `r04-metrics-transport-node2-20261127.fExgMUbV/resource-origin-readback.json` hashes to `9578d03bad10532a0bc5fa41de5891e804cdfb501e5b9e09b067702546b58bcf`.
+
+### Canonical audit and Git storage
+
+The exact clean `417df02` audit on node3 passed 3,043 combined tests and nine required gates. The clean clone exposed an obsolete `docs/migration_notes.md` reference to the legacy Columbo directory after its last tracked cfg was retired. Commit `89c890c52ab8046cfc023c5122e1c4c3ebd0a609` points to the pinned archive and the canonical case. The original report remains in SCOPE `cloud-static-417df02-20261127.q4eetDIT/cloud_static_audit_2026-11-27T132946Z.md`, SHA-256 `4559c6147e58b6d0d5951967a9b61e0dcfcd63a57f872bc2a240da5415f85ef0`.
+
+The exact clean `c25a0ee8c3bdb20d72d5f6e68c70eacc273eae41` rerun used the pinned node3 environment with Python 3.12.16 and Ansible Core 2.21.6. It exited zero and passed all ten required gates, including 3,043 combined tests in 493.916 seconds and zero missing documentation references. The scoped stock400 YAML lint passed. Pylint was unavailable in the pinned environment, and the informational lint baselines and evidence archive checks remain recorded. SCOPE `cloud-static-c25a0ee-20261127.YmCawRO8/cloud_static_audit_2026-11-27T134425Z.md` hashes to `d9f9fdbb45953f2125658dff08cf7f0d4f2d0dc5852f86537f2214da0dc38940`.
+
+The same development revision has 983 tracked entries and 12,376,092 logical blob bytes. The local single-branch bundle used for the audit is 31,585,659 bytes. SCOPE `cloud-static-c25a0ee-20261127.YmCawRO8/storage.json` hashes to `ab4db750b91c53ccf2bc9772abbc998360c0befb77b030913101da115075b1bb`. The exact frozen audit and Git storage refresh remain due.
+
+
 ### CUT, R07 and R12 preparation
 
 The exact `5b11f877c24a2daed849942f9b2c8bd5825459c5` CUT readback rehashed 430 approved source blobs and 257 historical dispositions and verified all 46 shipped experiment/profile YAMLs unchanged at that revision. One approved R03 legacy cfg was the sole path retired since `8c769c3`. The main CLI rejected its exact archived bytes and created no output root. The v2 list now has 290 absent and 129 present paths, with all 11 addendum paths absent. Review the remaining 119 tracked ports and ten tracked archive rows individually. SCOPE `day1-dadeebd-20261126.bPotFQUT/cut-5b11f87/reconciliation.json` hashes to `66f0e41dde7170bbfd8175c84526ca8c45eaaedf12b6eb4afa870724630dec8a`. [R03 retirement](configuration_inventory.md#r03-legacy-per-call-input-retirement)
