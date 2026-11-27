@@ -1,5 +1,7 @@
 """Bound acquisition of the opted-in R12 Metrics Server selection receipt."""
 
+# Exact native integer fields exclude JSON booleans.
+# pylint: disable=unidiomatic-typecheck
 from dataclasses import dataclass
 import hashlib
 import json
@@ -190,6 +192,43 @@ def _private_mount(pod, inspected):
     return source
 
 
+def inspect_producer(call, controller, worker, reference, option):
+    """Bind the current producer through the shared Kubernetes and CRI readbacks."""
+    def document(*arguments):
+        return json.loads(call(controller, ('/usr/bin/kubectl', '--request-timeout=5s',
+                                            *arguments)))
+
+    deployment = document('-n', 'kube-system', 'get', 'deployment', 'metrics-server', '-o', 'json')
+    expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
+        metrics.MANIFEST.read_bytes(), reference, option, capture_node=_hostname(worker)))
+                    if row['kind'] == 'Deployment')
+    metadata, spec = deployment['metadata'], deployment['spec']
+    uid = metadata['uid']
+    expected_pod = expected['spec']['template']['spec']
+    # pylint: disable-next=protected-access
+    matches = metrics._contains(spec['template']['spec'], expected_pod)
+    _require(_uid(uid) and metadata['name'] == 'metrics-server'
+             and metadata['namespace'] == 'kube-system' and spec.get('replicas', 1) == 1
+             and matches,
+             'private Deployment identity or spec differs')
+    names = {_hostname(guest): guest for guest in (controller, worker)}
+    observed = metrics.producer(
+        document, lambda guest, argv: call(guest, argv).decode().splitlines(), names,
+        uid=uid, pod_spec=expected_pod, reference=reference, config=metrics.CAPTURE_CONFIG)
+    _require(observed is not None, 'private producer Pod unavailable')
+    pod, guest, inspected, replica = observed
+    _require(_uid(replica), 'invalid producer ReplicaSet UID')
+    source = _private_mount(pod, inspected)
+    pid = inspected['info']['pid']
+    _require(type(pid) is int and pid > 1, 'invalid live producer PID')
+    return guest, {'deployment_uid': uid, 'replicaset_uid': replica,
+                   'pod_uid': pod['metadata']['uid'], 'pod_name': pod['metadata']['name'],
+                   'container_id': inspected['status']['id'], 'reference': reference,
+                   'config_digest': metrics.CAPTURE_CONFIG, 'vm_id': guest.vm_id,
+                   'node': _hostname(guest), 'mount': source, 'path': metrics.CAPTURE_PATH,
+                   'pid': pid}
+
+
 def capture(run, reference, option):
     """Capture one read-only prefix on the guest actually running Metrics Server."""
     deadline = min(run.deadline, time.monotonic()+20)
@@ -200,33 +239,10 @@ def capture(run, reference, option):
         return run.command(guest, arguments, payload=payload, timeout=min(7, remaining),
                            producer=True)
 
-    def document(*arguments):
-        return json.loads(call(run.controller, ('/usr/bin/kubectl', '--request-timeout=5s',
-                                                *arguments)))
-
-    deployment = document('-n', 'kube-system', 'get', 'deployment', 'metrics-server', '-o', 'json')
-    expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
-        metrics.MANIFEST.read_bytes(), reference, option, capture_node=_hostname(run.worker)))
-                    if row['kind'] == 'Deployment')
-    metadata, spec = deployment['metadata'], deployment['spec']
-    uid = metadata['uid']
-    expected_pod = expected['spec']['template']['spec']
-    _require(_uid(uid) and metadata['name'] == 'metrics-server'
-             and metadata['namespace'] == 'kube-system' and spec.get('replicas', 1) == 1
-             and metrics._contains(spec['template']['spec'], expected_pod),
-             'private Deployment identity or spec differs')
-    names = {_hostname(guest): guest for guest in (run.controller, run.worker)}
-    observed = metrics.producer(document, lambda guest, argv: call(guest, argv).decode().splitlines(),
-                                names, uid=uid, pod_spec=expected_pod, reference=reference,
-                                config=metrics.CAPTURE_CONFIG)
-    _require(observed is not None, 'private producer Pod unavailable')
-    pod, guest, inspected, replica = observed
-    _require(_uid(replica), 'invalid producer ReplicaSet UID')
-    source = _private_mount(pod, inspected)
-    pid = inspected['info']['pid']
-    _require(type(pid) is int and pid > 1, 'invalid live producer PID')
+    guest, identity = inspect_producer(call, run.controller, run.worker, reference, option)
+    pid = identity['pid']
     node = run.nodes[guest.vm_id]
-    request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': source,
+    request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': identity['mount'],
                               'filename': PurePosixPath(metrics.CAPTURE_PATH).name,
                               'limit': PREFIX_LIMIT})
     owner = owner_boot()
@@ -236,12 +252,8 @@ def capture(run, reference, option):
     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
     _require(owner_boot() == owner and end >= start, 'producer acquisition owner clock changed')
     frame, body = decode_prefix(raw, node['boot_id'], pid)
-    identity = {'deployment_uid': uid, 'replicaset_uid': replica,
-                'pod_uid': pod['metadata']['uid'], 'pod_name': pod['metadata']['name'],
-                'container_id': inspected['status']['id'], 'reference': reference,
-                'config_digest': metrics.CAPTURE_CONFIG, 'vm_id': guest.vm_id,
-                'node': _hostname(guest), **node, 'mount': source, 'path': metrics.CAPTURE_PATH,
-                **{key: frame[key] for key in ('pid', 'start_ticks', 'writer_fd', 'device', 'inode')}}
+    native_keys = ('start_ticks', 'writer_fd', 'device', 'inode')
+    identity.update(node, **{key: frame[key] for key in native_keys})
     return Snapshot(identity, {'command': f'producer-command-{run.producer_serial:04d}',
                               'owner_boot_id': owner, 'owner_raw_ns': [start, end], **frame}, body)
 
