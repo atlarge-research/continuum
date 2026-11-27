@@ -1313,6 +1313,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return DENSE_MEMORY_PHASE_CLOSE_SECONDS + (
             metrics_producer.CAPTURE_SECONDS if self.dense_producer else 0)
 
+    def memory_sample_contract(self, phase):
+        """Return the phase duration and attempt cap for this admitted memory route."""
+        if phase == 'loaded':
+            if self.dense_memory and self.dense_producer:
+                return memory_clock.DENSE_PRIVATE_LOADED
+            return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
+        return memory_clock.WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
+
     def execute_dense_memory(self):
         """Pair the hundred-Pod resource phase with native identity checkpoints."""
         require(self.dense_idle_empty is not None, 'dense memory idle checkpoint unavailable')
@@ -1324,8 +1332,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                                      payload=canonical_json(self.request))))
         self.uid = created['metadata']['uid']
         self.deadline = min(self.deadline, started + DENSE_MEMORY_JOB_SECONDS)
-        minimum = (memory_clock.LOADED_WINDOW_SECONDS + DENSE_MEMORY_RECHECK_SECONDS
-                   + self.dense_close_reserve())
+        duration, _attempts = self.memory_sample_contract('loaded')
+        minimum = duration + DENSE_MEMORY_RECHECK_SECONDS + self.dense_close_reserve()
         while time.monotonic()+minimum < self.deadline:
             self.memory_job()
             rows = self.pods()
@@ -1824,7 +1832,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def memory_samples(self, phase):
         """Pace idle and loaded readbacks within their separate finite intervals."""
         loaded = phase == 'loaded'
-        duration = memory_clock.LOADED_WINDOW_SECONDS if loaded else memory_clock.WINDOW_SECONDS
+        duration, max_attempts = self.memory_sample_contract(phase)
         pause = 7 if loaded else 5
         nodes = self.node_identities()
         names = set(self.pod_uids) if loaded else set()
@@ -1853,7 +1861,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
                           monotonic_start_ns=time.monotonic_ns())
             phase_start = worker_clock.stamp()
-            for attempt in range(memory_clock.MAX_ATTEMPTS):
+            for attempt in range(max_attempts):
                 tick = time.monotonic()
                 if end-tick < 5:
                     break
@@ -1915,7 +1923,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
                     'clock_capture': clock_capture,
                     'requested_duration_seconds': duration,
-                    'max_attempts': memory_clock.MAX_ATTEMPTS,
+                    'max_attempts': max_attempts,
                     'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
                     **stop,
                     'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,

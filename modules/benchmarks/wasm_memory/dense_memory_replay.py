@@ -21,8 +21,6 @@ from projects.columbo import analysis
 _RECEIPT = re.compile(r'command-[0-9]{4}\Z')
 _DENSE_COMMAND = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.DENSE_NATIVE)
 _SCOPE = {'arm': 'runc-python', 'pods': 100, 'pass': 'memory', 'sleep_time': 6000}
-_PHASE_WINDOWS = {'baseline': memory_clock.WINDOW_SECONDS,
-                  'loaded': memory_clock.LOADED_WINDOW_SECONDS}
 _FAILURES = (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError)
 _MAX_ARTIFACTS = 2048
 _TOTAL_CAP = runtime.DENSE_MEMORY_BYTE_LIMIT+metrics_producer.DENSE_BYTE_LIMIT+8*1024*1024
@@ -167,11 +165,11 @@ def _scope(inputs):
         'target_vm_ids': [roles['worker']], 'platform': 'linux/amd64',
         'expected_config_digest': native_pin['config_digest']}],
         'R12 dense planned workload image differs')
-    return roles, worker, image, provider['ip']
+    return roles, worker, image, provider['ip'], option.get(metrics_producer.DENSE_OPTION) is True
 
 
 def _make_runtime(inputs, scope, proof):
-    roles, worker, image, addresses = scope
+    roles, worker, image, addresses, dense_producer = scope
     nodes = {int(vm): identity for vm, identity in proof['nodes'].items()}
     analysis.require(set(nodes) == set(roles.values()), 'R12 dense observed Nodes differ')
     stem, separator, user = worker['guest_name'].partition('_')
@@ -183,7 +181,8 @@ def _make_runtime(inputs, scope, proof):
                                    ip=str(IPv4Address(prefix+'.3')))
     invocation = Path(inputs.result['run_id'].replace('-', ''))
     return runtime._Run(invocation, None, controller_guest, worker_guest, image['staged_ref'],
-        image['config_digest'], count=100, memory=True, uid=proof['job_uid'], nodes=nodes)
+        image['config_digest'], count=100, memory=True, uid=proof['job_uid'], nodes=nodes,
+        dense_producer=dense_producer)
 
 
 def _job_args(run):
@@ -461,9 +460,13 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
     pods = run.pod_uids if loaded else {}
     capture = data['clock_capture']
     require = analysis.require
+    contract = tuple(analysis.integer(data[key]) for key in ('requested_duration_seconds',
+                                                            'max_attempts'))
+    expected = run.memory_sample_contract(phase)
+    historical = loaded and run.dense_producer and contract == (
+        memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS)
     require(data['phase'] == phase and data['node'] == identity and data['pod_uids'] == pods
-            and data['requested_duration_seconds'] == _PHASE_WINDOWS[phase]
-            and data['max_attempts'] == memory_clock.MAX_ATTEMPTS
+            and (contract == expected or historical)
             and data['continuous_coverage'] is False
             and capture['reference'] == memory_clock.RAW_CLOCK
             and not capture['errors'], 'R12 dense phase scope or clock differs')
@@ -482,7 +485,7 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
             and observer['reference']['boot_id'] == owner
             and observer['samples'][0]['after_ns'] <= start < end
             <= observer['samples'][-1]['before_ns']
-            and end-start >= (_PHASE_WINDOWS[phase]-1)*10**9,
+            and end-start >= (contract[0]-1)*10**9,
             'R12 dense owner phase fences differ')
     routes = {'node': (run.controller.vm_id, memory_clock.KUBE+['get', '--raw',
                                                                memory_clock.METRICS_NODE]),
@@ -501,7 +504,7 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
     report = {'samples': [], 'holds': [], 'joint_attempts': []}
     memory_clock._replay_observations(inputs.read, ledger, observations, routes,
         (start, end, worker, identity['node_uid'], pods, observer),
-        report=report, submission=submission, max_attempts=memory_clock.MAX_ATTEMPTS)
+        report=report, submission=submission, max_attempts=contract[1])
     # The provisional wire-second test is distinct from exact future producer operands.
     return {'data': data, 'observer': observer, 'owner': owner, 'bounds': [start, end],
             'provisional': report, 'sample_stop_reason': stop}
@@ -515,7 +518,7 @@ def _authenticate(directory):
     run = _make_runtime(inputs, scope, proof)
     submission, deletion, checks, created = _cohort(inputs, ledger, run, proof)
     phases = {phase: _phase(inputs, ledger, run, phase, submission=submission, checks=checks)
-              for phase in _PHASE_WINDOWS}
+              for phase in memory_clock.PHASES}
     _nodes(inputs, ledger, run, checks=checks, phases=phases,
            first_rebind=min(row['after_batch'] for row in created.values()), deletion=deletion)
     idle, loaded = phases['baseline'], phases['loaded']

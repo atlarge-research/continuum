@@ -131,6 +131,16 @@ def prepared(root, *, arm='runc-python'):
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
+    def test_private_dense_loaded_phase_uses_its_bounded_extended_contract(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            dense = replace(run, count=100, memory=True)
+            private = replace(dense, dense_producer=True)
+            for ordinary in (run, dense, replace(run, dense_producer=True)):
+                self.assertEqual(ordinary.memory_sample_contract('loaded'), (110, 16))
+            self.assertEqual(private.memory_sample_contract('baseline'), (80, 16))
+            self.assertEqual(private.memory_sample_contract('loaded'), (160, 19))
+
     def test_dense_native_memory_uses_exact_capacity_hold_and_extended_job(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
 
