@@ -2,6 +2,36 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## BR23 development evidence · November 27, 2026
+
+SCOPE paths are relative to `/mnt/sdc/matthijs/continuum-br23-scope-20261107.vD7drwN2`. The following native runs and source checks are development evidence ahead of the node4 maintenance checkpoint and release-candidate freeze.
+
+### FAST Figure 6 eight-CPU cell
+
+Invocation `64e1afac-67aa-4345-bb54-10c4df541dda` ran `r01-f06-lat010-cpu800` on exact `16e7eb5db8579a4e03492d3a188b30539973664e`, with node3 as coordinator and node1 hosting the four endpoints. The CLI and read-only observer exited zero. The CLI took 2,765.749 seconds end to end. Each publisher sent and received 1,500 outcomes. The subscriber processed 6,000 and retained 6,000 valid one-way records. Independent replay checked 50 portable artifact pins, reproduced 36,000 native measurement rows and verified 18 directed link policies, 36 netperf observations and six owned netserver stops.
+
+The Job assigned the subscriber directly to `cloud2matthijs` through `nodeName`. Kubelet admitted the Pod on a worker reporting 9 allocatable CPUs and 9,044,040 KiB of allocatable memory. Job and Pod records agreed on 8 CPU and 8 GiB requests and limits. The guest kernel read matched the subscriber's 800,000/100,000 microsecond CPU quota and 8,589,934,592-byte memory cap. This records direct assignment and sampled enforcement. Scheduler placement remains unverified. Both owners verified all six guest UUIDs and 24 seed paths absent, retired guest pins and an unchanged protected libvirt inventory and boot. The protected node3 registry identity, tags and catalog matched preflight.
+
+SCOPE `fast-f06-lat010-cpu800-20261127.GGypNpPD/native-evidence.tgz` contains 115 files and hashes to `89fa619eb0f2a563d97ace83f936778a7aafc48ac7068ab84fb3af93eb284d55`. The replay report hashes to `ee8b013f1c71ac43301efb3b8565dea226965e0683e617661b3701c0410a55bb`. The 2,543.505- and 2,765.749-second CLI observations from the two completed development cells project roughly 39–42 hours for 55 serial FAST Figure 6 cells, before staging and retries. Full-sweep throughput, historical equivalence and scientific qualification remain open.
+
+### R04 first native transport diagnostic
+
+Node2 invocation `8ebb1d9d-3ed1-45ed-9015-c4c9520cfd9e` ran exact `16e7eb5db8579a4e03492d3a188b30539973664e` with the private dual-node client-transport Metrics image. The CLI exited zero in 1,612.219 seconds with 100 applications complete. Independent replay authenticated 2,337 portable artifacts. Eight complete resource samples reproduced all 48 selected Metrics API values, with 43 time-bounded by the retained clock evidence. The ledger contained 32 successful decoder controls on each node and zero client failures. The earlier worker omission did not recur, so its cause remains open.
+
+All 100 Pod traces contained the required operands. Two Pods had overlapping owner-clock bounds at the API-server `0204` to kubelet `0500` transition, with elapsed lower bounds of −722,163 ns and −48,967 ns. They had identity-consistent native events and no confirmed reversal. Strict ordering held for 98 Pods, so all four CSV exporters on this source held. Both owned guest UUIDs and all nine exact seed paths were absent, pins retired and the owned registry absent after teardown. The protected inventory and pre-existing registry matched preflight.
+
+SCOPE `r04-metrics-transport-node2-20261127.fExgMUbV/native-evidence.tar` hashes to `0c29e657b2215be36e768f183b8bd43e512c4dca78d8c6084610d330acadc824`. The companion `coverage-diagnosis.json` verifies both native lines for each held edge and hashes to `9c574e4caf68ec0a51367dff941d25b252604f387bee18b2d737cb81de912f87`.
+
+### CUT, R07 and R12 preparation
+
+The exact `5b11f877c24a2daed849942f9b2c8bd5825459c5` CUT readback rehashed 430 approved source blobs and 257 historical dispositions and verified all 46 shipped experiment/profile YAMLs unchanged at that revision. One approved R03 legacy cfg was the sole path retired since `8c769c3`. The main CLI rejected its exact archived bytes and created no output root. The v2 list now has 290 absent and 129 present paths, with all 11 addendum paths absent. Review the remaining 119 tracked ports and ten tracked archive rows individually. SCOPE `day1-dadeebd-20261126.bPotFQUT/cut-5b11f87/reconciliation.json` hashes to `66f0e41dde7170bbfd8175c84526ca8c45eaaedf12b6eb4afa870724630dec8a`. [R03 retirement](configuration_inventory.md#r03-legacy-per-call-input-retirement)
+
+The R07 catalog at `2dac243ab97e571e5ba30852c6c3d64fdb853d2d` pins 41 archived configurations for 42 cases. It records six same-byte candidate pairs, the published 100-Pod memory protocol alongside the archived 50-Pod inputs, and the 1,000-Pod capacity case. Exact Figure 7.2 input mapping and the study-wide physical runs remain open. [R07 cases](../projects/kata-isolation/cases.json)
+
+The R12 preparation readback rehashed 11 previously reviewed startup receipts across the 27 catalog cells. All nine ten-Pod startup cases and two hundred-Pod startup cases have maintained inputs and development evidence. Seven hundred-Pod startup cells and all nine 400-Pod startup cells still need their own evidence. The positive 100-Pod memory repeat stays a separate input for sizing the 400-Pod memory path. SCOPE `r12-private-dense-repeat-node2-20261127.6fzYJebo/density-preparation.json` hashes to `85f1e3bf456a1a78a6481423c65f595cefa25f7c94b2914cce3f07d589ad9218`. Figures 3–10 remain due. [R12 figure contracts](reproduction_inventory.md#r12-webassembly-paper)
+
+Reviewed `417df027950eb2c694bc533ad60bd0c26f68c90d` adds the ordinary CLI stock Metrics 400-Pod Python/runc memory case and the bounded native replay and cleanup path. All 127 focused tests passed, including an 800-task census fixture. The prior stock and private hundred-Pod replay reports matched. Native 400-Pod evidence, the private producer at that density and continuous and scientific qualification remain open at this checkpoint. [R12 project guide](../projects/wasm-memory/README.md)
+
 ## BR23 restart checkpoint · November 26, 2026
 
 The implementation checkout on `codex/continuum-rework` started clean at `dadeebd66d18f4052990a1f56e2f455e6a38c356`. The recent node4 chat listing showed this session as the only active Continuum chat in the results. It owns checkout writes. The separate `pr-23-curated` checkout remains at `862b421`. The initial pass covered inspection and offline replay. The later live diagnostic and cleanup are recorded below. The node4 maintenance checkpoint remains pending. Use the existing December 3 cutoff at the original November 23 restart time.
