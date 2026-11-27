@@ -248,6 +248,52 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                  'returncode': None, 'capture_failure': 'scoped timeout'})
             self.assertEqual((receipts/'producer-command-0002.stdout').read_bytes(), b'partial')
 
+    def test_dense_producer_holds_partial_capture_and_keeps_the_exact_prefix_budget(self):
+        from modules.benchmarks.wasm_memory import metrics_producer
+        run = SimpleNamespace(producer_serial=0)
+        producer = {'vm_id': 2, 'boot_id': UID}
+        before = metrics_producer.Snapshot(producer, {'owner_boot_id': UID,
+                    'owner_raw_ns': [10, 11], 'raw_ns': [20, 21]}, b'{"ordinal":1}\n')
+        after = metrics_producer.Snapshot(producer, {'owner_boot_id': UID,
+                    'owner_raw_ns': [30, 31], 'raw_ns': [40, 41]}, before.body+b'{}\n')
+        for observations, expected in (((before, after), 'captured'),
+                                       ((ValueError('limit'), after), 'held'),
+                                       ((before, replace(after, identity={})), 'held')):
+            with self.subTest(outcome=expected), patch.object(
+                    metrics_producer, 'capture', side_effect=observations) as mounted:
+                capture = metrics_producer.DenseCapture(run, REF, {})
+                capture.observe('before')
+                capture.observe('after')
+                receipt = capture.receipt()
+                self.assertEqual(receipt['capture_status'], expected)
+                self.assertFalse(receipt['scientific_qualified'])
+                self.assertEqual(mounted.call_count, 2)
+                self.assertEqual(mounted.call_args.kwargs,
+                                 {'prefix_limit': metrics_producer.DENSE_PREFIX_LIMIT})
+
+    def test_dense_producer_larger_stdout_is_exactly_one_transport_and_summary_is_reserved(self):
+        from modules.benchmarks.wasm_memory import metrics_producer, runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.dense_producer = True
+            named = metrics_producer.PREFIX_COMMAND
+            saved = b'x'*(runtime.NATIVE_STREAM_LIMIT+1)
+            limit = metrics_producer.DENSE_PREFIX_LIMIT+4097
+            with patch.object(runtime.execution, 'capture', return_value=(0, saved, b'')) as call:
+                self.assertEqual(run.command(run.worker, named, payload=b'{}', producer=True),
+                                 saved)
+                self.assertEqual(call.call_args.kwargs, {'stream_limit': runtime.NATIVE_STREAM_LIMIT,
+                                                         'stdout_limit': limit})
+                with self.assertRaisesRegex(ValueError, 'native receipt bound'):
+                    run.command(run.worker, ('other',), producer=True)
+                self.assertEqual(call.call_args.kwargs, {'stream_limit': runtime.NATIVE_STREAM_LIMIT})
+            self.assertEqual(run.dense_close_reserve(), runtime.DENSE_MEMORY_PHASE_CLOSE_SECONDS+20)
+            run.producer_bytes = metrics_producer.DENSE_BYTE_LIMIT-metrics_producer.DENSE_RESERVE
+            with self.assertRaisesRegex(ValueError, 'producer receipt bound'):
+                run.save('overflow.json', b'{}', producer=True)
+            run.save(metrics_producer.DENSE_ROLE, b'{"capture_status":"held"}', producer=True)
+            self.assertIn(metrics_producer.DENSE_ROLE, run.artifacts)
+
     def test_dense_native_startup_count_is_closed_without_widening_other_arms(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'pods': 100, 'image_pins': {'worker': PIN}}

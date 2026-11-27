@@ -20,6 +20,12 @@ ROLES = ('producer-commands.jsonl', 'producer-selection.json')
 COMMAND_LIMIT = 16
 BYTE_LIMIT = 6 * 1024 * 1024
 PREFIX_LIMIT = 1900000
+DENSE_PREFIX_LIMIT = 4 * 1024 * 1024
+DENSE_BYTE_LIMIT = 12 * 1024 * 1024
+DENSE_RESERVE = 64 * 1024
+DENSE_ROLE = 'producer-selection.json'
+DENSE_OPTION = 'r12_dense_selection_capture'
+CAPTURE_SECONDS = 20
 _MOUNT_PREFIX = '/var/lib/kubelet/pods/'
 _MOUNT_SUFFIX = '/volumes/kubernetes.io~empty-dir/tmp-dir'
 
@@ -114,6 +120,7 @@ header = {'boot_id': request['boot_id'], 'pid': request['pid'], 'start_ticks': s
           'realtime_ns': [wall_start, wall_end]}
 sys.stdout.buffer.write(json.dumps(header, sort_keys=True).encode('ascii') + b'\n' + body)
 '''
+PREFIX_COMMAND = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', READ_PREFIX)
 
 
 def _require(condition, reason):
@@ -130,10 +137,10 @@ class Snapshot:
     body: bytes
 
 
-def decode_prefix(raw, boot, pid):
+def decode_prefix(raw, boot, pid, *, limit=PREFIX_LIMIT):
     """Verify framing, exact bytes and the live guest clock/PID envelope."""
     header, delimiter, body = raw.partition(b'\n')
-    _require(delimiter and 0 < len(header) <= 4096 and 0 < len(body) <= PREFIX_LIMIT
+    _require(delimiter and 0 < len(header) <= 4096 and 0 < len(body) <= limit
              and body.endswith(b'\n'), 'incomplete producer prefix')
     frame = json.loads(header)
     _require(isinstance(frame, dict) and frame.get('boot_id') == boot and frame.get('pid') == pid
@@ -141,7 +148,7 @@ def decode_prefix(raw, boot, pid):
              and frame.get('sha256') == hashlib.sha256(body).hexdigest()
              and all(type(frame.get(key)) is int and frame[key] > 0 for key in (
                  'pid', 'start_ticks', 'writer_fd', 'inode', 'device', 'size_after'))
-             and len(body) <= frame['size_after'] <= PREFIX_LIMIT, 'producer frame differs')
+             and len(body) <= frame['size_after'] <= limit, 'producer frame differs')
     for key in ('raw_ns', 'realtime_ns'):
         values = frame.get(key)
         _require(isinstance(values, list) and len(values) == 2
@@ -200,11 +207,10 @@ def inspect_producer(call, controller, worker, reference, option):
 
     deployment = document('-n', 'kube-system', 'get', 'deployment', 'metrics-server', '-o', 'json')
     capture_targets = {'capture_node': _hostname(worker)}
-    path = metrics.CAPTURE_PATH
     if option.get('r04_selection_capture'):
         capture_targets.update(capture_node=_hostname(controller),
                                capture_second_node=_hostname(worker))
-        path = metrics.R04_CAPTURE_PATH
+    path = metrics.capture_path(option)
     _leaf, config = metrics.image_identity(option)
     expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
         metrics.MANIFEST.read_bytes(), reference, option, **capture_targets))
@@ -236,27 +242,26 @@ def inspect_producer(call, controller, worker, reference, option):
                    'pid': pid}
 
 
-def read_mounted_prefix(call, guest, identity, node):
+def read_mounted_prefix(call, guest, identity, node, *, limit=PREFIX_LIMIT):
     """Keep one owner- and guest-clock-bracketed read of the current writer inode."""
     pid = identity['pid']
     request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': identity['mount'],
                               'filename': PurePosixPath(identity['path']).name,
-                              'limit': PREFIX_LIMIT})
+                              'limit': limit})
     owner = owner_boot()
     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-    raw = call(guest, ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', READ_PREFIX),
-               payload=request)
+    raw = call(guest, PREFIX_COMMAND, payload=request)
     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
     _require(owner_boot() == owner and end >= start, 'producer acquisition owner clock changed')
-    frame, body = decode_prefix(raw, node['boot_id'], pid)
+    frame, body = decode_prefix(raw, node['boot_id'], pid, limit=limit)
     native_keys = ('start_ticks', 'writer_fd', 'device', 'inode')
     bound = {**identity, **node, **{key: frame[key] for key in native_keys}}
     return Snapshot(bound, {'owner_boot_id': owner, 'owner_raw_ns': [start, end], **frame}, body)
 
 
-def capture(run, reference, option):
+def capture(run, reference, option, *, prefix_limit=PREFIX_LIMIT):
     """Capture one read-only prefix on the guest actually running Metrics Server."""
-    deadline = min(run.deadline, time.monotonic()+20)
+    deadline = min(run.deadline, time.monotonic()+CAPTURE_SECONDS)
 
     def call(guest, arguments, *, payload=None):
         remaining = deadline-time.monotonic()
@@ -265,7 +270,8 @@ def capture(run, reference, option):
                            producer=True)
 
     guest, identity = inspect_producer(call, run.controller, run.worker, reference, option)
-    snapshot = read_mounted_prefix(call, guest, identity, run.nodes[guest.vm_id])
+    snapshot = read_mounted_prefix(
+        call, guest, identity, run.nodes[guest.vm_id], limit=prefix_limit)
     return Snapshot(snapshot.identity, {'command': f'producer-command-{run.producer_serial:04d}',
                                        **snapshot.evidence}, snapshot.body)
 
@@ -284,3 +290,49 @@ def reconcile(before, after):
             'before': before.evidence, 'after': after.evidence,
             'http_attribution_qualified': False, 'producer_clock_qualified': False,
             'scientific_qualified': False}
+
+
+class DenseCapture:
+    """Keep the optional hundred-Pod acquisition separate from functional status."""
+
+    def __init__(self, run, reference, option):
+        self.run = run
+        self.reference = reference
+        self.option = option
+        self.snapshots = {}
+        self.errors = []
+
+    def _hold(self, stage, error):
+        return {'stage': stage, 'type': type(error).__name__, 'detail': str(error)[:512],
+                'commands_issued': self.run.producer_serial}
+
+    def observe(self, stage):
+        """Retain a read-only snapshot or a stage-specific hold."""
+        try:
+            self.snapshots[stage] = capture(self.run, self.reference, self.option,
+                                            prefix_limit=DENSE_PREFIX_LIMIT)
+        except Exception as error:  # Diagnostic failures must still leave guarded cleanup.
+            self.errors.append(self._hold(stage, error))
+
+    def receipt(self):
+        """Emit a bounded status receipt even after producer stream exhaustion."""
+        before, after = (self.snapshots.get(stage) for stage in ('before', 'after'))
+        status = 'held'
+        errors = list(self.errors)
+        if before is not None and after is not None:
+            try:
+                verify_prefix_growth(before, after)
+                _require(before.evidence['owner_boot_id'] == after.evidence['owner_boot_id']
+                         and before.evidence['owner_raw_ns'][1]
+                            <= after.evidence['owner_raw_ns'][0]
+                         and before.evidence['raw_ns'][1] <= after.evidence['raw_ns'][0],
+                         'dense producer acquisition clocks regressed')
+                status = 'captured'
+            except ValueError as error:
+                errors.append(self._hold('reconcile', error))
+        return {'kind': 'R12DenseMetricsProducerSelectionV1', 'capture_status': status,
+                'snapshots': {name: {'producer': row.identity, 'frame': row.evidence}
+                              for name, row in self.snapshots.items()}, 'errors': errors,
+                'prefix_limit': DENSE_PREFIX_LIMIT,
+                'http_attribution_qualified': False, 'producer_clock_qualified': False,
+                'scientific_qualified': False}

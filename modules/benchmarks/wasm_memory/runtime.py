@@ -735,6 +735,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     native_byte_limit: int = NATIVE_BYTE_LIMIT
     producer_serial: int = 0
     producer_bytes: int = 0
+    dense_producer: bool = False
     dense_batches: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
     dense_processes: set = field(default_factory=set)
@@ -762,12 +763,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
                    arm=self.arm, count=self.count, memory=self.memory)
 
-    def save(self, name, raw, *, producer=False):
+    def save(self, name, raw, *, producer=False, stream_limit=NATIVE_STREAM_LIMIT):
         """Retain bounded original bytes before interpreting native responses."""
-        require(name not in self.artifacts and len(raw) <= NATIVE_STREAM_LIMIT,
+        require(name not in self.artifacts and len(raw) <= stream_limit,
                 'native receipt bound exceeded')
         if producer:
-            self.account_producer_bytes(len(raw))
+            self.account_producer_bytes(len(raw), summary=name == metrics_producer.DENSE_ROLE)
         else:
             require(self.native_bytes+len(raw) <= self.native_byte_limit,
                     'native receipt bound exceeded')
@@ -776,9 +777,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.artifacts[name] = 'benchmark/'+name
         return raw
 
-    def account_producer_bytes(self, size):
+    def account_producer_bytes(self, size, *, summary=False):
         """Reserve producer-only artifact capacity before storing private bytes."""
-        require(self.producer_bytes+size <= metrics_producer.BYTE_LIMIT,
+        limit = metrics_producer.BYTE_LIMIT
+        if self.dense_producer:
+            limit = metrics_producer.DENSE_BYTE_LIMIT
+            if not summary:
+                limit -= metrics_producer.DENSE_RESERVE
+        require(self.producer_bytes+size <= limit,
                 'Metrics producer receipt bound exceeded')
         self.producer_bytes += size
 
@@ -814,17 +820,26 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
                 str(self.deployment.ssh_key), '--',
                 guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+        transport = {}
+        stdout = {'producer': producer}
+        if producer and self.dense_producer:
+            transport['stream_limit'] = NATIVE_STREAM_LIMIT
+            if tuple(arguments) == metrics_producer.PREFIX_COMMAND and payload is not None:
+                limit = metrics_producer.DENSE_PREFIX_LIMIT+4097
+                transport['stdout_limit'] = limit
+                stdout['stream_limit'] = limit
         try:
-            code, output, error = execution.capture(argv, payload, min(timeout, remaining))
+            code, output, error = execution.capture(argv, payload, min(timeout, remaining),
+                                                     **transport)
         except execution.CaptureFailure as failure:
             if producer:
                 record_result(None, failure)
-            self.save(name+'.stdout', failure.stdout, producer=producer)
+            self.save(name+'.stdout', failure.stdout, **stdout)
             self.save(name+'.stderr', failure.stderr, producer=producer)
             raise
         if producer:
             record_result(code)
-        self.save(name+'.stdout', output, producer=producer)
+        self.save(name+'.stdout', output, **stdout)
         self.save(name+'.stderr', error, producer=producer)
         if not producer:
             record_result(code)
@@ -1293,8 +1308,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return rows, {'job_receipt': f'command-{self.serial-1:04d}',
                       'pods_receipt': f'command-{self.serial:04d}'}
 
+    def dense_close_reserve(self):
+        """Budget separate time for the post-window private mounted read."""
+        return DENSE_MEMORY_PHASE_CLOSE_SECONDS + (
+            metrics_producer.CAPTURE_SECONDS if self.dense_producer else 0)
+
     def execute_dense_memory(self):
-        """Pair the first hundred-Pod stock resource phase with native identity checkpoints."""
+        """Pair the hundred-Pod resource phase with native identity checkpoints."""
         require(self.dense_idle_empty is not None, 'dense memory idle checkpoint unavailable')
         self.dense_capacity()
         empty = self.dense_memory_empty()
@@ -1305,7 +1325,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.uid = created['metadata']['uid']
         self.deadline = min(self.deadline, started + DENSE_MEMORY_JOB_SECONDS)
         minimum = (memory_clock.LOADED_WINDOW_SECONDS + DENSE_MEMORY_RECHECK_SECONDS
-                   + DENSE_MEMORY_PHASE_CLOSE_SECONDS)
+                   + self.dense_close_reserve())
         while time.monotonic()+minimum < self.deadline:
             self.memory_job()
             rows = self.pods()
@@ -1322,7 +1342,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         for offset in range(0, len(rows), 8):
             self.dense_bind(rows[offset:offset+8])
         require(len(self.cri) == len(self.pod_uids) == self.count
-                and set(self.cri) == set(self.pod_uids.values()), 'dense memory initial union differs')
+                and set(self.cri) == set(self.pod_uids.values()),
+                'dense memory initial union differs')
         self.started = self.count
         binding = {'kind': 'R12DenseMemoryNativeCohort', 'job_uid': self.uid,
                    'pods': self.cri, 'nodes': self.nodes}
@@ -1826,7 +1847,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 self.membership.snapshot(phase, reserve=duration+20)
             start = time.monotonic()
             end = start+duration
-            reserve = (DENSE_MEMORY_RECHECK_SECONDS+DENSE_MEMORY_PHASE_CLOSE_SECONDS
+            reserve = (DENSE_MEMORY_RECHECK_SECONDS+self.dense_close_reserve()
                        if loaded and self.dense_memory else 0)
             require(end+reserve <= previous_deadline, 'memory phase cannot fit the native deadline')
             bounds.update(owner_boot_id=owner_boot(), wall_start_ns=time.time_ns(),
@@ -2035,6 +2056,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     del runner
     run, cause, detail = None, None, None
     producer_image = None
+    dense_capture = None
     status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
     images, placements = (), ()
     try:
@@ -2047,7 +2069,10 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     'runc-python', 'crun-python')
                 else 'linux/amd64'))
         image = bound['worker'][1]
-        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards)
+        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards,
+            capture_option=(metrics_producer.DENSE_OPTION
+                            if experiment.benchmark.config['pods'] == 100
+                            else 'r12_selection_capture'))
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
@@ -2058,6 +2083,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                        if row.descriptor.name == 'wasm_runtime'), None))
         if run.dense_memory:
             run.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT-DENSE_MEMORY_CLEANUP_RESERVE
+            if producer_image is not None:
+                run.dense_producer = True
+                dense_capture = metrics_producer.DenseCapture(run, *producer_image)
         elif run.memory:
             run.membership = memory_membership.Capture(run)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
@@ -2094,18 +2122,22 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'observed_image_id': inspected['status']['id']},)
         placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': run.worker.name,
                        'runtime_node': shared._hostname(run.worker)},)
-        if producer_image is not None:
+        if producer_image is not None and dense_capture is None:
             producer_before = metrics_producer.capture(run, *producer_image)
+        if dense_capture is not None:
+            dense_capture.observe('before')
         if run.dense_memory:
             run.dense_idle_empty = run.dense_memory_empty()
         run.snapshot('baseline')
         status = 'execution_failed'
         run.execute()
         run.node_identities()
-        if producer_image is not None:
+        if producer_image is not None and dense_capture is None:
             producer_after = metrics_producer.capture(run, *producer_image)
             producer = metrics_producer.reconcile(producer_before, producer_after)
             run.save('producer-selection.json', canonical_json(producer), producer=True)
+        if dense_capture is not None:
+            dense_capture.observe('after')
         if run.membership is not None:
             run.membership.snapshot('final')
         run.cleanup()
@@ -2121,11 +2153,23 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup = 'succeeded'
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
+        if dense_capture is not None:
+            try:
+                run.save(metrics_producer.DENSE_ROLE, canonical_json(dense_capture.receipt()),
+                         producer=True)
+            except (OSError, ValueError) as error:
+                if cause is None:
+                    cause, detail = error, str(error)
+                    status = 'missing_required_data'
+                else:
+                    cause.add_note('R12 dense producer status could not be retained: '+str(error))
     roles = (MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
              DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES)
     if roles == MEMORY_ROLES and experiment.benchmark.config['pods'] == 100:
         roles = DENSE_MEMORY_ROLES
-    if producer_image is not None:
+    if dense_capture is not None:
+        roles = (*roles, metrics_producer.DENSE_ROLE)
+    elif producer_image is not None:
         roles = (*roles, *metrics_producer.ROLES)
     evidence = execution.BenchmarkExecution('wasm_memory',
         {key: experiment.benchmark.config[key] for key in OPTIONS}, roles,
