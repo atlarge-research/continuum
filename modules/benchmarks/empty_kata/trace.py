@@ -840,6 +840,11 @@ def _r04_trace_request(inputs, command, worker):
 
 def r04_coverage(directory):
     """Read a moved hundred-Pod bundle: identity joins, no timing/CSV qualification."""
+    return _r04_coverage(_R04Inputs(directory))
+
+
+def _r04_coverage(inputs):
+    """Replay using the one authenticated manifest and source reader."""
     # The explicit source/identity operands remain local to this single offline replay.
     # pylint: disable=too-many-locals
     # Import lazily: runtime consumes the live trace helpers defined below.
@@ -849,7 +854,6 @@ def r04_coverage(directory):
     from modules.benchmarks.empty_kata.timing_inputs import successor_source
     # pylint: disable-next=import-outside-toplevel
     from modules.benchmarks.empty_kata import resource_replay
-    inputs = _R04Inputs(directory)
     inputs.lock()
     receipt = inputs.receipt
     require(receipt['procedure_id'] == 'empty_kata'
@@ -1003,6 +1007,14 @@ def r04_coverage(directory):
 def r04_deployment_bounds_csv(directory):
     """Serialize successor deployment bounds from an authenticated portable result."""
     return _r04_deployment_bounds_csv(r04_coverage(directory))
+
+
+def r04_os_resource_csv(directory):
+    """Serialize boot-bound native OS operands wholly inside the successor window."""
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata import resource_replay
+    inputs = _R04Inputs(directory)
+    return resource_replay.os_resource_csv(_r04_coverage(inputs), inputs.artifacts)
 
 
 def _r04_deployment_bounds_csv(coverage):

@@ -1,5 +1,7 @@
 """Authenticate R04 Kubernetes and guest OS resource observations offline."""
 
+import csv
+import io
 import re
 from types import SimpleNamespace
 
@@ -517,3 +519,121 @@ def replay(inputs, nodes, controller, worker, *, submission, owner_boot, complet
                 inputs, nodes, reader, report, completed_job=completed_job,
                 measured_pods=measured_pods)
     return report
+
+
+def _stdout_pin(artifacts, command):
+    """Read the manifest pin already authenticated during resource replay."""
+    require(RECEIPT.fullmatch(command) is not None, 'R04 export native command differs')
+    artifact = artifacts[command+'.stdout']
+    return artifact['path'], artifact['sha256'][7:]
+
+
+def _os_export_point(sample, attempt, role, artifacts):
+    """Keep one guest's original operands and exact command attribution."""
+    values = sample[role+'_os']
+    boot = values['boot_id']
+    (node, identity), = ((name, identity) for name, identity
+                         in sample['identities']['nodes'].items() if identity['boot_id'] == boot)
+    require(len(sample['commands']) == 8, 'R04 export requires clocked OS commands')
+    position = 4 if role == 'controller' else 5
+    command = sample['commands'][position]
+    path, digest = _stdout_pin(artifacts, command['receipt'])
+    require(path == command['streams']['stdout'], 'R04 OS export stream differs')
+    units = sample['os_units' if role == 'controller' else 'worker_os_units']
+    total, used, *_rest = values['free_mem_row_bytes']
+    require(0 <= used <= total and total > 0, 'R04 native free memory ratio differs')
+    return {'node': node, 'node_uid': identity['node_uid'], 'boot_id': boot,
+            'cpu': values['cpu_ticks'][:8], 'memory': (used, total),
+            'clock_ticks': units['clock_ticks_per_second'], 'attempt': attempt,
+            'owner': (sample['owner_before_ns'], sample['owner_after_ns']),
+            'brackets': values['read_brackets'], 'source': (command['receipt'], path, digest)}
+
+
+def _os_endpoint(point, bracket):
+    if point is None:
+        return ('',)*10
+    return (point['attempt'], *point['owner'], *point['brackets'][bracket], *point['source'])
+
+
+def _os_cpu_fraction(before, after):
+    require((before['node'], before['node_uid'], before['boot_id'], before['clock_ticks'])
+            == (after['node'], after['node_uid'], after['boot_id'], after['clock_ticks'])
+            and before['brackets']['stat'][3] < after['brackets']['stat'][0],
+            'R04 OS interval boot, node or local read order differs')
+    delta = [right-left for left, right in zip(before['cpu'], after['cpu'], strict=True)]
+    total = sum(delta)
+    require(len(delta) == 8 and min(delta) >= 0 and total > 0,
+            'R04 OS CPU delta differs')
+    return total-delta[3], total
+
+
+def os_resource_csv(coverage, artifacts):
+    """Export discrete native ratios using only full brackets inside the open window."""
+    # pylint: disable=too-many-locals
+    resource = coverage.get('resource_replay', {})
+    require(resource.get('status') == 'observations_verified',
+            'R04 OS export requires complete authenticated resource replay')
+    causal = coverage.get('causal', {})
+    reference = causal.get('reference', {})
+    require(causal.get('status') == 'verified'
+            and reference.get('clock') == resource.get('owner_clock') == RAW_CLOCK
+            and reference.get('boot_id') == resource.get('owner_boot_id'),
+            'R04 OS export requires verified resource replay on the same owner clock')
+    cloud = coverage['phase_export']['cloud']
+    require(cloud['status'] == 'identity_verified' and cloud['rows'],
+            'R04 OS export origin is unavailable')
+    origin = cloud['rows'][0]['slots']['kubectl_start']
+    require(origin['status'] == 'enclosed' and origin['code'] == '0400',
+            'R04 OS export origin is unavailable')
+    left_min = analysis.integer(origin['interval']['lower_ns'])-10**9
+    left_max = analysis.integer(origin['interval']['upper_ns'])-10**9
+    clock_window = resource.get('clock_window', {})
+    cutoff = clock_window.get('historical_cutoff', {})
+    require(cutoff.get('status') == 'right_edge_observed', 'R04 OS export needs the V3 cutoff')
+    right_min = analysis.integer(cutoff['cutoff_begin_owner_ns'])
+    right_max = analysis.integer(cutoff['cutoff_end_owner_ns'])
+    candidate = cutoff['candidate']
+    require(left_min <= left_max < right_min <= right_max
+            and right_min == candidate['owner_before_ns']+RESOURCE_CUTOFF_NS
+            and right_max == candidate['owner_after_ns']+RESOURCE_CUTOFF_NS,
+            'R04 OS export cutoff is unavailable')
+    origin_source = origin['source']
+    anchors = (coverage['run_id'], RAW_CLOCK, reference['boot_id'], left_min, left_max, right_min,
+               right_max, origin_source['file'], origin_source['file_sha256'],
+               origin_source['line'], origin_source['raw_sha256'], candidate['command'],
+               *_stdout_pin(artifacts, candidate['command']))
+    out = io.StringIO(newline='')
+    writer = csv.writer(out, lineterminator='\n')
+    endpoint = ('attempt', 'owner_acquisition_lower_ns', 'owner_acquisition_upper_ns',
+                'guest_raw_lower_ns', 'guest_wall_lower_ns', 'guest_wall_upper_ns',
+                'guest_raw_upper_ns', 'command', 'stdout_path', 'stdout_sha256')
+    writer.writerow(('run_id', 'owner_clock', 'owner_boot_id', 'left_lower_ns', 'left_upper_ns',
+        'right_lower_ns', 'right_upper_ns', 'origin_file', 'origin_file_sha256', 'origin_line',
+        'origin_raw_sha256', 'cutoff_command', 'cutoff_stdout_path', 'cutoff_stdout_sha256',
+        'guest_role', 'node_name', 'node_uid', 'boot_id', 'metric', 'numerator', 'denominator',
+        'clock_ticks_per_second', *('start_'+field for field in endpoint),
+        *('end_'+field for field in endpoint), 'scientific_qualified'))
+    samples = resource['samples']
+    attempts = tuple(resource.get('sample_attempts', range(1, len(samples)+1)))
+    fences = {row['sample']: row['owner_enclosed'] for row in clock_window['samples']}
+    require(list(attempts) == sorted(set(attempts)) and set(fences) == set(attempts)
+            and len(samples) == len(attempts), 'R04 OS export attempt mapping differs')
+    prior = {}
+    for attempt, sample in zip(attempts, samples, strict=True):
+        if not left_max < sample['owner_before_ns'] <= sample['owner_after_ns'] < right_min:
+            continue
+        require(fences[attempt] is True, 'R04 OS export acquisition is outside owner fences')
+        for role in ('controller', 'worker'):
+            point = _os_export_point(sample, attempt, role, artifacts)
+            identity = (role, point['node'], point['node_uid'], point['boot_id'])
+            writer.writerow((*anchors, *identity, 'free_used_bytes', *point['memory'], '',
+                             *_os_endpoint(None, 'free'), *_os_endpoint(point, 'free'), 'false'))
+            before = prior.get(role)
+            if before is not None and before['attempt']+1 == attempt:
+                value = _os_cpu_fraction(before, point)
+                writer.writerow((*anchors, *identity, 'cpu_nonidle_ticks', *value,
+                                 point['clock_ticks'], *_os_endpoint(before, 'stat'),
+                                 *_os_endpoint(point, 'stat'), 'false'))
+            prior[role] = point
+    require(prior, 'R04 OS export has no interior observations')
+    return out.getvalue()

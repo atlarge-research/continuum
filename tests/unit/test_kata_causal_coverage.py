@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
-from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.empty_kata import resource_replay, trace
 from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH, LEGACY_CODES
 from projects.columbo import analysis
 from tests.unit import test_empty_clock as clocks
@@ -112,6 +112,80 @@ class KataCausalCoverageTests(unittest.TestCase):
         del rows[1]['slots']['started_application']
         with self.assertRaisesRegex(ValueError, 'slot set differs'):
             trace._r04_deployment_bounds_csv(report)
+
+    def test_os_resource_csv_preserves_exact_operands_without_crossing_window_or_gap(self):
+        second = 10**9
+        origin = {'status': 'enclosed', 'code': '0400',
+                  'interval': {'lower_ns': 2*second, 'upper_ns': 2*second+1},
+                  'source': {'file': 'native-origin', 'file_sha256': 'a'*64, 'line': 1,
+                             'raw_sha256': 'b'*64}}
+        attempts = list(range(1, 8))
+        samples, artifacts = [], {}
+
+        def command(serial):
+            label = f'command-{serial:04d}'
+            path = f'benchmark/{label}.stdout'
+            artifacts[label+'.stdout'] = {'path': path, 'sha256': 'sha256:'+'c'*64}
+            return {'receipt': label, 'streams': {'stdout': path}}
+
+        cutoff_command = command(100)
+        for attempt, position in zip(attempts, (second+1, 3*second, 4*second, 4*second+100,
+                                                5*second, 204*second-30, 204*second+5)):
+            sample = {'owner_before_ns': position, 'owner_after_ns': position+20,
+                      'commands': [command(attempt*10+index) for index in range(8)],
+                      'identities': {'nodes': {}}}
+            for role in ('controller', 'worker'):
+                boot = role+'-boot'
+                sample['identities']['nodes'][role] = {'node_uid': role+'-uid', 'boot_id': boot}
+                sample[('worker_' if role == 'worker' else '')+'os_units'] = {
+                    'clock_ticks_per_second': 100}
+                sample[role+'_os'] = {'boot_id': boot, 'cpu_ticks': [
+                    attempt, 0, 0, 4*attempt, attempt, 0, 0, 0, 2*attempt, 3*attempt],
+                    'free_mem_row_bytes': [100, 2*attempt, 0, 0, 0, 0],
+                    'read_brackets': {'stat': [10*attempt, 100*attempt, 100*attempt+1, 10*attempt+1],
+                                      'free': [10*attempt+2, 100*attempt+2,
+                                               100*attempt+3, 10*attempt+3]}}
+            samples.append(sample)
+        reference = {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner-boot'}
+        coverage = {'run_id': 'fixture', 'causal': {'status': 'verified', 'reference': reference},
+                    'phase_export': {'cloud': {'status': 'identity_verified',
+                                     'rows': [{'slots': {'kubectl_start': origin}}]}},
+                    'resource_replay': {'status': 'observations_verified', 'samples': samples,
+                        'sample_attempts': attempts, 'owner_clock': reference['clock'],
+                        'owner_boot_id': reference['boot_id'], 'clock_window': {
+                            'samples': [{'sample': i, 'owner_enclosed': True} for i in attempts],
+                            'historical_cutoff': {'status': 'right_edge_observed',
+                                'right_edge_attempt': 7, 'cutoff_begin_owner_ns': 204*second,
+                                'cutoff_end_owner_ns': 204*second+4, 'candidate': {
+                                    'command': cutoff_command['receipt'],
+                                    'owner_before_ns': 4*second, 'owner_after_ns': 4*second+4}}}}}
+        rows = list(csv.DictReader(resource_replay.os_resource_csv(coverage, artifacts).splitlines()))
+        self.assertEqual(len(rows), 18)
+        cpu = [row for row in rows if row['metric'] == 'cpu_nonidle_ticks']
+        self.assertEqual({(row['start_attempt'], row['end_attempt']) for row in cpu},
+                         {('2', '3'), ('3', '4'), ('4', '5'), ('5', '6')})
+        self.assertTrue(all((row['numerator'], row['denominator']) == ('2', '6')
+                            for row in cpu))
+        memory = [row for row in rows if row['metric'] == 'free_used_bytes']
+        self.assertEqual({row['end_attempt'] for row in memory}, {'2', '3', '4', '5', '6'})
+        self.assertEqual((memory[0]['numerator'], memory[0]['denominator']), ('4', '100'))
+        self.assertEqual(memory[0]['end_stdout_sha256'], 'c'*64)
+        self.assertTrue(all(row['scientific_qualified'] == 'false' for row in rows))
+        replay = coverage['resource_replay']
+        replay['owner_boot_id'] = 'other'
+        with self.assertRaisesRegex(ValueError, 'owner clock'):
+            resource_replay.os_resource_csv(coverage, artifacts)
+        replay['owner_boot_id'] = reference['boot_id']
+        cutoff = replay['clock_window'].pop('historical_cutoff')
+        with self.assertRaisesRegex(ValueError, 'needs the V3 cutoff'):
+            resource_replay.os_resource_csv(coverage, artifacts)
+        replay['clock_window']['historical_cutoff'] = cutoff
+        replay.update(status='held', timeout_gaps=[4])
+        attempts.remove(4)
+        del samples[3]
+        del replay['clock_window']['samples'][3]
+        with self.assertRaisesRegex(ValueError, 'complete authenticated resource replay'):
+            resource_replay.os_resource_csv(coverage, artifacts)
 
     def fixture(self, root, fault=None):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)
