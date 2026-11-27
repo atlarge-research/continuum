@@ -1,0 +1,1097 @@
+{
+  "schema_version": 1,
+  "project": "kata-isolation",
+  "study": "R07",
+  "thesis": "https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf",
+  "archived_configuration_revision": "0fae5e5226529f0f1d5323c82de143c55677b4b2",
+  "protocol": {
+    "startup": "Submission to the last requested Pod observed Running, with exact worker membership.",
+    "cpu": "A 60-second stress workload, measured from Job submission through observed completion.",
+    "memory": "Whole-worker baseline and loaded free memory with exactly 100 owned Pods observed Ready.",
+    "capacity": "Bounded admitted attempt with configured slots, background Pods, peak Running/Pending counts and native reasons."
+  },
+  "cases": [
+    {
+      "id": "r07-start-strong-runc-w1",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_1_runc.cfg",
+        "blob": "9e3a0dee0534ae2dbe7d6eaa43671e43ce056a5e",
+        "sha256": "fd28867253cef6b4eed4d35264fd20eaf66a8570069ac1098b6d690461f84724",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 100,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 180
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-runc-w2",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 50,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_2_runc.cfg",
+        "blob": "92f1377fde6e896f6eb3cfeaee2d22ab1b24abad",
+        "sha256": "c5a99190ce0af0a164ca8d31d9ae3dd36a3958684dfbc9b2c0a054da359a900c",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 6,
+        "memory_gib_per_vm": 32,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 120
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-runc-w4",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_4_runc.cfg",
+        "blob": "2c81b751ca3d4cb126478043319f354ed396a306",
+        "sha256": "b5bf85997e7f22939f9cbf2e08be090b29c5aec56475955bc2e36ac982655fed",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-qemu-overlayfs-w1",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_1_kata_qemu_overlayfs.cfg",
+        "blob": "e0ce430767731692d0674ae55c3e4ea9bea11eb9",
+        "sha256": "063fd8d09cbf439522f48e1d65504797764fe05cea586f5f25ac4fadeddf0e13",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 100,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 180
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-qemu-overlayfs-w2",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 50,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_2_kata_qemu_overlayfs.cfg",
+        "blob": "fdaa7f14231b9575a8b2c43099052489cbf7c218",
+        "sha256": "3586e8ddd31de3d18d2d646e7289e31a67603b65528f785ebdc9b739aefc81a6",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 6,
+        "memory_gib_per_vm": 32,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 120
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-qemu-overlayfs-w4",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_4_kata_qemu_overlayfs.cfg",
+        "blob": "0c04c1725e2a2ec3fded2a1c6e1de07fb8670b24",
+        "sha256": "406a7946537b07c622784d65d56b953a5aeaf6e2f703f68cb644076b7e10ce65",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-fc-devmapper-w1",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_1_kata_fc.cfg",
+        "blob": "f7ad7a6549bf7b420c298fc0b3593011beaa4d8f",
+        "sha256": "be12d2f6d693b386b474801a207343057225dcec0dd62ff99326bf78952d875f",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 100,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 180
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-fc-devmapper-w2",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 2,
+      "pods_per_worker": 50,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_2_kata_fc.cfg",
+        "blob": "e9f8015d480ead6f9362554eb1673bb3d635b6ed",
+        "sha256": "f3a1ee5ef7791c8afb98d471fd396435036f9d33a3c1ffaa7f8381bb03925ee0",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 6,
+        "memory_gib_per_vm": 32,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 120
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-fc-devmapper-w4",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/node_4_kata_fc.cfg",
+        "blob": "b6b69e06a0a7fe4303ac77f853c696e87678e53a",
+        "sha256": "c9e2664623d1e82980b6121ce29b52a16432d0a74114701e7b295122fa64bdd9",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-weak-runc-w1",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_1_runc.cfg",
+        "blob": "7679bdd5bc41de0a36449e121d8ebcbb2e9df497",
+        "sha256": "ef8c0398f491fe823ed0c49d16d3d7d8b1033d54378e9c2e7e1cc5a4c896c997",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-runc-w2",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_2_runc.cfg",
+        "blob": "821bee7b0df9187dd0fcc979f17ea28b0a16583b",
+        "sha256": "26ef6b79e366f7b8e8c2c105da1286b8107a84a6c617fac42d8cd817edb79f91",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-runc-w4",
+      "pass": "start",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_4_runc.cfg",
+        "blob": "2c81b751ca3d4cb126478043319f354ed396a306",
+        "sha256": "b5bf85997e7f22939f9cbf2e08be090b29c5aec56475955bc2e36ac982655fed",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kubecontrol",
+        "application": "empty",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-qemu-overlayfs-w1",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_1_kata_qemu_overlayfs.cfg",
+        "blob": "983d48906e4c1235cb942db6112937b4c732de90",
+        "sha256": "c66a69109f7c96c6afb075ff4e77576fe5052dcadeb5c46dc4460788b61a262b",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-qemu-overlayfs-w2",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_2_kata_qemu_overlayfs.cfg",
+        "blob": "eaecedaefb1a740a8eb66de520e1d104e45fa490",
+        "sha256": "ec5657f1dd0c0034199e532f2beefd0c69239fa9f457418a67201ae08dbb1450",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-qemu-overlayfs-w4",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_4_kata_qemu_overlayfs.cfg",
+        "blob": "0c04c1725e2a2ec3fded2a1c6e1de07fb8670b24",
+        "sha256": "406a7946537b07c622784d65d56b953a5aeaf6e2f703f68cb644076b7e10ce65",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "overlayfs",
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-fc-devmapper-w1",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_1_kata_fc.cfg",
+        "blob": "aa9ef73762e7dd65e4e2e3691b684398bb7db756",
+        "sha256": "bdcccf4dd59c82e2a4c9d6d8fcb0ac4dc259fc0fa821c8bce7410fd22c7259cd",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-fc-devmapper-w2",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 2,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_2_kata_fc.cfg",
+        "blob": "14e88499e66b4bf0d53da7dd6c25d989f48c11b5",
+        "sha256": "838fe78f77ac67282631b61b6ff53cdcbb40a113b8f635b36943cb51ce892395",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-weak-kata-fc-devmapper-w4",
+      "pass": "start",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 4,
+      "pods_per_worker": 25,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/weak_scalability/node_4_kata_fc.cfg",
+        "blob": "b6b69e06a0a7fe4303ac77f853c696e87678e53a",
+        "sha256": "c9e2664623d1e82980b6121ce29b52a16432d0a74114701e7b295122fa64bdd9",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 25,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": null,
+        "sleep_time": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-mem-runc-w1-p100",
+      "pass": "mem",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/a_memory/runc.cfg",
+        "blob": "0162e627cd1a6ef70deacb461ea42cb18382a999",
+        "sha256": "2d0647571636721e5f6b9989d0ca1be8478c7a9ade7375c75841c08a9d62213d",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kubecontrol",
+        "application": "mem_usage",
+        "declared_runtime_filesystem": null
+      }
+    },
+    {
+      "id": "r07-mem-kata-qemu-overlayfs-w1-p100",
+      "pass": "mem",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/a_memory/kata_qemu_overlayfs.cfg",
+        "blob": "0f50b6bc29c4e414c42d07f08968ca2091220a9b",
+        "sha256": "cfd6aea5830f583fd07f198d72967c431ca756e64ad8efbf0f82fe352eb622cb",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kube_kata",
+        "application": "mem_usage",
+        "declared_runtime_filesystem": "overlayfs"
+      }
+    },
+    {
+      "id": "r07-mem-kata-fc-devmapper-w1-p100",
+      "pass": "mem",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/a_memory/kata_fc.cfg",
+        "blob": "17690d678e8531ba617629b3774f89c39df9ce9d",
+        "sha256": "d981726fb2972da4543b5ad3899428e5d4ab7611527de75256f19fa4eec1cc69",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kube_kata",
+        "application": "mem_usage",
+        "declared_runtime_filesystem": null
+      }
+    },
+    {
+      "id": "r07-cpu-strong-runc-w1",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_1_runc_workers_8.cfg",
+        "blob": "76e2cdacc879b24b16a5ee8ed9657dfd06961d8e",
+        "sha256": "2365c7b97705bbe3cabf6d262d567f1e4b4f11d4a572f9bbf104693b9f68dfe0",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong",
+      "development_baseline": "r07-cpu-runc-w1-p8.yaml"
+    },
+    {
+      "id": "r07-cpu-strong-runc-w2",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 4,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_2_runc_workers_4.cfg",
+        "blob": "f2bd468795120d433e9b626db9130c37e97d17eb",
+        "sha256": "d1fada1060d6d567e36046483393fddce4923d32df15defb0159cf395e8c134e",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 4,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-runc-w4",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 2,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_4_runc_workers_2.cfg",
+        "blob": "ef0facb17ebde1c56c092edb8c54d57ef14e52e0",
+        "sha256": "78f65d5c347a8fa44b1c0a74239bf3b83ed7ecedcafaefdd57e7df246f328f30",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 2,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-qemu-overlayfs-w1",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_1_kata_qemu_overlayfs_workers_8.cfg",
+        "blob": "de38c1c0ba9df807db64d0386fadbc6748ed62f0",
+        "sha256": "0e7e2eca1c3f1337a85371328741836ccb3e2ac50975e97482e6e237a320ee27",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-qemu-overlayfs-w2",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 4,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_2_kata_qemu_overlayfs_workers_4.cfg",
+        "blob": "a85af3e1e65d16252b3299716cd01b7052e7e39f",
+        "sha256": "880c59d49d0756349fef22b105ed8cd8ef50464e0afa2bfb2209b3dd828c4379",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 4,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 4,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-qemu-overlayfs-w4",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 2,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_4_kata_qemu_overlayfs_workers_2.cfg",
+        "blob": "a2cd430ed1b9d61a7f2b0f9637e571a25848f188",
+        "sha256": "a4d42508dd6b8306c1cae60ecc8e513028c7833cce1e13a8ad6a640b82a53d69",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 2,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-fc-devmapper-w1",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_1_kata_fc_workers_8.cfg",
+        "blob": "9a77a9bb9effc3acfd1ff4f59842a1fd32397df0",
+        "sha256": "569a4ee932ca0399ea00855e7e382b11762e054cf106d4940e9d976c375b5af4",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-fc-devmapper-w2",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 2,
+      "pods_per_worker": 4,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_2_kata_fc_workers_4.cfg",
+        "blob": "dabd24855eeecb62c0d40ae8d2d9f41f2db02f90",
+        "sha256": "3004c80d93215c3b77431e6ee67850b0dda0fb61fca6f3555cbd1dcfc08d0209",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 4,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-strong-kata-fc-devmapper-w4",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 4,
+      "pods_per_worker": 2,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_4_kata_fc_workers_2.cfg",
+        "blob": "3524eed264a555a7a2082736655a5ecee70072b0",
+        "sha256": "78d4b4edb1676913037e65b2a7ece6b20d3ccc047c74a742864397f8a53cbdd1",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 2,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-cpu-weak-runc-w1",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_1_runc_workers_8.cfg",
+        "blob": "76e2cdacc879b24b16a5ee8ed9657dfd06961d8e",
+        "sha256": "2365c7b97705bbe3cabf6d262d567f1e4b4f11d4a572f9bbf104693b9f68dfe0",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak",
+      "development_baseline": "r07-cpu-runc-w1-p8.yaml"
+    },
+    {
+      "id": "r07-cpu-weak-runc-w2",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_2_runc_workers_8.cfg",
+        "blob": "a9fc42fce10ca629992f126645713589866b6708",
+        "sha256": "0d8b1551288c90dabd440a49a8f496be519e6be0377a67113e434762fc951406",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-runc-w4",
+      "pass": "cpu",
+      "runtime": "runc",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_4_runc_workers_8.cfg",
+        "blob": "51a11164f919550c40d8cb66ab879f1fd07aa0b6",
+        "sha256": "cde28f75a641abbf54fb96a5a591cf2fd9040bdeb117b02828e120f743b28bb5",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kubecontrol",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-qemu-overlayfs-w1",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_1_kata_qemu_overlayfs_workers_8.cfg",
+        "blob": "de38c1c0ba9df807db64d0386fadbc6748ed62f0",
+        "sha256": "0e7e2eca1c3f1337a85371328741836ccb3e2ac50975e97482e6e237a320ee27",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-qemu-overlayfs-w2",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 2,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_2_kata_qemu_overlayfs_workers_8.cfg",
+        "blob": "fd2862dc8a8157800a75fe30904d4acb6f6ffc9d",
+        "sha256": "15b40ffbb31e0173d8f8de1b80c8bb9f78c68ea2d9f0bfc5b311a1c2c96f1756",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-qemu-overlayfs-w4",
+      "pass": "cpu",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "overlayfs",
+      "workers": 4,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_4_kata_qemu_overlayfs_workers_8.cfg",
+        "blob": "52464c5b99c93c47ed8460c5f09432f281e14e4d",
+        "sha256": "2c385eaaf469129ae798828bf30605557905f58cfde726fbdfa258a40d39e088",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": "overlayfs",
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-fc-devmapper-w1",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_1_kata_fc_workers_8.cfg",
+        "blob": "9a77a9bb9effc3acfd1ff4f59842a1fd32397df0",
+        "sha256": "569a4ee932ca0399ea00855e7e382b11762e054cf106d4940e9d976c375b5af4",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-fc-devmapper-w2",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 2,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_2_kata_fc_workers_8.cfg",
+        "blob": "2bece5843f86113f504a79219574b58ad5a71bd4",
+        "sha256": "b43ed8ac45c0ee5155cb8169335cccab6dfa70ebe8fe8bc30b1929e8fe8a5fa2",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-cpu-weak-kata-fc-devmapper-w4",
+      "pass": "cpu",
+      "runtime": "kata-fc",
+      "runtime_filesystem": "devmapper",
+      "workers": 4,
+      "pods_per_worker": 8,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/3_resource_usage/b_cpu_micro/weak_scalability/weak_node_4_kata_fc_workers_8.cfg",
+        "blob": "41af101e6dcc79687cfe74cb068de2840a56c985",
+        "sha256": "d698876bcd8e4edbddfd22932b43672968a0d3b481b972579e979f49c9668391",
+        "cloud_vms": 5,
+        "vcpus_per_vm": 2,
+        "memory_gib_per_vm": 16,
+        "cpu_pin": true,
+        "pods_per_worker": 8,
+        "resource_manager": "kube_kata",
+        "application": "stress",
+        "declared_runtime_filesystem": null,
+        "stress_app_timeout": 60
+      },
+      "scale": "weak"
+    },
+    {
+      "id": "r07-start-strong-kata-qemu-devmapper-w1",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "devmapper",
+      "workers": 1,
+      "pods_per_worker": 100,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/kata_qemu_devmapper/node_1_kata_qemu_devmapper.cfg",
+        "blob": "1502f4050a30ada2f58351a1562312d2f3e75fd3",
+        "sha256": "8417796edd8fdfe783b32badb10251be4f14938e4a3eb690679074794b5d4ea2",
+        "cloud_vms": 2,
+        "vcpus_per_vm": 8,
+        "memory_gib_per_vm": 64,
+        "cpu_pin": true,
+        "pods_per_worker": 100,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "devmapper",
+        "sleep_time": 180
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-start-strong-kata-qemu-devmapper-w2",
+      "pass": "start",
+      "runtime": "kata-qemu",
+      "runtime_filesystem": "devmapper",
+      "workers": 2,
+      "pods_per_worker": 50,
+      "archived_configuration": {
+        "path": "configuration/experiment_kata/1_startup_performance/strong_scalability/kata_qemu_devmapper/node_2_kata_qemu_devmapper.cfg",
+        "blob": "2bfe1e5f20bc18643dec19b69d8f7db7925986bb",
+        "sha256": "bcd754dad71d5ac085c4b47574479babaed6af004e88f6b0097aaa4df8205b6a",
+        "cloud_vms": 3,
+        "vcpus_per_vm": 6,
+        "memory_gib_per_vm": 32,
+        "cpu_pin": true,
+        "pods_per_worker": 50,
+        "resource_manager": "kube_kata",
+        "application": "empty_kata",
+        "declared_runtime_filesystem": "devmapper",
+        "sleep_time": 120
+      },
+      "scale": "strong"
+    },
+    {
+      "id": "r07-capacity-w1-p1000",
+      "pass": "capacity",
+      "workers": 1,
+      "pods_per_worker": 1000,
+      "worker_memory_gib": 128,
+      "runtime": null,
+      "runtime_filesystem": null,
+      "published_reference": "https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=39"
+    }
+  ],
+  "outputs": {
+    "figure_5_1": [
+      "r07-start-strong-runc-w1",
+      "r07-start-strong-runc-w2",
+      "r07-start-strong-runc-w4",
+      "r07-start-strong-kata-qemu-overlayfs-w1",
+      "r07-start-strong-kata-qemu-overlayfs-w2",
+      "r07-start-strong-kata-qemu-overlayfs-w4",
+      "r07-start-strong-kata-fc-devmapper-w1",
+      "r07-start-strong-kata-fc-devmapper-w2",
+      "r07-start-strong-kata-fc-devmapper-w4"
+    ],
+    "figure_5_2": [
+      "r07-start-strong-kata-qemu-overlayfs-w2"
+    ],
+    "figure_5_3": [
+      "r07-start-strong-kata-fc-devmapper-w2"
+    ],
+    "figure_5_4": [
+      "r07-start-strong-runc-w2"
+    ],
+    "figure_5_5": [
+      "r07-start-strong-kata-qemu-devmapper-w2"
+    ],
+    "figure_5_6": [
+      "r07-start-weak-runc-w1",
+      "r07-start-weak-runc-w2",
+      "r07-start-weak-runc-w4",
+      "r07-start-weak-kata-qemu-overlayfs-w1",
+      "r07-start-weak-kata-qemu-overlayfs-w2",
+      "r07-start-weak-kata-qemu-overlayfs-w4",
+      "r07-start-weak-kata-fc-devmapper-w1",
+      "r07-start-weak-kata-fc-devmapper-w2",
+      "r07-start-weak-kata-fc-devmapper-w4"
+    ],
+    "figure_5_8": [
+      "r07-cpu-strong-runc-w1",
+      "r07-cpu-strong-runc-w2",
+      "r07-cpu-strong-runc-w4",
+      "r07-cpu-strong-kata-qemu-overlayfs-w1",
+      "r07-cpu-strong-kata-qemu-overlayfs-w2",
+      "r07-cpu-strong-kata-qemu-overlayfs-w4",
+      "r07-cpu-strong-kata-fc-devmapper-w1",
+      "r07-cpu-strong-kata-fc-devmapper-w2",
+      "r07-cpu-strong-kata-fc-devmapper-w4"
+    ],
+    "figure_5_9": [
+      "r07-cpu-weak-runc-w1",
+      "r07-cpu-weak-runc-w2",
+      "r07-cpu-weak-runc-w4",
+      "r07-cpu-weak-kata-qemu-overlayfs-w1",
+      "r07-cpu-weak-kata-qemu-overlayfs-w2",
+      "r07-cpu-weak-kata-qemu-overlayfs-w4",
+      "r07-cpu-weak-kata-fc-devmapper-w1",
+      "r07-cpu-weak-kata-fc-devmapper-w2",
+      "r07-cpu-weak-kata-fc-devmapper-w4"
+    ],
+    "table_5_1": [
+      "r07-mem-runc-w1-p100",
+      "r07-mem-kata-qemu-overlayfs-w1-p100",
+      "r07-mem-kata-fc-devmapper-w1-p100"
+    ],
+    "figure_7_1": [
+      "r07-start-strong-runc-w1",
+      "r07-start-strong-runc-w2",
+      "r07-start-strong-runc-w4",
+      "r07-start-strong-kata-qemu-overlayfs-w1",
+      "r07-start-strong-kata-qemu-overlayfs-w2",
+      "r07-start-strong-kata-qemu-overlayfs-w4",
+      "r07-start-strong-kata-fc-devmapper-w1",
+      "r07-start-strong-kata-fc-devmapper-w2",
+      "r07-start-strong-kata-fc-devmapper-w4"
+    ],
+    "table_7_1": [
+      "r07-mem-runc-w1-p100",
+      "r07-mem-kata-qemu-overlayfs-w1-p100",
+      "r07-mem-kata-fc-devmapper-w1-p100"
+    ],
+    "capacity_observation_section_5_2": [
+      "r07-capacity-w1-p1000"
+    ],
+    "one_worker_snapshotter_control": [
+      "r07-start-strong-kata-qemu-devmapper-w1",
+      "r07-start-strong-kata-qemu-overlayfs-w1",
+      "r07-start-strong-kata-fc-devmapper-w1"
+    ]
+  },
+  "derived_cpu_overhead": {
+    "figure": "7.2",
+    "baseline": "runc",
+    "candidate_source_figures": [
+      "5.8",
+      "5.9"
+    ],
+    "requires": "Bind each published comparison to the exact scaling mode, worker count and qualified observations before aggregation."
+  },
+  "historical_equivalence_candidates": [
+    [
+      "r07-start-strong-runc-w4",
+      "r07-start-weak-runc-w4"
+    ],
+    [
+      "r07-cpu-strong-runc-w1",
+      "r07-cpu-weak-runc-w1"
+    ],
+    [
+      "r07-start-strong-kata-qemu-overlayfs-w4",
+      "r07-start-weak-kata-qemu-overlayfs-w4"
+    ],
+    [
+      "r07-cpu-strong-kata-qemu-overlayfs-w1",
+      "r07-cpu-weak-kata-qemu-overlayfs-w1"
+    ],
+    [
+      "r07-start-strong-kata-fc-devmapper-w4",
+      "r07-start-weak-kata-fc-devmapper-w4"
+    ],
+    [
+      "r07-cpu-strong-kata-fc-devmapper-w1",
+      "r07-cpu-weak-kata-fc-devmapper-w1"
+    ]
+  ],
+  "development_status": {
+    "startup_and_memory": "Selected scaling and memory procedures remain held.",
+    "cpu": "Only the one-worker runc precursor has a bounded exact canonical development run.",
+    "capacity": "The 128-GiB nested-KVM worker, exact workload route and bounded native observation are held.",
+    "independent_r04_gate": "r04-startup-kata-qemu-overlayfs-w1-p100",
+    "one_pod_devmapper_precursors": [
+      "kata-qemu-devmapper-one.yaml",
+      "kata-fc-devmapper-one.yaml"
+    ],
+    "scientific_outputs_generated": false
+  }
+}
