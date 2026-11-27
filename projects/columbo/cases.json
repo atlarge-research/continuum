@@ -92,6 +92,7 @@
     "No wider sweep, scientific figure, statistical calibration or prediction is provided."
   ],
   "legacy_configuration": "configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg",
+  "legacy_configuration_source_commit": "1f1980e1e0b4d5828059f646d768edaaaa611525",
   "normal_cli": {
     "procedure_id": "empty",
     "environment_profile": "columbo-r03-local",

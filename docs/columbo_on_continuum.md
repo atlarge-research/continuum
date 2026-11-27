@@ -10,7 +10,7 @@ For Continuum, the important engineering lesson is that this research workflow s
 
 ## Module Mapping
 
-The first certified Columbo slice is intentionally small and maps the legacy configuration `configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg` to structured YAML:
+The first certified Columbo slice maps the historical configuration to the structured YAML below. The pinned archive contains the original 445-byte input. [Archived `call_1.cfg`](https://github.com/atlarge-research/continuum/blob/1f1980e1e0b4d5828059f646d768edaaaa611525/configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg)
 
 | Paper/Experiment Concern | Continuum Surface |
 | --- | --- |

@@ -57,6 +57,6 @@ This evidence does not certify:
 
 1. a full reproduction of all Columbo paper figures or parameter sweeps,
 2. GCP, AWS, or bare-metal behavior for this workflow,
-3. legacy `.cfg` execution of `configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg`,
+3. legacy `.cfg` execution of the [archived `call_1.cfg`](https://github.com/atlarge-research/continuum/blob/1f1980e1e0b4d5828059f646d768edaaaa611525/configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg),
 4. retained legacy trace points for `apiserver`, `controller-manager`, or `scheduler`; the retained image exposes kubelet, worker, application, and resource-utilization evidence, and the generated dataframe leaves the unavailable control-plane phase columns empty,
 5. `empty_kata` or broader kube_kata behavior.

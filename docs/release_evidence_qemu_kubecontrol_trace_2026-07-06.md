@@ -65,6 +65,6 @@ This evidence does not certify:
 
 1. every Columbo paper parameter sweep or figure,
 2. GCP, AWS, bare-metal, or multi-host behavior for this workflow,
-3. legacy `.cfg` execution of `configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg`,
+3. legacy `.cfg` execution of the [archived `call_1.cfg`](https://github.com/atlarge-research/continuum/blob/1f1980e1e0b4d5828059f646d768edaaaa611525/configuration/experiment_control/microbenchmark/qemu/deployment/call_1.cfg),
 4. broader `kubecontrol` application coverage outside this minimal `empty` per-call experiment,
 5. `empty_kata`, `kube_kata`, or resource-usage applications.
