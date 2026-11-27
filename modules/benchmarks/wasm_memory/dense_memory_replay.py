@@ -19,6 +19,8 @@ from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
 _RECEIPT = re.compile(r'command-[0-9]{4}\Z')
+_PRODUCER_FILE = re.compile(r'producer-command-[0-9]{4}\.(?:stdin|stdout|stderr)\Z')
+_PRODUCER_METADATA = frozenset((*metrics_producer.ROLES, metrics_producer.DENSE_ROLE))
 _DENSE_COMMAND = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.DENSE_NATIVE)
 _SCOPE = {'arm': 'runc-python', 'pods': 100, 'pass': 'memory', 'sleep_time': 6000}
 _FAILURES = (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError)
@@ -33,7 +35,7 @@ _PORTABLE_PATHS = {'experiment.lock': 'experiment_lock.json',
 class Inputs:
     """Verify an exact portable manifest, then rehash each consumed bounded input."""
 
-    def __init__(self, directory, *, allow_400=True):
+    def __init__(self, directory, *, allow_400=True, allow_private_400=False):
         self.directory = Path(directory).absolute()
         fd = result_bundle._open_root(self.directory)
         try:
@@ -41,26 +43,40 @@ class Inputs:
                                                      if allow_400 else 1024*1024)
             self.count = analysis.integer(declared['resolved_inputs'].get('pods'))
             self.dense_400 = self.count == 400
+            self.private_400 = self.dense_400 and allow_private_400
             analysis.require(allow_400 or not self.dense_400,
                              'R12 private replay is limited to 100 Pods')
             if not self.dense_400 and allow_400:
                 declared = result_bundle._read_manifest(fd, self.directory, max_bytes=1024*1024)
             artifacts = declared['artifacts']
-            sizes = [analysis.integer(row['size']) for row in artifacts.values()]
+            sizes = {role: analysis.integer(row['size']) for role, row in artifacts.items()}
             role_limit = _MAX_400_ARTIFACTS if self.dense_400 else _MAX_ARTIFACTS
             stream_limit = (runtime.DENSE_400_LIST_LIMIT if self.dense_400 else
                             metrics_producer.DENSE_PREFIX_LIMIT+4097)
             total_cap = runtime.DENSE_400_PORTABLE_LIMIT if self.dense_400 else _TOTAL_CAP
+            producer = {role: size for role, size in sizes.items() if self.private_400
+                        and (role in _PRODUCER_METADATA or _PRODUCER_FILE.fullmatch(role))}
             analysis.require(0 < len(sizes) <= role_limit
-                             and all(0 <= size <= stream_limit for size in sizes)
-                             and sum(sizes) <= total_cap,
+                             and all(0 <= size <= stream_limit for role, size in sizes.items()
+                                     if role not in producer)
+                             and sum(sizes.values())-sum(producer.values()) <= total_cap,
                              'R12 dense portable artifact bound differs')
+            if producer:
+                private_cap = metrics_producer.DENSE_400_BYTE_LIMIT
+                analysis.require(sum(producer.values()) <= private_cap and all(
+                    0 <= size <= (metrics_producer.DENSE_400_PREFIX_LIMIT+4097
+                                   if role.endswith('.stdout') else runtime.NATIVE_STREAM_LIMIT)
+                    for role, size in producer.items()), 'R12 400-Pod producer artifact bound differs')
+                total_cap += private_cap
+            self.result = declared
+            self.remaining = total_cap
+            self.cache = {}
+            self.private_scope = _scope(self) if self.private_400 else None
+            self.wide_producer_roles = (_private_400_wide_roles(
+                self, producer, self.private_scope[0]['worker']) if self.private_400 else set())
             result_bundle._validate_receipt(fd, declared)
         finally:
             os.close(fd)
-        self.result = declared
-        self.remaining = total_cap
-        self.cache = {}
 
     def read(self, role, cap=runtime.NATIVE_STREAM_LIMIT):
         """Read only an explicitly bound portable role under the selected local cap."""
@@ -158,8 +174,9 @@ def _scope(inputs):
     option = metrics.resolve_option(config['resource_metrics'])
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
-    require(metrics.capture_path(option) is None
-            or (count == 100 and option.get(metrics_producer.DENSE_OPTION) is True),
+    capture_count = metrics.r12_capture_pods(option)
+    require((inputs.private_400 and capture_count == 400) or (not inputs.private_400
+            and (metrics.capture_path(option) is None or (count == capture_count == 100))),
             'R12 dense producer mode differs')
     worker, = (row for row in result['placements'] if row['role'] == 'worker')
     image, = (row for row in result['observed_images'] if row['role'] == 'worker')
@@ -184,7 +201,7 @@ def _scope(inputs):
         'target_vm_ids': [roles['worker']], 'platform': 'linux/amd64',
         'expected_config_digest': native_pin['config_digest']}],
         'R12 dense planned workload image differs')
-    return roles, worker, image, provider['ip'], option.get(metrics_producer.DENSE_OPTION) is True
+    return roles, worker, image, provider['ip'], capture_count in (100, 400)
 
 
 def _make_runtime(inputs, scope, proof):
@@ -451,6 +468,25 @@ def _400_admission(inputs, ledger, run, job, submission, checks, initial):
             '400-Pod compact Running query differs from the full cohort')
 
 
+def _private_400_wide_roles(inputs, producer, worker_id):
+    """Bind the wider streams to the sealed lock and mounted worker command before hashing."""
+    paths = inputs.result['artifacts']
+    analysis.require(all(paths[role]['path'] == 'benchmark/'+role for role in producer),
+                     '400-Pod producer artifact path differs')
+    wide = {role for role, size in producer.items() if size > runtime.NATIVE_STREAM_LIMIT}
+    if wide:
+        rows = [analysis.decode(line) for line in inputs.read('producer-commands.jsonl')
+                .splitlines()]
+        labels = [f'producer-command-{number:04d}' for number in range(1, len(rows)+1)]
+        mounted = {row['receipt']+'.stdout' for row in rows
+                   if tuple(row['argv']) == metrics_producer.PREFIX_COMMAND
+                   and row['vm_id'] == worker_id}
+        analysis.require(len(wide) <= 2 and len(rows) <= metrics_producer.COMMAND_LIMIT
+                         and [row['receipt'] for row in rows] == labels and wide <= mounted,
+                         '400-Pod large producer artifact is outside the scoped prefix roles')
+    return wide
+
+
 def _400_wide_roles(inputs, ledger, run):
     """Admit larger portable artifacts only for explicitly selected report and list roles."""
     for role, pin in inputs.result['artifacts'].items():
@@ -461,6 +497,8 @@ def _400_wide_roles(inputs, ledger, run):
             analysis.require(pin['size'] <= runtime.DENSE_400_METRICS_LIMIT,
                              '400-Pod Metrics collection is oversized')
         if pin['size'] <= runtime.NATIVE_STREAM_LIMIT or role in ('running.json', 'loaded.json'):
+            continue
+        if role in inputs.wide_producer_roles:
             continue
         if role == 'commands.jsonl':
             analysis.require(pin['size'] <= runtime.DENSE_400_LEDGER_LIMIT,
@@ -588,7 +626,7 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
     contract = tuple(analysis.integer(data[key]) for key in ('requested_duration_seconds',
                                                             'max_attempts'))
     expected = run.memory_sample_contract(phase)
-    historical = loaded and run.dense_producer and contract == (
+    historical = loaded and run.dense_producer and run.count == 100 and contract == (
         memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS)
     require(data['phase'] == phase and data['node'] == identity and data['pod_uids'] == pods
             and (contract == expected or historical)
@@ -635,9 +673,9 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
             'provisional': report, 'sample_stop_reason': stop}
 
 
-def _authenticate(directory, *, allow_400=True):
-    inputs = Inputs(directory, allow_400=allow_400)
-    scope = _scope(inputs)
+def _authenticate(directory, *, allow_private_400=False):
+    inputs = Inputs(directory, allow_private_400=allow_private_400)
+    scope = inputs.private_scope or _scope(inputs)
     ledger = _ledger(inputs)
     proof = inputs.document('runtime-proof.json')
     run = _make_runtime(inputs, scope, proof)
@@ -654,13 +692,13 @@ def _authenticate(directory, *, allow_400=True):
     return inputs, run, ledger, phases, checks, created, submission, deletion
 
 
-def replay(directory):
+def replay(directory, *, allow_private_400=False):
     """Authenticate exact native dense identity and nominally paired API/Linux reads."""
     result = {'kind': 'R12DenseNativeReplayV1', 'status': 'held', 'holds': [],
               'continuous_coverage': False, 'scientific_qualified': False}
     try:
         inputs, run, _ledger_rows, phases, checks, created, submission, deletion = _authenticate(
-            directory)
+            directory, allow_private_400=allow_private_400)
         result.update(status='discrete_native_scope_verified', run_id=inputs.result['run_id'],
             worker=run.worker.name.replace('_', ''), create_command=submission,
             delete_command=deletion, checkpoints=checks, bound_pods=len(created),

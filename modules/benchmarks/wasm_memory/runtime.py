@@ -34,7 +34,7 @@ from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from modules.software.kube_kata.metrics import capture_path
+from modules.software.kube_kata.metrics import R12_DENSE_400_OPTION, capture_path, r12_capture_pods
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
 from resource_manager.owned_plan import ModuleInvocation
@@ -496,12 +496,13 @@ def planned_scope(experiment, plan):
     metrics_option = software.config['resource_metrics']
     count = selection.config['pods']
     dense_memory = selection.config['pass'] == 'memory' and count in (100, 400)
-    require(not metrics_option.get('r12_dense_selection_capture')
-            or (dense_memory and count == 100),
-            'capture requires the hundred-Pod R12 memory pilot')
+    capture_count = r12_capture_pods(metrics_option)
+    if capture_count in (100, 400):
+        require(dense_memory and count == capture_count and selection.config['arm'] == 'runc-python',
+                f'capture requires the {capture_count}-Pod R12 memory pilot')
     if count == 400:
-        require(capture_path(metrics_option) is None,
-                '400-Pod memory requires stock Metrics Server')
+        require(capture_path(metrics_option) is None or capture_count == 400,
+                '400-Pod memory requires stock or exact private 400-Pod Metrics Server')
     if dense_memory:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
                 and not metrics_option.get('r12_selection_capture'),
@@ -784,7 +785,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     @property
     def dense_400(self):
-        """Only the separately bounded stock native memory workload uses these caps."""
+        """Apply the separate native bounds for the 400-Pod memory workload."""
         return self.dense_memory and self.count == 400
 
     @property
@@ -826,7 +827,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Reserve producer-only artifact capacity before storing private bytes."""
         limit = metrics_producer.BYTE_LIMIT
         if self.dense_producer:
-            limit = metrics_producer.DENSE_BYTE_LIMIT
+            limit = (metrics_producer.DENSE_400_BYTE_LIMIT if self.dense_400
+                     else metrics_producer.DENSE_BYTE_LIMIT)
             if not summary:
                 limit -= metrics_producer.DENSE_RESERVE
         require(self.producer_bytes+size <= limit,
@@ -875,8 +877,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         stdout = {'producer': producer}
         if producer and self.dense_producer:
             transport['stream_limit'] = NATIVE_STREAM_LIMIT
-            if tuple(arguments) == metrics_producer.PREFIX_COMMAND and payload is not None:
-                limit = metrics_producer.DENSE_PREFIX_LIMIT+4097
+            if (tuple(arguments) == metrics_producer.PREFIX_COMMAND and payload is not None
+                    and (not self.dense_400 or guest == self.worker)):
+                prefix_limit = (metrics_producer.DENSE_400_PREFIX_LIMIT if self.dense_400
+                                else metrics_producer.DENSE_PREFIX_LIMIT)
+                limit = prefix_limit+4097
                 transport['stdout_limit'] = limit
                 stdout['stream_limit'] = limit
         elif self.dense_400:
@@ -2202,14 +2207,15 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     'runc-python', 'crun-python')
                 else 'linux/amd64'))
         image = bound['worker'][1]
-        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards,
-            capture_option=(metrics_producer.DENSE_OPTION
-                            if experiment.benchmark.config['pods'] == 100
-                            else 'r12_selection_capture'))
+        count = experiment.benchmark.config['pods']
+        capture_option = {100: metrics_producer.DENSE_OPTION, 400: R12_DENSE_400_OPTION}.get(
+            count, 'r12_selection_capture')
+        producer_image = metrics_producer.bind_image(
+            experiment, plan, staged, forwards, capture_option=capture_option)
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest,
-                   count=experiment.benchmark.config['pods'],
+                   count=count,
                    memory=experiment.benchmark.config['pass'] == 'memory',
                    arm=experiment.benchmark.config['arm'],
                    runtime_owner=next(('software.module:'+row.id for row in experiment.software
@@ -2219,11 +2225,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             run.native_byte_limit = DENSE_400_NATIVE_LIMIT-DENSE_400_CLEANUP_BYTES
         elif run.dense_memory:
             run.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT-DENSE_MEMORY_CLEANUP_RESERVE
-            if producer_image is not None:
-                run.dense_producer = True
-                dense_capture = metrics_producer.DenseCapture(run, *producer_image)
         elif run.memory:
             run.membership = memory_membership.Capture(run)
+        if run.dense_memory and producer_image is not None:
+            run.dense_producer = True
+            dense_capture = metrics_producer.DenseCapture(run, *producer_image)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
         run.save('protocol.json', canonical_json({'kind': {
             'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',

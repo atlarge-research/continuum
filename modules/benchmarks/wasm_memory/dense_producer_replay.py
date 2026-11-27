@@ -1,4 +1,4 @@
-"""Reproduce private R12 hundred-Pod Metrics values from the exact decoder inputs."""
+"""Reproduce dense private R12 Metrics values from the exact decoder inputs."""
 
 # Share the authenticated dense-native path and the original exact Go value projection.
 # pylint: disable=protected-access
@@ -16,6 +16,8 @@ from projects.columbo import analysis
 
 _MAX_SCRAPES = 64
 _MAX_SELECTIONS = 2048
+_MAX_400_SELECTIONS = 8192
+_MAX_400_BODY = 512 * 1024
 _SCRAPE_HOLDS = {
     'transport_error', 'response_status', 'body_read_error', 'body_limit',
     'compression_error', 'unbound_target', 'redirect_or_route_mismatch',
@@ -35,7 +37,7 @@ def _scope(inputs, run):
     config = software['config']
     option = metrics.resolve_option(config['resource_metrics'])
     require = analysis.require
-    require(option.get(metrics_producer.DENSE_OPTION) is True, 'R12 dense private producer absent')
+    require(metrics.r12_capture_pods(option) == run.count, 'R12 dense private producer absent')
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
     phase, = (row for row in plan['phases'] if row['phase'] == 'software')
@@ -63,7 +65,8 @@ def _scope(inputs, run):
     authority = f'127.0.0.1:{port}'
     destination = (SharedRegistry(authority, namespace, declarations).destination(declaration)
                    if namespace else declaration.local_name)
-    reference = f"{authority}/{destination.rsplit(':', 1)[0]}@{metrics.R12_DENSE_CAPTURE_LEAF}"
+    leaf, _config = metrics.image_identity(option)
+    reference = f"{authority}/{destination.rsplit(':', 1)[0]}@{leaf}"
     return reference, option
 
 
@@ -91,7 +94,7 @@ def _snapshot(call, run, reference, option, snapshot):
     require = analysis.require
     require(source == run.worker, 'R12 dense private producer is outside the worker')
     identity = {**observed, **run.nodes[source.vm_id]}
-    limit = metrics_producer.DENSE_PREFIX_LIMIT
+    limit = call.prefix_limit
     request = canonical_json({'boot_id': identity['boot_id'], 'pid': identity['pid'],
         'mount': identity['mount'], 'filename': PurePosixPath(identity['path']).name,
         'limit': limit})
@@ -112,8 +115,9 @@ def _snapshot(call, run, reference, option, snapshot):
 class _ProducerCommands:
     """Consume the private command ledger in native execution order."""
 
-    def __init__(self, inputs):
+    def __init__(self, inputs, prefix_limit):
         self.inputs = inputs
+        self.prefix_limit = prefix_limit
         records = [analysis.decode(line) for line in inputs.read('producer-commands.jsonl')
                    .splitlines()]
         labels = [f'producer-command-{number:04d}' for number in range(1, len(records)+1)]
@@ -133,7 +137,7 @@ class _ProducerCommands:
         analysis.require(tuple(args) == metrics_producer.PREFIX_COMMAND,
                          'R12 dense larger stream used outside its mounted read')
         return self.inputs.native(self.ledger, self.last, guest, args, payload=payload,
-                                  cap=metrics_producer.DENSE_PREFIX_LIMIT+4097)
+                                  cap=self.prefix_limit+4097)
 
     def verify_consumed(self):
         """Require the whole captured command ledger to have been replayed."""
@@ -144,14 +148,16 @@ class _ProducerCommands:
 def _prefixes(inputs, run, phases, capture, *, reference, option):
     """Verify the two native windows enclose the same growing worker ledger."""
     require = analysis.require
+    limit = (metrics_producer.DENSE_400_PREFIX_LIMIT if run.dense_400
+             else metrics_producer.DENSE_PREFIX_LIMIT)
     require(capture['kind'] == 'R12DenseMetricsProducerSelectionV1'
-            and capture['prefix_limit'] == metrics_producer.DENSE_PREFIX_LIMIT
+            and capture['prefix_limit'] == limit
             and capture['capture_status'] == 'captured' and capture['errors'] == []
             and all(capture[key] is False for key in ('http_attribution_qualified',
                      'producer_clock_qualified', 'scientific_qualified'))
             and set(capture['snapshots']) == {'before', 'after'},
             'R12 dense private producer capture is held')
-    command = _ProducerCommands(inputs)
+    command = _ProducerCommands(inputs, limit)
     before, after = (_snapshot(command, run, reference, option, capture['snapshots'][stage])
                      for stage in ('before', 'after'))
     command.verify_consumed()
@@ -166,7 +172,7 @@ def _prefixes(inputs, run, phases, capture, *, reference, option):
     return before, after
 
 
-def _scrape(row, identity, endpoint, ordinal):
+def _scrape(row, identity, endpoint, ordinal, *, dense_400=False):
     """Verify phase-independent scrape custody and retain observed failures."""
     require = analysis.require
     status = row['status']
@@ -184,6 +190,8 @@ def _scrape(row, identity, endpoint, ordinal):
     else:
         require(route == endpoint, 'R12 dense scrape route differs')
     if status == 'decoder_input':
+        if dense_400:
+            return producer_replay._decode_input(row, endpoint, body_limit=_MAX_400_BODY)
         return producer_replay._decode_input(row, endpoint)
     require((marker or status in _SCRAPE_HOLDS) and row['decoder_input_bytes'] == 0
             and not ({'decoder_input_gzip', 'decoder_input_sha256'} & row.keys()),
@@ -215,39 +223,49 @@ def _selection(row, scrapes, identity):
     return producer_replay._selection_key(row)
 
 
-def _decode_ledger(after, endpoint):
+def _decode_ledger(after, endpoint, *, dense_400=False):
     """Decode the independent bounded scrape and selection streams in one writer."""
     identity = after.identity
     normal, selections, gaps = {}, defaultdict(list), []
     scrape_count, selection_count = 0, 0
-    selection_marker = False
-    for line in after.body.splitlines():
+    maximum_selections = _MAX_400_SELECTIONS if dense_400 else _MAX_SELECTIONS
+    selection_marker, file_marker = False, False
+    lines = after.body.splitlines()
+    for index, line in enumerate(lines, 1):
         row = analysis.decode(line)
         kind = row.get('kind')
         if kind == 'metrics_selection':
             selection_count += 1
-            analysis.require(not selection_marker and selection_count <= _MAX_SELECTIONS
+            analysis.require(not selection_marker and selection_count <= maximum_selections
                              and analysis.integer(row['selection_ordinal']) == selection_count,
                              'R12 dense storage selection order differs')
             item = row['selection']
             selections[_selection(item, normal, identity)].append((selection_count, item))
             continue
         if kind == 'metrics_selection_limit':
-            analysis.require(not selection_marker and selection_count == _MAX_SELECTIONS
+            analysis.require(not selection_marker and selection_count == maximum_selections
                              and set(row) == {'kind'}, 'R12 dense selection limit misplaced')
             selection_marker = True
             continue
+        if kind == 'metrics_capture_limit':
+            analysis.require(dense_400 and index == len(lines) and set(row) == {'kind'},
+                             'R12 dense capture file limit misplaced')
+            file_marker = True
+            continue
         analysis.require(kind is None, 'R12 dense producer record kind differs')
         scrape_count += 1
-        decoded = _scrape(row, identity, endpoint, scrape_count)
+        decoded = _scrape(row, identity, endpoint, scrape_count, dense_400=dense_400)
         if decoded is not None:
             normal[scrape_count] = decoded
         else:
             gaps.append(row)
-    return normal, selections, {
+    report = {
         'decoder_inputs': len(normal), 'selections': selection_count,
         'selection_limit': selection_marker, 'scrape_gaps': gaps,
     }
+    if dense_400:
+        report['file_limit'] = file_marker
+    return normal, selections, report
 
 
 def replay(directory):
@@ -258,14 +276,14 @@ def replay(directory):
               'scientific_qualified': False}
     try:
         inputs, run, ledger, phases, _checks, created, _submission, _deletion = (
-            dense_memory_replay._authenticate(directory, allow_400=False))
+            dense_memory_replay._authenticate(directory, allow_private_400=True))
         report.update(run_id=inputs.result['run_id'], native_bound_pods=len(created))
         reference, option = _scope(inputs, run)
         capture = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
         report['capture'] = {'status': capture['capture_status'], 'errors': capture['errors']}
         before, after = _prefixes(inputs, run, phases, capture, reference=reference, option=option)
         endpoint = _endpoint(inputs, ledger, run)
-        scrapes, selected, ledger_report = _decode_ledger(after, endpoint)
+        scrapes, selected, ledger_report = _decode_ledger(after, endpoint, dense_400=run.dense_400)
         report.update(producer=after.identity, endpoint=endpoint, ledger=ledger_report,
                       snapshots={'before': before.evidence, 'after': after.evidence})
         worker = {'vm_id': run.worker.vm_id, 'runtime_node': run.worker.name.replace('_', '')}
@@ -281,6 +299,8 @@ def replay(directory):
                 report['holds'].append(f'R12 dense {name} lacks repeated jointly enclosed points')
         if ledger_report['selection_limit'] or ledger_report['scrape_gaps']:
             report['holds'].append('R12 dense producer ledger retains capture gaps')
+        if ledger_report.get('file_limit'):
+            report['holds'].append('R12 dense producer capture reached its file limit')
         if not report['holds']:
             report['status'] = 'discrete_windows_matched'
     except _FAILURES as error:

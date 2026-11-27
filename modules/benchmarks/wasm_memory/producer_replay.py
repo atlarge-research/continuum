@@ -246,7 +246,7 @@ def _producer_prefixes(read, proof, controller, worker, option):
     return final
 
 
-def _decode_input(row, endpoint):
+def _decode_input(row, endpoint, *, body_limit=_BODY_LIMIT):
     """Recover the exact complete response supplied to the private decoder."""
     request, end = (analysis.integer(row[key])
                     for key in ('request_time_ns', 'observed_time_ns'))
@@ -254,8 +254,8 @@ def _decode_input(row, endpoint):
                      and row['endpoint'] == endpoint, 'Metrics decoder request binding differs')
     compressed = base64.b64decode(row['decoder_input_gzip'], validate=True)
     with gzip.GzipFile(fileobj=BytesIO(compressed)) as source:
-        decoded = source.read(_BODY_LIMIT+1)
-    analysis.require(0 < len(decoded) == row['decoder_input_bytes'] <= _BODY_LIMIT
+        decoded = source.read(body_limit+1)
+    analysis.require(0 < len(decoded) == row['decoder_input_bytes'] <= body_limit
                      and analysis.sha(decoded) == row['decoder_input_sha256'],
                      'Metrics decoder input bytes differ')
     return {**row, 'series': _series(decoded, request)}

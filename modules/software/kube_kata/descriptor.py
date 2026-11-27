@@ -56,8 +56,7 @@ def _resolve_options(options, path, key):
     elif "kata_artifact" in options:
         validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
     if metrics_option is not None:
-        if (metrics_option.get('r12_selection_capture')
-                or metrics_option.get('r12_dense_selection_capture')) and arm != 'runc':
+        if metrics.r12_capture_pods(metrics_option) is not None and arm != 'runc':
             validation_utils.fail(path, f'{key}.resource_metrics', 'R12 capture requires runc')
         if metrics_option.get('r04_selection_capture') and (arm, filesystem) != (
                 'kata-qemu', 'overlayfs'):

@@ -22,6 +22,8 @@ BYTE_LIMIT = 6 * 1024 * 1024
 PREFIX_LIMIT = 1900000
 DENSE_PREFIX_LIMIT = 4 * 1024 * 1024
 DENSE_BYTE_LIMIT = 12 * 1024 * 1024
+DENSE_400_PREFIX_LIMIT = 16 * 1024 * 1024
+DENSE_400_BYTE_LIMIT = 40 * 1024 * 1024
 DENSE_RESERVE = 64 * 1024
 DENSE_ROLE = 'producer-selection.json'
 DENSE_OPTION = 'r12_dense_selection_capture'
@@ -270,6 +272,8 @@ def capture(run, reference, option, *, prefix_limit=PREFIX_LIMIT):
                            producer=True)
 
     guest, identity = inspect_producer(call, run.controller, run.worker, reference, option)
+    if option.get(metrics.R12_DENSE_400_OPTION):
+        _require(guest == run.worker, 'private 400-Pod producer not assigned to the worker')
     snapshot = read_mounted_prefix(
         call, guest, identity, run.nodes[guest.vm_id], limit=prefix_limit)
     return Snapshot(snapshot.identity, {'command': f'producer-command-{run.producer_serial:04d}',
@@ -293,12 +297,14 @@ def reconcile(before, after):
 
 
 class DenseCapture:
-    """Keep the optional hundred-Pod acquisition separate from functional status."""
+    """Keep dense producer acquisition separate from functional status."""
 
     def __init__(self, run, reference, option):
         self.run = run
         self.reference = reference
         self.option = option
+        self.prefix_limit = (DENSE_400_PREFIX_LIMIT if option.get(metrics.R12_DENSE_400_OPTION)
+                             else DENSE_PREFIX_LIMIT)
         self.snapshots = {}
         self.errors = []
 
@@ -310,7 +316,7 @@ class DenseCapture:
         """Retain a read-only snapshot or a stage-specific hold."""
         try:
             self.snapshots[stage] = capture(self.run, self.reference, self.option,
-                                            prefix_limit=DENSE_PREFIX_LIMIT)
+                                            prefix_limit=self.prefix_limit)
         except Exception as error:  # Diagnostic failures must still leave guarded cleanup.
             self.errors.append(self._hold(stage, error))
 
@@ -333,6 +339,6 @@ class DenseCapture:
         return {'kind': 'R12DenseMetricsProducerSelectionV1', 'capture_status': status,
                 'snapshots': {name: {'producer': row.identity, 'frame': row.evidence}
                               for name, row in self.snapshots.items()}, 'errors': errors,
-                'prefix_limit': DENSE_PREFIX_LIMIT,
+                'prefix_limit': self.prefix_limit,
                 'http_attribution_qualified': False, 'producer_clock_qualified': False,
                 'scientific_qualified': False}

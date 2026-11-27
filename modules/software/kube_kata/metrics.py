@@ -24,6 +24,12 @@ R12_DENSE_CAPTURE_LEAF = (
 R12_DENSE_CAPTURE_CONFIG = (
     'sha256:1c2a98b8f33823cec079e56f303b628a09525b5d61bb1950daa83182943a9624')
 R12_DENSE_CAPTURE_PATH = '/tmp/continuum-r12-dense-selection.jsonl'
+R12_DENSE_400_OPTION = 'r12_dense_400_selection_capture'
+R12_DENSE_400_CAPTURE_LEAF = (
+    'sha256:284c7279942d66378a663a5bf9d91b51b41d5bc41c26f270cea305d96bbbf37b')
+R12_DENSE_400_CAPTURE_CONFIG = (
+    'sha256:83af8879f32831f14b2030eb0b66a9dfff5c7ba63e25fc2d8b32cfda7b334fd2')
+R12_DENSE_400_CAPTURE_PATH = '/tmp/continuum-r12-dense-400-selection.jsonl'
 R04_CAPTURE_LEAF = 'sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84'
 R04_CAPTURE_CONFIG = 'sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'
 R04_TRANSPORT_LEAF = 'sha256:ceedea47c03fb528a815e64d4091ed1e345fb99cc04b0c01796d5c822c46310f'
@@ -45,7 +51,7 @@ _CORE = frozenset(('kube-apiserver', 'kube-controller-manager', 'kube-scheduler'
 _QUANTITY = re.compile(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:n|u|m|Ki|Mi|Gi|Ti|k|M|G)?\Z')
 _CAPTURE_NODE = re.compile(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?')
 _CAPTURE_OPTIONS = frozenset(('r12_selection_capture', 'r12_dense_selection_capture',
-                              'r04_selection_capture'))
+                              R12_DENSE_400_OPTION, 'r04_selection_capture'))
 
 
 def require(value, message):
@@ -74,6 +80,8 @@ def image_identity(option, reference=''):
         if reference.rpartition('@')[2] == R04_TRANSPORT_LEAF:
             return R04_TRANSPORT_LEAF, R04_TRANSPORT_CONFIG
         return R04_CAPTURE_LEAF, R04_CAPTURE_CONFIG
+    if option.get(R12_DENSE_400_OPTION):
+        return R12_DENSE_400_CAPTURE_LEAF, R12_DENSE_400_CAPTURE_CONFIG
     if option.get('r12_dense_selection_capture'):
         return R12_DENSE_CAPTURE_LEAF, R12_DENSE_CAPTURE_CONFIG
     if option.get('r12_selection_capture'):
@@ -85,11 +93,22 @@ def capture_path(option):
     """Choose the exclusive mounted receipt path from the private image mode."""
     if option.get('r04_selection_capture'):
         return R04_CAPTURE_PATH
+    if option.get(R12_DENSE_400_OPTION):
+        return R12_DENSE_400_CAPTURE_PATH
     if option.get('r12_dense_selection_capture'):
         return R12_DENSE_CAPTURE_PATH
     if option.get('r12_selection_capture'):
         return CAPTURE_PATH
     return None
+
+
+def r12_capture_pods(option):
+    """Return the single workload count admitted by an opted-in R12 observer."""
+    if option.get(R12_DENSE_400_OPTION):
+        return 400
+    if option.get('r12_dense_selection_capture'):
+        return 100
+    return 10 if option.get('r12_selection_capture') else None
 
 
 def validate_pin(source, config, option):

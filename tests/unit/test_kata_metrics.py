@@ -139,6 +139,29 @@ class KataMetricsTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 metrics.resolve_option({**option, extra: True})
 
+    def test_private_400_capture_pins_its_separate_image_and_path(self):
+        option = {**self.option, 'r12_dense_400_selection_capture': True}
+        leaf = 'sha256:284c7279942d66378a663a5bf9d91b51b41d5bc41c26f270cea305d96bbbf37b'
+        config = 'sha256:83af8879f32831f14b2030eb0b66a9dfff5c7ba63e25fc2d8b32cfda7b334fd2'
+        archive = 'oci-archive:/tmp/private-400.oci.tar@'+leaf
+        metrics.validate_pin(archive, config, option)
+        for bad_source, bad_config in ((metrics.SOURCE, config), (archive, metrics.CONFIG),
+                                       (archive, metrics.R12_DENSE_CAPTURE_CONFIG)):
+            with self.subTest(source=bad_source, config=bad_config), self.assertRaises(ValueError):
+                metrics.validate_pin(bad_source, bad_config, option)
+        reference = '127.0.0.1:5000/metrics-server@'+leaf
+        native = self.native(reference=reference, option=option, capture_node='worker')
+        native['image']['status']['id'] = config
+        container, = native['pod']['spec']['containers']
+        self.assertEqual(container['env'], [
+            {'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': 'worker'},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_FILE',
+             'value': '/tmp/continuum-r12-dense-400-selection.jsonl'}])
+        self.assertIn(['sudo', '-n', 'crictl', 'inspecti', reference],
+                      self.verify(native, reference=reference, option=option, capture_node='worker'))
+        with self.assertRaises(ValueError):
+            metrics.resolve_option({**option, 'r12_dense_selection_capture': True})
+
     def test_r04_transport_image_requires_the_explicit_dual_capture(self):
         """The new private immutable image keeps the same two native target checks."""
         option = {**self.option, 'r04_selection_capture': True}

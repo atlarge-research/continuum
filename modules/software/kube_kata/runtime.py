@@ -69,12 +69,11 @@ def preflight(experiment, plan, selection, actions):
                                  for name, pin in options["image_pins"].items()}
     descriptor.DESCRIPTOR.resolve_options(options, "kube_kata", "options")
     metrics_option = options.get('resource_metrics', {})
-    dense_observer = metrics_option.get('r12_dense_selection_capture')
-    if metrics_option.get('r12_selection_capture') or dense_observer:
+    pods = metrics.r12_capture_pods(metrics_option)
+    if pods is not None:
         from modules.benchmarks.wasm_memory.runtime import planned_scope as r12_scope  # pylint: disable=import-outside-toplevel
         benchmark = experiment.benchmark
-        pods = 100 if dense_observer else 10
-        cohort = 'hundred-Pod' if dense_observer else 'ten-Pod'
+        cohort = {10: 'ten-Pod', 100: 'hundred-Pod', 400: '400-Pod'}[pods]
         _require('benchmark' in plan.targets and benchmark is not None
                  and benchmark.descriptor.name == 'wasm_memory'
                  and (benchmark.config['arm'], benchmark.config['pods'], benchmark.config['pass'])
