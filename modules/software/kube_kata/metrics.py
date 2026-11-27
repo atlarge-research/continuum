@@ -19,6 +19,11 @@ CONFIG = 'sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19
 CAPTURE_LEAF = 'sha256:9ae09518bdd47f7adb522b45db89d6adce5d996e8e832dcf570c610a33bcab6c'
 CAPTURE_CONFIG = 'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d'
 CAPTURE_PATH = '/tmp/continuum-r12-selection.jsonl'
+R12_DENSE_CAPTURE_LEAF = (
+    'sha256:7e27510ee4cccf0fa53be99670cc592d9d9fc5adfc14666b1aecd350f784a9e7')
+R12_DENSE_CAPTURE_CONFIG = (
+    'sha256:1c2a98b8f33823cec079e56f303b628a09525b5d61bb1950daa83182943a9624')
+R12_DENSE_CAPTURE_PATH = '/tmp/continuum-r12-dense-selection.jsonl'
 R04_CAPTURE_LEAF = 'sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84'
 R04_CAPTURE_CONFIG = 'sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'
 R04_CAPTURE_PATH = '/tmp/continuum-r04-selection.jsonl'
@@ -37,6 +42,8 @@ _OBJECTS = (('ServiceAccount', 'metrics-server', 'kube-system'),
 _CORE = frozenset(('kube-apiserver', 'kube-controller-manager', 'kube-scheduler', 'etcd'))
 _QUANTITY = re.compile(r'(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:n|u|m|Ki|Mi|Gi|Ti|k|M|G)?\Z')
 _CAPTURE_NODE = re.compile(r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?')
+_CAPTURE_OPTIONS = frozenset(('r12_selection_capture', 'r12_dense_selection_capture',
+                              'r04_selection_capture'))
 
 
 def require(value, message):
@@ -48,14 +55,14 @@ def require(value, message):
 def resolve_option(value):
     """Require an explicit TLS choice whenever the optional workload is selected."""
     require(isinstance(value, Mapping)
-            and set(value) in ({'kubelet_insecure_tls'},
-                               {'kubelet_insecure_tls', 'r12_selection_capture'},
-                               {'kubelet_insecure_tls', 'r04_selection_capture'})
-            and type(value['kubelet_insecure_tls']) is bool,  # pylint: disable=unidiomatic-typecheck
+            and type(value.get('kubelet_insecure_tls')) is bool,  # pylint: disable=unidiomatic-typecheck
+            'resource_metrics requires boolean kubelet_insecure_tls')
+    capture = set(value)-{'kubelet_insecure_tls'}
+    require(len(capture) <= 1 and capture <= _CAPTURE_OPTIONS,
             'resource_metrics requires boolean kubelet_insecure_tls and permits '
             'at most one private selection capture')
-    for name in ('r12_selection_capture', 'r04_selection_capture'):
-        require(name not in value or value[name] is True, f'{name} must be true when present')
+    for name in capture:
+        require(value[name] is True, f'{name} must be true when present')
     return dict(value)
 
 
@@ -63,15 +70,28 @@ def image_identity(option):
     """Return the exact Metrics Server image manifest and config for the selected mode."""
     if option.get('r04_selection_capture'):
         return R04_CAPTURE_LEAF, R04_CAPTURE_CONFIG
+    if option.get('r12_dense_selection_capture'):
+        return R12_DENSE_CAPTURE_LEAF, R12_DENSE_CAPTURE_CONFIG
     if option.get('r12_selection_capture'):
         return CAPTURE_LEAF, CAPTURE_CONFIG
     return SOURCE.rpartition('@')[2], CONFIG
 
 
+def capture_path(option):
+    """Choose the exclusive mounted receipt path from the private image mode."""
+    if option.get('r04_selection_capture'):
+        return R04_CAPTURE_PATH
+    if option.get('r12_dense_selection_capture'):
+        return R12_DENSE_CAPTURE_PATH
+    if option.get('r12_selection_capture'):
+        return CAPTURE_PATH
+    return None
+
+
 def validate_pin(source, config, option):
     """Keep the stock and exact private OCI sources mutually exclusive."""
     leaf, expected_config = image_identity(option)
-    if option.get('r12_selection_capture') or option.get('r04_selection_capture'):
+    if capture_path(option):
         valid = (local_oci_archive_path(source) is not None
                  and source.partition('@')[2] == leaf and config == expected_config)
     else:
@@ -81,7 +101,8 @@ def validate_pin(source, config, option):
 
 def _capture_environment(option, node, second):
     dual = option.get('r04_selection_capture')
-    if not dual and not option.get('r12_selection_capture'):
+    path = capture_path(option)
+    if path is None:
         require(node is None and second is None, 'capture targets differ from selected arm')
         return []
     names = (node, second) if dual else (node,)
@@ -91,8 +112,7 @@ def _capture_environment(option, node, second):
     result = [{'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': node}]
     if dual:
         result.append({'name': 'CONTINUUM_METRICS_CAPTURE_SECOND_NODE', 'value': second})
-    result.append({'name': 'CONTINUUM_METRICS_CAPTURE_FILE',
-                   'value': R04_CAPTURE_PATH if dual else CAPTURE_PATH})
+    result.append({'name': 'CONTINUUM_METRICS_CAPTURE_FILE', 'value': path})
     return result
 
 

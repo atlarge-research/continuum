@@ -476,10 +476,15 @@ def planned_scope(experiment, plan):
             and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
             == {controller, worker},
             'requires the maintained runc/overlayfs cohort and explicit resource metrics')
-    if selection.config['pass'] == 'memory' and selection.config['pods'] == 100:
+    metrics_option = software.config['resource_metrics']
+    dense_memory = (selection.config['arm'], selection.config['pods'],
+                    selection.config['pass']) == ('runc-python', 100, 'memory')
+    require(not metrics_option.get('r12_dense_selection_capture') or dense_memory,
+            'capture requires the hundred-Pod R12 memory pilot')
+    if dense_memory:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
-                and not software.config['resource_metrics'].get('r12_selection_capture'),
-                'dense memory requires the 500-Pod /22 cohort and stock Metrics Server')
+                and not metrics_option.get('r12_selection_capture'),
+                'dense memory requires the 500-Pod /22 cohort and its admitted Metrics Server')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     entry, = phase.actions
     require(plan.targets == experiment.run.targets and 'benchmark' in plan.targets

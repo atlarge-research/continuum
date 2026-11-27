@@ -121,6 +121,23 @@ class KataMetricsTests(unittest.TestCase):
                 metrics.render_manifest(metrics.MANIFEST.read_bytes(), image, enabled,
                                         capture_node=first, capture_second_node=second)
 
+    def test_dense_capture_keeps_the_single_worker_and_separate_mounted_path(self):
+        """Render only the exact private hundred-Pod image and its one worker input."""
+        option = {**self.option, 'r12_dense_selection_capture': True}
+        leaf = 'sha256:7e27510ee4cccf0fa53be99670cc592d9d9fc5adfc14666b1aecd350f784a9e7'
+        reference = '127.0.0.1:5000/metrics-server@'+leaf
+        profile = list(yaml.safe_load_all(metrics.render_manifest(
+            metrics.MANIFEST.read_bytes(), reference, option, capture_node='worker')))
+        deployment = next(row for row in profile if row['kind'] == 'Deployment')
+        container, = deployment['spec']['template']['spec']['containers']
+        self.assertEqual(container['env'], [
+            {'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': 'worker'},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_FILE',
+             'value': '/tmp/continuum-r12-dense-selection.jsonl'}])
+        for extra in ('r04_selection_capture', 'r12_selection_capture'):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                metrics.resolve_option({**option, extra: True})
+
     def test_render_rejects_nonsoftware_or_malformed_shared_references(self):
         """Shared transport admits only legal namespaces, software cohorts and the exact leaf."""
         prefix = '127.0.0.1:5000/'

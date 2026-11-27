@@ -28,6 +28,56 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_private_dense_metrics_image_requires_exact_hundred_pod_memory_scope(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            software_path = root/'software.yaml'
+            experiment_path = root/'experiment.yaml'
+            software = yaml.safe_load(software_path.read_bytes())
+            experiment = yaml.safe_load((ROOT/'projects/wasm-memory/'
+                'r12-runc-python-memory-pods100.yaml').read_bytes())
+            experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            options = software['software']['modules'][0]['config']
+            stock = options['image_pins']['metrics-server']
+            pin = {
+                'source_ref': 'oci-archive:/private/dense.oci.tar@'
+                    'sha256:7e27510ee4cccf0fa53be99670cc592d9d9fc5adfc14666b1aecd350f784a9e7',
+                'config_digest':
+                    'sha256:1c2a98b8f33823cec079e56f303b628a09525b5d61bb1950daa83182943a9624'}
+            options['resource_metrics']['r12_dense_selection_capture'] = True
+            options['image_pins']['metrics-server'] = pin
+            options['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
+
+            def admit():
+                software_path.write_text(yaml.safe_dump(software))
+                experiment_path.write_text(yaml.safe_dump(experiment))
+                locked = prepare_lock(resolve_experiment(experiment_path))
+                load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
+                load_benchmark_runtime(locked, repo_root=ROOT)
+                return locked
+
+            locked = admit()
+            phase, = (row for row in locked.plan.phases if row.phase == 'software')
+            image, = (image for image in phase.images if image.role == 'metrics-server')
+            self.assertEqual((image.source_ref, image.expected_config_digest, image.target_vm_ids),
+                             (pin['source_ref'], pin['config_digest'], (1, 2)))
+            options['image_pins']['metrics-server'] = stock
+            with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
+                admit()
+            options['image_pins']['metrics-server'] = pin
+            capacity = options.pop('pod_capacity')
+            with self.assertRaisesRegex(ValueError, '500-Pod /22'):
+                admit()
+            options['pod_capacity'] = capacity
+            experiment['benchmark']['config']['pods'] = 10
+            with self.assertRaisesRegex(ValueError, 'requires the hundred-Pod R12 memory'):
+                admit()
+            experiment['run']['targets'] = ['infrastructure', 'software']
+            experiment.pop('benchmark')
+            with self.assertRaisesRegex(ValueError, 'requires the hundred-Pod R12 memory'):
+                admit()
+
     def test_private_metrics_image_is_admitted_only_for_fresh_ten_pod_memory(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -56,7 +56,8 @@ def _resolve_options(options, path, key):
     elif "kata_artifact" in options:
         validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
     if metrics_option is not None:
-        if metrics_option.get('r12_selection_capture') and arm != 'runc':
+        if (metrics_option.get('r12_selection_capture')
+                or metrics_option.get('r12_dense_selection_capture')) and arm != 'runc':
             validation_utils.fail(path, f'{key}.resource_metrics', 'R12 capture requires runc')
         if metrics_option.get('r04_selection_capture') and (arm, filesystem) != (
                 'kata-qemu', 'overlayfs'):
@@ -75,8 +76,7 @@ def _placement_tags(resources, options):
     if len(resources) < 2:
         raise ValueError("Kata requires one cloud controller and at least one cloud worker")
     option = options.get('resource_metrics', {})
-    if len(resources) != 2 and (option.get('r12_selection_capture')
-                                or option.get('r04_selection_capture')):
+    if len(resources) != 2 and metrics.capture_path(option):
         raise ValueError('Private capture requires one cloud controller and one cloud worker')
     return kubernetes.DESCRIPTOR.placement_tags(resources, options)
 

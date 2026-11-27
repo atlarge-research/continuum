@@ -68,15 +68,20 @@ def preflight(experiment, plan, selection, actions):
         options["image_pins"] = {name: dict(pin) if isinstance(pin, Mapping) else pin
                                  for name, pin in options["image_pins"].items()}
     descriptor.DESCRIPTOR.resolve_options(options, "kube_kata", "options")
-    if options.get('resource_metrics', {}).get('r12_selection_capture'):
+    metrics_option = options.get('resource_metrics', {})
+    dense_observer = metrics_option.get('r12_dense_selection_capture')
+    if metrics_option.get('r12_selection_capture') or dense_observer:
         from modules.benchmarks.wasm_memory.runtime import planned_scope as r12_scope  # pylint: disable=import-outside-toplevel
         benchmark = experiment.benchmark
+        pods = 100 if dense_observer else 10
+        cohort = 'hundred-Pod' if dense_observer else 'ten-Pod'
         _require('benchmark' in plan.targets and benchmark is not None
                  and benchmark.descriptor.name == 'wasm_memory'
                  and (benchmark.config['arm'], benchmark.config['pods'], benchmark.config['pass'])
-                 == ('runc-python', 10, 'memory'), 'capture requires the ten-Pod R12 memory pilot')
+                 == ('runc-python', pods, 'memory'),
+                 f'capture requires the {cohort} R12 memory pilot')
         r12_scope(experiment, plan)
-    if options.get('resource_metrics', {}).get('r04_selection_capture'):
+    if metrics_option.get('r04_selection_capture'):
         from modules.benchmarks.empty_kata.runtime import planned_scope as r04_scope  # pylint: disable=import-outside-toplevel
         benchmark = experiment.benchmark
         _require('benchmark' in plan.targets and benchmark is not None
@@ -335,7 +340,7 @@ def prepare(context):
         archive = artifact.verify_archive(context.selection.config["kata_artifact"])
     option = context.selection.config.get('resource_metrics')
     capture_targets = {'capture_node': None}
-    if option and (option.get('r12_selection_capture') or option.get('r04_selection_capture')):
+    if option and metrics.capture_path(option):
         worker, = (guest for resource, guest in context.targets
                    if resource.tags.get('role') == 'worker')
         capture_targets['capture_node'] = worker.name.replace('_', '')
