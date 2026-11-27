@@ -1,4 +1,4 @@
-"""Bound acquisition of the opted-in R12 Metrics Server selection receipt."""
+"""Bound acquisition of opted-in Metrics Server selection receipts."""
 
 # Exact native integer fields exclude JSON booleans.
 # pylint: disable=unidiomatic-typecheck
@@ -118,7 +118,7 @@ sys.stdout.buffer.write(json.dumps(header, sort_keys=True).encode('ascii') + b'\
 
 def _require(condition, reason):
     if not condition:
-        raise ValueError('R12 Metrics producer: ' + reason)
+        raise ValueError('Metrics producer: ' + reason)
 
 
 @dataclass(frozen=True)
@@ -151,11 +151,11 @@ def decode_prefix(raw, boot, pid):
     return frame, body
 
 
-def bind_image(experiment, plan, staged, forwards):
+def bind_image(experiment, plan, staged, forwards, *, capture_option='r12_selection_capture'):
     """Resolve the exact ordinary software registry mapping from the fresh execution."""
     software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
     option = software.config['resource_metrics']
-    if not option.get('r12_selection_capture'):
+    if not option.get(capture_option):
         return None
     owner = 'software.module:' + software.id
     phase, = (row for row in plan.phases if row.phase == 'software')
@@ -167,7 +167,7 @@ def bind_image(experiment, plan, staged, forwards):
         phase.images, {image.local_name: image.immutable_ref}, forwards.registry.guest_authority,
         owner, 'metrics-server', mapped_repository=forwards.registry.destination(declaration))
     _require((image.identity.manifest_digest, image.identity.config_digest, image.identity.platform)
-             == (metrics.CAPTURE_LEAF, metrics.CAPTURE_CONFIG, 'linux/amd64'),
+             == (*metrics.image_identity(option), 'linux/amd64'),
              'staged private image differs')
     return reference, option
 
@@ -199,8 +199,15 @@ def inspect_producer(call, controller, worker, reference, option):
                                             *arguments)))
 
     deployment = document('-n', 'kube-system', 'get', 'deployment', 'metrics-server', '-o', 'json')
+    capture_targets = {'capture_node': _hostname(worker)}
+    path = metrics.CAPTURE_PATH
+    if option.get('r04_selection_capture'):
+        capture_targets.update(capture_node=_hostname(controller),
+                               capture_second_node=_hostname(worker))
+        path = metrics.R04_CAPTURE_PATH
+    _leaf, config = metrics.image_identity(option)
     expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
-        metrics.MANIFEST.read_bytes(), reference, option, capture_node=_hostname(worker)))
+        metrics.MANIFEST.read_bytes(), reference, option, **capture_targets))
                     if row['kind'] == 'Deployment')
     metadata, spec = deployment['metadata'], deployment['spec']
     uid = metadata['uid']
@@ -214,7 +221,7 @@ def inspect_producer(call, controller, worker, reference, option):
     names = {_hostname(guest): guest for guest in (controller, worker)}
     observed = metrics.producer(
         document, lambda guest, argv: call(guest, argv).decode().splitlines(), names,
-        uid=uid, pod_spec=expected_pod, reference=reference, config=metrics.CAPTURE_CONFIG)
+        uid=uid, pod_spec=expected_pod, reference=reference, config=config)
     _require(observed is not None, 'private producer Pod unavailable')
     pod, guest, inspected, replica = observed
     _require(_uid(replica), 'invalid producer ReplicaSet UID')
@@ -224,9 +231,27 @@ def inspect_producer(call, controller, worker, reference, option):
     return guest, {'deployment_uid': uid, 'replicaset_uid': replica,
                    'pod_uid': pod['metadata']['uid'], 'pod_name': pod['metadata']['name'],
                    'container_id': inspected['status']['id'], 'reference': reference,
-                   'config_digest': metrics.CAPTURE_CONFIG, 'vm_id': guest.vm_id,
-                   'node': _hostname(guest), 'mount': source, 'path': metrics.CAPTURE_PATH,
+                   'config_digest': config, 'vm_id': guest.vm_id,
+                   'node': _hostname(guest), 'mount': source, 'path': path,
                    'pid': pid}
+
+
+def read_mounted_prefix(call, guest, identity, node):
+    """Keep one owner- and guest-clock-bracketed read of the current writer inode."""
+    pid = identity['pid']
+    request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': identity['mount'],
+                              'filename': PurePosixPath(identity['path']).name,
+                              'limit': PREFIX_LIMIT})
+    owner = owner_boot()
+    start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    raw = call(guest, ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', READ_PREFIX),
+               payload=request)
+    end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+    _require(owner_boot() == owner and end >= start, 'producer acquisition owner clock changed')
+    frame, body = decode_prefix(raw, node['boot_id'], pid)
+    native_keys = ('start_ticks', 'writer_fd', 'device', 'inode')
+    bound = {**identity, **node, **{key: frame[key] for key in native_keys}}
+    return Snapshot(bound, {'owner_boot_id': owner, 'owner_raw_ns': [start, end], **frame}, body)
 
 
 def capture(run, reference, option):
@@ -240,29 +265,21 @@ def capture(run, reference, option):
                            producer=True)
 
     guest, identity = inspect_producer(call, run.controller, run.worker, reference, option)
-    pid = identity['pid']
-    node = run.nodes[guest.vm_id]
-    request = canonical_json({'boot_id': node['boot_id'], 'pid': pid, 'mount': identity['mount'],
-                              'filename': PurePosixPath(metrics.CAPTURE_PATH).name,
-                              'limit': PREFIX_LIMIT})
-    owner = owner_boot()
-    start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-    raw = call(guest, ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', READ_PREFIX),
-               payload=request)
-    end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-    _require(owner_boot() == owner and end >= start, 'producer acquisition owner clock changed')
-    frame, body = decode_prefix(raw, node['boot_id'], pid)
-    native_keys = ('start_ticks', 'writer_fd', 'device', 'inode')
-    identity.update(node, **{key: frame[key] for key in native_keys})
-    return Snapshot(identity, {'command': f'producer-command-{run.producer_serial:04d}',
-                              'owner_boot_id': owner, 'owner_raw_ns': [start, end], **frame}, body)
+    snapshot = read_mounted_prefix(call, guest, identity, run.nodes[guest.vm_id])
+    return Snapshot(snapshot.identity, {'command': f'producer-command-{run.producer_serial:04d}',
+                                       **snapshot.evidence}, snapshot.body)
 
 
-def reconcile(before, after):
+def verify_prefix_growth(before, after):
     """Prove growth across the two phases without interpreting storage selections."""
     _require(before.identity == after.identity, 'private producer identity changed')
     _require(len(after.body) > len(before.body) and after.body.startswith(before.body),
              'producer output did not preserve a growing prefix')
+
+
+def reconcile(before, after):
+    """Record the R12 capture result with the existing native schema."""
+    verify_prefix_growth(before, after)
     return {'kind': 'R12MetricsProducerSelectionV1', 'producer': after.identity,
             'before': before.evidence, 'after': after.evidence,
             'http_attribution_qualified': False, 'producer_clock_qualified': False,

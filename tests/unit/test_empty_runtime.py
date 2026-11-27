@@ -1660,6 +1660,72 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             with self.assertRaisesRegex(ValueError, 'hundred-pod'):
                 resolve_experiment(root/'experiment.yaml')
 
+    def test_r04_producer_capture_surrounds_resource_clock_and_precedes_cleanup(self):
+        for failure in (None, ValueError, KeyboardInterrupt, 'cancel_after'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)/TOKEN
+                root.mkdir()
+                events = []
+                guest = SimpleNamespace(vm_id=2, name='worker')
+                run = SimpleNamespace(controller=object(), worker=guest, artifacts={},
+                    reference=REF, config_digest=PIN['config_digest'],
+                    proofs={}, peak_running=0, save=lambda *_args: None, nodes=lambda: None,
+                    capacity=lambda: None, collector=lambda: None,
+                    command=lambda *_args, **_kwargs: b'{"status":{"id":"image"}}',
+                    cleanup=lambda: events.append('cleanup'), traces=lambda: None)
+                image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
+                    config_digest=PIN['config_digest'], manifest_digest=REF.partition('@')[2]))
+                selection = SimpleNamespace(id='kata', config={
+                    'kata_artifact': {}, 'resource_metrics': {'r04_selection_capture': True}})
+                benchmark = SimpleNamespace(config={**kata_descriptor.OPTIONS,
+                                                     'applications_per_worker': 100})
+                software = SimpleNamespace(phase='software', images=())
+                clock = SimpleNamespace(
+                    start_clock_window=lambda: events.append('clock.start') or 0,
+                    begin=lambda: None, finish_clock_window=lambda: events.append('clock.finish'))
+                timing = SimpleNamespace(resources=clock, started=True,
+                                         begin=lambda: None, finish=lambda: None)
+                def observe(stage):
+                    events.append(stage)
+                    if stage == 'after' and failure == 'cancel_after':
+                        raise KeyboardInterrupt('primary measured failure')
+
+                producer = SimpleNamespace(observe=observe, finish=lambda:
+                                           events.append('producer.finish'))
+
+                def execute(*, warmup):
+                    events.append('warmup' if warmup else 'measured')
+                    if failure in (ValueError, KeyboardInterrupt) and not warmup:
+                        raise failure('primary measured failure')
+
+                run.execute = execute
+                with (patch.object(kata_runtime, 'planned_scope', return_value=(
+                        'owner', 1, 2, selection, {'worker': SimpleNamespace(
+                            source_ref=PIN['source_ref'])})),
+                      patch.object(kata_runtime.shared, '_bound_images', return_value=(
+                          {1: object(), 2: guest}, {'worker': (None, image)})),
+                      patch.object(kata_runtime, 'verify_archive'),
+                      patch.object(kata_runtime, 'archive_hashes', return_value={}),
+                      patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
+                      patch.object(kata_runtime, 'check_cri_image'),
+                      patch.object(kata_runtime, '_Run', return_value=run),
+                      patch.object(kata_runtime.timing_inputs, 'Capture', return_value=timing),
+                      patch.object(kata_runtime.resource_producer, 'Capture',
+                                   return_value=producer)):
+                    arguments = (SimpleNamespace(benchmark=benchmark),
+                        SimpleNamespace(phases=[software]), None, None, (),
+                        SimpleNamespace(registry=SimpleNamespace(
+                            guest_authority='127.0.0.1:15300')), root)
+                    if failure:
+                        with self.assertRaisesRegex(BenchmarkFailure, 'primary measured failure'):
+                            kata_runtime.run_benchmark(*arguments)
+                    else:
+                        kata_runtime.run_benchmark(*arguments)
+                expected = ['warmup', 'cleanup', 'before', 'clock.start', 'measured', 'clock.finish']
+                if failure is not KeyboardInterrupt:
+                    expected.append('after')
+                self.assertEqual(events, [*expected, 'producer.finish', 'cleanup'])
+
     def test_shipped_case_resolves_actual_private_profiles_lock_and_trusted_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
             home, profiles = operator_profiles(Path(temporary))

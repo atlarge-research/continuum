@@ -70,7 +70,7 @@ class CaptureFailure(RuntimeError):
         self.stderr = error
 
 
-def capture(argv, payload, timeout):
+def capture(argv, payload, timeout, *, stream_limit=32 * 1024 * 1024):
     """Collect bounded raw child streams with one command deadline and exact child cleanup."""
     deadline = time.monotonic() + timeout
     data = [bytearray(), bytearray()]
@@ -94,9 +94,11 @@ def capture(argv, payload, timeout):
                             selector.unregister(key.fileobj)
                             continue
                         stream = data[key.data]
-                        stream.extend(chunk)
-                        if len(stream) > 32 * 1024 * 1024:
+                        remaining_bytes = stream_limit - len(stream)
+                        if len(chunk) > remaining_bytes:
+                            stream.extend(chunk[:remaining_bytes])
                             raise RuntimeError("Scoped benchmark command output exceeded its limit")
+                        stream.extend(chunk)
                 code = child.wait(timeout=max(0, deadline - time.monotonic()))
             except Exception as error:
                 raise CaptureFailure(error, bytes(data[0]), bytes(data[1])) from error

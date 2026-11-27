@@ -10,6 +10,7 @@ import base64
 import hashlib
 import ipaddress
 import json
+import logging
 from pathlib import Path
 import re
 import shlex
@@ -28,8 +29,10 @@ from modules.benchmarks import execution
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty_kata import trace
 from modules.benchmarks.empty_kata import timing_inputs
+from modules.benchmarks.empty_kata import resource_producer
 from modules.benchmarks.empty_kata.descriptor import OPTIONS, _resolve_options
 from modules.benchmarks.image_classification import runtime as shared
+from modules.benchmarks.wasm_memory import metrics_producer
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
@@ -301,7 +304,7 @@ class _Run:
         self.artifacts[role] = 'benchmark/'+name
         return raw
 
-    def command(self, guest, arguments, *, payload=None, timeout=30):
+    def command(self, guest, arguments, *, payload=None, timeout=30, stream_limit=None):
         """Existing bounded transport and strict status/stderr policy, with raw receipts."""
         if self.phase_deadline is not None:
             timeout = min(timeout, self.phase_deadline-time.monotonic())
@@ -316,7 +319,11 @@ class _Run:
                 str(self.deployment.ssh_key), '--',
                 guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
         try:
-            status, output, error = execution.capture(argv, payload, timeout)
+            if stream_limit is None:
+                status, output, error = execution.capture(argv, payload, timeout)
+            else:
+                status, output, error = execution.capture(argv, payload, timeout,
+                                                          stream_limit=stream_limit)
         except execution.CaptureFailure as failure:
             self.save(name+'.stdout', failure.stdout)
             self.save(name+'.stderr', failure.stderr)
@@ -365,10 +372,10 @@ class _Run:
                 and current.get('request') == expected and payload == canonical_json(expected)
                 and timing_inputs.accept_create_stderr(error, output, expected))
 
-    def kube(self, *arguments, payload=None):
+    def kube(self, *arguments, payload=None, command=None):
         """Controller-only bounded API access."""
-        return self.command(self.controller, ('/usr/bin/kubectl', '--namespace=default',
-                            '--request-timeout=10s', *arguments), payload=payload)
+        return (command or self.command)(self.controller, ('/usr/bin/kubectl',
+            '--namespace=default', '--request-timeout=10s', *arguments), payload=payload)
 
     def native(self, request):
         """Only the fixed process observation, through the existing capture path."""
@@ -393,9 +400,10 @@ class _Run:
         self.save(phase+'.application.log', messages)
         return messages.decode().splitlines()
 
-    def nodes(self):
+    def nodes(self, *, query=None):
         """Bind Ready node boot/UID and the selected RuntimeClass before workload effects."""
-        rows = json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+        query = query or self.kube
+        rows = json.loads(query('get', 'nodes', '-o', 'json'))['items']
         trace.require(len(rows) == 2, 'Expected exactly two Ready nodes')
         for guest in (self.controller, self.worker):
             node, = (row for row in rows if row['metadata']['name'] == shared._hostname(guest))
@@ -413,7 +421,7 @@ class _Run:
                 trace.require(self.boot in (None, node['status']['nodeInfo']['bootID']),
                               'Worker rebooted')
                 self.boot = node['status']['nodeInfo']['bootID']
-        runtime_class = json.loads(self.kube('get', 'runtimeclass', self.runtime, '-o', 'json'))
+        runtime_class = json.loads(query('get', 'runtimeclass', self.runtime, '-o', 'json'))
         trace.require(runtime_class['handler'] == self.runtime, 'RuntimeClass handler differs')
 
     def capacity(self):
@@ -1218,8 +1226,14 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         status = 'execution_failed'
         capture = timing_inputs.Capture(run, software, phase, staged, forwards) \
             if run.applications == 100 else None
+        producer = None
+        if software.config.get('resource_metrics', {}).get('r04_selection_capture'):
+            producer = resource_producer.Capture(run, lambda: metrics_producer.bind_image(
+                experiment, plan, staged, forwards, capture_option='r04_selection_capture'))
         primary = None
         try:
+            if producer is not None:
+                producer.observe('before')
             if capture is not None:
                 time.sleep(capture.resources.start_clock_window())
                 capture.resources.begin()
@@ -1233,6 +1247,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             raise
         finally:
             if capture is not None:
+                interrupted = primary is not None and not isinstance(primary, Exception)
                 try:
                     try:
                         if capture.started:
@@ -1242,9 +1257,20 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     finally:
                         capture.resources.finish_clock_window()
                 except BaseException as error:
+                    interrupted = interrupted or not isinstance(error, Exception)
                     if primary is None:
                         raise
                     primary.add_note('R04 raw timing collection: '+str(error))
+                finally:
+                    if producer is not None:
+                        try:
+                            if not interrupted:
+                                producer.observe('after')
+                        finally:
+                            try:
+                                producer.finish()
+                            except OSError:
+                                logging.exception('R04 producer receipt could not be retained')
         run.cleanup()
         cleanup = 'succeeded'
         status = 'missing_required_data'
