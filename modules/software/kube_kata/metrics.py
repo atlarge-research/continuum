@@ -26,6 +26,8 @@ R12_DENSE_CAPTURE_CONFIG = (
 R12_DENSE_CAPTURE_PATH = '/tmp/continuum-r12-dense-selection.jsonl'
 R04_CAPTURE_LEAF = 'sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84'
 R04_CAPTURE_CONFIG = 'sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'
+R04_TRANSPORT_LEAF = 'sha256:ceedea47c03fb528a815e64d4091ed1e345fb99cc04b0c01796d5c822c46310f'
+R04_TRANSPORT_CONFIG = 'sha256:0ecf1badd547da05865704414f0bf2be73889d0c7c7e37452364774cd772afdb'
 R04_CAPTURE_PATH = '/tmp/continuum-r04-selection.jsonl'
 MANIFEST = Path(__file__).with_name('metrics-server-v0.7.2.yaml')
 MANIFEST_SHA256 = 'f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441'
@@ -66,9 +68,11 @@ def resolve_option(value):
     return dict(value)
 
 
-def image_identity(option):
+def image_identity(option, reference=''):
     """Return the exact Metrics Server image manifest and config for the selected mode."""
     if option.get('r04_selection_capture'):
+        if reference.rpartition('@')[2] == R04_TRANSPORT_LEAF:
+            return R04_TRANSPORT_LEAF, R04_TRANSPORT_CONFIG
         return R04_CAPTURE_LEAF, R04_CAPTURE_CONFIG
     if option.get('r12_dense_selection_capture'):
         return R12_DENSE_CAPTURE_LEAF, R12_DENSE_CAPTURE_CONFIG
@@ -90,7 +94,7 @@ def capture_path(option):
 
 def validate_pin(source, config, option):
     """Keep the stock and exact private OCI sources mutually exclusive."""
-    leaf, expected_config = image_identity(option)
+    leaf, expected_config = image_identity(option, source)
     if capture_path(option):
         valid = (local_oci_archive_path(source) is not None
                  and source.partition('@')[2] == leaf and config == expected_config)
@@ -120,7 +124,7 @@ def render_manifest(source, reference, option, *, capture_node=None, capture_sec
     """Render the bound image, TLS argument and optional fixed capture environment."""
     resolve_option(option)
     environment = _capture_environment(option, capture_node, capture_second_node)
-    leaf, _config = image_identity(option)
+    leaf, _config = image_identity(option, reference)
     require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == MANIFEST_SHA256,
             'manifest checksum differs from official v0.7.2 bytes')
     require(isinstance(reference, str) and re.fullmatch(
@@ -292,7 +296,7 @@ def verify(query, controller, guests, reference, option, *, seconds=600, capture
     pod_spec = next(row for row in expected if row['kind'] == 'Deployment')['spec']['template'][
         'spec']
     api_spec = next(row for row in expected if row['kind'] == 'APIService')['spec']
-    _leaf, config = image_identity(option)
+    _leaf, config = image_identity(option, reference)
     deployment_uid = None
 
     def call(guest, arguments):

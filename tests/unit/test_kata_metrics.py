@@ -117,7 +117,8 @@ class KataMetricsTests(unittest.TestCase):
                 (reference, option, 'controller', 'controller'),
                 (reference, option, 'controller', 'Worker'),
                 (reference, {**option, 'r12_selection_capture': True}, 'controller', 'worker')):
-            with self.subTest(nodes=(first, second), enabled=enabled), self.assertRaises(ValueError):
+            with self.subTest(nodes=(first, second), enabled=enabled), \
+                    self.assertRaises(ValueError):
                 metrics.render_manifest(metrics.MANIFEST.read_bytes(), image, enabled,
                                         capture_node=first, capture_second_node=second)
 
@@ -137,6 +138,25 @@ class KataMetricsTests(unittest.TestCase):
         for extra in ('r04_selection_capture', 'r12_selection_capture'):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 metrics.resolve_option({**option, extra: True})
+
+    def test_r04_transport_image_requires_the_explicit_dual_capture(self):
+        """The new private immutable image keeps the same two native target checks."""
+        option = {**self.option, 'r04_selection_capture': True}
+        leaf, config = metrics.R04_TRANSPORT_LEAF, metrics.R04_TRANSPORT_CONFIG
+        source = 'oci-archive:/private/r04-transport.oci.tar@'+leaf
+        reference = '127.0.0.1:5000/metrics-server@'+leaf
+        capture = {'capture_node': 'controller', 'capture_second_node': 'worker'}
+        metrics.validate_pin(source, config, option)
+        wrong_pairs = ((metrics.R04_CAPTURE_CONFIG, option), (config, self.option))
+        for wrong_config, wrong_option in wrong_pairs:
+            with self.assertRaises(ValueError):
+                metrics.validate_pin(source, wrong_config, wrong_option)
+        native = self.native(reference=reference, option=option, **capture)
+        with self.assertRaises(ValueError):
+            self.verify(native, reference=reference, option=option, **capture)
+        native['image']['status']['id'] = config
+        self.assertIn(['sudo', '-n', 'crictl', 'inspecti', reference],
+                      self.verify(native, reference=reference, option=option, **capture))
 
     def test_render_rejects_nonsoftware_or_malformed_shared_references(self):
         """Shared transport admits only legal namespaces, software cohorts and the exact leaf."""

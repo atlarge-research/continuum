@@ -105,7 +105,8 @@ def _scope(inputs):
     namespace = provider.get('registry_namespace')
     destination = (SharedRegistry(authority, namespace, declarations).destination(declaration)
                    if namespace else declaration.local_name)
-    reference = f"{authority}/{destination.rsplit(':', 1)[0]}@{metrics.R04_CAPTURE_LEAF}"
+    reference = (f"{authority}/{destination.rsplit(':', 1)[0]}"
+                 f"@{declaration.source_manifest_digest}")
     invocation = inputs.document('infrastructure.invocation')
     require(invocation['registry_port'] == port
             and invocation.get('registry_namespace') == namespace,

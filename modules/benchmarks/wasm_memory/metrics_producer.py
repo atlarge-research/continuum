@@ -174,7 +174,7 @@ def bind_image(experiment, plan, staged, forwards, *, capture_option='r12_select
         phase.images, {image.local_name: image.immutable_ref}, forwards.registry.guest_authority,
         owner, 'metrics-server', mapped_repository=forwards.registry.destination(declaration))
     _require((image.identity.manifest_digest, image.identity.config_digest, image.identity.platform)
-             == (*metrics.image_identity(option), 'linux/amd64'),
+             == (*metrics.image_identity(option, reference), 'linux/amd64'),
              'staged private image differs')
     return reference, option
 
@@ -211,7 +211,7 @@ def inspect_producer(call, controller, worker, reference, option):
         capture_targets.update(capture_node=_hostname(controller),
                                capture_second_node=_hostname(worker))
     path = metrics.capture_path(option)
-    _leaf, config = metrics.image_identity(option)
+    _leaf, config = metrics.image_identity(option, reference)
     expected = next(row for row in yaml.safe_load_all(metrics.render_manifest(
         metrics.MANIFEST.read_bytes(), reference, option, **capture_targets))
                     if row['kind'] == 'Deployment')

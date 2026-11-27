@@ -7,8 +7,9 @@ import zlib
 
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty_kata import resource_producer, resource_producer_replay
-from modules.benchmarks.empty_kata import resource_replay, trace
+from modules.benchmarks.empty_kata import resource_replay, resource_transport, trace
 from modules.benchmarks.wasm_memory import metrics_producer, producer_replay
+from modules.software.kube_kata import metrics
 from projects.columbo import analysis
 
 MAX_SCRAPES = 128
@@ -76,7 +77,7 @@ def _scrape(row, routes, ordinal):
     return None
 
 
-def _decode_ledger(body, routes):
+def _decode_ledger(body, routes, *, transport=False):
     """Read one bounded prefix with independently limited scrape and selection streams."""
     require = trace.require
     require(0 < len(body) <= metrics_producer.PREFIX_LIMIT and body.endswith(b'\n'),
@@ -88,6 +89,7 @@ def _decode_ledger(body, routes):
     decoded, gaps, statuses = Counter(), Counter(), Counter()
     scrape_count = selection_count = 0
     selection_limit = False
+    observations = []
     for line in lines:
         row = analysis.decode(line)
         kind = row.get('kind')
@@ -110,6 +112,9 @@ def _decode_ledger(body, routes):
             require('kind' not in row, 'R04 decoder ledger contains an unknown row kind')
             scrape_count += 1
             raw = _scrape(row, routes, scrape_count)
+            observed = resource_transport.observation(row, enabled=transport)
+            if observed is not None:
+                observations.append(observed)
             if raw is None:
                 gaps[(row['node'], row['status'])] += 1
             else:
@@ -121,6 +126,8 @@ def _decode_ledger(body, routes):
                              for (node, status), count in sorted(gaps.items())],
              'scrape_limit_observed': scrape_count == MAX_SCRAPES+1,
              'selection_limit_observed': selection_limit}
+    if transport:
+        stats['client_transport'] = resource_transport.summarize(observations)
     return scrapes, selected, stats
 
 
@@ -286,7 +293,8 @@ def replay(directory):
         ledger = producer._ledger(inputs)
         snapshots, routes, ranges = producer._prefixes(inputs, ledger, acquisition)
         final = snapshots['after']
-        scrapes, selections, stats = _decode_ledger(final.body, routes)
+        instrumented = final.identity['reference'].rpartition('@')[2] == metrics.R04_TRANSPORT_LEAF
+        scrapes, selections, stats = _decode_ledger(final.body, routes, transport=instrumented)
         result.update(native_producer=final.identity, native_ledger=stats)
         coverage = trace._r04_coverage(source)
         observers = None

@@ -126,6 +126,12 @@ Attempt 2 omitted the worker in the original NodeMetrics response. Both worker t
 
 SCOPE `r04-metrics-dual-node2.ADz6ho7S/native-evidence.tar` contains 2,465 files and hashes to `f0e66a7c9f0892bdab8f88d0d824ce2f6f1318f956eae094f7c32932f958e138`. In the same directory, `readback-terminal.json` hashes to `5e77d40252b2de851458d6ee12aa55fe46d363aeedacc7863d984438efb8ca21`, `producer-identity.json` to `6c9d4acc51b11b5d9b1a2bbe2a34c30145354e9c51dc8ace522c17d90347a9b0`, `producer-values.json` to `751c494672eb63fc146c6af50a7e114d399571ff4b7d57e4b5583a06005c8b8e` and `worker-transport-gap.json` to `8c3606f9d4424c2fbb005283105b31e50b51cf117b2da96d410739d6b4ca6793`.
 
+### Private R04 client transport build
+
+The existing explicit R04 dual-node capture also admits a second exact private Metrics Server image from the same v0.7.2 source and prior dual selection patch. It records up to 24 local monotonic milestones per bound kubelet request, including connection acquisition, request write and first response byte, with finite error classes for the HTTP call, context and body read. The observer keeps the original requests, quotas and decode path. The pinned loopback tests cover TLS setup, connection reuse, synchronized cancellation after the write, body failure and late callbacks. Offline Go 1.22.5 builds from two source roots produced identical binary and OCI bytes.
+
+SCOPE `r04-metrics-transport-build-20261127.Je8FYpKg/r04-private-dual-transport-observer.oci.tar` hashes to `cef9f0e26882b38d05b1497364c9da189ed502c7376ffb56a407fdbed7fdab65`. The leaf is `sha256:ceedea47c03fb528a815e64d4091ed1e345fb99cc04b0c01796d5c822c46310f` with config `sha256:0ecf1badd547da05865704414f0bf2be73889d0c7c7e37452364774cd772afdb`. The build receipt hashes to `57283cc9d031c9d9a7c8615b618b55665fbc5d7a57cda381168348782098a771`. The next native run checks whether the worker gap recurs. The exact storage-to-query omission and the location of the delay remain open.
+
 ### R12 memory qualification
 
 For the next R12 development packet, qualify one ten-Pod memory control by binding worker clock observations and Linux readbacks to the producer intervals and preserving continuous API-observed membership through the existing Job lifecycle. Current discrete results and the nine accepted startup proofs remain usable at their recorded scope. Complete this window check before expanding densities or producing scientific figures.
