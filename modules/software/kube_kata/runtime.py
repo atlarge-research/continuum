@@ -76,6 +76,14 @@ def preflight(experiment, plan, selection, actions):
                  and (benchmark.config['arm'], benchmark.config['pods'], benchmark.config['pass'])
                  == ('runc-python', 10, 'memory'), 'capture requires the ten-Pod R12 memory pilot')
         r12_scope(experiment, plan)
+    if options.get('resource_metrics', {}).get('r04_selection_capture'):
+        from modules.benchmarks.empty_kata.runtime import planned_scope as r04_scope  # pylint: disable=import-outside-toplevel
+        benchmark = experiment.benchmark
+        _require('benchmark' in plan.targets and benchmark is not None
+                 and benchmark.descriptor.name == 'empty_kata'
+                 and benchmark.config.get('applications_per_worker') == 100,
+                 'R04 capture requires the fresh hundred-Pod empty_kata benchmark')
+        r04_scope(experiment, plan)
     resources = tuple(vm for vm in experiment.infrastructure.resources
                       if vm.vm_id in selection.assigned_vm_ids)
     roles = descriptor.DESCRIPTOR.placement_tags(resources, selection.config)
@@ -326,13 +334,17 @@ def prepare(context):
     if context.selection.config["runtime"] != "runc":
         archive = artifact.verify_archive(context.selection.config["kata_artifact"])
     option = context.selection.config.get('resource_metrics')
-    capture_node = None
-    if option is not None and option.get('r12_selection_capture'):
+    capture_targets = {'capture_node': None}
+    if option and (option.get('r12_selection_capture') or option.get('r04_selection_capture')):
         worker, = (guest for resource, guest in context.targets
                    if resource.tags.get('role') == 'worker')
-        capture_node = worker.name.replace('_', '')
-    resource_metrics = (metrics.bind(context, capture_node=capture_node)
-                        if option is not None else None)
+        capture_targets['capture_node'] = worker.name.replace('_', '')
+        if option.get('r04_selection_capture'):
+            controller, = (guest for resource, guest in context.targets
+                           if resource.tags.get('role') == 'controller')
+            capture_targets.update(capture_node=controller.name.replace('_', ''),
+                                   capture_second_node=worker.name.replace('_', ''))
+    resource_metrics = metrics.bind(context, **capture_targets) if option is not None else None
     kubernetes_context = _kubernetes_context(context)
     assets = prepare_kubernetes_assets(
         context.selection, context.targets, kubernetes_context.images, context.staged_images,
@@ -363,7 +375,7 @@ def prepare(context):
             metrics.verify(lambda guest, arguments, timeout: _query(
                 context, guest, arguments, timeout=timeout), controller,
                 tuple(guest for _resource, guest in context.targets), resource_metrics[0],
-                option, capture_node=capture_node)
+                option, **capture_targets)
         elif archive is not None and index == 2:
             context.forwards.assert_live()
             _docker_package_readback(context)

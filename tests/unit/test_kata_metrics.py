@@ -87,6 +87,40 @@ class KataMetricsTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'staged image identity'):
                     metrics.bind(context)
 
+    def test_dual_capture_render_and_readiness_require_the_owned_role_order(self):
+        """Require the two exact Node names, private leaf, config and mounted path."""
+        option = {**self.option, 'r04_selection_capture': True}
+        leaf = 'sha256:7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84'
+        reference = '127.0.0.1:5000/metrics-server@' + leaf
+        capture = {'capture_node': 'controller', 'capture_second_node': 'worker'}
+        native = self.native(reference=reference, option=option, **capture)
+        container, = native['pod']['spec']['containers']
+        self.assertEqual(container['env'], [
+            {'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': 'controller'},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_SECOND_NODE', 'value': 'worker'},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_FILE',
+             'value': '/tmp/continuum-r04-selection.jsonl'}])
+        self.assertIn(['sudo', '-n', 'crictl', 'inspecti', reference],
+                      self.verify(native, reference=reference, option=option, **capture))
+        for primary, secondary in (('worker', 'controller'), ('controller', 'foreign')):
+            with self.subTest(nodes=(primary, secondary)), self.assertRaisesRegex(
+                    ValueError, 'capture targets'):
+                self.verify(native, reference=reference, option=option,
+                            capture_node=primary, capture_second_node=secondary)
+        native['image']['status']['id'] = metrics.CAPTURE_CONFIG
+        with self.assertRaises(ValueError):
+            self.verify(native, reference=reference, option=option, **capture)
+        for image, enabled, first, second in (
+                (self.reference, option, 'controller', 'worker'),
+                (reference, self.option, 'controller', 'worker'),
+                (reference, option, 'controller', None),
+                (reference, option, 'controller', 'controller'),
+                (reference, option, 'controller', 'Worker'),
+                (reference, {**option, 'r12_selection_capture': True}, 'controller', 'worker')):
+            with self.subTest(nodes=(first, second), enabled=enabled), self.assertRaises(ValueError):
+                metrics.render_manifest(metrics.MANIFEST.read_bytes(), image, enabled,
+                                        capture_node=first, capture_second_node=second)
+
     def test_render_rejects_nonsoftware_or_malformed_shared_references(self):
         """Shared transport admits only legal namespaces, software cohorts and the exact leaf."""
         prefix = '127.0.0.1:5000/'
@@ -132,14 +166,17 @@ class KataMetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.render_manifest(source, 'registry.k8s.io/metrics-server:latest', self.option)
 
-    def native(self, *, reference=None, option=None, capture_node=None):
+    def native(self, *, reference=None, option=None, capture_node=None, capture_second_node=None):
         """A current Deployment/ReplicaSet/Pod/CRI chain plus real API-shaped samples."""
         reference = self.reference if reference is None else reference
         option = self.option if option is None else option
         config = (metrics.CONFIG if capture_node is None else
                   'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d')
+        if capture_second_node is not None:
+            config = 'sha256:3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'
         documents = list(yaml.safe_load_all(metrics.render_manifest(
-            metrics.MANIFEST.read_bytes(), reference, option, capture_node=capture_node)))
+            metrics.MANIFEST.read_bytes(), reference, option, capture_node=capture_node,
+            capture_second_node=capture_second_node)))
         deployment = next(row for row in documents if row['kind'] == 'Deployment')
         deployment['metadata'].update(uid='deployment-uid', generation=1)
         deployment['status'] = {'observedGeneration': 1, 'updatedReplicas': 1,
@@ -174,7 +211,8 @@ class KataMetricsTests(unittest.TestCase):
                     'labels': {'io.kubernetes.pod.uid': 'pod-uid'}}},
                 'image': {'status': {'id': config, 'repoDigests': [reference]}}}
 
-    def verify(self, native, *, seconds=600, reference=None, option=None, capture_node=None):
+    def verify(self, native, *, seconds=600, reference=None, option=None, capture_node=None,
+               capture_second_node=None):
         """Run the actual checker through finite native-shaped query responses."""
         reference = self.reference if reference is None else reference
         calls = []
@@ -215,7 +253,7 @@ class KataMetricsTests(unittest.TestCase):
 
         metrics.verify(query, guests[0], guests, reference,
                        self.option if option is None else option, seconds=seconds,
-                       capture_node=capture_node)
+                       capture_node=capture_node, capture_second_node=capture_second_node)
         return calls
 
     def test_actual_readback_joins_deployment_pod_cri_image_and_real_top(self):

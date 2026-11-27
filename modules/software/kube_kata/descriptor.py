@@ -58,6 +58,10 @@ def _resolve_options(options, path, key):
     if metrics_option is not None:
         if metrics_option.get('r12_selection_capture') and arm != 'runc':
             validation_utils.fail(path, f'{key}.resource_metrics', 'R12 capture requires runc')
+        if metrics_option.get('r04_selection_capture') and (arm, filesystem) != (
+                'kata-qemu', 'overlayfs'):
+            validation_utils.fail(path, f'{key}.resource_metrics',
+                                  'R04 capture requires Kata QEMU with overlayfs')
         pin = pins['metrics-server']
         try:
             metrics.validate_pin(pin['source_ref'], pin['config_digest'], metrics_option)
@@ -70,8 +74,10 @@ def _resolve_options(options, path, key):
 def _placement_tags(resources, options):
     if len(resources) < 2:
         raise ValueError("Kata requires one cloud controller and at least one cloud worker")
-    if options.get('resource_metrics', {}).get('r12_selection_capture') and len(resources) != 2:
-        raise ValueError('R12 capture requires one cloud controller and one cloud worker')
+    option = options.get('resource_metrics', {})
+    if len(resources) != 2 and (option.get('r12_selection_capture')
+                                or option.get('r04_selection_capture')):
+        raise ValueError('Private capture requires one cloud controller and one cloud worker')
     return kubernetes.DESCRIPTOR.placement_tags(resources, options)
 
 

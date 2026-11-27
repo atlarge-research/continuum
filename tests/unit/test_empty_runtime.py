@@ -1622,6 +1622,39 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             self.assertEqual(resolve_experiment(root/'experiment.yaml').benchmark.config[
                 'applications_per_worker'], 100)
+            selected['config']['resource_metrics'] = {
+                'kubelet_insecure_tls': True, 'r04_selection_capture': True}
+            metrics_pin = selected['config']['image_pins']['metrics-server'] = {
+                'source_ref': 'oci-archive:/operator/metrics-r04.oci.tar@sha256:'
+                    '7daa25adc390934036bdd1edea65d5ff4736060cac364a15ec022c7fd710af84',
+                'config_digest': 'sha256:'
+                    '3755fa3b849205ea9ed48da5f127874d3e0c42a80dce51e19e6d79617f856f3f'}
+            (root/'software.yaml').write_text(yaml.safe_dump(soft))
+            dual = resolve_experiment(root/'experiment.yaml')
+            dual_lock = prepare_lock(dual)
+            self.assertEqual(load_benchmark_runtime(dual_lock, repo_root=ROOT).procedure_id,
+                             'empty_kata')
+            self.assertEqual(len(load_software_runtimes(dual, dual_lock.plan, repo_root=ROOT)), 1)
+            image, = (row for phase in dual_lock.plan.phases for row in phase.images
+                      if row.role == 'metrics-server')
+            self.assertEqual((image.source_ref, image.expected_config_digest, image.target_vm_ids),
+                (metrics_pin['source_ref'], metrics_pin['config_digest'], (1, 2)))
+            one_pod = replace(dual, benchmark=replace(dual.benchmark, config={
+                **dual.benchmark.config, 'applications_per_worker': 1}))
+            with self.assertRaisesRegex(ValueError, 'fresh hundred-Pod'):
+                load_software_runtimes(one_pod, dual_lock.plan, repo_root=ROOT)
+            original = metrics_pin['config_digest']
+            metrics_pin['config_digest'] = 'sha256:' + 'a'*64
+            (root/'software.yaml').write_text(yaml.safe_dump(soft))
+            with self.assertRaisesRegex(ValueError, 'private selection image'):
+                resolve_experiment(root/'experiment.yaml')
+            metrics_pin['config_digest'] = original
+            selected['config']['runtime_filesystem'] = 'devmapper'
+            (root/'software.yaml').write_text(yaml.safe_dump(soft))
+            with self.assertRaisesRegex(ValueError, 'Kata QEMU with overlayfs'):
+                resolve_experiment(root/'experiment.yaml')
+            selected['config']['runtime_filesystem'] = 'overlayfs'
+            (root/'software.yaml').write_text(yaml.safe_dump(soft))
             experiment['benchmark']['config']['applications_per_worker'] = 99
             (root/'experiment.yaml').write_text(yaml.safe_dump(experiment))
             with self.assertRaisesRegex(ValueError, 'hundred-pod'):
