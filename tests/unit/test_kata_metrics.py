@@ -21,6 +21,30 @@ class KataMetricsTests(unittest.TestCase):
     reference = '127.0.0.1:5000/metrics-server@' + metrics.SOURCE.rpartition('@')[2]
     option = {'kubelet_insecure_tls': True}
 
+    def test_private_render_and_readiness_require_exact_capture_inputs(self):
+        """The private producer retains the verified upstream deployment and exact config."""
+        option = {**self.option, 'r12_selection_capture': True}
+        leaf = 'sha256:9ae09518bdd47f7adb522b45db89d6adce5d996e8e832dcf570c610a33bcab6c'
+        reference = '127.0.0.1:5000/continuum/r12/software/' + 'a'*64 + '/metrics-server@' + leaf
+        native = self.native(reference=reference, option=option, capture_node='worker')
+        container, = native['pod']['spec']['containers']
+        self.assertEqual(container['env'], [
+            {'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': 'worker'},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_FILE',
+             'value': '/tmp/continuum-r12-selection.jsonl'}])
+        self.assertIn({'name': 'tmp-dir', 'mountPath': '/tmp'}, container['volumeMounts'])
+        self.assertIn(['sudo', '-n', 'crictl', 'inspecti', reference], self.verify(
+            native, reference=reference, option=option, capture_node='worker'))
+        native['image']['status']['id'] = metrics.CONFIG
+        with self.assertRaises(ValueError):
+            self.verify(native, reference=reference, option=option, capture_node='worker')
+        for image, enabled, node in ((self.reference, option, 'worker'),
+                                     (reference, self.option, None), (reference, option, None)):
+            with self.subTest(reference=image, option=enabled, node=node), \
+                    self.assertRaises(ValueError):
+                metrics.render_manifest(metrics.MANIFEST.read_bytes(), image, enabled,
+                                        capture_node=node)
+
     def test_shared_registry_bind_render_and_readiness_keep_exact_software_mapping(self):
         """The normal shared software destination reaches rendering and native readback."""
         declaration = ImageDeclaration('software.module:kata', 'metrics-server', metrics.SOURCE,
@@ -108,11 +132,14 @@ class KataMetricsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             metrics.render_manifest(source, 'registry.k8s.io/metrics-server:latest', self.option)
 
-    def native(self, *, reference=None):
+    def native(self, *, reference=None, option=None, capture_node=None):
         """A current Deployment/ReplicaSet/Pod/CRI chain plus real API-shaped samples."""
         reference = self.reference if reference is None else reference
+        option = self.option if option is None else option
+        config = (metrics.CONFIG if capture_node is None else
+                  'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d')
         documents = list(yaml.safe_load_all(metrics.render_manifest(
-            metrics.MANIFEST.read_bytes(), reference, self.option)))
+            metrics.MANIFEST.read_bytes(), reference, option, capture_node=capture_node)))
         deployment = next(row for row in documents if row['kind'] == 'Deployment')
         deployment['metadata'].update(uid='deployment-uid', generation=1)
         deployment['status'] = {'observedGeneration': 1, 'updatedReplicas': 1,
@@ -145,9 +172,9 @@ class KataMetricsTests(unittest.TestCase):
                     'state': 'CONTAINER_RUNNING', 'metadata': {'name': 'metrics-server',
                                                               'attempt': 0},
                     'labels': {'io.kubernetes.pod.uid': 'pod-uid'}}},
-                'image': {'status': {'id': metrics.CONFIG, 'repoDigests': [reference]}}}
+                'image': {'status': {'id': config, 'repoDigests': [reference]}}}
 
-    def verify(self, native, *, seconds=600, reference=None):
+    def verify(self, native, *, seconds=600, reference=None, option=None, capture_node=None):
         """Run the actual checker through finite native-shaped query responses."""
         reference = self.reference if reference is None else reference
         calls = []
@@ -186,7 +213,9 @@ class KataMetricsTests(unittest.TestCase):
                     for row in native['core'] + [native['pod']]]}
             return [json.dumps(result)]
 
-        metrics.verify(query, guests[0], guests, reference, self.option, seconds=seconds)
+        metrics.verify(query, guests[0], guests, reference,
+                       self.option if option is None else option, seconds=seconds,
+                       capture_node=capture_node)
         return calls
 
     def test_actual_readback_joins_deployment_pod_cri_image_and_real_top(self):

@@ -56,10 +56,13 @@ def _resolve_options(options, path, key):
     elif "kata_artifact" in options:
         validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
     if metrics_option is not None:
-        if pins['metrics-server'] != {'source_ref': metrics.SOURCE,
-                                      'config_digest': metrics.CONFIG}:
-            validation_utils.fail(path, f'{key}.image_pins.metrics-server',
-                                  'requires pinned Metrics Server v0.7.2')
+        if metrics_option.get('r12_selection_capture') and arm != 'runc':
+            validation_utils.fail(path, f'{key}.resource_metrics', 'R12 capture requires runc')
+        pin = pins['metrics-server']
+        try:
+            metrics.validate_pin(pin['source_ref'], pin['config_digest'], metrics_option)
+        except ValueError as error:
+            validation_utils.fail(path, f'{key}.image_pins.metrics-server', str(error))
         resolved.update(resource_metrics=metrics_option, image_pins=pins)
     return resolved
 
@@ -67,6 +70,8 @@ def _resolve_options(options, path, key):
 def _placement_tags(resources, options):
     if len(resources) < 2:
         raise ValueError("Kata requires one cloud controller and at least one cloud worker")
+    if options.get('resource_metrics', {}).get('r12_selection_capture') and len(resources) != 2:
+        raise ValueError('R12 capture requires one cloud controller and one cloud worker')
     return kubernetes.DESCRIPTOR.placement_tags(resources, options)
 
 
@@ -88,8 +93,10 @@ def _plan_images(selection, owner, resources, actions):
                                     "linux/amd64", JAEGER_CONFIG),)
     if 'resource_metrics' in selection.config:
         nodes = tuple(vm.vm_id for vm in resources)
-        images += (ImageDeclaration(owner, 'metrics-server', metrics.SOURCE,
-                                    'metrics-server:v0.7.2', nodes, 'linux/amd64', metrics.CONFIG),)
+        pin = selection.config['image_pins']['metrics-server']
+        images += (ImageDeclaration(owner, 'metrics-server', pin['source_ref'],
+                                    'metrics-server:v0.7.2', nodes, 'linux/amd64',
+                                    pin['config_digest']),)
     return images
 
 

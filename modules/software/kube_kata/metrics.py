@@ -10,12 +10,15 @@ import time
 
 import yaml
 
-from input.configuration.image_requirements import verified_image_ref
+from input.configuration.image_requirements import local_oci_archive_path, verified_image_ref
 from modules.software.kubernetes.runtime_assets import check_cri_image
 
 SOURCE = ('registry.k8s.io/metrics-server/metrics-server@sha256:'
           '78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a')
 CONFIG = 'sha256:48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c'
+CAPTURE_LEAF = 'sha256:9ae09518bdd47f7adb522b45db89d6adce5d996e8e832dcf570c610a33bcab6c'
+CAPTURE_CONFIG = 'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d'
+CAPTURE_PATH = '/tmp/continuum-r12-selection.jsonl'
 MANIFEST = Path(__file__).with_name('metrics-server-v0.7.2.yaml')
 MANIFEST_SHA256 = 'f103539a54ed72efe66616afc74a8bfaed651703cb3918797599046af5617441'
 PLAYBOOK = 'modules/software/kube_kata/metrics.yml'
@@ -40,21 +43,41 @@ def require(value, message):
 
 def resolve_option(value):
     """Require an explicit TLS choice whenever the optional workload is selected."""
-    require(isinstance(value, Mapping) and set(value) == {'kubelet_insecure_tls'}
+    require(isinstance(value, Mapping)
+            and set(value) in ({'kubelet_insecure_tls'},
+                               {'kubelet_insecure_tls', 'r12_selection_capture'})
             and type(value['kubelet_insecure_tls']) is bool,  # pylint: disable=unidiomatic-typecheck
-            'resource_metrics requires exactly one boolean kubelet_insecure_tls')
+            'resource_metrics requires boolean kubelet_insecure_tls and permits '
+            'r12_selection_capture: true')
+    require('r12_selection_capture' not in value or value['r12_selection_capture'] is True,
+            'r12_selection_capture must be true when present')
     return dict(value)
 
 
-def render_manifest(source, reference, option):
-    """Change only the bound image and explicitly selected kubelet TLS argument."""
+def validate_pin(source, config, option):
+    """Keep the stock and exact private OCI sources mutually exclusive."""
+    if option.get('r12_selection_capture'):
+        valid = (local_oci_archive_path(source) is not None
+                 and source.partition('@')[2] == CAPTURE_LEAF and config == CAPTURE_CONFIG)
+    else:
+        valid = (source, config) == (SOURCE, CONFIG)
+    require(valid, 'requires pinned Metrics Server v0.7.2 or its opted-in private selection image')
+
+
+def render_manifest(source, reference, option, *, capture_node=None):
+    """Render the bound image, TLS argument and optional fixed capture environment."""
     resolve_option(option)
+    capture = option.get('r12_selection_capture', False)
+    require((capture and isinstance(capture_node, str) and bool(re.fullmatch(
+        r'[a-z0-9](?:[a-z0-9-]*[a-z0-9])?', capture_node)))
+        or (not capture and capture_node is None), 'capture target differs from selected arm')
+    leaf = CAPTURE_LEAF if capture else SOURCE.rpartition('@')[2]
     require(isinstance(source, bytes) and hashlib.sha256(source).hexdigest() == MANIFEST_SHA256,
             'manifest checksum differs from official v0.7.2 bytes')
     require(isinstance(reference, str) and re.fullmatch(
         r'127\.0\.0\.1:[0-9]+/'
         r'(?:continuum(?:/[a-z0-9]+(?:[-_.][a-z0-9]+)*)+/software/[0-9a-f]{64}/)?'
-        r'metrics-server@' + re.escape(SOURCE.rpartition('@')[2]), reference),
+        r'metrics-server@' + re.escape(leaf), reference),
         'expected the verified loopback metrics-server leaf')
     documents = list(yaml.safe_load_all(source))
     require(tuple((row['kind'], row['metadata']['name'], row['metadata'].get('namespace'))
@@ -66,32 +89,37 @@ def render_manifest(source, reference, option):
     container['image'] = reference
     if option['kubelet_insecure_tls']:
         container['args'].append('--kubelet-insecure-tls')
+    if capture:
+        container['env'] = [
+            {'name': 'CONTINUUM_METRICS_CAPTURE_NODE', 'value': capture_node},
+            {'name': 'CONTINUUM_METRICS_CAPTURE_FILE', 'value': CAPTURE_PATH}]
     return yaml.safe_dump_all(documents, sort_keys=False)
 
 
-def bind(context):
+def bind(context, *, capture_node=None):
     """Validate the optional owned staged input before any software preparation query."""
     owner = 'software.module:' + context.selection.id
     nodes = tuple(sorted(guest.vm_id for _resource, guest in context.targets))
     declaration, = (image for image in context.images
                      if image.owner == owner and image.role == 'metrics-server')
-    require((declaration.source_ref, declaration.expected_config_digest,
-             declaration.target_vm_ids, declaration.local_name, declaration.platform)
-            == (SOURCE, CONFIG, nodes, 'metrics-server:v0.7.2', 'linux/amd64'),
+    option = context.selection.config['resource_metrics']
+    validate_pin(declaration.source_ref, declaration.expected_config_digest, option)
+    require((declaration.target_vm_ids, declaration.local_name, declaration.platform)
+            == (nodes, 'metrics-server:v0.7.2', 'linux/amd64'),
             'declaration differs from the selected node cohort')
     staged, = (image for image in context.staged_images
                 if (owner, 'metrics-server') in image.bindings)
     require(staged.local_name == declaration.local_name
             and staged.identity.manifest_digest == declaration.source_manifest_digest
-            and staged.identity.config_digest == CONFIG
+            and staged.identity.config_digest == declaration.expected_config_digest
             and staged.identity.platform == 'linux/amd64', 'staged image identity differs')
     reference = verified_image_ref(context.images, {staged.local_name: staged.immutable_ref},
                                    context.forwards.registry.guest_authority,
                                    owner, 'metrics-server',
                                    mapped_repository=context.forwards.registry.destination(
                                        declaration))
-    return reference, render_manifest(MANIFEST.read_bytes(), reference,
-                                      context.selection.config['resource_metrics'])
+    return reference, render_manifest(MANIFEST.read_bytes(), reference, option,
+                                      capture_node=capture_node)
 
 
 def _contains(actual, expected):
@@ -145,7 +173,7 @@ def _top(lines, names, *, nodes):
                 for row in rows), 'top contains invalid or nonfinite quantities')
 
 
-def _workload(document, call, names, *, uid, pod_spec, reference):
+def _workload(document, call, names, *, uid, pod_spec, reference, config):
     """Join the ready Deployment to its current Pod, native container and pinned image."""
     pods = document('-n', 'kube-system', 'get', 'pods', '-l', 'k8s-app=metrics-server', '-o',
                     'json')['items']
@@ -174,11 +202,11 @@ def _workload(document, call, names, *, uid, pod_spec, reference):
     cri = inspected['status']
     require(cri['id'] == cid and cri['state'] == 'CONTAINER_RUNNING'
             and cri['metadata'] == {'name': 'metrics-server', 'attempt': container['restartCount']}
-            and cri['imageRef'] in (reference, CONFIG)
+            and cri['imageRef'] in (reference, config)
             and cri['labels'].get('io.kubernetes.pod.uid') == pod['metadata']['uid'],
             'current CRI pod/container binding differs')
     image = json.loads('\n'.join(call(guest, ['sudo', '-n', 'crictl', 'inspecti', reference])))
-    check_cri_image(image, reference, CONFIG)
+    check_cri_image(image, reference, config)
     all_pods = document('-n', 'kube-system', 'get', 'pods', '-o', 'json')['items']
     core = [(row['metadata']['name'], row['metadata'].get('labels', {}).get('component'))
             for row in all_pods if row['metadata'].get('labels', {}).get('component') in _CORE]
@@ -188,14 +216,17 @@ def _workload(document, call, names, *, uid, pod_spec, reference):
     return {name for name, _component in core} | {pod['metadata']['name']}
 
 
-def verify(query, controller, guests, reference, option, *, seconds=600):
+def verify(query, controller, guests, reference, option, *, seconds=600, capture_node=None):
     """Verify rollout, actual pod/image identity, aggregation and finite native top results."""
     deadline = time.monotonic() + seconds
-    expected = list(yaml.safe_load_all(render_manifest(MANIFEST.read_bytes(), reference, option)))
+    expected = list(yaml.safe_load_all(render_manifest(MANIFEST.read_bytes(), reference, option,
+                                                      capture_node=capture_node)))
     pod_spec = next(row for row in expected if row['kind'] == 'Deployment')['spec']['template'][
         'spec']
     api_spec = next(row for row in expected if row['kind'] == 'APIService')['spec']
     names = {guest.name.replace('_', ''): guest for guest in guests}
+    require(capture_node is None or capture_node in names, 'capture worker is outside owned guests')
+    config = CAPTURE_CONFIG if option.get('r12_selection_capture') else CONFIG
     deployment_uid = None
 
     def call(guest, arguments):
@@ -241,7 +272,7 @@ def verify(query, controller, guests, reference, option, *, seconds=600):
             wait()
             continue
         expected_pods = _workload(document, call, names, uid=uid, pod_spec=pod_spec,
-                                  reference=reference)
+                                  reference=reference, config=config)
         if expected_pods is None:
             wait()
             continue

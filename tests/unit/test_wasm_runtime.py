@@ -21,12 +21,66 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
+from modules.software.kube_kata import metrics
 from tests.unit.test_wasm_memory_runtime import prepared
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
 class WasmRuntimeTests(unittest.TestCase):
+    def test_private_metrics_image_is_admitted_only_for_fresh_ten_pod_memory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            software_path = root/'software.yaml'
+            experiment_path = root/'experiment.yaml'
+            software = yaml.safe_load(software_path.read_bytes())
+            experiment = yaml.safe_load(experiment_path.read_bytes())
+            options = software['software']['modules'][0]['config']
+            stock_pin = options['image_pins']['metrics-server']
+            capture_pin = {
+                'source_ref': 'oci-archive:/private/selection.oci.tar@'
+                'sha256:9ae09518bdd47f7adb522b45db89d6adce5d996e8e832dcf570c610a33bcab6c',
+                'config_digest':
+                'sha256:8e936557fb2678b7c9c872a06bb3e492a9bf94137403eafab575e3913487598d'}
+            options['resource_metrics']['r12_selection_capture'] = True
+            options['image_pins']['metrics-server'] = capture_pin
+
+            def admit():
+                software_path.write_text(yaml.safe_dump(software))
+                experiment_path.write_text(yaml.safe_dump(experiment))
+                locked = prepare_lock(resolve_experiment(experiment_path))
+                load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
+                return locked
+
+            with self.assertRaisesRegex(ValueError, 'requires the ten-Pod R12 memory'):
+                admit()
+            experiment['benchmark']['config'].update({'pass': 'memory', 'sleep_time': 6000})
+            phase = next(row for row in admit().plan.phases if row.phase == 'software')
+            image, = (image for image in phase.images if image.role == 'metrics-server')
+            self.assertEqual((image.source_ref, image.expected_config_digest, image.target_vm_ids),
+                             (capture_pin['source_ref'], capture_pin['config_digest'], (1, 2)))
+            self.assertEqual(phase.actions[-1].action.vm_ids, (1,))
+            for pin in (stock_pin, {**capture_pin, 'config_digest': metrics.CONFIG},
+                        {**capture_pin, 'source_ref': capture_pin['source_ref'].replace(
+                            'oci-archive:/private/selection.oci.tar', 'registry.example/metrics')},
+                        {**capture_pin, 'source_ref': capture_pin['source_ref'][:-1]+'0'}):
+                options['image_pins']['metrics-server'] = pin
+                with self.subTest(pin=pin), self.assertRaisesRegex(ValueError, 'pinned Metrics'):
+                    admit()
+            options['image_pins']['metrics-server'] = capture_pin
+            options['resource_metrics'].pop('r12_selection_capture')
+            with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
+                admit()
+            options['resource_metrics']['r12_selection_capture'] = False
+            with self.assertRaisesRegex(ValueError, 'r12_selection_capture'):
+                admit()
+            options['resource_metrics']['r12_selection_capture'] = True
+            experiment['run']['targets'] = ['infrastructure', 'software']
+            experiment.pop('benchmark')
+            with self.assertRaisesRegex(ValueError, 'requires the ten-Pod R12 memory'):
+                admit()
+
     def test_native_dense_case_resolves_existing_provider_and_shared_dispatch_without_addon(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
