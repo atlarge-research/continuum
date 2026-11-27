@@ -158,11 +158,23 @@ The corrected clean `34dd254a2c3924ccf99ca68b7346634957057618` snapshot passed a
 
 The clean `f14b0544b0bfaf17d7037cd03cbd01f77cbfb32f` snapshot passed all ten required gates as the normal node3 user on Python 3.12.16 and Ansible Core 2.21.6. Combined discovery passed all 3,023 tests in 490.041 seconds. The native audit and enclosing SSH session exited zero. SCOPE `cloud-static-f14b054-20261127.r5DtyTsR/cloud_static_audit_2026-11-27T110235Z.md` hashes to `fb6ab29222b5e412c465282e7dc39fcbb540ab2927810d29eee1d8ed8a5db69d`. The native exit, console, runner and source environment receipts are in the same directory.
 
+### Pinned development audit on `f927849`
+
+The clean `f927849b7697374451a859f5aa9bbd8af35c51da` snapshot passed all ten required gates on node3 as the normal user with Python 3.12.16 and Ansible Core 2.21.6. Combined discovery passed 3,034 tests in 496.574 seconds. The native audit exited zero. The informational YAML lint lacked `pathspec` and `ansible-lint` was unavailable in that environment. SCOPE `cloud-static-f927849-20261127.1nINaB6h/cloud_static_audit_2026-11-27T121324Z.md` hashes to `f9639595ae552a3d715878a2fadfb687fd815b5870bbf5c7c9edbd6cc9a579b6`. The frozen candidate still needs its own audit and applicable lint.
+
 ### Physical strict R03 on `ca46e11`
 
 Node3 invocation `30cf23d6-4812-4fa3-ae49-36f1fe97e871` ran the strict ordinary-CLI case on exact `ca46e11f71714c9c471ae9f224aef6a5db48e6de` in exclusive root `continuum-r03-strict-20261127.sp2gAvF4`. Four-host preflight cleared the workload addresses `192.168.192.2` and `192.168.192.3` and base address `192.168.193.2`. The CLI exited zero after 974.544 seconds. Workload cleanup and deployment teardown passed. Postflight confirmed both owned guest UUIDs and nine seed paths absent, guest pins retired and the owned registry absent. The protected domain inventory and pre-existing registry matched preflight.
 
 Portable readback authenticated 210 artifacts and reproduced the exact six-column timing CSV row. The causal midpoint offsets were 0.398350776, 0.400754108, 0.437672186, 0.463076706, 0.957487923 and 1.104900024 seconds in the CSV's canonical order. The receipt retains each event's lower and upper bounds and original reference. SCOPE `r03-strict-node3-20261127.Vqxx2Ii8/native-evidence.tar` contains 259 files and hashes to `7a1122fd745fb880b8387091dc494c468718f1359b66d10da457c330f4d64254`. The verified `readback-terminal.json` hashes to `45faff473706066fd172a748e2517e555fcbb01afc1fdc653aa9406c4ea86a58`. This supplies one strict development call. The frozen-candidate rerun and full figure and sweep evidence remain due.
+
+### Physical transcontinental replay on `10cde32`
+
+Node1 invocation `39f37b76-86de-48ae-8a35-96b9c6acec39` ran the infrastructure-only case on Ubuntu 20.04 guests from exact `10cde32c5d8ae0586c5500bb1703b766589518cc` in exclusive root `continuum-replay-us-east-20261127.G8Q1YoYX`. The new `us_east_1` profile retained Case5's obstructed KPN 5G traces, the `base_edge` setting and both finite-probe destinations. Four-host admission cleared `192.168.200.2` through `192.168.200.4` and base `192.168.201.2`. The preflight probes initially left one incomplete neighbor entry. The sequential recheck cleared it before launch. The CLI exited zero in 898.281 seconds. The three guest UUIDs, twelve seed paths and live pins were absent at postflight. Four intended overlays remained, and the protected libvirt inventory matched preflight.
+
+The native network reader verified 45 ms configured delay and 0.01 ms jitter in both cloud–endpoint directions. The measured netlink fields were 45,000,000 ns and 9,984 ns. The two edge–endpoint directions had no destination netem rule. The portable readers checked all six directed link policies and reproduced 12 netperf observations in each of the ordinary and replay reports. Finite attribution joined four physical ICMP packets per target to their replay interfaces and verified the 512-byte SSH management bypass. The sealed proof has zero off-path physical context packets.
+
+SCOPE `replay-us-east-node1-20261127.pbKK0B6S/native-evidence.tar` contains 34 files and hashes to `9cbcbdb22db12f855413e14473c8f8128f78aa71bcea438c7383bd282b2797f2`. The independent `readback-terminal.json` hashes to `fe7d1e295cdf8d57d2cc1d5afff9e40a9429508fa801d57aacdefc73c1c174be`. This is one development profile observation. Frozen replay coverage and latency calibration remain open.
 
 ### Physical R12 membership pilot on `d5a1816`
 
