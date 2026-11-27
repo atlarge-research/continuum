@@ -29,14 +29,16 @@ def resolve_options(options, path, key):
     memory = options.get('pass') == 'memory'
     expected = ({**MEMORY_OPTIONS, 'pods': options.get('pods')} if memory else
                 {**OPTIONS, 'arm': options.get('arm'), 'pods': options.get('pods')})
+    densities = ((10, 100, 400) if memory else
+                 (10, 100) if expected['arm'] in DENSE_ARMS else (10,))
     if (values != expected or expected['arm'] not in (
             'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
             'crun-wasmer', 'crun-wasmedge',
             'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
         or type(values.get('pods')) is not int
-        or values['pods'] not in ((10, 100) if values['arm'] in DENSE_ARMS else (10,))
+        or values['pods'] not in densities
         or any(type(values[key]) is not type(value) for key, value in OPTIONS.items())):
-        raise ValueError('wasm_memory admits ten-Pod arms or an exact native hundred-Pod case')
+        raise ValueError('wasm_memory density or pass is outside the selected runtime scope')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin

@@ -1,4 +1,4 @@
-"""Authenticate the exact hundred-Pod R12 native cohort and observed phase fences."""
+"""Authenticate the bounded R12 dense native cohort and observed phase fences."""
 
 # Reuse the maintained dispatcher validators with inert, evidence-only callbacks.
 # pylint: disable=protected-access
@@ -23,6 +23,7 @@ _DENSE_COMMAND = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.DE
 _SCOPE = {'arm': 'runc-python', 'pods': 100, 'pass': 'memory', 'sleep_time': 6000}
 _FAILURES = (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError)
 _MAX_ARTIFACTS = 2048
+_MAX_400_ARTIFACTS = 6144
 _TOTAL_CAP = runtime.DENSE_MEMORY_BYTE_LIMIT+metrics_producer.DENSE_BYTE_LIMIT+8*1024*1024
 _PORTABLE_PATHS = {'experiment.lock': 'experiment_lock.json',
                    'infrastructure.invocation': 'invocation.json',
@@ -32,22 +33,33 @@ _PORTABLE_PATHS = {'experiment.lock': 'experiment_lock.json',
 class Inputs:
     """Verify an exact portable manifest, then rehash each consumed bounded input."""
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, allow_400=True):
         self.directory = Path(directory).absolute()
         fd = result_bundle._open_root(self.directory)
         try:
-            declared = result_bundle._read_manifest(fd, self.directory, max_bytes=1024*1024)
+            declared = result_bundle._read_manifest(fd, self.directory, max_bytes=2*1024*1024
+                                                     if allow_400 else 1024*1024)
+            self.count = analysis.integer(declared['resolved_inputs'].get('pods'))
+            self.dense_400 = self.count == 400
+            analysis.require(allow_400 or not self.dense_400,
+                             'R12 private replay is limited to 100 Pods')
+            if not self.dense_400 and allow_400:
+                declared = result_bundle._read_manifest(fd, self.directory, max_bytes=1024*1024)
             artifacts = declared['artifacts']
             sizes = [analysis.integer(row['size']) for row in artifacts.values()]
-            analysis.require(0 < len(sizes) <= _MAX_ARTIFACTS
-                             and all(0 <= size <= metrics_producer.DENSE_PREFIX_LIMIT+4097
-                                     for size in sizes) and sum(sizes) <= _TOTAL_CAP,
+            role_limit = _MAX_400_ARTIFACTS if self.dense_400 else _MAX_ARTIFACTS
+            stream_limit = (runtime.DENSE_400_LIST_LIMIT if self.dense_400 else
+                            metrics_producer.DENSE_PREFIX_LIMIT+4097)
+            total_cap = runtime.DENSE_400_PORTABLE_LIMIT if self.dense_400 else _TOTAL_CAP
+            analysis.require(0 < len(sizes) <= role_limit
+                             and all(0 <= size <= stream_limit for size in sizes)
+                             and sum(sizes) <= total_cap,
                              'R12 dense portable artifact bound differs')
             result_bundle._validate_receipt(fd, declared)
         finally:
             os.close(fd)
         self.result = declared
-        self.remaining = _TOTAL_CAP
+        self.remaining = total_cap
         self.cache = {}
 
     def read(self, role, cap=runtime.NATIVE_STREAM_LIMIT):
@@ -81,9 +93,11 @@ class Inputs:
 
 
 def _ledger(inputs):
-    records = [analysis.decode(line) for line in inputs.read('commands.jsonl').splitlines()]
+    cap = runtime.DENSE_400_LEDGER_LIMIT if inputs.dense_400 else runtime.NATIVE_STREAM_LIMIT
+    records = [analysis.decode(line) for line in inputs.read('commands.jsonl', cap).splitlines()]
     order = [row['receipt'] for row in records]
-    analysis.require(0 < len(order) <= runtime.NATIVE_COMMAND_LIMIT
+    command_limit = runtime.DENSE_400_COMMANDS if inputs.dense_400 else runtime.NATIVE_COMMAND_LIMIT
+    analysis.require(0 < len(order) <= command_limit
                      and all(_RECEIPT.fullmatch(label) for label in order)
                      and order == sorted(set(order)), 'R12 dense native ledger order differs')
     return {row['receipt']: row for row in records}
@@ -93,9 +107,12 @@ def _scope(inputs):
     """Bind the selected controls, exact cohort and declared readiness images."""
     result = inputs.result
     require = analysis.require
-    require(result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == _SCOPE
-            and result['counts'] == {'applications.requested': 100, 'applications.started': 100,
-                                     'applications.completed': 0, 'runtime.bound_sandboxes': 100}
+    count = inputs.count
+    scope = {**_SCOPE, 'pods': count}
+    require(count in (100, 400)
+            and result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == scope
+            and result['counts'] == {'applications.requested': count, 'applications.started': count,
+                                     'applications.completed': 0, 'runtime.bound_sandboxes': count}
             and all(result[key]['status'] == 'succeeded'
                     for key in ('outcome', 'workload_cleanup', 'deployment_teardown')),
             'R12 exact dense functional result or cleanup differs')
@@ -136,17 +153,19 @@ def _scope(inputs):
             and config['pod_capacity'] == {'max_pods': 500, 'node_cidr_prefix': 22}
             and selection['type'] == 'wasm_memory'
             and selection['resolved_vm_ids'] == software['resolved_vm_ids'] == vm_ids
-            and {key: options[key] for key in _SCOPE} == _SCOPE,
+            and {key: options[key] for key in scope} == scope,
             'R12 dense locked software or workload differs')
     option = metrics.resolve_option(config['resource_metrics'])
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
     require(metrics.capture_path(option) is None
-            or option.get(metrics_producer.DENSE_OPTION) is True,
+            or (count == 100 and option.get(metrics_producer.DENSE_OPTION) is True),
             'R12 dense producer mode differs')
     worker, = (row for row in result['placements'] if row['role'] == 'worker')
     image, = (row for row in result['observed_images'] if row['role'] == 'worker')
     native_pin = options['image_pins']['worker']
+    if count == 400:
+        runtime.resolve_options(options, '400-Pod portable lock', 'benchmark.config')
     leaf = native_pin['source_ref'].partition('@')[2]
     require(worker['vm_id'] == image['vm_id'] == roles['worker']
             and worker['runtime_node'] == worker['guest_name'].replace('_', '')
@@ -181,7 +200,7 @@ def _make_runtime(inputs, scope, proof):
                                    ip=str(IPv4Address(prefix+'.3')))
     invocation = Path(inputs.result['run_id'].replace('-', ''))
     return runtime._Run(invocation, None, controller_guest, worker_guest, image['staged_ref'],
-        image['config_digest'], count=100, memory=True, uid=proof['job_uid'], nodes=nodes,
+        image['config_digest'], count=inputs.count, memory=True, uid=proof['job_uid'], nodes=nodes,
         dense_producer=dense_producer)
 
 
@@ -201,7 +220,8 @@ def _checkpoint(inputs, ledger, run, check, *, absent=False):
     analysis.require(absent or check['job_receipt'] == job_label,
                      'R12 dense checkpoint command adjacency differs')
     job = inputs.native(ledger, job_label, run.controller, _job_args(run))
-    pod_response = inputs.native(ledger, pod_label, run.controller, _pod_args(run))
+    cap = runtime.DENSE_400_LIST_LIMIT if inputs.dense_400 else runtime.NATIVE_STREAM_LIMIT
+    pod_response = inputs.native(ledger, pod_label, run.controller, _pod_args(run), cap=cap)
     pods = analysis.decode(pod_response)['items']
     if absent:
         analysis.require(not job.strip() and not pods, 'R12 dense absence checkpoint differs')
@@ -282,14 +302,14 @@ def _batch_processes(proofs):
 
 
 def _paired_bindings(inputs, ledger, run, *, before, after, checks, profile):
-    """Join both original 13-batch native passes to the same 100 initial containers."""
+    """Join both complete native passes to the same initial containers."""
     index = inputs.document('dense-proofs.json')
     current = profile['pods']
     analysis.require(index['kind'] == 'R12DenseMemoryProofIndex'
                      and index['memory_window_qualified'] is False
-                     and len(index['batches']) == len(index['repeated']) == 13
+                     and len(index['batches']) == len(index['repeated']) == (run.count+7)//8
                      and len(current) == len({row['container_id'] for row in current.values()})
-                     == len({row['sandbox_id'] for row in current.values()}) == 100,
+                     == len({row['sandbox_id'] for row in current.values()}) == run.count,
                      'R12 dense bound cohort differs')
     past, future = {row['metadata']['uid']: row for row in before}, {
         row['metadata']['uid']: row for row in after}
@@ -345,10 +365,110 @@ def _cleanup(inputs, ledger, run, checks, profile):
                           or (response['kind'], response['status']) == ('Status', 'Success')),
                      'R12 dense cleanup response or order differs')
     cleanup = inputs.document('cleanup.json')
+    if inputs.dense_400:
+        _400_absence(inputs, ledger, run, label, cleanup.pop('native_absence'), profile)
     analysis.require(cleanup == {'job_uid': run.uid, 'pod_uids': run.pod_uids,
         'sandbox_ids': sorted(item['sandbox_id'] for item in profile['pods'].values()),
         'absent': True}, 'R12 dense cleanup cohort differs')
     return label
+
+
+def _400_absence(inputs, ledger, run, deletion, absence, profile):
+    """Recheck the bounded scoped API, CRI and process absence after deletion."""
+    require = analysis.require
+    members = inputs.document('dense-proofs.json')['batches']
+    require(set(absence) == {'job', 'pods', 'sandboxes', 'processes'}
+            and _RECEIPT.fullmatch(absence['job']), '400-Pod cleanup absence scope differs')
+    labels = [absence[key] for key in ('job', 'pods', 'sandboxes')] + absence['processes']
+    start = int(labels[0][8:])
+    require(deletion < labels[0] and len(absence['processes']) == len(members)
+            and labels == [f'command-{number:04d}' for number in range(start, start+len(labels))],
+            '400-Pod cleanup absence sequence differs')
+    job_raw = inputs.native(ledger, labels[0], run.controller, _job_args(run))
+    pods_raw = inputs.native(ledger, labels[1], run.controller, _pod_args(run),
+                             cap=runtime.DENSE_400_LIST_LIMIT)
+    require(not job_raw.strip() and not analysis.decode(pods_raw)['items'],
+            '400-Pod cleanup API workload is still present')
+    args = ('sudo', '-n', 'crictl', 'pods', '-o', 'json')
+    items = analysis.decode(inputs.native(ledger, labels[2], run.worker, args))['items']
+    old_sandboxes = {row['sandbox_id'] for row in profile['pods'].values()}
+    require(not any(row['id'] in old_sandboxes or row.get('metadata', {}).get('uid') in
+                    run.pod_uids.values() or (row.get('metadata', {}).get('namespace') == 'default'
+                        and row['metadata'].get('name', '').startswith(run.name+'-'))
+                    for row in items), '400-Pod cleanup CRI still contains a scoped sandbox')
+    cmd = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE)
+    for label, batch in zip(absence['processes'], members, strict=True):
+        proof = inputs.document(Path(batch['proof']['file']).name)
+        process_result = analysis.decode(inputs.native(ledger, label, run.worker, cmd,
+                                         payload=runtime.dense_cleanup_payload(proof)))
+        require(process_result == {'boot_id': run.nodes[run.worker.vm_id]['boot_id'],
+                                   'absent': True, 'alive': []},
+                '400-Pod cleanup process absence differs')
+
+
+def _400_admission(inputs, ledger, run, job, submission, checks, initial):
+    """Replay the stock worker headroom and match its final compact readiness hint."""
+    require = analysis.require
+    precreate = int(checks['precreate_absent_pods_receipt'][8:])
+    labels = iter(f'command-{precreate-offset:04d}' for offset in (5, 4, 3, 2))
+    received = []
+
+    def read(guest, argv):
+        label = next(labels, None)
+        require(label is not None and label < submission, '400-Pod admission sequence differs')
+        received.append(label)
+        return inputs.native(ledger, label, guest, argv)
+
+    def save(role, raw):
+        require(inputs.read(role) == raw, '400-Pod worker admission evidence differs')
+
+    run.kube = lambda *args: read(run.controller, (*memory_clock.KUBE, *args))
+    run.command, run.save = read, save
+    run.dense_capacity()
+    require(len(received) == 4, '400-Pod worker admission inputs are incomplete')
+    hint_args = [*memory_clock.KUBE, *run.dense_400_running_args(job)]
+    hints = [label for label, row in ledger.items() if row['argv'] == hint_args]
+    require(0 < len(hints) <= runtime.DENSE_400_READY_POLLS
+            and submission < hints[0] <= hints[-1] < checks['initial']['job_receipt'],
+            '400-Pod compact Running query order differs')
+    expected_names = {row['metadata']['name'] for row in initial}
+    prior = []
+    job_args = _job_args(run)
+    for label in hints:
+        before = f'command-{int(label[8:])-1:04d}'
+        require(before > submission, '400-Pod compact Running query lacks its Job read')
+        raw = inputs.native(ledger, before, run.controller, job_args)
+
+        def kube(*args, body=raw):
+            require([*memory_clock.KUBE, *args] == job_args, '400-Pod readiness Job route differs')
+            return body
+
+        run.kube = kube
+        run.memory_job()
+        prior.append(run.dense_400_running_names(inputs.native(ledger, label, run.controller,
+                                                               hint_args)))
+    require(prior[-1] == expected_names and all(len(names) < run.count for names in prior[:-1]),
+            '400-Pod compact Running query differs from the full cohort')
+
+
+def _400_wide_roles(inputs, ledger, run):
+    """Admit larger portable artifacts only for explicitly selected report and list roles."""
+    for role, pin in inputs.result['artifacts'].items():
+        label, _, extension = role.rpartition('.')
+        row = ledger.get(label, {})
+        if (extension == 'stdout' and row.get('argv') ==
+                [*memory_clock.KUBE, 'get', '--raw', memory_clock.METRICS_PODS]):
+            analysis.require(pin['size'] <= runtime.DENSE_400_METRICS_LIMIT,
+                             '400-Pod Metrics collection is oversized')
+        if pin['size'] <= runtime.NATIVE_STREAM_LIMIT or role in ('running.json', 'loaded.json'):
+            continue
+        if role == 'commands.jsonl':
+            analysis.require(pin['size'] <= runtime.DENSE_400_LEDGER_LIMIT,
+                             '400-Pod command ledger is oversized')
+            continue
+        analysis.require(extension == 'stdout' and row.get('argv') == _pod_args(run)
+                         and row.get('vm_id') == run.controller.vm_id,
+                         '400-Pod large native artifact is outside the scoped PodList roles')
 
 
 def _cohort(inputs, ledger, run, profile):
@@ -359,7 +479,7 @@ def _cohort(inputs, ledger, run, profile):
             'R12 dense initial/recheck proof differs')
     window = inputs.document('memory-window.json')
     run.pod_uids = window['pod_uids']
-    require(window['job_uid'] == run.uid and len(run.pod_uids) == 100
+    require(window['job_uid'] == run.uid and len(run.pod_uids) == run.count
             and set(run.pod_uids.values()) == set(profile['pods'])
             and window['continuous_coverage'] is False and window['scientific_qualified'] is False,
             'R12 dense window identity differs')
@@ -378,8 +498,11 @@ def _cohort(inputs, ledger, run, profile):
         _checkpoint(inputs, ledger, run, checks[name], absent=True)
     snapshots = {phase: _checkpoint(inputs, ledger, run, checks[phase])
                  for phase in ('initial', 'before_loaded', 'after_loaded', 'final')}
-    require(snapshots['initial'] == inputs.document('running.json'),
+    cap = runtime.DENSE_400_LIST_LIMIT if inputs.dense_400 else runtime.NATIVE_STREAM_LIMIT
+    require(snapshots['initial'] == inputs.document('running.json', cap),
             'R12 dense original Running receipt differs')
+    if inputs.dense_400:
+        _400_admission(inputs, ledger, run, created, submission, checks, snapshots['initial'])
     for rows in snapshots.values():
         for pod in rows:
             uid = pod['metadata']['uid']
@@ -394,7 +517,7 @@ def _cohort(inputs, ledger, run, profile):
 
 
 def _sample_guards(inputs, ledger, run, samples, checks):
-    """Bind each retained loaded group to two actual active=100 Job receipts."""
+    """Bind each retained loaded group to two actual Job active-count receipts."""
     job_args = tuple(_job_args(run))
     for sample in samples:
         source = sample['raw_commands']
@@ -415,7 +538,7 @@ def _sample_guards(inputs, ledger, run, samples, checks):
                 return body
 
             run.kube = kube
-            run.memory_job(active=100)
+            run.memory_job(active=run.count)
 
 
 def _nodes(inputs, ledger, run, *, checks, phases, first_rebind, deletion):
@@ -453,7 +576,9 @@ def _nodes(inputs, ledger, run, *, checks, phases, first_rebind, deletion):
 
 def _phase(inputs, ledger, run, phase, *, submission, checks):
     """Replay the same raw Linux and Metric pairs under their actual worker clock."""
-    data = inputs.document(phase+'.json')
+    cap = runtime.DENSE_400_LIST_LIMIT if inputs.dense_400 and phase == 'loaded' else (
+        runtime.NATIVE_STREAM_LIMIT)
+    data = inputs.document(phase+'.json', cap)
     worker = run.worker.name.replace('_', '')
     identity = run.nodes[run.worker.vm_id]
     loaded = phase == 'loaded'
@@ -510,12 +635,14 @@ def _phase(inputs, ledger, run, phase, *, submission, checks):
             'provisional': report, 'sample_stop_reason': stop}
 
 
-def _authenticate(directory):
-    inputs = Inputs(directory)
+def _authenticate(directory, *, allow_400=True):
+    inputs = Inputs(directory, allow_400=allow_400)
     scope = _scope(inputs)
     ledger = _ledger(inputs)
     proof = inputs.document('runtime-proof.json')
     run = _make_runtime(inputs, scope, proof)
+    if inputs.dense_400:
+        _400_wide_roles(inputs, ledger, run)
     submission, deletion, checks, created = _cohort(inputs, ledger, run, proof)
     phases = {phase: _phase(inputs, ledger, run, phase, submission=submission, checks=checks)
               for phase in memory_clock.PHASES}

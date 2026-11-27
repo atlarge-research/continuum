@@ -258,7 +258,7 @@ def replay(directory):
               'scientific_qualified': False}
     try:
         inputs, run, ledger, phases, _checks, created, _submission, _deletion = (
-            dense_memory_replay._authenticate(directory))
+            dense_memory_replay._authenticate(directory, allow_400=False))
         report.update(run_id=inputs.result['run_id'], native_bound_pods=len(created))
         reference, option = _scope(inputs, run)
         capture = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
