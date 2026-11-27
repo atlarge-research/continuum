@@ -21,6 +21,21 @@ from tests.unit import test_kata_timing_inputs as fixtures
 class KataCausalCoverageTests(unittest.TestCase):
     """Authenticate native frame pins and both finite node observers after relocation."""
 
+    def test_metrics_csv_operands_preserve_exact_units_and_encoded_end_uncertainty(self):
+        text = '2026-11-26T16:58:44Z'
+        stamp = analysis.timestamp(text)
+        native = {'timestamp': text, 'timestamp_ns': stamp, 'window': '12.042s',
+                  'usage': {'cpu': '1.25u', 'memory': '1.5Gi'}, 'advancing': False}
+        self.assertEqual(resource_replay._metrics_export_values(native), (
+            text, stamp, stamp+10**9-1, '12.042s', stamp-12_042_000_000, stamp+10**9-1,
+            '1.25u', 1, 800, '1.5Gi', 1536, 1, 'false'))
+        native['usage'] = {'cpu': '0n', 'memory': '0Ki'}
+        self.assertEqual(resource_replay._metrics_export_values(native)[6:12],
+                         ('0n', 0, 1, '0Ki', 0, 1))
+        native['usage']['memory'] = '0unknown'
+        with self.assertRaisesRegex(ValueError, 'quantity'):
+            resource_replay._metrics_export_values(native)
+
     def staged(self):
         """Supply already-authenticated event shapes on two distinct raw-clock domains."""
         nodes = {'1': {'node_uid': 'controller', 'boot_id': 'controller-boot'},

@@ -1,6 +1,7 @@
 """Authenticate R04 Kubernetes and guest OS resource observations offline."""
 
 import csv
+from fractions import Fraction
 import io
 import re
 from types import SimpleNamespace
@@ -12,6 +13,7 @@ from modules.benchmarks.empty_kata.timing_inputs import (
     RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_CUTOFF_NS, RESOURCE_KINDS,
     RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT,
     Resources, full_population)
+from modules.benchmarks.image_classification.resources import _quantity
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -22,6 +24,9 @@ RECEIPT = re.compile(r'command-[0-9]{4}')
 POPULATION_REPLAY_CAP = 128 * 1024 * 1024
 POPULATION_LIST_CAP = 4 * 1024 * 1024
 KUBE_GET = ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s', 'get']
+_EXPORT_ANCHOR_FIELDS = ('run_id', 'owner_clock', 'owner_boot_id', 'left_lower_ns', 'left_upper_ns',
+    'right_lower_ns', 'right_upper_ns', 'origin_file', 'origin_file_sha256', 'origin_line',
+    'origin_raw_sha256', 'cutoff_command', 'cutoff_stdout_path', 'cutoff_stdout_sha256')
 
 
 
@@ -567,62 +572,68 @@ def _os_cpu_fraction(before, after):
     return total-delta[3], total
 
 
-def os_resource_csv(coverage, artifacts):
-    """Export discrete native ratios using only full brackets inside the open window."""
+def _resource_export(coverage, artifacts):
+    """Select fully enclosed authenticated acquisitions from one V3 window."""
     # pylint: disable=too-many-locals
     resource = coverage.get('resource_replay', {})
     require(resource.get('status') == 'observations_verified',
-            'R04 OS export requires complete authenticated resource replay')
+            'R04 export requires complete authenticated resource replay')
     causal = coverage.get('causal', {})
     reference = causal.get('reference', {})
     require(causal.get('status') == 'verified'
             and reference.get('clock') == resource.get('owner_clock') == RAW_CLOCK
             and reference.get('boot_id') == resource.get('owner_boot_id'),
-            'R04 OS export requires verified resource replay on the same owner clock')
+            'R04 export requires verified resource replay on the same owner clock')
     cloud = coverage['phase_export']['cloud']
     require(cloud['status'] == 'identity_verified' and cloud['rows'],
-            'R04 OS export origin is unavailable')
+            'R04 export origin is unavailable')
     origin = cloud['rows'][0]['slots']['kubectl_start']
     require(origin['status'] == 'enclosed' and origin['code'] == '0400',
-            'R04 OS export origin is unavailable')
+            'R04 export origin is unavailable')
     left_min = analysis.integer(origin['interval']['lower_ns'])-10**9
     left_max = analysis.integer(origin['interval']['upper_ns'])-10**9
     clock_window = resource.get('clock_window', {})
     cutoff = clock_window.get('historical_cutoff', {})
-    require(cutoff.get('status') == 'right_edge_observed', 'R04 OS export needs the V3 cutoff')
+    require(cutoff.get('status') == 'right_edge_observed', 'R04 export needs the V3 cutoff')
     right_min = analysis.integer(cutoff['cutoff_begin_owner_ns'])
     right_max = analysis.integer(cutoff['cutoff_end_owner_ns'])
     candidate = cutoff['candidate']
     require(left_min <= left_max < right_min <= right_max
             and right_min == candidate['owner_before_ns']+RESOURCE_CUTOFF_NS
             and right_max == candidate['owner_after_ns']+RESOURCE_CUTOFF_NS,
-            'R04 OS export cutoff is unavailable')
+            'R04 export cutoff is unavailable')
     origin_source = origin['source']
     anchors = (coverage['run_id'], RAW_CLOCK, reference['boot_id'], left_min, left_max, right_min,
                right_max, origin_source['file'], origin_source['file_sha256'],
                origin_source['line'], origin_source['raw_sha256'], candidate['command'],
                *_stdout_pin(artifacts, candidate['command']))
+    samples = resource['samples']
+    attempts = tuple(resource.get('sample_attempts', range(1, len(samples)+1)))
+    fences = {row['sample']: row['owner_enclosed'] for row in clock_window['samples']}
+    require(list(attempts) == sorted(set(attempts)) and set(fences) == set(attempts)
+            and len(samples) == len(attempts), 'R04 export attempt mapping differs')
+    selected = [(attempt, sample) for attempt, sample in zip(attempts, samples, strict=True)
+                if left_max < sample['owner_before_ns'] <= sample['owner_after_ns'] < right_min]
+    require(selected, 'R04 export has no interior observations')
+    require(all(fences[attempt] is True for attempt, _sample in selected),
+            'R04 export acquisition is outside owner fences')
+    return anchors, selected
+
+
+def os_resource_csv(coverage, artifacts):
+    """Export discrete native ratios using only full brackets inside the open window."""
+    anchors, selected = _resource_export(coverage, artifacts)
     out = io.StringIO(newline='')
     writer = csv.writer(out, lineterminator='\n')
     endpoint = ('attempt', 'owner_acquisition_lower_ns', 'owner_acquisition_upper_ns',
                 'guest_raw_lower_ns', 'guest_wall_lower_ns', 'guest_wall_upper_ns',
                 'guest_raw_upper_ns', 'command', 'stdout_path', 'stdout_sha256')
-    writer.writerow(('run_id', 'owner_clock', 'owner_boot_id', 'left_lower_ns', 'left_upper_ns',
-        'right_lower_ns', 'right_upper_ns', 'origin_file', 'origin_file_sha256', 'origin_line',
-        'origin_raw_sha256', 'cutoff_command', 'cutoff_stdout_path', 'cutoff_stdout_sha256',
+    writer.writerow((*_EXPORT_ANCHOR_FIELDS,
         'guest_role', 'node_name', 'node_uid', 'boot_id', 'metric', 'numerator', 'denominator',
         'clock_ticks_per_second', *('start_'+field for field in endpoint),
         *('end_'+field for field in endpoint), 'scientific_qualified'))
-    samples = resource['samples']
-    attempts = tuple(resource.get('sample_attempts', range(1, len(samples)+1)))
-    fences = {row['sample']: row['owner_enclosed'] for row in clock_window['samples']}
-    require(list(attempts) == sorted(set(attempts)) and set(fences) == set(attempts)
-            and len(samples) == len(attempts), 'R04 OS export attempt mapping differs')
     prior = {}
-    for attempt, sample in zip(attempts, samples, strict=True):
-        if not left_max < sample['owner_before_ns'] <= sample['owner_after_ns'] < right_min:
-            continue
-        require(fences[attempt] is True, 'R04 OS export acquisition is outside owner fences')
+    for attempt, sample in selected:
         for role in ('controller', 'worker'):
             point = _os_export_point(sample, attempt, role, artifacts)
             identity = (role, point['node'], point['node_uid'], point['boot_id'])
@@ -635,5 +646,72 @@ def os_resource_csv(coverage, artifacts):
                                  point['clock_ticks'], *_os_endpoint(before, 'stat'),
                                  *_os_endpoint(point, 'stat'), 'false'))
             prior[role] = point
-    require(prior, 'R04 OS export has no interior observations')
+    return out.getvalue()
+
+
+def _metric_quantity(value):
+    """Allow the native zero case alongside the existing exact positive parser."""
+    if isinstance(value, str) and len(value) <= 128 and re.fullmatch(
+            r'0+(?:\.0+)?(?:n|u|m|Ki|Mi|Gi|Ti|K|M|G|T)?', value):
+        return Fraction(0)
+    return _quantity(value)
+
+
+def _metrics_export_values(native):
+    stamp = native['timestamp_ns']
+    start, end = analysis.metrics_interval(native)
+    cpu, memory = (native['usage'][key] for key in ('cpu', 'memory'))
+    millicores = _metric_quantity(cpu)*1000
+    mib = _metric_quantity(memory)/1024**2
+    return (native['timestamp'], stamp, end, native['window'], start, end, cpu,
+            millicores.numerator, millicores.denominator, memory, mib.numerator, mib.denominator,
+            'true' if native['advancing'] else 'false')
+
+
+def _metrics_export_identity(source, identities):
+    """Associate the reported names with independently bracketed API identities."""
+    kind, name = source.split('/', 1)
+    identity = identities[kind][name]
+    if kind == 'nodes':
+        return 'NodeMetrics', '', name, name, identity['node_uid'], identity['boot_id'], '', '', '', ''
+    node = identities['nodes'][identity['node_name']]
+    return ('PodMetrics', 'kube-system', name, identity['node_name'], node['node_uid'],
+            node['boot_id'], identity['pod_uid'], identity['container_name'],
+            identity['container_id'], identity['component'])
+
+
+def metrics_resource_csv(coverage, artifacts):
+    """Export exact bounded aggregate quantities with their original API response custody."""
+    anchors, selected = _resource_export(coverage, artifacts)
+    out = io.StringIO(newline='')
+    writer = csv.writer(out, lineterminator='\n')
+    writer.writerow((*_EXPORT_ANCHOR_FIELDS, 'attempt', 'owner_acquisition_lower_ns',
+        'owner_acquisition_upper_ns', 'kind', 'namespace', 'name', 'bracket_node_name',
+        'bracket_node_uid', 'bracket_node_boot_id', 'bracket_pod_uid', 'bracket_container_name',
+        'bracket_container_id', 'bracket_component', 'metrics_command', 'metrics_stdout_path',
+        'metrics_stdout_sha256', 'metrics_owner_raw_lower_ns', 'metrics_owner_raw_upper_ns',
+        'before_nodes_command', 'before_pods_command', 'after_nodes_command', 'after_pods_command',
+        'metrics_timestamp', 'encoded_end_lower_ns', 'encoded_end_upper_ns', 'metrics_cpu_window',
+        'encoded_cpu_window_lower_ns', 'encoded_cpu_window_upper_ns', 'cpu_quantity',
+        'cpu_millicores_numerator', 'cpu_millicores_denominator', 'memory_quantity',
+        'memory_mib_numerator', 'memory_mib_denominator', 'advancing',
+        'producer_clock_qualified', 'scientific_qualified'))
+    for attempt, sample in selected:
+        identities, sources = sample['identities'], sample['sources']
+        commands = sample['commands']
+        require(len(commands) == 8 and len(identities['nodes']) == 2
+                and len(identities['pods']) == 4
+                and set(sources) == {kind+'/'+name for kind in ('nodes', 'pods')
+                                     for name in identities[kind]},
+                'R04 aggregate export source cohort differs')
+        fences = tuple(commands[index]['receipt'] for index in (0, 1, 6, 7))
+        for source, native in sorted(sources.items()):
+            identity = _metrics_export_identity(source, identities)
+            command = commands[2 if identity[0] == 'NodeMetrics' else 3]
+            path, digest = _stdout_pin(artifacts, command['receipt'])
+            require(path == command['streams']['stdout'], 'R04 aggregate export stream differs')
+            writer.writerow((*anchors, attempt, sample['owner_before_ns'], sample['owner_after_ns'],
+                *identity, command['receipt'], path, digest, command['owner_raw_before_ns'],
+                command['owner_raw_after_ns'], *fences, *_metrics_export_values(native),
+                'false', 'false'))
     return out.getvalue()

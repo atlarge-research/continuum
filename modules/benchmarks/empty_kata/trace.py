@@ -1020,6 +1020,14 @@ def r04_os_resource_csv(directory):
     return resource_replay.os_resource_csv(_r04_coverage(inputs), inputs.artifacts)
 
 
+def r04_metrics_resource_csv(directory):
+    """Serialize native Metrics API operands from the authenticated successor window."""
+    # pylint: disable-next=import-outside-toplevel
+    from modules.benchmarks.empty_kata import resource_replay
+    inputs = _R04Inputs(directory)
+    return resource_replay.metrics_resource_csv(_r04_coverage(inputs), inputs.artifacts)
+
+
 def r04_kata_operands_csv(directory):
     """Serialize the exact historical field selection with separate native clock domains."""
     return _r04_kata_operands_csv(r04_coverage(directory))
