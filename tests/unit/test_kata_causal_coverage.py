@@ -3,6 +3,7 @@
 # pylint: disable=protected-access,missing-function-docstring,too-many-locals
 import base64
 from copy import deepcopy
+import csv
 import json
 from pathlib import Path
 import tempfile
@@ -83,6 +84,34 @@ class KataCausalCoverageTests(unittest.TestCase):
                 self.assertEqual(len(report['pods'][0]['intervals']), 13)
                 self.assertTrue(report['pods'][0]['holds'])
                 self.assertEqual(report['pods'][1]['status'], 'ordered')
+
+    def test_deployment_csv_keeps_origin_and_signed_owner_bounds(self):
+        slots = dict(zip(trace.R04_CLOUD_SLOTS,
+                         trace._r04_adjacent_stages(**self.staged())['pods'][0]['boundaries']))
+        slots['kubectl_parsed']['interval'].update(lower_ns=99, upper_ns=105)
+        rows = [{'pod_uid': str(index), 'pod_name': 'pod-'+str(index),
+                 'container_id': f'{index+100:064x}', 'sandbox_id': f'{index+200:064x}',
+                 'slots': deepcopy(slots)} for index in range(100)]
+        report = {'run_id': 'fixture-run', 'causal': {'status': 'verified',
+                  'reference': {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner-boot'}},
+                  'phase_export': {'cloud': {'status': 'identity_verified',
+                  'slot_order': list(trace.R04_CLOUD_SLOTS), 'rows': rows}}}
+        bounds = list(csv.DictReader(trace._r04_deployment_bounds_csv(report).splitlines()))
+        self.assertEqual(len(bounds), 1400)
+        self.assertEqual((bounds[0]['marker'], bounds[0]['elapsed_lower_ns'],
+                          bounds[0]['elapsed_upper_ns']), ('0400', '0', '0'))
+        self.assertEqual((bounds[1]['elapsed_lower_ns'], bounds[1]['elapsed_upper_ns']),
+                         ('-3', '5'))
+        self.assertEqual(bounds[1]['event_file_sha256'], 'a'*64)
+        self.assertEqual(bounds[1]['owner_boot_id'], 'owner-boot')
+        self.assertEqual(bounds[1]['scientific_qualified'], 'false')
+        rows[1]['slots']['kubectl_start']['interval']['upper_ns'] += 1
+        with self.assertRaisesRegex(ValueError, 'common 0400 origin'):
+            trace._r04_deployment_bounds_csv(report)
+        rows[1]['slots']['kubectl_start']['interval']['upper_ns'] -= 1
+        del rows[1]['slots']['started_application']
+        with self.assertRaisesRegex(ValueError, 'slot set differs'):
+            trace._r04_deployment_bounds_csv(report)
 
     def fixture(self, root, fault=None):
         result, paths = fixtures.KataOfflineCoverageTests().bundle_fixture(root)

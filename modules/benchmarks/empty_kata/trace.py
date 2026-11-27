@@ -4,6 +4,8 @@ import hashlib
 import json
 import base64
 from copy import copy
+import csv
+import io
 import os
 from pathlib import Path
 import re
@@ -996,6 +998,55 @@ def r04_coverage(directory):
         'fourteen_stages_qualified': False, 'csv_families_qualified': False,
         'clock_qualified': False, 'selected_read_bytes': R04_READ_CAP-inputs.remaining,
         'scope': 'Offline native identity/coverage only; no new acceptance or calibrated timings'}
+
+
+def r04_deployment_bounds_csv(directory):
+    """Serialize successor deployment bounds from an authenticated portable result."""
+    return _r04_deployment_bounds_csv(r04_coverage(directory))
+
+
+def _r04_deployment_bounds_csv(coverage):
+    """Express each marker relative to the same controller create event on owner RAW."""
+    causal = coverage.get('causal', {})
+    cloud = coverage['phase_export']['cloud']
+    rows = cloud['rows']
+    require(causal.get('status') == 'verified' and cloud['status'] == 'identity_verified'
+            and cloud['slot_order'] == list(R04_CLOUD_SLOTS)
+            and len(rows) == len({row['pod_uid'] for row in rows}) == 100,
+            'R04 deployment bounds require 100 authenticated stage rows')
+    reference = causal['reference']
+    require(reference['clock'] == 'CLOCK_MONOTONIC_RAW', 'R04 deployment owner clock differs')
+    origin = rows[0]['slots']['kubectl_start']
+    require(origin['code'] == '0400' and origin['status'] == 'enclosed',
+            'R04 deployment origin is unavailable')
+    origin_lower = analysis.integer(origin['interval']['lower_ns'])
+    origin_upper = analysis.integer(origin['interval']['upper_ns'])
+    require(origin_lower <= origin_upper, 'R04 deployment origin bounds differ')
+    out = io.StringIO(newline='')
+    writer = csv.writer(out, lineterminator='\n')
+    writer.writerow(('run_id', 'pod_uid', 'pod_name', 'container_id', 'sandbox_id', 'slot',
+        'marker', 'origin_marker', 'owner_clock', 'owner_boot_id', 'event_clock_id',
+        'event_node_uid', 'event_boot_id', 'event_file', 'event_file_sha256', 'event_line',
+        'event_raw_sha256', 'elapsed_lower_ns', 'elapsed_upper_ns', 'scientific_qualified'))
+    for row in rows:
+        slots = row['slots']
+        require(set(slots) == set(R04_CLOUD_SLOTS), 'R04 deployment slot set differs')
+        require(slots['kubectl_start'] == origin, 'R04 deployment common 0400 origin differs')
+        for slot in R04_CLOUD_SLOTS:
+            point = slots[slot]
+            require(point['status'] == 'enclosed', 'R04 deployment marker outside enclosure')
+            interval, source = point['interval'], point['source']
+            lower = analysis.integer(interval['lower_ns'])
+            upper = analysis.integer(interval['upper_ns'])
+            require(lower <= upper, 'R04 deployment marker bounds differ')
+            elapsed = (0, 0) if slot == 'kubectl_start' else (
+                lower-origin_upper, upper-origin_lower)
+            writer.writerow((coverage['run_id'], row['pod_uid'], row['pod_name'],
+                row['container_id'], row['sandbox_id'], slot, point['code'], '0400',
+                reference['clock'], reference['boot_id'], point['clock_id'], point['node_uid'],
+                point['boot_id'], source['file'], source['file_sha256'], source['line'],
+                source['raw_sha256'], *elapsed, 'false'))
+    return out.getvalue()
 
 # Fixed local collector reads keep a hundred identity queries inside one SSH
 # deadline. Every response remains raw evidence for controller-side validation.
