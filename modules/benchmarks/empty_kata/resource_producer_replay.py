@@ -107,7 +107,8 @@ def _scope(inputs):
                    if namespace else declaration.local_name)
     reference = f"{authority}/{destination.rsplit(':', 1)[0]}@{metrics.R04_CAPTURE_LEAF}"
     invocation = inputs.document('infrastructure.invocation')
-    require(invocation['registry_port'] == port and invocation['registry_namespace'] == namespace,
+    require(invocation['registry_port'] == port
+            and invocation.get('registry_namespace') == namespace,
             'R04 private registry authority differs')
     pins = inputs.read('infrastructure.guest_known_hosts', 16*1024).decode('ascii').splitlines()
     ips = {line.split()[0] for line in pins}
