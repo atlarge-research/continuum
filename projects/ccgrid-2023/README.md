@@ -21,6 +21,17 @@ These four canonical inputs preserve the selected deployment cases and their sou
 
 The archives omit VM memory. These inputs select 4 GiB for controllers, cloud workers and edge-large workers, 2 GiB for edge-small and Mist workers, and 1 GiB for senders. Cloud and edge-large each require 51 guests and 84 nominal vCPUs. Edge-small requires 31 guests and 44 nominal vCPUs. Mist requires 20 guests and 30 nominal vCPUs. Reserve a complete simultaneous allocation with host overhead before collection. Managed publisher groups are contiguous in canonical VM order, four per cloud or edge-large worker and two per edge-small worker. Mist's explicit pairs connect processing VMs 1–10 to sender VMs 11–20 respectively.
 
+The offline QEMU placement calculation used 20 physical cores per observed host and the selected unpinned policy. Cloud and edge-large each total 64 quota-equivalent CPUs. With node1–node3, that exceeds the 60 observed physical cores before host overhead. Adding node4 would leave 16 quota-equivalent CPUs of aggregate headroom before overhead, with a maximum allocation of 16.5 quota-equivalent CPUs on one host. Node4 maintenance and live capacity admission remain pending.
+
+| Case | Guest addresses | Base addresses on four hosts | Base addresses on three hosts | Directed policies |
+| --- | ---: | ---: | ---: | ---: |
+| Cloud | 51 | 8 | 6 | 990 |
+| Edge-large | 51 | 9 | 7 | 990 |
+| Edge-small | 31 | 9 | 7 | 550 |
+| Mist | 20 | 4 | 3 | 20 |
+
+The private placement receipt is indexed in the [release handoff](../../docs/rework_release_handoff.md#ccgrid-figure-6-offline-capacity--november-27-2026). Its example addresses are unreserved. Before launch, verify live capacity and ownership on each host, admit the workload and base addresses, verify tool and registry inputs, and reserve time for directed policy setup and native readback. Mist keeps its 1.5-CPU container limit within a VM whose configured quota is one CPU-equivalent. Verify both settings on the live case.
+
 All inputs select 5 Hz for 300 seconds and one application per worker, with publisher limits of 1 CPU/1 GiB. Cloud and edge-large request and limit each worker application to 3.5 CPUs and 3,500 MiB (3.41796875 GiB). Edge-small uses 1.5 CPUs and 1,500 MiB (1.46484375 GiB). These select three and one interpreter processes per managed worker respectively. Each managed worker receives 6,000 nominal images in the cloud or edge-large case, or 3,000 in edge-small. Mist selects 1.5 CPUs and 1.5 GiB per Docker worker with two interpreter processes and 1,500 nominal images per pair. Effective VM quotas, container limits and concurrency require independent native evidence.
 
 Every case retains archived `cpu_pin: false`, `netperf: false`, deletion and 4g emulation. Edge-large overrides edge–endpoint average latency, jitter and throughput to 30 ms, 5 ms and 7.21 Mbps. Edge-small and cloud use the unmodified preset. Mist replaces the archived edge-tier workers at quota 0.75 with the selected endpoint-tier workers at quota 0.5. Its explicit pairs use the archived edge–endpoint 4g values in both directions, with 7.5-ms delay, 2.5-ms jitter and 7.21 Mbps. Independent directed-link evidence remains required when netperf is disabled.
