@@ -686,6 +686,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 PIN['config_digest'], {}, REF, 'software:kata', boot=UID, applications=100)
             state = {'job': None, 'snapshot': 0}
             causal_events = []
+            resource_completions = []
             def observe(records):
                 self.assertLessEqual(len(records), 16)
                 self.assertTrue(all(run.current['records'][row['cri']['pod_uid']] is row
@@ -693,7 +694,9 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 causal_events.extend(row['cri']['pod_uid'] for row in records)
             run.causal_capture = SimpleNamespace(
                 start_window=lambda: causal_events.append('started'), observe_starts=observe,
-                check_window=lambda: None, resource_due=lambda: None)
+                check_window=lambda: None, resource_due=lambda: None,
+                resources=SimpleNamespace(read_population=run.pods,
+                    complete=lambda record, serial: resource_completions.append((record, serial))))
             raw = (b'2026-11-23T12:00:00Z stdout F Start the application\n'
                    b'2026-11-23T12:03:00Z stdout F End the application\n')
             def pods():
@@ -763,6 +766,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             self.assertEqual(state['job']['spec']['completions'], 100)
             self.assertEqual(state['job']['spec']['parallelism'], 100)
             self.assertEqual(len(set(causal_events)-{'started'}), 100)
+            self.assertEqual(resource_completions, [(completion['job'], run.serial)])
 
     def test_kata_hundred_cleanup_waits_for_every_owned_sandbox_and_process(self):
         with tempfile.TemporaryDirectory() as temporary:
