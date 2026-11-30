@@ -1,5 +1,6 @@
 """Regressions for physical-worker identity and transport."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -8,6 +9,7 @@ import pwd
 import shutil
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -150,7 +152,7 @@ class PhysicalWorkerTests(unittest.TestCase):
             mock.patch.object(machine_module.subprocess, "Popen", side_effect=AssertionError),
             mock.patch.object(
                 machine_module, "_run_bounded_command",
-                return_value=[[[], ["Connection to worker closed."]]],
+                return_value=[[[], ["kex_exchange_identification: Connection closed by remote host"]]],
             ) as run,
             self.assertRaisesRegex(RuntimeError, "worker.local.*Connection"),
         ):
@@ -160,6 +162,46 @@ class PhysicalWorkerTests(unittest.TestCase):
         self.assertIn("ControlPath=none", argv)
         self.assertEqual(argv[-4:], ["--connect", "qemu:///system", "create",
                                      "'/run path/.continuum/domain_cloud0_operator.xml'"])
+
+    def test_vm_creates_bound_remote_concurrency_per_owner(self):
+        local = Machine("localhost", True)
+        first = Machine("operator@worker1.local", False)
+        second = Machine("operator@worker2.local", False)
+        owners = (local, first, second)
+        config = {"infrastructure": {"base_path": "/isolated"}}
+        expected = {owner.name: 6 if owner.is_local else 4 for owner in owners}
+        active = dict.fromkeys(expected, 0)
+        reached, excessive, release = (threading.Event() for _ in range(3))
+        lock = threading.Lock()
+
+        def create(owner, _config, argv, *, timeout_seconds):
+            self.assertEqual(timeout_seconds, 120)
+            self.assertEqual(argv[:4], ["virsh", "--connect", "qemu:///system", "create"])
+            with lock:
+                active[owner.name] += 1
+                if active[owner.name] > expected[owner.name]:
+                    excessive.set()
+                if all(active[name] >= minimum for name, minimum in expected.items()):
+                    reached.set()
+            self.assertTrue(release.wait(5))
+            with lock:
+                active[owner.name] -= 1
+            return [(["Domain created"], [])]
+
+        for owner in owners:
+            owner.cloud_names = [f"vm{index}" for index in range(6)]
+            owner.process_on_owner = mock.Mock(side_effect=(
+                lambda *args, owner=owner, **kwargs: create(owner, *args, **kwargs)))
+        with mock.patch.object(qemu.time, "sleep"), ThreadPoolExecutor(max_workers=1) as pool:
+            invocation = pool.submit(qemu.launch_vms, config, owners)
+            try:
+                self.assertTrue(reached.wait(5), "each owner should start a launch batch")
+                self.assertFalse(excessive.wait(0.2), "remote owner handshake fanout exceeded")
+            finally:
+                release.set()
+            invocation.result(timeout=5)
+        for owner in owners:
+            self.assertEqual(owner.process_on_owner.call_count, 6)
 
     def test_workspace_rejects_unverified_worker_using_fresh_ssh(self):
         owner = Machine("operator@worker.local", False)

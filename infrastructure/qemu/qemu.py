@@ -8,6 +8,7 @@ import base64
 import binascii
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 import hashlib
 from ipaddress import IPv4Address
@@ -19,6 +20,7 @@ from pathlib import Path
 import re
 import shlex
 import sys
+from threading import BoundedSemaphore
 import time
 from types import MappingProxyType
 from xml.etree import ElementTree
@@ -2449,22 +2451,26 @@ def launch_vms(config, machines):
     """Launch on the assigned owners without retrying ambiguous mutations."""
     logging.info("Start VMs")
     time.sleep(5)
+    owners = tuple(machines)
+    # Each active remote create holds a separate SSH connection to its physical owner.
+    remote_slots = {owner.name: BoundedSemaphore(4) for owner in owners if not owner.is_local}
 
     def launch(owner, name):
         path = os.path.join(config["infrastructure"]["base_path"], ".continuum",
                             f"domain_{name}.xml")
-        _single_process_result(
-            owner.process_on_owner(
-                config, ["virsh", "--connect", "qemu:///system", "create", path],
-                timeout_seconds=120,
-            ),
-            f"Launch of {name} on {owner.name}",
-        )
+        with remote_slots.get(owner.name, nullcontext()):
+            _single_process_result(
+                owner.process_on_owner(
+                    config, ["virsh", "--connect", "qemu:///system", "create", path],
+                    timeout_seconds=120,
+                ),
+                f"Launch of {name} on {owner.name}",
+            )
 
     with ThreadPoolExecutor(max_workers=16) as workers:
         jobs = [
             workers.submit(launch, owner, name)
-            for owner in machines
+            for owner in owners
             for name in (owner.cloud_controller_names + owner.cloud_names
                          + owner.edge_names + owner.endpoint_names)
         ]
