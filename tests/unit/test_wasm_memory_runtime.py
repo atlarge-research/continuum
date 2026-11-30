@@ -263,6 +263,64 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
                 self._bind_ten('crun-wamr', mutation, memory=True)
 
+    def test_wasmedge_memory_admits_only_ten_and_requires_exact_oci_hold(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+
+        options = {**descriptor.MEMORY_OPTIONS, 'arm': 'crun-wasmedge',
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        for changes in ({'pods': 100}, {'pods': 400}, {'sleep_time': 60}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
+        request = runtime.job('owned', {}, 'worker', REF, arm='crun-wasmedge', memory=True)
+        pod = request['spec']['template']['spec']
+        self.assertEqual(pod['runtimeClassName'], 'crun-wasmedge')
+        self.assertEqual(pod['containers'][0]['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+        self.assertNotIn('resources', pod['containers'][0])
+        self._bind_ten('crun-wasmedge', memory=True)
+        for mutation, error in (('runtime-owner', 'RuntimeClass ownership'),
+                                ('duplicate-hold', 'memory OCI hold'),
+                                ('short-hold', 'memory OCI hold'),
+                                ('plugin-oci', 'plugin override'),
+                                ('plugin-process', 'plugin override')):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
+                self._bind_ten('crun-wasmedge', mutation, memory=True)
+
+    def test_wasmedge_memory_normalizes_only_authenticated_volatile_map_text(self):
+        from modules.benchmarks.wasm_memory import memory_membership, runtime
+
+        arm = 'crun-wasmedge'
+        spec = runtime.wamr.check_runtime.crun_spec(arm)
+        library = spec['prefix']+'/lib/'+spec['library']
+        owner = 'software.module:wasmedge_addon'
+        class_info = runtime.wamr.runtime_class(owner, arm=arm)
+        class_info['metadata']['uid'] = UID
+        before = {'runtime_class': class_info, 'pods': {}, 'application_processes': {}}
+        for index in range(10):
+            cid = f'{index:064x}'
+            before['pods'][str(index)] = {'container_id': cid}
+            before['application_processes'][cid] = {
+                'plugin_environment_absent': True, 'host_pid': 1000+index, 'start_ticks': 30,
+                'wasmedge': {'pid': 1000+index, 'start_ticks': 30, 'mapped_inode': 100,
+                             'mapped_device': 8, 'library_sha256': spec['library_sha256'],
+                             'library_path': library,
+                             'maps': f'1000-2000 r-xp 00000000 00:08 100 {library}\n'}}
+        after = deepcopy(before)
+        engine = after['application_processes'][cid]['wasmedge']
+        engine['maps'] += '9000-a000 rw-p 00000000 00:00 0 [stack]\n'
+        self.assertTrue(memory_membership.binding_matches(arm, before, after, runtime_owner=owner))
+        for raw in ('no library', f'1000-2000 r-xp 00000000 00:09 100 {library}\n',
+                    engine['maps']+f'2000-3000 r--p 00000000 00:08 100 /foreign/{spec["library"]}\n'):
+            bad = deepcopy(after)
+            bad['application_processes'][cid]['wasmedge']['maps'] = raw
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, 'WasmEdge mapping'):
+                memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
+        for field, value in (('plugin_environment_absent', False), ('start_ticks', 31)):
+            bad = deepcopy(after)
+            bad['application_processes'][cid][field] = value
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
+
     def test_private_dense_loaded_phase_uses_its_bounded_extended_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
@@ -1019,11 +1077,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 'artifacts': {'experiment.lock': {'path': lock_path.name,
                     'size': len(lock.serialized), 'sha256': fingerprint}}}
             read = memory_clock._artifact_reader(root, result)
-            self.assertEqual(memory_membership._locked_wamr_owner(read, result),
+            self.assertEqual(memory_membership._locked_crun_owner(read, result),
                              'software.module:'+addon.id)
             result['artifacts']['experiment.lock']['path'] = 'benchmark/experiment.lock'
             with self.assertRaisesRegex(ValueError, 'artifact path differs'):
-                memory_membership._locked_wamr_owner(read, result)
+                memory_membership._locked_crun_owner(read, result)
 
     def test_dense_native_batch_reuses_current_route_process_task_and_raw_validators(self):
         self._bind_ten('runc-python', dense=True)
@@ -2394,6 +2452,36 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         saved = json.loads((run.directory/'benchmark/completed.json').read_bytes())
                         self.assertEqual(saved['application_started'], 10)
 
+    def test_wasmedge_memory_preserves_known_generations_on_failed_rebind(self):
+        from modules.benchmarks.wasm_memory import memory_membership
+
+        for complete in (True, False):
+            with self.subTest(complete=complete), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), arm='crun-wasmedge', memory=True)
+                original = {'pods': {'before': {'sandbox_id': 'first'}}}
+                replacement = {'pods': {'after': {'sandbox_id': 'second'}}}
+                run.cri = original['pods']
+                run.proof = original
+
+                def bind(_rows, *, after):
+                    self.assertTrue(after)
+                    run.cri = replacement['pods']
+                    if not complete:
+                        raise ValueError('unfinished native rebind')
+                    run.proof = replacement
+
+                with (patch.object(run, 'memory_running', return_value=[{}]*10),
+                      patch.object(run, 'snapshot'),
+                      patch.object(run, 'node_identities'),
+                      patch.object(run, 'bind', side_effect=bind),
+                      patch.object(memory_membership, 'binding_matches', return_value=False),
+                      self.assertRaises(ValueError)):
+                    run.execute_memory()
+                self.assertEqual(run.proof, original)
+                self.assertEqual(run.cri, {**original['pods'], **replacement['pods']})
+                self.assertEqual(run.cleanup_rebind, replacement if complete else None)
+                self.assertEqual(run.cleanup_rebind_incomplete, not complete)
+
     def test_local_archive_pin_preserves_exact_python_leaf_and_rejects_wrong_identity(self):
         from modules.benchmarks.wasm_memory import descriptor
         options = {**descriptor.OPTIONS, 'image_pins': {'worker': {
@@ -2712,8 +2800,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     if (mutation == 'cid-entrypoint' and not sandbox
                         or mutation == 'sid-entrypoint' and sandbox):
                         entrypoint = '/main.wasm' if sandbox else '/pause'
-                    environment = (['WASMEDGE_PLUGIN_PATH=/foreign']
-                                   if mutation == 'plugin-oci' else [f'SLEEP_TIME={hold}'])
+                    environment = [f'SLEEP_TIME={hold}']
+                    if mutation == 'plugin-oci':
+                        environment.append('WASMEDGE_PLUGIN_PATH=/foreign')
                     if mutation == 'duplicate-hold':
                         environment.append('SLEEP_TIME=6000')
                     if mutation == 'short-hold':
@@ -2858,7 +2947,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                              10 if run.memory or arm in (
                                  'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python')
                              else 0)
-            if run.memory and arm == 'crun-wamr':
+            if run.memory and arm in ('crun-wamr', 'crun-wasmedge'):
                 self.assertEqual(run.proof['runtime_class'], api)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')

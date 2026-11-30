@@ -31,7 +31,7 @@ from modules.benchmarks.image_classification.resources import _quantity
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import (
-    DENSE_ARMS, OPTIONS, memory_densities, resolve_options,
+    CRUN_MEMORY_ARMS, DENSE_ARMS, OPTIONS, memory_densities, resolve_options,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -510,6 +510,9 @@ def planned_scope(experiment, plan):
     if memory and arm == 'crun-wamr':
         require(capture_path(metrics_option) is None or count == capture_count == 400,
                 'WAMR memory requires stock Metrics Server or the exact private 400-Pod producer')
+    if memory and arm == 'crun-wasmedge':
+        require(metrics_option == {'kubelet_insecure_tls': True},
+                'WasmEdge memory requires the exact stock Metrics Server scope')
     if capture_count is not None:
         require(memory and count == capture_count and r12_capture_supported(arm, count),
                 f'capture requires the {capture_count}-Pod R12 memory pilot')
@@ -1803,15 +1806,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             'WAMR smart routing annotation or entrypoint differs')
                     require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
                             'WAMR sandbox does not use the pinned native pause image')
-                    if self.arm == 'crun-wamr' and self.memory and identifier == cid:
+                    if self.arm in CRUN_MEMORY_ARMS and self.memory and identifier == cid:
                         process_spec = info['Spec']['process']
                         environment = process_spec['env']
+                        engine = 'WAMR' if self.arm == 'crun-wamr' else 'WasmEdge'
                         require(arguments == ['/main.wasm'] and process_spec['cwd'] == '/'
                                 and isinstance(environment, list)
                                 and all(isinstance(value, str) for value in environment)
                                 and [value for value in environment
                                      if value.partition('=')[0] == 'SLEEP_TIME']
-                                == ['SLEEP_TIME=6000'], 'WAMR memory OCI hold differs')
+                                == ['SLEEP_TIME=6000'], engine+' memory OCI hold differs')
                     if self.arm == 'crun-wasmedge' and identifier == cid:
                         environment = info['Spec']['process'].get('env', [])
                         require(isinstance(environment, list) and all(isinstance(value, str)
@@ -1929,7 +1933,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                       'containerd': containers, 'loaded_configuration': config}
         if self.arm == 'crun-python':
             self.proof['native_crun'] = native_crun
-        if (native_batch or self.memory) and self.arm == 'crun-wamr':
+        if ((native_batch and self.arm == 'crun-wamr')
+                or (self.memory and self.arm in CRUN_MEMORY_ARMS)):
             self.proof['runtime_class'] = actual
         self.save('after.runtime-proof.json' if after else 'runtime-proof.json',
                   canonical_json(self.proof))
@@ -2119,7 +2124,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                                       runtime_owner=self.runtime_owner),
                     'memory native task/process/runtime identity changed')
         except BaseException:
-            if self.arm == 'crun-wamr':
+            if self.arm in CRUN_MEMORY_ARMS:
                 self.cleanup_rebind_incomplete = self.proof is initial
                 if not self.cleanup_rebind_incomplete:
                     self.cleanup_rebind = self.proof
@@ -2180,7 +2185,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         time.sleep(.5)
                         continue
                     require(not self.cleanup_rebind_incomplete,
-                            'WAMR rebind incomplete; all process generations are unverified')
+                            'Memory rebind incomplete; all process generations are unverified')
                     self.save('cleanup.json', canonical_json({'job_uid': self.uid,
                         'pod_uids': self.pod_uids, 'sandbox_ids': sorted(owned), 'absent': True}))
                     return
@@ -2369,6 +2374,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 if not run.memory else ('R12DenseWamrMemoryDevelopmentPilot'
                     if run.arm == 'crun-wamr' and run.dense_memory
                     else 'R12WamrMemoryDevelopmentPilot' if run.arm == 'crun-wamr'
+                    else 'R12CrunWasmEdgeMemoryDevelopmentPilot' if run.arm == 'crun-wasmedge'
                     else 'R12DensePythonRuncMemoryDevelopmentPilot' if run.dense_memory
                     else 'R12PythonRuncMemoryDevelopmentPilot'),
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',

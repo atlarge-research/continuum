@@ -1,0 +1,36 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: wasm-r12-local
+  software: wasm-r12-crun-wasmedge-local
+run:
+  targets: [infrastructure, software, benchmark]
+infrastructure:
+  clusters:
+    - id: cloud
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 8
+            memory_gb: 100
+            cpu_quota: 1.0
+  network:
+    emulation: false
+benchmark:
+  id: r12-crun-wasmedge-memory
+  type: wasm_memory
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    arm: crun-wasmedge
+    pods: 10
+    pass: memory
+    sleep_time: 6000
+    image_pins:
+      worker:
+        source_ref: docker.io/macko99vu/wasmrust@sha256:84bad8b4bd4b606fa9b959e94ab0ecdb6fee17d9d6eba5fc5ff218feb5c05ba0
+        config_digest: sha256:ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398

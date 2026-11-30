@@ -11,6 +11,7 @@ from resource_manager.owned_plan import ModuleInvocation
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
+CRUN_MEMORY_ARMS = ('crun-wamr', 'crun-wasmedge')
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'
@@ -23,7 +24,9 @@ WAMR_PIN = {'source_ref': 'docker.io/macko99vu/wasmrust@sha256:'
 
 def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
-    return (10, 100, 400) if arm in DENSE_ARMS else ()
+    if arm in DENSE_ARMS:
+        return (10, 100, 400)
+    return (10,) if arm in CRUN_MEMORY_ARMS else ()
 
 
 def resolve_options(options, path, key):

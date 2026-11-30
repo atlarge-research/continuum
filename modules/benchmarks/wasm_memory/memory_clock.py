@@ -6,6 +6,7 @@ import time
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import clock
+from modules.benchmarks.wasm_memory.descriptor import memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -316,7 +317,7 @@ def replay(directory, phase):
         result = result_bundle.load_result_bundle(directory)
         arm = result['resolved_inputs']['arm']
         analysis.require(phase in PHASES and result['procedure_id'] == 'wasm_memory'
-                         and arm in ('runc-python', 'crun-wamr')
+                         and 10 in memory_densities(arm)
                          and result['resolved_inputs'] == {'arm': arm, 'pods': 10,
                              'pass': 'memory', 'sleep_time': 6000}, 'R12 memory control differs')
         _replay_phase(_artifact_reader(directory, result), result, phase, report)
