@@ -288,6 +288,55 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 runtime.prepare(context)
             backend.assert_not_called()
 
+    def test_private_clock_witness_admits_only_fresh_local_one_pod(self):
+        from modules.benchmarks.empty_kata import runtime as empty_kata
+        from modules.runtime_dispatch import load_benchmark_runtime
+        from modules.software.kube_kata import artifact
+
+        option = {'path': '/operator/witness', 'sha256': artifact.WITNESS_SHA256}
+        experiment, lock = self.resolved(extra_options={'clock_witness': option})
+        with self.assertRaises(ValueError):
+            load_software_runtimes(experiment, lock.plan, repo_root=ROOT)
+        directory = Path(experiment.provider.config['base_path']).parent
+        env_file = directory/'environment.yaml'
+        env = yaml.safe_load(env_file.read_bytes())
+        config = env['provider']['config']
+        config.update(cpu_pin=True, delete_on_exit=True, guest_release='22.04', netperf=False)
+        env_file.write_text(yaml.safe_dump(env))
+        canonical = (ROOT/'configs/experiments/parity/qemu_kube_kata_empty_startup'
+                     /'01_kube_kata_empty_pod.yaml')
+        case = yaml.safe_load(canonical.read_bytes())
+        case['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+        case['benchmark']['config']['applications_per_worker'] = 1
+        fixture = directory/'experiment.yaml'
+        fixture.write_text(yaml.safe_dump(case))
+        current = resolve_experiment(fixture)
+        prepared = prepare_lock(current)
+        self.assertEqual(load_benchmark_runtime(prepared, repo_root=ROOT).procedure_id,
+                         'empty_kata')
+        self.assertEqual(len(load_software_runtimes(current, prepared.plan, repo_root=ROOT)), 1)
+        self.assertIn('clock-witness.json', empty_kata.result_roles({
+            'applications_per_worker': 1, 'clock_witness_sha256': artifact.WITNESS_SHA256}))
+        self.assertNotIn('clock-witness.json', empty_kata.result_roles({
+            'applications_per_worker': 1}))
+        case['benchmark']['config']['applications_per_worker'] = 100
+        fixture.write_text(yaml.safe_dump(case))
+        dense = resolve_experiment(fixture)
+        with self.assertRaisesRegex(ValueError, 'fresh local one-Pod'):
+            load_benchmark_runtime(prepare_lock(dense), repo_root=ROOT)
+
+    def test_private_clock_wrapper_is_exact_and_only_for_qemu(self):
+        _descriptor, runtime = self.modules()
+        nonce = '9'*32
+        context = SimpleNamespace(evidence_root=Path('/invocation')/nonce/'software/module-2')
+        self.assertEqual(runtime._witness_nonce(context), nonce)
+        task = ROOT/'roles/resource_manager/kata_containers/tasks/clock_witness.yml'
+        recipe = yaml.safe_load(task.read_bytes())
+        wrapper = recipe[-1]['ansible.builtin.copy']['content'].replace(
+            '{{ rm_kata_containers_clock_witness_nonce }}', nonce)
+        self.assertEqual(wrapper, runtime._shim_wrapper('qemu', nonce))
+        self.assertEqual(runtime._shim_wrapper('fc', nonce), runtime._shim_wrapper('fc'))
+
     def test_public_archive_reader_refuses_corruption_and_links(self):
         from modules.software.kube_kata import artifact
         with tempfile.TemporaryDirectory() as directory:

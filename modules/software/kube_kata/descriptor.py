@@ -8,7 +8,7 @@ from input.configuration.descriptor_discovery import (
     ModuleDescriptor, ModuleKind, resolve_image_pins,
 )
 from input.configuration.image_requirements import ImageDeclaration
-from modules.software.kube_kata.artifact import resolve_option
+from modules.software.kube_kata.artifact import resolve_clock_witness, resolve_option
 from modules.software.kube_kata import metrics
 from modules.software.kubecontrol import descriptor as kubecontrol
 from modules.software.kubernetes import descriptor as kubernetes
@@ -31,7 +31,8 @@ def _resolve_options(options, path, key):
         validation_utils.fail(path, key,
                               "supports runc/overlayfs, kata-qemu overlayfs/devmapper, "
                               "or kata-fc/devmapper")
-    extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics", "pod_capacity"}
+    extra = {"runtime", "runtime_filesystem", "kata_artifact", "resource_metrics", "pod_capacity",
+             "clock_witness"}
     base = {name: value for name, value in options.items() if name not in extra}
     roles = KUBE_ROLES | ({"jaeger"} if arm != "runc" else set())
     metrics_option = metrics.resolve_option(options['resource_metrics']) \
@@ -55,6 +56,10 @@ def _resolve_options(options, path, key):
         resolved["kata_artifact"] = resolve_option(options.get("kata_artifact"))
     elif "kata_artifact" in options:
         validation_utils.fail(path, f"{key}.kata_artifact", "runc does not install Kata or Jaeger")
+    if 'clock_witness' in options:
+        if (arm, filesystem) != ('kata-qemu', 'overlayfs'):
+            validation_utils.fail(path, key+'.clock_witness', 'requires Kata-QEMU overlayfs')
+        resolved['clock_witness'] = resolve_clock_witness(options['clock_witness'])
     if metrics_option is not None:
         if metrics.r12_capture_pods(metrics_option) is not None and arm != 'runc':
             validation_utils.fail(path, f'{key}.resource_metrics', 'R12 capture requires runc')

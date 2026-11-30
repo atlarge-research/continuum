@@ -76,6 +76,10 @@
           KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/configuration-{{ item }}.toml /opt/kata/bin/containerd-shim-kata-v2 "$@"
       loop: [qemu, fc]
 
+    - name: Install the explicit private clock witness in the owned QEMU guest
+      ansible.builtin.include_tasks: clock_witness.yml
+      when: rm_kata_containers_clock_witness is defined
+
     - name: Prepare only the selected worker owned devmapper pool and boot ordering
       ansible.builtin.include_tasks: devmapper.yml
       when: rm_kata_containers_runtime_filesystem == 'devmapper'

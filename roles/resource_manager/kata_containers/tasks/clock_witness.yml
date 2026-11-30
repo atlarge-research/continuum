@@ -1,0 +1,50 @@
+---
+- name: Require the exact private Kata-QEMU clock witness scope
+  ansible.builtin.assert:
+    that:
+      - rm_kata_containers_runtime == 'kata-qemu'
+      - rm_kata_containers_runtime_filesystem == 'overlayfs'
+      - rm_kata_containers_clock_witness is match('^/')
+      - rm_kata_containers_clock_witness_nonce is match('^[0-9a-f]{32}$')
+
+- name: Copy the private witness into the current guest staging directory
+  ansible.builtin.copy:
+    src: "{{ rm_kata_containers_clock_witness }}"
+    dest: "{{ rm_kata_containers_stage.path }}/kata-clock-witness"
+    mode: "0600"
+
+- name: Hash the staged witness without following symlinks
+  ansible.builtin.stat:
+    path: "{{ rm_kata_containers_stage.path }}/kata-clock-witness"
+    checksum_algorithm: sha256
+    follow: false
+  register: rm_kata_containers_staged_witness
+
+- name: Require the exact private runtime derivative before installation
+  ansible.builtin.assert:
+    that:
+      - rm_kata_containers_staged_witness.stat.isreg
+      - not rm_kata_containers_staged_witness.stat.islnk
+      - rm_kata_containers_staged_witness.stat.size == 51253928
+      - rm_kata_containers_staged_witness.stat.checksum == 'bead5855ba3477c460d107bf1c8a85f1fcc7a2af2349df8ac16993924c4a42b2'
+
+- name: Install the verified private shim alongside the stock executable
+  ansible.builtin.copy:
+    src: "{{ rm_kata_containers_stage.path }}/kata-clock-witness"
+    dest: /opt/kata/bin/containerd-shim-kata-v2-r04-clock-witness
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Bind the exact QEMU wrapper and this invocation's witness nonce
+  ansible.builtin.copy:
+    dest: /usr/local/bin/containerd-shim-kata-qemu-v2
+    content: |
+      #!/bin/bash
+      CONTINUUM_R04_CLOCK_WITNESS={{ rm_kata_containers_clock_witness_nonce }} \
+      KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/configuration-qemu.toml \
+        exec /opt/kata/bin/containerd-shim-kata-v2-r04-clock-witness "$@"
+    owner: root
+    group: root
+    mode: "0755"

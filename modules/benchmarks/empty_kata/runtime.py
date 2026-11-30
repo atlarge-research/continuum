@@ -27,6 +27,7 @@ from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution
 from modules.benchmarks.empty import trace as raw_trace
+from modules.benchmarks.empty_kata import clock_witness
 from modules.benchmarks.empty_kata import trace
 from modules.benchmarks.empty_kata import timing_inputs
 from modules.benchmarks.empty_kata import resource_producer
@@ -36,7 +37,7 @@ from modules.benchmarks.wasm_memory import metrics_producer
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
-from modules.software.kube_kata.artifact import verify_archive
+from modules.software.kube_kata.artifact import WITNESS_EXECUTABLE, WITNESS_SHA256, verify_archive
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
 from modules.software.kube_kata.runtime import FIRECRACKER_SHA256, POOL_HELPER
 from modules.software.kubecontrol.runtime import (
@@ -58,6 +59,14 @@ ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
 HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json',
                       'timing-inputs.json')
+WITNESS_ROLES = ROLES+('clock-witness.json',)
+
+
+def result_roles(options):
+    """Keep the private witness mandatory only on its exact development route."""
+    if options.get('clock_witness_sha256') is not None:
+        return WITNESS_ROLES
+    return HUNDRED_ROLES if options.get('applications_per_worker') == 100 else ROLES
 
 
 def _ctr_registry_warnings(arguments, stderr, *, snapshotter='overlayfs'):
@@ -129,6 +138,14 @@ def planned_scope(experiment, plan):
                   and route in supported
                   and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
                   == {controller, worker}, 'Expected supported exact Kata runtime assignments')
+    if 'clock_witness' in software.config:
+        trace.require(selection.config['applications_per_worker'] == 1
+                      and route == ('kata-qemu', 'overlayfs')
+                      and experiment.run.targets == ('infrastructure', 'software', 'benchmark')
+                      and not provider.get('external_physical_machines')
+                      and software.config.get('resource_metrics') in (
+                          None, {'kubelet_insecure_tls': True}),
+                      'Private Kata clock witness requires the fresh local one-Pod route')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     action, = phase.actions
     trace.require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
@@ -223,7 +240,7 @@ def cri_identity(record, sandbox, pod, cid, reference, config_digest):
             'container_attempt': 0, 'sandbox_attempt': 0}
 
 
-def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu'):
+def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shim_path=SHIM):
     """Accept only the source-supported direct VMM-parent-shim relationship observed now."""
     # Bool is not a valid native start tick.
     # pylint: disable=unidiomatic-typecheck
@@ -233,7 +250,7 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu'):
                   'VMM/parent/KVM/boot identity differs')
     executable = FC_EXECUTABLE if runtime == 'kata-fc' else QEMU
     configuration = FC_CONFIG if runtime == 'kata-fc' else CONFIG
-    for record, path in ((vmm, executable), (shim, SHIM)):
+    for record, path in ((vmm, executable), (shim, shim_path)):
         trace.require(record['executable'] == path
                       and record['executable_sha256'] == hashes[path]
                       and type(record['start_ticks']) is int and record['start_ticks'] > 0,
@@ -293,6 +310,7 @@ class _Run:
     phase_deadline: float | None = None
     runtime: str = 'kata-qemu'
     snapshotter: str = 'overlayfs'
+    shim_path: str = SHIM
     node_artifact: NodeArtifact | None = None
     causal_capture: object | None = None
 
@@ -620,7 +638,7 @@ class _Run:
             ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')),
             cid, sid)
         native = process_identity(self.native({'pid': pid}), pid, sid, self.boot, self.hashes,
-                                  runtime=self.runtime)
+                                  runtime=self.runtime, shim_path=self.shim_path)
         self.proof = {'current': identity, 'job_uid': self.current['uid'],
                       'nodes': self.node_identities,
                       'containerd': containers, 'processes': native,
@@ -1070,13 +1088,23 @@ class _Run:
                 '--show-error', '--max-time', '10', 'http://127.0.0.1:16686/api/traces?'+query)))
             if document['data']:
                 selected = trace.anchor(document, current['container_id'], current['sandbox_id'])
+                exact = '/api/traces/'+selected['trace_id']
+                private = self.shim_path == WITNESS_EXECUTABLE
+                if private:
+                    exact += '?raw=true'
                 complete = json.loads(self.command(self.worker, ('curl', '--fail', '--silent',
                     '--show-error', '--max-time', '10',
-                    'http://127.0.0.1:16686/api/traces/'+selected['trace_id'])))
+                    'http://127.0.0.1:16686'+exact)))
                 final = trace.anchor(complete, current['container_id'], current['sandbox_id'])
                 trace.require(all(final[key] == selected[key]
                                   for key in ('trace_id', 'span_id', 'container_id', 'sandbox_id')),
                               'Current trace identity changed during exact-ID reread')
+                if private:
+                    operands = trace._r04_kata_operands(complete, final)
+                    observed = clock_witness.verify(complete, operands, self.proof,
+                                                    self.directory.name)
+                    observed['trace_receipt'] = self.artifacts[f'command-{self.serial:04d}.stdout']
+                    self.save('clock-witness.json', canonical_json(observed))
                 final['scope'] = 'current identity anchor only; no complete agent/timing claim'
                 self.save('trace-proof.json', canonical_json(final))
                 self.collector()
@@ -1181,6 +1209,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         hashes = archive_hashes(verify_archive(software.config['kata_artifact']))
         if options.get('runtime') == 'kata-fc':
             hashes[FC_EXECUTABLE] = FIRECRACKER_SHA256
+        if 'clock_witness' in software.config:
+            trace.require(guests[controller].owner_id == guests[worker].owner_id == 'local',
+                          'Private Kata clock witness requires one local deployment owner')
+            options['clock_witness_sha256'] = WITNESS_SHA256
+            hashes[WITNESS_EXECUTABLE] = WITNESS_SHA256
         (directory/'benchmark').mkdir(mode=0o700)
         image = bound['worker'][1]
         phase, = (phase for phase in plan.phases if phase.phase == 'software')
@@ -1197,6 +1230,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         run.applications = options['applications_per_worker']
         run.runtime = software.config.get('runtime', 'kata-qemu')
         run.snapshotter = software.config.get('runtime_filesystem', 'overlayfs')
+        if 'clock_witness_sha256' in options:
+            run.shim_path = WITNESS_EXECUTABLE
         run.save('protocol.json', canonical_json({
             'kind': ('KataHundredPodFunctionalDevelopmentProof' if run.applications == 100
                      else 'KataOnePodDevelopmentProof'), 'options': options,
@@ -1293,8 +1328,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                'trace.current_anchors': float(count if traced else 0)}
     if count == 100:
         metrics['kubernetes.observed_peak_running'] = float(run.peak_running if run else 0)
-    evidence = execution.BenchmarkExecution('empty_kata', options,
-        HUNDRED_ROLES if count == 100 else ROLES,
+    evidence = execution.BenchmarkExecution('empty_kata', options, result_roles(options),
         dict(run.artifacts) if run else {}, images, placements,
         {'applications.requested': count, 'applications.completed': count if completed else 0},
         metrics,
@@ -1307,10 +1341,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
 def finalize_result(completion):
     """Use the established portable result and deployment teardown receipt."""
     evidence = completion.benchmark
-    count = (evidence.resolved_inputs.get('applications_per_worker')
-             if isinstance(evidence, execution.BenchmarkExecution) else None)
+    if isinstance(completion.primary_failure, execution.BenchmarkFailure):
+        evidence = completion.primary_failure.evidence
+    options = evidence.resolved_inputs if isinstance(evidence, execution.BenchmarkExecution) else {}
     return execution.publish_completion(completion, procedure_id='empty_kata',
-        expected_artifact_roles=HUNDRED_ROLES if count == 100 else ROLES,
+        expected_artifact_roles=result_roles(options),
         missing_detail='Kata functional proof is missing',
         label='Kata functional development proof')
 
