@@ -590,6 +590,8 @@ def _startup_400_program():
 
 
 DENSE_STARTUP_400_NATIVE = _startup_400_program()
+DENSE_CRUN_PYTHON_NATIVE = DENSE_NATIVE.replace(
+    "q['arm'] in ('runc-python','crun-wamr')", "q['arm']=='crun-python'")
 
 
 def _dense_crun_native(arm, executable, mapping):
@@ -793,6 +795,17 @@ def check_python_options(info):
     require(len(wrapper) < 128 and base64.b64decode(options['value'], validate=True)
             == b'\x32'+bytes([len(wrapper)])+wrapper+b'\x48\x01',
             'native crun saved BinaryName/SystemdCgroup differs')
+
+
+def _python_route_commands(selected):
+    """Keep the saved native route probes on their original privilege paths."""
+    binary = selected['prefix']+'/bin/crun'
+    environment = ('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C', 'LC_ALL=C',
+                   'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+selected['prefix']+'/lib')
+    return (('sudo', '-n', 'cat', selected['wrapper']),
+            ('sudo', '-n', 'sha256sum', binary),
+            (*environment, selected['wrapper'], '--version'),
+            (*environment, '/usr/bin/ldd', '-r', binary))
 
 
 def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset(),
@@ -1483,6 +1496,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
                          'container_id': identifier.removeprefix('containerd://')})
         observer = DENSE_STARTUP_400_NATIVE if self.dense_startup_400 else {
+            'crun-python': DENSE_CRUN_PYTHON_NATIVE,
             'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
             'crun-wasmtime': DENSE_WASMTIME_NATIVE,
             'crun-wasmer': DENSE_WASMER_NATIVE}.get(self.arm, DENSE_NATIVE)
@@ -1532,7 +1546,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.save(prefix+name, raw)
             child.artifacts[name] = self.artifacts[prefix+name]
             return raw
-        child.command, child.save = command, save
+        if self.arm == 'crun-python':
+            allowed = _python_route_commands(wamr.check_runtime.crun_spec(self.arm))
+            def python_command(guest, arguments, *, payload=None, **kwargs):
+                # The native batch runs as root. The route probes keep their original argv.
+                if guest == self.worker and payload is None and tuple(arguments) in allowed:
+                    return self.command(guest, arguments, **kwargs)
+                return command(guest, arguments, payload=payload, **kwargs)
+            child.command = python_command
+        else:
+            child.command = command
+        child.save = save
         child.kube = self.kube
         child.bind(rows, expected_count=len(rows), native_batch=True, after=after)
         require(len(used) == total, 'dense batch has unexpected/unconsumed native records')
@@ -1763,7 +1787,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         and state['containerID'] == 'containerd://'+self.cri[uid]['container_id'],
                         'dense initial completion differs')
                 goodbye = ('Goodbye, World! #WASM-RUST'
-                           if self.arm in ('crun-wamr', *CRUN_DENSE_STARTUP_ARMS)
+                           if self.arm not in ('runc-python', 'crun-python')
                            else 'Goodbye, World!')
                 require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                         goodbye], 'dense completed application markers differ')
@@ -1968,20 +1992,19 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         native_crun = None
         if self.arm == 'crun-python':
             selected = wamr.check_runtime.crun_spec(self.arm)
-            wrapper = self.command(self.worker, ('sudo', '-n', 'cat', selected['wrapper']))
+            cat_wrapper, hash_binary, read_version, read_closure = _python_route_commands(selected)
+            wrapper = self.command(self.worker, cat_wrapper)
             require(wrapper == wamr.check_runtime.WRAPPER_BYTES.replace(
                 wamr.PREFIX.encode(), selected['prefix'].encode()), 'native crun wrapper differs')
             binary = selected['prefix']+'/bin/crun'
-            digest = self.command(self.worker, ('sudo', '-n', 'sha256sum', binary))
+            digest = self.command(self.worker, hash_binary)
             require(digest.decode().split() == [selected['sha256'], binary],
                     'native crun private binary hash differs')
-            environment = ('/usr/bin/env', '-i', 'PATH=/usr/bin:/bin', 'LANG=C', 'LC_ALL=C',
-                           'LD_BIND_NOW=1', 'LD_LIBRARY_PATH='+selected['prefix']+'/lib')
-            version = self.command(self.worker, (*environment, selected['wrapper'], '--version'))
+            version = self.command(self.worker, read_version)
             require(version.decode().startswith('crun version '+selected['version']+'\ncommit: '+
                     selected['commit']+'\n') and '+WASM:wamr' in version.decode(),
                     'native crun recovered version differs')
-            closure = self.command(self.worker, (*environment, '/usr/bin/ldd', '-r', binary))
+            closure = self.command(self.worker, read_closure)
             wamr.check_runtime.private_yajl(closure.decode(),
                                            Path(selected['prefix'])/'lib/libyajl.so.2')
             native_crun = {'path': binary, 'sha256': selected['sha256'],

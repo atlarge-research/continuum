@@ -11,7 +11,7 @@ from resource_manager.owned_plan import ModuleInvocation
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
-CRUN_DENSE_STARTUP_ARMS = ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
+CRUN_DENSE_STARTUP_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
 CRUN_MEMORY_ARMS = ('crun-wamr', 'crun-wasmedge')
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
