@@ -1044,6 +1044,36 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             self.assertEqual(proof['terminal_batches'], [])
             self.assertIn('dense-concurrency.json', run.artifacts)
 
+    def test_wasmedge_startup100_prioritizes_oldest_before_forming_native_batches(self):
+        for arm, expected in (('crun-wasmedge', list(range(11))),
+                              ('crun-wasmtime', list(reversed(range(11))))):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), arm=arm, count=100)
+                rows = [pod_reply(run, index) for index in reversed(range(11))]
+                for index, row in zip(reversed(range(11)), rows, strict=True):
+                    state = row['status']['containerStatuses'][0]['state']['running']
+                    state['startedAt'] = f'2026-11-30T14:00:{min(index, 7):02d}Z'
+                created = job_reply(run)
+                batches = []
+
+                def kube(*args, **_kwargs):
+                    return b'{"items":[]}' if args[0] == 'get' else json.dumps(created).encode()
+
+                def bind(batch):
+                    batches.append([row['metadata']['name'] for row in batch])
+                    if len(batches) == 2:
+                        raise ValueError('second native batch reached')
+
+                with (patch.object(run, 'dense_capacity'),
+                      patch.object(run, 'get_job', side_effect=[None, created]),
+                      patch.object(run, 'kube', side_effect=kube),
+                      patch.object(run, 'pods', return_value=rows),
+                      patch.object(run, 'dense_bind', side_effect=bind),
+                      self.assertRaisesRegex(ValueError, 'second native batch reached')):
+                    run.execute()
+                names = [f'r12-pod-{index}' for index in expected]
+                self.assertEqual(batches, [names[:8], names[8:]])
+
     def test_dense_wamr_admission_exact_native_bindings_and_realistic_batch_bounds(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         options = {**descriptor.OPTIONS, 'arm': 'crun-wamr', 'pods': 100,

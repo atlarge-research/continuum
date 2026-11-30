@@ -1842,7 +1842,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'bound': len(self.cri), 'completed': sum(row['status']['phase'] == 'Succeeded'
                                                           for row in rows)})
                 require(len(snapshots) <= 300, 'dense startup polling bound exhausted')
-                if self.dense_startup_400:
+                if (self.dense_startup_400
+                        or self.dense_crun_startup and self.arm == 'crun-wasmedge'):
                     pending.sort(key=dense_running_priority)
                 for offset in range(0, len(pending), 8):
                     self.dense_bind(pending[offset:offset+8])
@@ -2571,7 +2572,7 @@ def dense_owned_containers(containers, name, pod_uids, sandbox_ids, container_id
 
 
 def dense_running_priority(pod):
-    """Collect the oldest current API Running attempt first at density 400."""
+    """Order current Running attempts by start time and then Pod UID."""
     state, = pod['status']['containerStatuses']
     timestamp = analysis.timestamp(state['state']['running']['startedAt'])
     require(timestamp > 0, 'invalid Running container start time')
