@@ -11,6 +11,7 @@ from resource_manager.owned_plan import ModuleInvocation
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
+CRUN_DENSE_STARTUP_ARMS = ('crun-wasmedge', 'crun-wasmtime')
 CRUN_MEMORY_ARMS = ('crun-wamr', 'crun-wasmedge')
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
@@ -33,7 +34,7 @@ def startup_densities(arm):
     """Admit the startup densities proved or prepared for this runtime arm."""
     if arm == 'runc-python':
         return (10, 100, 400)
-    return (10, 100) if arm in (*DENSE_ARMS, 'crun-wasmedge') else (10,)
+    return (10, 100) if arm in (*DENSE_ARMS, *CRUN_DENSE_STARTUP_ARMS) else (10,)
 
 
 def resolve_options(options, path, key):

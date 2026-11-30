@@ -80,26 +80,26 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
             if edge:
                 require(process.get('plugin_environment_absent') is True,
                         'WasmEdge current process plugin override differs')
-                _check_wasmedge_mapping(maps, engine, selected['library'])
+                check_mapped_library(maps, engine, selected['library'], label)
             apps[cid] = {**process, key: engine}
         return {**proof, 'application_processes': apps}
 
     return stable(before) == stable(after)
 
 
-def _check_wasmedge_mapping(maps, engine, library):
-    """Bind every edge-engine /proc/maps row to the retained mapped device and inode."""
+def check_mapped_library(maps, engine, library, label):
+    """Bind every selected engine /proc/maps row to the retained device and inode."""
     rows = [line.split(maxsplit=5) for line in maps.splitlines() if library in line]
     require(rows and all(len(row) == 6 and row[5] == engine['library_path']
                 and re.fullmatch(r'[a-f0-9]+-[a-f0-9]+', row[0])
                 and re.fullmatch(r'[a-f0-9]+:[a-f0-9]+', row[3])
                 and re.fullmatch(r'[0-9]+', row[4]) for row in rows),
-            'WasmEdge mapping path/framing differs')
+            label+' mapping path/framing differs')
     device = engine['mapped_device']
     require(device < 2**64 and all(tuple(int(part, 16) for part in row[3].split(':')) ==
                 (os.major(device), os.minor(device))
                 and int(row[4]) == engine['mapped_inode'] for row in rows),
-            'WasmEdge mapping device/inode differs')
+            label+' mapping device/inode differs')
 
 
 def _listed(raw, resource):
