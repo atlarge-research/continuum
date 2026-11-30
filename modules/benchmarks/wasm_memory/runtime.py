@@ -590,6 +590,32 @@ def _startup_400_program():
 
 
 DENSE_STARTUP_400_NATIVE = _startup_400_program()
+
+
+def _timed_startup_400_program():
+    """Instrument the archived wave observer without changing its command records."""
+    program = DENSE_STARTUP_400_NATIVE.replace(
+        "q['action'] in ('bind','logs')", "q['action']=='bind'")
+    program = program.replace(
+        "out={'records':[]};deadline=time.monotonic()+15;remaining=1024*1024",
+        "out={'records':[],'worker_monotonic_ns':[]}\n"
+        "def stamp(stage): out['worker_monotonic_ns'].append([stage,time.monotonic_ns()])\n"
+        "stamp('entry');deadline=time.monotonic()+15;remaining=1024*1024")
+    for operand, stamp in (
+            ("        external(['crictl', 'info'])", "        stamp('cri-info')"),
+            ("            sandboxes.extend(sids)", "            stamp('native-'+str(offset//4))"),
+            ("            observe(READER, {'action': 'log', 'path': path})",
+             "        stamp('inline-'+str(offset//4))"),
+            ("        external(['ctr', '--address', '/run/containerd/containerd.sock', "
+             "'-n', 'k8s.io', 'tasks', 'list'])", "        stamp('tasks')"),
+            ("                          'arm': q['arm'], 'task_pids': sorted(pids), "
+             "'shim_path': ''})", "        stamp('runtime')")):
+        program = program.replace(operand+'\n', operand+'\n'+stamp+'\n')
+    return program.replace('\nprint(json.dumps(out,sort_keys=True))',
+                           "\nstamp('pre-serialize')\nprint(json.dumps(out,sort_keys=True))")
+
+
+DENSE_STARTUP_400_TIMED_NATIVE = _timed_startup_400_program()
 DENSE_CRUN_PYTHON_NATIVE = DENSE_NATIVE.replace(
     "q['arm'] in ('runc-python','crun-wamr')", "q['arm']=='crun-python'")
 
@@ -1041,6 +1067,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     producer_bytes: int = 0
     dense_producer: bool = False
     dense_batches: list = field(default_factory=list)
+    startup_400_timings: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
     dense_processes: set = field(default_factory=set)
     dense_idle_empty: int | None = None
@@ -1188,14 +1215,28 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'get', '--raw', memory_clock.METRICS_PODS)):
                 transport['stdout_limit'] = DENSE_400_METRICS_LIMIT
                 stdout['stream_limit'] = DENSE_400_METRICS_LIMIT
+        timing = None
+        if self.startup_400_timings and not producer and guest == self.worker and tuple(
+                arguments) == ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                               DENSE_STARTUP_400_TIMED_NATIVE):
+            timing = self.startup_400_timings[-1]
+            timing.update(receipt=name, capture_failure=False, capture_begin_ns=time.monotonic_ns())
         try:
-            code, output, error = execution.capture(argv, payload, min(timeout, remaining),
-                                                     **transport)
+            try:
+                code, output, error = execution.capture(argv, payload, min(timeout, remaining),
+                                                         **transport)
+            finally:
+                if timing is not None:
+                    timing['capture_end_ns'] = time.monotonic_ns()
         except execution.CaptureFailure as failure:
+            if timing is not None:
+                timing['capture_failure'] = True
             if producer:
                 record_result(None, failure)
             self.save(name+'.stdout', failure.stdout, **stdout)
             self.save(name+'.stderr', failure.stderr, producer=producer)
+            if timing is not None:
+                timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
             raise
         if producer:
             record_result(code)
@@ -1203,6 +1244,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.save(name+'.stderr', error, producer=producer)
         if not producer:
             record_result(code)
+        if timing is not None:
+            timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
         require(code == 0, 'native command failed')
         if error:
             if guest.vm_id == self.controller.vm_id and arguments[0] == '/usr/bin/kubectl':
@@ -1548,7 +1591,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'containerd://[0-9a-f]{64}', identifier), 'dense current container ID missing')
             pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
                          'container_id': identifier.removeprefix('containerd://')})
-        observer = DENSE_STARTUP_400_NATIVE if self.dense_startup_400 else {
+        observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
+                    else DENSE_STARTUP_400_NATIVE) if self.dense_startup_400 else {
             'crun-python': DENSE_CRUN_PYTHON_NATIVE,
             'shim-wasmtime': DENSE_SHIM_WASMTIME_NATIVE,
             'shim-wasmer': DENSE_SHIM_WASMER_NATIVE,
@@ -1866,6 +1910,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         finally:
             self.command = original
 
+    def timed_startup_bind(self, rows, pod_list):
+        """Retain the owner bracket for an attempted Python400 binding."""
+        timing = {'preceding_pod_list': pod_list, 'pods': len(rows),
+                  'bind_begin_ns': time.monotonic_ns()}
+        self.startup_400_timings.append(timing)
+        try:
+            self.dense_bind(rows)
+        finally:
+            timing['bind_end_ns'] = time.monotonic_ns()
+
     def execute_dense(self):
         """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
         require(not self.memory and self.count != 10
@@ -1911,6 +1965,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     time.sleep(1)
                     continue
                 rows = self.pods()
+                pod_list = f'command-{self.serial:04d}'
                 pending = []
                 for pod in rows:
                     uid, phase = pod['metadata']['uid'], pod['status']['phase']
@@ -1931,7 +1986,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         or self.scoped_startup_100 and self.arm == 'crun-wasmedge'):
                     pending.sort(key=dense_running_priority)
                 for offset in range(0, len(pending), 8):
-                    self.dense_bind(pending[offset:offset+8])
+                    batch = pending[offset:offset+8]
+                    if self.dense_startup_400:
+                        self.timed_startup_bind(batch, pod_list)
+                    else:
+                        self.dense_bind(batch)
                 if succeeded == self.count:
                     require(len(rows) == self.count and all(row['status']['phase'] == 'Succeeded'
                             for row in rows), 'dense terminal Pod union differs')
@@ -1992,6 +2051,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     primary.add_note('Dense concurrency receipt: '+str(error)[:512])
             if receipt_failure is not None:
                 raise receipt_failure
+            if self.startup_400_timings:
+                try:
+                    self.save('dense-startup-timings.json', canonical_json({
+                        'owner_clock': 'CLOCK_MONOTONIC', 'clock_qualified': False,
+                        'attempts': self.startup_400_timings}))
+                except (OSError, ValueError) as error:
+                    if primary is not None:
+                        primary.add_note('Dense timing receipt: '+str(error)[:512])
 
     def node_identities(self):
         """Bind the two actual Ready nodes, worker pod capacity, UID and boot continuity."""

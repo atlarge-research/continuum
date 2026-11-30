@@ -20,8 +20,8 @@ from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
 
 
 class WasmStartupNativeTests(unittest.TestCase):
-    def wave_scope(self, *, remaining=1024, seconds=4):
-        program = runtime.DENSE_STARTUP_400_NATIVE
+    def wave_scope(self, *, remaining=1024, seconds=4, program=None):
+        program = program or runtime.DENSE_STARTUP_400_NATIVE
         start = program.index('def retain(')
         stop = program.index('\ntry:', program.index('def observe(', start))
         scope = {'base64': base64, 'contextlib': contextlib, 'io': io,
@@ -105,6 +105,14 @@ class WasmStartupNativeTests(unittest.TestCase):
         self.assertEqual(sum(len(base64.b64decode(row[key]))
                              for row in (first, inline) for key in ('stdout', 'stderr')), 32)
 
+    def test_timing_keeps_existing_inline_capture_byte_cap(self):
+        scope = self.wave_scope(remaining=32, program=runtime.DENSE_STARTUP_400_TIMED_NATIVE)
+        with self.assertRaisesRegex(AssertionError, 'byte cap'):
+            scope['observe']("print('x'*32)", {})
+        row, = scope['out']['records']
+        self.assertTrue(row['output_truncated'])
+        self.assertEqual(len(base64.b64decode(row['stdout'])), 32)
+
     def test_wave_stops_stuck_sibling_on_observed_nonzero_exit(self):
         stuck = self.process_args("import time; time.sleep(30)")
         failed = self.process_args("import sys; sys.stderr.write('query error'); sys.exit(7)")
@@ -122,11 +130,16 @@ class WasmStartupNativeTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(runtime.DENSE_WASMEDGE_NATIVE.encode()).hexdigest(),
                          '6f34b6a1867a7e446ec6ec5fbe32948a8816fea8111b38827dfaa0508fdb06f7')
         native = runtime.DENSE_STARTUP_400_NATIVE
+        self.assertEqual(hashlib.sha256(native.encode()).hexdigest(),
+                         'a9fbd0238cefed7b215590d451b13089c7a37903a2e2b0d8fb76ec0e228656de')
         self.assertIn("q['arm']=='runc-python'", native)
         compile(native,'<python-startup400>','exec')
-        for count, memory, wanted in ((400,False,native), (100,False,runtime.DENSE_NATIVE),
-                                      (400,True,runtime.DENSE_NATIVE)):
-            with self.subTest(count=count,memory=memory), tempfile.TemporaryDirectory() as tmp:
+        for count, memory, action, wanted in (
+                (400, False, 'bind', runtime.DENSE_STARTUP_400_TIMED_NATIVE),
+                (400, False, 'logs', native), (100, False, 'bind', runtime.DENSE_NATIVE),
+                (400, True, 'bind', runtime.DENSE_NATIVE)):
+            with self.subTest(count=count,memory=memory,action=action), \
+                    tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.count,run.memory = count,memory
                 def command(guest, argv, *, payload, timeout):
@@ -137,4 +150,68 @@ class WasmStartupNativeTests(unittest.TestCase):
                     run.serial = 1
                     return run.save('command-0001.stdout', b'{"records":[{}]}')
                 with patch.object(run,'command',side_effect=command):
-                    run.dense_capture([pod_reply(run)], 'bind')
+                    run.dense_capture([pod_reply(run)], action)
+
+    def test_worker_stamps_preserve_native_records_and_close_held_prefix(self):
+        stub = """
+def external_wave(calls):
+    out['records'].extend(calls)
+    return [{'info': {'sandboxID': args[-1], 'pid': 42}} for args in calls]
+def external(args):
+    external_wave([args])
+def observe(program, request):
+    out['records'].append(request)
+    if fail and request.get('action')=='process': raise FileNotFoundError('held process')
+"""
+        request = {'arm':'runc-python','action':'bind','pods':[
+            {'pod_uid': f'a0000000-0000-0000-0000-{number:012d}', 'pod_name': f'pod-{number}',
+             'container_id': f'{number:064x}'} for number in range(1,9)]}
+        for failure in (False, True):
+            outputs = []
+            for observer in (runtime.DENSE_STARTUP_400_NATIVE,
+                             runtime.DENSE_STARTUP_400_TIMED_NATIVE):
+                tail = observer.index('\ntry:', observer.index('def observe('))
+                program = observer[:tail]+stub+observer[tail:]
+                stdout = io.StringIO()
+                with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
+                        contextlib.redirect_stdout(stdout):
+                    exec(compile(program,'<timed-startup400>','exec'), {'fail':failure})
+                outputs.append(json.loads(stdout.getvalue()))
+            original, timed = outputs
+            stamps = timed.pop('worker_monotonic_ns')
+            self.assertEqual(timed, original)
+            expected = (['entry', 'cri-info', 'native-0', 'pre-serialize'] if failure else
+                        ['entry', 'cri-info', 'native-0', 'inline-0', 'native-1', 'inline-1',
+                         'tasks', 'runtime', 'pre-serialize'])
+            self.assertEqual([name for name, _ in stamps], expected)
+            self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
+            self.assertEqual(len(timed['records']), 18 if failure else 59)
+
+    def test_owner_preserves_timed_transport_attempt_with_partial_stdout(self):
+        argv = ('sudo','-n','/usr/bin/python3','-I','-B','-c',
+                runtime.DENSE_STARTUP_400_TIMED_NATIVE)
+        for failed in (False, True):
+            with self.subTest(failed=failed), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count = 400
+                reply = (runtime.execution.CaptureFailure(TimeoutError('elapsed'), b'partial', b'')
+                         if failed else (0,b'complete',b''))
+                def bind(_rows):
+                    run.command(run.worker, argv, payload=b'{}', timeout=20)
+                with patch.object(run,'dense_bind',side_effect=bind), patch.object(
+                        runtime.execution,'capture',side_effect=[reply]):
+                    if failed:
+                        with self.assertRaises(runtime.execution.CaptureFailure):
+                            run.timed_startup_bind([pod_reply(run)], 'command-0032')
+                    else:
+                        run.timed_startup_bind([pod_reply(run)], 'command-0032')
+                timing, = run.startup_400_timings
+                self.assertEqual(timing['preceding_pod_list'], 'command-0032')
+                self.assertEqual(timing['receipt'], 'command-0001')
+                self.assertEqual(timing['capture_failure'], failed)
+                self.assertEqual('commands.jsonl' in run.artifacts, not failed)
+                self.assertEqual((run.directory/run.artifacts['command-0001.stdout']).read_bytes(),
+                                 b'partial' if failed else b'complete')
+                lifecycle = [timing[key] for key in ('bind_begin_ns', 'capture_begin_ns',
+                    'capture_end_ns', 'post_capture_receipts_end_ns', 'bind_end_ns')]
+                self.assertEqual(lifecycle, sorted(lifecycle))
