@@ -5,11 +5,14 @@ import re
 import time
 from urllib.parse import urlencode
 
+from input.configuration import resolved_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty.clock import owner_boot
+from modules.benchmarks.image_classification.runtime import _uid
 from modules.benchmarks.wasm_memory import memory_clock
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from modules.software.wasm_runtime import check_runtime, runtime as wasm_runtime
 from projects.columbo import analysis
 from projects.columbo.analysis import require
 
@@ -27,6 +30,50 @@ def route(run_id, resource, version=None):
     if version is not None:
         query.update(watch='true', resourceVersion=version, timeoutSeconds='3')
     return RESOURCES[resource][0]+'?'+urlencode(query)
+
+
+def binding_matches(arm, before, after, *, runtime_owner=None):
+    """Ignore only volatile maps text in the pinned WAMR process identity."""
+    if arm != 'crun-wamr':
+        return before == after
+
+    require(isinstance(runtime_owner, str) and runtime_owner.startswith('software.module:')
+            and bool(runtime_owner.removeprefix('software.module:').strip()),
+            'WAMR RuntimeClass owner unavailable')
+    selected = check_runtime.crun_spec(arm)
+    expected = wasm_runtime.runtime_class(runtime_owner, arm=arm)
+
+    def stable(proof):
+        runtime_class = proof['runtime_class']
+        metadata = runtime_class['metadata']
+        require(_uid(metadata['uid'])
+                and metadata['name'] == expected['metadata']['name']
+                and metadata['annotations'] == expected['metadata']['annotations']
+                and all(runtime_class[key] == expected[key]
+                        for key in ('apiVersion', 'kind', 'handler'))
+                and not runtime_class.get('overhead') and not runtime_class.get('scheduling'),
+                'WAMR RuntimeClass ownership unavailable')
+        containers = {row['container_id'] for row in proof['pods'].values()}
+        require(len(proof['pods']) == len(containers) == 10
+                and set(proof['application_processes']) == containers,
+                'WAMR application process set differs')
+        apps = {}
+        for cid, process in proof['application_processes'].items():
+            engine = dict(process['wamr'])
+            maps = engine.pop('maps')
+            require(isinstance(maps, str) and 0 < len(maps) <= 1024*1024,
+                    'WAMR raw process maps unavailable')
+            require(engine['pid'] == process['host_pid']
+                    and engine['start_ticks'] == process['start_ticks']
+                    and engine['library_sha256'] == selected['library_sha256']
+                    and engine['library_path'] == selected['prefix']+'/lib/'+selected['library']
+                    and type(engine['mapped_inode']) is int and engine['mapped_inode'] > 0
+                    and type(engine['mapped_device']) is int and engine['mapped_device'] >= 0,
+                    'WAMR mapped library/process identity differs')
+            apps[cid] = {**process, 'wamr': engine}
+        return {**proof, 'application_processes': apps}
+
+    return stable(before) == stable(after)
 
 
 def _listed(raw, resource):
@@ -241,6 +288,27 @@ def _phase_fence(data, phase, boot):
     return begin, end
 
 
+def _locked_wamr_owner(read, result):
+    raw = read('experiment.lock')
+    lock = analysis.decode(raw)
+    payload = lock['payload']
+    # pylint: disable=protected-access
+    require(result['lock_sha256'] == 'sha256:'+analysis.sha(raw)
+            and lock['kind'] == resolved_lock._KIND
+            and analysis.integer(lock['schema_version']) == resolved_lock._VERSION
+            and lock['payload_sha256'] == analysis.sha(canonical_json(payload)),
+            'R12 WAMR portable lock differs')
+    settings = payload['settings']
+    scope = result['resolved_inputs']
+    require(settings['benchmark']['type'] == 'wasm_memory'
+            and all(settings['benchmark']['config'][key] == value for key, value in scope.items()),
+            'R12 WAMR locked workload differs')
+    addon, = (row for row in settings['software']['modules'] if row['type'] == 'wasm_runtime')
+    require(set(addon['config']) == {'crun', 'libiwasm', 'libyajl'},
+            'R12 WAMR locked runtime addon differs')
+    return 'software.module:'+addon['id']
+
+
 def _verify(read, result, receipt):
     # Replay joins original list, watch, create, cleanup and capture roles.
     # pylint: disable=too-many-locals
@@ -248,7 +316,10 @@ def _verify(read, result, receipt):
             'R12 API membership capture failed')
     run_id = result['run_id'].replace('-', '')
     before = analysis.decode(read('runtime-proof.json'))
-    require(before == analysis.decode(read('after.runtime-proof.json')),
+    arm = result['resolved_inputs']['arm']
+    runtime_owner = _locked_wamr_owner(read, result) if arm == 'crun-wamr' else None
+    require(binding_matches(arm, before, analysis.decode(read('after.runtime-proof.json')),
+                            runtime_owner=runtime_owner),
             'R12 membership native proof changed')
     worker, = [row for row in result['placements'] if row['role'] == 'worker']
     controller, = [int(vm) for vm in before['nodes'] if vm != str(worker['vm_id'])]
@@ -336,8 +407,10 @@ def replay(directory):
     try:
         directory = Path(directory).absolute()
         result = result_bundle.load_result_bundle(directory)
-        require(result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == {
-                'arm': 'runc-python', 'pods': 10, 'pass': 'memory', 'sleep_time': 6000}
+        arm = result['resolved_inputs']['arm']
+        require(arm in ('runc-python', 'crun-wamr') and result['procedure_id'] == 'wasm_memory'
+                and result['resolved_inputs'] == {
+                    'arm': arm, 'pods': 10, 'pass': 'memory', 'sleep_time': 6000}
                 and result['outcome']['status'] == 'succeeded'
                 and result['workload_cleanup']['status'] == 'succeeded',
                 'R12 membership control or cleanup differs')

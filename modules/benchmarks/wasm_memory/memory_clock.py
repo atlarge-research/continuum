@@ -90,7 +90,8 @@ def _artifact_reader(directory, result):
     def read(role):
         nonlocal remaining
         record = result['artifacts'][role]
-        analysis.require(record['path'] == 'benchmark/'+role, 'R12 memory artifact path differs')
+        path = 'experiment_lock.json' if role == 'experiment.lock' else 'benchmark/'+role
+        analysis.require(record['path'] == path, 'R12 memory artifact path differs')
         raw = analysis.read_input(directory, {'path': record['path'], 'bytes': record['size'],
             'sha256': record['sha256'][7:]}, remaining, ROLE_CAP)
         remaining -= len(raw)
@@ -313,8 +314,10 @@ def replay(directory, phase):
     try:
         directory = Path(directory).absolute()
         result = result_bundle.load_result_bundle(directory)
+        arm = result['resolved_inputs']['arm']
         analysis.require(phase in PHASES and result['procedure_id'] == 'wasm_memory'
-                         and result['resolved_inputs'] == {'arm': 'runc-python', 'pods': 10,
+                         and arm in ('runc-python', 'crun-wamr')
+                         and result['resolved_inputs'] == {'arm': arm, 'pods': 10,
                              'pass': 'memory', 'sleep_time': 6000}, 'R12 memory control differs')
         _replay_phase(_artifact_reader(directory, result), result, phase, report)
     except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:

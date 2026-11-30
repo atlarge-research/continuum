@@ -21,15 +21,22 @@ WAMR_PIN = {'source_ref': 'docker.io/macko99vu/wasmrust@sha256:'
             'ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398'}
 
 
+def memory_densities(arm):
+    """Keep each admitted memory density bound to its runtime arm."""
+    if arm == 'runc-python':
+        return (10, 100, 400)
+    return (10,) if arm == 'crun-wamr' else ()
+
+
 def resolve_options(options, path, key):
     """Keep unimplemented arms, densities and memory passes out of native dispatch."""
     # JSON booleans cannot act as a requested Pod count.
     # pylint: disable=unidiomatic-typecheck
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     memory = options.get('pass') == 'memory'
-    expected = ({**MEMORY_OPTIONS, 'pods': options.get('pods')} if memory else
-                {**OPTIONS, 'arm': options.get('arm'), 'pods': options.get('pods')})
-    densities = ((10, 100, 400) if memory else
+    expected = {**(MEMORY_OPTIONS if memory else OPTIONS),
+                'arm': options.get('arm'), 'pods': options.get('pods')}
+    densities = (memory_densities(expected['arm']) if memory else
                  (10, 100) if expected['arm'] in DENSE_ARMS else (10,))
     if (values != expected or expected['arm'] not in (
             'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
