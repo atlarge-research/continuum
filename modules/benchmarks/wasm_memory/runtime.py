@@ -607,10 +607,13 @@ DENSE_WASMEDGE_PROCESS = WASMEDGE_PROCESS.replace("len(q['processes'])==10",
                                                 "1<=len(q['processes'])<=8")
 DENSE_WASMTIME_PROCESS = WASMTIME_PROCESS.replace("len(q['processes'])==10",
                                                 "1<=len(q['processes'])<=8")
+DENSE_WASMER_PROCESS = WASMER_PROCESS.replace("len(q['processes'])==10",
+                                            "1<=len(q['processes'])<=8")
 DENSE_WASMEDGE_NATIVE = _dense_crun_native(
     'crun-wasmedge', WASMEDGE_EXECUTABLE, DENSE_WASMEDGE_PROCESS)
 DENSE_WASMTIME_NATIVE = _dense_crun_native(
     'crun-wasmtime', WASMTIME_EXECUTABLE, DENSE_WASMTIME_PROCESS)
+DENSE_WASMER_NATIVE = _dense_crun_native('crun-wasmer', WASMER_EXECUTABLE, DENSE_WASMER_PROCESS)
 
 
 def require(condition, message):
@@ -1481,7 +1484,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                          'container_id': identifier.removeprefix('containerd://')})
         observer = DENSE_STARTUP_400_NATIVE if self.dense_startup_400 else {
             'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
-            'crun-wasmtime': DENSE_WASMTIME_NATIVE}.get(self.arm, DENSE_NATIVE)
+            'crun-wasmtime': DENSE_WASMTIME_NATIVE,
+            'crun-wasmer': DENSE_WASMER_NATIVE}.get(self.arm, DENSE_NATIVE)
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
             payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
@@ -1492,7 +1496,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         records, consumed = document['records'], set()
         observers = {raw_trace.NATIVE: DENSE_READER, WAMR_PROCESS: DENSE_WAMR_PROCESS,
                      WASMEDGE_PROCESS: DENSE_WASMEDGE_PROCESS,
-                     WASMTIME_PROCESS: DENSE_WASMTIME_PROCESS}
+                     WASMTIME_PROCESS: DENSE_WASMTIME_PROCESS,
+                     WASMER_PROCESS: DENSE_WASMER_PROCESS}
         def command(guest, arguments, *, payload=None, **_kwargs):
             expected = list(arguments)
             expected[-1] = observers.get(expected[-1], expected[-1])
@@ -2165,7 +2170,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 mapped = observed['processes'][cid]
                 if native_batch and self.dense_crun_startup:
                     maps = mapped.get('maps')
-                    label = 'WasmEdge' if self.arm == 'crun-wasmedge' else 'Wasmtime'
+                    label = 'WasmEdge' if engine == 'wasmedge' else engine.capitalize()
                     require(isinstance(maps, str) and 0 < len(maps) <= 1024*1024,
                             label+' raw process maps unavailable')
                     memory_membership.check_mapped_library(
