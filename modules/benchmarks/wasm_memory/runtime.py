@@ -31,7 +31,7 @@ from modules.benchmarks.image_classification.resources import _quantity
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import (
-    CRUN_MEMORY_ARMS, DENSE_ARMS, OPTIONS, memory_densities, resolve_options,
+    CRUN_MEMORY_ARMS, DENSE_ARMS, OPTIONS, memory_densities, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -51,6 +51,7 @@ ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json
 DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json',
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
+DENSE_400_STARTUP_ROLES = (*DENSE_ROLES, 'dense-worker-headroom.json')
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
                       'dense-memory-checkpoints.json')
@@ -70,6 +71,7 @@ DENSE_WAMR_400_CLEANUP_COMMANDS = 384
 DENSE_400_PORTABLE_LIMIT = 256 * 1024 * 1024
 DENSE_400_NATIVE_LIMIT = 248 * 1024 * 1024
 DENSE_400_CLEANUP_BYTES = 40 * 1024 * 1024
+DENSE_400_STARTUP_SUMMARY_BYTES = 4 * 1024 * 1024
 DENSE_400_SAMPLE_LIMIT = 176 * 1024 * 1024
 DENSE_400_LIST_LIMIT = 8 * 1024 * 1024
 DENSE_400_METRICS_LIMIT = 512 * 1024
@@ -513,16 +515,19 @@ def planned_scope(experiment, plan):
     if memory and arm == 'crun-wasmedge':
         require(metrics_option == {'kubelet_insecure_tls': True},
                 'WasmEdge memory requires the exact stock Metrics Server scope')
+    if not memory and count == 400:
+        require(metrics_option == {'kubelet_insecure_tls': True},
+                '400-Pod startup requires the exact stock Metrics Server scope')
     if capture_count is not None:
         require(memory and count == capture_count and r12_capture_supported(arm, count),
                 f'capture requires the {capture_count}-Pod R12 memory pilot')
-    if count == 400:
+    if memory and count == 400:
         require(capture_path(metrics_option) is None or capture_count == 400,
                 '400-Pod memory requires stock or exact private 400-Pod Metrics Server')
-    if dense_memory:
+    if dense_memory or count == 400:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
                 and not metrics_option.get('r12_selection_capture'),
-                'dense memory requires the 500-Pod /22 cohort and its admitted Metrics Server')
+                'dense workload requires the 500-Pod /22 cohort and its admitted Metrics Server')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     entry, = phase.actions
     require(plan.targets == experiment.run.targets and 'benchmark' in plan.targets
@@ -548,8 +553,7 @@ def preflight(prepared):
 
 def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=False):
     """Preserve the startup requests/hold; bound the maintained exact-count Job."""
-    counts = memory_densities(arm) if memory else (
-        (10, 100) if arm in DENSE_ARMS else (10,))
+    counts = (memory_densities if memory else startup_densities)(arm)
     require(type(count) is int and count in counts, 'unsupported Job density')
     request = {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
@@ -804,9 +808,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and self.count in memory_densities(self.arm))
 
     @property
+    def dense_startup_400(self):
+        """Select the isolated 400-Pod Python startup development route."""
+        return not self.memory and self.count == 400 and self.arm == 'runc-python'
+
+    @property
     def dense_400(self):
-        """Apply the separate native bounds for the 400-Pod memory workload."""
-        return self.dense_memory and self.count == 400
+        """Apply the separate native bounds for the admitted 400-Pod workloads."""
+        return self.dense_startup_400 or (self.dense_memory and self.count == 400)
 
     @property
     def native_command_limit(self):
@@ -1227,9 +1236,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(pool.num_addresses-3-len(consumers) >= self.count,
                 'insufficient current IPv4 PodCIDR headroom')
         allocated = node['status']['allocatable']
-        if self.dense_memory:
+        if self.dense_memory or self.dense_startup_400:
             require(int(allocated['pods']) == 500 and pool.prefixlen == 22,
-                    'dense memory worker does not expose the admitted 500-Pod /22 capacity')
+                    'dense worker does not expose the admitted 500-Pod /22 capacity')
         require(int(allocated['pods'])-len(active) >= self.count,
                 'insufficient current worker Pod slots')
         totals = {'cpu': _quantity('15m')*self.count, 'memory': _quantity('200Mi')*self.count}
@@ -1536,7 +1545,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_complete(self, rows):
         """Retain final native frames, with the same bound initial Start in each completed log."""
-        command, used, total, _native = self.dense_capture(rows, 'logs')
+        command, used, total, native = self.dense_capture(rows, 'logs')
+        completed_logs = {}
         original = self.command
         try:
             self.command = command
@@ -1551,18 +1561,24 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                            else 'Goodbye, World!')
                 require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                         goodbye], 'dense completed application markers differ')
-                raw = (self.directory/self.artifacts[uid+'.completed.application.cri']).read_bytes()
+                path = self.artifacts[uid+'.completed.application.cri']
+                raw = (self.directory/path).read_bytes()
                 markers = [line for line in raw.splitlines()
                            if line.split(b' ', 3)[-1] == b'Hello, World!']
                 require(len(markers) == 1 and hashlib.sha256(markers[0]).hexdigest() ==
                         self.dense_starts[uid]['raw_sha256'], 'dense initial Start changed')
+                if self.dense_startup_400:
+                    completed_logs[uid] = {'file': path, 'sha256': hashlib.sha256(raw).hexdigest()}
             require(len(used) == total, 'dense log batch has unexpected native records')
+            if self.dense_startup_400:
+                return {'native': native, 'logs': completed_logs}
         finally:
             self.command = original
 
     def execute_dense(self):
         """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
-        require(self.count == 100 and self.arm in DENSE_ARMS, 'dense startup not admitted')
+        require(self.arm in DENSE_ARMS and self.count in startup_densities(self.arm)
+                and self.count != 10, 'dense startup not admitted')
         self.dense_capacity()
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
         require(self.get_job() is None and not json.loads(self.kube('get', 'pods', '-l', selector,
@@ -1570,6 +1586,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.attempted = True
         reference_boot = owner_boot()
         before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        if self.dense_startup_400:
+            self.deadline = min(self.deadline, time.monotonic()+300)
         created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
                                                      payload=canonical_json(self.request))))
         after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -1580,8 +1598,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'owner_boot_id': reference_boot,
             'clock_qualified': False, 'request_sha256': hashlib.sha256(
                 canonical_json(self.request)).hexdigest()}))
-        self.deadline = min(self.deadline, time.monotonic()+300)
+        if not self.dense_startup_400:
+            self.deadline = min(self.deadline, time.monotonic()+300)
         completed, snapshots, primary = set(), [], None
+        terminal_batches = []
+        summary_limit = self.native_byte_limit
+        if self.dense_startup_400:
+            self.native_byte_limit -= DENSE_400_STARTUP_SUMMARY_BYTES
         try:
             while time.monotonic() < self.deadline:
                 record = self.get_job()
@@ -1613,6 +1636,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'bound': len(self.cri), 'completed': sum(row['status']['phase'] == 'Succeeded'
                                                           for row in rows)})
                 require(len(snapshots) <= 300, 'dense startup polling bound exhausted')
+                if self.dense_startup_400:
+                    pending.sort(key=dense_running_priority)
                 for offset in range(0, len(pending), 8):
                     self.dense_bind(pending[offset:offset+8])
                 if succeeded == self.count:
@@ -1620,13 +1645,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             for row in rows), 'dense terminal Pod union differs')
                     for offset in range(0, len(rows), 8):
                         batch = rows[offset:offset+8]
-                        self.dense_complete(batch)
+                        terminal = self.dense_complete(batch)
+                        if self.dense_startup_400:
+                            terminal_batches.append(terminal)
                         completed.update(row['metadata']['uid'] for row in batch)
                     require(len(self.cri) == len(self.pod_uids) == self.count
                             and set(self.cri) == set(self.pod_uids.values()) == completed,
                             'dense exact initial union or Job completion differs')
                     self.completed = self.count
                     self.proof['complete'] = True
+                    if self.dense_startup_400:
+                        self.proof['terminal_batches'] = terminal_batches
+                        self.native_byte_limit = summary_limit
                     self.save('dense-proofs.json', canonical_json(self.proof))
                     self.save('completed.json', canonical_json({'job': record,
                         'pod_uids': sorted(completed),
@@ -1639,12 +1669,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             raise
         finally:
             receipt_failure = None
+            if self.dense_startup_400:
+                self.native_byte_limit = summary_limit
             if 'dense-proofs.json' not in self.artifacts:
                 try:
                     self.save('dense-proofs.json', canonical_json({
                         'kind': 'R12DenseStartupProofIndex', 'batches': self.dense_batches,
                         'starts': self.dense_starts, 'complete': False,
-                        'memory_window_qualified': False}))
+                        'memory_window_qualified': False, **(
+                            {'terminal_batches': terminal_batches} if self.dense_startup_400
+                            else {})}))
                 except BaseException as error:
                     if primary is None:
                         receipt_failure = error
@@ -2244,7 +2278,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     absence = {'job': f'command-{self.serial-2:04d}',
                                'pods': f'command-{self.serial-1:04d}',
                                'sandboxes': f'command-{self.serial:04d}', 'processes': []}
-                    if wamr_400:
+                    if wamr_400 or self.dense_startup_400:
                         active = analysis.decode(self.command(self.worker,
                             ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
                         cids = {row['container_id'] for row in self.cri.values()}
@@ -2279,6 +2313,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                    'sandbox_ids': sorted(owned), 'absent': True}
                         if self.dense_400:
                             cleanup['native_absence'] = absence
+                        if self.dense_startup_400:
+                            cleanup['captured_process_pods'] = len(self.cri)
+                            cleanup['unverified_process_pods'] = self.count-len(self.cri)
                         self.save('cleanup.json', canonical_json(cleanup))
                         return
             time.sleep(1 if wamr_400 else .5)
@@ -2306,6 +2343,14 @@ def dense_owned_containers(containers, name, pod_uids, sandbox_ids, container_id
                                      labels.get('io.kubernetes.pod.name', '')))):
             return True
     return False
+
+
+def dense_running_priority(pod):
+    """Collect the oldest current API Running attempt first at density 400."""
+    state, = pod['status']['containerStatuses']
+    timestamp = analysis.timestamp(state['state']['running']['startedAt'])
+    require(timestamp > 0, 'invalid Running container start time')
+    return timestamp, pod['metadata']['uid']
 
 
 def dense_cleanup_payload(proof):
@@ -2440,11 +2485,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     status = 'missing_required_data'
                 else:
                     cause.add_note('R12 dense producer status could not be retained: '+str(error))
-    roles = (MEMORY_ROLES if experiment.benchmark.config['pass'] == 'memory' else
-             DENSE_ROLES if experiment.benchmark.config['pods'] == 100 else ROLES)
-    if roles == MEMORY_ROLES and experiment.benchmark.config['pods'] in (100, 400):
-        roles = (DENSE_400_ROLES if experiment.benchmark.config['pods'] == 400
-                 else DENSE_MEMORY_ROLES)
+    count = experiment.benchmark.config['pods']
+    if experiment.benchmark.config['pass'] == 'memory':
+        roles = {100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}.get(count, MEMORY_ROLES)
+    else:
+        roles = {100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}.get(count, ROLES)
     if dense_capture is not None:
         roles = (*roles, metrics_producer.DENSE_ROLE)
     elif producer_image is not None:

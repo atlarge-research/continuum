@@ -1,4 +1,4 @@
-"""Exact ten-Pod R12 startup controls with explicitly selected runtime identity."""
+"""Exact R12 startup and memory controls with explicitly selected runtime identity."""
 
 from collections.abc import Mapping
 
@@ -29,6 +29,13 @@ def memory_densities(arm):
     return (10,) if arm in CRUN_MEMORY_ARMS else ()
 
 
+def startup_densities(arm):
+    """Admit the startup densities proved or prepared for this runtime arm."""
+    if arm == 'runc-python':
+        return (10, 100, 400)
+    return (10, 100) if arm in DENSE_ARMS else (10,)
+
+
 def resolve_options(options, path, key):
     """Keep unimplemented arms, densities and memory passes out of native dispatch."""
     # JSON booleans cannot act as a requested Pod count.
@@ -37,8 +44,7 @@ def resolve_options(options, path, key):
     memory = options.get('pass') == 'memory'
     expected = {**(MEMORY_OPTIONS if memory else OPTIONS),
                 'arm': options.get('arm'), 'pods': options.get('pods')}
-    densities = (memory_densities(expected['arm']) if memory else
-                 (10, 100) if expected['arm'] in DENSE_ARMS else (10,))
+    densities = (memory_densities if memory else startup_densities)(expected['arm'])
     if (values != expected or expected['arm'] not in (
             'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
             'crun-wasmer', 'crun-wasmedge',

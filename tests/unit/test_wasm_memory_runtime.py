@@ -380,8 +380,6 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         with self.assertRaises(ValueError):
-            runtime.job('owned', {}, 'worker', REF, count=400)
-        with self.assertRaises(ValueError):
             runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=400)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -912,10 +910,91 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertEqual(request['spec']['backoffLimit'], 0)
         self.assertEqual(request['spec']['template']['spec']['containers'][0]['resources'],
                          {'requests': {'cpu': '15m', 'memory': '200Mi'}})
-        for change in ({'pods': 400}, {'pods': True}, {'pods': 100.0},
+        for change in ({'pods': 401}, {'pods': True}, {'pods': 100.0},
                        {'arm': 'crun-python'}, {'sleep_time': 6000}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+
+    def test_python_startup400_requires_exact_stock_cohort(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+        from modules.software.kube_kata import metrics
+
+        options = {**descriptor.OPTIONS, 'pods': 400, 'image_pins': {'worker': PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        spec = runtime.job('owned', {}, 'worker', REF, count=400)['spec']
+        self.assertEqual((spec['completions'], spec['parallelism'], spec['backoffLimit'],
+                          spec['activeDeadlineSeconds']), (400, 400, 0, 300))
+        container, = spec['template']['spec']['containers']
+        self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '60'}])
+        self.assertEqual(container['resources'], {'requests': {'cpu': '15m', 'memory': '200Mi'}})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root)
+            case_file = root/'experiment.yaml'
+            case = yaml.safe_load((ROOT/'projects/wasm-memory/r12-runc-python-pods400.yaml')
+                                  .read_bytes())
+            self.assertEqual(case['benchmark']['config'], options)
+            case['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+            case_file.write_text(yaml.safe_dump(case))
+            with self.assertRaisesRegex(ValueError, '500-Pod /22'):
+                load_benchmark_runtime(prepare_lock(resolve_experiment(case_file)), repo_root=ROOT)
+            software_file = root/'software.yaml'
+            software = yaml.safe_load(software_file.read_bytes())
+            software['software']['modules'][0]['config']['pod_capacity'] = {
+                'max_pods': 500, 'node_cidr_prefix': 22}
+            software_file.write_text(yaml.safe_dump(software))
+            lock = prepare_lock(resolve_experiment(case_file))
+            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id, 'wasm_memory')
+            module, = lock.experiment.software
+            private = replace(module, config={**module.config, 'resource_metrics': {
+                'kubelet_insecure_tls': True, metrics.R12_DENSE_400_OPTION: True}})
+            with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
+                runtime.planned_scope(replace(lock.experiment, software=(private,)), lock.plan)
+
+    def test_python_startup400_prioritizes_oldest_and_retains_partial_summary_at_budget_edge(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), count=400)
+            rows = [pod_reply(run, index) for index in range(10)]
+            for index, row in enumerate(rows):
+                row['status']['containerStatuses'][0]['state']['running']['startedAt'] = (
+                    f'2026-11-30T14:00:{9-index:02d}Z')
+            rows[7]['status']['containerStatuses'][0]['state']['running']['startedAt'] = (
+                '2026-11-30T14:00:01+00:00')
+            calls = []
+            now = [100.0]
+            created = job_reply(run)
+
+            def kube(*args, **_kwargs):
+                if args[0] == 'get':
+                    return b'{"items":[]}'
+                self.assertEqual(args[0], 'create')
+                self.assertEqual(run.deadline, 400.0)
+                now[0] += 20.0
+                return json.dumps(created).encode()
+
+            def bind(batch):
+                self.assertEqual(run.deadline, 400.0)
+                calls.append([row['metadata']['name'] for row in batch])
+                # Cross the work budget without emulating a multi-megabyte native stream.
+                run.native_bytes = run.native_byte_limit
+                run.save('late-command.stdout', b'exhausted')
+
+            run.native_byte_limit = 8*1024**2
+            with (patch.object(run, 'dense_capacity'),
+                  patch.object(run, 'get_job', side_effect=[None, created]),
+                  patch.object(run, 'kube', side_effect=kube),
+                  patch.object(run, 'pods', return_value=rows),
+                  patch.object(run, 'dense_bind', side_effect=bind),
+                  patch.object(runtime.time, 'monotonic', side_effect=lambda: now[0]),
+                  self.assertRaisesRegex(ValueError, 'native receipt bound exceeded')):
+                run.execute()
+            self.assertEqual(calls, [['r12-pod-'+str(index) for index in (9, 7, 8, 6, 5, 4, 3, 2)]])
+            proof = json.loads((run.directory/'benchmark/dense-proofs.json').read_bytes())
+            self.assertFalse(proof['complete'])
+            self.assertEqual(proof['terminal_batches'], [])
+            self.assertIn('dense-concurrency.json', run.artifacts)
 
     def test_dense_wamr_admission_exact_native_bindings_and_realistic_batch_bounds(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
@@ -1311,11 +1390,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         start = b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
         log = (start+b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n'
                b'2026-11-23T12:01:00Z stdout F Goodbye, World!\n')
-        for arm, fault in ((arm, fault) for arm in ('runc-python', 'crun-wamr')
-                           for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit', 'goodbye')):
-            with self.subTest(arm=arm, fault=fault), tempfile.TemporaryDirectory() as temporary:
+        for arm, count, fault in (
+                (arm, count, fault)
+                for arm, count in (('runc-python', 100), ('crun-wamr', 100), ('runc-python', 400))
+                for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit', 'goodbye')):
+            with (self.subTest(arm=arm, count=count, fault=fault),
+                  tempfile.TemporaryDirectory() as temporary):
                 run = run_fixture(Path(temporary))
-                run.arm, run.count, run.uid = arm, 100, UID
+                run.arm, run.count, run.uid = arm, count, UID
                 run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
                 pod = pod_reply(run, phase='Succeeded')
                 uid = pod['metadata']['uid']
@@ -1338,20 +1420,30 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'foreign' if fault == 'boot' else UID, 'bytes': len(raw),
                         'sha256': 'f'*64 if fault == 'hash' else hashlib.sha256(raw).hexdigest(),
                         'data': base64.b64encode(raw).decode()}).encode()
-                with patch.object(run, 'dense_capture', return_value=(command, consumed, 1, {})):
+                native = {'file': 'benchmark/command-0001.stdout', 'sha256': 'a'*64}
+                with patch.object(run, 'dense_capture', return_value=(command, consumed, 1, native)):
                     if fault:
                         with self.assertRaises(ValueError):
                             run.dense_complete([pod])
                     else:
-                        run.dense_complete([pod])
-                        self.assertIn(uid+'.completed.application.cri', run.artifacts)
+                        result = run.dense_complete([pod])
+                        role = uid+'.completed.application.cri'
+                        self.assertIn(role, run.artifacts)
+                        if count == 400:
+                            self.assertEqual(result, {'native': native, 'logs': {uid: {
+                                'file': run.artifacts[role],
+                                'sha256': hashlib.sha256(log).hexdigest(),
+                            }}})
+                        else:
+                            self.assertIsNone(result)
 
     def test_dense_cleanup_uses_exact_job_precondition_and_bounded_proof_batches(self):
         from modules.benchmarks.wasm_memory import runtime
-        for fault in (None, 'boot', 'proof'):
-            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+        for count, fault in ((100, None), (100, 'boot'), (100, 'proof'), (400, None)):
+            with (self.subTest(count=count, fault=fault),
+                  tempfile.TemporaryDirectory() as temporary):
                 run = run_fixture(Path(temporary))
-                run.count, run.uid, run.attempted = 100, UID, True
+                run.count, run.uid, run.attempted = count, UID, True
                 run.nodes = {2: {'boot_id': UID}}
                 run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(100)}
                 for offset in range(0, 100, 8):
@@ -1375,6 +1467,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     deletes.append((args, json.loads(payload)))
                     return b'{}'
                 def command(_guest, _argv, *, payload=None):
+                    if _argv == ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'):
+                        self.assertEqual(count, 400)
+                        return b'{"containers":[{"id":"unrelated","labels":{"io.kubernetes.pod.uid":"foreign"}}]}'
                     if payload is None:
                         return b'{"items":[{"id":"unrelated","metadata":{"uid":"foreign"}}]}'
                     request = json.loads(payload)
@@ -1395,6 +1490,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         run.cleanup()
                         self.assertEqual(set(checked), set(range(1000, 1100)) |
                                          set(range(2000, 2100)) | set(range(3000, 3100)))
+                        if count == 400:
+                            cleanup = json.loads(
+                                (run.directory/'benchmark/cleanup.json').read_bytes())
+                            self.assertEqual(cleanup['captured_process_pods'], 100)
+                            self.assertEqual(cleanup['unverified_process_pods'], 300)
+                            self.assertIn('containers', cleanup['native_absence'])
                 self.assertEqual(deletes[0][1]['preconditions']['uid'], UID)
 
     def test_wamr_executable_requires_stable_exact_installed_inode_for_both_paths(self):
