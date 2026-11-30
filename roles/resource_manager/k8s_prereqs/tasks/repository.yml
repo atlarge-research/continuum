@@ -1,0 +1,61 @@
+---
+- name: Ensure apt keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+- name: Select a Kubernetes package endpoint with working HTTPS
+  vars:
+    rm_k8s_primary_origin: "https://pkgs.k8s.io/core:/stable:"
+    rm_k8s_fallback_origin: "https://prod-cdn.packages.k8s.io/repositories/isv:/kubernetes:/core:/stable:"
+    rm_k8s_key_major: "{{ 'v1.29' if rm_k8s_repo_major == 'v1.27' else rm_k8s_repo_major }}"
+  block:
+    - name: Download the Kubernetes signing key from the redirector
+      ansible.builtin.get_url:
+        url: "{{ rm_k8s_primary_origin }}/{{ rm_k8s_key_major }}/deb/Release.key"
+        dest: /tmp/kubernetes-release.key
+        mode: "0644"
+
+    - name: Verify HTTPS access to metadata for the selected minor
+      ansible.builtin.get_url:
+        url: "{{ rm_k8s_primary_origin }}/{{ rm_k8s_repo_major }}/deb/InRelease"
+        dest: /tmp/kubernetes-InRelease
+        force: true
+        mode: "0644"
+
+    - name: Select the Kubernetes package redirector
+      ansible.builtin.set_fact:
+        rm_k8s_repository_url: "{{ rm_k8s_primary_origin }}/{{ rm_k8s_repo_major }}/deb/"
+
+  rescue:
+    - name: Download the Kubernetes signing key from the official package CDN
+      ansible.builtin.get_url:
+        url: "{{ rm_k8s_fallback_origin }}/{{ rm_k8s_key_major }}/deb/Release.key"
+        dest: /tmp/kubernetes-release.key
+        force: true
+        mode: "0644"
+
+    - name: Verify HTTPS access to metadata on the official package CDN
+      ansible.builtin.get_url:
+        url: "{{ rm_k8s_fallback_origin }}/{{ rm_k8s_repo_major }}/deb/InRelease"
+        dest: /tmp/kubernetes-InRelease
+        force: true
+        mode: "0644"
+
+    - name: Select the official Kubernetes package CDN
+      ansible.builtin.set_fact:
+        rm_k8s_repository_url: "{{ rm_k8s_fallback_origin }}/{{ rm_k8s_repo_major }}/deb/"
+
+- name: Install Kubernetes apt keyring
+  ansible.builtin.command:
+    cmd: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-release.key
+  args:
+    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+- name: Configure Kubernetes apt repository
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    mode: "0644"
+    content: |
+      deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] {{ rm_k8s_repository_url }} /

@@ -1,4 +1,13 @@
 ---
+- name: Inspect the Kubernetes apt source
+  ansible.builtin.stat:
+    path: /etc/apt/sources.list.d/kubernetes.list
+  register: rm_k8s_existing_repository
+
+- name: Verify the existing Kubernetes apt source before refreshing packages
+  ansible.builtin.include_tasks: repository.yml
+  when: rm_k8s_existing_repository.stat.exists
+
 - name: Install Kubernetes prerequisite packages
   ansible.builtin.apt:
     name:
@@ -10,12 +19,6 @@
       - git
     state: present
     update_cache: true
-
-- name: Ensure apt keyrings directory exists
-  ansible.builtin.file:
-    path: /etc/apt/keyrings
-    state: directory
-    mode: "0755"
 
 - name: Load required kernel modules
   community.general.modprobe:
@@ -58,27 +61,9 @@
     regexp: "^(.*\\s+swap\\s+.*)$"
     replace: "# \\1"
 
-- name: Download Kubernetes apt repo release key
-  ansible.builtin.get_url:
-    url: >-
-      https://pkgs.k8s.io/core:/stable:/{{ 'v1.29'
-      if rm_k8s_repo_major == 'v1.27'
-      else rm_k8s_repo_major }}/deb/Release.key
-    dest: /tmp/kubernetes-release.key
-    mode: "0644"
-
-- name: Install Kubernetes apt keyring
-  ansible.builtin.command:
-    cmd: gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg /tmp/kubernetes-release.key
-  args:
-    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-
-- name: Configure Kubernetes apt repository
-  ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/kubernetes.list
-    mode: "0644"
-    content: |
-      deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/{{ rm_k8s_repo_major }}/deb/ /
+- name: Prepare the Kubernetes apt source on a fresh guest
+  ansible.builtin.include_tasks: repository.yml
+  when: not rm_k8s_existing_repository.stat.exists
 
 - name: Install Kubernetes binaries
   ansible.builtin.apt:

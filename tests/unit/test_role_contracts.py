@@ -394,6 +394,47 @@ class EndpointInstallPlaybookTests(unittest.TestCase):
 
 
 class KubernetesBaseInstallPlaybookTests(unittest.TestCase):
+    def test_existing_kubernetes_source_is_refreshed_before_initial_apt_cache(self):
+        root = Path(__file__).resolve().parents[2] / "roles/resource_manager/k8s_prereqs/tasks"
+        tasks = yaml.safe_load((root / "main.yml").read_bytes())
+        early, late = (index for index, task in enumerate(tasks)
+                       if task.get("ansible.builtin.include_tasks") == "repository.yml")
+        apt = next(index for index, task in enumerate(tasks) if "ansible.builtin.apt" in task)
+        self.assertLess(early, apt)
+        self.assertLess(apt, late)
+        self.assertEqual(tasks[0]["ansible.builtin.stat"]["path"],
+                         "/etc/apt/sources.list.d/kubernetes.list")
+        self.assertEqual(tasks[early]["when"], "rm_k8s_existing_repository.stat.exists")
+        self.assertEqual(tasks[late]["when"], "not rm_k8s_existing_repository.stat.exists")
+
+    def test_repository_fallback_keeps_https_and_the_same_signed_by_keyring(self):
+        root = Path(__file__).resolve().parents[2] / "roles/resource_manager/k8s_prereqs/tasks"
+        tasks = yaml.safe_load((root / "repository.yml").read_bytes())
+        selector, = (task for task in tasks if "rescue" in task)
+        key_major = "rm_k8s_key_major"
+        self.assertIn("v1.29", selector["vars"][key_major])
+        self.assertIn("v1.27", selector["vars"][key_major])
+        for branch, origin in (("block", "rm_k8s_primary_origin"),
+                               ("rescue", "rm_k8s_fallback_origin")):
+            with self.subTest(branch=branch):
+                self.assertTrue(selector["vars"][origin].startswith("https://"))
+                key, repo, selected = selector[branch]
+                self.assertEqual(key["ansible.builtin.get_url"]["url"],
+                                 "{{ " + origin + " }}/{{ " + key_major + " }}/deb/Release.key")
+                self.assertEqual(repo["ansible.builtin.get_url"]["url"],
+                                 "{{ " + origin + " }}/{{ rm_k8s_repo_major }}/deb/InRelease")
+                self.assertTrue(repo["ansible.builtin.get_url"]["force"])
+                self.assertNotEqual(repo["ansible.builtin.get_url"]["dest"],
+                                    key["ansible.builtin.get_url"]["dest"])
+                self.assertTrue(key["ansible.builtin.get_url"].get("validate_certs", True))
+                self.assertTrue(repo["ansible.builtin.get_url"].get("validate_certs", True))
+                self.assertEqual(selected["ansible.builtin.set_fact"]["rm_k8s_repository_url"],
+                                 "{{ " + origin + " }}/{{ rm_k8s_repo_major }}/deb/")
+        destination, = (task["ansible.builtin.copy"] for task in tasks
+                        if "ansible.builtin.copy" in task)
+        self.assertIn("[signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg]",
+                      destination["content"])
+
     def test_k8s_base_install_includes_mosquitto_for_benchmark_workers(self):
         repo_root = Path(__file__).resolve().parents[2]
         playbook_path = repo_root / "playbooks/resource_manager/k8s_base_install.yml"
