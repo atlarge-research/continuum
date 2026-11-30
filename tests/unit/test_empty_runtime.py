@@ -1122,7 +1122,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             events = []
             run = SimpleNamespace(artifacts={}, worker=worker, controller=worker,
                                   reference=reference, config_digest=pin['config_digest'],
-                                  proof=None)
+                                  proof=None, trace_count=0)
             def save(name, raw):
                 (root/'benchmark'/name).write_bytes(raw)
                 run.artifacts[name] = 'benchmark/'+name
@@ -1148,6 +1148,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             def traces():
                 events.append('trace-after-cleanup')
                 save('trace-proof.json', b'{}\n')
+                run.trace_count = 1
             run.traces = traces
             plan = SimpleNamespace(phases=[SimpleNamespace(phase='software', images=())])
             forwards = SimpleNamespace(registry=SimpleNamespace(guest_authority='127.0.0.1:15300'))
@@ -1186,6 +1187,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             result = json.loads(path.read_bytes())
             self.assertTrue(result['acceptance']['passed'])
             self.assertEqual(result['counts']['applications.completed'], 1)
+            self.assertEqual(result['metrics']['trace.current_anchors'], 1.0)
             self.assertFalse(any('seconds' in key for key in result['metrics']))
 
     def test_kata_actual_bind_joins_cri_runtime_snapshot_and_live_process_records(self):
@@ -1535,7 +1537,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
 
     def test_kata_failure_preserves_primary_and_attempts_uid_cleanup(self):
         failure = RuntimeError('native current VMM evidence missing')
-        run = SimpleNamespace(artifacts={}, controller=object(), worker=object(), proof=None)
+        run = SimpleNamespace(artifacts={}, controller=object(), worker=object(), proof=None,
+                              trace_count=0)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)/TOKEN
             root.mkdir()
@@ -1563,6 +1566,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 self.assertIs(caught.exception.__cause__, failure)
                 self.assertEqual(caught.exception.evidence.detail, str(failure))
                 self.assertEqual(caught.exception.evidence.cleanup, 'failed')
+                self.assertEqual(caught.exception.evidence.metrics['trace.current_anchors'], 0.0)
                 run.cleanup.assert_called_once()
 
     def test_kata_one_pod_uses_real_resolver_lock_and_dispatch(self):
@@ -1669,7 +1673,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 guest = SimpleNamespace(vm_id=2, name='worker')
                 run = SimpleNamespace(controller=object(), worker=guest, artifacts={},
                     reference=REF, config_digest=PIN['config_digest'],
-                    proofs={}, peak_running=0, save=lambda *_args: None, nodes=lambda: None,
+                    proofs={}, peak_running=0, trace_count=0,
+                    save=lambda *_args: None, nodes=lambda: None,
                     capacity=lambda: None, collector=lambda: None,
                     command=lambda *_args, **_kwargs: b'{"status":{"id":"image"}}',
                     cleanup=lambda: events.append('cleanup'), traces=lambda: None)
@@ -1717,10 +1722,13 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                         SimpleNamespace(registry=SimpleNamespace(
                             guest_authority='127.0.0.1:15300')), root)
                     if failure:
-                        with self.assertRaisesRegex(BenchmarkFailure, 'primary measured failure'):
+                        with self.assertRaisesRegex(
+                                BenchmarkFailure, 'primary measured failure') as caught:
                             kata_runtime.run_benchmark(*arguments)
+                        evidence = caught.exception.evidence
                     else:
-                        kata_runtime.run_benchmark(*arguments)
+                        evidence = kata_runtime.run_benchmark(*arguments)
+                self.assertEqual(evidence.metrics['trace.current_anchors'], 0.0)
                 expected = ['warmup', 'cleanup', 'before', 'clock.start', 'measured', 'clock.finish']
                 if failure is not KeyboardInterrupt:
                     expected.append('after')
