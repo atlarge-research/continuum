@@ -25,7 +25,7 @@ def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
     if arm == 'runc-python':
         return (10, 100, 400)
-    return (10,) if arm == 'crun-wamr' else ()
+    return (10, 100) if arm == 'crun-wamr' else ()
 
 
 def resolve_options(options, path, key):

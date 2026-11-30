@@ -148,10 +148,74 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         container, = template['spec']['containers']
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
-        for changes in ({'pods': 100}, {'pods': 400}, {'sleep_time': 60},
+        for changes in ({'pods': 99}, {'pods': 400}, {'sleep_time': 60},
                         {'arm': 'crun-wasmtime'}, {'image_pins': {'worker': PIN}}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
+
+    def test_wamr_hundred_memory_keeps_the_bounded_dense_stock_contract(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+
+        options = {**descriptor.MEMORY_OPTIONS, 'arm': 'crun-wamr', 'pods': 100,
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        request = runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=100, memory=True)
+        self.assertEqual(request['spec']['parallelism'], 100)
+        self.assertEqual(request['spec']['activeDeadlineSeconds'], 480)
+        self.assertEqual(request['spec']['template']['spec']['runtimeClassName'], 'crun-wamr')
+        worker, = request['spec']['template']['spec']['containers']
+        self.assertEqual(worker['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+        self.assertNotIn('resources', worker)
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=100, memory=True)
+            self.assertTrue(run.dense_memory)
+            self.assertFalse(run.dense_400)
+        observed = self._bind_ten('crun-wamr', dense=True, memory=True, realistic=True)
+        self.assertLessEqual(observed['records'], 64)
+        self.assertLess(observed['decoded_bytes'], 1024**2)
+
+    def test_dense_wamr_replay_requires_the_adjacent_exact_controller_read(self):
+        from input.configuration.runtime_receipt import canonical_json
+        from modules.benchmarks.wasm_memory import dense_memory_replay
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=100, memory=True)
+            raw, proof, request = b'{"records":[]}', b'{}', b'{"action":"bind"}'
+            class_args = ('get', 'runtimeclass', 'crun-wamr', '-o', 'json')
+            prefix = 'dense-001.'
+            proof_role = prefix+'runtime-proof.json'
+            batch = {'native': {'file': 'benchmark/command-0001.stdout',
+                         'sha256': hashlib.sha256(raw).hexdigest()},
+                     'proof': {'file': 'benchmark/'+proof_role,
+                         'sha256': hashlib.sha256(proof).hexdigest()}}
+            files = {'command-0001.stdin': request, 'command-0001.stdout': raw,
+                     'command-0001.stderr': b'', 'command-0002.stdout': proof,
+                     'command-0002.stderr': b'', proof_role: proof}
+            inputs = SimpleNamespace(read=lambda role, _cap=None: files[role])
+            inputs.native = lambda *args, **kwargs: dense_memory_replay.Inputs.native(
+                inputs, *args, **kwargs)
+            command = dense_memory_replay._DENSE_COMMAND
+            controller = [*dense_memory_replay.memory_clock.KUBE, *class_args]
+            initial = {'command-0001': {'argv': list(command), 'vm_id': 2, 'returncode': 0}}
+            lookup = {'argv': controller, 'vm_id': 1, 'returncode': 0}
+
+            def binding(rows, name, *, after):
+                self.assertEqual((rows, name, after), ([], prefix, False))
+                self.assertEqual(run.command(run.worker, command, payload=request), raw)
+                self.assertEqual(run.kube(*class_args), proof)
+                self.assertEqual(run.save(proof_role, canonical_json({})), proof)
+                return SimpleNamespace(cri={}, proof={}), batch['native']
+
+            with patch.object(run, 'dense_binding', side_effect=binding):
+                answer = dense_memory_replay._binding(inputs,
+                    {**initial, 'command-0002': lookup}, run, batch, [], prefix=prefix, after=False)
+                self.assertEqual(answer[:2], ('command-0001', 'command-0002'))
+                for bad in ({'command-0003': lookup},
+                            {'command-0002': {**lookup, 'vm_id': 2}},
+                            {'command-0002': {**lookup, 'argv': controller[:-1]}}):
+                    with self.subTest(bad=bad), self.assertRaises((KeyError, ValueError)):
+                        dense_memory_replay._binding(inputs, {**initial, **bad}, run, batch,
+                                                     [], prefix=prefix, after=False)
 
     def test_wamr_memory_membership_preserves_runtime_identity_across_map_changes(self):
         from modules.benchmarks.wasm_memory import memory_membership, runtime
@@ -712,7 +776,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     worker.assert_not_called()
 
     def test_shipped_wamr_cases_use_existing_private_software_and_wasi(self):
-        from modules.benchmarks.wasm_memory import memory_clock, memory_membership, runtime
+        from modules.benchmarks.wasm_memory import (
+            dense_memory_replay, memory_clock, memory_membership, runtime,
+        )
+        from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -723,7 +790,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 path = home/'.continuum/configs/profiles'/kind/(name+'.yaml')
                 path.parent.mkdir(parents=True)
                 path.write_bytes((root/(kind+'.yaml')).read_bytes())
-            for case, count in (('pods100', 100), ('memory-pods010', 10)):
+            profile = home/'.continuum/configs/profiles/software/wasm-r12-wamr-local.yaml'
+            live = yaml.safe_load(profile.read_bytes())
+            live['software']['modules'][0]['config']['pod_capacity'] = {
+                'max_pods': 500, 'node_cidr_prefix': 22}
+            profile.write_text(yaml.safe_dump(live))
+            for case, count in (('pods100', 100), ('memory-pods100', 100), ('memory-pods010', 10)):
                 with self.subTest(case=case), patch.object(yaml_io.Path, 'home', return_value=home):
                     lock = prepare_lock(resolve_experiment(
                         ROOT/f'projects/wasm-memory/r12-crun-wamr-{case}.yaml'))
@@ -732,6 +804,34 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(lock.plan.phases[-1].images[0].platform, 'wasi/wasm')
                     self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                                      'wasm_memory')
+                    if case == 'memory-pods100':
+                        dense_result = {'procedure_id': 'wasm_memory',
+                            'resolved_inputs': {'arm': 'crun-wamr', 'pods': 100,
+                                                'pass': 'memory', 'sleep_time': 6000},
+                            'counts': {'applications.requested': 100, 'applications.started': 100,
+                                       'applications.completed': 0, 'runtime.bound_sandboxes': 100},
+                            'placements': [{'role': 'worker', 'vm_id': 2,
+                                            'guest_name': 'cloud2_user', 'runtime_node': 'cloud2user'}],
+                            'observed_images': [{'role': 'worker', 'vm_id': 2, **WAMR_PIN,
+                                'manifest_digest': WAMR_PIN['source_ref'].partition('@')[2],
+                                'staged_ref': WAMR_PIN['source_ref']}]}
+                        dense_result.update({key: {'status': 'succeeded'} for key
+                            in ('outcome', 'workload_cleanup', 'deployment_teardown')})
+                        raw_lock = lock.serialized
+                        dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
+                        dense_inputs = SimpleNamespace(count=100, result=dense_result,
+                            private_400=False, read=lambda _role: raw_lock)
+                        self.assertEqual(dense_memory_replay._scope(dense_inputs)[-1],
+                                         'software.module:wamr')
+                        changed = json.loads(raw_lock)
+                        addons = changed['payload']['settings']['software']['modules']
+                        addons[1]['config']['libiwasm']['sha256'] = '0'*64
+                        changed['payload_sha256'] = hashlib.sha256(runtime.canonical_json(
+                            changed['payload'])).hexdigest()
+                        raw_lock = runtime.canonical_json(changed)+b'\n'
+                        dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
+                        with self.assertRaises(ValueError):
+                            dense_memory_replay._scope(dense_inputs)
             module, addon = lock.experiment.software
             private = replace(module, config={**module.config, 'resource_metrics': {
                 'kubelet_insecure_tls': True, 'r12_dense_400_selection_capture': True}})
@@ -2279,7 +2379,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             width = batch_size if dense else 10
             if dense:
                 run.count = cohort
-                run.memory = cohort == 400
+                run.memory = memory or cohort == 400
             hold = 6000 if run.memory else 60
             run.runtime_owner = 'software.module:wasmtime'
             run.uid = UID
@@ -2535,7 +2635,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             if mutation != 'library' else 'f'*64,
                         'library_path': crun['prefix']+'/lib/'+crun['library'],
                         'mapped_inode': 100, 'mapped_device': 8,
-                        'maps': 'x'*32768 if realistic else 'native maps'}
+                        'maps': ('x'*32768 if realistic else 'native maps')+str(run.serial)}
                         for cid, row in request['processes'].items()}}).encode()
                 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
                     self.assertEqual(request['task_pids'], list(range(1000, 1010)))
@@ -2568,6 +2668,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     run.dense_bind(pods)
                     self.assertEqual(len(run.dense_starts), width)
                     self.assertEqual(len(run.dense_batches), 1)
+                    if arm == 'crun-wamr' and run.memory:
+                        after, = run.dense_memory_rebind(pods)
+                        self.assertNotEqual(after['proof']['sha256'],
+                                            run.dense_batches[0]['proof']['sha256'])
+                        self.assertIsNone(run.cleanup_rebind)
                     return {**measurements, 'artifact_bytes': run.native_bytes}
                 run.bind(pods)
             self.assertEqual(len(run.cri), 10)

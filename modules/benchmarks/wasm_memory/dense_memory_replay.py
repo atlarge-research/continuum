@@ -13,9 +13,10 @@ from input.configuration import resolved_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import result_bundle
 from modules.benchmarks.image_classification.runtime import _delete_options
-from modules.benchmarks.wasm_memory import memory_clock, metrics_producer, runtime
+from modules.benchmarks.wasm_memory import memory_clock, memory_membership, metrics_producer, runtime
 from modules.software.kube_kata import metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+from modules.software.wasm_runtime.descriptor import resolve_options as resolve_wamr_options
 from projects.columbo import analysis
 
 _RECEIPT = re.compile(r'command-[0-9]{4}\Z')
@@ -124,8 +125,10 @@ def _scope(inputs):
     result = inputs.result
     require = analysis.require
     count = inputs.count
-    scope = {**_SCOPE, 'pods': count}
-    require(count in (100, 400)
+    arm = result['resolved_inputs']['arm']
+    wamr = arm == 'crun-wamr'
+    scope = {**_SCOPE, 'pods': count, 'arm': arm}
+    require((arm == 'runc-python' and count in (100, 400) or wamr and count == 100)
             and result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == scope
             and result['counts'] == {'applications.requested': count, 'applications.started': count,
                                      'applications.completed': 0, 'runtime.bound_sandboxes': count}
@@ -157,7 +160,17 @@ def _scope(inputs):
     roles = {row['tags']['role']: analysis.integer(row['vm_id']) for row in cohort}
     require(roles == {'controller': 1, 'worker': 2},
             'R12 dense controller/worker plan differs')
-    software, = settings['software']['modules']
+    modules = settings['software']['modules']
+    software, = (row for row in modules if row['type'] == 'kube_kata')
+    require(len(modules) == (2 if wamr else 1), 'R12 dense software cohort differs')
+    runtime_owner = None
+    if wamr:
+        addon, = (row for row in modules if row['type'] == 'wasm_runtime')
+        require(addon['resolved_vm_ids'] == sorted(roles.values())
+                and set(addon['config']) == {'crun', 'libiwasm', 'libyajl'},
+                'R12 dense WAMR addon scope differs')
+        resolve_wamr_options(addon['config'], 'dense portable lock', 'software.config')
+        runtime_owner = 'software.module:'+addon['id']
     config = software['config']
     selection = settings['benchmark']
     options = selection['config']
@@ -175,14 +188,15 @@ def _scope(inputs):
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
     capture_count = metrics.r12_capture_pods(option)
-    require((inputs.private_400 and capture_count == 400) or (not inputs.private_400
-            and (metrics.capture_path(option) is None or (count == capture_count == 100))),
+    require((not wamr or metrics.capture_path(option) is None)
+            and ((inputs.private_400 and capture_count == 400) or (not inputs.private_400
+            and (metrics.capture_path(option) is None or (count == capture_count == 100)))),
             'R12 dense producer mode differs')
     worker, = (row for row in result['placements'] if row['role'] == 'worker')
     image, = (row for row in result['observed_images'] if row['role'] == 'worker')
     native_pin = options['image_pins']['worker']
-    if count == 400:
-        runtime.resolve_options(options, '400-Pod portable lock', 'benchmark.config')
+    if wamr or count == 400:
+        runtime.resolve_options(options, 'dense portable lock', 'benchmark.config')
     leaf = native_pin['source_ref'].partition('@')[2]
     require(worker['vm_id'] == image['vm_id'] == roles['worker']
             and worker['runtime_node'] == worker['guest_name'].replace('_', '')
@@ -197,15 +211,15 @@ def _scope(inputs):
         'R12 dense benchmark action differs')
     require(phase['images'] == [{
         'owner': 'benchmark.stage:'+selection['id'], 'role': 'worker',
-        'source_ref': native_pin['source_ref'], 'local_name': 'r12-python-control',
-        'target_vm_ids': [roles['worker']], 'platform': 'linux/amd64',
+        'source_ref': native_pin['source_ref'], 'local_name': 'r12-wamr' if wamr else 'r12-python-control',
+        'target_vm_ids': [roles['worker']], 'platform': 'wasi/wasm' if wamr else 'linux/amd64',
         'expected_config_digest': native_pin['config_digest']}],
         'R12 dense planned workload image differs')
-    return roles, worker, image, provider['ip'], capture_count in (100, 400)
+    return roles, worker, image, provider['ip'], capture_count in (100, 400), runtime_owner
 
 
 def _make_runtime(inputs, scope, proof):
-    roles, worker, image, addresses, dense_producer = scope
+    roles, worker, image, addresses, dense_producer, runtime_owner = scope
     nodes = {int(vm): identity for vm, identity in proof['nodes'].items()}
     analysis.require(set(nodes) == set(roles.values()), 'R12 dense observed Nodes differ')
     stem, separator, user = worker['guest_name'].partition('_')
@@ -217,8 +231,9 @@ def _make_runtime(inputs, scope, proof):
                                    ip=str(IPv4Address(prefix+'.3')))
     invocation = Path(inputs.result['run_id'].replace('-', ''))
     return runtime._Run(invocation, None, controller_guest, worker_guest, image['staged_ref'],
-        image['config_digest'], count=inputs.count, memory=True, uid=proof['job_uid'], nodes=nodes,
-        dense_producer=dense_producer)
+        image['config_digest'], arm=inputs.result['resolved_inputs']['arm'],
+        runtime_owner=runtime_owner, count=inputs.count, memory=True, uid=proof['job_uid'],
+        nodes=nodes, dense_producer=dense_producer)
 
 
 def _job_args(run):
@@ -264,6 +279,7 @@ def _binding(inputs, ledger, run, batch, rows, *, prefix, after):
     analysis.require(native['file'] == 'benchmark/'+label+'.stdout'
                      and _RECEIPT.fullmatch(label), 'R12 dense batch command role differs')
     calls = []
+    last_label = label
 
     def command(guest, argv, *, payload=None, **_kwargs):
         analysis.require(not calls and guest == run.worker and tuple(argv) == _DENSE_COMMAND
@@ -276,16 +292,26 @@ def _binding(inputs, ledger, run, batch, rows, *, prefix, after):
         run.artifacts[label+'.stdout'] = native['file']
         return raw
 
+    def kube(*args):
+        nonlocal last_label
+        analysis.require(run.arm == 'crun-wamr' and len(calls) == 1 and last_label == label
+                         and args == ('get', 'runtimeclass', 'crun-wamr', '-o', 'json'),
+                         'R12 dense WAMR controller command differs')
+        last_label = f'command-{int(label[8:])+1:04d}'
+        return inputs.native(ledger, last_label, run.controller, [*memory_clock.KUBE, *args])
+
     def save(role, raw):
         analysis.require(role.startswith(prefix) and inputs.read(role) == raw,
                          'R12 dense replayed native artifact differs')
         run.artifacts[role] = 'benchmark/'+role
         return raw
 
-    run.command, run.save = command, save
+    run.command, run.save, run.kube = command, save, kube
     child, recorded = run.dense_binding(rows, prefix, after=after)
     analysis.require(recorded == native and len(calls) == 1,
                      'R12 dense capture invocation differs')
+    analysis.require((last_label != label) == (run.arm == 'crun-wamr'),
+                     'R12 dense RuntimeClass command coverage differs')
     proof_role = prefix+('after.' if after else '')+'runtime-proof.json'
     analysis.require(batch['proof'] == {'file': 'benchmark/'+proof_role,
                      'sha256': analysis.sha(inputs.read(proof_role))},
@@ -301,10 +327,10 @@ def _binding(inputs, ledger, run, batch, rows, *, prefix, after):
         analysis.require(native_status['id'] == container and nanoseconds > 0,
                          'R12 dense CRI creation identity differs')
         created[uid] = {'container_id': container, 'created_ns': nanoseconds, 'batch': label}
-    return label, child.cri, created, child.proof
+    return label, last_label, child.cri, created, child.proof
 
 
-def _batch_processes(proofs):
+def _batch_processes(proofs, arm):
     seen = set()
     first = proofs[0]['runtime']
     for proof in proofs:
@@ -315,6 +341,11 @@ def _batch_processes(proofs):
                          and all(proof['runtime'][key] == first[key]
                                  for key in ('containerd', 'runc')),
                          'R12 dense process identity reused or runtime changed')
+        if arm == 'crun-wamr':
+            analysis.require(proof['runtime_class'] == proofs[0]['runtime_class']
+                and proof['loaded_configuration']['config']['containerd'] ==
+                    proofs[0]['loaded_configuration']['config']['containerd'],
+                'R12 dense WAMR RuntimeClass or loaded route changed')
         seen.update(processes)
 
 
@@ -342,19 +373,21 @@ def _paired_bindings(inputs, ledger, run, *, before, after, checks, profile):
         analysis.require(0 < len(uids) <= 8 and uids == right['pod_uids'] == sorted(set(uids))
                          and not all_created.keys() & set(uids),
                          'R12 dense batch membership differs')
-        first, bound, first_created, initial_proof = _binding(inputs, ledger, run, left,
+        first, first_end, bound, first_created, initial_proof = _binding(inputs, ledger, run, left,
             [past[uid] for uid in uids], prefix=f'dense-{ordinal:03d}.', after=False)
-        last, rebound, last_created, repeated_proof = _binding(inputs, ledger, run, right,
+        last, last_end, rebound, last_created, repeated_proof = _binding(inputs, ledger, run, right,
             [future[uid] for uid in uids], prefix=f'dense-after-{ordinal:03d}.', after=True)
-        analysis.require(previous_left < first < checks['before_loaded']['job_receipt']
-                         and previous_right < last < checks['final']['job_receipt']
+        analysis.require(previous_left < first <= first_end < checks['before_loaded']['job_receipt']
+                         and previous_right < last <= last_end < checks['final']['job_receipt']
                          and bound == rebound == {uid: current[uid] for uid in uids},
                          'R12 dense before/after native command or identity differs')
-        analysis.require(left['proof']['sha256'] == right['proof']['sha256']
-                         and initial_proof == repeated_proof,
-                         'R12 dense native process proof changed')
+        matches = (memory_membership.binding_matches(run.arm, initial_proof, repeated_proof,
+                        runtime_owner=run.runtime_owner, expected_count=len(uids))
+                   if run.arm == 'crun-wamr' else left['proof']['sha256'] == right['proof']['sha256']
+                   and initial_proof == repeated_proof)
+        analysis.require(matches, 'R12 dense native process proof changed')
         proofs.append(initial_proof)
-        previous_left, previous_right = first, last
+        previous_left, previous_right = first_end, last_end
         for uid in uids:
             first_value, last_value = first_created[uid], last_created[uid]
             analysis.require(first_value['created_ns'] == last_value['created_ns'],
@@ -363,7 +396,7 @@ def _paired_bindings(inputs, ledger, run, *, before, after, checks, profile):
                                 'created_ns': first_value['created_ns'],
                                 'before_batch': first, 'after_batch': last}
     analysis.require(set(all_created) == set(current), 'R12 dense batch union differs')
-    _batch_processes(proofs)
+    _batch_processes(proofs, run.arm)
     return all_created
 
 

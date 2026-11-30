@@ -31,6 +31,7 @@ _FAILURES = (*dense_memory_replay._FAILURES, EOFError, OverflowError, StopIterat
 
 def _scope(inputs, run):
     """Reconstruct the exact selected software image and normal registry mapping."""
+    analysis.require(run.arm == 'runc-python', 'R12 dense private producer requires Python/runc')
     lock = inputs.document('experiment.lock')['payload']
     settings, plan = lock['settings'], lock['plan']
     software, = settings['software']['modules']

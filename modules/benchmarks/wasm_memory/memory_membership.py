@@ -32,7 +32,7 @@ def route(run_id, resource, version=None):
     return RESOURCES[resource][0]+'?'+urlencode(query)
 
 
-def binding_matches(arm, before, after, *, runtime_owner=None):
+def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10):
     """Ignore only volatile maps text in the pinned WAMR process identity."""
     if arm != 'crun-wamr':
         return before == after
@@ -40,6 +40,8 @@ def binding_matches(arm, before, after, *, runtime_owner=None):
     require(isinstance(runtime_owner, str) and runtime_owner.startswith('software.module:')
             and bool(runtime_owner.removeprefix('software.module:').strip()),
             'WAMR RuntimeClass owner unavailable')
+    require(type(expected_count) is int and (expected_count == 10 or 1 <= expected_count <= 8),
+            'WAMR native process batch size differs')
     selected = check_runtime.crun_spec(arm)
     expected = wasm_runtime.runtime_class(runtime_owner, arm=arm)
 
@@ -54,7 +56,7 @@ def binding_matches(arm, before, after, *, runtime_owner=None):
                 and not runtime_class.get('overhead') and not runtime_class.get('scheduling'),
                 'WAMR RuntimeClass ownership unavailable')
         containers = {row['container_id'] for row in proof['pods'].values()}
-        require(len(proof['pods']) == len(containers) == 10
+        require(len(proof['pods']) == len(containers) == expected_count
                 and set(proof['application_processes']) == containers,
                 'WAMR application process set differs')
         apps = {}

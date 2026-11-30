@@ -786,7 +786,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     @property
     def dense_memory(self):
         """Select the bounded development memory path for the exact dense case."""
-        return self.memory and self.arm == 'runc-python' and self.count in (100, 400)
+        return (self.memory and self.count in (100, 400)
+                and self.count in memory_densities(self.arm))
 
     @property
     def dense_400(self):
@@ -1310,7 +1311,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_bind(self, rows):
         """Merge exactly one native batch into the initial cleanup and startup ledger."""
+        wamr_memory = self.memory and self.arm == 'crun-wamr'
+        if wamr_memory:
+            self.cleanup_rebind_incomplete = True
         child, native = self.dense_binding(rows, f'dense-{len(self.dense_batches)+1:03d}.')
+        if wamr_memory:
+            self.cleanup_rebind = child.proof
+            self.cleanup_rebind_incomplete = False
         require(not set(self.cri) & set(child.cri)
                 and not {row['container_id'] for row in self.cri.values()} &
                         {row['container_id'] for row in child.cri.values()}
@@ -1356,21 +1363,36 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         kind = 'R12DenseMemoryProofIndex' if self.dense_memory else 'R12DenseStartupProofIndex'
         self.proof = {'kind': kind, 'batches': self.dense_batches,
                       'starts': self.dense_starts, 'memory_window_qualified': False}
+        if wamr_memory:
+            self.cleanup_rebind = None
 
     def dense_memory_rebind(self, rows):
         """Reobserve every initial native batch under a separate immutable artifact prefix."""
         by_uid = {row['metadata']['uid']: row for row in rows}
         require(set(by_uid) == set(self.cri), 'dense memory current Pod union differs')
         repeated = []
+        wamr_memory = self.arm == 'crun-wamr'
         for index, initial in enumerate(self.dense_batches, 1):
             batch = [by_uid[uid] for uid in initial['pod_uids']]
+            if wamr_memory:
+                self.cleanup_rebind_incomplete = True
             current, native = self.dense_binding(batch, f'dense-after-{index:03d}.', after=True)
+            if wamr_memory:
+                self.cleanup_rebind = current.proof
+                self.cleanup_rebind_incomplete = False
             before = (self.directory/initial['proof']['file']).read_bytes()
             file = current.artifacts['after.runtime-proof.json']
             after = (self.directory/file).read_bytes()
             require(hashlib.sha256(before).hexdigest() == initial['proof']['sha256']
-                    and before == after == canonical_json(current.proof),
+                    and after == canonical_json(current.proof),
                     'dense memory native container or process binding changed')
+            same = memory_membership.binding_matches(self.arm, analysis.decode(before),
+                analysis.decode(after), runtime_owner=self.runtime_owner, expected_count=len(batch)
+                ) if wamr_memory else before == after
+            require(same,
+                    'dense memory native container or process binding changed')
+            if wamr_memory:
+                self.cleanup_rebind = None
             repeated.append({'pod_uids': initial['pod_uids'], 'native': native,
                              'proof': {'file': file, 'sha256': hashlib.sha256(after).hexdigest()}})
         return repeated
@@ -2181,6 +2203,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 rows = json.loads(self.command(self.worker,
                     ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
                 owned = {row['sandbox_id'] for row in self.cri.values()}
+                if self.cleanup_rebind is not None:
+                    owned.update(row['sandbox_id'] for row in self.cleanup_rebind['pods'].values())
                 if not any(row['id'] in owned or row.get('metadata', {}).get('uid') in
                            self.pod_uids.values() or (self.dense_400
                                and row.get('metadata', {}).get('namespace') == 'default'
@@ -2201,7 +2225,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                 'dense cleanup boot changed')
                         all_gone = all_gone and gone['absent'] is True
                         absence['processes'].append(f'command-{self.serial:04d}')
+                    if self.cleanup_rebind is not None:
+                        all_gone = self.cleanup_processes_gone(self.cleanup_rebind) and all_gone
                     if all_gone:
+                        require(not self.cleanup_rebind_incomplete,
+                                'WAMR dense binding incomplete; process generations unverified')
                         cleanup = {'job_uid': self.uid, 'pod_uids': self.pod_uids,
                                    'sandbox_ids': sorted(owned), 'absent': True}
                         if self.dense_400:
@@ -2275,7 +2303,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'shim-wasmer': 'R12WasmerStartupControl',
             'shim-wasmedge': 'R12WasmEdgeStartupControl',
             'runc-python': 'R12PythonRuncStartupControl'}[run.arm]
-                if not run.memory else ('R12WamrMemoryDevelopmentPilot' if run.arm == 'crun-wamr'
+                if not run.memory else ('R12DenseWamrMemoryDevelopmentPilot'
+                    if run.arm == 'crun-wamr' and run.dense_memory
+                    else 'R12WamrMemoryDevelopmentPilot' if run.arm == 'crun-wamr'
                     else 'R12DensePythonRuncMemoryDevelopmentPilot' if run.dense_memory
                     else 'R12PythonRuncMemoryDevelopmentPilot'),
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
