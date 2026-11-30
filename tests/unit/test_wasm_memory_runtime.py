@@ -114,7 +114,7 @@ def prepared(root, *, arm='runc-python'):
                     'image_pins': {'worker': PIN}}}},
     }
     if arm in ('crun-python', 'crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
-               'shim-wasmtime'):
+               'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
         from modules.benchmarks.wasm_memory.descriptor import IMAGE_PIN, WAMR_PIN
         from modules.software.wasm_runtime import descriptor
         engine_pins = {
@@ -128,8 +128,10 @@ def prepared(root, *, arm='runc-python'):
             'crun-wasmer': {'crun_wasmer': descriptor.WASMER_CRUN_SHA256,
                            'libwasmer': descriptor.WASMER_LIBRARY_SHA256},
             'shim-wasmtime': {'shim_wasmtime': descriptor.SHIM_SHA256},
+            'shim-wasmer': {'shim_wasmer': descriptor.WASMER_SHIM_SHA256},
+            'shim-wasmedge': {'shim_wasmedge': descriptor.WASMEDGE_SHIM_SHA256},
         }[arm]
-        if arm != 'shim-wasmtime':
+        if arm.startswith('crun-'):
             engine_pins['libyajl'] = descriptor.YAJL_SHA256
         documents['software']['software']['modules'].append({
             'id': arm.removeprefix('crun-').removeprefix('shim-'), 'type': 'wasm_runtime',
@@ -964,7 +966,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertEqual(request['spec']['template']['spec']['containers'][0]['resources'],
                          {'requests': {'cpu': '15m', 'memory': '200Mi'}})
         for change in ({'pods': 401}, {'pods': True}, {'pods': 100.0},
-                       {'arm': 'shim-wasmedge', 'image_pins': {'worker': descriptor.WAMR_PIN}},
+                       {'arm': 'shim-wasmedge', 'pods': 400,
+                        'image_pins': {'worker': descriptor.WAMR_PIN}},
                        {'sleep_time': 6000}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
@@ -1091,7 +1094,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                          {'module.wasm.image/variant': 'compat-smart'})
         for change in ({'pods': 400}, {'pods': True}, {'sleep_time': 6000}, {'pass': 'memory'},
                        {'arm': 'crun-python'},
-                       {'arm': 'shim-wasmer'},
+                       {'arm': 'shim-wasmer', 'pods': 400},
                        {'image_pins': {'worker': PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
@@ -1247,10 +1250,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_shim_wasmtime_startup100_exact_profile_and_native_bindings(self):
         self._check_scoped_startup100('shim-wasmtime', None)
 
+    def test_shim_wasmer_and_wasmedge_startup100_exact_profile_and_native_bindings(self):
+        for arm in ('shim-wasmer', 'shim-wasmedge'):
+            with self.subTest(arm=arm):
+                self._check_scoped_startup100(arm, None)
+
     def _check_scoped_startup100(self, arm, library_bytes):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         native_python = arm == 'crun-python'
-        shim = arm == 'shim-wasmtime'
+        shim = runtime.wamr.check_runtime.shim_spec(arm) if arm.startswith('shim-') else None
         options = {**descriptor.OPTIONS, 'arm': arm, 'pods': 100,
                    'image_pins': {'worker': descriptor.IMAGE_PIN if native_python
                                   else descriptor.WAMR_PIN}}
@@ -1265,7 +1273,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertEqual(request['spec']['completions'], 100)
         self.assertEqual(request['spec']['activeDeadlineSeconds'], 300)
         self.assertEqual(request['spec']['template']['spec']['runtimeClassName'],
-                         'wasmtime-rc' if shim else arm)
+                         shim['class'] if shim else arm)
         if native_python or shim:
             self.assertNotIn('annotations', request['spec']['template']['metadata'])
         with tempfile.TemporaryDirectory() as temporary:
@@ -1273,7 +1281,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             prepared(root, arm=arm)
             home = root/'operator-home'
             for kind, name in (('environment', 'wasm-r12-local'),
-                               ('software', 'wasm-r12-wasmtime-shim-local' if shim
+                               ('software', f"wasm-r12-{shim['handler']}-shim-local" if shim
                                 else f'wasm-r12-{arm}-local')):
                 profile = home/'.continuum/configs/profiles'/kind/(name+'.yaml')
                 profile.parent.mkdir(parents=True)
@@ -1300,11 +1308,20 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                          '6f34b6a1867a7e446ec6ec5fbe32948a8816fea8111b38827dfaa0508fdb06f7')
         self.assertEqual(hashlib.sha256(runtime.DENSE_WASMTIME_NATIVE.encode()).hexdigest(),
                          'eec9a918b6f7ea6d979dd496bce4b84ef022954532d368a0a5c5e41a40f1dd7f')
+        self.assertEqual(hashlib.sha256(runtime.DENSE_SHIM_WASMTIME_NATIVE.encode()).hexdigest(),
+                         '20b35985a53a584ab56e312310da063c0fd45aa78804fb856a003336957ecac5')
+        self.assertEqual(hashlib.sha256(runtime.DENSE_SHIM_WASMTIME_RUNTIME.encode()).hexdigest(),
+                         'bc2f1896640644c68fca9f503f93e21678c04ed1c7fd0a81c2aff90e89034590')
         selector = arm.removeprefix('crun-').upper()
         observer = (runtime.DENSE_CRUN_PYTHON_NATIVE if native_python else
-                    runtime.DENSE_SHIM_WASMTIME_NATIVE if shim else
+                    getattr(runtime, f'DENSE_SHIM_{shim["handler"].upper()}_NATIVE') if shim else
                     getattr(runtime, f'DENSE_{selector}_NATIVE'))
         compile(observer, f'<dense-{arm}>', 'exec')
+        if shim:
+            scope = getattr(runtime, f'DENSE_SHIM_{shim["handler"].upper()}_RUNTIME')
+            self.assertIn(f"q['arm']=={arm!r}", observer)
+            self.assertIn(f"q['shim_path']=={shim['path']!r}", scope)
+            self.assertIn(repr(scope), observer)
         if library_bytes is not None:
             maps = getattr(runtime, f'DENSE_{selector}_PROCESS')
             self.assertIn(str(library_bytes), maps)
@@ -1641,6 +1658,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 for arm, count in (('runc-python', 100), ('crun-python', 100), ('crun-wamr', 100),
                                    ('crun-wasmedge', 100), ('crun-wasmtime', 100),
                                    ('crun-wasmer', 100), ('shim-wasmtime', 100),
+                                   ('shim-wasmer', 100), ('shim-wasmedge', 100),
                                    ('runc-python', 400))
                 for fault in (None, 'start', 'boot', 'hash', 'cid', 'exit', 'goodbye')):
             with (self.subTest(arm=arm, count=count, fault=fault),
@@ -3107,7 +3125,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'DENSE_'+arm.removeprefix('crun-').upper()+'_NATIVE')
                         if arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
                         else runtime.DENSE_CRUN_PYTHON_NATIVE if arm == 'crun-python'
-                        else runtime.DENSE_SHIM_WASMTIME_NATIVE if arm == 'shim-wasmtime'
+                        else getattr(runtime, f'DENSE_SHIM_{spec["handler"].upper()}_NATIVE') if spec
                         else runtime.DENSE_NATIVE)
                 else:
                     dense_program = None
@@ -3149,7 +3167,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                          'arm': arm, 'task_pids': list(range(1000, 1000+width)),
                          'shim_path': spec['path'] if spec else ''})
                     if spec:
-                        records[-1]['argv'][-1] = runtime.DENSE_SHIM_WASMTIME_RUNTIME
+                        records[-1]['argv'][-1] = getattr(
+                            runtime, f'DENSE_SHIM_{spec["handler"].upper()}_RUNTIME')
                     wasm_batch = arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
                     if wasm_batch:
                         engine = arm.removeprefix('crun-').upper()

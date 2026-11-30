@@ -618,13 +618,13 @@ DENSE_WASMTIME_NATIVE = _dense_crun_native(
 DENSE_WASMER_NATIVE = _dense_crun_native('crun-wasmer', WASMER_EXECUTABLE, DENSE_WASMER_PROCESS)
 
 
-def _dense_shim_wasmtime_runtime():
+def _dense_shim_runtime(arm, shim_path):
     """Keep the original host-shim checks, charging only relevant candidate rows."""
     program = NATIVE[:NATIVE.index('        sys.exit(0)')]
     admission = (
         "assert set(q)=={'action','arm','sandboxes','binary','task_pids','shim_path'}\n"
-        "assert q['action']=='runtime' and q['arm']=='shim-wasmtime' and q['binary']==''\n"
-        f"assert q['shim_path']=={wamr.check_runtime.SHIM_PATH!r}\n"
+        f"assert q['action']=='runtime' and q['arm']=={arm!r} and q['binary']==''\n"
+        f"assert q['shim_path']=={shim_path!r}\n"
         "assert type(q['sandboxes']) is list and type(q['task_pids']) is list\n"
         "assert len(q['task_pids'])==len(q['sandboxes'])\n"
         "assert all(type(pid) is int and pid>0 for pid in q['task_pids'])\n"
@@ -652,22 +652,23 @@ def _dense_shim_wasmtime_runtime():
 '''+program[end:]
 
 
-DENSE_SHIM_WASMTIME_RUNTIME = _dense_shim_wasmtime_runtime()
-
-
-def _dense_shim_wasmtime_program():
+def _dense_shim_observers(arm):
     """Use one exact shim route and bound retained output even on failure."""
+    path = wamr.check_runtime.shim_spec(arm)['path']
+    native_runtime = _dense_shim_runtime(arm, path)
     program = (DENSE_NATIVE.replace("q['arm'] in ('runc-python','crun-wamr')",
-                                    "q['arm']=='shim-wasmtime'")
-        .replace(repr(NATIVE), repr(DENSE_SHIM_WASMTIME_RUNTIME))
-        .replace("'shim_path':''", f"'shim_path':{wamr.check_runtime.SHIM_PATH!r}"))
+                                    f"q['arm']=={arm!r}")
+        .replace(repr(NATIVE), repr(native_runtime))
+        .replace("'shim_path':''", f"'shim_path':{path!r}"))
     start = program.index('def retain(')
     stop = program.index('def external(', start)
     retain = _STARTUP_400_WAVES.split('def external_wave(', 1)[0]
-    return program[:start]+retain+program[stop:]
+    return native_runtime, program[:start]+retain+program[stop:]
 
 
-DENSE_SHIM_WASMTIME_NATIVE = _dense_shim_wasmtime_program()
+DENSE_SHIM_WASMTIME_RUNTIME, DENSE_SHIM_WASMTIME_NATIVE = _dense_shim_observers('shim-wasmtime')
+DENSE_SHIM_WASMER_RUNTIME, DENSE_SHIM_WASMER_NATIVE = _dense_shim_observers('shim-wasmer')
+DENSE_SHIM_WASMEDGE_RUNTIME, DENSE_SHIM_WASMEDGE_NATIVE = _dense_shim_observers('shim-wasmedge')
 
 
 def require(condition, message):
@@ -1550,6 +1551,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         observer = DENSE_STARTUP_400_NATIVE if self.dense_startup_400 else {
             'crun-python': DENSE_CRUN_PYTHON_NATIVE,
             'shim-wasmtime': DENSE_SHIM_WASMTIME_NATIVE,
+            'shim-wasmer': DENSE_SHIM_WASMER_NATIVE,
+            'shim-wasmedge': DENSE_SHIM_WASMEDGE_NATIVE,
             'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
             'crun-wasmtime': DENSE_WASMTIME_NATIVE,
             'crun-wasmer': DENSE_WASMER_NATIVE}.get(self.arm, DENSE_NATIVE)
@@ -1565,8 +1568,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                      WASMEDGE_PROCESS: DENSE_WASMEDGE_PROCESS,
                      WASMTIME_PROCESS: DENSE_WASMTIME_PROCESS,
                      WASMER_PROCESS: DENSE_WASMER_PROCESS}
-        if self.arm == 'shim-wasmtime':
-            observers[NATIVE] = DENSE_SHIM_WASMTIME_RUNTIME
+        shim_runtime = {'shim-wasmtime': DENSE_SHIM_WASMTIME_RUNTIME,
+                        'shim-wasmer': DENSE_SHIM_WASMER_RUNTIME,
+                        'shim-wasmedge': DENSE_SHIM_WASMEDGE_RUNTIME}.get(self.arm)
+        if shim_runtime:
+            observers[NATIVE] = shim_runtime
         def command(guest, arguments, *, payload=None, **_kwargs):
             expected = list(arguments)
             expected[-1] = observers.get(expected[-1], expected[-1])
