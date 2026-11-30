@@ -14,9 +14,10 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty import clock
 from modules.benchmarks.empty_kata import resource_producer, timing_inputs, trace
 from modules.benchmarks.empty_kata.descriptor import IMAGE_PIN, OPTIONS
+from modules.benchmarks.empty_kata.runtime import _clock_witness_scope
 from modules.benchmarks.image_classification.runtime import _delete_options, _uid
 from modules.benchmarks.wasm_memory import metrics_producer
-from modules.software.kube_kata import metrics
+from modules.software.kube_kata import artifact, metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from projects.columbo import analysis
 
@@ -25,13 +26,16 @@ KUBE = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s')
 COMMAND_NAME = re.compile(r'command-[0-9]{4}\Z')
 
 
-def _benchmark_scope(receipt, selection, phases, roles):
+def _benchmark_scope(receipt, selection, phases, roles, *, witness_sha256=None):
     """Verify the locked benchmark execution and its sole exact workload image."""
     options = {**OPTIONS, 'applications_per_worker': 100}
+    result_options = (options if witness_sha256 is None else
+                      {**options, 'clock_witness_sha256': witness_sha256})
     vms = sorted(roles.values())
     trace.require(selection['type'] == 'empty_kata' and selection['resolved_vm_ids'] == vms
                   and selection['config'] == {**options, 'image_pins': {'worker': IMAGE_PIN}}
-                  and receipt['resolved_inputs'] == options, 'R04 locked benchmark inputs differ')
+                  and receipt['resolved_inputs'] == result_options,
+                  'R04 locked benchmark inputs differ')
     phase, = (row for row in phases if row['phase'] == 'benchmark')
     trace.require(phase['actions'] == [{
         'kind': 'module_invocation', 'owner_kind': 'benchmark', 'owner_type': 'empty_kata',
@@ -88,7 +92,12 @@ def _scope(inputs):
             'R04 private guest roles differ')
     require(software['resolved_vm_ids'] == sorted(roles.values()),
             'R04 locked software assignments differ')
-    _benchmark_scope(receipt, settings['benchmark'], plan['phases'], roles)
+    witness_sha256 = None
+    if 'clock_witness' in config:
+        witness_sha256 = artifact.resolve_clock_witness(config['clock_witness'])['sha256']
+        _clock_witness_scope(config, 100, provider, tuple(run['targets']))
+    _benchmark_scope(receipt, settings['benchmark'], plan['phases'], roles,
+                     witness_sha256=witness_sha256)
     software_phase, = (phase for phase in plan['phases'] if phase['phase'] == 'software')
     declarations = tuple(ImageDeclaration(**{**item, 'target_vm_ids': tuple(item['target_vm_ids'])})
                          for item in software_phase['images'])

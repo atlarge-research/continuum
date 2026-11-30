@@ -16,7 +16,7 @@ from modules.benchmarks.empty_kata import descriptor, resource_producer, timing_
 from modules.benchmarks.empty_kata import resource_producer_replay as replay
 from modules.benchmarks.image_classification.runtime import _delete_options
 from modules.benchmarks.wasm_memory import metrics_producer
-from modules.software.kube_kata import metrics
+from modules.software.kube_kata import artifact, metrics
 from tests.unit import test_kata_metrics
 
 
@@ -317,6 +317,19 @@ class R04ResourceProducerTests(unittest.TestCase):
                              'expected_config_digest': descriptor.IMAGE_PIN['config_digest']}]}
         receipt = {'resolved_inputs': expected}
         replay._benchmark_scope(receipt, selection, [phase], roles)
+        witness_sha = artifact.WITNESS_SHA256
+        instrumented = {'resolved_inputs': {**expected, 'clock_witness_sha256': witness_sha}}
+        replay._benchmark_scope(instrumented, selection, [phase], roles,
+                                witness_sha256=witness_sha)
+        wrong = {'resolved_inputs': {**expected, 'clock_witness_sha256': '0'*64}}
+        for result, options in ((receipt, {'witness_sha256': witness_sha}),
+                                (wrong, {'witness_sha256': witness_sha}), (instrumented, {})):
+            with self.assertRaisesRegex(ValueError, 'R04 locked benchmark inputs differ'):
+                replay._benchmark_scope(result, selection, [phase], roles, **options)
+        tampered = {**selection, 'config': {**selection['config'], 'clock_witness_sha256': witness_sha}}
+        with self.assertRaisesRegex(ValueError, 'R04 locked benchmark inputs differ'):
+            replay._benchmark_scope(instrumented, tampered, [phase], roles,
+                                    witness_sha256=witness_sha)
         for fault in ('type', 'count', 'assignment', 'action', 'image'):
             with self.subTest(fault=fault):
                 scope, plan = deepcopy((selection, phase))
