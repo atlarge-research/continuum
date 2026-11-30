@@ -37,7 +37,9 @@ from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from modules.software.kube_kata.metrics import R12_DENSE_400_OPTION, capture_path, r12_capture_pods
+from modules.software.kube_kata.metrics import (
+    R12_DENSE_400_OPTION, capture_path, r12_capture_pods, r12_capture_supported,
+)
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
 from resource_manager.owned_plan import ModuleInvocation
@@ -500,13 +502,16 @@ def planned_scope(experiment, plan):
             == {controller, worker},
             'requires the maintained runc/overlayfs cohort and explicit resource metrics')
     metrics_option = software.config['resource_metrics']
-    if selection.config['pass'] == 'memory' and selection.config['arm'] == 'crun-wamr':
-        require(capture_path(metrics_option) is None, 'WAMR memory requires stock Metrics Server')
+    arm = selection.config['arm']
     count = selection.config['pods']
-    dense_memory = selection.config['pass'] == 'memory' and count in (100, 400)
+    memory = selection.config['pass'] == 'memory'
+    dense_memory = memory and count in (100, 400)
     capture_count = r12_capture_pods(metrics_option)
-    if capture_count in (100, 400):
-        require(dense_memory and count == capture_count and selection.config['arm'] == 'runc-python',
+    if memory and arm == 'crun-wamr':
+        require(capture_path(metrics_option) is None or count == capture_count == 400,
+                'WAMR memory requires stock Metrics Server or the exact private 400-Pod producer')
+    if capture_count is not None:
+        require(memory and count == capture_count and r12_capture_supported(arm, count),
                 f'capture requires the {capture_count}-Pod R12 memory pilot')
     if count == 400:
         require(capture_path(metrics_option) is None or capture_count == 400,

@@ -31,10 +31,11 @@ _FAILURES = (*dense_memory_replay._FAILURES, EOFError, OverflowError, StopIterat
 
 def _scope(inputs, run):
     """Reconstruct the exact selected software image and normal registry mapping."""
-    analysis.require(run.arm == 'runc-python', 'R12 dense private producer requires Python/runc')
+    analysis.require(metrics.r12_capture_supported(run.arm, run.count),
+                     'R12 dense private producer arm or density differs')
     lock = inputs.document('experiment.lock')['payload']
     settings, plan = lock['settings'], lock['plan']
-    software, = settings['software']['modules']
+    software, = (entry for entry in settings['software']['modules'] if entry['type'] == 'kube_kata')
     config = software['config']
     option = metrics.resolve_option(config['resource_metrics'])
     require = analysis.require

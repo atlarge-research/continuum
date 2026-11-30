@@ -188,9 +188,10 @@ def _scope(inputs):
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
     capture_count = metrics.r12_capture_pods(option)
-    require((not wamr or not inputs.private_400 and metrics.capture_path(option) is None)
-            and ((inputs.private_400 and capture_count == 400) or (not inputs.private_400
-            and (metrics.capture_path(option) is None or (count == capture_count == 100)))),
+    private = (capture_count == count and metrics.r12_capture_supported(arm, count))
+    require((inputs.private_400 and private and count == 400) or
+            (not inputs.private_400 and
+             (metrics.capture_path(option) is None or (private and count == 100))),
             'R12 dense producer mode differs')
     worker, = (row for row in result['placements'] if row['role'] == 'worker')
     image, = (row for row in result['observed_images'] if row['role'] == 'worker')
