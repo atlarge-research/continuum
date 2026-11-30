@@ -426,6 +426,172 @@ print(json.dumps(out,sort_keys=True))
 ''')
 
 
+# Reuse the closed dense request, read scopes, native observers, and aggregate
+# envelope. Only startup400's read-only CRI and ctr children run in waves.
+_STARTUP_400_WAVES = r'''
+def retain(row, stdout, stderr):
+    global remaining
+    kept_stdout = stdout[:remaining]
+    kept_stderr = stderr[:remaining - len(kept_stdout)]
+    row.update(stdout=base64.b64encode(kept_stdout).decode(),
+               stderr=base64.b64encode(kept_stderr).decode())
+    remaining -= len(kept_stdout) + len(kept_stderr)
+    if len(kept_stdout) != len(stdout) or len(kept_stderr) != len(stderr):
+        row['output_truncated'] = True
+        raise AssertionError('dense batch byte cap')
+
+def external_wave(calls):
+    assert 1 <= len(calls) <= 4, 'dense query wave width'
+    entries = []
+    selector = selectors.DefaultSelector()
+    primary = None
+    try:
+        for index, args in enumerate(calls):
+            assert deadline > time.monotonic() and remaining > 0, 'dense batch deadline/byte cap'
+            row = {'argv': ['sudo', '-n', *args], 'input': None}
+            out['records'].append(row)
+            buffers = {'stdout': bytearray(), 'stderr': bytearray()}
+            entries.append((args, row, buffers, None))
+            child = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                env={'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                     'LANG': 'C', 'LC_ALL': 'C'})
+            entries[index] = (args, row, buffers, child)
+            for name in buffers:
+                selector.register(getattr(child, name), selectors.EVENT_READ, (index, name))
+        pending = 0
+        while selector.get_map():
+            budget = deadline - time.monotonic()
+            assert budget > 0, 'dense batch deadline'
+            for key, _ in selector.select(min(budget, .1)):
+                index, name = key.data
+                _, row, buffers, _ = entries[index]
+                left = remaining - pending
+                raw = os.read(key.fileobj.fileno(), min(65536, left + 1))
+                if not raw:
+                    selector.unregister(key.fileobj)
+                    continue
+                accepted = raw[:left]
+                buffers[name].extend(accepted)
+                pending += len(accepted)
+                if len(accepted) != len(raw):
+                    row['output_truncated'] = True
+                    raise AssertionError('dense batch byte cap')
+            receiving = {key.data[0] for key in selector.get_map().values()}
+            for index, (_, row, _, child) in enumerate(entries):
+                if index not in receiving:
+                    status = child.poll()
+                    if status not in (None, 0):
+                        row['returncode'] = status
+                        raise AssertionError('dense native command failed')
+        for _, row, _, child in entries:
+            row['returncode'] = child.wait(timeout=max(.001, deadline - time.monotonic()))
+            assert row['returncode'] == 0, 'dense native command failed'
+    except BaseException as error:
+        primary = error
+    finally:
+        def failed(row, operation, error):
+            nonlocal primary
+            row.setdefault('cleanup_errors', []).append({
+                'operation': operation, 'type': type(error).__name__})
+            if primary is None:
+                primary = error
+
+        # Stop all owned children before waiting for any. One grace covers the set.
+        for _, row, _, child in entries:
+            if child is None:
+                continue
+            running = True
+            try:
+                running = child.poll() is None
+            except BaseException as error:
+                failed(row, 'poll', error)
+            if running:
+                try:
+                    child.kill()
+                except BaseException as error:
+                    failed(row, 'kill', error)
+        grace = time.monotonic() + 3
+        for _, row, buffers, child in entries:
+            if child is not None:
+                try:
+                    row['returncode'] = child.wait(timeout=max(.001, grace - time.monotonic()))
+                except BaseException as error:
+                    failed(row, 'reap', error)
+                for name in buffers:
+                    try:
+                        getattr(child, name).close()
+                    except BaseException as error:
+                        failed(row, name + ' close', error)
+            try:
+                retain(row, bytes(buffers['stdout']), bytes(buffers['stderr']))
+            except BaseException as error:
+                failed(row, 'retain', error)
+        try:
+            selector.close()
+        except BaseException as error:
+            if entries:
+                failed(entries[-1][1], 'selector close', error)
+            elif primary is None:
+                primary = error
+    if primary is not None:
+        raise primary
+    return [json.loads(buffers['stdout']) if args[-1] != 'list' else None
+            for args, _, buffers, _ in entries]
+
+def external(args):
+    return external_wave([args])[0]
+'''
+
+
+_STARTUP_400_TASKS = r'''
+    sandboxes, pids = [], []
+    if q['action'] == 'bind':
+        external(['crictl', 'info'])
+    for offset in range(0, len(q['pods']), 4):
+        pods = q['pods'][offset:offset+4]
+        if q['action'] == 'bind':
+            cids = [pod['container_id'] for pod in pods]
+            containers = external_wave([['crictl', 'inspect', '-o', 'json', cid] for cid in cids])
+            sids = [row['info']['sandboxID'] for row in containers]
+            assert all(re.fullmatch('[0-9a-f]{64}', sid) for sid in sids)
+            assert len(set(sids)) == len(sids) and not set(sids).intersection(sandboxes)
+            pauses = external_wave([['crictl', 'inspectp', '-o', 'json', sid] for sid in sids])
+            calls = [['ctr', '--address', '/run/containerd/containerd.sock', '-n', 'k8s.io',
+                      'containers', 'info', identifier]
+                     for sid, cid in zip(sids, cids) for identifier in (sid, cid)]
+            for index in range(0, len(calls), 4):
+                external_wave(calls[index:index+4])
+            sandboxes.extend(sids)
+        for index, pod in enumerate(pods):
+            if q['action'] == 'bind':
+                pid = containers[index]['info']['pid']
+                pids.append(pid)
+                observe(READER, {'action': 'process', 'pid': pid})
+                observe(READER, {'action': 'process', 'pid': pauses[index]['info']['pid']})
+            path = '/var/log/pods/default_' + pod['pod_name'] + '_' + pod['pod_uid'] + '/empty/0.log'
+            observe(READER, {'action': 'log', 'path': path})
+    if q['action'] == 'bind':
+        external(['ctr', '--address', '/run/containerd/containerd.sock', '-n', 'k8s.io', 'tasks', 'list'])
+        observe(RUNTIME, {'action': 'runtime', 'sandboxes': sorted(sandboxes), 'binary': '',
+                          'arm': q['arm'], 'task_pids': sorted(pids), 'shim_path': ''})
+'''
+
+def _startup_400_program():
+    # Keep DENSE_NATIVE itself byte-identical for previous portable bundles.
+    program = DENSE_NATIVE.replace("q['arm'] in ('runc-python','crun-wamr')",
+                                   "q['arm']=='runc-python'")
+    start = program.index('def retain(')
+    stop = program.index('def observe(', start)
+    program = program[:start]+_STARTUP_400_WAVES+program[stop:]
+    start = program.index(' sandboxes=[];pids=[];processes={}')
+    stop = program.index('\nexcept BaseException as error:out[', start)
+    return program[:start]+_STARTUP_400_TASKS+program[stop:]
+
+
+DENSE_STARTUP_400_NATIVE = _startup_400_program()
+
+
 def _dense_crun_native(arm, executable, mapping):
     """Generate an exact single-arm batch while preserving historical command bytes."""
     engine = arm.removeprefix('crun-').upper()
@@ -1313,8 +1479,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'containerd://[0-9a-f]{64}', identifier), 'dense current container ID missing')
             pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
                          'container_id': identifier.removeprefix('containerd://')})
-        observer = {'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
-                    'crun-wasmtime': DENSE_WASMTIME_NATIVE}.get(self.arm, DENSE_NATIVE)
+        observer = DENSE_STARTUP_400_NATIVE if self.dense_startup_400 else {
+            'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
+            'crun-wasmtime': DENSE_WASMTIME_NATIVE}.get(self.arm, DENSE_NATIVE)
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
             payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
