@@ -431,7 +431,7 @@ def require(condition, message):
         raise ValueError('R12 control: '+message)
 
 
-def worker_metrics(kube, exact_worker, deadline, *, baseline):
+def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1):
     """Select one unique worker metric, waiting only for an absent baseline scrape."""
     while True:
         remaining = deadline-time.monotonic()
@@ -450,7 +450,7 @@ def worker_metrics(kube, exact_worker, deadline, *, baseline):
         if exact_worker in samples:
             return samples[exact_worker]
         require(baseline, 'current worker metrics missing')
-        time.sleep(min(1, remaining))
+        time.sleep(min(poll_seconds, remaining))
 
 
 def planned_scope(experiment, plan):
@@ -1977,6 +1977,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Capture native resource responses between exact current-set readbacks."""
         require(phase in ('baseline', 'loaded'), 'unknown resource phase')
         if self.memory:
+            if phase == 'baseline' and self.arm == 'crun-wasmedge' and self.count == 10:
+                # Keep worker scrape reappearance outside the measured idle phase and
+                # leave the ordinary attempt cadence and cleanup ledger reserve intact.
+                deadline = min(self.deadline, time.monotonic()+45)
+                worker_metrics(self.kube, shared._hostname(self.worker), deadline,
+                               baseline=True, poll_seconds=3)
             self.memory_samples(phase)
             return
         self.node_identities()

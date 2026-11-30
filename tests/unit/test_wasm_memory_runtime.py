@@ -153,6 +153,46 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
 
+    def test_wasmedge_worker_metrics_reappearance_precedes_measured_baseline(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wasmedge', memory=True)
+            run.deadline = 180
+            queries = []
+            controller_only = {'items': [{'metadata': {'name': 'controller'}}]}
+            both = {'items': [*controller_only['items'], {'metadata': {'name': 'worker'}}]}
+
+            def kube(*args, timeout):
+                self.assertEqual(args, ('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'))
+                self.assertEqual(timeout, 45)
+                queries.append('unmeasured-node-metrics')
+                return json.dumps(controller_only if len(queries) == 1 else both).encode()
+
+            with (patch.object(runtime.time, 'monotonic', return_value=100),
+                  patch.object(runtime.time, 'sleep') as sleep,
+                  patch.object(run, 'kube', side_effect=kube),
+                  patch.object(run, 'memory_samples', side_effect=queries.append)):
+                run.snapshot('baseline')
+                run.snapshot('loaded')
+                run.arm = 'crun-wamr'
+                run.snapshot('baseline')
+            self.assertEqual(queries, ['unmeasured-node-metrics', 'unmeasured-node-metrics',
+                                       'baseline', 'loaded', 'baseline'])
+            sleep.assert_called_once_with(3)
+            run.arm, run.deadline = 'crun-wasmedge', 105
+            raw = json.dumps(controller_only).encode()
+            with (patch.object(runtime.time, 'monotonic', side_effect=(100, 100, 104, 105)),
+                  patch.object(runtime.time, 'sleep') as sleep,
+                  patch.object(run, 'kube', return_value=raw) as kube_call,
+                  patch.object(run, 'memory_samples') as measured,
+                  self.assertRaisesRegex(ValueError, 'metrics acquisition deadline exceeded')):
+                run.snapshot('baseline')
+            kube_call.assert_called_once_with(
+                'get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes', timeout=5)
+            sleep.assert_called_once_with(1)
+            measured.assert_not_called()
+
     def test_wamr_hundred_memory_keeps_the_bounded_dense_stock_contract(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
 
