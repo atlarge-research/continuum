@@ -39,6 +39,7 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.software.kube_kata.artifact import WITNESS_EXECUTABLE, WITNESS_SHA256, verify_archive
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
+from modules.software.kube_kata import metrics as kata_metrics
 from modules.software.kube_kata.runtime import FIRECRACKER_SHA256, POOL_HELPER
 from modules.software.kubecontrol.runtime import (
     accept_kubectl_apply_stderr, accept_kubectl_trace_stderr,
@@ -59,14 +60,36 @@ ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
 HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json',
                       'timing-inputs.json')
-WITNESS_ROLES = ROLES+('clock-witness.json',)
+WITNESS_ROLE = 'clock-witness.json'
+SUCCESSOR_NODE_SHA256 = '1a93540528d0b68c41294f997d09c75ad682d383693d0470254571de7781b2b7'
+SUCCESSOR_MANIFEST_SHA256 = '3ced1e3c3b523bf227cff953c1ba58dd65b25755057c554e16c7c23bcdc618d3'
 
 
 def result_roles(options):
     """Keep the private witness mandatory only on its exact development route."""
-    if options.get('clock_witness_sha256') is not None:
-        return WITNESS_ROLES
-    return HUNDRED_ROLES if options.get('applications_per_worker') == 100 else ROLES
+    roles = HUNDRED_ROLES if options.get('applications_per_worker') == 100 else ROLES
+    return roles+(WITNESS_ROLE,) if options.get('clock_witness_sha256') is not None else roles
+
+
+def _clock_witness_scope(config, applications, provider, targets):
+    """Admit the local shim with stock one-Pod or exact successor hundred-Pod inputs."""
+    trace.require(targets == ('infrastructure', 'software', 'benchmark')
+                  and not provider.get('external_physical_machines'),
+                  'Private Kata clock witness requires all phases on one local owner')
+    metrics = config.get('resource_metrics')
+    if applications == 1:
+        trace.require(metrics in (None, {'kubelet_insecure_tls': True}),
+                      'Private Kata one-Pod clock witness requires stock or absent Metrics')
+        return
+    node = config.get('node_artifact', {})
+    pin = config['image_pins'].get('metrics-server', {})
+    trace.require(metrics == {'kubelet_insecure_tls': True, 'r04_selection_capture': True}
+                  and node.get('sha256') == SUCCESSOR_NODE_SHA256
+                  and node.get('manifest_sha256') == SUCCESSOR_MANIFEST_SHA256
+                  and pin.get('source_ref', '').rpartition('@')[2]
+                  == kata_metrics.R04_TRANSPORT_LEAF
+                  and pin.get('config_digest') == kata_metrics.R04_TRANSPORT_CONFIG,
+                  'Private Kata hundred-Pod clock witness requires the exact successor inputs')
 
 
 def _ctr_registry_warnings(arguments, stderr, *, snapshotter='overlayfs'):
@@ -139,13 +162,10 @@ def planned_scope(experiment, plan):
                   and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
                   == {controller, worker}, 'Expected supported exact Kata runtime assignments')
     if 'clock_witness' in software.config:
-        trace.require(selection.config['applications_per_worker'] == 1
-                      and route == ('kata-qemu', 'overlayfs')
-                      and experiment.run.targets == ('infrastructure', 'software', 'benchmark')
-                      and not provider.get('external_physical_machines')
-                      and software.config.get('resource_metrics') in (
-                          None, {'kubelet_insecure_tls': True}),
-                      'Private Kata clock witness requires the fresh local one-Pod route')
+        trace.require(route == ('kata-qemu', 'overlayfs'),
+                      'Private Kata clock witness requires Kata-QEMU overlayfs')
+        _clock_witness_scope(software.config, selection.config['applications_per_worker'],
+                             provider, experiment.run.targets)
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     action, = phase.actions
     trace.require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
@@ -307,6 +327,7 @@ class _Run:
     applications: int = 1
     completed_ids: set = field(default_factory=set)
     peak_running: int = 0
+    trace_count: int = 0
     phase_deadline: float | None = None
     runtime: str = 'kata-qemu'
     snapshotter: str = 'overlayfs'
@@ -777,7 +798,7 @@ class _Run:
                       'Native process batch differs')
         for (pod, identity, containers), pid, observation in zip(parsed, pids, native):
             processes = process_identity(observation, pid, identity['sandbox_id'],
-                                         self.boot, self.hashes)
+                                         self.boot, self.hashes, shim_path=self.shim_path)
             proof = {'current': identity, 'job_uid': self.current['uid'],
                 'nodes': self.node_identities, 'containerd': containers, 'processes': processes,
                 'configuration_sha256': hashlib.sha256(config_raw).hexdigest()}
@@ -1104,9 +1125,10 @@ class _Run:
                     observed = clock_witness.verify(complete, operands, self.proof,
                                                     self.directory.name)
                     observed['trace_receipt'] = self.artifacts[f'command-{self.serial:04d}.stdout']
-                    self.save('clock-witness.json', canonical_json(observed))
+                    self.save(WITNESS_ROLE, canonical_json(observed))
                 final['scope'] = 'current identity anchor only; no complete agent/timing claim'
                 self.save('trace-proof.json', canonical_json(final))
+                self.trace_count = 1
                 self.collector()
                 return
             time.sleep(.5)
@@ -1128,44 +1150,90 @@ class _Run:
                 documents.append(json.loads(base64.b64decode(row['body'], validate=True)))
         return documents
 
+    def _trace_hundred_anchors(self, pending, accepted, observe):
+        """Collect exact raw documents and retain each verified current anchor."""
+        while pending and time.monotonic() < self.phase_deadline:
+            identities = list(pending.items())
+            paths = ['/api/traces?'+urlencode({'service': 'kata',
+                'operation': 'CreateContainer', 'limit': 100,
+                'tags': json.dumps({'container_id': current['container_id'],
+                                    'sandbox_id': current['sandbox_id']})})
+                for _uid, current in identities]
+            selected = []
+            for (uid, current), document in zip(identities, self.trace_documents(paths)):
+                if document['data']:
+                    selected.append((uid, current, trace.anchor(document,
+                        current['container_id'], current['sandbox_id'])))
+            if selected:
+                documents = self.trace_documents([
+                    '/api/traces/'+anchor['trace_id']+'?raw=true'
+                    for _uid, _current, anchor in selected])
+                for (uid, current, anchor), document in zip(selected, documents):
+                    final = trace.anchor(document, current['container_id'],
+                                         current['sandbox_id'])
+                    trace.require(all(final[key] == anchor[key] for key in (
+                        'trace_id', 'span_id', 'container_id', 'sandbox_id')),
+                        'Current trace identity changed during exact-ID reread')
+                    accepted[uid] = final
+                    del pending[uid]
+                    if observe is not None:
+                        observe(uid, document, final)
+            if pending:
+                time.sleep(.5)
+
     def traces_hundred(self):
-        """Require a current CID/SID anchor and exact trace reread for every initial Pod."""
+        """Require the hundred exact anchors and optionally verify every private clock witness."""
         trace.require(len(self.proofs) == 100, 'Incomplete current Kata proof set')
         self.collector()
         pending = {uid: proof['current'] for uid, proof in self.proofs.items()}
         accepted = {}
-        self.phase_deadline = time.monotonic()+30
-        try:
-            while pending and time.monotonic() < self.phase_deadline:
-                identities = list(pending.items())
-                paths = ['/api/traces?'+urlencode({'service': 'kata',
-                    'operation': 'CreateContainer', 'limit': 100,
-                    'tags': json.dumps({'container_id': current['container_id'],
-                                        'sandbox_id': current['sandbox_id']})})
-                    for _uid, current in identities]
-                selected = []
-                for (uid, current), document in zip(identities, self.trace_documents(paths)):
-                    if document['data']:
-                        selected.append((uid, current, trace.anchor(document,
-                            current['container_id'], current['sandbox_id'])))
-                if selected:
-                    documents = self.trace_documents([
-                        '/api/traces/'+anchor['trace_id']+'?raw=true'
-                        for _uid, _current, anchor in selected])
-                    for (uid, current, anchor), document in zip(selected, documents):
-                        final = trace.anchor(document, current['container_id'],
-                                             current['sandbox_id'])
-                        trace.require(all(final[key] == anchor[key] for key in (
-                            'trace_id', 'span_id', 'container_id', 'sandbox_id')),
-                            'Current trace identity changed during exact-ID reread')
-                        accepted[uid] = final
-                        del pending[uid]
-                if pending:
-                    time.sleep(.5)
-            trace.require(not pending, 'Missing current Kata trace anchors')
+        private = self.shim_path == WITNESS_EXECUTABLE
+        witnesses, failures, shim_starts, trace_ids = {}, {}, set(), set()
+
+        def observe(uid, document, final):
+            try:
+                operands = trace._r04_kata_operands(document, final)
+                witness = clock_witness.verify(document, operands, self.proofs[uid],
+                                                self.directory.name)
+                shim = witness['shim']
+                start = (witness['boot_id'], shim['pid'], shim['start_ticks'])
+                trace.require(start not in shim_starts and witness['trace_id'] not in trace_ids,
+                              'Kata clock witness trace or shim start reused')
+                shim_starts.add(start)
+                trace_ids.add(witness['trace_id'])
+                witnesses[uid] = witness
+            except (ValueError, KeyError, TypeError, IndexError) as error:
+                failures[uid] = str(error)[:512]
+
+        def retain():
+            if private:
+                failures.update({uid: 'Missing current Kata trace anchor' for uid in pending})
+                self.save(WITNESS_ROLE, canonical_json({
+                    'kind': 'R04KataHundredLocalShimClockWitness',
+                    'invocation_nonce': self.directory.name,
+                    'owner_clock_aligned': False,
+                    'pods': witnesses,
+                    'failures': failures,
+                }))
             self.save('trace-proof.json', canonical_json({'pods': accepted,
                 'scope': 'current identity anchors only; complete agent/clock timing held'}))
+            self.trace_count = len(accepted)
+
+        self.phase_deadline = time.monotonic()+30
+        try:
+            try:
+                self._trace_hundred_anchors(pending, accepted, observe if private else None)
+            except BaseException as primary:
+                if private:
+                    try:
+                        retain()
+                    except (OSError, ValueError) as error:
+                        primary.add_note('R04 partial clock witness retention: '+str(error)[:512])
+                raise
+            trace.require(private or not pending, 'Missing current Kata trace anchors')
+            retain()
             self.collector()
+            trace.require(not failures, 'Incomplete hundred-Pod private clock witness')
         finally:
             self.phase_deadline = None
 
@@ -1273,6 +1341,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 time.sleep(capture.resources.start_clock_window())
                 capture.resources.begin()
                 capture.begin()
+                if 'clock_witness_sha256' in options:
+                    trace.require(timing_inputs.successor_source(run.node_artifact),
+                                  'Private Kata hundred-Pod successor source is unverified')
             else:
                 time.sleep(10)
             run.execute(warmup=False)
@@ -1322,10 +1393,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup, cleanup_detail = 'failed', str(error)
     count = options['applications_per_worker']
     completed = run is not None and 'measured.completed.json' in run.artifacts
-    traced = run is not None and 'trace-proof.json' in run.artifacts
     metrics = {'runtime.bound_sandboxes': float(len(run.proofs) if count == 100 and run else
                                                run is not None and run.proof is not None),
-               'trace.current_anchors': float(count if traced else 0)}
+               'trace.current_anchors': float(run.trace_count if run is not None else 0)}
     if count == 100:
         metrics['kubernetes.observed_peak_running'] = float(run.peak_running if run else 0)
     evidence = execution.BenchmarkExecution('empty_kata', options, result_roles(options),

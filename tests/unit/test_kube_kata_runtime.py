@@ -288,10 +288,10 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 runtime.prepare(context)
             backend.assert_not_called()
 
-    def test_private_clock_witness_admits_only_fresh_local_one_pod(self):
+    def test_private_clock_witness_admits_exact_one_and_hundred_pod_inputs(self):
         from modules.benchmarks.empty_kata import runtime as empty_kata
         from modules.runtime_dispatch import load_benchmark_runtime
-        from modules.software.kube_kata import artifact
+        from modules.software.kube_kata import artifact, metrics
 
         option = {'path': '/operator/witness', 'sha256': artifact.WITNESS_SHA256}
         experiment, lock = self.resolved(extra_options={'clock_witness': option})
@@ -322,8 +322,35 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         case['benchmark']['config']['applications_per_worker'] = 100
         fixture.write_text(yaml.safe_dump(case))
         dense = resolve_experiment(fixture)
-        with self.assertRaisesRegex(ValueError, 'fresh local one-Pod'):
+        with self.assertRaisesRegex(ValueError, 'hundred-Pod'):
             load_benchmark_runtime(prepare_lock(dense), repo_root=ROOT)
+
+        software_path = directory/'software.yaml'
+        software = yaml.safe_load(software_path.read_bytes())
+        owner = software['software']['modules'][0]['config']
+        owner['node_artifact'].update(
+            sha256='1a93540528d0b68c41294f997d09c75ad682d383693d0470254571de7781b2b7',
+            manifest_sha256='3ced1e3c3b523bf227cff953c1ba58dd65b25755057c554e16c7c23bcdc618d3')
+        owner['resource_metrics'] = {'kubelet_insecure_tls': True, 'r04_selection_capture': True}
+        owner['image_pins']['metrics-server'] = {
+            'source_ref': 'oci-archive:/operator/transport.tar@'+metrics.R04_TRANSPORT_LEAF,
+            'config_digest': metrics.R04_TRANSPORT_CONFIG}
+        software_path.write_text(yaml.safe_dump(software))
+        dense = resolve_experiment(fixture)
+        dense_lock = prepare_lock(dense)
+        self.assertEqual(load_benchmark_runtime(dense_lock, repo_root=ROOT).procedure_id,
+                         'empty_kata')
+        self.assertEqual(len(load_software_runtimes(dense, dense_lock.plan, repo_root=ROOT)), 1)
+        self.assertEqual(empty_kata.result_roles({
+            'applications_per_worker': 100, 'clock_witness_sha256': artifact.WITNESS_SHA256}),
+            (*empty_kata.HUNDRED_ROLES, 'clock-witness.json'))
+        owner['image_pins']['metrics-server'].update(
+            source_ref='oci-archive:/operator/old.tar@'+metrics.R04_CAPTURE_LEAF,
+            config_digest=metrics.R04_CAPTURE_CONFIG)
+        software_path.write_text(yaml.safe_dump(software))
+        wrong_producer = resolve_experiment(fixture)
+        with self.assertRaisesRegex(ValueError, 'hundred-Pod'):
+            load_benchmark_runtime(prepare_lock(wrong_producer), repo_root=ROOT)
 
     def test_private_clock_wrapper_is_exact_and_only_for_qemu(self):
         _descriptor, runtime = self.modules()

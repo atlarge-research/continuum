@@ -1,9 +1,12 @@
 """Exact source-selected local clock witness and private artifact admission."""
 
 import copy
+import json
+from pathlib import Path
 import unittest
+from unittest import mock
 
-from modules.benchmarks.empty_kata import clock_witness
+from modules.benchmarks.empty_kata import clock_witness, runtime
 from modules.software.kube_kata import artifact
 
 BOOT = '2ce7335e-6c46-4d21-8786-a64532427d56'
@@ -87,3 +90,79 @@ class ShimClockWitnessTests(unittest.TestCase):
                     {**selected, 'path': './file'}, {**selected, 'nonce': NONCE}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 artifact.resolve_clock_witness(bad)
+
+    def test_hundred_witness_holds_bad_or_reused_shim_and_retains_good_pods(self):
+        """A malformed witness should leave unrelated raw anchors and evidence available."""
+        run = runtime._Run(  # pylint: disable=protected-access
+            Path(NONCE), None, None, None, '', '', {}, '', '',
+            shim_path=artifact.WITNESS_EXECUTABLE)
+        run.proofs = {str(index): {'current': {'container_id': str(index),
+                      'sandbox_id': str(index+100)}, 'index': index} for index in range(100)}
+        evidence = {}
+
+        def documents(paths):
+            return [{'data': [path]} for path in paths]
+
+        def anchor(_document, cid, sid):
+            return {'trace_id': f'{int(cid):032x}', 'span_id': 'a'*16,
+                    'container_id': cid, 'sandbox_id': sid}
+
+        def verify(_document, _operands, proof, nonce):
+            self.assertEqual(nonce, NONCE)
+            index = proof['index']
+            if index == 0:
+                raise ValueError('Kata StartContainer request CID differs')
+            return {'boot_id': BOOT, 'trace_id': f'{index:032x}',
+                    'shim': {'pid': max(0, index-2)+72, 'start_ticks': 2048}}
+
+        def save(name, raw):
+            evidence[name] = json.loads(raw)
+
+        with (mock.patch.object(run, 'collector') as collector,
+              mock.patch.object(run, 'trace_documents', side_effect=documents),
+              mock.patch.object(run, 'save', side_effect=save),
+              mock.patch.object(runtime.trace, 'anchor', side_effect=anchor),
+              mock.patch.object(runtime.trace, '_r04_kata_operands', return_value={}),
+              mock.patch.object(clock_witness, 'verify', side_effect=verify) as witness,
+              self.assertRaisesRegex(ValueError, 'Incomplete hundred-Pod')):
+            run.traces_hundred()
+        self.assertEqual(witness.call_count, 100)
+        self.assertEqual(collector.call_count, 2)
+        self.assertEqual(run.trace_count, 100)
+        self.assertEqual(set(evidence['trace-proof.json']['pods']), set(run.proofs))
+        captured = evidence['clock-witness.json']
+        self.assertEqual(set(captured['pods']), set(run.proofs)-{'0', '2'})
+        self.assertEqual(set(captured['failures']), {'0', '2'})
+        self.assertFalse(captured['owner_clock_aligned'])
+
+    def test_hundred_witness_keeps_partial_evidence_on_raw_read_failure(self):
+        """Earlier accepted rows should survive a later timeout in the same trace collection."""
+        run = runtime._Run(  # pylint: disable=protected-access
+            Path(NONCE), None, None, None, '', '', {}, '', '',
+            shim_path=artifact.WITNESS_EXECUTABLE)
+        run.proofs = {str(index): {'current': {'container_id': str(index),
+                      'sandbox_id': str(index+100)}} for index in range(100)}
+        selected = {'trace_id': 'd'*32, 'span_id': 'a'*16,
+                    'container_id': '0', 'sandbox_id': '100'}
+        witness = {'boot_id': BOOT, 'trace_id': selected['trace_id'],
+                   'shim': {'pid': 72, 'start_ticks': 2048}}
+        evidence = {}
+
+        def save(name, raw):
+            evidence[name] = json.loads(raw)
+
+        with (mock.patch.object(run, 'collector'),
+              mock.patch.object(run, 'trace_documents', side_effect=[
+                  [{'data': [{}]}, *[{'data': []} for _ in range(99)]],
+                  [{'data': [{}]}], TimeoutError('raw trace timed out')]),
+              mock.patch.object(run, 'save', side_effect=save),
+              mock.patch.object(runtime.time, 'sleep'),
+              mock.patch.object(runtime.trace, 'anchor', return_value=selected),
+              mock.patch.object(runtime.trace, '_r04_kata_operands', return_value={}),
+              mock.patch.object(clock_witness, 'verify', return_value=witness),
+              self.assertRaisesRegex(TimeoutError, 'raw trace timed out')):
+            run.traces_hundred()
+        self.assertEqual(run.trace_count, 1)
+        self.assertEqual(evidence['trace-proof.json']['pods'], {'0': selected})
+        self.assertEqual(evidence['clock-witness.json']['pods'], {'0': witness})
+        self.assertEqual(set(evidence['clock-witness.json']['failures']), set(run.proofs)-{'0'})
