@@ -35,11 +35,11 @@ print(json.dumps({'filesystems':filesystems,'task_current':tasks,'task_limit':li
 COMMAND = ('/usr/bin/python3', '-I', '-B', '-c', PROBE)
 
 
-def validate(document, count):
+def validate(document, count, *, tasks_per_pod=4):
     """Check conservative admission allowances before the still unmeasured workload."""
-    # Leave four Linux task slots and room for the small logs/state per requested Pod.
-    # The two current native tasks and shim proofs are checked separately during the run.
-    tasks = 4 * count
+    # The configured floor is an admission allowance. Native app/pause/shim evidence
+    # is checked separately and does not count all Linux threads.
+    tasks = tasks_per_pod * count
     filesystems = document['filesystems']
     if (set(filesystems) != set(FILESYSTEMS) or any(
             set(info) != {'bytes', 'inodes', 'device'}

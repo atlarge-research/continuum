@@ -15,6 +15,7 @@ import re
 import shlex
 import stat
 import time
+from typing import Optional
 
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
@@ -63,6 +64,7 @@ DENSE_MEMORY_RECHECK_SECONDS = 200
 DENSE_MEMORY_PHASE_CLOSE_SECONDS = 30
 DENSE_400_COMMANDS = 1024
 DENSE_400_CLEANUP_COMMANDS = 256
+DENSE_WAMR_400_CLEANUP_COMMANDS = 384
 DENSE_400_PORTABLE_LIMIT = 256 * 1024 * 1024
 DENSE_400_NATIVE_LIMIT = 248 * 1024 * 1024
 DENSE_400_CLEANUP_BYTES = 40 * 1024 * 1024
@@ -74,6 +76,8 @@ DENSE_400_JOB_SECONDS = 900
 DENSE_400_EXECUTION_SECONDS = 1200
 DENSE_400_RECHECK_SECONDS = 360
 DENSE_400_CLEANUP_SECONDS = 180
+DENSE_WAMR_400_CLEANUP_SECONDS = 240
+DENSE_WAMR_400_TASKS_PER_POD = 16
 DENSE_400_READY_POLLS = 96
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
@@ -757,6 +761,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     proof: dict | None = None
     cleanup_rebind: dict | None = None
     cleanup_rebind_incomplete: bool = False
+    cleanup_rebind_artifact: Optional[str] = None
     serial: int = 0
     completed: int = 0
     started: int = 0
@@ -770,6 +775,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     dense_processes: set = field(default_factory=set)
     dense_idle_empty: int | None = None
     dense_cleanup_started: bool = False
+    dense_cleanup_deadline: Optional[float] = None
     command_ledger_bytes: int = 0
     deadline: float = field(default_factory=lambda: time.monotonic()+600)
 
@@ -798,8 +804,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def native_command_limit(self):
         """Leave the 400-Pod route enough native calls to prove guarded cleanup."""
         if self.dense_400:
-            return DENSE_400_COMMANDS - (0 if self.dense_cleanup_started else
-                                         DENSE_400_CLEANUP_COMMANDS)
+            reserve = (DENSE_WAMR_400_CLEANUP_COMMANDS if self.arm == 'crun-wamr' else
+                       DENSE_400_CLEANUP_COMMANDS)
+            return DENSE_400_COMMANDS - (0 if self.dense_cleanup_started else reserve)
         return NATIVE_COMMAND_LIMIT
 
     @property
@@ -1241,7 +1248,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     '400-Pod worker Ready/disk/PID pressure differs')
             raw = self.command(self.worker, dense_capacity.COMMAND)
             self.save('dense-worker-headroom.json', raw)
-            dense_capacity.validate(analysis.decode(raw), self.count)
+            task_floor = {'tasks_per_pod': DENSE_WAMR_400_TASKS_PER_POD} \
+                if self.arm == 'crun-wamr' else {}
+            dense_capacity.validate(analysis.decode(raw), self.count, **task_floor)
 
     def dense_capture(self, rows, action):
         """One bounded physical command; validators consume its retained replies exactly once."""
@@ -1318,6 +1327,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if wamr_memory:
             self.cleanup_rebind = child.proof
             self.cleanup_rebind_incomplete = False
+            if self.dense_400:
+                self.cleanup_rebind_artifact = child.artifacts['runtime-proof.json']
         require(not set(self.cri) & set(child.cri)
                 and not {row['container_id'] for row in self.cri.values()} &
                         {row['container_id'] for row in child.cri.values()}
@@ -1365,6 +1376,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                       'starts': self.dense_starts, 'memory_window_qualified': False}
         if wamr_memory:
             self.cleanup_rebind = None
+            self.cleanup_rebind_artifact = None
 
     def dense_memory_rebind(self, rows):
         """Reobserve every initial native batch under a separate immutable artifact prefix."""
@@ -1380,6 +1392,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if wamr_memory:
                 self.cleanup_rebind = current.proof
                 self.cleanup_rebind_incomplete = False
+                if self.dense_400:
+                    self.cleanup_rebind_artifact = current.artifacts['after.runtime-proof.json']
             before = (self.directory/initial['proof']['file']).read_bytes()
             file = current.artifacts['after.runtime-proof.json']
             after = (self.directory/file).read_bytes()
@@ -1393,6 +1407,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'dense memory native container or process binding changed')
             if wamr_memory:
                 self.cleanup_rebind = None
+                self.cleanup_rebind_artifact = None
             repeated.append({'pod_uids': initial['pod_uids'], 'native': native,
                              'proof': {'file': file, 'sha256': hashlib.sha256(after).hexdigest()}})
         return repeated
@@ -2186,12 +2201,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def cleanup_dense(self):
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
-        if self.dense_400:
+        wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
+        if wamr_400:
+            if self.dense_cleanup_deadline is None:
+                self.dense_cleanup_deadline = time.monotonic()+DENSE_WAMR_400_CLEANUP_SECONDS
+            self.deadline = self.dense_cleanup_deadline
+        elif self.dense_400:
             self.deadline = time.monotonic()+DENSE_400_CLEANUP_SECONDS
-            self.dense_cleanup_started = True
-            self.native_byte_limit = DENSE_400_NATIVE_LIMIT
         else:
             self.deadline = time.monotonic()+120
+        if self.dense_400:
+            self.dense_cleanup_started = True
+            self.native_byte_limit = DENSE_400_NATIVE_LIMIT
         if self.dense_memory and not self.dense_400:
             self.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT
         if self.get_job() is not None:
@@ -2213,6 +2234,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     absence = {'job': f'command-{self.serial-2:04d}',
                                'pods': f'command-{self.serial-1:04d}',
                                'sandboxes': f'command-{self.serial:04d}', 'processes': []}
+                    if wamr_400:
+                        active = analysis.decode(self.command(self.worker,
+                            ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
+                        cids = {row['container_id'] for row in self.cri.values()}
+                        if self.cleanup_rebind is not None:
+                            cids.update(row['container_id']
+                                        for row in self.cleanup_rebind['pods'].values())
+                        if dense_owned_containers(active, self.name, set(self.pod_uids.values()),
+                                                  owned, cids):
+                            time.sleep(1)
+                            continue
+                        absence['containers'] = f'command-{self.serial:04d}'
                     all_gone = True
                     for batch in self.dense_batches:
                         raw = (self.directory/batch['proof']['file']).read_bytes()
@@ -2227,6 +2260,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         absence['processes'].append(f'command-{self.serial:04d}')
                     if self.cleanup_rebind is not None:
                         all_gone = self.cleanup_processes_gone(self.cleanup_rebind) and all_gone
+                        if wamr_400:
+                            absence['alternate'] = self.dense_alternate_absence()
                     if all_gone:
                         require(not self.cleanup_rebind_incomplete,
                                 'WAMR dense binding incomplete; process generations unverified')
@@ -2236,8 +2271,31 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             cleanup['native_absence'] = absence
                         self.save('cleanup.json', canonical_json(cleanup))
                         return
-            time.sleep(.5)
+            time.sleep(1 if wamr_400 else .5)
         raise TimeoutError('Dense owned Job/Pod/sandbox/process cleanup is unverified')
+
+    def dense_alternate_absence(self):
+        """Link a failed binding generation to its saved proof and native absence command."""
+        path = self.cleanup_rebind_artifact
+        require(path is not None, 'alternate WAMR native proof artifact is unavailable')
+        raw = (self.directory/path).read_bytes()
+        require(raw == canonical_json(self.cleanup_rebind), 'alternate WAMR native proof changed')
+        return {'file': path, 'sha256': hashlib.sha256(raw).hexdigest(),
+                'receipt': f'command-{self.serial:04d}'}
+
+
+def dense_owned_containers(containers, name, pod_uids, sandbox_ids, container_ids):
+    """Find bound generations and late scoped CRI containers after API deletion."""
+    require(isinstance(containers, list), 'invalid worker CRI container inventory')
+    for row in containers:
+        labels = row.get('labels', {})
+        if (row['id'] in container_ids or row.get('podSandboxId') in sandbox_ids
+                or labels.get('io.kubernetes.pod.uid') in pod_uids
+                or (labels.get('io.kubernetes.pod.namespace') == 'default'
+                    and re.fullmatch(re.escape(name)+r'-[a-z0-9]{1,16}',
+                                     labels.get('io.kubernetes.pod.name', '')))):
+            return True
+    return False
 
 
 def dense_cleanup_payload(proof):

@@ -148,7 +148,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         container, = template['spec']['containers']
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
-        for changes in ({'pods': 99}, {'pods': 400}, {'sleep_time': 60},
+        for changes in ({'pods': 99}, {'pods': 399}, {'sleep_time': 60},
                         {'arm': 'crun-wasmtime'}, {'image_pins': {'worker': PIN}}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
@@ -308,7 +308,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             self.assertEqual(load_benchmark_runtime(
                 prepare_lock(resolve_experiment(path)), repo_root=ROOT).procedure_id, 'wasm_memory')
 
-    def test_only_python_memory_admits_400_with_stock_or_exact_private_metrics(self):
+    def test_python_memory_admits_400_with_stock_or_exact_private_metrics(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         from modules.software.kube_kata import metrics
 
@@ -324,7 +324,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             runtime.job('owned', {}, 'worker', REF, count=400)
         with self.assertRaises(ValueError):
-            runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=400, memory=True)
+            runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=400)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepared(root)
@@ -369,6 +369,107 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             software_path.write_text(yaml.safe_dump(software))
             with self.assertRaises(ValueError):
                 load_benchmark_runtime(prepare_lock(resolve_experiment(case_path)), repo_root=ROOT)
+
+    def test_wamr_four_hundred_memory_keeps_stock_scope_and_cleanup_reserves(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+
+        options = {**descriptor.MEMORY_OPTIONS, 'arm': 'crun-wamr', 'pods': 400,
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        request = runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=400, memory=True)
+        spec = request['spec']
+        self.assertEqual((spec['completions'], spec['parallelism'], spec['activeDeadlineSeconds']),
+                         (400, 400, 900))
+        self.assertEqual(spec['template']['spec']['runtimeClassName'], 'crun-wamr')
+        container, = spec['template']['spec']['containers']
+        self.assertNotIn('resources', container)
+        self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, memory=True)
+            self.assertTrue(run.dense_400)
+            self.assertEqual(run.native_command_limit, 640)
+            run.dense_cleanup_started = True
+            self.assertEqual(run.native_command_limit, 1024)
+
+    def test_wamr_four_hundred_cleanup_detects_known_or_late_runtime_containers(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        name = 'r12-'+'f'*32
+        unrelated = {'id': 'plain', 'podSandboxId': 'unrelated', 'labels': {}}
+        scoped = {'id': 'different', 'podSandboxId': 'other', 'labels': {
+            'io.kubernetes.pod.name': name+'-abcde', 'io.kubernetes.pod.namespace': 'default'}}
+        for row in (scoped, {**unrelated, 'id': 'known-app'},
+                    {**unrelated, 'podSandboxId': 'known-sid'}):
+            self.assertTrue(runtime.dense_owned_containers(
+                [unrelated, row], name, {'uid'}, {'known-sid'}, {'known-app'}))
+        self.assertFalse(runtime.dense_owned_containers(
+            [unrelated, {**scoped, 'labels': {**scoped['labels'],
+              'io.kubernetes.pod.namespace': 'foreign'}}], name, set(), set(), set()))
+
+    def test_wamr_four_hundred_replay_requires_contiguous_container_absence_receipt(self):
+        from modules.benchmarks.wasm_memory import dense_memory_replay
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, memory=True)
+            labels = {role: f'command-{idx:04d}' for idx, role in
+                      enumerate(('job', 'pods', 'sandboxes', 'containers'), 2)}
+            labels['processes'] = []
+            profile = {'pods': {'poduid': {'sandbox_id': 'known-sid', 'container_id': 'known-cid'}}}
+            replies = {labels['job']: b'', labels['pods']: b'{"items":[]}',
+                       labels['sandboxes']: b'{"items":[]}',
+                       labels['containers']: b'{"containers":[]}'}
+            reads = []
+
+            def native(_ledger, label, guest, argv, **_kwargs):
+                reads.append((label, guest, argv))
+                return replies[label]
+
+            archive = SimpleNamespace(document=lambda _role: {'batches': []}, native=native)
+            replay = dense_memory_replay._400_absence
+            replay(archive, {}, run, 'command-0001', labels, profile)
+            self.assertEqual(reads[-1], (labels['containers'], run.worker,
+                                        ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))
+            replies[labels['containers']] = b'{"containers":[{"id":"known-cid","labels":{}}]}'
+            with self.assertRaisesRegex(ValueError, 'scoped container'):
+                replay(archive, {}, run, 'command-0001', labels, profile)
+            with self.assertRaisesRegex(ValueError, 'scope differs'):
+                replay(archive, {}, run, 'command-0001',
+                       {key: val for key, val in labels.items() if key != 'containers'}, profile)
+
+    def test_wamr_four_hundred_does_not_reset_cleanup_deadline_on_retry(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400,
+                          memory=True, uid=UID)
+            with patch.object(run, 'get_job', side_effect=TimeoutError('first check failed')):
+                with patch.object(runtime.time, 'monotonic', return_value=10):
+                    with self.assertRaises(TimeoutError):
+                        run.cleanup_dense()
+                first = run.dense_cleanup_deadline
+                with patch.object(runtime.time, 'monotonic', return_value=200):
+                    with self.assertRaises(TimeoutError):
+                        run.cleanup_dense()
+            self.assertEqual(first, 250)
+            self.assertEqual(run.deadline, first)
+
+    def test_wamr_four_hundred_alternate_proof_keeps_exact_json_with_native_node_ids(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, memory=True)
+            proof = {'nodes': {2: {'boot_id': UID}}, 'pods': {}}
+            path = run.directory/'alternate.json'
+            raw = runtime.canonical_json(proof)
+            path.write_bytes(raw)
+            run.cleanup_rebind, run.cleanup_rebind_artifact = proof, path.name
+            run.serial = 51
+            self.assertEqual(run.dense_alternate_absence(), {
+                'file': path.name, 'sha256': hashlib.sha256(raw).hexdigest(),
+                'receipt': 'command-0051'})
+            path.write_bytes(raw+b'\n')
+            with self.assertRaisesRegex(ValueError, 'proof changed'):
+                run.dense_alternate_absence()
 
     def test_stock_400_hint_and_owned_podlist_have_distinct_bounds(self):
         from modules.benchmarks.wasm_memory import dense_memory_replay, runtime
@@ -420,6 +521,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                       for path in [*paths, '/system.slice']},
             'task_current': 555, 'task_limit': 99999}
         dense_capacity.validate(observed, 400)
+        with self.assertRaisesRegex(ValueError, 'Linux task slots'):
+            dense_capacity.validate({**observed, 'task_limit': observed['task_current'] + 1600},
+                                    400, tasks_per_pod=16)
         for field in ('disk', 'inode', 'cgroup', 'tasks', 'ancestor'):
             candidate = deepcopy(observed)
             if field == 'disk':
@@ -795,7 +899,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             live['software']['modules'][0]['config']['pod_capacity'] = {
                 'max_pods': 500, 'node_cidr_prefix': 22}
             profile.write_text(yaml.safe_dump(live))
-            for case, count in (('pods100', 100), ('memory-pods100', 100), ('memory-pods010', 10)):
+            for case, count in (('pods100', 100), ('memory-pods100', 100),
+                                ('memory-pods400', 400), ('memory-pods010', 10)):
                 with self.subTest(case=case), patch.object(yaml_io.Path, 'home', return_value=home):
                     lock = prepare_lock(resolve_experiment(
                         ROOT/f'projects/wasm-memory/r12-crun-wamr-{case}.yaml'))
@@ -804,12 +909,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(lock.plan.phases[-1].images[0].platform, 'wasi/wasm')
                     self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                                      'wasm_memory')
-                    if case == 'memory-pods100':
+                    if case in ('memory-pods100', 'memory-pods400'):
                         dense_result = {'procedure_id': 'wasm_memory',
-                            'resolved_inputs': {'arm': 'crun-wamr', 'pods': 100,
+                            'resolved_inputs': {'arm': 'crun-wamr', 'pods': count,
                                                 'pass': 'memory', 'sleep_time': 6000},
-                            'counts': {'applications.requested': 100, 'applications.started': 100,
-                                       'applications.completed': 0, 'runtime.bound_sandboxes': 100},
+                            'counts': {'applications.requested': count,
+                                       'applications.started': count,
+                                       'applications.completed': 0,
+                                       'runtime.bound_sandboxes': count},
                             'placements': [{'role': 'worker', 'vm_id': 2,
                                             'guest_name': 'cloud2_user', 'runtime_node': 'cloud2user'}],
                             'observed_images': [{'role': 'worker', 'vm_id': 2, **WAMR_PIN,
@@ -819,7 +926,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             in ('outcome', 'workload_cleanup', 'deployment_teardown')})
                         raw_lock = lock.serialized
                         dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
-                        dense_inputs = SimpleNamespace(count=100, result=dense_result,
+                        dense_inputs = SimpleNamespace(count=count, result=dense_result,
                             private_400=False, read=lambda _role: raw_lock)
                         self.assertEqual(dense_memory_replay._scope(dense_inputs)[-1],
                                          'software.module:wamr')

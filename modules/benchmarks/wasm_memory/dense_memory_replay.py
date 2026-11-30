@@ -128,7 +128,7 @@ def _scope(inputs):
     arm = result['resolved_inputs']['arm']
     wamr = arm == 'crun-wamr'
     scope = {**_SCOPE, 'pods': count, 'arm': arm}
-    require((arm == 'runc-python' and count in (100, 400) or wamr and count == 100)
+    require(arm in runtime.DENSE_ARMS and count in (100, 400)
             and result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == scope
             and result['counts'] == {'applications.requested': count, 'applications.started': count,
                                      'applications.completed': 0, 'runtime.bound_sandboxes': count}
@@ -188,7 +188,7 @@ def _scope(inputs):
     pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
     capture_count = metrics.r12_capture_pods(option)
-    require((not wamr or metrics.capture_path(option) is None)
+    require((not wamr or not inputs.private_400 and metrics.capture_path(option) is None)
             and ((inputs.private_400 and capture_count == 400) or (not inputs.private_400
             and (metrics.capture_path(option) is None or (count == capture_count == 100)))),
             'R12 dense producer mode differs')
@@ -427,9 +427,12 @@ def _400_absence(inputs, ledger, run, deletion, absence, profile):
     """Recheck the bounded scoped API, CRI and process absence after deletion."""
     require = analysis.require
     members = inputs.document('dense-proofs.json')['batches']
-    require(set(absence) == {'job', 'pods', 'sandboxes', 'processes'}
+    primary_roles = ('job', 'pods', 'sandboxes')
+    if run.arm == 'crun-wamr':
+        primary_roles += ('containers',)
+    require(set(absence) == {*primary_roles, 'processes'}
             and _RECEIPT.fullmatch(absence['job']), '400-Pod cleanup absence scope differs')
-    labels = [absence[key] for key in ('job', 'pods', 'sandboxes')] + absence['processes']
+    labels = [absence[key] for key in primary_roles] + absence['processes']
     start = int(labels[0][8:])
     require(deletion < labels[0] and len(absence['processes']) == len(members)
             and labels == [f'command-{number:04d}' for number in range(start, start+len(labels))],
@@ -446,6 +449,14 @@ def _400_absence(inputs, ledger, run, deletion, absence, profile):
                     run.pod_uids.values() or (row.get('metadata', {}).get('namespace') == 'default'
                         and row['metadata'].get('name', '').startswith(run.name+'-'))
                     for row in items), '400-Pod cleanup CRI still contains a scoped sandbox')
+    if run.arm == 'crun-wamr':
+        args = ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')
+        containers = analysis.decode(inputs.native(ledger, absence['containers'], run.worker,
+                                                    args))['containers']
+        old_containers = {row['container_id'] for row in profile['pods'].values()}
+        require(not runtime.dense_owned_containers(containers, run.name, set(run.pod_uids.values()),
+                                                   old_sandboxes, old_containers),
+                '400-Pod WAMR cleanup CRI still contains a scoped container')
     cmd = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE)
     for label, batch in zip(absence['processes'], members, strict=True):
         proof = inputs.document(Path(batch['proof']['file']).name)
