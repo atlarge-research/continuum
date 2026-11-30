@@ -33,7 +33,7 @@ def startup_densities(arm):
     """Admit the startup densities proved or prepared for this runtime arm."""
     if arm == 'runc-python':
         return (10, 100, 400)
-    return (10, 100) if arm in DENSE_ARMS else (10,)
+    return (10, 100) if arm in (*DENSE_ARMS, 'crun-wasmedge') else (10,)
 
 
 def resolve_options(options, path, key):

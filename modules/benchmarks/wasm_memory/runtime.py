@@ -425,6 +425,18 @@ print(json.dumps(out,sort_keys=True))
 ''')
 
 
+# Build an exact arm-specific batch without changing the historical command bytes.
+DENSE_WASMEDGE_PROCESS = WASMEDGE_PROCESS.replace("len(q['processes'])==10",
+                                                "1<=len(q['processes'])<=8")
+DENSE_WASMEDGE_NATIVE = (DENSE_NATIVE.replace(repr(WAMR_EXECUTABLE), repr(WASMEDGE_EXECUTABLE))
+                        .replace(repr(DENSE_WAMR_PROCESS), repr(DENSE_WASMEDGE_PROCESS))
+                        .replace("q['arm'] in ('runc-python','crun-wamr')",
+                                 "q['arm']=='crun-wamr'")
+                        .replace('crun-wamr', 'crun-wasmedge')
+                        .replace('WAMR_EXEC', 'WASMEDGE_EXEC')
+                        .replace('WAMR_MAP', 'WASMEDGE_MAP'))
+
+
 def require(condition, message):
     """Fail closed while retaining raw native evidence through the caller."""
     if not condition:
@@ -508,6 +520,7 @@ def planned_scope(experiment, plan):
     count = selection.config['pods']
     memory = selection.config['pass'] == 'memory'
     dense_memory = memory and count in (100, 400)
+    wasmedge_startup_100 = not memory and arm == 'crun-wasmedge' and count == 100
     capture_count = r12_capture_pods(metrics_option)
     if memory and arm == 'crun-wamr':
         require(capture_path(metrics_option) is None or count == capture_count == 400,
@@ -515,16 +528,16 @@ def planned_scope(experiment, plan):
     if memory and arm == 'crun-wasmedge':
         require(metrics_option == {'kubelet_insecure_tls': True},
                 'WasmEdge memory requires the exact stock Metrics Server scope')
-    if not memory and count == 400:
+    if not memory and (count == 400 or wasmedge_startup_100):
         require(metrics_option == {'kubelet_insecure_tls': True},
-                '400-Pod startup requires the exact stock Metrics Server scope')
+                f'{count}-Pod startup requires the exact stock Metrics Server scope')
     if capture_count is not None:
         require(memory and count == capture_count and r12_capture_supported(arm, count),
                 f'capture requires the {capture_count}-Pod R12 memory pilot')
     if memory and count == 400:
         require(capture_path(metrics_option) is None or capture_count == 400,
                 '400-Pod memory requires stock or exact private 400-Pod Metrics Server')
-    if dense_memory or count == 400:
+    if dense_memory or count == 400 or wasmedge_startup_100:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
                 and not metrics_option.get('r12_selection_capture'),
                 'dense workload requires the 500-Pod /22 cohort and its admitted Metrics Server')
@@ -811,6 +824,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def dense_startup_400(self):
         """Select the isolated 400-Pod Python startup development route."""
         return not self.memory and self.count == 400 and self.arm == 'runc-python'
+
+    @property
+    def dense_wasmedge_startup(self):
+        """Select the exact WasmEdge startup cohort for bounded native binding."""
+        return not self.memory and self.count == 100 and self.arm == 'crun-wasmedge'
 
     @property
     def dense_400(self):
@@ -1236,7 +1254,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(pool.num_addresses-3-len(consumers) >= self.count,
                 'insufficient current IPv4 PodCIDR headroom')
         allocated = node['status']['allocatable']
-        if self.dense_memory or self.dense_startup_400:
+        if self.dense_memory or self.dense_startup_400 or self.dense_wasmedge_startup:
             require(int(allocated['pods']) == 500 and pool.prefixlen == 22,
                     'dense worker does not expose the admitted 500-Pod /22 capacity')
         require(int(allocated['pods'])-len(active) >= self.count,
@@ -1271,7 +1289,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_capture(self, rows, action):
         """One bounded physical command; validators consume its retained replies exactly once."""
-        require(self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400)
+        require((self.dense_wasmedge_startup
+                 or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= len(rows) <= 8,
                 'dense native batch outside selected scope')
         require(action in ('bind', 'logs'), 'unknown dense batch action')
@@ -1284,8 +1303,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'containerd://[0-9a-f]{64}', identifier), 'dense current container ID missing')
             pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
                          'container_id': identifier.removeprefix('containerd://')})
+        observer = DENSE_WASMEDGE_NATIVE if self.dense_wasmedge_startup else DENSE_NATIVE
         raw = self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', DENSE_NATIVE),
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
             payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
         serial = self.serial
         document = analysis.decode(raw)
@@ -1298,6 +1318,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 expected[-1] = DENSE_READER
             if expected[-1] == WAMR_PROCESS:
                 expected[-1] = DENSE_WAMR_PROCESS
+            if expected[-1] == WASMEDGE_PROCESS:
+                expected[-1] = DENSE_WASMEDGE_PROCESS
             request = analysis.decode(payload) if payload is not None else None
             matches = [index for index, row in enumerate(records)
                        if row['argv'] == expected and row['input'] == request]
@@ -1338,7 +1360,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def dense_bind(self, rows):
         """Merge exactly one native batch into the initial cleanup and startup ledger."""
         wamr_memory = self.memory and self.arm == 'crun-wamr'
-        if wamr_memory:
+        if wamr_memory or self.dense_wasmedge_startup:
             self.cleanup_rebind_incomplete = True
         child, native = self.dense_binding(rows, f'dense-{len(self.dense_batches)+1:03d}.')
         if wamr_memory:
@@ -1363,11 +1385,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(child.proof['runtime']['containerd'] == first['runtime']['containerd']
                     and child.proof['runtime']['runc'] == first['runtime']['runc'],
                     'dense runtime daemon or configured runc changed')
-            if self.arm == 'crun-wamr':
+            if self.arm == 'crun-wamr' or self.dense_wasmedge_startup:
                 require(child.proof['runtime_class'] == first['runtime_class']
                     and child.proof['loaded_configuration']['config']['containerd'] ==
                         first['loaded_configuration']['config']['containerd'],
-                    'dense WAMR runtime route/class changed')
+                    f'dense {self.arm} runtime route/class changed')
         starts = {}
         for pod in rows:
             uid = pod['metadata']['uid']
@@ -1391,6 +1413,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         kind = 'R12DenseMemoryProofIndex' if self.dense_memory else 'R12DenseStartupProofIndex'
         self.proof = {'kind': kind, 'batches': self.dense_batches,
                       'starts': self.dense_starts, 'memory_window_qualified': False}
+        if self.dense_wasmedge_startup:
+            self.cleanup_rebind_incomplete = False
         if wamr_memory:
             self.cleanup_rebind = None
             self.cleanup_rebind_artifact = None
@@ -1557,8 +1581,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         and state['state']['terminated']['exitCode'] == 0
                         and state['containerID'] == 'containerd://'+self.cri[uid]['container_id'],
                         'dense initial completion differs')
-                goodbye = ('Goodbye, World! #WASM-RUST' if self.arm == 'crun-wamr'
-                           else 'Goodbye, World!')
+                goodbye = ('Goodbye, World! #WASM-RUST'
+                           if self.arm in ('crun-wamr', 'crun-wasmedge') else 'Goodbye, World!')
                 require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                         goodbye], 'dense completed application markers differ')
                 path = self.artifacts[uid+'.completed.application.cri']
@@ -1577,8 +1601,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def execute_dense(self):
         """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
-        require(self.arm in DENSE_ARMS and self.count in startup_densities(self.arm)
-                and self.count != 10, 'dense startup not admitted')
+        require(not self.memory and self.count != 10
+                and self.count in startup_densities(self.arm), 'dense startup not admitted')
         self.dense_capacity()
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
         require(self.get_job() is None and not json.loads(self.kube('get', 'pods', '-l', selector,
@@ -1728,7 +1752,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(type(expected_count) is int and type(native_batch) is bool,
                 'native binding batch operand types differ')
         require(expected_count == 10 if not native_batch else
-                self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400)
+                (self.dense_wasmedge_startup
+                 or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= expected_count == len(rows) <= 8, 'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
@@ -1960,15 +1985,21 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 engine = {'crun-wasmtime': 'wasmtime', 'crun-wasmer': 'wasmer',
                           'crun-wasmedge': 'wasmedge'}.get(
                     self.arm, 'wamr')
-                process[engine] = observed['processes'][cid]
+                mapped = observed['processes'][cid]
+                if native_batch and self.dense_wasmedge_startup:
+                    maps = mapped.get('maps')
+                    require(isinstance(maps, str) and 0 < len(maps) <= 1024*1024,
+                            'WasmEdge raw process maps unavailable')
+                    memory_membership._check_wasmedge_mapping(
+                        maps, mapped, wamr.check_runtime.crun_spec(self.arm)['library'])
+                process[engine] = mapped
         self.proof = {'job_uid': self.uid, 'pods': self.cri, 'nodes': self.nodes,
                       'application_processes': processes, 'runtime': native,
                       'sandbox_processes': sandbox_processes,
                       'containerd': containers, 'loaded_configuration': config}
         if self.arm == 'crun-python':
             self.proof['native_crun'] = native_crun
-        if ((native_batch and self.arm == 'crun-wamr')
-                or (self.memory and self.arm in CRUN_MEMORY_ARMS)):
+        if ((native_batch or self.memory) and self.arm in CRUN_MEMORY_ARMS):
             self.proof['runtime_class'] = actual
         self.save('after.runtime-proof.json' if after else 'runtime-proof.json',
                   canonical_json(self.proof))
@@ -2252,6 +2283,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
+        wasmedge_100 = self.dense_wasmedge_startup
         if wamr_400:
             if self.dense_cleanup_deadline is None:
                 self.dense_cleanup_deadline = time.monotonic()+DENSE_WAMR_400_CLEANUP_SECONDS
@@ -2280,11 +2312,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                            self.pod_uids.values() or (self.dense_400
                                and row.get('metadata', {}).get('namespace') == 'default'
                                and row['metadata'].get('name', '').startswith(self.name+'-'))
+                           or (wasmedge_100 and row.get('metadata', {}).get('namespace') == 'default'
+                               and re.fullmatch(re.escape(self.name)+r'-[a-z0-9]{1,16}',
+                                                row['metadata'].get('name', '')))
                            for row in rows):
                     absence = {'job': f'command-{self.serial-2:04d}',
                                'pods': f'command-{self.serial-1:04d}',
                                'sandboxes': f'command-{self.serial:04d}', 'processes': []}
-                    if wamr_400 or self.dense_startup_400:
+                    if wamr_400 or self.dense_startup_400 or wasmedge_100:
                         active = analysis.decode(self.command(self.worker,
                             ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
                         cids = {row['container_id'] for row in self.cri.values()}
@@ -2314,10 +2349,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             absence['alternate'] = self.dense_alternate_absence()
                     if all_gone:
                         require(not self.cleanup_rebind_incomplete,
-                                'WAMR dense binding incomplete; process generations unverified')
+                                f'{self.arm} dense binding incomplete; process generations unverified')
                         cleanup = {'job_uid': self.uid, 'pod_uids': self.pod_uids,
                                    'sandbox_ids': sorted(owned), 'absent': True}
-                        if self.dense_400:
+                        if self.dense_400 or wasmedge_100:
                             cleanup['native_absence'] = absence
                         if self.dense_startup_400:
                             cleanup['captured_process_pods'] = len(self.cri)
