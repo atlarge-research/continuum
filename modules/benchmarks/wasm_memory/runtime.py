@@ -1051,9 +1051,7 @@ def advancing_metrics(observations, names):
         identities = {}
         for stamp, record in zip(stamps, records):
             # Metrics can wrap an unchanged scrape in a newly created response.
-            identity = {**record, 'metadata': {
-                key: value for key, value in record['metadata'].items()
-                if key != 'creationTimestamp'}}
+            identity = memory_clock.metric_identity(record)
             require(stamp not in identities or identities[stamp] == identity,
                     'conflicting duplicate Metrics source identity')
             identities[stamp] = identity
@@ -2524,7 +2522,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     break
                 time.sleep(min(pause, remaining))
             time.sleep(max(0, end-time.monotonic()))
-            advancing_metrics(observations, names)
+            eligible = observations
+            # This exact arm/density admits only the stock Metrics producer.
+            if loaded and self.arm == 'crun-wasmtime' and self.count == 10:
+                conflicts = memory_clock.conflicting_metric_attempts(observations, names)
+                if conflicts:
+                    stop['metrics_quarantine'] = conflicts
+                    excluded = {attempt for group in conflicts for attempt in group['attempts']}
+                    eligible = [row for row in observations if row['attempt'] not in excluded]
+            advancing_metrics(eligible, names)
         finally:
             self.deadline = previous_deadline
             try:

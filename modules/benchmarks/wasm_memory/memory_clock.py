@@ -176,6 +176,34 @@ def _phase_attempt_limit(data, phase, report):
     return contract[1]
 
 
+def metric_identity(record):
+    """Ignore only the API response wrapper's creation timestamp."""
+    return {**record, 'metadata': {
+        key: value for key, value in record['metadata'].items() if key != 'creationTimestamp'}}
+
+
+def conflicting_metric_attempts(observations, pods):
+    """Quarantine every paired attempt sharing a conflicting source timestamp."""
+    conflicts = []
+    for name in [None, *sorted(pods)]:
+        by_stamp = {}
+        previous = -1
+        for row in observations:
+            record = row['node_metrics'] if name is None else row['pod_metrics'][name]
+            stamp = analysis.timestamp(record['timestamp'])
+            analysis.require(stamp >= previous, 'R12 Metrics source timestamp regressed')
+            previous = stamp
+            by_stamp.setdefault(stamp, []).append((
+                analysis.integer(row['attempt']), metric_identity(record)))
+        for stamp, versions in by_stamp.items():
+            first = versions[0][1]
+            if any(identity != first for _, identity in versions):
+                conflicts.append({'source': 'node' if name is None else 'pod/'+name,
+                                  'timestamp_ns': stamp,
+                                  'attempts': [attempt for attempt, _ in versions]})
+    return conflicts
+
+
 def _replay_phase(read, result, phase, report):
     """Verify one clock and bound each measured source to its native command sequence."""
     data = analysis.decode(read(phase+'.json'))
@@ -233,9 +261,18 @@ def _replay_phase(read, result, phase, report):
     routes = {'node': (controller, KUBE+['get', '--raw', METRICS_NODE]),
               'pods': (controller, KUBE+['get', '--raw', METRICS_PODS]),
               'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
+    excluded = set()
+    if phase == 'loaded' and result['resolved_inputs']['arm'] == 'crun-wasmtime':
+        conflicts = conflicting_metric_attempts(data['observations'], pods)
+        analysis.require(analysis.encode(data.get('metrics_quarantine', []))
+                         == analysis.encode(conflicts), 'R12 Metrics quarantine differs')
+        if conflicts:
+            report['metrics_quarantine'] = conflicts
+            excluded = {attempt for group in conflicts for attempt in group['attempts']}
     _replay_observations(read, log, data['observations'], routes,
                          (start, end, name, identity['node_uid'], pods, observer),
-                         report=report, submission=job, max_attempts=max_attempts)
+                         report=report, submission=job, max_attempts=max_attempts,
+                         excluded_attempts=excluded)
 
 
 def _sample_enclosures(row, context):
@@ -255,13 +292,15 @@ def _sample_enclosures(row, context):
 
 
 def _replay_observations(read, log, observations, routes, context, *, report, submission,
-                         max_attempts):
+                         max_attempts, excluded_attempts=frozenset()):
     start, end, worker, _, pods, _ = context
     previous = start, submission if pods else ''
     counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
     joint = {name: set() for name in counts}
     analysis.require(0 < len(observations) <= max_attempts, 'R12 memory observation cap differs')
     report['distinct_joint_metrics'] = dict.fromkeys(joint, 0)
+    if excluded_attempts:
+        report['distinct_enclosed_metrics'] = dict.fromkeys(counts, 0)
     last_attempt = 0
     for row in observations:
         attempt = analysis.integer(row['attempt'])
@@ -287,8 +326,12 @@ def _replay_observations(read, log, observations, routes, context, *, report, su
         _exact_metrics(raw['pods'], row['pod_metrics'], namespace='default')
         enclosed = _sample_enclosures(row, context)
         outside = [name for name in counts if name not in enclosed]
-        report['samples'].append({'attempt': attempt, 'linux_enclosed': True,
-                                  'metrics_outside_provisional_range': outside})
+        sample = {'attempt': attempt, 'linux_enclosed': True,
+                  'metrics_outside_provisional_range': outside}
+        report['samples'].append(sample)
+        if attempt in excluded_attempts:
+            sample['qualification_excluded'] = 'conflicting Metrics source identity'
+            continue
         for name, stamp in enclosed.items():
             counts[name].add(stamp)
         if not outside:

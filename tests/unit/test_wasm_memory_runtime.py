@@ -2983,10 +2983,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_memory_collection_advances_and_retains_partial_failures(self):
         from modules.benchmarks.wasm_memory import runtime
         for fault in (None, 'stale', 'missing', 'meminfo', 'duplicate', 'window', 'regression',
-                      'budget'):
+                      'budget', 'quarantine', 'quarantine_all'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
                 run.memory, run.deadline = True, 1000
+
+                if fault in ('quarantine', 'quarantine_all'):
+                    run.arm = 'crun-wasmtime'
                 if fault == 'budget':
                     run.serial = 265
                 run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
@@ -2995,14 +2998,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 def kube(*args, **_kwargs):
                     if args[-1].endswith('/nodes'):
                         attempt[0] += 1
-                        second = 0 if fault == 'stale' else (attempt[0]-1)//3*10
+                        second = 0 if fault in ('stale', 'quarantine_all') else (attempt[0]-1)//3*10
                         if fault == 'regression':
                             second = 20-attempt[0]
                         node = {'metadata': {'name': 'worker',
                             'creationTimestamp': f'2026-11-23T12:01:{attempt[0]:02d}Z'},
                             'timestamp': f'2026-11-23T12:00:{second:02d}Z', 'window': '15s',
                             'usage': {'cpu': '1m', 'memory': '200Mi'}}
-                        if fault == 'duplicate':
+                        if fault in ('duplicate', 'quarantine_all'):
                             node['usage']['memory'] = str(attempt[0])+'Mi'
                         if fault == 'window':
                             node['window'] = str(attempt[0]+14)+'s'
@@ -3013,6 +3016,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'window': '15s',
                         'containers': [{'name': 'empty', 'usage': {'cpu': '1m', 'memory': '12Mi'}}]}
                         for name in run.pod_uids]
+                    if fault == 'quarantine' and attempt[0] == 2:
+                        pods[0]['containers'][0]['usage']['memory'] = '13Mi'
                     return json.dumps({'items': [] if fault == 'missing' else pods}).encode()
                 def command(_guest, args, **_kwargs):
                     if args[-1] == '/proc/meminfo':
@@ -3029,7 +3034,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         patch.object(runtime.time, 'monotonic_ns',
                                      side_effect=lambda: int(clock[0]*10**9)), \
                         patch.object(runtime.time, 'sleep', side_effect=sleep):
-                    if fault:
+                    if fault and fault != 'quarantine':
                         with self.assertRaises(ValueError):
                             run.snapshot('loaded')
                     else:
@@ -3042,7 +3047,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(saved['sample_stop_reason'], 'loaded_command_reserve')
                     self.assertEqual(saved['observations'], [])
                     self.assertEqual(clock[0], 110)
+                if fault in ('quarantine', 'quarantine_all'):
+                    self.assertEqual(len(saved['observations']), 16)
+                    source = 'pod/pod-0' if fault == 'quarantine' else 'node'
+                    attempts = [1, 2, 3] if fault == 'quarantine' else list(range(1, 17))
+                    self.assertEqual(saved['metrics_quarantine'], [
+                        {'source': source, 'attempts': attempts, 'timestamp_ns':
+                         runtime.analysis.timestamp('2026-11-23T12:00:00Z')}])
                 if fault is None:
+                    self.assertNotIn('metrics_quarantine', saved)
                     self.assertEqual(len(saved['observations']), 16)
                     self.assertEqual(clock[0], 110)
                     self.assertEqual(saved['requested_duration_seconds'], 110)

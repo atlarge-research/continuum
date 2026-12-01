@@ -17,7 +17,7 @@ NODE = {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}
 SECOND = 10**9
 
 
-def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=too-many-locals
+def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'):  # pylint: disable=too-many-locals
     """Produce one portable memory result with a partially enclosed source history."""
     (root/'benchmark').mkdir(mode=0o700)
     paths = {}
@@ -69,6 +69,9 @@ def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=
     tick = 2
     sequence = ((28, 42), (45, 52), (50, 62)) if fault == 'joint' else (
         (28, 32), (39, 42), (50, 62))
+    quarantine = fault is not None and fault.startswith('quarantine_')
+    if quarantine:
+        sequence = ((35, 42), (37, 45), (46, 54), (55, 62))
     for index, (second, owner) in enumerate(sequence, 1):
         stamp = f'2026-11-26T00:00:{second:02d}Z'
         node = {'metadata': {'name': 'worker', 'uid': NODE['node_uid']},
@@ -79,6 +82,16 @@ def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=
             pod_rows['pod-0']['timestamp'] = '2026-11-26T00:00:39Z'
         if fault == 'joint' and index == 2:
             pod_rows['pod-0']['window'] = '25s'
+        if quarantine and index == 2:
+            pod_rows['pod-0'].update(timestamp='2026-11-26T00:00:35Z', window='4s')
+        if fault == 'quarantine_uid' and index in (1, 2):
+            pod_rows['pod-0']['metadata']['uid'] = 'another-uid'
+        if fault == 'quarantine_all' and index == 4:
+            pod_rows['pod-0'].update(timestamp='2026-11-26T00:00:46Z', window='4s')
+        if fault == 'quarantine_insufficient' and index == 3:
+            pod_rows['pod-0']['window'] = '25s'
+        if fault == 'quarantine_regression' and index == 2:
+            pod_rows['pod-0']['timestamp'] = '2026-11-26T00:00:34Z'
         free = 'Mem: 1000 200 500 0 300 700\n'
         meminfo = 'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
         raw_commands = {}
@@ -97,14 +110,22 @@ def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=
             raw_commands[kind] = {'receipt': label, 'before_ns': owner*SECOND+offset*10,
                                   'after_ns': owner*SECOND+offset*10+5}
             tick += 1
-        if fault == 'copied':
+        if fault == 'copied' or (fault == 'quarantine_raw' and index == 1):
             node = {**node, 'window': '6s'}
         observations.append({'attempt': index, 'raw_commands': raw_commands,
             'node_metrics': node, 'pod_metrics': pod_rows, 'free_raw': free,
             'meminfo_raw': meminfo, 'free_memory_bytes': 500})
     commands.sort(key=lambda row: row['receipt'])
     save('commands.jsonl', b''.join(json.dumps(row).encode()+b'\n' for row in commands))
+    groups = []
+    if quarantine and fault not in ('quarantine_missing', 'quarantine_regression'):
+        groups.append({'source': 'pod/pod-0', 'timestamp_ns': epoch+35*SECOND,
+                       'attempts': [True, 2] if fault == 'quarantine_forged' else [1, 2]})
+        if fault == 'quarantine_all':
+            groups.append({'source': 'pod/pod-0', 'timestamp_ns': epoch+46*SECOND,
+                           'attempts': [3, 4]})
     save(phase+'.json', {'phase': phase, 'node': NODE, 'pod_uids': pods,
+        **({'metrics_quarantine': groups} if groups else {}),
         **({'requested_duration_seconds': contract[0], 'max_attempts': contract[1]}
            if contract else {}),
         **({'sample_stop_reason': 'loaded_command_reserve'}
@@ -115,7 +136,7 @@ def sealed_memory_bundle(root, phase, fault, contract=None):  # pylint: disable=
         'observations': observations})
     result_bundle.write_result_bundle(root, result={
         'run_id': RUN, 'procedure_id': 'wasm_memory', 'lock_sha256': 'sha256:'+'b'*64,
-        'resolved_inputs': {'arm': 'runc-python', 'pods': 10, 'pass': 'memory', 'sleep_time': 6000},
+        'resolved_inputs': {'arm': arm, 'pods': 10, 'pass': 'memory', 'sleep_time': 6000},
         'observed_images': [], 'placements': [{'role': 'worker', 'vm_id': 2,
             'runtime_node': 'worker', 'guest_name': 'worker'}], 'counts': {}, 'metrics': {},
         'outcome': {'status': 'succeeded', 'detail': None},
@@ -196,6 +217,52 @@ class WasmMemoryClockTests(unittest.TestCase):
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'held')
                 self.assertIn('R12 loaded Running population differs', report['holds'])
+
+    def test_wasmtime_loaded_quarantine_preserves_native_rows_and_excludes_both_pairs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            sealed_memory_bundle(root, 'loaded', 'quarantine_valid', arm='crun-wasmtime')
+            report = mc.replay(root, 'loaded')
+            self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
+            self.assertEqual([row['attempt'] for row in report['samples']], [1, 2, 3, 4])
+            self.assertEqual(report['joint_attempts'], [3, 4])
+            self.assertEqual([row['attempt'] for row in report['samples']
+                              if row.get('qualification_excluded')], [1, 2])
+            self.assertEqual(set(report['distinct_joint_metrics'].values()), {2})
+            self.assertFalse(report['producer_clock_qualified'])
+            self.assertFalse(report['scientific_qualified'])
+
+    def test_wasmtime_loaded_quarantine_holds_on_bad_custody_and_insufficient_pairs(self):
+        faults = {
+            'quarantine_missing': 'quarantine differs',
+            'quarantine_forged': 'quarantine differs',
+            'quarantine_raw': 'Metrics',
+            'quarantine_uid': 'Metrics source UID differs',
+            'quarantine_all': 'fewer than two',
+            'quarantine_insufficient': 'fewer than two',
+            'quarantine_regression': 'regressed',
+        }
+        for fault, reason in faults.items():
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, 'loaded', fault, arm='crun-wasmtime')
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(report['status'], 'held', report)
+                self.assertTrue(any(reason in issue for issue in report['holds']), report)
+                if fault == 'quarantine_all':
+                    self.assertEqual(set(report['distinct_enclosed_metrics'].values()), {0})
+                    self.assertEqual(set(report['distinct_joint_metrics'].values()), {0})
+
+    def test_wasmtime_legacy_no_conflict_and_other_arms_keep_the_prior_replay(self):
+        for arm, fault, expected in (('crun-wasmtime', None, [2, 3]),
+                                     ('runc-python', 'quarantine_valid', [1, 2, 3, 4])):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                sealed_memory_bundle(root, 'loaded', fault, arm=arm)
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
+                self.assertEqual(report['joint_attempts'], expected)
+                self.assertFalse(any(row.get('qualification_excluded') for row in report['samples']))
 
     def test_partial_observer_start_retires_once_and_keeps_phase_receipt(self):
         """A partially started clock must close while leaving its hold accessible."""
