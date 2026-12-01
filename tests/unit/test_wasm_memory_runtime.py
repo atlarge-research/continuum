@@ -516,7 +516,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         with self.assertRaises(ValueError):
-            runtime.job('owned', {}, 'worker', REF, arm='crun-wasmtime', count=400)
+            runtime.job('owned', {}, 'worker', REF, arm='crun-wasmtime', count=400, memory=True)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepared(root)
@@ -598,69 +598,84 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             [unrelated, {**scoped, 'labels': {**scoped['labels'],
               'io.kubernetes.pod.namespace': 'foreign'}}], name, set(), set(), set()))
 
-    def test_wamr_startup400_admits_exact_stock_cohort(self):
+    def test_mapped_crun_startup400_admits_exact_stock_cohort(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         from modules.runtime_dispatch import software_action_groups
         from modules.software.kube_kata import metrics
         from modules.software.kube_kata import runtime as kube_kata
 
-        options = {**descriptor.OPTIONS, 'arm': 'crun-wamr', 'pods': 400,
-                   'image_pins': {'worker': descriptor.WAMR_PIN}}
-        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        spec = runtime.job('owned', {}, 'worker', REF, arm='crun-wamr', count=400)['spec']
-        self.assertEqual((spec['completions'], spec['parallelism'], spec['backoffLimit'],
-                          spec['activeDeadlineSeconds']), (400, 400, 0, 300))
-        container, = spec['template']['spec']['containers']
-        self.assertEqual(spec['template']['spec']['runtimeClassName'], 'crun-wamr')
-        self.assertEqual(container['resources'], {'requests': {'cpu': '15m', 'memory': '200Mi'}})
-        self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '60'}])
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            prepared(root, arm='crun-wamr')
-            case_path, software_path = root/'experiment.yaml', root/'software.yaml'
-            case_path_source = ROOT/'projects/wasm-memory/r12-crun-wamr-pods400.yaml'
-            case = yaml.safe_load(case_path_source.read_bytes())
-            self.assertEqual(case['benchmark']['config'], options)
-            case['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
-            case_path.write_text(yaml.safe_dump(case))
-            with self.assertRaisesRegex(ValueError, '500-Pod /22'):
-                load_benchmark_runtime(prepare_lock(resolve_experiment(case_path)), repo_root=ROOT)
-            software = yaml.safe_load(software_path.read_bytes())
-            software['software']['modules'][0]['config']['pod_capacity'] = {
-                'max_pods': 500, 'node_cidr_prefix': 22}
-            software_path.write_text(yaml.safe_dump(software))
-            lock = prepare_lock(resolve_experiment(case_path))
-            self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id, 'wasm_memory')
-            module, addon = lock.experiment.software
-            groups = software_action_groups(lock.experiment, lock.plan)
-            actions, = (entries for owner, entries in groups.items() if owner.id == module.id)
-            kube_kata.preflight(lock.experiment, lock.plan, module, actions)
-            private = replace(module, config={**module.config, 'resource_metrics': {
-                'kubelet_insecure_tls': True, metrics.R12_DENSE_400_OPTION: True}})
-            with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
-                runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
-                                      lock.plan)
+        for arm in ('crun-wamr', 'crun-wasmtime'):
+            with self.subTest(arm=arm):
+                options = {**descriptor.OPTIONS, 'arm': arm, 'pods': 400,
+                           'image_pins': {'worker': descriptor.WAMR_PIN}}
+                self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+                spec = runtime.job('owned', {}, 'worker', REF, arm=arm, count=400)['spec']
+                self.assertEqual((spec['completions'], spec['parallelism'], spec['backoffLimit'],
+                                  spec['activeDeadlineSeconds']), (400, 400, 0, 300))
+                container, = spec['template']['spec']['containers']
+                self.assertEqual(spec['template']['spec']['runtimeClassName'], arm)
+                self.assertEqual(container['resources'], {'requests': {'cpu': '15m', 'memory': '200Mi'}})
+                self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '60'}])
+                with tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    prepared(root, arm=arm)
+                    case_path, software_path = root/'experiment.yaml', root/'software.yaml'
+                    case_path_source = ROOT/f'projects/wasm-memory/r12-{arm}-pods400.yaml'
+                    case = yaml.safe_load(case_path_source.read_bytes())
+                    self.assertEqual(case['benchmark']['config'], options)
+                    case['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+                    case_path.write_text(yaml.safe_dump(case))
+                    with self.assertRaisesRegex(ValueError, '500-Pod /22'):
+                        load_benchmark_runtime(prepare_lock(resolve_experiment(case_path)), repo_root=ROOT)
+                    software = yaml.safe_load(software_path.read_bytes())
+                    software['software']['modules'][0]['config']['pod_capacity'] = {
+                        'max_pods': 500, 'node_cidr_prefix': 22}
+                    software_path.write_text(yaml.safe_dump(software))
+                    lock = prepare_lock(resolve_experiment(case_path))
+                    self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id, 'wasm_memory')
+                    module, addon = lock.experiment.software
+                    groups = software_action_groups(lock.experiment, lock.plan)
+                    actions, = (entries for owner, entries in groups.items() if owner.id == module.id)
+                    kube_kata.preflight(lock.experiment, lock.plan, module, actions)
+                    private = replace(module, config={**module.config, 'resource_metrics': {
+                        'kubelet_insecure_tls': True, metrics.R12_DENSE_400_OPTION: True}})
+                    with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
+                        runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
+                                              lock.plan)
 
-    def test_wamr_startup400_holds_cleanup_without_full_native_bindings(self):
+    def test_mapped_crun_startup400_holds_cleanup_without_full_native_bindings(self):
         from modules.benchmarks.wasm_memory import runtime
 
+        for arm in ('crun-wamr', 'crun-wasmtime'):
+            with self.subTest(arm=arm):
+                with tempfile.TemporaryDirectory() as temporary:
+                    run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
+                    with (
+                        patch.object(run, 'get_job', return_value=None),
+                        patch.object(run, 'pods', return_value=[]),
+                        patch.object(run, 'command',
+                                     side_effect=[b'{"items":[]}', b'{"containers":[]}']) as command,
+                        self.assertRaisesRegex(ValueError, 'process generations unverified'),
+                    ):
+                        run.cleanup_dense()
+                    self.assertEqual([call.args[1] for call in command.call_args_list], [
+                        ('sudo', '-n', 'crictl', 'pods', '-o', 'json'),
+                        ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'),
+                    ])
+                    self.assertNotIn('cleanup.json', run.artifacts)
+                    self.assertEqual(run.native_command_limit, 1024)
+                    self.assertIsNotNone(run.dense_cleanup_deadline)
+
+    def test_wasmtime_startup400_preserves_failed_batch_hold(self):
         with tempfile.TemporaryDirectory() as temporary:
-            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, uid=UID)
+            run = replace(run_fixture(Path(temporary)), arm='crun-wasmtime', count=400, uid=UID)
             with (
-                patch.object(run, 'get_job', return_value=None),
-                patch.object(run, 'pods', return_value=[]),
-                patch.object(run, 'command',
-                             side_effect=[b'{"items":[]}', b'{"containers":[]}']) as command,
-                self.assertRaisesRegex(ValueError, 'process generations unverified'),
+                patch.object(run, 'dense_binding', side_effect=ValueError('native batch held')),
+                self.assertRaisesRegex(ValueError, 'native batch held'),
             ):
-                run.cleanup_dense()
-            self.assertEqual([call.args[1] for call in command.call_args_list], [
-                ('sudo', '-n', 'crictl', 'pods', '-o', 'json'),
-                ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'),
-            ])
-            self.assertNotIn('cleanup.json', run.artifacts)
-            self.assertEqual(run.native_command_limit, 1024)
-            self.assertIsNotNone(run.dense_cleanup_deadline)
+                run.dense_bind([pod_reply(run)])
+            self.assertTrue(run.cleanup_rebind_incomplete)
+            self.assertEqual(run.dense_batches, [])
 
     def test_wamr_four_hundred_replay_requires_contiguous_container_absence_receipt(self):
         from modules.benchmarks.wasm_memory import dense_memory_replay
@@ -1433,7 +1448,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                    'image_pins': {'worker': descriptor.IMAGE_PIN if native_python
                                   else descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        for change in ({'pods': 400}, {'pods': True},
+        unsupported_pods = 300 if arm == 'crun-wasmtime' else 400
+        for change in ({'pods': unsupported_pods}, {'pods': True},
                        {'pass': 'memory', 'sleep_time': 6000},
                        {'image_pins': {'worker': descriptor.WAMR_PIN if native_python else PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):

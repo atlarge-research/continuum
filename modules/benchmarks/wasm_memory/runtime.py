@@ -31,7 +31,8 @@ from modules.benchmarks.image_classification.resources import _quantity
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import (
-    CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS, OPTIONS,
+    CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS,
+    DENSE_STARTUP_400_ARMS, OPTIONS,
     memory_densities, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -631,10 +632,10 @@ DENSE_CRUN_PYTHON_NATIVE = DENSE_NATIVE.replace(
     "q['arm'] in ('runc-python','crun-wamr')", "q['arm']=='crun-python'")
 
 
-def _dense_crun_native(arm, executable, mapping):
+def _dense_crun_native(arm, executable, mapping, template=DENSE_NATIVE):
     """Generate an exact single-arm batch while preserving historical command bytes."""
     engine = arm.removeprefix('crun-').upper()
-    return (DENSE_NATIVE.replace(repr(WAMR_EXECUTABLE), repr(executable))
+    return (template.replace(repr(WAMR_EXECUTABLE), repr(executable))
             .replace(repr(DENSE_WAMR_PROCESS), repr(mapping))
             .replace("q['arm'] in ('runc-python','crun-wamr')", "q['arm']=='crun-wamr'")
             .replace('crun-wamr', arm)
@@ -652,6 +653,9 @@ DENSE_WASMEDGE_NATIVE = _dense_crun_native(
     'crun-wasmedge', WASMEDGE_EXECUTABLE, DENSE_WASMEDGE_PROCESS)
 DENSE_WASMTIME_NATIVE = _dense_crun_native(
     'crun-wasmtime', WASMTIME_EXECUTABLE, DENSE_WASMTIME_PROCESS)
+DENSE_STARTUP_400_WASMTIME_NATIVE = _dense_crun_native(
+    'crun-wasmtime', WASMTIME_EXECUTABLE, DENSE_WASMTIME_PROCESS,
+    DENSE_STARTUP_400_WAMR_NATIVE)
 DENSE_WASMER_NATIVE = _dense_crun_native('crun-wasmer', WASMER_EXECUTABLE, DENSE_WASMER_PROCESS)
 
 
@@ -1117,12 +1121,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     @property
     def dense_startup_400(self):
         """Select the bounded 400-Pod startup development routes."""
-        return not self.memory and self.count == 400 and self.arm in DENSE_ARMS
+        return not self.memory and self.count == 400 and self.arm in DENSE_STARTUP_400_ARMS
 
     @property
     def scoped_startup_100(self):
         """Select a 100-Pod startup cohort with exact route and cleanup custody."""
         return not self.memory and self.count == 100 and self.arm in DENSE_STARTUP_100_ARMS
+
+    @property
+    def scoped_startup_native(self):
+        """Require complete native ownership for these exact startup cohorts."""
+        return self.scoped_startup_100 or (self.dense_startup_400 and self.arm == 'crun-wasmtime')
 
     @property
     def dense_400(self):
@@ -1133,7 +1142,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def native_command_limit(self):
         """Leave the 400-Pod route enough native calls to prove guarded cleanup."""
         if self.dense_400:
-            reserve = (DENSE_WAMR_400_CLEANUP_COMMANDS if self.arm == 'crun-wamr' else
+            mapped_crun = self.arm in ('crun-wamr', 'crun-wasmtime')
+            reserve = (DENSE_WAMR_400_CLEANUP_COMMANDS if mapped_crun else
                        DENSE_400_CLEANUP_COMMANDS)
             return DENSE_400_COMMANDS - (0 if self.dense_cleanup_started else reserve)
         return NATIVE_COMMAND_LIMIT
@@ -1594,12 +1604,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             raw = self.command(self.worker, dense_capacity.COMMAND)
             self.save('dense-worker-headroom.json', raw)
             task_floor = {'tasks_per_pod': DENSE_WAMR_400_TASKS_PER_POD} \
-                if self.arm == 'crun-wamr' else {}
+                if self.arm in ('crun-wamr', 'crun-wasmtime') else {}
             dense_capacity.validate(analysis.decode(raw), self.count, **task_floor)
 
     def dense_capture(self, rows, action):
         """One bounded physical command; validators consume its retained replies exactly once."""
-        require((self.scoped_startup_100
+        require((self.scoped_startup_native
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= len(rows) <= 8,
                 'dense native batch outside selected scope')
@@ -1625,6 +1635,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if self.dense_startup_400:
             if self.arm == 'crun-wamr':
                 observer = DENSE_STARTUP_400_WAMR_NATIVE
+            elif self.arm == 'crun-wasmtime':
+                observer = DENSE_STARTUP_400_WASMTIME_NATIVE
             else:
                 observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
                             else DENSE_STARTUP_400_NATIVE)
@@ -1698,7 +1710,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def dense_bind(self, rows):
         """Merge exactly one native batch into the initial cleanup and startup ledger."""
         wamr_memory = self.memory and self.arm == 'crun-wamr'
-        if wamr_memory or self.scoped_startup_100:
+        if wamr_memory or self.scoped_startup_native:
             self.cleanup_rebind_incomplete = True
         child, native = self.dense_binding(rows, f'dense-{len(self.dense_batches)+1:03d}.')
         if wamr_memory:
@@ -1723,7 +1735,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(child.proof['runtime']['containerd'] == first['runtime']['containerd']
                     and child.proof['runtime'].get('runc') == first['runtime'].get('runc'),
                     'dense runtime daemon or configured runc changed')
-            if self.arm == 'crun-wamr' or self.scoped_startup_100:
+            if self.arm == 'crun-wamr' or self.scoped_startup_native:
                 require(child.proof['runtime_class'] == first['runtime_class']
                     and child.proof['loaded_configuration']['config']['containerd'] ==
                         first['loaded_configuration']['config']['containerd'],
@@ -1751,7 +1763,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         kind = 'R12DenseMemoryProofIndex' if self.dense_memory else 'R12DenseStartupProofIndex'
         self.proof = {'kind': kind, 'batches': self.dense_batches,
                       'starts': self.dense_starts, 'memory_window_qualified': False}
-        if self.scoped_startup_100:
+        if self.scoped_startup_native:
             self.cleanup_rebind_incomplete = False
         if wamr_memory:
             self.cleanup_rebind = None
@@ -2115,7 +2127,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(type(expected_count) is int and type(native_batch) is bool,
                 'native binding batch operand types differ')
         require(expected_count == 10 if not native_batch else
-                (self.scoped_startup_100
+                (self.scoped_startup_native
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= expected_count == len(rows) <= 8, 'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
@@ -2354,7 +2366,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                           'crun-wasmedge': 'wasmedge'}.get(
                     self.arm, 'wamr')
                 mapped = observed['processes'][cid]
-                if (native_batch and self.scoped_startup_100
+                if (native_batch and self.scoped_startup_native
                         or self.memory and self.arm == 'crun-wasmtime'):
                     maps = mapped.get('maps')
                     label = 'WasmEdge' if engine == 'wasmedge' else engine.capitalize()
@@ -2370,7 +2382,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if self.arm == 'crun-python':
             self.proof['native_crun'] = native_crun
         if ((native_batch or self.memory) and self.arm in CRUN_MEMORY_ARMS
-                or native_batch and self.scoped_startup_100):
+                or native_batch and self.scoped_startup_native):
             self.proof['runtime_class'] = actual
         self.save('after.runtime-proof.json' if after else 'runtime-proof.json',
                   canonical_json(self.proof))
@@ -2665,10 +2677,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
-        wamr_startup_incomplete = (
-            wamr_400 and self.dense_startup_400 and len(self.cri) != self.count)
-        scoped_startup = self.scoped_startup_100
-        if wamr_400:
+        mapped_crun_400 = self.dense_400 and self.arm in ('crun-wamr', 'crun-wasmtime')
+        startup_incomplete = (
+            mapped_crun_400 and self.dense_startup_400 and len(self.cri) != self.count)
+        scoped_startup = self.scoped_startup_native
+        if mapped_crun_400:
             if self.dense_cleanup_deadline is None:
                 self.dense_cleanup_deadline = time.monotonic()+DENSE_WAMR_400_CLEANUP_SECONDS
             self.deadline = self.dense_cleanup_deadline
@@ -2732,7 +2745,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         if wamr_400:
                             absence['alternate'] = self.dense_alternate_absence()
                     if all_gone:
-                        require(not (self.cleanup_rebind_incomplete or wamr_startup_incomplete),
+                        require(not (self.cleanup_rebind_incomplete or startup_incomplete),
                                 f'{self.arm} dense binding incomplete; process generations unverified')
                         cleanup = {'job_uid': self.uid, 'pod_uids': self.pod_uids,
                                    'sandbox_ids': sorted(owned), 'absent': True}
@@ -2743,7 +2756,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             cleanup['unverified_process_pods'] = self.count-len(self.cri)
                         self.save('cleanup.json', canonical_json(cleanup))
                         return
-            time.sleep(1 if wamr_400 else .5)
+            time.sleep(1 if mapped_crun_400 else .5)
         raise TimeoutError('Dense owned Job/Pod/sandbox/process cleanup is unverified')
 
     def dense_alternate_absence(self):
