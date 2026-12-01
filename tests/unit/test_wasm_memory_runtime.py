@@ -1392,6 +1392,31 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_crun_python_startup100_exact_profile_and_native_bindings(self):
         self._check_scoped_startup100('crun-python', None)
 
+    def test_shim_wasmer100_defers_initial_log_reads_after_native_task_census(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        old = runtime.DENSE_SHIM_WASMER_NATIVE
+        self.assertEqual(hashlib.sha256(old.encode()).hexdigest(),
+                         'd91f5e786e48875a6819c5c88da8ad50166213137a3c6ac0b44eb4549aed3fb0')
+        program = runtime.DENSE_SHIM_WASMER_BIND_NATIVE
+        compile(program, '<wasmer-one-pass-bind>', 'exec')
+        log_call = "  observe(READER,{'action':'log','path':path})"
+        shim_call = "  observe(RUNTIME,{'action':'runtime'"
+        self.assertEqual(program.count(log_call), 1)
+        self.assertLess(program.index(shim_call), program.index(log_call))
+        self.assertLess(old.index(log_call), old.index(shim_call))
+        self.assertNotIn("q['action'] in ('bind','logs')", program)
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='shim-wasmer', count=100)
+            for action, expected in (('bind', program), ('logs', old)):
+                with (
+                    self.subTest(action=action),
+                    patch.object(runtime._Run, 'command', return_value=b'{"records":[]}') as command,
+                    self.assertRaisesRegex(ValueError, 'dense native batch incomplete'),
+                ):
+                    run.dense_capture([pod_reply(run)], action)
+                self.assertEqual(command.call_args.args[1][-1], expected)
+
     def test_shim_wasmtime_startup100_exact_profile_and_native_bindings(self):
         self._check_scoped_startup100('shim-wasmtime', None)
 
@@ -3270,6 +3295,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'DENSE_'+arm.removeprefix('crun-').upper()+'_NATIVE')
                         if arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
                         else runtime.DENSE_CRUN_PYTHON_NATIVE if arm == 'crun-python'
+                        else runtime.DENSE_SHIM_WASMER_BIND_NATIVE if arm == 'shim-wasmer'
                         else getattr(runtime, f'DENSE_SHIM_{spec["handler"].upper()}_NATIVE') if spec
                         else runtime.DENSE_NATIVE)
                 else:
@@ -3323,6 +3349,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             {'processes': {cid: {'pid': 1000+i, 'start_ticks': 10+i}
                                            for i, cid in enumerate(cids)}})
                         records[-1]['argv'][-1] = batch_program
+                    if arm == 'shim-wasmer':
+                        records.sort(key=lambda row: (row['input'] or {}).get('action') == 'log')
                     self.assertEqual(len(records), 7*width+3+int(wasm_batch))
                     document = {'records': records}
                     if mutation == 'dense-raw':

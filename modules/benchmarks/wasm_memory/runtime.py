@@ -707,6 +707,18 @@ DENSE_SHIM_WASMTIME_RUNTIME, DENSE_SHIM_WASMTIME_NATIVE = _dense_shim_observers(
 DENSE_SHIM_WASMER_RUNTIME, DENSE_SHIM_WASMER_NATIVE = _dense_shim_observers('shim-wasmer')
 DENSE_SHIM_WASMEDGE_RUNTIME, DENSE_SHIM_WASMEDGE_NATIVE = _dense_shim_observers('shim-wasmedge')
 
+# A live shim task can precede its application's first CRI frames. Observe all
+# current task identities first and retain the same one exact log read per Pod.
+_DENSE_CRI_LOG = ("  path='/var/log/pods/default_'+p['pod_name']+'_'+p['pod_uid']+'/empty/0.log'\n"
+                  "  observe(READER,{'action':'log','path':path})\n")
+DENSE_SHIM_WASMER_BIND_NATIVE = (
+    DENSE_SHIM_WASMER_NATIVE
+    .replace("q['action'] in ('bind','logs')", "q['action']=='bind'")
+    .replace(_DENSE_CRI_LOG, '')
+    .replace("except BaseException as error:out['error_type']",
+             " for p in q['pods']:\n"+_DENSE_CRI_LOG+"except BaseException as error:out['error_type']")
+)
+
 
 def require(condition, message):
     """Fail closed while retaining raw native evidence through the caller."""
@@ -1606,7 +1618,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         observer = {
             'crun-python': DENSE_CRUN_PYTHON_NATIVE,
             'shim-wasmtime': DENSE_SHIM_WASMTIME_NATIVE,
-            'shim-wasmer': DENSE_SHIM_WASMER_NATIVE,
+            'shim-wasmer': (DENSE_SHIM_WASMER_BIND_NATIVE if action == 'bind'
+                            else DENSE_SHIM_WASMER_NATIVE),
             'shim-wasmedge': DENSE_SHIM_WASMEDGE_NATIVE,
             'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
             'crun-wasmtime': DENSE_WASMTIME_NATIVE,
