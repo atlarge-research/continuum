@@ -40,12 +40,14 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
         return before == after
 
     edge = arm == 'crun-wasmedge'
-    label, key = ('WasmEdge', 'wasmedge') if edge else ('WAMR', 'wamr')
+    label, key = {'crun-wasmedge': ('WasmEdge', 'wasmedge'),
+                  'crun-wasmtime': ('Wasmtime', 'wasmtime'),
+                  'crun-wamr': ('WAMR', 'wamr')}[arm]
     require(isinstance(runtime_owner, str) and runtime_owner.startswith('software.module:')
             and bool(runtime_owner.removeprefix('software.module:').strip()),
             label+' RuntimeClass owner unavailable')
     require(type(expected_count) is int and (
-        expected_count == 10 or (not edge and 1 <= expected_count <= 8)),
+        expected_count == 10 or (arm == 'crun-wamr' and 1 <= expected_count <= 8)),
         label+' native process batch size differs')
     selected = check_runtime.crun_spec(arm)
     expected = wasm_runtime.runtime_class(runtime_owner, arm=arm)
@@ -80,6 +82,7 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
             if edge:
                 require(process.get('plugin_environment_absent') is True,
                         'WasmEdge current process plugin override differs')
+            if arm != 'crun-wamr':
                 check_mapped_library(maps, engine, selected['library'], label)
             apps[cid] = {**process, key: engine}
         return {**proof, 'application_processes': apps}
@@ -330,8 +333,9 @@ def _locked_crun_owner(read, result):
             and all(settings['benchmark']['config'][key] == value for key, value in scope.items()),
             'R12 crun locked workload differs')
     addon, = (row for row in settings['software']['modules'] if row['type'] == 'wasm_runtime')
-    expected = {'crun', 'libiwasm', 'libyajl'} if scope['arm'] == 'crun-wamr' else {
-        'crun_wasmedge', 'libwasmedge', 'libyajl'}
+    engine = scope['arm'].removeprefix('crun-')
+    expected = ({'crun', 'libiwasm', 'libyajl'} if engine == 'wamr' else
+                {'crun_'+engine, 'lib'+engine, 'libyajl'})
     require(set(addon['config']) == expected, 'R12 crun locked runtime addon differs')
     return 'software.module:'+addon['id']
 

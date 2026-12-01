@@ -13,7 +13,8 @@ MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
 DENSE_STARTUP_100_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
                           'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
-CRUN_MEMORY_ARMS = ('crun-wamr', 'crun-wasmedge')
+CRUN_STOCK_MEMORY_ARMS = ('crun-wasmedge', 'crun-wasmtime')
+CRUN_MEMORY_ARMS = ('crun-wamr', *CRUN_STOCK_MEMORY_ARMS)
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'

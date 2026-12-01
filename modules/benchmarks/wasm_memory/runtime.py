@@ -31,7 +31,7 @@ from modules.benchmarks.image_classification.resources import _quantity
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import (
-    CRUN_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS, OPTIONS,
+    CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS, OPTIONS,
     memory_densities, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -796,9 +796,10 @@ def planned_scope(experiment, plan):
     if memory and arm == 'crun-wamr':
         require(capture_path(metrics_option) is None or count == capture_count == 400,
                 'WAMR memory requires stock Metrics Server or the exact private 400-Pod producer')
-    if memory and arm == 'crun-wasmedge':
+    if memory and arm in CRUN_STOCK_MEMORY_ARMS:
+        label = 'WasmEdge' if arm == 'crun-wasmedge' else 'Wasmtime'
         require(metrics_option == {'kubelet_insecure_tls': True},
-                'WasmEdge memory requires the exact stock Metrics Server scope')
+                label+' memory requires the exact stock Metrics Server scope')
     if not memory and (count == 400 or scoped_startup_100):
         require(metrics_option == {'kubelet_insecure_tls': True},
                 f'{count}-Pod startup requires the exact stock Metrics Server scope')
@@ -2220,7 +2221,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     if self.arm in CRUN_MEMORY_ARMS and self.memory and identifier == cid:
                         process_spec = info['Spec']['process']
                         environment = process_spec['env']
-                        engine = 'WAMR' if self.arm == 'crun-wamr' else 'WasmEdge'
+                        engine = {'crun-wamr': 'WAMR', 'crun-wasmedge': 'WasmEdge',
+                                  'crun-wasmtime': 'Wasmtime'}[self.arm]
                         require(arguments == ['/main.wasm'] and process_spec['cwd'] == '/'
                                 and isinstance(environment, list)
                                 and all(isinstance(value, str) for value in environment)
@@ -2341,7 +2343,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                           'crun-wasmedge': 'wasmedge'}.get(
                     self.arm, 'wamr')
                 mapped = observed['processes'][cid]
-                if native_batch and self.scoped_startup_100:
+                if (native_batch and self.scoped_startup_100
+                        or self.memory and self.arm == 'crun-wasmtime'):
                     maps = mapped.get('maps')
                     label = 'WasmEdge' if engine == 'wasmedge' else engine.capitalize()
                     require(isinstance(maps, str) and 0 < len(maps) <= 1024*1024,
@@ -2365,7 +2368,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Capture native resource responses between exact current-set readbacks."""
         require(phase in ('baseline', 'loaded'), 'unknown resource phase')
         if self.memory:
-            if phase == 'baseline' and self.arm == 'crun-wasmedge' and self.count == 10:
+            if phase == 'baseline' and self.arm in CRUN_STOCK_MEMORY_ARMS and self.count == 10:
                 # Keep worker scrape reappearance outside the measured idle phase and
                 # leave the ordinary attempt cadence and cleanup ledger reserve intact.
                 deadline = min(self.deadline, time.monotonic()+45)
@@ -2612,6 +2615,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     if not all(self.cleanup_processes_gone(proof) for proof in proofs):
                         time.sleep(.5)
                         continue
+                    require(not (self.memory and self.arm == 'crun-wasmtime'
+                                 and self.proof is None),
+                            'Wasmtime initial binding incomplete; process generations unverified')
                     require(not self.cleanup_rebind_incomplete,
                             'Memory rebind incomplete; all process generations are unverified')
                     self.save('cleanup.json', canonical_json({'job_uid': self.uid,
@@ -2820,6 +2826,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     if run.arm == 'crun-wamr' and run.dense_memory
                     else 'R12WamrMemoryDevelopmentPilot' if run.arm == 'crun-wamr'
                     else 'R12CrunWasmEdgeMemoryDevelopmentPilot' if run.arm == 'crun-wasmedge'
+                    else 'R12CrunWasmtimeMemoryDevelopmentPilot' if run.arm == 'crun-wasmtime'
                     else 'R12DensePythonRuncMemoryDevelopmentPilot' if run.dense_memory
                     else 'R12PythonRuncMemoryDevelopmentPilot'),
             'options': options, 'preparation': 'verified pre-pull only; no warmup workload',

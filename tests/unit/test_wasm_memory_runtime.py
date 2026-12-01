@@ -164,7 +164,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         for changes in ({'pods': 99}, {'pods': 399}, {'sleep_time': 60},
-                        {'arm': 'crun-wasmtime'}, {'image_pins': {'worker': PIN}}):
+                        {'arm': 'crun-wasmer'}, {'image_pins': {'worker': PIN}}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
 
@@ -341,40 +341,121 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
                 self._bind_ten('crun-wasmedge', mutation, memory=True)
 
-    def test_wasmedge_memory_normalizes_only_authenticated_volatile_map_text(self):
+    def test_crun_stock_memory_normalizes_only_authenticated_volatile_map_text(self):
         from modules.benchmarks.wasm_memory import memory_membership, runtime
 
-        arm = 'crun-wasmedge'
-        spec = runtime.wamr.check_runtime.crun_spec(arm)
-        library = spec['prefix']+'/lib/'+spec['library']
-        owner = 'software.module:wasmedge_addon'
-        class_info = runtime.wamr.runtime_class(owner, arm=arm)
-        class_info['metadata']['uid'] = UID
-        before = {'runtime_class': class_info, 'pods': {}, 'application_processes': {}}
-        for index in range(10):
-            cid = f'{index:064x}'
-            before['pods'][str(index)] = {'container_id': cid}
-            before['application_processes'][cid] = {
-                'plugin_environment_absent': True, 'host_pid': 1000+index, 'start_ticks': 30,
-                'wasmedge': {'pid': 1000+index, 'start_ticks': 30, 'mapped_inode': 100,
-                             'mapped_device': 8, 'library_sha256': spec['library_sha256'],
-                             'library_path': library,
-                             'maps': f'1000-2000 r-xp 00000000 00:08 100 {library}\n'}}
-        after = deepcopy(before)
-        engine = after['application_processes'][cid]['wasmedge']
-        engine['maps'] += '9000-a000 rw-p 00000000 00:00 0 [stack]\n'
-        self.assertTrue(memory_membership.binding_matches(arm, before, after, runtime_owner=owner))
-        for raw in ('no library', f'1000-2000 r-xp 00000000 00:09 100 {library}\n',
-                    engine['maps']+f'2000-3000 r--p 00000000 00:08 100 /foreign/{spec["library"]}\n'):
-            bad = deepcopy(after)
-            bad['application_processes'][cid]['wasmedge']['maps'] = raw
-            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, 'WasmEdge mapping'):
-                memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
-        for field, value in (('plugin_environment_absent', False), ('start_ticks', 31)):
-            bad = deepcopy(after)
-            bad['application_processes'][cid][field] = value
-            with self.subTest(field=field), self.assertRaises(ValueError):
-                memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
+        for key, label in (('wasmedge', 'WasmEdge'), ('wasmtime', 'Wasmtime')):
+            with self.subTest(arm=key):
+                arm = 'crun-'+key
+                spec = runtime.wamr.check_runtime.crun_spec(arm)
+                library = spec['prefix']+'/lib/'+spec['library']
+                owner = 'software.module:'+key+'_addon'
+                class_info = runtime.wamr.runtime_class(owner, arm=arm)
+                class_info['metadata']['uid'] = UID
+                before = {'runtime_class': class_info, 'pods': {}, 'application_processes': {}}
+                for index in range(10):
+                    cid = f'{index:064x}'
+                    before['pods'][str(index)] = {'container_id': cid}
+                    before['application_processes'][cid] = {
+                        **({'plugin_environment_absent': True} if key == 'wasmedge' else {}),
+                        'host_pid': 1000+index, 'start_ticks': 30,
+                        key: {'pid': 1000+index, 'start_ticks': 30, 'mapped_inode': 100,
+                                     'mapped_device': 8, 'library_sha256': spec['library_sha256'],
+                                     'library_path': library,
+                                     'maps': f'1000-2000 r-xp 00000000 00:08 100 {library}\n'}}
+                after = deepcopy(before)
+                engine = after['application_processes'][cid][key]
+                engine['maps'] += '9000-a000 rw-p 00000000 00:00 0 [stack]\n'
+                self.assertTrue(memory_membership.binding_matches(arm, before, after, runtime_owner=owner))
+                for raw in ('no library', f'1000-2000 r-xp 00000000 00:09 100 {library}\n',
+                            engine['maps']+f'2000-3000 r--p 00000000 00:08 100 /foreign/{spec["library"]}\n'):
+                    bad = deepcopy(after)
+                    bad['application_processes'][cid][key]['maps'] = raw
+                    with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, label+' mapping'):
+                        memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
+                changes = [('start_ticks', 31)]
+                if key == 'wasmedge':
+                    changes.append(('plugin_environment_absent', False))
+                for field, value in changes:
+                    bad = deepcopy(after)
+                    bad['application_processes'][cid][field] = value
+                    with self.subTest(field=field), self.assertRaises(ValueError):
+                        memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
+                changed_class = deepcopy(after)
+                changed_class['runtime_class']['metadata']['uid'] = 'f0000000-0000-0000-0000-000000000001'
+                self.assertFalse(memory_membership.binding_matches(
+                    arm, before, changed_class, runtime_owner=owner))
+                with self.assertRaisesRegex(ValueError, 'native process batch size'):
+                    memory_membership.binding_matches(arm, before, after, runtime_owner=owner, expected_count=8)
+
+    def test_wasmtime_memory10_binds_its_stock_case_and_native_hold(self):
+        from modules.benchmarks.wasm_memory import descriptor, memory_membership, runtime
+
+        arm = 'crun-wasmtime'
+        options = {**descriptor.MEMORY_OPTIONS, 'arm': arm,
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
+        for change in ({'pods': 100}, {'pods': 400}, {'sleep_time': 60}, {'arm': 'crun-wasmer'}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+        request = runtime.job('owned', {}, 'worker', REF, arm=arm, memory=True)
+        pod = request['spec']['template']['spec']
+        self.assertEqual(pod['runtimeClassName'], arm)
+        self.assertEqual(pod['containers'][0]['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+        self.assertNotIn('resources', pod['containers'][0])
+        self._bind_ten(arm, memory=True)
+        for mutation, error in (('runtime-owner', 'RuntimeClass ownership'),
+                                ('duplicate-hold', 'Wasmtime memory OCI hold'),
+                                ('short-hold', 'Wasmtime memory OCI hold'),
+                                ('raw-map-inode', 'Wasmtime mapping')):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
+                self._bind_ten(arm, mutation, memory=True)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepared(root, arm=arm)
+            home = root/'operator-home'
+            for kind, name in (('environment', 'wasm-r12-local'),
+                               ('software', 'wasm-r12-crun-wasmtime-local')):
+                profile = home/'.continuum/configs/profiles'/kind/(name+'.yaml')
+                profile.parent.mkdir(parents=True)
+                profile.write_bytes((root/(kind+'.yaml')).read_bytes())
+            with patch.object(yaml_io.Path, 'home', return_value=home):
+                case = ROOT/'projects/wasm-memory/r12-crun-wasmtime-memory-pods010.yaml'
+                lock = prepare_lock(resolve_experiment(case))
+                self.assertEqual(lock.experiment.benchmark.config, options)
+                self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
+                                 'wasm_memory')
+                addon, = (row for row in lock.experiment.software
+                          if row.descriptor.name == 'wasm_runtime')
+                portable = {'lock_sha256': 'sha256:'+hashlib.sha256(lock.serialized).hexdigest(),
+                            'resolved_inputs': {key: options[key] for key in descriptor.OPTIONS}}
+                self.assertEqual(memory_membership._locked_crun_owner(
+                    lambda _name: lock.serialized, portable), 'software.module:'+addon.id)
+                software = yaml.safe_load(profile.read_bytes())
+                cohort = software['software']['modules'][0]['config']
+                cohort['resource_metrics']['kubelet_insecure_tls'] = False
+                profile.write_text(yaml.safe_dump(software))
+                with self.assertRaisesRegex(ValueError, 'stock Metrics'):
+                    load_benchmark_runtime(prepare_lock(resolve_experiment(case)), repo_root=ROOT)
+
+    def test_wasmtime_memory10_requires_verified_initial_process_cleanup(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wasmtime', memory=True,
+                          uid=UID, attempted=True)
+            with (
+                patch.object(runtime._Run, 'get_job', side_effect=[{}, None]),
+                patch.object(runtime._Run, 'pods', return_value=[]),
+                patch.object(runtime._Run, 'kube') as delete,
+                patch.object(runtime._Run, 'command', return_value=b'{"items":[]}') as native,
+                self.assertRaisesRegex(ValueError, 'initial binding incomplete'),
+            ):
+                run.cleanup()
+            self.assertEqual(json.loads(delete.call_args.kwargs['payload'])['preconditions'],
+                             {'uid': UID})
+            self.assertEqual(native.call_args.args[1], ('sudo', '-n', 'crictl', 'pods', '-o', 'json'))
+            self.assertNotIn('cleanup.json', run.artifacts)
 
     def test_private_dense_loaded_phase_uses_its_bounded_extended_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3446,7 +3527,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'data': base64.b64encode(raw).decode()}).encode()
                 if 'processes' in request:
                     maps = ('x'*32768 if realistic else 'native maps')+str(run.serial)
-                    if dense and arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer'):
+                    if (dense and arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
+                            or run.memory and arm == 'crun-wasmtime'):
                         inode = 101 if mutation == 'raw-map-inode' else 100
                         maps += (f'\n1000-2000 r--p 00000000 00:08 {inode} '
                                  +crun['prefix']+'/lib/'+crun['library']+'\n')
@@ -3521,7 +3603,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                              10 if run.memory or arm in (
                                  'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python')
                              else 0)
-            if run.memory and arm in ('crun-wamr', 'crun-wasmedge'):
+            if run.memory and arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime'):
                 self.assertEqual(run.proof['runtime_class'], api)
             self.assertIn('runtime-proof.json', run.artifacts)
             compile(runtime.NATIVE, '<fixed-native>', 'exec')
