@@ -32,14 +32,14 @@ from modules import pilot_execution as pilot
 from modules.infrastructure.qemu import host_workspace, runtime
 
 
-STOCK_SOURCE_SHA256 = '864a27756c4098d0d04c105b2a111470d765a99afb2633a8a2d456e85fd42019'
+STOCK_SOURCE_SHA256 = 'c27a4c593e42a741b87f12f0430ade47c9ecaac1ac77f16bd403b1d47c514ff2'
 ORIGINAL = {
-    'source_revision': '92c32a0809598a964f4a57ec0d3e5004afa60980',
+    'source_revision': '8d19e4a62db64d9fdda8d1ee7eaf1a2d4fc282d7',
     'os_sha256': '6bcc82f93e12e1307022ad876bb254e529c8e5df52ab08ea0cc02f113c8579ea',
-    'base_sha256': 'e2e3c669c8027e84c8cc35c83ae8ab36a3eb8b37bcf891ca1c52d51910a3c180',
-    'ready_marker_sha256': '26b2703a8d6b8ef6128e7bb1ba4f9edceb0c49ce3d0654109a59a35ac40d49c2',
+    'base_sha256': 'abd405863e01635642dd195ed7585b7a55b60de11b9606151789910c5820c58b',
+    'ready_marker_sha256': '719b67d47034aab5ad5985074f15e9c6b289fd461bbb3178d77b253ba313260f',
 }
-SEALING_PROOF_SHA256 = '9363018c04c5d74b0711a6c97616b61ae464729fe334749ae0085f1c126bccef'
+SEALING_PROOF_SHA256 = '92af82cf4d507b70ee84eeb85f03f0b25521a5129686660a55ffaff13895b99e'
 _NAMES = {'os': 'ubuntu2004.qcow2', 'base': 'course-base.qcow2',
           'marker': 'original-ready.meta.json'}
 _LIMIT = 65536

@@ -24,7 +24,7 @@ For the reviewed common-only, stock Kubernetes 1.27 and stock Kubernetes 1.35 so
 
 ## Prepared classroom seed
 
-Use the [course import command](../projects/course/prepare_seed.py) with the ordinary composed two-cloud, stock Kubernetes 1.27 Focal course configuration, an empty owner-local workspace and separate private output. Supply the verified donor receipt and exact file paths. The selected seed comes from the sealed stock base. The importer verifies the portable backing relationship and disk contents and compares the destination’s effective recipe before writing its ready marker. The normal CLI subsequently creates the workload overlays and keys. Keep the import result, student login and Kubernetes readiness as separate observations. [Selected source evidence](rework_release_handoff.md#ordinary-cli-development-checks--november-23-2026)
+Use the [course import command](../projects/course/prepare_seed.py) with the ordinary composed two-cloud, stock Kubernetes 1.27 Focal course configuration, an empty owner-local workspace and separate private output. Supply the verified donor receipt and exact file paths. The selected seed comes from the sealed stock base. The importer verifies the portable backing relationship and disk contents and compares the destination’s effective recipe before writing its ready marker. The normal CLI subsequently creates the workload overlays and keys. Keep the import result, student login and Kubernetes readiness as separate observations. [Selected source evidence](rework_release_handoff.md#current-focal-course-donor-seal)
 
 ```bash
 python3 -m projects.course.prepare_seed /absolute/private/experiment.yaml \
