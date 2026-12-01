@@ -627,11 +627,12 @@ class QemuRuntimeTests(unittest.TestCase):
             self.assertNotEqual(metadata["base_install_fingerprints"],
                                 changed["base_install_fingerprints"])
             observed = []
-            def capture(play, path, aliases, known, *, check=True):
+            def capture(play, path, aliases, known, *, check, allow_rescued):
                 observed.append((play, json.loads(path.read_bytes())))
                 self.assertEqual(aliases, ("vm_1",))
                 self.assertEqual(known, launch.config["ssh_known_hosts_file"])
                 self.assertFalse(check)
+                self.assertTrue(allow_rescued)
                 return [], []
             installer = pilot_execution._base_installer(
                 launch, root, Mock(), pilot_execution._Progress(),

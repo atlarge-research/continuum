@@ -712,7 +712,8 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             ssh_key=Path(launch.config["ssh_key"]),
             known_hosts=Path(launch.config["ssh_known_hosts_file"]),
         )
-        hosts = {"vm_1": {
+        alias = "vm_1"
+        hosts = {alias: {
                 "ansible_host": ip, "ansible_user": guest_login_name(name),
                 "ansible_ssh_private_key_file": launch.config["ssh_key"],
                 "ansible_python_interpreter": proof.ansible_interpreter,
@@ -729,7 +730,8 @@ def _base_installer(launch, invocation_dir, bundle, progress):
             runner = AnsibleRunner(launch.config, launch.owners)
             for ordinal, playbook in enumerate(recipe.playbooks):
                 result = runner.run_scoped_playbook(
-                    playbook, path, ("vm_1",), launch.config["ssh_known_hosts_file"], check=False,
+                    playbook, path, (alias,), launch.config["ssh_known_hosts_file"],
+                    check=False, allow_rescued=True,
                 )
                 owner_index = launch.owners.index(owner)
                 receipt = {
@@ -744,13 +746,13 @@ def _base_installer(launch, invocation_dir, bundle, progress):
                                           canonical_json(receipt) + b"\n", "base play output")
                 except BaseException as retention_error:
                     try:
-                        check_output(result)
+                        check_output(result, expected_hosts=(alias,))
                     except BaseException as primary:
                         primary.add_note(
                             f"Base play output retention also failed: {retention_error}")
                         raise
                     raise
-                check_output(result)
+                check_output(result, expected_hosts=(alias,))
 
     return install
 

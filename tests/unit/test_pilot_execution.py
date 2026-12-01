@@ -811,7 +811,7 @@ class PilotExecutionTests(unittest.TestCase):
             events.append('python')
             return original(*args, **kwargs)
         self.bootstrap_python.side_effect = bootstrap
-        def common(playbook, inventory_path, aliases, _known_hosts, *, check):
+        def common(playbook, inventory_path, aliases, _known_hosts, *, check, allow_rescued):
             events.append('common')
             self.assertEqual(playbook, 'playbooks/infrastructure/common_base_install.yml')
             inventory = json.loads(inventory_path.read_bytes())
@@ -822,6 +822,7 @@ class PilotExecutionTests(unittest.TestCase):
             self.assertNotEqual(host['ansible_python_interpreter'], '/usr/bin/python3')
             self.assertIn('/ansible-python', host['ansible_python_interpreter'])
             self.assertFalse(check)
+            self.assertTrue(allow_rescued)
             return [], []
         with patch.object(pilot_execution, 'AnsibleRunner') as runner:
             runner.return_value.run_scoped_playbook.side_effect = common
@@ -1864,7 +1865,9 @@ class PilotExecutionTests(unittest.TestCase):
         self.fresh_case()
         name = self.launch.owner.base_names[0]
         recipe = self.launch.config['qemu_base_recipes'][name]
-        vectors = (["early native closure\n", "", "PLAY RECAP", "vm_1 : ok=1 failed=0"],
+        vectors = (["fatal: [vm_1]: FAILED! => ", "    msg: fixture unavailable", "",
+                    "PLAY RECAP *********************************************************************",
+                    "vm_1 : ok=2 changed=1 unreachable=0 failed=0 skipped=0 rescued=1 ignored=0"],
                    ["[WARNING] retained warning\n"])
         install = _base_installer(self.launch, self.evidence, self.bundle,
                                   pilot_execution._Progress())
@@ -1918,13 +1921,17 @@ class PilotExecutionTests(unittest.TestCase):
             if path.name.startswith('base-play-'):
                 raise secondary
             return actual_writer(path, *args)
+        rescued = (["fatal: [vm_1]: FAILED! => ", "PLAY RECAP ****************",
+                    "vm_1 : ok=2 changed=1 unreachable=0 failed=0 skipped=0 rescued=1 ignored=0"],
+                   [])
         for primary in (None, SystemExit(1), RuntimeError('output checking failed')):
             with self.subTest(primary=primary):
+                validate = primary if primary is not None else pilot_execution.check_output
                 with (patch.object(pilot_execution, 'AnsibleRunner') as runner,
                       patch.object(pilot_execution, 'write_private_receipt', side_effect=write),
-                      patch.object(pilot_execution, 'check_output', side_effect=primary),
+                      patch.object(pilot_execution, 'check_output', side_effect=validate),
                       self.assertRaises(BaseException) as failure):
-                    runner.return_value.run_scoped_playbook.return_value = ([], [])
+                    runner.return_value.run_scoped_playbook.return_value = rescued
                     install(self.launch.owner, name, self.launch.owner.base_ips[0], recipe)
                 self.assertIs(failure.exception, primary if primary is not None else secondary)
                 if primary is not None:
@@ -1947,12 +1954,13 @@ class PilotExecutionTests(unittest.TestCase):
         install = _base_installer(launch, self.evidence, self.bundle, pilot_execution._Progress())
         expected = []
 
-        def capture(_playbook, path, aliases, known_hosts, *, check):
+        def capture(_playbook, path, aliases, known_hosts, *, check, allow_rescued):
             expected.append(json.loads(path.read_bytes()))
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
             self.assertEqual(aliases, ("vm_1",))
             self.assertEqual(known_hosts, "/private/known_hosts")
             self.assertFalse(check)
+            self.assertTrue(allow_rescued)
             return [], []
 
         with patch("modules.pilot_execution.AnsibleRunner") as runner:

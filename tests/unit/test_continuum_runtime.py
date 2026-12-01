@@ -853,6 +853,79 @@ class EndpointDockerStartDiagnosticsTests(unittest.TestCase):
 
 
 class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
+    RESCUED_PLAY = [
+        "TASK [Download from the primary endpoint] ************************************",
+        "fatal: [vm_1]: FAILED! => ",
+        "    msg: fixture unavailable",
+        "TASK [Download from the fallback endpoint] ***********************************",
+        "changed: [vm_1]",
+        "",
+        "PLAY RECAP *********************************************************************",
+        "vm_1                       : ok=49   changed=30   unreachable=0    failed=0"
+        "    skipped=4    rescued=1    ignored=0   ",
+        "",
+    ]
+
+    def test_scoped_recap_accepts_a_rescued_failure_for_the_exact_host(self):
+        output = self.RESCUED_PLAY
+        infrastructure_ansible.check_output((output, []), expected_hosts=("vm_1",))
+        with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit):
+            infrastructure_ansible.check_output((output, []))
+
+    def test_scoped_playbook_checks_native_status_even_after_rescue(self):
+        stdout = "\n".join(self.RESCUED_PLAY).encode()
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "play.yml").write_text("---\n[]\n")
+            runner = infrastructure_ansible.AnsibleRunner(
+                {"base": directory, "infrastructure": {"base_path": directory}},
+                (Machine("owner@node3", True),),
+            )
+            arguments = ("play.yml", "/private/inventory", ("vm_1",), "/private/known_hosts")
+            with MachineProcessDiagnosticsTests._mock_process(stdout, b"", 0) as popen:
+                runner.run_scoped_playbook(*arguments, allow_rescued=True)
+            self.assertEqual(popen.call_args.kwargs["env"]["ANSIBLE_NOCOLOR"], "1")
+            self.assertEqual(popen.call_args.kwargs["env"]["ANSIBLE_FORCE_COLOR"], "0")
+            with (
+                MachineProcessDiagnosticsTests._mock_process(stdout, b"", 3),
+                self.assertLogs(level="ERROR") as logged,
+                self.assertRaises(SystemExit),
+            ):
+                runner.run_scoped_playbook(*arguments, allow_rescued=True)
+            self.assertIn("non-zero return code 3", "\n".join(logged.output))
+            with (
+                MachineProcessDiagnosticsTests._mock_process(stdout, b"", 0),
+                self.assertLogs(level="ERROR"),
+                self.assertRaises(SystemExit),
+            ):
+                runner.run_scoped_playbook(*arguments)
+
+    def test_scoped_recap_rejects_unreconciled_failure_evidence(self):
+        output = self.RESCUED_PLAY
+        row = output[-2]
+        cases = (
+            (output[:-3], ("vm_1",)),
+            (output, ("vm_2",)),
+            (output, ("vm_1", "vm_2")),
+            (output + [row], ("vm_1",)),
+            (output + [row.replace("vm_1", "vm_2")], ("vm_1",)),
+            (output + ["unexpected footer"], ("vm_1",)),
+            ([output[-3], *output], ("vm_1",)),
+            (["fatal: [vm_1]: FAILED! =>", *output], ("vm_1",)),
+            (["fatal: [vm_2]: FAILED! =>", *output], ("vm_1",)),
+            (["fatal: [vm_1]: UNREACHABLE! =>", *output], ("vm_1",)),
+            (["...ignoring", *output], ("vm_1",)),
+            (["    msg: unknown FAILED! marker", *output], ("vm_1",)),
+        )
+        for field in ("failed", "unreachable", "ignored", "rescued"):
+            bad_row = row.replace(f"{field}={int(field == 'rescued')}",
+                                  f"{field}={0 if field == 'rescued' else 1}")
+            cases += ((output[:-2] + [bad_row], ("vm_1",)),)
+        for candidate, hosts in cases:
+            with self.subTest(candidate=candidate, hosts=hosts), self.assertLogs(
+                level="ERROR"
+            ), self.assertRaises(SystemExit):
+                infrastructure_ansible.check_output((candidate, []), expected_hosts=hosts)
+
     def test_long_failure_keeps_fatal_diagnostic_and_recap_in_both_error_branches(self):
         output = ([f'completed task {index}' for index in range(100)]
                   + ['fatal: [vm_1]: FAILED!', 'stderr: actual failed-task diagnostic']

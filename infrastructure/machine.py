@@ -461,6 +461,8 @@ BASE_NAMES                  %s""" % (
         retryonoutput=False,
         wait=True,
         timeout_seconds=None,
+        *,
+        report_nonzero=False,
     ):
         """Execute a process using subprocess, return the output/error of the process.
 
@@ -477,6 +479,7 @@ BASE_NAMES                  %s""" % (
             wait (bool): If False, return immediately (used for nohup/& patterns)
             timeout_seconds (float | None): Opt-in single waited command budget, no retries
                 or host-key repair; timeout/cancellation cleanup has a separate two-second grace.
+            report_nonzero (bool): Report nonzero status even with an explicit stdout failure.
 
         Returns:
             list([output_lines, error_lines]) one per command
@@ -754,8 +757,7 @@ BASE_NAMES                  %s""" % (
             if rc in (None, 0):
                 continue
 
-            has_explicit_failure = any("FAILED!" in line for line in out)
-            if has_explicit_failure:
+            if not report_nonzero and any("FAILED!" in line for line in out):
                 continue
 
             command_text = commands[idx] if shell else _shlex_join(commands[idx])
