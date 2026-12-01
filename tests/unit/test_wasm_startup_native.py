@@ -187,6 +187,57 @@ def observe(program, request):
             self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
             self.assertEqual(len(timed['records']), 18 if failure else 59)
 
+    def test_wamr_startup400_wave_preserves_mapped_process_operands(self):
+        stub = """
+def external_wave(calls):
+    assert 1 <= len(calls) <= 4
+    out['records'].extend(calls)
+    return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)}}
+            for args in calls]
+def external(args):
+    out['records'].append(args)
+def observe(program, request):
+    label = {WAMR_EXEC: 'executable', WAMR_MAP: 'map', READER: 'reader',
+             RUNTIME: 'runtime'}[program]
+    out['records'].append([label, request])
+    return {'start_ticks': request['pid']+10} if label == 'executable' else {}
+"""
+        request = {'arm':'crun-wamr','pods':[
+            {'pod_uid': f'a0000000-0000-0000-0000-{number:012d}', 'pod_name': f'pod-{number}',
+             'container_id': f'{number:064x}'} for number in range(1,9)]}
+        observer = runtime.DENSE_STARTUP_400_WAMR_NATIVE
+        tail = observer.index('\ntry:', observer.index('def observe('))
+        program = compile(observer[:tail]+stub+observer[tail:], '<wamr-startup400>', 'exec')
+        for action in ('bind', 'logs'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.arm, run.count = 'crun-wamr', 400
+                stdout = io.StringIO()
+                with patch.object(sys, 'stdin', io.StringIO(json.dumps(
+                        {**request, 'action': action}))), contextlib.redirect_stdout(stdout):
+                    exec(program, {})
+                document = json.loads(stdout.getvalue())
+                self.assertNotIn('error_type', document)
+                self.assertNotIn('worker_monotonic_ns', document)
+                if action == 'bind':
+                    self.assertEqual(len(document['records']), 60)
+                    self.assertEqual(document['records'][-1], ['map', {'processes': {
+                        f'{number:064x}': {'pid': number, 'start_ticks': number+10}
+                        for number in range(1,9)}}])
+                else:
+                    self.assertEqual(len(document['records']), 8)
+                    self.assertTrue(all(row[0] == 'reader' and row[1]['action'] == 'log'
+                                        for row in document['records']))
+                def command(guest, argv, *, payload, timeout):
+                    self.assertEqual(guest, run.worker)
+                    self.assertEqual((argv[-1], timeout), (observer, 20))
+                    self.assertEqual(json.loads(payload)['arm'], 'crun-wamr')
+                    self.assertEqual(json.loads(payload)['action'], action)
+                    run.serial = 1
+                    return run.save('command-0001.stdout', b'{"records":[{}]}')
+                with patch.object(run, 'command', side_effect=command):
+                    run.dense_capture([pod_reply(run)], action)
+
     def test_owner_preserves_timed_transport_attempt_with_partial_stdout(self):
         argv = ('sudo','-n','/usr/bin/python3','-I','-B','-c',
                 runtime.DENSE_STARTUP_400_TIMED_NATIVE)

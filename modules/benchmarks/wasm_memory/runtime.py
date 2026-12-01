@@ -577,19 +577,30 @@ _STARTUP_400_TASKS = r'''
                           'arm': q['arm'], 'task_pids': sorted(pids), 'shim_path': ''})
 '''
 
-def _startup_400_program():
-    # Keep DENSE_NATIVE itself byte-identical for previous portable bundles.
-    program = DENSE_NATIVE.replace("q['arm'] in ('runc-python','crun-wamr')",
-                                   "q['arm']=='runc-python'")
+def _startup_400_program(arm='runc-python'):
+    # Keep the existing observer bytes for prior portable bundles.
+    program = DENSE_NATIVE.replace("q['arm'] in ('runc-python','crun-wamr')", f"q['arm']=={arm!r}")
     start = program.index('def retain(')
     stop = program.index('def observe(', start)
     program = program[:start]+_STARTUP_400_WAVES+program[stop:]
     start = program.index(' sandboxes=[];pids=[];processes={}')
     stop = program.index('\nexcept BaseException as error:out[', start)
-    return program[:start]+_STARTUP_400_TASKS+program[stop:]
+    tasks = _STARTUP_400_TASKS
+    if arm == 'crun-wamr':
+        tasks = tasks.replace('    sandboxes, pids = [], []',
+                              '    sandboxes, pids, processes = [], [], {}')
+        tasks = tasks.replace(
+            "                observe(READER, {'action': 'process', 'pid': pid})",
+            "                process = observe(WAMR_EXEC, {'action': 'process', 'pid': pid})\n"
+            "                processes[cids[index]] = {'pid': pid, "
+            "'start_ticks': process['start_ticks']}",
+        )
+        tasks += "        observe(WAMR_MAP, {'processes': processes})\n"
+    return program[:start]+tasks+program[stop:]
 
 
 DENSE_STARTUP_400_NATIVE = _startup_400_program()
+DENSE_STARTUP_400_WAMR_NATIVE = _startup_400_program('crun-wamr')
 
 
 def _timed_startup_400_program():
@@ -1094,8 +1105,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     @property
     def dense_startup_400(self):
-        """Select the isolated 400-Pod Python startup development route."""
-        return not self.memory and self.count == 400 and self.arm == 'runc-python'
+        """Select the bounded 400-Pod startup development routes."""
+        return not self.memory and self.count == 400 and self.arm in DENSE_ARMS
 
     @property
     def scoped_startup_100(self):
@@ -1591,8 +1602,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'containerd://[0-9a-f]{64}', identifier), 'dense current container ID missing')
             pods.append({'pod_uid': row['metadata']['uid'], 'pod_name': row['metadata']['name'],
                          'container_id': identifier.removeprefix('containerd://')})
-        observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
-                    else DENSE_STARTUP_400_NATIVE) if self.dense_startup_400 else {
+        observer = {
             'crun-python': DENSE_CRUN_PYTHON_NATIVE,
             'shim-wasmtime': DENSE_SHIM_WASMTIME_NATIVE,
             'shim-wasmer': DENSE_SHIM_WASMER_NATIVE,
@@ -1600,6 +1610,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'crun-wasmedge': DENSE_WASMEDGE_NATIVE,
             'crun-wasmtime': DENSE_WASMTIME_NATIVE,
             'crun-wasmer': DENSE_WASMER_NATIVE}.get(self.arm, DENSE_NATIVE)
+        if self.dense_startup_400:
+            if self.arm == 'crun-wamr':
+                observer = DENSE_STARTUP_400_WAMR_NATIVE
+            else:
+                observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
+                            else DENSE_STARTUP_400_NATIVE)
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
             payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
@@ -1987,7 +2003,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     pending.sort(key=dense_running_priority)
                 for offset in range(0, len(pending), 8):
                     batch = pending[offset:offset+8]
-                    if self.dense_startup_400:
+                    if self.dense_startup_400 and self.arm == 'runc-python':
                         self.timed_startup_bind(batch, pod_list)
                     else:
                         self.dense_bind(batch)
@@ -2624,6 +2640,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
+        wamr_startup_incomplete = (
+            wamr_400 and self.dense_startup_400 and len(self.cri) != self.count)
         scoped_startup = self.scoped_startup_100
         if wamr_400:
             if self.dense_cleanup_deadline is None:
@@ -2689,7 +2707,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         if wamr_400:
                             absence['alternate'] = self.dense_alternate_absence()
                     if all_gone:
-                        require(not self.cleanup_rebind_incomplete,
+                        require(not (self.cleanup_rebind_incomplete or wamr_startup_incomplete),
                                 f'{self.arm} dense binding incomplete; process generations unverified')
                         cleanup = {'job_uid': self.uid, 'pod_uids': self.pod_uids,
                                    'sandbox_ids': sorted(owned), 'absent': True}
