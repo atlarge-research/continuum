@@ -1,3 +1,68 @@
+# 6G Testbed — a Continuum fork (B.Sc. thesis, VU Amsterdam, 2025)
+
+  This repository extends [Continuum](https://github.com/atlarge-research/continuum)
+  with **jitter-aware cellular network simulation**, enabling evaluation of ML
+  task offload over LTE/5G links. It is the artifact accompanying my B.Sc. thesis
+  [*Network Simulation for AI in the Digital Continuum*](https://atlarge-research.com/pdfs/2025-gleb-network-simulation-bsc-thesis.pdf)
+  (VU Amsterdam, July 2025).
+
+  ## What this fork adds
+
+  - **MahiMahi `mm-link` in pass-through mode** — routing and NAT changes
+    so that MahiMahi acts as a transparent per-packet shaper for the endpoint
+    VM, driven by uplink/downlink saturatr traces at 1 ms granularity.
+  - **Core-network latency component** via `tc`, configurable per deployment
+    location (edge / local cloud / regional cloud / transcontinental cloud).
+  - **ML offload workloads** (containerized): image classification (MobileNetV2)
+    and text translation (MarianMT), communicating over MQTT.
+  - **Measurement pipeline**: per-request median / P99 breakdown across
+    pre-processing, uplink, server compute, and downlink.
+
+  ## Headline findings
+
+  - **Uplink dominates end-to-end network latency**, contributing up to **90%**
+    of network time for image-classification offload on both LTE and 5G —
+    downlink is effectively free.
+  - **Workload shape matters more than network generation**: text translation
+    (small payloads) sees **1.5× lower P99 network latency** than image
+    classification; most of the cost on image offload is uplink serialization,
+    not the model.
+  - **Application-level congestion control** — a trivial policy that halves the
+    send rate when end-to-end latency exceeds 500 ms — yields **~10× lower
+    median** and **~3.5× lower P99** uplink latency under burst load.
+    Without it, a 30-second mobile-link dip can produce a **~200× uplink
+    latency spike** from TCP queue build-up.
+  - **5G → 6G alone is not enough**: even with projected 6G baselines
+    (100 Gbps, 0.1 ms), hitting AV / VR 10 ms end-to-end targets requires
+    roughly **20× improvement in server-side compute** as well — a case for
+    compute–network co-design.
+
+  ## Relevant directories
+
+  - `configuration/bench_*_4g.cfg`, `bench_*_5g*.cfg` — example 4G/5G testbed
+    configurations
+  - `configuration/experiment_latency_variation/` — experiment setup for the
+    core-network latency sweep
+  - `infrastructure/` and `application/` — MahiMahi integration and ML offload
+    workload implementations (see `git log --author=fzovpec` for specific commits)
+
+  ## Cellular traces
+
+  The MahiMahi-compatible LTE/5G traces recorded for this work are hosted
+  externally (file sizes make them impractical to commit):
+  [Google Drive — Dutch LTE/5G trace archive](https://drive.google.com/drive/folders/1zGvnmTaKFxqoEgIs50JKfgc0I4qy8inm?usp=sharing)
+
+  To reproduce the experiments, download the archive and point the
+  `mobile.up_trace` / `mobile.down_trace` paths in the `bench_*` configs
+  to the downloaded files.
+  
+  ## Upstream
+
+  All other functionality — compute provisioning, Kubernetes resource
+  management, QEMU/KVM infrastructure — is from the upstream
+  [Continuum](https://github.com/atlarge-research/continuum) project
+  (Jansen et al., ICPE 2023). Original usage instructions appear below.
+
 # Continuum
 Continuum is a deployment and benchmarking framework for the edge-cloud compute continuum.
 Continuum offers the following features:
