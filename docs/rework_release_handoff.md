@@ -105,7 +105,11 @@ Monitoring on CLI `df4770c` used profile `a0d6cb7`. The four-guest observation a
 
 ## Accepted final runtime matrix
 
-**Historical engineering checkpoint only.** Runtime H `1f1980e1e0b4d5828059f646d768edaaaa611525` passed twelve then-required static gates and thirteen selected groups. The private root is `/mnt/sdc/continuum_migration_evidence/20261027T173000Z-node4`. Use `final-docs-1f1980e1e0b4/final-source-receipt.json` and the exact directory and dual SHA-256 table at lines 1737–1790. Read `planned-command.json`, `command-result.json`, `accepted-final-manual.json` and `independent-final-evidence-review.json` in each directory, with the endpoint schema-complete variants. These controls preserve `final_candidate_acceptance:false`. Earlier mixed-source development records are at lines 1795–2086.
+**Historical engineering checkpoint only.** Runtime H `1f1980e1e0b4d5828059f646d768edaaaa611525` passed twelve then-required static gates and thirteen selected groups. The private root is `/mnt/sdc/continuum_migration_evidence/20261027T173000Z-node4`. Use `final-docs-1f1980e1e0b4/final-source-receipt.json` and the exact directory and dual SHA-256 table at lines 1737–1790. Earlier mixed-source development records are at lines 1795–2086.
+
+Verify each group’s `accepted-final-manual.json` and `independent-final-evidence-review.json` against the table. For `qemu_endpoint_image_parity` use both `*-schema-complete.json` variants. All preserve `final_candidate_acceptance:false`.
+
+Read `planned-command.json` and `command-result.json` at each group root except `application_reuse`. That group imported the infrastructure command and result under `phase-01-import/e-files/step-01/` and ran only `step-02/` through `step-05/`.
 
 Keep the original operational and monitoring adapter failures alongside their evidence-only recovery. Some intermediate states were overwritten. Reuse 30→60→60 demonstrated fresh Jobs and final teardown, with sampled Running only. KubeEdge had one skipped size token. Mist censored negative one-way observations. R04 had 100 starts and traces but only 61 END markers. OpenFaaS completed 600 at the exact retained shape with cannot-keep-up spans and offline recovery. These results cannot qualify changed workflows.
 
