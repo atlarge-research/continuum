@@ -3,9 +3,11 @@
 # The authenticated producer and resource readers provide the shared replay primitives.
 # pylint: disable=protected-access
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 import zlib
 
 from modules.benchmarks.empty import clock
+from modules.benchmarks.empty_kata import clock_replay
 from modules.benchmarks.empty_kata import resource_producer, resource_producer_replay
 from modules.benchmarks.empty_kata import resource_replay, resource_transport, trace
 from modules.benchmarks.wasm_memory import metrics_producer, producer_replay
@@ -143,6 +145,56 @@ def _observer_set(inputs, routes):
     return output
 
 
+@dataclass(frozen=True)
+class ClockPair:
+    """One mandatory resource observer and one shorter causal observation window."""
+
+    resource: dict
+    causal: dict
+
+
+def _paired_observers(inputs, causal, observers):
+    """Reuse the verified causal capture, matching every worker and owner boot."""
+    trace.require(causal['status'] == 'verified' and not causal['errors']
+                  and set(causal['clock_files']) == {row['clock_id'] for row in observers.values()},
+                  'R04 causal observers incomplete')
+    paired = {}
+    for node, resource in observers.items():
+        name = resource['clock_id']
+        pin = causal['clock_files'][name]
+        role = 'timing.clock-'+name+'.json'
+        raw = inputs.read(role, clock.CAP)
+        trace.require(pin == {'path': inputs.artifacts[role]['path'], 'bytes': len(raw),
+                              'sha256': analysis.sha(raw)}, 'R04 causal observer pin differs')
+        observer = analysis.validate_causal_clock(
+            analysis.decode(raw), inputs.receipt['run_id'].replace('-', ''), name)
+        trace.require(resource['reference'] == observer['reference'] == causal['reference']
+                      and all(resource[key] == observer[key] for key in ('boot_id', 'node_uid')),
+                      'R04 observer boot or node differs')
+        paired[node] = ClockPair(resource, observer)
+    return paired
+
+
+def _range(observer, start, end):
+    """Tighten endpoints independently without extending either observer's window."""
+    if not isinstance(observer, ClockPair):
+        return producer_replay._clock_range(observer, start, end)
+    trace.require(0 < start <= end, 'R04 native wall envelope differs')
+    samples = observer.causal['samples']
+
+    def endpoint(stamp):
+        clocks = {'resource': observer.resource}
+        if samples[0]['wall_ns'] <= stamp <= samples[-1]['wall_ns']:
+            clocks['causal'] = observer.causal
+        _, lower, upper = clock_replay._endpoint(stamp, clocks)
+        return lower, upper
+
+    left = endpoint(start)
+    right = endpoint(end) if start != end else left
+    trace.require(left[0] <= right[1], 'R04 refined time range reversed')
+    return left[0], right[1]
+
+
 def _row_sources(inputs, sample, ledger, controller):
     """Get the original six projected API values and their separate native read fences."""
     require = trace.require
@@ -183,10 +235,10 @@ def _point_bounds(point, target_clock, producer_clock, query_start):
                   'R04 target CPU/memory stamps absent or differ')
     until = cpu+producer_replay._MILLISECOND-1
     wall = [cpu, until]
-    metric = producer_replay._clock_range(target_clock, *wall)
+    metric = _range(target_clock, *wall)
     request = [point['request_ns'], point['observed_ns']]
-    scrape = producer_replay._clock_range(producer_clock, *request)
-    observed = producer_replay._clock_range(producer_clock, request[1], request[1])
+    scrape = _range(producer_clock, *request)
+    observed = _range(producer_clock, request[1], request[1])
     trace.require(metric[1] <= observed[0] and scrape[1] <= query_start,
                   'R04 target sample or producer scrape order is uncertain')
     return {'metric_wall_ns': wall, 'target_metric_owner_raw_ns': list(metric),
@@ -226,7 +278,7 @@ def _match(source, api, identity, fence, *, values, routes, observers, producer_
         compatible = []
         for index, candidate in matches:
             created = candidate['storage_created_ns']
-            lo, hi = producer_replay._clock_range(producer_clock, created, created)
+            lo, hi = _range(producer_clock, created, created)
             if lo <= fence[1] and fence[0] <= hi:
                 compatible.append(index)
         trace.require(compatible, 'R04 storage creation incompatible with the API read')
@@ -278,7 +330,7 @@ def _samples(inputs, ledger, coverage, *, values, routes, observers, producer):
     return rows, hold
 
 
-def replay(directory):
+def replay(directory, *, refine_clocks=False):
     """Bind successful exact values and retain clock, request and scientific holds separately."""
     producer = resource_producer_replay
     result = {'kind': 'R04MetricsProducerValuesV1', 'status': 'held', 'holds': [],
@@ -305,6 +357,18 @@ def replay(directory):
         except _FAILURES as error:
             detail = (str(error) or type(error).__name__)[:256]
             result['phase'] = {'status': 'held', 'detail': detail}
+        if refine_clocks:
+            refinement = {'status': 'held'}
+            result['clock_refinement'] = refinement
+            if observers is not None:
+                try:
+                    causal = coverage['causal']
+                    observers = _paired_observers(source, causal, observers)
+                    refinement.update(status='paired', causal_sources=causal['clock_files'],
+                                      reference=causal['reference'])
+                except _FAILURES as error:
+                    observers = None
+                    refinement['detail'] = (str(error) or type(error).__name__)[:256]
         rows, historical_hold = _samples(
             inputs, ledger, coverage, values=(scrapes, selections), routes=routes,
             observers=observers, producer=final.identity)

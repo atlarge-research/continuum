@@ -6,11 +6,12 @@ import base64
 from copy import deepcopy
 import gzip
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty_kata import resource_producer_values as replay
 from projects.columbo import analysis
+from tests.unit.test_empty_clock import observation
 
 CONTROLLER_UID = '7b7f8e0d-f702-49f1-a0dc-17051d9c2d01'
 WORKER_UID = '31d18aa4-70ad-4ca0-a0c2-842c507445c1'
@@ -156,3 +157,72 @@ class R04ResourceProducerValuesTests(unittest.TestCase):
         self.assertEqual(report['pods/scheduler'], {'requested_rows': 1, 'reproduced_rows': 0,
             'bounded_distinct_points': 0, 'historical_interior_rows': 0,
             'historical_interior_distinct_points': 0})
+
+    def test_refined_bounds_need_both_clocks_only_inside_the_causal_window(self):
+        """Refine the covered endpoint of a millisecond without extrapolation."""
+        resource = {'samples': [
+            {'wall_ns': START+offset, 'before_ns': offset, 'after_ns': offset+10}
+            for offset in (0, 3_000_000, 6_000_000)]}
+        causal = {'samples': [
+            {'wall_ns': START+offset, 'before_ns': offset, 'after_ns': offset+10}
+            for offset in (1_500_000, 1_999_999, 2_500_000, 3_500_000)]}
+        clocks = replay.ClockPair(resource, causal)
+        self.assertEqual(replay._range(clocks, START+1_000_000, START+1_999_999),
+                         (0, 2_000_009))
+        self.assertEqual(replay._range(clocks, START+3_500_000, START+4_000_000),
+                         (3_500_000, 6_000_010))
+        self.assertEqual(replay._range(clocks, START, START+1), (0, 3_000_010))
+        with self.assertRaisesRegex(ValueError, 'outside'):
+            replay._range(clocks, START-1, START+1)
+        point = {'timestamps': (START+1_000_000,)*2,
+                 'request_ns': START+2_500_000, 'observed_ns': START+2_500_001}
+        with self.assertRaisesRegex(ValueError, 'order is uncertain'):
+            replay._point_bounds(point, resource, resource, 7_000_000)
+        bounds = replay._point_bounds(point, clocks, clocks, 7_000_000)
+        self.assertEqual(bounds['target_metric_owner_raw_ns'], [0, 2_000_009])
+        causal['samples'][1].update(before_ns=7_000_000, after_ns=7_000_010)
+        with self.assertRaisesRegex(ValueError, 'disjoint'):
+            replay._range(clocks, START+1_000_000, START+1_999_999)
+
+    def test_refinement_requires_the_exact_pinned_observer_and_owner(self):
+        """A missing or mismatched second observer must never fall back silently."""
+        raw = {**observation('node-1'), 'run_id': 'syntheticonly'}
+        body = canonical_json(raw)
+        pin = {'path': 'benchmark/timing-inputs/clock-node-1.json',
+               'bytes': len(body), 'sha256': analysis.sha(body)}
+        inputs = Mock()
+        inputs.receipt = {'run_id': 'syntheticonly'}
+        inputs.artifacts = {'timing.clock-node-1.json': {'path': pin['path']}}
+        inputs.read.return_value = body
+        resource = analysis.validate_causal_clock(raw, 'syntheticonly', 'node-1')
+        report = {'status': 'verified', 'errors': [], 'reference': raw['reference'],
+                  'clock_files': {'node-1': pin}}
+        paired = replay._paired_observers(inputs, report, {'control': resource})
+        self.assertEqual(paired['control'].causal, resource)
+        for key in ('boot_id', 'node_uid', 'reference'):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                replay._paired_observers(inputs, report, {'control': {**resource, key: 'other'}})
+        with self.assertRaises(ValueError):
+            replay._paired_observers(inputs, {**report, 'status': 'held'}, {'control': resource})
+        pin['sha256'] = '0'*64
+        with self.assertRaises(ValueError):
+            replay._paired_observers(inputs, report, {'control': resource})
+
+    def test_refined_storage_excludes_incompatible_api_window_without_losing_value(self):
+        """A reproduced value alone does not establish a time-compatible selection."""
+        scrapes, selected, _ = replay._decode_ledger(framed(mixed_rows()), ROUTES)
+        api = {'metadata': {'name': 'worker', 'creationTimestamp': '2023-11-14T22:13:30Z'},
+               'timestamp': '2023-11-14T22:13:22Z', 'window': '1s',
+               'usage': {'cpu': '1', 'memory': '2Ki'}}
+        resource = {'samples': [{'wall_ns': START+step*SECOND, 'before_ns': step*100,
+                                 'after_ns': step*100+10} for step in (0, 9, 11)]}
+        causal = {'samples': [{'wall_ns': START+step*SECOND, 'before_ns': step*100,
+                               'after_ns': step*100+5} for step in (9, 10, 11)]}
+        for observer, held in [(resource, False), (replay.ClockPair(resource, causal), True)]:
+            row = replay._match('nodes/worker', api, ROUTES['worker'], [1050, 1060],
+                                values=(scrapes, selected), routes=ROUTES,
+                                observers={'worker': observer}, producer_node='worker')
+            self.assertTrue(row['value_reproduced'])
+            self.assertEqual('wire_compatible_ordinals' not in row, held)
+            if held:
+                self.assertIn('storage creation incompatible', row['hold'])

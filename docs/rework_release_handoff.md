@@ -2,6 +2,10 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## R04 resource timing replay · December 15, 2026
+
+The [optional paired clock replay](kube_kata_on_continuum.md#optional-resource-metrics-for-r04) matched the original producer reports byte for byte in default mode on both November 30 node2 bundles. With refinement enabled, independent bracketing of the original samples reproduced every reported endpoint. The first invocation retained 41 time-bounded rows out of 48 requests, six unresolved orderings and one missing value. Its historical export stayed held. In the repeat the time-bounded count rose from 38 to 40 and the historical interior count from 26 to 28. Eight orderings remain uncertain. Neither invocation changed its reproduced values or established continuous coverage, request identity or scientific qualification. [Archive identities](#r04-worker-clock-attribution-and-r07-capacity-preparation)
+
 ## R04 offline shim clock replay · December 15, 2026
 
 The [portable clock reader](kube_kata_on_continuum.md#replay-private-shim-clocks-offline) reproduced the independently recorded private shim witnesses from the two November 30 node2 runs on `07388f8` and `53d2f10`. Each run matched all 100 native witnesses, 400 worker-local intervals and both owner enclosures for each of 500 operands. Intersecting the two observations narrowed six bounds in the first run and eight in the repeat compared with the causal observer alone. The four original CSV holds persisted on the first run. The repeat reproduced all four CSV hashes. [Source runs and evidence identities](#r04-worker-clock-attribution-and-r07-capacity-preparation)
