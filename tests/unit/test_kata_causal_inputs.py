@@ -159,6 +159,29 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         self.assertEqual(receipt['errors'], ['R04 resource clock deadline reached'])
         self.assertEqual(len(resources.samples), 1)
 
+    def test_resource_clock_precision_fits_the_full_observer_budget(self):
+        """Check the longest armed lifetime, including startup and shutdown samples."""
+        resources = self.capture.resources
+        with (patch.object(timing_inputs.clock, 'Window') as create,
+              patch.object(timing_inputs.threading, 'Timer')):
+            resources.start_clock_window()
+            interval = create.call_args.kwargs['sample_interval']
+            self.assertEqual(interval, .1)
+            self.assertTrue(create.call_args.kwargs['resource'])
+        self.assertEqual(timing_inputs.RESOURCE_SAMPLE_SECONDS, 45)
+        clock = timing_inputs.clock
+        count = int(clock.R04_RESOURCE_OBSERVER_SECONDS / interval) + 2
+        self.assertLess(count, 20_000)
+        # Upper-width IDs, canonical guest boot UUID and 19-digit clock operands.
+        stamp = 2**63-1
+        frame = timing_inputs.canonical_json
+        request = frame({'action': 'sample', 'id': count}).decode()+'\n'
+        response = json.dumps({'type': 'sample', 'id': count, 'wall_ns': stamp,
+                               'boot_id': 'a'*36}, sort_keys=True)+'\n'
+        row = frame({'request': request, 'response': response,
+                     'before_ns': stamp, 'after_ns': stamp})
+        self.assertLess(count*(len(row)+1)+2048+262144, clock.CAP)
+
     def test_resource_clock_timer_signals_both_observers_before_owner_poll(self):
         resources = self.capture.resources
         with (patch.object(timing_inputs.clock, 'Window') as create,

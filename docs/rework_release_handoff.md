@@ -2,6 +2,24 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## R04 resource clock cadence · December 15, 2026
+
+The [resource observers](kube_kata_on_continuum.md#optional-resource-metrics-for-r04) now wait 100 ms between clock requests. The ordinary resource measurement interval remains 45 seconds. Both node2 development runs used the same runtime code on base `00909f4`. The two staged Git trees differ only in the size test for the native JSON response. Each private archive contains the source tree archive, binary patch against the base, input hashes, host checks and native evidence. Both invocations completed all 100 Pods, bound all 100 sandboxes and trace anchors, and verified 100 private shim witnesses, 400 local edges and both owner enclosures for each of 500 operands. Independent replay verified Job, Pod, sandbox and process cleanup. Both runs removed the two test guests, all nine seed paths, guest pins and owned registry, with unchanged protected inventory and shared registry. The first network census after each teardown saw cached MACs. Fresh checks cleared all three addresses on four hosts.
+
+| Node2 invocation | Staged Git tree | CLI seconds | Controller and worker clock samples | Median request spacing in ms | Producer values reproduced and time-bounded |
+| --- | --- | ---: | --- | --- | --- |
+| `9d3ac00b-802f-44b2-ac5b-e83a0a8ecb01` | `8ebc03388d06362c19c7ab7bd4a276b176a56742` | 1,782.674 | 3,362 and 3,353 | 100.905 and 101.052 | 36 of 36 reproduced, 35 bounded |
+| `aa6b29f9-ab2a-4b5b-a88d-a969cbb2e551` | `acbc89b04e04f8d565ea955d10c41a1f1b00eb12` | 1,569.275 | 3,349 and 3,341 | 100.913 and 101.027 | 48 of 48 reproduced, 47 bounded |
+
+In the first run, attempt two lacked worker NodeMetrics and its worker OS SSH read timed out after 3.002 seconds. The collector retained the partial attempt and resumed at the next ordinary boundary. Six complete attempts remained. The baseline controller-manager CPU window started outside the observed interval. The deployment and Kata exports produced 1,400 and 800 rows. The OS and Kubernetes exports stayed held. In the repeat, eight complete attempts produced those same row counts plus 18 OS rows and 30 Kubernetes rows. The second API-server observation still lacks a definite target-to-scrape order. The producer replay placed 29 rows inside the historical interval. The repeat leaves the first run's gaps intact. Individual request attribution, continuous coverage, global clock calibration, scientific comparisons and frozen acceptance remain open.
+
+The private SCOPE directories below retain the original captures. The first packaging command wrote the archive before failing on the system Python's missing `hashlib.file_digest`. The runner's Python 3.12.16 verified each archived file against its original before recording the digest. The repeat used that interpreter throughout.
+
+| SCOPE child | Native archive SHA-256 | CSV replay SHA-256 | Refined producer replay SHA-256 |
+| --- | --- | --- | --- |
+| `r04-clock-100ms-node2-20261215.N79bt8nt` | `337d524d6ddc804591b054a91e34179d44a98767445f760b79da57b66302f1c3` | `c80a1252e62ceffed0cd1cf5f0852d1805a79dcbaa76da0d5fde18db0adfa29e` | `ee23b9573e8bad3ce8b83e1628af27e648b05dac277c83d8e0932502f2fe663b` |
+| `r04-clock-100ms-repeat-node2-20261215.G4fLEqr5` | `134678421998c719a7f07b3393acf4f29872dc2a6abcd7115382aea9341ac59f` | `fb0a966745b88da69f92878b3fe55aabcf6f9f0011866be5c1ad83a9662144ef` | `9681a35d513c38df9d0ae5613b5510c57e1747e03026f5262eb434fbbeb70da1` |
+
 ## R04 resource timing replay · December 15, 2026
 
 The [optional paired clock replay](kube_kata_on_continuum.md#optional-resource-metrics-for-r04) matched the original producer reports byte for byte in default mode on both November 30 node2 bundles. With refinement enabled, independent bracketing of the original samples reproduced every reported endpoint. The first invocation retained 41 time-bounded rows out of 48 requests, six unresolved orderings and one missing value. Its historical export stayed held. In the repeat the time-bounded count rose from 38 to 40 and the historical interior count from 26 to 28. Eight orderings remain uncertain. Neither invocation changed its reproduced values or established continuous coverage, request identity or scientific qualification. [Archive identities](#r04-worker-clock-attribution-and-r07-capacity-preparation)
