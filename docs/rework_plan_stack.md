@@ -1,68 +1,36 @@
-# Continuum Rework Documentation Map
+# Engineering principles and source map
 
-## Planning authority
-
-Use the [Continuum rework plan](rework_kickoff.md) for the work before and after merge. This map identifies where to find supporting rules, contracts and evidence.
-
-1. `docs/rework_milestone_release_plan.md` owns safety, evidence and approval rules.
-2. `docs/configuration_restructuring_design.md` owns YAML composition, parser/bootstrap validation, normalized configuration and resume semantics.
-3. `docs/software_module_architecture_plan.md` owns software module graph, selector/scope, tag governance, registry and planner semantics.
-4. `docs/release_certification_matrix.md` is the factual row-status and evidence authority; policy changes do not renew historical runs.
-5. `docs/rework_release_handoff.md` preserves dated operational checkpoints. `docs/rework_kickoff.md` owns the agreed scope, packet dependencies and deferred work.
-
-`docs/ansible_restructuring_design.md` and `docs/phase_c_implementation_plan.md` are historical phase records, not an active architecture queue. `docs/post_release_roadmap.md` is retired. The old overhaul dispatcher remains retired. Domain semantics must not contradict approved scope; resolve a domain conflict in its domain document and synchronize dependent operational docs atomically.
-
-`docs/reproduction_inventory.md` records the agreed case settings and historical candidate evidence. The file-level configuration and fixture dispositions and exact removal approval remain open.
+The [rework plan](rework_kickoff.md) owns scope, progress and sequence. Use these constraints to evaluate proposals. Change an implementation choice when measured failures or simpler verified code justify it. Bring changes to scope, safety or public contracts to the maintainer. The former `docs/post_release_roadmap.md` is retired.
 
 ## Locked boundaries
 
-- Core/module boundary: Continuum core owns planning, validation, selector/scope resolution, module contracts, runtime handoff, state and evidence contracts. Infrastructure, software and benchmark procedures are modules. Workload assets and study orchestration have separate homes. `qemu` is a provider module and must not be described as core.
-- Runtime claims require VM-backed or cloud-backed evidence, or host-backed evidence where the applicable matrix gate permits it. Static success alone is insufficient.
-- Intermediate rework milestones may certify bounded subsets; they are not final main replacement releases.
-- Final main replacement requires approved reproduction scope and zero unaccounted rows in the reproduction/config inventories, followed by final explicit user approval. The complete old-main parity inventory remains historical candidate coverage, not the replacement release scope.
-- Existing hard-cut schema, cluster-first `infrastructure.clusters[]`, `software.modules[]`, exact-match AND selector clauses with software-only `any_of` unions and single-`match` benchmark selectors (module authority §6), structured scope identities, explicit-only dependencies, deterministic planning and reserved-tag collision errors remain. Benchmark tags cannot overwrite `role`; use namespaced keys such as `benchmark.role`.
-- Resolve, default and validate once. Use the typed resolved config and module-owned options in the target runtime. Keep one supported representation and require strong evidence before adding a configuration dependency. [Configuration cutover](configuration_restructuring_design.md#71-br23-configuration-and-module-cutover)
-- The approved registry terminology hard cut is run.registry_refresh missing/all, default missing, without aliases; use the current domain schema. Frozen historical ledger entries below retain their original image_prefetch spelling.
-- Limit changes to the agreed core cutover and selected module, project and development work. Apply the normal-user runtime rules.
-- Obtain explicit approval for publication and merge. Separately authorized image uploads can precede final acceptance.
+**Core/module boundary.** Core owns validation, composition, assignment, deterministic planning, runtime handoff, state, locks and evidence contracts. Infrastructure, software and benchmark procedures are modules. `qemu` is a provider module and must not be described as core. Workloads supply build inputs and parameters. Projects orchestrate the ordinary CLI and analyze saved results. Move a behavior into core only when a concrete module reveals a shared requirement.
 
-## Synchronization
+**Resolve once.** Compose exactly one experiment, environment and software profile. Resolve defaults and validate immutable typed data and module-owned options once. Avoid a second mutable representation that can lose defaults or collapse same-tier VM specs. Use explicit dependencies and stable cluster, VM and scope identities. Exact matches within a clause intersect. Only software allows `any_of` unions. A benchmark uses one `match`. Reject collisions with reserved tags such as `role` and namespace benchmark metadata. [Configuration](configuration_restructuring_design.md#71-br23-configuration-and-module-cutover) · [Software](software_module_architecture_plan.md)
 
-Before each nontrivial packet, freeze exact files and acceptance criteria, obtain independent read-only plan review, implement/test, and independently review the complete uncommitted diff. Resolve actionable findings before a local commit. Preserve unrelated edits and private/generated evidence. Keep policy detail once in the milestone authority and semantics once in the domain authorities. Historical phase completion is not candidate certification.
+**One execution path.** `python3 continuum.py <experiment>.yaml` plans infrastructure → software → benchmark. One procedure can coordinate multiple components. Use the same interfaces for projects, examples and tests. Preserve effective pins, assignment and phase boundaries in the lock. Resume only a compatible retained deployment on the same revision, topology, base path and software contract. Reject unsupported skips and substitutions before effects. [Execution and results](runtime_execution_pipeline.md)
+
+**Prove ownership before mutation.** Use normal accounts, deterministic address mapping, explicit placement and authenticated host and guest identities. Serialize by account and physical host even across base paths. Canonical fresh admission refuses same-account reclaim candidates on any participating host. Legacy startup can stop older guests. Preserve retained work before starting another run. Scope teardown to verified resources, including jobs, processes and forwards. Report uncertainty and preserve failed attempts. A successful outer teardown cannot establish earlier guest cleanup. [Host admission](smoke_runner_isolation.md) · [Cache contract](qemu_cache_contract.md)
+
+**Make results portable.** Bind source, resolved inputs, invocation, image identities, native observations, clocks, outcomes and cleanup. Read a moved bundle offline without contacting its original hosts. Preserve raw observations when a summary fails. Separate absent data, invalid evidence and cleanup failure. Declare settings, repetitions, exclusions, units and comparison rules before measurement. Recompute from raw data, bound cross-clock uncertainty and label deviations from published experiments. [Research contracts](reproduction_inventory.md) · [Decisions and failures](rework_release_handoff.md)
+
+**Choose the smallest sufficient mechanism.** Prefer existing code, standard libraries and normal tools. Compare external tools where they could materially reduce implementation or operations. Record the reason, dependency, deployment and reproducibility costs once in the owning design. A new validator must improve composition, selector or module correctness. Share study code when semantics agree. Test the changed contract offline, then use proportionate native proof for the claim. [Testing choices](operational_testing_strategy.md#agreed-testing-changes) · [Measurement tools](runtime_execution_pipeline.md#reuse-for-measurement-and-analysis)
+
+**Keep claims bounded.** Runtime claims require VM-backed or cloud-backed evidence, or host-backed evidence where the gate permits. Intermediate rework milestones can cover a subset. Final main replacement requires approved reproduction scope, zero unaccounted rows in both inventories and explicit approval. `docs/rework_milestone_release_plan.md` governs gates and `docs/release_certification_matrix.md` records factual statuses.
 
 ## Platform and teaching qualifications
 
-These details support the HOST, COURSE and MPI packets in the agreed plan. [Implementation packets](rework_kickoff.md#implementation-packets)
+Use Ubuntu 22.04 physical hosts, isolated Python 3.12 and maintained Ansible and collections. Record launcher, playbook and managed interpreter paths and versions. Verify actual provisioning, package tasks, Ready Kubernetes and retained workflows. Default Focal guests need a qualified interpreter because stock Python 3.8 is insufficient. Verify pinned Jammy kernel, cgroup v2 and packages for modern Kubernetes and Knative. Escalate blocking guest failures. A later guest migration must rebind the image and cache, verify cloud-init, networking, package roles and workloads and rebuild the classroom seed.
 
-- **Support large QEMU course demos.** Each student with a classroom allocation gets a private Kubernetes cluster running on one or more QEMU VMs. The operator coordinates provisioning under a distinct Unix account per allocation on every shared controller or worker host. Students who pair during a tutorial can work together at one allocation. For group projects, give the group one shared account and have its members coordinate their use under the existing one-invocation-per-account rule. [QEMU ownership and resume policy](rework_milestone_release_plan.md#2-approved-consolidated-policies)
+Give each student allocation a private Kubernetes cluster under a distinct Unix account on every participating host. Pairs or groups can coordinate within one allocation. Confirm the AL02 [ANAC source](https://github.com/atlarge-research/anac_setup_scripts/blob/312bfaf78a0f1f0143b485c20e53ea4123bc24a4/continuum-tutorial/create_new_user.sh), revision, read-only NFS location and approved accounts. Identify whether each needs a checkout or prepared inputs. Creating accounts or changing access requires explicit authority.
 
-  Prepare one verified instructor base in shared NFS storage that the provisioning hosts access read-only. Define an import that stages the required OS image and base backing files in each owner-local cache and verifies the destination recipe, including guest login, before publishing its ready metadata. Check that the seed is free of instructor credentials, then create independent writable QCOW2 overlays and fresh cloud-init and guest keys. Students use their own SSH keys to log in to the physical host without sudo, then use their allocation's guest key to reach its VMs. [QEMU cache contract](qemu_cache_contract.md)
+Stage one sanitized instructor seed and backing files into each owner cache. Verify destination recipe and login before publishing readiness. Use separate writable overlays, fresh cloud-init and guest keys. Test student SSH without sudo to the physical host, then allocation-key SSH to its guests. On the same host verify two distinct allocations, roots, domains, address blocks, owner-local hits and Ready nodes. Check the first allocation’s guest UUIDs, disk bindings, readiness and access before and after the second. Serialize shared-registry use.
 
-  Start from the ANAC account and demo setup scripts checkout on the AL02 head node. Confirm its path, revision, approved accounts and NFS image location during implementation preflight. Validate two allocations under different Unix accounts on the same physical host with distinct domain names, base paths and address ranges. Record cache hits on each owning host, overlay paths, Ready nodes and both SSH hops. Check the first allocation's guest UUIDs, disk bindings, readiness and access before and after provisioning the second.
-
-  Ship the current MPI classroom demo as a project on top of the prepared two-VM Kubernetes allocation. Port the pinned lesson, application image build and MPIJob manifests. Qualify a pinned MPI Operator with the course Kubernetes profile and prepare it through the operator workflow. Run the lesson as a student, check actual worker placement for the single-VM and distributed jobs, and compare their correct result and elapsed time. Repeat the distributed run with the lesson's one-way delay and jitter through an allocation-scoped network rule. Remove the rule and the lesson's jobs afterward and verify that the other allocation remains reachable. [MPI lesson and source](https://github.com/atlarge-research/continuum/tree/db466d9ee50b771d411d18de17e3dcb720540ffa)
-
-- **Qualify Ubuntu 22.04 physical hosts.** Use the pinned isolated Python 3.12 launcher, maintained Ansible and compatible collections on the merge baseline. Record actual Continuum and `ansible-playbook` executables and versions and managed physical/guest interpreters. Verify real provisioning, Kubernetes readiness and selected retained workflows on that baseline. The Ubuntu 20.04 guest's Python 3.8 needs its separately qualified managed interpreter and actual package-task evidence. [Host setup](../scripts/test/setup_agent_host.sh) · [Interpreter contract](smoke_runner_isolation.md) · [Ansible support matrix](https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html#ansible-core-support-matrix)
-
-  Continue development before the reviewed near-end node4 maintenance checkpoint. The user upgrades node4 from 20.04 to 22.04 after the coordinator reports readiness and preserves the reviewed branch and existing durable evidence. Resume after confirmation, verify actual Continuum workflows and refresh affected acceptance evidence. The user reports enabled node6/node8 access and Ubuntu 22.04 there. Verify current access and host identity during preflight. Ubuntu 24.04 physical cold-download qualification and both mixed 22.04/24.04 directions are deferred. [Maintenance and backup authority](rework_milestone_release_plan.md#3-core-versus-modules)
-
-- **Qualify the existing Ubuntu 20.04 QEMU guest and base images for BR23.** Keep them for merge if the managed interpreter, package tasks, required workloads and prepared course images pass qualification. Bring any blocking failure back for a release decision with the relevant evidence. The Ubuntu 24.04 guest migration is separate post-merge work. Qualify a pinned 24.04 cloud image, cloud-init and networking, guest package roles and retained workloads. Bind cache validation to the new OS image identity and rebuild and verify the prepared course seed. [Ubuntu 24.04 release notes](https://documentation.ubuntu.com/release-notes/24.04/) · [QEMU cache contract](qemu_cache_contract.md)
+Use the [pinned lesson](https://github.com/atlarge-research/continuum/tree/db466d9ee50b771d411d18de17e3dcb720540ffa) on a two-VM allocation. Qualify MPI Operator through the operator workflow. As a student compare four ranks on one VM and two per VM, then apply one-way delay and jitter only to lesson traffic. Record placement, correctness and elapsed times, remove jobs and rule, then verify peer access.
 
 ## Optional post-merge ideas
 
-These notes provide background for the optional work listed in the current plan. [After merge](rework_kickoff.md#after-merge-or-preserved-for-later-selection)
-
-- **Further reproducibility and failure diagnosis.** The first bounded packet and November reliability follow-up are complete. Any additional work needs a concrete recurrent failure, a scoped proposal and renewed approval. Reuse the existing logs, metadata and narrow result inspection. [Completed first packet](superpowers/plans/2026-10-30-reproducibility-failure-diagnosis.md#completed-first-packet--november-3-2026) · [Reliability follow-up](rework_release_handoff.md#expanded-reliability-follow-up--november-34-2026)
-
-- **Read-only experiment preview.** Consider a `plan` command that reuses configuration resolution and validation to show selected phases, requested VM counts and sizes, software assignments and benchmark stages. It would report which decisions depend on live host state and leave the deployment untouched. Decide later how much of the resolved plan to expose and whether live read-only checks belong in a separate mode.
-
-- **Run-scoped resource cleanup.** Consider a separate cleanup command for failed runs and retained deployments. The environment profile's `delete_on_exit` setting already requests VM teardown at the end of a run. A cleanup command could use a run ID or state file to preview and remove resources verified to belong to that run, preserving shared images and caches, logs and results. Decide later how to record ownership across hosts and handle failures before state is saved. Cleanup should refuse to delete resources whose ownership it cannot verify.
-
-Both proposals need a separate decision on scope, interface and priority before implementation.
-
-- **Agent-assisted troubleshooting.** Explore a short skill that asks what happened and which run and phase were affected, gathers the available evidence, and routes the user to focused Markdown runbooks. Each runbook would say what command to run, where to run it, how to interpret the output, and what to check next. Start with read-only diagnosis. The assistant could inspect evidence when it has access or give the same commands to the user. QEMU teardown is one possible pilot. Revisit the idea and the role of [the existing troubleshooting guide](ISSUES.md) after this branch is merged and the broader review is complete. Scope and timing remain open.
-
-- **Review local and remote command execution.** Revisit `Machine.process()` during the broader review after integration into `pr-23-curated`. The earlier handoff in `3a2353f8:docs/phase_d_handoff.md` identified recurring quoting problems when composing local shell, SSH arguments and remote shell commands. Compare a narrower OpenSSH and subprocess wrapper, a dedicated SSH library, and existing Ansible tasks where they fit. Preserve verified physical-worker access, guest bootstrap and command deadlines. Require the design to avoid replaying remote mutations whose outcome is uncertain. Tool choice, scope and timing remain open.
+Review `Machine.process()` for local/SSH quoting failures. Compare narrower subprocess and OpenSSH handling, an SSH library and existing Ansible tasks. Preserve bootstrap, worker trust and command deadlines. Never retry a mutation whose outcome is unknown. A read-only preview could reuse the resolver and distinguish live decisions. Separate cleanup would need verifiable cross-host ownership even before state publication. Extend diagnosis only for recurring failures using logs and [runbooks](ISSUES.md) first. Endpoint options, base-IP ownership, execution-model changes, visual tools and a public site require separate prioritization.
 
 ## BR23 branch dispositions
 
@@ -70,7 +38,7 @@ The 2026-11-07 GitHub branch query returned 16 names. The checkout has matching 
 
 | Branch | Observed revision and purpose | Proposed disposition |
 | --- | --- | --- |
-| `main` | `59c3ce0ef74777aa33941475ced4bf5f283642f3`, local and tracking tips. Current release base. | Keep as the integration destination. |
+| `main` | `59c3ce0ef74777aa33941475ced4bf5f283642f3`, local and tracking tips. Release base at survey. | Keep as the integration destination. |
 | `pr-23-curated` | `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, local and tracking tips. Rework and current review. | Merge the eventual accepted BR23 candidate. Keep the original revision reachable for archive citations. |
 | `ARM` | `4085df8d7d85b08161ff6c80034ed624c8a231a7`. Raspberry Pi/ARM adaptation. | Archive as the source for a later ARM port. |
 | `CCGRID2023-Artifact-Evaluation` | `269e64834c93883127afc071a21220066ed4c445`. Published smaller GCP artifact. | Keep the public artifact branch. BR23 ports the original QEMU experiments separately. |
@@ -87,43 +55,4 @@ The 2026-11-07 GitHub branch query returned 16 names. The checkout has matching 
 | `tutorial-mpi` | Tracking tip `db466d9ee50b771d411d18de17e3dcb720540ffa`. Local tip `e5ea3758902172163377ede89143a6610190d9bd` is behind. | Keep the lesson branch and port the newer pinned MPI assets into the pre-merge classroom project. |
 | `wasm` | `2e1d6ed1022b660beb5b859fb8d21e327d8e97c7`. Published WebAssembly prototype and inputs. | Keep as a research artifact. Port the full published matrix through the new benchmark contract before merge. |
 | `mahimahi` | `7f1ec96334b04d522c28ea7eacf042002f5a510b`, local and stale tracking tips. Early cellular replay source. | Preserve a reachable source before pruning stale refs. Keep the guest replay capability in BR23. |
-| Local `codex/overnight-qemu-20261106` | `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, same current tip as BR23. | Candidate for local cleanup after confirming the separate run receipts and historical source remain reachable. |
-
-## 11. Historical Implementation Snapshot (Frozen May 22, 2026)
-
-The complete frozen implementation ledger is preserved verbatim in Git object `b484f120f81c437f29d61b19ff5fec4e3790c58e:docs/rework_plan_stack.md`. Inspect it with `git show b484f120f81c437f29d61b19ff5fec4e3790c58e:docs/rework_plan_stack.md`. Verified private copies and SHA-256 bindings are in `docs/rework_release_handoff.md`.
-
-Sections 11–14 record the May baseline and its decisions. Use the current plan for work and the certification matrix for factual status. [Current plan](rework_kickoff.md)
-
-## 12. End-of-Rework Test Closure Commitments
-
-Closed May 21, 2026:
-
-1. Major-function coverage is audited and tracked by `scripts/test/coverage_manifest.json`, with the maintenance contract documented in `docs/major_function_test_coverage.md`.
-2. scripts/test/unit/test_coverage_manifest.py keeps the audit live by validating audited source paths, major function names, referenced tests, and success/fail-fast coverage notes.
-3. Test suites are split into dedicated unit and local e2e-regression directories:
-   - scripts/test/unit/
-   - scripts/test/e2e/
-   - shared helpers under `scripts/test/support/`
-4. `scripts/test/run_cloud_static_audit.sh` now runs unit and e2e discovery as separate required gates before the combined suite.
-
-## 13. End-of-Rework Documentation Closure Commitments
-
-Closed for the May 2026 baseline:
-
-1. Consolidated user-facing configuration docs for canonical YAML schema (`run`, `infrastructure`, `provider`, `software.modules`, `benchmark.pipeline`) are published in `docs/configuration_reference.md`.
-2. Migration notes from removed legacy paths (`workload`, legacy benchmark keys, legacy config-access helpers) are published in `docs/migration_notes.md`.
-3. Developer-facing architecture docs for parser/runtime decomposition boundaries, module contracts, runtime phases, and operational testing are published across the design docs.
-4. Runnable examples/templates are synchronized with parser validation and covered by repository regression tests.
-5. The final doc-audit gate is represented by `scripts/test/check_docs_paths.py` and `scripts/test/run_cloud_static_audit.sh`; generated reports stay under ignored `logs/cloud_static_audit/`.
-6. The earlier speculative observability/package/database follow-up is retired; it is not authorized by historical documentation closure.
-
-## 14. Deferred Outside Active Closure
-
-The May 21, 2026 closure sweep classifies the remaining inline code-debt notes as outside the active PR-23 documentation/runtime rework:
-
-1. QEMU-specific base-IP ownership in `infrastructure/qemu/qemu.py` should be handled as a provider-interface cleanup, not folded into the smoke/docs closure.
-2. Endpoint runtime environment configurability in `resource_manager/endpoint/endpoint.py` should be handled with an explicit benchmark/runtime option design before changing user-facing behavior.
-3. Splitting KubeEdge and Mist in `resource_manager/kubeedge/kubeedge.py` remains a provider/module boundary refactor and requires a separate compatibility plan.
-
-The current plan settles the Mist scope and lists any follow-up work still eligible for later selection. [Current scope](rework_kickoff.md#agreed-merge-scope)
+| Local `codex/overnight-qemu-20261106` | `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, same surveyed tip as BR23. | Candidate for local cleanup after confirming the separate run receipts and historical source remain reachable. |
