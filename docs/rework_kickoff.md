@@ -107,4 +107,4 @@ Development passes are bounded to their sources. Scientific qualification additi
 
 ## Local artifacts outside the tracked documentation
 
-Keep session notes under ignored `.superpowers/sdd/<plan-name>/`. Private evidence, VM storage, logs and hash-bound temporary files have separate owners and may be absent from clones. Record durable locators and exact sources in the [handoff](rework_release_handoff.md). Apply the [retention review](smoke_runner_isolation.md#artifact-retention-review) before any cleanup.
+Keep session notes under ignored `.superpowers/sdd/<plan-name>/`. A clone omits local scratch, private evidence and VM storage. On node4, `/mnt/sdc/continuum_migration_evidence/` holds migration records and `/mnt/sdc/continuum_smoke/` holds runtime data. Even temporary files may be pinned. Keep `$CODEX_HOME` settings, authentication, sessions and caches outside repository cleanup. Record durable locators and exact sources in the [handoff](rework_release_handoff.md). Apply the [retention review](smoke_runner_isolation.md#artifact-retention-review) before any cleanup.

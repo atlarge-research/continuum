@@ -12,7 +12,7 @@ Choose the smallest check that can fail for the suspected reason. A parser pass 
 | Test runner | Use local integration fixtures for selection, prerequisite errors, manifests, child commands, receipt handling and stale evidence. | Inspect fresh summary entries, streams, metadata and live effects. |
 | Documentation or path | Check consumers, tracked inventories, links including fragments, release claims and matrix references. | A document change never renews evidence. |
 
-Run from the root with repository dependencies. Use relevant individual test modules while editing.
+Run from the root with repository dependencies. Use relevant individual test modules while editing. For full discovery and the audit, check that Git history includes the pinned old-main inventory at `59c3ce0ef74777aa33941475ced4bf5f283642f3` and the FAST and CCGrid source inputs at `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. A shallow clone may lack them. Verify the pinned commits and trees before diagnosing a missing case.
 
 ```sh
 env PYTHONPATH=. python3 -m unittest tests.integration.test_example_configs
@@ -32,7 +32,7 @@ Run `scripts/test/run_cloud_static_audit.sh`. Its required gates cover compilati
 
 - [Path checker](../scripts/test/check_docs_paths.py) checks inline repository paths recursively. Verify relative Markdown links and heading fragments independently.
 - [Claims](../scripts/test/check_release_claims.py) checks matrix references and scope across nested guides. [Matrix](../scripts/test/check_release_matrix.py) checks rows, commands, backlog and evidence templates.
-- [Artifact audit](../scripts/test/check_release_evidence_artifacts.py) reads actual evidence. [Pre-tag](../scripts/test/check_release_pretag.py) checks clean source and report freshness without historical wrapper or Kata exceptions. Preserve the recorded commands for historical rows.
+- [Artifact audit](../scripts/test/check_release_evidence_artifacts.py) reads [matrix-linked evidence](smoke_runner_isolation.md#candidate-evidence). Verify actual coverage of candidate receipts. [Pre-tag](../scripts/test/check_release_pretag.py) checks clean source and report freshness without historical wrapper or Kata exceptions. Preserve the recorded commands for historical rows.
 - Artifact and pre-tag results, debt scan, lint baselines and host prerequisites are informational **in the static audit**. Diagnose regressions and run applicable changed-file lint separately. A green required summary cannot waive candidate gates.
 
 ## Physical verification

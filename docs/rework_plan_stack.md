@@ -30,16 +30,16 @@ Use the [pinned lesson](https://github.com/atlarge-research/continuum/tree/db466
 
 ## Optional post-merge ideas
 
-Review `Machine.process()` for local/SSH quoting failures. Compare narrower subprocess and OpenSSH handling, an SSH library and existing Ansible tasks. Preserve bootstrap, worker trust and command deadlines. Never retry a mutation whose outcome is unknown. A read-only preview could reuse the resolver and distinguish live decisions. Separate cleanup would need verifiable cross-host ownership even before state publication. Extend diagnosis only for recurring failures using logs and [runbooks](ISSUES.md) first. Endpoint options, base-IP ownership, execution-model changes, visual tools and a public site require separate prioritization.
+Review `Machine.process()` for local/SSH quoting failures. Compare narrower subprocess and OpenSSH handling, an SSH library and existing Ansible tasks. Preserve bootstrap, worker trust and command deadlines. Never retry a mutation whose outcome is unknown. A read-only preview could reuse the resolver and distinguish live decisions. Separate cleanup would need verifiable cross-host ownership even before state publication. Diagnose and fix current failures with existing logs and [runbooks](ISSUES.md). Expanding the diagnostic tooling requires a recurring failure, a scoped proposal and renewed approval. Endpoint options, base-IP ownership, execution-model changes, visual tools and a public site require separate prioritization.
 
 ## BR23 branch dispositions
 
-The 2026-11-07 GitHub branch query returned 16 names. The checkout has matching tracking refs plus one stale `origin/mahimahi` ref and six local branches. The revisions below are the observed local tips. Verify live remote tips, open work and archive reachability before taking action. Keep branches cited by publications and teaching material available at their existing addresses where practical. Use a reachable named archive for work that would otherwise be lost. Deletion is a separate maintainer decision after the source and evidence are secured.
+The 2026-11-07 GitHub branch query returned 16 names. The survey found matching tracking refs, one stale `origin/mahimahi` ref and six local branches. The table records the tips and proposals at that time. Check the actual branch and worktrees before choosing a source. Verify live remote tips, open work and archive reachability before taking action. Keep branches cited by publications and teaching material available at their existing addresses where practical. Use a reachable named archive for work that would otherwise be lost. Deletion is a separate maintainer decision after the source and evidence are secured.
 
 | Branch | Observed revision and purpose | Proposed disposition |
 | --- | --- | --- |
 | `main` | `59c3ce0ef74777aa33941475ced4bf5f283642f3`, local and tracking tips. Release base at survey. | Keep as the integration destination. |
-| `pr-23-curated` | `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, local and tracking tips. Rework and current review. | Merge the eventual accepted BR23 candidate. Keep the original revision reachable for archive citations. |
+| `pr-23-curated` | `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`, local and tracking tips. Original rework review. | Merge the eventual accepted BR23 candidate. Keep the original revision reachable for archive citations. |
 | `ARM` | `4085df8d7d85b08161ff6c80034ed624c8a231a7`. Raspberry Pi/ARM adaptation. | Archive as the source for a later ARM port. |
 | `CCGRID2023-Artifact-Evaluation` | `269e64834c93883127afc071a21220066ed4c445`. Published smaller GCP artifact. | Keep the public artifact branch. BR23 ports the original QEMU experiments separately. |
 | `columbo` | `a3fdf9ab7565fa2ae2be9da9bd863d27021e208b`. Columbo instrumented experiments. | Preserve the public research source. Port the exact `call_1` project case in BR23. Revisit wider sweeps through that project. |
