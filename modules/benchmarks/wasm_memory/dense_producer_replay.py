@@ -9,7 +9,7 @@ from infrastructure.pinned_image_registry import SharedRegistry
 from input.configuration.image_requirements import ImageDeclaration
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.wasm_memory import (
-    dense_memory_replay, memory_clock, metrics_producer, producer_replay,
+    dense_memory_replay, memory_clock, memory_operands, metrics_producer, producer_replay,
 )
 from modules.software.kube_kata import metrics
 from projects.columbo import analysis
@@ -270,7 +270,7 @@ def _decode_ledger(after, endpoint, *, dense_400=False):
     return normal, selections, report
 
 
-def replay(directory):
+def replay(directory, *, include_operands=False):
     """Reproduce the exact private values, retaining scoped holds and discrete windows."""
     # Keep the raw custody and scientific limitations explicit in this diagnostic.
     report = {'kind': 'R12DenseProducerReplayV1', 'status': 'held', 'holds': [], 'phases': {},
@@ -304,6 +304,10 @@ def replay(directory):
         if ledger_report.get('file_limit'):
             report['holds'].append('R12 dense producer capture reached its file limit')
         if not report['holds']:
+            if include_operands:
+                report['operands'] = memory_operands._rows(inputs.result,
+                    {name: phase['data'] for name, phase in phases.items()},
+                    report['phases'], run.uid)
             report['status'] = 'discrete_windows_matched'
     except _FAILURES as error:
         report['holds'].append((str(error) or type(error).__name__)[:512])

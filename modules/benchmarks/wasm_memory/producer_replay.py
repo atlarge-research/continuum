@@ -15,7 +15,9 @@ from types import SimpleNamespace
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.image_classification.resources import _quantity
-from modules.benchmarks.wasm_memory import memory_clock, memory_membership, metrics_producer
+from modules.benchmarks.wasm_memory import (
+    memory_clock, memory_membership, memory_operands, metrics_producer,
+)
 from modules.software.kube_kata import metrics
 from projects.columbo import analysis
 
@@ -437,7 +439,7 @@ def _phase(read, result, worker, phase, *, data, clock_report, inputs, selected,
     return report
 
 
-def replay(directory):
+def replay(directory, *, include_operands=False):
     """Authenticate and match this private pilot's discrete native memory observations."""
     # pylint: disable=too-many-locals
     report = {'status': 'held', 'phases': {}, 'holds': [], 'scientific_qualified': False,
@@ -494,6 +496,9 @@ def replay(directory):
         analysis.require(all(min(row['distinct_joint_points'].values()) >= 2
                              for row in report['phases'].values()),
                          'R12 fewer than two distinct jointly enclosed points for a source')
+        if include_operands:
+            report['operands'] = memory_operands._rows(
+                result, data, report['phases'], native['job_uid'])
         report['status'] = 'discrete_windows_matched'
     except (AttributeError, EOFError, IndexError, KeyError, OSError, OverflowError, TypeError,
             UnicodeError, ValueError) as error:
