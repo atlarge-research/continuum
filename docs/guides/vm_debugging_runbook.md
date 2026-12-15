@@ -41,7 +41,7 @@ Set both variables to the recorded values before connecting. Retained observabil
 | Cluster | On the control node use `kubectl get nodes -o wide` and `kubectl get pods -A`. Compare actual versions, owners, worker placement and readiness. Inspect `systemctl status kubelet` on kubelet guests. KubeEdge leaves ordinary kubelet stopped on edgecore guests. |
 | Container | Match exact container IDs, Pod UIDs and pins to the native runtime. Use authorized Docker or CRI status and bounded logs. Check init failures, exit reasons and resource policy separately. |
 | Network | Verify the actual interface, both routes and [traffic-control evidence](NETWORK.md). Netperf servers are temporary. Their absence after cleanup is expected. |
-| Resume | Compare the [predecessor and attempt checks](runtime_execution_pipeline.md#continuation-and-cleanup). Preserve original state and locks. Never start a replay to discover what happened. |
+| Resume | Compare the [predecessor and attempt checks](../architecture/runtime_execution_pipeline.md#continuation-and-cleanup). Preserve original state and locks. Never start a replay to discover what happened. |
 
 For a disk limit, compare the effective domain XML from `virsh --connect qemu:///system dumpxml "$guest_uuid"` with `storage_read_mbps` and `storage_write_mbps` in the selected cluster’s VM spec. Each positive unit is 1,000,000 bytes per second. Zero means unlimited. Use `lsblk` to identify the guest device. Configuration alone cannot establish throughput. Keep write benchmarks, remounts and cache changes out of routine diagnostics.
 

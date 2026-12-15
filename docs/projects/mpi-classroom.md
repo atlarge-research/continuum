@@ -1,6 +1,6 @@
 # MPI classroom lesson
 
-[Lesson files](../../projects/mpi-classroom) · [Classroom seed](../qemu_cache_contract.md#prepared-classroom-seed) · [Development evidence and holds](../rework_release_handoff.md#classroom-and-monitoring)
+[Lesson files](../../projects/mpi-classroom) · [Classroom seed](../architecture/qemu_cache_contract.md#prepared-classroom-seed) · [Development evidence and holds](../development/rework_release_handoff.md#classroom-and-monitoring)
 
 Compare four ranks on one VM, split across two VMs, then split with delay. Each VM has four vCPUs and 16 GiB. [Blaise Barney’s C program](../../projects/mpi-classroom/mpi_array.c) updates and sums a 16-million-element array in partitions. Retain the [license](../../projects/mpi-classroom/LICENSE) and [original attribution](https://github.com/atlarge-research/continuum/tree/db466d9ee50b771d411d18de17e3dcb720540ffa).
 

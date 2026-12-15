@@ -1,6 +1,6 @@
 # R01 FAST Continuum 2023
 
-[Source and YAML](../../projects/fastcontinuum-2023) · [Paper](https://atlarge-research.com/pdfs/2023-fastcontinuum-continuum.pdf) · [Citation](README.md#citation) · [Study requirements](../reproduction_inventory.md) · [Progress](../rework_kickoff.md) · [Development evidence](../rework_release_handoff.md#fast-and-ccgrid)
+[Source and YAML](../../projects/fastcontinuum-2023) · [Paper](https://atlarge-research.com/pdfs/2023-fastcontinuum-continuum.pdf) · [Citation](README.md#citation) · [Study requirements](../development/reproduction_inventory.md) · [Progress](../rework_kickoff.md) · [Development evidence](../development/rework_release_handoff.md#fast-and-ccgrid)
 
 The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF, measurement plan, source catalog and 80 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained configuration bytes. Recover a literal input with `git show 6879a42630a9f1d4ea6904c3236d93b5febb3e9f:configuration/experiment_provider/qemu_cloud.cfg`, substituting the case’s `source`. Original 2023 binary, image and output provenance remains open. All entries keep `runtime_ready: false`. The YAML files are operator templates.
 
@@ -35,7 +35,7 @@ Re-extract native Docker/CRI data and require exact agreement with stored CSV an
 
 ## Prepare a private deployment
 
-Follow [host admission](../smoke_runner_isolation.md) and [configuration](../configuration_reference.md#image-classification). Copy the chosen YAML, replace `use` with private profiles, use a fresh exclusive QEMU allocation with `guest_release: "22.04"`, `delete_on_exit: true` and `registry_refresh: missing`. Archived `docker_pull = True` remains source provenance. Select pinning and netperf per figure. Keep allocations, profiles, credentials and OCI archives outside Git. Save the lock, resources, links by direction, actual rates and counts, producer evidence and teardown.
+Follow [host admission](../guides/smoke_runner_isolation.md) and [configuration](../guides/configuration_reference.md#image-classification). Copy the chosen YAML, replace `use` with private profiles, use a fresh exclusive QEMU allocation with `guest_release: "22.04"`, `delete_on_exit: true` and `registry_refresh: missing`. Archived `docker_pull = True` remains source provenance. Select pinning and netperf per figure. Keep allocations, profiles, credentials and OCI archives outside Git. Save the lock, resources, links by direction, actual rates and counts, producer evidence and teardown.
 
 ```sh
 python3 continuum.py /path/to/private/r01-f04-qemu-cloud.yaml --output-dir /path/to/private/results
@@ -59,7 +59,7 @@ software:
 
 ### Private cached classification inputs
 
-Verify [preserved exports](../rework_release_handoff.md#workload-and-serving-evidence) before reuse. Under `benchmark.config.image_pins` supply `source_ref: oci-archive:/absolute/private/cache/image.oci.tar@sha256:<runnable-leaf>` and `config_digest: sha256:<config>`. Use both A3 roles for MQTT, only `combined` for local and the last two roles for HTTP. Combined A was preserved under `combined-image-6ebfda8` separately from A3. Reuse establishes no new cold build or distribution grant.
+Verify [preserved exports](../development/rework_release_handoff.md#workload-and-serving-evidence) before reuse. Under `benchmark.config.image_pins` supply `source_ref: oci-archive:/absolute/private/cache/image.oci.tar@sha256:<runnable-leaf>` and `config_digest: sha256:<config>`. Use both A3 roles for MQTT, only `combined` for local and the last two roles for HTTP. Combined A was preserved under `combined-image-6ebfda8` separately from A3. Reuse establishes no new cold build or distribution grant.
 
 | Role | Runnable leaf SHA-256 | Config SHA-256 |
 | --- | --- | --- |
@@ -131,7 +131,7 @@ Use `--endpoint-scaling-dir /path/to/fresh/scaling` for `EndpointScaling_load_de
 
 The 55 `r01-f06-lat{000,010,…,100}-cpu{050,100,200,400,800}.yaml` cases use a full-quota 9-vCPU/9-GiB controller and worker plus four half-quota 1-vCPU/1-GiB publishers, 22 vCPUs and 22 GiB in total. Pin CPUs by study choice. Pair worker CPU and GiB at 0.5, 1, 2, 4 or 8. The archive used `int(value * 1000)` MiB. Publishers have 1 CPU/1 GiB each. Expect 6,000 images per worker at 5 Hz per endpoint over 300 seconds.
 
-Use [zero delay](../../projects/fastcontinuum-2023/r01-f06-lat000-cpu050.yaml) without emulation or netperf. At positive delay, enable netperf and 4g with cloud–endpoint one-way delay in both directions, jitter one tenth of delay and 7.21 Mbit/s. Verify routing even without shaping. Check the [inventory](../rework_release_handoff.md#fast-and-ccgrid) before selecting more cells.
+Use [zero delay](../../projects/fastcontinuum-2023/r01-f06-lat000-cpu050.yaml) without emulation or netperf. At positive delay, enable netperf and 4g with cloud–endpoint one-way delay in both directions, jitter one tenth of delay and 7.21 Mbit/s. Verify routing even without shaping. Check the [inventory](../development/rework_release_handoff.md#fast-and-ccgrid) before selecting more cells.
 
 Use `--figure6-dir /path/to/fresh/figure6` for `LatencyCPUVariation_development.pdf` and JSON provenance. Require all 55, one MQTT cohort, authenticated lock replay including topology, process count and assignments, and complete positive finite `rtt_ms`. Keep load and selected queue measurements. Missing queue data leaves RTT renderable. Plot delay against log RTT for the paired budgets. CPU and memory vary together.
 

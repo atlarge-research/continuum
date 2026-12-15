@@ -552,7 +552,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             run.save("references.json", signal_references.payload)
         requested = resources.requested_record(run.options)
         requested["unit_policy"]["source"] = (
-            "docs/reproduction_inventory.md: " + (
+            "docs/development/reproduction_inventory.md: " + (
                 "R06 tomato signal pilot" if procedure == contract.SIGNAL_PROCEDURE else
                 "R01 Figure 7 and the selected Knative case"))
         run.save("resources.requested.json", requested)

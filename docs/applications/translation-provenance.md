@@ -134,4 +134,4 @@ The model and tokenizer attribution and Apache-2.0 license are recorded in the m
 
 N-02 closes the checked-in image-build defect, model/tokenizer artifact defect, publication-provenance defect, and deployed image-selection defect. Live Continuum workload certification remains a separate activity and is not granted by N-02.
 
-[R14](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the translation comparison. Check [current results](../rework_kickoff.md#research-projects) for its measured scope.
+[R14](../development/reproduction_inventory.md#br23-projects-and-case-manifest) defines the translation comparison. Check [current results](../rework_kickoff.md#research-projects) for its measured scope.

@@ -72,7 +72,7 @@ def requested_record(options):
         "unit_policy": {
             "cpu": "cores, rounded upward to whole millicpu",
             "memory": "GiB (2^30 bytes), rounded upward to whole bytes",
-            "source": "docs/reproduction_inventory.md: R01 Figure 6 and case manifest",
+            "source": "docs/development/reproduction_inventory.md: R01 Figure 6 and case manifest",
             "protocol_change": "Scoped module uses GiB; historical launchers used "
                                "int(value * 1000) MiB and remain unchanged.",
         },

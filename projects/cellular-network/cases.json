@@ -48,7 +48,7 @@
       "verizon-evdo": "Not supplied by these two translation runs; separate REPLAY qualification.",
       "verizon-lte": "Maintained workload functional arm accepted; wider platform checks separately tracked."
     },
-    "contract": "docs/reproduction_inventory.md#cellular-trace-replay",
+    "contract": "docs/development/reproduction_inventory.md#cellular-trace-replay",
     "required_coverage": "Bidirectional cloud and edge paths, independent core-delay profiles, management bypass, once-per-direction traversal, setup-failure cleanup and separately retained ordinary netperf."
   },
   "runnable_files": {

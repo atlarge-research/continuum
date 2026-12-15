@@ -18,11 +18,11 @@ python3 scripts/test/run_tests.py --list-suites
 python3 scripts/test/run_tests.py --check-prereqs --suite smoke
 ```
 
-Use focused tests while editing. For broad verification the audit runs combined discovery once. Add `--extended` for informational lints and local prerequisites before candidate runs. Inspect its JSON report. Use the qualified Python 3.12 environment. Check private results separately as described in [candidate evidence](../../../docs/smoke_runner_isolation.md#candidate-evidence).
+Use focused tests while editing. For broad verification the audit runs combined discovery once. Add `--extended` for informational lints and local prerequisites before candidate runs. Inspect its JSON report. Use the qualified Python 3.12 environment. Check private results separately as described in [candidate evidence](../../../docs/guides/smoke_runner_isolation.md#candidate-evidence).
 
 ## VM-backed work
 
-Actually running `run_tests.py --suite` or `--config` can create VMs and modify retained state. Do not do this from cloud-only/sandbox contexts. For authorized physical work use continuum-smoke-host-runner and prepare the six private experiment mappings in `docs/smoke_runner_isolation.md`.
+Actually running `run_tests.py --suite` or `--config` can create VMs and modify retained state. Do not do this from cloud-only/sandbox contexts. For authorized physical work use continuum-smoke-host-runner and prepare the six private experiment mappings in `docs/guides/smoke_runner_isolation.md`.
 
 ```bash
 sh scripts/test/setup_agent_host.sh verify

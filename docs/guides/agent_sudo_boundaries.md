@@ -1,6 +1,6 @@
 # Continuum Host Privilege Boundary
 
-Current execution runs repository scripts as the normal user, never root. See `docs/smoke_runner_isolation.md` for setup and commands and `docs/rework_milestone_release_plan.md` for approved scope.
+Current execution runs repository scripts as the normal user, never root. See [host setup and commands](smoke_runner_isolation.md) and [approved scope](../development/rework_milestone_release_plan.md).
 
 The previous separate smoke account, dedicated repo sync and installed `continuum-hostctl`/`run-continuum-smoke` workflow is retired as an active interface. Do not regenerate, reinstall or add replacement privileged wrappers. Historical evidence keeps its original commands; it is not a current procedure.
 

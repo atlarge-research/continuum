@@ -1,12 +1,12 @@
 # R06 tomato sound classification
 
-[Source](../../projects/edgeless-signal) · [Study contract](../reproduction_inventory.md#additional-nominated-workflows) · [Attribution and source identities](../../projects/edgeless-signal/NOTICE.md) · [Development evidence](../rework_release_handoff.md#workload-and-serving-evidence)
+[Source](../../projects/edgeless-signal) · [Study contract](../development/reproduction_inventory.md#additional-nominated-workflows) · [Attribution and source identities](../../projects/edgeless-signal/NOTICE.md) · [Development evidence](../development/rework_release_handoff.md#workload-and-serving-evidence)
 
 Edgardo Reinoso Campos’s Edgeless artifact omits the proprietary signal workload. Continuum adapts the workflow to public PlantSounds data, a newly trained model and QEMU with Knative. Keep AWS Lambda, Greengrass, Raspberry Pi and historical model results separate. The data are CC0, the companion source CC BY 4.0 and the serving code MIT. Retain all notices including dependencies and base image. Model and image distribution terms remain open. Publication requires separate review and approval.
 
 ## Normal Knative pilot
 
-For `r06-tomato-knative` use the [normal CLI and Knative checks](../configuration_reference.md#br23-knative-development-inputs). Assign `knative_signal_classification` to the complete provider and `endpoint_runtime` to the endpoint. Use one controller, one worker, one endpoint and one fixed replica. Set `count: 32`, `frequency_hz: 5`, `timeout_seconds: 300`, `min_scale: 1` and `max_scale: 1`. Omit `threads` to keep the persistent CPU command. The accepted pilot used a full-quota 4-vCPU/8-GiB controller and 2-vCPU/2-GiB worker, a half-quota 1-vCPU/1-GiB endpoint, 1 CPU/1 GiB for the function and 0.5 CPU/0.5 GiB for the publisher. Declare all four application resource values.
+For `r06-tomato-knative` use the [normal CLI and Knative checks](../guides/configuration_reference.md#br23-knative-development-inputs). Assign `knative_signal_classification` to the complete provider and `endpoint_runtime` to the endpoint. Use one controller, one worker, one endpoint and one fixed replica. Set `count: 32`, `frequency_hz: 5`, `timeout_seconds: 300`, `min_scale: 1` and `max_scale: 1`. Omit `threads` to keep the persistent CPU command. The accepted pilot used a full-quota 4-vCPU/8-GiB controller and 2-vCPU/2-GiB worker, a half-quota 1-vCPU/1-GiB endpoint, 1 CPU/1 GiB for the function and 0.5 CPU/0.5 GiB for the publisher. Declare all four application resource values.
 
 Supply `benchmark.config.image_pins` using the private [OCI archive syntax](fastcontinuum-2023.md#private-cached-classification-inputs) and these SIGNAL identities. Verify the [14,022-byte reference](../../applications/signal_classification/references/tomato-v1.json) before effects and require identical `references.json` in the bundle. Check resolved `input_set`, `reference_sha256`, `model_sha256` and `recipe_sha256`. The completion record’s provisional flags belong to the fit checkpoint.
 
@@ -22,7 +22,7 @@ Supply `benchmark.config.image_pins` using the private [OCI archive syntax](fast
 | Publisher leaf | `39f4472c4f1ad95314f31030c47ec901050a3ecbb97b444d661af624e31c0d7f` |
 | Publisher config | `f94d75c2984e586b731ee9d24b260983df9060d00784bddf22653d3b1d4450d0` |
 
-The normal `29e14ae` development run matched **32/32 reference predictions** and **24/32 dataset labels**. Endpoint and enclosing controller rates were 4.5075 and 3.2027 Hz against 5 Hz offered. Require verified route, identities, sampled replica and resource evidence, timing, terminal state and teardown. Keep sustained throughput, general accuracy, kernel enforcement, formal traffic control, reproducible cold builds and frozen acceptance open. See [retained evidence](../rework_release_handoff.md#workload-and-serving-evidence) before considering new training or builds.
+The normal `29e14ae` development run matched **32/32 reference predictions** and **24/32 dataset labels**. Endpoint and enclosing controller rates were 4.5075 and 3.2027 Hz against 5 Hz offered. Require verified route, identities, sampled replica and resource evidence, timing, terminal state and teardown. Keep sustained throughput, general accuracy, kernel enforcement, formal traffic control, reproducible cold builds and frozen acceptance open. See [retained evidence](../development/rework_release_handoff.md#workload-and-serving-evidence) before considering new training or builds.
 
 ## HTTP protocol and readback
 
@@ -83,7 +83,7 @@ Require standard-layer `.keras` safe-mode reload with `compile=False`, unchanged
 
 ## Private image preparation
 
-The [builder](../../applications/signal_classification/src/build_image.py) uses admitted local inputs, exclusive output leaves under private parents and printed `expected.json` digests. Preserve source/epoch, allowlisted contexts, notices, expected and observed records, BuildKit metadata, logs and complete verified OCI exports. Apply [image admission](../runtime_execution_pipeline.md#br23-workload-image-release), the separately reviewed 15 GiB SIGNAL workspace with 2 GiB available headroom and 512 MiB compressed / 3 GiB expanded ceilings.
+The [builder](../../applications/signal_classification/src/build_image.py) uses admitted local inputs, exclusive output leaves under private parents and printed `expected.json` digests. Preserve source/epoch, allowlisted contexts, notices, expected and observed records, BuildKit metadata, logs and complete verified OCI exports. Apply [image admission](../architecture/runtime_execution_pipeline.md#br23-workload-image-release), the separately reviewed 15 GiB SIGNAL workspace with 2 GiB available headroom and 512 MiB compressed / 3 GiB expanded ceilings.
 
 - [Function recipe](../../applications/signal_classification/src/image_inputs.json) and [Dockerfile](../../applications/signal_classification/src/Dockerfile) bind onefit2, references, recipe, sources, notices and 38 ordered wheels totaling 379,008,377 bytes. Check the complete lock, 320 MiB per input limit, pinned Bookworm CPython 3.12.16, offline binary-only hash-checked installation and `pip check`. Verify actual interpreter, versions and all HTTP outputs separately.
 - [Publisher recipe](../../applications/signal_classification/src/publisher_inputs.json) and [Dockerfile](../../applications/signal_classification/src/Dockerfile.publisher) bind eight context files including tensors and references without weights or training imports. Use the matching prepared role.

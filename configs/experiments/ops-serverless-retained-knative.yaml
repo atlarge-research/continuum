@@ -1,6 +1,6 @@
 ---
 # Operator-copy template: replace both private OCI locators; supply the named private environment.
-# Final node4-to-node3 release execution remains held; see docs/configuration_reference.md.
+# Final node4-to-node3 release execution remains held; see docs/guides/configuration_reference.md.
 schema_version: 1
 kind: ContinuumExperiment
 use:

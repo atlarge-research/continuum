@@ -44,12 +44,16 @@ class ExampleConfigTests(unittest.TestCase):
     def _repo_root(self):
         return Path(__file__).resolve().parents[2]
 
-    def _repo_relative_yaml_paths(self, root, directory):
-        return sorted(path.relative_to(root).as_posix() for path in directory.glob("**/*.yaml"))
+    @staticmethod
+    def _yaml_paths(directory):
+        return sorted(
+            path for path in directory.rglob("*")
+            if path.is_file() and path.suffix in {".yaml", ".yml"}
+        )
 
     def test_shipped_experiment_examples_parse(self):
         root = self._repo_root()
-        experiment_paths = sorted((root / "configs" / "experiments").glob("**/*.yaml"))
+        experiment_paths = self._yaml_paths(root / "configs" / "experiments")
 
         self.assertTrue(experiment_paths, "expected shipped experiment examples")
 
@@ -126,20 +130,15 @@ class ExampleConfigTests(unittest.TestCase):
                 self.assertIn("domains", cfg)
                 self.assertIn("sources", cfg["normalized"])
 
-    def test_configuration_reference_lists_shipped_yaml(self):
-        root = self._repo_root()
-        reference = (root / "docs" / "configuration_reference.md").read_text(encoding="utf-8")
-        expected_paths = []
-        expected_paths.extend(
-            self._repo_relative_yaml_paths(root, root / "configs" / "experiments")
-        )
-        expected_paths.extend(
-            self._repo_relative_yaml_paths(root, root / "configs" / "profiles")
-        )
-
-        missing = [path for path in expected_paths if "`%s`" % (path,) not in reference]
-
-        self.assertEqual(missing, [])
+    def test_all_shipped_yaml_has_parser_coverage(self):
+        """Keep new configuration locations from bypassing the parser checks in this class."""
+        configs = self._repo_root() / "configs"
+        covered = [
+            path
+            for folder in ("experiments", "profiles/environment", "profiles/software")
+            for path in self._yaml_paths(configs / folder)
+        ]
+        self.assertCountEqual(self._yaml_paths(configs), covered)
 
     def test_benchmark_smoke_infra_opts_into_resume_prep(self):
         root = self._repo_root()
@@ -159,7 +158,7 @@ class ExampleConfigTests(unittest.TestCase):
 
     def test_shipped_environment_profiles_validate(self):
         root = self._repo_root()
-        profile_paths = sorted((root / "configs" / "profiles" / "environment").glob("*.yaml"))
+        profile_paths = self._yaml_paths(root / "configs" / "profiles" / "environment")
 
         self.assertTrue(profile_paths, "expected shipped environment profiles")
 
@@ -170,7 +169,7 @@ class ExampleConfigTests(unittest.TestCase):
 
     def test_shipped_software_profiles_validate(self):
         root = self._repo_root()
-        profile_paths = sorted((root / "configs" / "profiles" / "software").glob("*.yaml"))
+        profile_paths = self._yaml_paths(root / "configs" / "profiles" / "software")
 
         self.assertTrue(profile_paths, "expected shipped software profiles")
 

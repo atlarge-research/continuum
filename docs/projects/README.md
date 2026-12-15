@@ -1,6 +1,6 @@
 # Research and teaching projects
 
-Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype.
+Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../development/reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype.
 
 ## Papers
 
@@ -22,7 +22,7 @@ Each guide links the source directory for cases, analysis and build inputs. Run 
 
 ## Teaching
 
-[Prepare the classroom seed](../qemu_cache_contract.md#prepared-classroom-seed), then use the [MPI classroom lesson](mpi-classroom.md) to compare four-rank array addition on one VM, across VMs and with added delay. See [other projects and provenance](../reproduction_inventory.md#deferred-and-historical-dispositions) for work outside the selected scope.
+[Prepare the classroom seed](../architecture/qemu_cache_contract.md#prepared-classroom-seed), then use the [MPI classroom lesson](mpi-classroom.md) to compare four-rank array addition on one VM, across VMs and with added delay. See [other projects and provenance](../development/reproduction_inventory.md#deferred-and-historical-dispositions) for work outside the selected scope.
 
 ## Citation
 

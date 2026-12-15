@@ -1,6 +1,6 @@
 # R05 typed authoring example
 
-[Source](../../projects/typed-dsl) · [Selected case](../reproduction_inventory.md#additional-nominated-workflows) · [CLI pilot](../rework_release_handoff.md#workload-and-serving-evidence)
+[Source](../../projects/typed-dsl) · [Selected case](../development/reproduction_inventory.md#additional-nominated-workflows) · [CLI pilot](../development/rework_release_handoff.md#workload-and-serving-evidence)
 
 This project ports Daniel Berzak's worked QEMU/Kubernetes image-classification example to canonical Continuum YAML. TypeScript checks the authoring structure. Continuum resolves profiles, validates numeric values and selectors, and creates the execution plan.
 
@@ -86,4 +86,4 @@ node .generated/build/author.js \
   > /absolute/private/r05-emitted.yaml
 ```
 
-After [physical-host admission](../smoke_runner_isolation.md) use `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root. The `647c3f7` pilot completed the three-VM case. Candidate evidence still requires emitted bytes, source revision, resolved profiles and pins, CLI and benchmark outcomes, effective resource and `4g` link checks and owned teardown.
+After [physical-host admission](../guides/smoke_runner_isolation.md) use `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root. The `647c3f7` pilot completed the three-VM case. Candidate evidence still requires emitted bytes, source revision, resolved profiles and pins, CLI and benchmark outcomes, effective resource and `4g` link checks and owned teardown.

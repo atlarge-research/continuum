@@ -1,8 +1,8 @@
 # Image classification
 
-[Source](../../application/image_classification) · [Placement and resources](../configuration_reference.md#image-classification) · [Knative profiles](../configuration_reference.md#br23-knative-development-inputs) · [Cached pins](../projects/fastcontinuum-2023.md#private-cached-classification-inputs) · [Development results](../rework_release_handoff.md#workload-and-serving-evidence)
+[Source](../../application/image_classification) · [Placement and resources](../guides/configuration_reference.md#image-classification) · [Knative profiles](../guides/configuration_reference.md#br23-knative-development-inputs) · [Cached pins](../projects/fastcontinuum-2023.md#private-cached-classification-inputs) · [Development results](../development/rework_release_handoff.md#workload-and-serving-evidence)
 
-Use the licensed 60-image flower fixture with MobileNetV1 1.0/224. Choose MQTT offload, local combined or Knative HTTP and record the input set, backend, source revision, exact image identities and timing boundaries. Prior ImageNet and OpenFaaS results cover their historical bytes only. Use immutable leaf/config pins and the [image release contract](../runtime_execution_pipeline.md#br23-workload-image-release). Development builds and pilots leave scientific, frozen and distribution gates open.
+Use the licensed 60-image flower fixture with MobileNetV1 1.0/224. Choose MQTT offload, local combined or Knative HTTP and record the input set, backend, source revision, exact image identities and timing boundaries. Prior ImageNet and OpenFaaS results cover their historical bytes only. Use immutable leaf/config pins and the [image release contract](../architecture/runtime_execution_pipeline.md#br23-workload-image-release). Development builds and pilots leave scientific, frozen and distribution gates open.
 
 ## Runtime behavior
 
@@ -75,7 +75,7 @@ Limits are 128 MiB per input, 32 wheels totaling 256 MiB, 512 MiB OCI, 1 GiB exp
 
 ### Selected cold two-store qualification ordering
 
-The A3/B3 development comparison passed for MQTT only. Its execution and retry grants have expired. For exact historical limits see `git show 8373ad2:application/image_classification/README.md` and the [failure records](../rework_release_handoff.md#workload-and-serving-evidence). For a separately admitted comparison use this order.
+The A3/B3 development comparison passed for MQTT only. Its execution and retry grants have expired. For exact historical limits see `git show 8373ad2:application/image_classification/README.md` and the [failure records](../development/rework_release_handoff.md#workload-and-serving-evidence). For a separately admitted comparison use this order.
 
 1. Check guest, SSH, disks, boot, workspace ownership, tools, UID/GID and subordinate maps. Account for all storage including mapped ownership and open-unlinked bytes, network, logs, processes and reserved cleanup. A mapped-UID footprint gap can invalidate resource proof.
 2. Use fresh unprimed stores A then B. Before each first build observe socket, authenticated peer PID/start/executable, namespaces, mappings, slirp loopback isolation and the OCI/native/Linux-AMD64 sandbox worker policy. Record the observed daemon PID namespace. Never prewarm with separate pulls, FROM-only solves or cache imports.

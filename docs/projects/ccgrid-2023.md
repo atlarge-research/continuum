@@ -1,6 +1,6 @@
 # R02 CCGRID 2023
 
-[Source and YAML](../../projects/ccgrid-2023) · [Paper](https://atlarge-research.com/pdfs/2023-ccgrid-refarch.pdf) · [Citation](README.md#citation) · [Study requirements](../reproduction_inventory.md) · [Development evidence and capacity](../rework_release_handoff.md#fast-and-ccgrid)
+[Source and YAML](../../projects/ccgrid-2023) · [Paper](https://atlarge-research.com/pdfs/2023-ccgrid-refarch.pdf) · [Citation](README.md#citation) · [Study requirements](../development/reproduction_inventory.md) · [Development evidence and capacity](../development/rework_release_handoff.md#fast-and-ccgrid)
 
 The [catalog](../../projects/ccgrid-2023/cases.json) binds the paper and 17 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained sources. Original images and numerical equivalence remain unresolved. The [reader](../../projects/ccgrid-2023/analysis.py) uses the [FAST selection, receipts, native verification and statistics](fastcontinuum-2023.md#run-the-offline-reader). Empty selection `{"schema_version": 1, "cases": {}}` reports 17 missing cases. Held qualification returns 2, including after a successful development render. Choose fresh paths, one render option per invocation, separate from the report.
 
@@ -29,7 +29,7 @@ Use **three distinct complete deployments per case**. Weight components equally 
 | Edge-small | 44 | 31 | 9 / 7 | 550 | 1.5, 1,500 MiB, 1 |
 | Mist | 30 | 20 | 4 / 3 | 20 | 1.5, 1.5 GiB, 2 |
 
-The offline calculation used 20 cores per host. Each large case needs 64 quota-equivalent CPUs, exceeding three hosts. Including node4 would leave 16 before overhead with a maximum 16.5 on one host. The placement receipt reserves no addresses. Check [maintenance, capacity and admission](../rework_release_handoff.md#fast-and-ccgrid) before launch. Allow for policy setup and readback. The edge-small pilot exposed SSH key exchange pressure and a large sample file. Keep workload completion separate from packaging failures.
+The offline calculation used 20 cores per host. Each large case needs 64 quota-equivalent CPUs, exceeding three hosts. Including node4 would leave 16 before overhead with a maximum 16.5 on one host. The placement receipt reserves no addresses. Check [maintenance, capacity and admission](../development/rework_release_handoff.md#fast-and-ccgrid) before launch. Allow for policy setup and readback. The edge-small pilot exposed SSH key exchange pressure and a large sample file. Keep workload completion separate from packaging failures.
 
 Group publishers contiguously by VM order, four per cloud or edge-large worker and two per edge-small worker. That gives 6,000 or 3,000 nominal images per worker. Edge-large overrides edge–endpoint links to 30 ±5 ms at 7.21 Mbit/s. Cloud and edge-small keep the preset.
 
@@ -50,7 +50,7 @@ PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.j
 
 ## Figure 8 model inputs
 
-Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs, disable netperf and verify the loaded 8 Mbit/s policy before any comparison with Figure 7. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Effective policy, clocks, coefficients, backend and scientific qualification remain open.
+Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs, disable netperf and verify the loaded 8 Mbit/s policy before any comparison with Figure 7. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../development/rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Effective policy, clocks, coefficients, backend and scientific qualification remain open.
 
 | Input | Archived source | Selected VM and workload policy |
 | --- | --- | --- |
