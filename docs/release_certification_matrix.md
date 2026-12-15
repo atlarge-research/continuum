@@ -1,67 +1,20 @@
-# Continuum Release Certification Matrix
+# Continuum release certification matrix
 
-The current BR23 plan selects Ubuntu 22.04 physical hosts, Knative serverless and licensed flower inputs. Final acceptance follows the reviewed node4 upgrade checkpoint and fresh exact-candidate evidence. Physical Ubuntu 24.04 and mixed-host qualification are deferred. The factual OpenFaaS rows below retain their historical source/status attribution. OpenFaaS runtime files and suites are retired; their paths and suite names are provenance references and impose no current runner or pre-tag obligations. Their replacement workflows require fresh Knative and changed-input qualification under the current plan. [Current scope](rework_kickoff.md#agreed-merge-scope) · [Acceptance policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance)
+This is a source-bound ledger. `certified` applies only to the exact recorded row, date and source. No BR23 candidate has passed final acceptance. The [plan](rework_kickoff.md) and [policy](rework_milestone_release_plan.md#5-exact-candidate-acceptance) govern current work. The separate [H engineering checkpoint](rework_release_handoff.md#accepted-final-runtime-matrix) and later pilots change none of these statuses.
 
-Standalone edge-tier Mist execution and its two suite aliases are retired. P-QEMU-07/SW below now record pinned historical inputs and dated evidence, with no current runner or pre-tag obligation. Canonical Mist uses explicit paired endpoint groups through `endpoint_runtime`; its separate development evidence does not renew the old edge-tier certification.
-
-This matrix records factual row statuses, dates and source-bound evidence. Use the [Continuum rework plan](rework_kickoff.md) for release scope and the [release policy](rework_milestone_release_plan.md) for approval and evidence rules. The legacy inventory remains available for disposition review. [Host commands](smoke_runner_isolation.md)
-
-## Current selected engineering checkpoint — 2026-11-03
-
-Frozen runtime `1f1980e1e0b4d5828059f646d768edaaaa611525` has all thirteen selected final groups independently reviewed and ROOT-accepted: two operational passes; infrastructure, network, Kubernetes image, endpoint image and observability; KubeEdge, Mist, five-invocation application reuse, strict Columbo, exact Kata startup and node4/node3 OpenFaaS last. The [checkpoint handoff](rework_release_handoff.md#earlier-checkpoint--2026-11-03) supplies every exact case root, acceptance/review hash, command/environment/result binding, failure/recovery and retention limit. All eight unrelated participating-host domains were preserved; seven intended OpenFaaS workload guests were running at capture. Accepted work was not rerun.
-
-All twelve required static gates passed on clean H (986 unit, 173 local-e2e, 1,159 combined). Inventory v15 is bound to H with 359 rows+135 exclusions/494 source hashes/zero unaccounted paths. Its 257 pending historical dispositions and `final_configuration_gate_closed:false` remain factual. The later83-path reviewed-documentation import and four factual reconciliations have separate applicable doc-check/source/review receipts at `/mnt/sdc/continuum_migration_evidence/20261027T173000Z-node4/final-docs-1f1980e1e0b4/final-source-receipt.json`; they do not renew runtime/static/inventory attribution.
-
-This accepts the selected functional engineering checkpoint, not the historical July rows or complete scientific reproductions. Original operational1/2/observability/OpenFaaS stopped2 adapters remain preserved alongside separately accepted evidence-only/offline recoveries. Exact Kata is100 STARTs / 100 complete startup trace rows with only 61 retained ENDs, so all 100 sleep-job completion is unproven. OpenFaaS's600 outcomes took92.28–98.58 seconds per publisher; all 600 cannot-keep-up spans remain, without achieved 5 Hz / 30 s, calibrated timing, accuracy, continuous-health or build-provenance claims. Narrow reuse/Columbo/Kata/OpenFaaS evidence does not establish generic sweeps, wider provider/topology/research equivalence or thesis completion.
-
-No M1 row ID/status/date/action-cell primary evidence, release-note coupling or historical certification is promoted or renewed by this summary. The M1 tagging checks below apply if that intermediate release is separately selected. [Current plan](rework_kickoff.md)
-
-<a id="current-engineering-development-checkpoint--2026-10-29"></a>
-
-## Earlier engineering DEVELOPMENT checkpoint — 2026-10-29
-
-The following distinct-source development record and its then-pending final-matrix instructions are historical; the selected final checkpoint above supersedes their operational status without relabeling their evidence.
-
-All selected Packet D development families have independent read-only evidence review and coordinator acceptance. Their exact receipts, hashes, results and limitations are in the linked sections of the [release handoff](rework_release_handoff.md). These are distinct source-bound development observations, including two explicitly mixed-source assessments:
-
-| Selected workflow family | Accepted development source and evidence |
-| --- | --- |
-| Foundation: operational, infrastructure, network, Kubernetes image and no-benchmark/observability | Five cases on `73a30b72aae67267adaf5b979bf3b1a1a9f78061`; [foundation receipts](rework_release_handoff.md#packet-d-foundation--development-checkpoint). |
-| Endpoint image | Fresh recovery on `e3fcdf05b832624416e4908a53170530668c9ce1`; [endpoint receipt within foundation](rework_release_handoff.md#packet-d-foundation--development-checkpoint). The original `73a30b7` endpoint failure remains failed. |
-| KubeEdge image | VM source `07e2c4f02768b45db2bece3d91dd0ac90345f476`, metric-parser repair/replay `3812449c0d04a3b2c9fe189e2e9b5bff11bf9409`; [mixed-source receipt](rework_release_handoff.md#packet-d-kubeedge--mixed-source-development-checkpoint), not a VM pass on the repair source. |
-| Mist image | `46e7a29606c1ba4175b50b92964ac350b57ed587`; [development receipt](rework_release_handoff.md#packet-d-mist--development-checkpoint). |
-| Columbo strict `call_1` trace | `a1e5db24d9b68d28883398a715eebd60af556763`; [development receipt](rework_release_handoff.md#packet-d-columbo--development-checkpoint), exact strict trace only. |
-| Kata startup | VM source `f6bf6b3d98692cbc4b5ddb33058b6eccd95ffc3d`, formatter repair/replay `036e6e046521a2c445db8af1e98cec4e1860ae5b`; [selected mixed-source receipt](rework_release_handoff.md#packet-d-kata--selected-mixed-source-development-checkpoint), with preserved sampling/trace limits. |
-| Exact multi-host OpenFaaS image | `ab7a3285a2e7e33336cd526377f19442e525aaa5`; [development receipt](rework_release_handoff.md#packet-d-openfaas--accepted-development-checkpoint): 600 completed decoded outcomes, seven retained guests, no sustained 5-Hz or HTTP-status claim. |
-
-Current Packet E CLI base is `a0d28a071b4a85707cacb95f33d683d2d574d64c`; its two corrected observability access hints and one regression have focused, carrier and scoped lint proof only. It is not the source of the earlier VM runs. The final clean source freeze, refreshed source-bound inventory, all twelve canonical static gates and full fresh serial runtime/manual matrix remain **PENDING**. Finite metrics and complete workloads do not prove synchronized one-way timing, model accuracy, continuous health, live resource utilization or fresh image-build provenance. No provider, wider sweep or thesis equivalence is established. Columbo and Kata retain their exact documented slices.
-
-This checkpoint changes no July row ID, status, date, action-cell primary evidence or M1 release-notes coupling. It promotes neither software-only nor local OpenFaaS subset rows from broader application evidence and renews no historical certification. Final-candidate acceptance and publication readiness are separate from this development checkpoint.
+OpenFaaS and standalone edge-tier Mist paths and suites are retired. Their dated entries carry no current runner or pre-tag obligation. Knative, licensed flower inputs and paired-endpoint Mist require their own evidence. The two CPU-capped P-QEMU-10 subsets cannot stand in for the exact parent.
 
 ## 1. Purpose
 
-This is the working matrix for turning the milestone release plan into checkable rows. Runtime rows can be claimed in release notes only when their status is `certified` and their evidence fields point to a fresh run for the release being prepared. A non-runtime core row may be claimed as `core-ready` under the policy in `docs/rework_milestone_release_plan.md`.
-
-Certification policy and labels are defined in `docs/rework_milestone_release_plan.md`.
+Require the exact provider-appropriate run and retained proof for each runtime claim. Keep historical and proposed demotion rows in the [parity backlog](old_main_parity_issue_seed.md) until certified. Another terminal disposition requires a coordinated change to the checker, matrix and backlog.
 
 ## 2. How To Use This Matrix
 
-1. Use the [rework plan](rework_kickoff.md) for release scope and sequence, and `docs/rework_milestone_release_plan.md` for release rules.
-2. Keep this document as the operational checklist for release rows.
-3. Update a row to `certified` only after the exact config/module set has passed a full VM-backed, cloud-backed, or host-backed run appropriate to the claim.
-4. Leave code-present but unproven rows as `ported-unverified`.
-5. Leave legacy-only rows as `historical` while they are unresolved. This is a non-terminal status, so every historical `P-*` row remains in `docs/old_main_parity_issue_seed.md`.
-6. If a feature may not return, mark it `deprecated-proposed` and add rationale, but keep the row in the parity seed because that status is also non-terminal.
-
-Under the current checked contract, a tracked parity row can leave the backlog only by becoming `certified`. Closing an unsupported historical provider without certification would require a separate atomic change that introduces an explicit checked terminal disposition and updates the matrix checker, this document, and the parity seed together. This documentation reset does not define that future disposition.
-
-Generated logs under `logs/` are local evidence and are not committed by default. Release notes should summarize the latest committed source revision, command, operator/runner context, and artifact location for each certified row. The current M1 release-notes draft is `docs/release_notes_m1_draft.md`. `scripts/test/check_release_matrix.py` verifies that matrix config paths and suite references resolve to current repository inventories, that every runtime-certified row names a concrete rework experiment config and runner suite, that Git can read the pinned old-main commit `59c3ce0ef74777aa33941475ced4bf5f283642f3` in a worktree, that every legacy test config under both the current worktree and the pinned commit’s `configuration/tests/` inventory has a matrix disposition, that the M1 draft lists every M1/old-main ready row and every M1/old-main ready-row primary evidence document, and that M1/old-main non-ready rows stay in the nonclaim section. It also verifies that release notes list only M1/old-main ready-row primary evidence documents, that certified row references in the module backlog point only at ready matrix rows, and that `docs/old_main_parity_issue_seed.md` mirrors every non-ready `P-*` row with a matching status and a concrete issue seed.
-
-Source freshness is not waived for historical wrapper additions or Kata/shared runtime changes. The required matrix check owns release-command presence/order/ duplication; informational pre-tag readiness keeps source/tree/report/artifact checks without repeating that policy pass. See `docs/branch_slimming_audit.md`. This integration change does not renew any historical status or evidence below.
+Keep the [M1 notes](release_notes_m1_draft.md) synchronized. Record source, runner, command, artifacts and limitations per row. The required matrix check owns release command order and uniqueness. Pre-tag checks still require clean source, matching evidence, host verification and report freshness, with no wrapper or Kata exceptions. Hold tagging on any finding.
 
 ## 3. M1 Certified Module-Set Rows
 
-M1 is the first intermediate rework milestone. It should prove the structured core plus one local, VM-backed vertical slice. It is not a final replacement for old `main`.
+M1 is an intermediate milestone. Its command inventory below is separate from the BR23 freeze sequence. Follow the [host guide](smoke_runner_isolation.md) before live work.
 
 | ID | Claim Boundary | Configs / Suites | Required Evidence | Current Status | Next Action |
 | --- | --- | --- | --- | --- | --- |
@@ -89,8 +42,6 @@ Preferred M1 host command sequence:
 13. `sh scripts/test/run_smoke_host.sh qemu_kubecontrol_empty_trace_parity` when certifying the strict Columbo-style kubecontrol control-plane trace row.
 14. `sh scripts/test/run_smoke_host.sh qemu_kube_kata_empty_startup_parity` when certifying the local-QEMU Kata startup row.
 
-The current wrapper supports `operational_regression`, which chains `phase_smoke_matrix` and `benchmark_k8s_resume`. The dedicated `network_validation` suite is claimed for the current M1 evidence snapshot. The `qemu_infra_parity` suite remains separate because it certifies old-main infrastructure parity rows rather than the first vertical M1 module set. The pre-tag gate in `docs/release_notes_m1_draft.md` lists active VM-backed wrapper scenarios; the retired OpenFaaS rows preserve historical evidence without a current wrapper requirement.
-
 Before publishing a release candidate from the certification host, also run:
 
 ```bash
@@ -98,8 +49,6 @@ sh scripts/test/run_smoke_host.sh release-artifact-audit
 python3 scripts/test/check_release_pretag.py
 python3 scripts/test/check_release_claims.py
 ```
-
-The artifact audit validates that the primary artifact paths named by release evidence docs still exist, that runner summary JSON reports zero failures, that the cloud-static audit required gates passed, and that structured benchmark/network artifacts are parseable. The pre-tag readiness check aggregates the documented M1 evidence, verifies that every release-evidence doc listed in the release notes names the current git commit and clean source-tree state, and must fail until the working tree is clean and normal-user host verification records `PASS`. The release-claims check validates that public-facing docs still point support claims to this matrix. They do not claim QEMU as Continuum core, full main replacement, uncertified cloud support, or full application parity rows without evidence.
 
 ## 3.5 Post-M1 Research Case-Study Rows
 
@@ -113,7 +62,7 @@ These post-M1 rows record research and education case studies. The existing `M2-
 
 ## 4. Old-Main Provider And Topology Parity
 
-This table starts from the legacy test inventory under `configuration/tests/`. Rows are not release-ready until the YAML equivalent is explicit and a fresh VM-backed or cloud-backed run proves the claim on the rework stack.
+Cloud rows require an approved provider profile, credentials, cost and cleanup controls and fresh cloud-backed evidence for the precise topology and workload.
 
 | ID | Legacy Row | Old Public Surface | Related Rework YAML / Profile | Status | Certification Action |
 | --- | --- | --- | --- | --- | --- |
@@ -146,28 +95,28 @@ This table starts from the legacy test inventory under `configuration/tests/`. R
 
 ## 5. Module Certification Backlog
 
-This backlog tracks code/config surfaces that exist in the rework branch but must not be described as release-certified until they satisfy the provider-appropriate runtime-evidence gate defined by the applicable matrix row. A gate may explicitly require VM-backed, cloud-backed, or host-backed evidence; arbitrary local tests do not satisfy it.
+These statuses describe historical evidence, including modules since removed. Consult the [retained scope](rework_kickoff.md#retained-module-manifest) for current implementation. Require fresh evidence before extending any listed boundary.
 
 | Module Family | Current Evidence Shape | Status | Required Before Public Claim |
 | --- | --- | --- | --- |
-| `qemu` provider | M1 local module-set rows, old-main infra-only parity rows, the Kubernetes image-classification row, the Kubernetes no-benchmark row, the full KubeEdge, Mist, endpoint image-classification rows, the software-only subset rows, and the exact OpenFaaS image-classification row have VM-backed evidence. | `certified` for M1 rows, `P-QEMU-01` through `P-QEMU-06` and `P-QEMU-08` through `P-QEMU-10`, `P-QEMU-06-SW`, `P-QEMU-08-SW`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Fresh provider-appropriate runtime evidence under the applicable matrix gate per additional topology, provider, or application claim. |
-| `gcp` provider | Provider code and legacy cfg tests exist; no YAML environment profile identified in current configs. | `historical` | Keep release-unsupported and unresolved for M1, with every historical parity row retained in `docs/old_main_parity_issue_seed.md`; later certification needs YAML profiles, cloud prerequisites, credential/cost docs, and cloud-backed evidence. |
-| `aws` provider | Provider code and one legacy cfg test exist; no YAML environment profile identified in current configs. | `historical` | Keep release-unsupported and unresolved for M1, with the historical parity row retained in `docs/old_main_parity_issue_seed.md`; later certification needs a scoped YAML profile, cloud prerequisites, credential/cost docs, and cloud-backed evidence. |
-| `baremetal` provider | Provider code exists, but no current YAML profile, legacy test row, or host-backed release evidence was identified. The implementation is limited to one physical machine with one cloud role and endpoint roles, and explicitly rejects edge roles. | `ported-unverified` | Keep release-unsupported and unresolved for M1; later certification needs an explicit supported topology, YAML config/profile, host prerequisites, host-backed evidence, and documented limitations. |
-| `kubernetes` | YAML profile, M1 smoke rows, the QEMU Kubernetes image-classification row, the QEMU no-benchmark parity row, the OpenFaaS single-host software/application variants, and the exact OpenFaaS application row have VM-backed evidence. | `certified` for M1 rows, `P-QEMU-05`, `P-QEMU-09`, `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Fresh provider-appropriate runtime evidence under the applicable matrix gate per additional claimed topology. |
-| `kubeedge` | YAML profiles exist; a software-only legacy-topology suite and the full QEMU image-classification application suite have VM-backed evidence on the legacy topology. | `certified` for `P-QEMU-06-SW` and `P-QEMU-06` only | Fresh provider-appropriate runtime evidence under the applicable matrix gate per additional KubeEdge topology or application claim. |
-| `mist` | Standalone edge-tier selector and suites are retired; dated P-QEMU-07/SW evidence remains historical. Canonical Mist uses explicit paired endpoint groups and `endpoint_runtime`. | `historical` | Preserve dated evidence and pinned inputs; use the separately qualified canonical paired endpoint path. |
-| `openfaas` | YAML profile, suite, single-host CPU-capped software/application variants, and the exact OpenFaaS image-classification parent row have VM-backed evidence. | `certified` for `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Fresh provider-appropriate runtime evidence under the applicable matrix gate per additional OpenFaaS topology or provider claim. |
-| `endpoint_runtime` | YAML profiles, the M1 benchmark row, the QEMU Kubernetes image-classification row, the QEMU no-benchmark parity row, the full endpoint image/runtime row, and the KubeEdge/Mist/endpoint-only/OpenFaaS rows have VM-backed evidence. | `certified` for M1 benchmark row, `P-QEMU-05`, `P-QEMU-06-SW`, `P-QEMU-08`, `P-QEMU-08-SW`, `P-QEMU-09`, `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Fresh retained benchmark or software-phase evidence for additional claims. |
-| `observability` | YAML module and QEMU no-benchmark parity row have VM-backed evidence. | `certified` for `P-QEMU-09` only | Fresh evidence per additional Kubernetes/KubeControl/Kata topology before broader claims. |
-| `kubecontrol` | Resource-manager module, Kubernetes phase plan, control-plane image-prefetch metadata, legacy QEMU/GCP control-plane benchmark cfgs, and the M2 local-QEMU `kubecontrol` plus `empty` case-study and trace rows have evidence. | `certified` for `M2-QEMU-KUBECONTROL-EMPTY` and `M2-QEMU-KUBECONTROL-TRACE` only | Keep broader `kubecontrol` support unclaimed for M1. Future claims need fresh provider-appropriate runtime evidence under the applicable matrix gate per topology and must distinguish this minimal local-QEMU trace reproduction from broader Columbo paper sweeps. |
-| `kube_kata` | Resource-manager module, Kata setup playbook, Kata runtime-class role, control-plane image-prefetch metadata, `empty_kata` application, legacy Kata experiment cfgs, YAML profile, candidate suite, host prerequisite doc, Jaeger worker setup, bounded trace retries, and artifact checks now have retained evidence for `M2-QEMU-KUBE-KATA-EMPTY`. | `certified` for `M2-QEMU-KUBE-KATA-EMPTY` only | Keep broader `kube_kata` support unclaimed for M1. The certified slice is scoped to local QEMU, `kata-qemu`, `overlayfs`, `cloud_nodes = 2`, `edge_nodes = 0`, explicit `runtime` and `runtime_filesystem`, nested virtualization/containerd/Kata prerequisites, documented `kata-fc` plus `overlayfs` exclusion, control-plane image prefetch, and retained evidence for cluster readiness, RuntimeClass installation, application success, Kata trace/artifact output, and cleanup. Future claims need fresh evidence per runtime, filesystem, topology, provider, or benchmark. |
-| `image_classification` | M1 benchmark-smoke path and the full QEMU Kubernetes, KubeEdge, Mist, endpoint image/runtime, and OpenFaaS image-classification parity rows have VM-backed evidence and metric artifacts. | `certified` for M1 benchmark row, `P-QEMU-05`, `P-QEMU-06`, `P-QEMU-08`, and `P-QEMU-10` only | Fresh retained benchmark evidence and metric artifact summary for additional claims. |
-| `text_translation` | Application module exists, rejects `kubecontrol`, requires at least one endpoint, and uses MQTT publisher/subscriber images. No current YAML config, suite, success-detector contract, or retained release evidence was identified. | `ported-unverified` | Keep unclaimed and unresolved for M1. To certify later, add a supported-orchestrator YAML config with endpoint resources, document success/artifact checks for publisher/subscriber behavior, and capture provider-appropriate runtime evidence under the applicable matrix gate. |
-| `empty` | Application module exists and is restricted to `kubecontrol`; legacy kubecontrol benchmark cfgs exist, and the M2 local-QEMU `kubecontrol` plus `empty` rows prove application success, benchmark artifacts, and strict control-plane trace evidence for the per-call deployment slice. | `certified` for `M2-QEMU-KUBECONTROL-EMPTY` and `M2-QEMU-KUBECONTROL-TRACE` only | Keep broader `empty`/`kubecontrol` benchmark support unclaimed for M1. Future claims need fresh evidence for each additional deployment mode, topology, application, or parameter sweep. |
-| `empty_kata` | Application module exists and is restricted to `kube_kata`; legacy Kata startup cfgs, candidate YAML suite, host prerequisite doc, and structured `CLOUD OUTPUT`/`KATA OUTPUT` benchmark artifact contract have retained evidence for `M2-QEMU-KUBE-KATA-EMPTY`. | `certified` for `M2-QEMU-KUBE-KATA-EMPTY` only | Keep broader `empty_kata` support unclaimed for M1. Future claims need retained wrapper evidence per additional Kata runtime, filesystem, topology, application mode, or parameter sweep. |
-| `stress` | Application module exists and current validation restricts it to `kubecontrol`; legacy resource-usage cfgs also reference Kata variants, so final orchestrator scope is unresolved. No current YAML suite, success-detector/resource-artifact contract, or retained release evidence was identified. | `ported-unverified` | Keep unclaimed and unresolved for M1. Decide whether `stress` is kubecontrol-only or needs a separate Kata-compatible implementation path; certification then requires a minimal YAML config, resource/success artifact checks, and provider-appropriate runtime evidence under the applicable matrix gate. |
-| `mem_usage` | Application module exists and current validation restricts it to `kubecontrol`; legacy resource-usage cfgs also reference Kata variants, so final orchestrator scope is unresolved. No current YAML suite, memory-measurement artifact contract, or retained release evidence was identified. | `ported-unverified` | Keep unclaimed and unresolved for M1. Decide whether `mem_usage` is kubecontrol-only or needs a separate Kata-compatible implementation path; certification then requires a minimal YAML config, memory/success artifact checks, and provider-appropriate runtime evidence under the applicable matrix gate. |
+| `qemu` provider | Local and multi-host | `certified` for M1 rows, `P-QEMU-01` through `P-QEMU-06` and `P-QEMU-08` through `P-QEMU-10`, `P-QEMU-06-SW`, `P-QEMU-08-SW`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Verify exact placement and cleanup. |
+| `gcp` provider | Adapter archived | `historical` | Restore and qualify cloud rows. |
+| `aws` provider | Adapter archived | `historical` | Restore and qualify cloud row. |
+| `baremetal` provider | Former adapter archived | `ported-unverified` | Restore and obtain host evidence. |
+| `kubernetes` | Stock cluster | `certified` for M1 rows, `P-QEMU-05`, `P-QEMU-09`, `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Verify selected cohorts separately. |
+| `kubeedge` | Software and workload | `certified` for `P-QEMU-06-SW` and `P-QEMU-06` only | Check version and edge placement. |
+| `mist` | Old edge-tier path retired | `historical` | Verify paired endpoints independently. |
+| `openfaas` | Retired backend | `certified` for `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Preserve original evidence only. |
+| `endpoint_runtime` | Endpoint software | `certified` for M1 benchmark row, `P-QEMU-05`, `P-QEMU-06-SW`, `P-QEMU-08`, `P-QEMU-08-SW`, `P-QEMU-09`, `P-QEMU-10`, `P-QEMU-10-SW-LOCAL`, and `P-QEMU-10-APP-LOCAL` only | Check assigned hosts and workloads. |
+| `observability` | Opt-in monitoring | `certified` for `P-QEMU-09` only | Verify services and forwards. |
+| `kubecontrol` | Integration and strict trace | `certified` for `M2-QEMU-KUBECONTROL-EMPTY` and `M2-QEMU-KUBECONTROL-TRACE` only | Keep trace proof separate. |
+| `kube_kata` | One startup slice | `certified` for `M2-QEMU-KUBE-KATA-EMPTY` only | Requalify each runtime and snapshotter. |
+| `image_classification` | Historical inputs | `certified` for M1 benchmark row, `P-QEMU-05`, `P-QEMU-06`, `P-QEMU-08`, and `P-QEMU-10` only | Qualify changed assets and backend. |
+| `text_translation` | Maintained model | `ported-unverified` | Verify both R14 arms. |
+| `empty` | Control-plane benchmark | `certified` for `M2-QEMU-KUBECONTROL-EMPTY` and `M2-QEMU-KUBECONTROL-TRACE` only | Bind timings to current Pod. |
+| `empty_kata` | Kata startup | `certified` for `M2-QEMU-KUBE-KATA-EMPTY` only | Verify traces and cleanup. |
+| `stress` | CPU workload | `ported-unverified` | Complete R07 scaling evidence. |
+| `mem_usage` | Legacy memory workload | `ported-unverified` | Verify R07 memory protocol. |
 
 ## 6. Evidence Record Template
 
@@ -191,19 +140,3 @@ Use this template in release notes or a release-evidence document for every row 
 | Result summary path |  |
 | Artifact root |  |
 | Limitations |  |
-
-## 7. Immediate Next Steps
-
-This checklist belongs to the earlier M1 intermediate tagging proposal. Use the [current release packets](rework_kickoff.md#integration-and-release) for the replacement release.
-
-1. Keep the M1 cloud-safe audit fresh on the tree being tagged.
-2. Rerun affected M1 VM-backed rows if runtime, runner, verifier, profile, playbook, or config code changes after the recorded VM-evidence source commit.
-3. Run `sh scripts/test/run_smoke_host.sh release-artifact-audit` on the certification host before tagging any row as release-ready.
-4. Run `python3 scripts/test/check_release_pretag.py` and keep M1 untagged until it reports zero issues.
-5. Verify normal-user prerequisites with `sh scripts/test/setup_agent_host.sh verify` before host execution. No installed helper or dedicated-repo sync is used.
-6. Keep `docs/release_notes_m1_draft.md` synchronized with this matrix before publishing an intermediate release.
-7. Refresh any certified VM-backed row if runtime, runner, verifier, profile, playbook, or config code changes after the recorded VM-evidence source commit.
-8. Keep `P-QEMU-10-APP-LOCAL` scoped as a single-host CPU-capped subset; do not use it to claim exact parent-row parity.
-9. Keep remaining GCP/AWS rows historical until a maintainer nominates exact scope, credentials, cost guardrails, YAML/profile targets, suites, and evidence requirements.
-10. Retain the full parity table as historical candidate inventory until the approved reproduction/configuration scope review, not an automatic work queue.
-11. Keep each historical row unresolved and in `docs/old_main_parity_issue_seed.md` until it is certified. Any future unsupported terminal closure requires the separate atomic checked- disposition change described in section 2.

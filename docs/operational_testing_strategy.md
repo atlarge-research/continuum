@@ -334,7 +334,7 @@ What is already covered:
 24. dedicated host-wrapper scenario and suite for QEMU endpoint-runtime software-only parity: `qemu_endpoint_software_parity`.
 25. dedicated host-wrapper scenario and suite for the full QEMU endpoint-only image-classification row, with explicit local-registry cache preflight: `qemu_endpoint_image_parity`.
 28. owner-isolated QEMU teardown classification with mocked local and external physical-host command boundaries,
-29. remote resume and automatic teardown on `dd744c2` for the November 6 node2→node3 engineering case. [Physical evidence](rework_release_handoff.md#physical-validation-after-direct-mcs-approval)
+29. remote resume and automatic teardown on `dd744c2` for the November 6 node2→node3 engineering case. [Physical evidence](rework_release_handoff.md#provisioning-and-teardown)
 
 Use the selected case manifest for mandatory release runs. The external-QEMU teardown result above stays attributed to its engineering source. For release, check teardown where requested and verify that the selected seven-VM serverless case retains its guests. [Release cases](reproduction_inventory.md#br23-projects-and-case-manifest)
 

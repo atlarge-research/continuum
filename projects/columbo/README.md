@@ -24,7 +24,7 @@ The [collector](../../modules/benchmarks/empty/runtime.py) preserves current Job
 
 The current collector supports the versioned `r03-causal-envelope-v1` clock proof. Two foreground pinned SSH observers bracket guest realtime reads with request and response timestamps on the owner's monotonic clock. The armed Linux clock-step watches must cover the submission through the first current CRI application start. The portable reader checks the pinned raw samples, node and boot identities, strict same-clock order and nonoverlapping cross-clock intervals. Timings include conservative elapsed bounds. The nominal point is an estimate within those bounds.
 
-The node2 run on `95747df` correlated all six current markers and correctly returned `missing_required_data` with null offsets because it had no qualified clock observations. The causal protocol has passed offline replay and still needs a fresh native run. Missing, stepped, incomplete or overlapping cross-clock observations leave strict timing held. The legacy `qemu_kubecontrol_empty_trace_parity` suite remains unaccepted for the current candidate. [Raw development evidence and limits](../../docs/rework_release_handoff.md#ordinary-cli-development-checks--november-23-2026)
+The node2 run on `95747df` correlated all six current markers and correctly returned `missing_required_data` with null offsets because it had no qualified clock observations. The strict native pilot on `ca46e11` subsequently passed with all six bounded events. Missing, stepped, incomplete or overlapping cross-clock observations leave strict timing held. The legacy `qemu_kubecontrol_empty_trace_parity` suite remains unaccepted for the current candidate. [Raw development evidence and limits](../../docs/rework_release_handoff.md#columbo-and-kata)
 
 ## Explicit offline analysis
 
@@ -76,7 +76,7 @@ Before accepting a unique successful chain, analysis checks every terminal resul
 
 Apply the R03 patch first and then the [R04 correlated successor patch](instrumentation/r04-correlated-v1.patch) against recovered Kubernetes upstream source `1b4ffff113e941f5197a7161b86e04f85ce40795`. The R03 patch SHA-256 is `142f104fbc21710a7cab6be3411fb66113e52fa730fbb4db112b9558bceeca1c`. The R04 patch contains 33,336 bytes and has SHA-256 `bc36a71cd539ce07e1e6622d1d4e78c1427940355c35d6c49c1ce591594b2bc1`. This checked-in copy preserves the exact private successor bytes and patch context.
 
-The accepted controlled build reports `v1.27.0-16+1b4ffff113e941.r04corr1`. Its existing private source, build and artifact receipts retain their accepted scope. Native loading, clock bounds, complete timing joins, resource capture and all four CSV families remain due. [Private receipts and qualification limits](../../docs/rework_release_handoff.md#r04-raw-capture-and-r07-alternate-port-retry--november-24-2026)
+The accepted controlled build reports `v1.27.0-16+1b4ffff113e941.r04corr1`. Its existing private source, build and artifact receipts retain their accepted scope. Native loading, clock bounds, complete timing joins, resource capture and all four CSV families remain due. [Private receipts and qualification limits](../../docs/rework_release_handoff.md#columbo-and-kata)
 
 ## Portable artifact preparation
 
