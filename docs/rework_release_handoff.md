@@ -2,6 +2,12 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## R04 offline shim clock replay · December 15, 2026
+
+The [portable clock reader](kube_kata_on_continuum.md#replay-private-shim-clocks-offline) reproduced the independently recorded private shim witnesses from the two November 30 node2 runs on `07388f8` and `53d2f10`. Each run matched all 100 native witnesses, 400 worker-local intervals and both owner enclosures for each of 500 operands. Intersecting the two observations narrowed six bounds in the first run and eight in the repeat compared with the causal observer alone. The four original CSV holds persisted on the first run. The repeat reproduced all four CSV hashes. [Source runs and evidence identities](#r04-worker-clock-attribution-and-r07-capacity-preparation)
+
+This change reads saved results offline. It leaves acquisition, global clock calibration, producer qualification, scientific acceptance and frozen-candidate execution open.
+
 ## BR23 development progress · December 1, 2026
 
 The clean product source reached `64bfd845edb3ca021fa685dfc3fdd0a7e461eeb4`. SCOPE paths are relative to `/mnt/sdc/matthijs/continuum-br23-scope-20261107.vD7drwN2`. The current session targets a clean checkpoint at 09:00 Amsterdam time, with 10:00 as the cutoff. The December 3 BR23 forecast still calls for holding maintainer review if the agreed science, maintenance and exact-source gates remain open.
