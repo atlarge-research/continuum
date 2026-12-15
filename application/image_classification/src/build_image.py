@@ -184,7 +184,8 @@ def _publish(path, value):
 
 def _source_git(role):
     relevant = [
-        str(_SRC / "build_image.py"), str(_SRC / role), str(_SRC.parent / "README.md"),
+        str(_SRC / "build_image.py"), str(_SRC / role),
+        str(_REPO / "docs/applications/image_classification.md"),
         str(_SRC / "assets"), str(_REPO / "infrastructure/oci_image_build.py"),
         str(_REPO / "infrastructure/oci_image_archive.py"),
     ]

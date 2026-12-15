@@ -102,7 +102,7 @@ REQUIRED_EVIDENCE_TEMPLATE_FIELDS = (
 REQUIRED_PLAN_STACK_REFERENCES = (
     Path("docs/rework_milestone_release_plan.md"),
     MATRIX_PATH,
-    Path("docs/post_release_roadmap.md"),
+    Path("docs/rework_kickoff.md"),
 )
 REQUIRED_PLAN_STACK_BOUNDARIES = (
     (

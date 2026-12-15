@@ -1,5 +1,7 @@
 # Typed authoring example
 
+[Source directory](../../projects/typed-dsl) · [Documentation index](../README.md)
+
 This project ports Daniel Berzak's worked QEMU/Kubernetes image-classification example to canonical Continuum YAML. TypeScript checks the authoring structure. Continuum resolves profiles, validates numeric values and selectors, and creates the execution plan.
 
 The source reference is Continuum commit `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. The original TypeScript entry point emitted JSON. This project emits one canonical experiment with a singular benchmark mapping. [Historical example](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/dsl/src/bench_cloud.ts) · [Historical configuration builder](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/dsl/src/configuration.ts)
@@ -19,7 +21,7 @@ The VM shapes, quotas, preset and frequency come from the historical example. Wo
 
 Use the repository's Python environment with PyYAML and Python 3.10 or later. Python 3.12 is used for this project's offline verification. Install the authoring tools only inside this project. The exact versions are Node 24.22.2, its bundled npm 11.19.1, TypeScript 5.9.3, Node types 24.10.1 and YAML 2.9.1. The dependency lock records package integrity values, including the Node types dependency.
 
-From this directory, acquire the Linux/x64 Node archive and verify its SHA-256 before extraction.
+From `projects/typed-dsl/`, acquire the Linux/x64 Node archive and verify its SHA-256 before extraction.
 
 ```sh
 set -eu
@@ -84,4 +86,4 @@ node .generated/build/author.js \
   > /absolute/private/r05-emitted.yaml
 ```
 
-The emitted YAML goes through the ordinary Continuum CLI, for example `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root, under the normal physical-host admission workflow. The first slice and selected-field `4g` implementation now have development evidence. The actual emitted three-VM, 300-second case remains a separate open qualification: record emitted bytes, resolved profiles and pins, source revision, CLI/benchmark outcomes, resource/link evidence and owned teardown. This authoring handoff grants no publication or scientific/frozen-candidate acceptance. [Selected case contract](../../docs/reproduction_inventory.md#additional-nominated-workflows)
+The emitted YAML goes through the ordinary Continuum CLI, for example `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root, under the normal physical-host admission workflow. The first slice and selected-field `4g` implementation now have development evidence. The [emitted three-VM development run](../rework_release_handoff.md#workload-and-serving-evidence) passed on `647c3f7`. For candidate qualification record emitted bytes, resolved profiles and pins, source revision, CLI/benchmark outcomes, resource/link evidence and owned teardown. This authoring handoff grants no publication or scientific/frozen-candidate acceptance. [Selected case contract](../reproduction_inventory.md#additional-nominated-workflows)

@@ -14,7 +14,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
         overrides = overrides or {}
         matrix_reference = "docs/release_certification_matrix.md"
         docs = {
-            "README.md": "Release support is tracked in %s.\n" % (matrix_reference,),
+            "docs/README.md": "Release support is tracked in %s.\n" % (matrix_reference,),
             "docs/configuration_reference.md": (
                 "This schema is not a support matrix; see %s.\n" % (matrix_reference,)
             ),
@@ -30,7 +30,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 "Host-runner commands are not support claims; see %s.\n"
                 % (matrix_reference,)
             ),
-            "docs/phase_d_handoff.md": (
+            "docs/rework_release_handoff.md": (
                 "Historical handoff evidence is bounded by %s.\n" % (matrix_reference,)
             ),
             "docs/rework_plan_stack.md": (
@@ -45,8 +45,8 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             "docs/old_main_parity_issue_seed.md": (
                 "Issue seeds keep claims bounded by %s.\n" % (matrix_reference,)
             ),
-            "docs/post_release_roadmap.md": (
-                "Future work must keep claims aligned with %s.\n" % (matrix_reference,)
+            "docs/projects/README.md": (
+                "Project guides keep claims aligned with %s.\n" % (matrix_reference,)
             ),
             "docs/release_notes_m1_draft.md": (
                 "# Release Notes\n\n"
@@ -65,6 +65,14 @@ class CheckReleaseClaimsTests(unittest.TestCase):
 
     def test_current_release_docs_have_no_claim_drift(self):
         self.assertEqual(check_release_claims.find_release_claim_issues(), [])
+
+    def test_unlisted_nested_guide_is_scanned(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            self._write_public_docs(root, {"docs/projects/example.md": "Continuum supports AWS.\n"})
+            issues = check_release_claims.find_release_claim_issues(root)
+            self.assertEqual([issue.kind for issue in issues], ["cloud-provider-release-claim"])
+            self.assertIn("docs/projects/example.md:1", issues[0].detail)
 
     def test_minimal_public_docs_pass(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -95,7 +103,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "The QEMU core is ready.\n"
                     )
@@ -107,7 +115,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "qemu-core-claim",
-                        "README.md:2: describe QEMU as a provider module, not Continuum core",
+                        "docs/README.md:2: describe QEMU as a provider module, not Continuum core",
                     )
                 ],
             )
@@ -118,7 +126,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "QEMU is part of the Continuum core.\n"
                     )
@@ -130,7 +138,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "qemu-core-claim",
-                        "README.md:2: describe QEMU as a provider module, not Continuum core",
+                        "docs/README.md:2: describe QEMU as a provider module, not Continuum core",
                     )
                 ],
             )
@@ -141,7 +149,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "QEMU is not part of the Continuum core.\n"
                     )
@@ -301,7 +309,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Continuum supports GCP/AWS on this release.\n"
                     )
@@ -313,7 +321,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "cloud-provider-release-claim",
-                        "README.md:2: do not claim GCP/AWS support without certified "
+                        "docs/README.md:2: do not claim GCP/AWS support without certified "
                         "cloud evidence",
                     )
                 ],
@@ -325,7 +333,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Continuum supports AWS in this release; requires credentials.\n"
                     )
@@ -337,7 +345,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "cloud-provider-release-claim",
-                        "README.md:2: do not claim GCP/AWS support without certified "
+                        "docs/README.md:2: do not claim GCP/AWS support without certified "
                         "cloud evidence",
                     )
                 ],
@@ -349,7 +357,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "AWS rows require cloud-backed evidence before they can be "
                         "release-supported.\n"
@@ -365,7 +373,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "The rework is a full replacement for main.\n"
                     )
@@ -377,7 +385,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "full-main-replacement-claim",
-                        "README.md:2: describe M1 as an intermediate milestone, not a "
+                        "docs/README.md:2: describe M1 as an intermediate milestone, not a "
                         "final main replacement",
                     )
                 ],
@@ -389,7 +397,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Continuum M1 is the final release for the rework.\n"
                     )
@@ -401,7 +409,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "final-or-full-m1-release-claim",
-                        "README.md:2: describe M1 as an intermediate milestone or "
+                        "docs/README.md:2: describe M1 as an intermediate milestone or "
                         "pre-release, not a final/full release",
                     )
                 ],
@@ -413,7 +421,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Continuum M1 is an intermediate milestone release.\n"
                     )
@@ -428,7 +436,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "M1 is not a final release for the rework.\n"
                     )
@@ -443,7 +451,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "KubeEdge application parity is certified for this milestone.\n"
                     )
@@ -455,7 +463,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "application-parity-release-claim",
-                        "README.md:2: certify only exact software-only subsets until full "
+                        "docs/README.md:2: certify only exact software-only subsets until full "
                         "application rows have evidence",
                     )
                 ],
@@ -467,7 +475,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Mist application parity is certified but requires a registry cache.\n"
                     )
@@ -479,7 +487,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "application-parity-release-claim",
-                        "README.md:2: certify only exact software-only subsets until full "
+                        "docs/README.md:2: certify only exact software-only subsets until full "
                         "application rows have evidence",
                     )
                 ],
@@ -491,7 +499,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "KubeEdge application parity is certified only for P-QEMU-06.\n"
                     )
@@ -506,7 +514,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "KubeEdge application parity is certified only for `P-QEMU-06`.\n"
                     )
@@ -521,7 +529,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Mist application parity is certified only for `P-QEMU-07`.\n"
                     )
@@ -536,7 +544,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Full QEMU parity is certified for this milestone.\n"
                     )
@@ -548,7 +556,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "full-qemu-parity-release-claim",
-                        "README.md:2: claim only exact QEMU parity rows until all old-main "
+                        "docs/README.md:2: claim only exact QEMU parity rows until all old-main "
                         "QEMU rows have evidence",
                     )
                 ],
@@ -576,7 +584,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "This milestone certifies selected old-main QEMU parity rows.\n"
                     )
@@ -719,14 +727,14 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 ],
             )
 
-    def test_post_release_roadmap_is_scanned_for_support_claims(self):
+    def test_project_index_is_scanned_for_support_claims(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
             self._write_public_docs(
                 root,
                 {
-                    "docs/post_release_roadmap.md": (
-                        "Future work must keep claims aligned with "
+                    "docs/projects/README.md": (
+                        "Project guides keep claims aligned with "
                         "docs/release_certification_matrix.md.\n"
                         "Continuum supports AWS in this release train.\n"
                     )
@@ -738,7 +746,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
                 [
                     check_release_claims.ReleaseClaimIssue(
                         "cloud-provider-release-claim",
-                        "docs/post_release_roadmap.md:2: do not claim GCP/AWS support "
+                        "docs/projects/README.md:2: do not claim GCP/AWS support "
                         "without certified cloud evidence",
                     )
                 ],
@@ -775,7 +783,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Historically, Continuum has supported Google Cloud, but it is not "
                         "release-certified here.\n"
@@ -835,7 +843,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "This evidence does not certify gateway-specific OpenFaaS readiness "
                         "beyond software-phase completion.\n"
@@ -851,7 +859,7 @@ class CheckReleaseClaimsTests(unittest.TestCase):
             self._write_public_docs(
                 root,
                 {
-                    "README.md": (
+                    "docs/README.md": (
                         "Release support is tracked in docs/release_certification_matrix.md.\n"
                         "Do not claim full QEMU parity until all old-main rows have evidence.\n"
                     )

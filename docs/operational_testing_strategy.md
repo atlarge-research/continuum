@@ -6,6 +6,10 @@ This document defines how Continuum should be tested beyond unit tests.
 
 The goal is to make operational tests phase-aware, reproducible, and useful both for engineering handoff and for later research/reporting work.
 
+## Release checks
+
+The documentation checker scans inline repository paths recursively. Check relative links and heading fragments independently. Claims checks require matrix references and scan nested guides. The matrix checker owns row, backlog, command and evidence-template consistency. Artifact checks verify retained outputs. Pre-tag checks enforce clean source and report freshness, without historical wrapper or Kata exceptions. Static checks do not replace runtime evidence. Keep these responsibilities distinct.
+
 ## 1. Why Operational Tests Need A Separate Design
 
 Unit tests cover parser helpers, selector logic, planner metadata, and narrow runtime contracts. They do not prove that a real Continuum run:

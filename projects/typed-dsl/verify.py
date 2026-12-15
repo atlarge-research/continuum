@@ -56,7 +56,8 @@ class TypedDslTests(unittest.TestCase):
         for path in (NODE, NPM, TSC):
             if not path.is_file():
                 raise RuntimeError(
-                    f"Missing project-local tool {path}. Follow README.md acquisition steps."
+                    f"Missing project-local tool {path}. "
+                    "Follow docs/projects/typed-dsl.md acquisition steps."
                 )
         checks = (
             ([NODE, "--version"], "v24.22.2"),

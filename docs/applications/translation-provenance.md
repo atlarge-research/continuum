@@ -1,5 +1,7 @@
 # Text-translation release provenance
 
+[Source directory](../../application/text_translation) · [Documentation index](../README.md)
+
 ## Release identity
 
 `en-nl-8aad73b-r1` is the maintained text-translation image release published on 2026-08-14. The publisher and subscriber are one matched release pair. Both are CPU-only `linux/amd64` images. This release makes no GPU, ARM, or other platform support claim.
@@ -25,7 +27,7 @@ The current canonical images are maintainer-published in the personal Docker Hub
 
 The size values were recorded from `docker image inspect .Size` measurements of the local `linux/amd64` images before smoke testing. They are not compressed registry-transfer sizes. The release process recorded the release date but not a separate exact push-completion timestamp.
 
-The active runtime constants are in [`input/configuration/image_requirements.py`](../../input/configuration/image_requirements.py) and [`text_translation.py`](text_translation.py). They define this flow:
+The active runtime constants are in [`input/configuration/image_requirements.py`](../../input/configuration/image_requirements.py) and [`text_translation.py`](../../application/text_translation/text_translation.py). They define this flow:
 
 1. Continuum pulls each immutable external OCI index reference.
 2. The existing registry workflow retags the selected image into the run-local registry as `text_translation_publisher_en-nl-8aad73b-r1` or `text_translation_subscriber_en-nl-8aad73b-r1`.
@@ -43,7 +45,7 @@ The subscriber bundles the following maintained baseline:
 - license: Apache-2.0;
 - attribution: Helsinki-NLP OPUS-MT English-to-Dutch model.
 
-The model and tokenizer files come from the same pinned upstream snapshot. [`model.lock.json`](src/subscriber/model.lock.json) is the machine-readable authority for the baseline classification, upstream model card, individual artifact paths, sizes, SHA-256 hashes, license, and attribution. The artifacts are fetched and hash-verified while building the subscriber image, then bundled at `/opt/continuum/text-translation/artifacts/opus-mt-en-nl`. The runtime sets Transformers and Hugging Face offline modes and loads only that local directory; it does not download model or tokenizer files when a worker starts.
+The model and tokenizer files come from the same pinned upstream snapshot. [`model.lock.json`](../../application/text_translation/src/subscriber/model.lock.json) is the machine-readable authority for the baseline classification, upstream model card, individual artifact paths, sizes, SHA-256 hashes, license, and attribution. The artifacts are fetched and hash-verified while building the subscriber image, then bundled at `/opt/continuum/text-translation/artifacts/opus-mt-en-nl`. The runtime sets Transformers and Hugging Face offline modes and loads only that local directory; it does not download model or tokenizer files when a worker starts.
 
 The subscriber image records these model-identity labels:
 
@@ -64,7 +66,7 @@ Both images use Python 3.11.13 from the same resolved base image:
 docker.io/library/python:3.11.13-slim-bookworm@sha256:cec9aa7aa96eea4fa036e9b82be1e6b325f2e3707f462d885868df51ec0a4b47
 ```
 
-The subscriber's direct constraints are `paho-mqtt==2.1.0`, `sentencepiece==0.2.0`, `torch==2.5.1+cpu`, and `transformers==4.46.3`. [`requirements.in`](src/subscriber/requirements.in) records those constraints, while [`requirements.lock`](src/subscriber/requirements.lock) is the complete hash-locked CPython 3.11 / `linux/amd64` dependency authority. The publisher uses `paho-mqtt==1.5.1`; its corresponding authorities are [`requirements.in`](src/publisher/requirements.in) and [`requirements.lock`](src/publisher/requirements.lock).
+The subscriber's direct constraints are `paho-mqtt==2.1.0`, `sentencepiece==0.2.0`, `torch==2.5.1+cpu`, and `transformers==4.46.3`. [`requirements.in`](../../application/text_translation/src/subscriber/requirements.in) records those constraints, while [`requirements.lock`](../../application/text_translation/src/subscriber/requirements.lock) is the complete hash-locked CPython 3.11 / `linux/amd64` dependency authority. The publisher uses `paho-mqtt==1.5.1`; its corresponding authorities are [`requirements.in`](../../application/text_translation/src/publisher/requirements.in) and [`requirements.lock`](../../application/text_translation/src/publisher/requirements.lock).
 
 The release host used Docker Engine client/server 28.1.1, Docker Buildx 0.21.1 (`7c2359c`), and BuildKit 0.25.1 with the `docker-container` driver. The SBOM scanner material resolved to `docker/buildkit-syft-scanner@sha256:79e7b013cbec16bbb436f312819a49a4a57752b2270c1a9332ae1a10fcc82a68`.
 
@@ -130,4 +132,4 @@ The model and tokenizer attribution and Apache-2.0 license are recorded in the m
 
 N-02 closes the checked-in image-build defect, model/tokenizer artifact defect, publication-provenance defect, and deployed image-selection defect. Live Continuum workload certification remains a separate activity and is not granted by N-02.
 
-The application remains uncertified unless and until a nominated scope and the required retained evidence are recorded under [`docs/release_certification_matrix.md`](../../docs/release_certification_matrix.md), which remains the sole certification-status authority. No certification row or status is changed by this provenance record.
+The application remains uncertified unless and until a nominated scope and the required retained evidence are recorded under [`docs/release_certification_matrix.md`](../release_certification_matrix.md), which remains the sole certification-status authority. No certification row or status is changed by this provenance record.

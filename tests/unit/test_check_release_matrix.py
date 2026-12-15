@@ -113,8 +113,8 @@ class CheckReleaseMatrixTests(unittest.TestCase):
             self._passing_empty_parity_backlog(),
             encoding="utf-8",
         )
-        (root / "docs" / "post_release_roadmap.md").write_text(
-            "# Post Release Roadmap\n",
+        (root / "docs" / "rework_kickoff.md").write_text(
+            "# Continuum Rework Plan\n",
             encoding="utf-8",
         )
         (root / "docs" / "rework_milestone_release_plan.md").write_text(
@@ -196,8 +196,8 @@ sh scripts/test/run_smoke_host.sh qemu_endpoint_image_parity
    - Release certification, intermediate milestone sequencing, old-main parity gates.
 2. `docs/release_certification_matrix.md`
    - Concrete certified/candidate/historical rows.
-3. `docs/post_release_roadmap.md`
-   - Future-release roadmap after the final parity release.
+3. `docs/rework_kickoff.md`
+   - Approved scope and deferred work.
 
 ## Locked Global Decisions
 

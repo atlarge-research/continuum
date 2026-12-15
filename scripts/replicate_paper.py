@@ -996,7 +996,7 @@ def main(args):
     elif args.experiment == "Serverless":
         logging.error(
             "Historical OpenFaaS execution is retired; use the FAST Figure 7 Knative "
-            "workflow documented in projects/fastcontinuum-2023/README.md"
+            "workflow documented in docs/projects/fastcontinuum-2023.md"
         )
         sys.exit(1)
     else:

@@ -2,6 +2,8 @@
 
 Continuum provisions cloud, edge and endpoint resources, installs software and benchmarks workloads. Work from the repository root. Check the branch, HEAD, worktrees, status and user constraints before editing. Preserve concurrent changes.
 
+[Documentation index](docs/README.md) · [Contributing](docs/CONTRIBUTING.md)
+
 ## Start with the rework plan
 
 - **Implementing a change** — Read the [current position](docs/rework_kickoff.md#current-position), your [packet](docs/rework_kickoff.md#implementation-packets) and its linked contract and evidence. Check prerequisites against code and failed runs. Identify the smallest missing proof and the test that would expose a regression.

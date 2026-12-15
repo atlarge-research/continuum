@@ -96,7 +96,8 @@ class ClassificationHTTPImageTests(unittest.TestCase):
             recipe._source_git("function")
         arguments = git.call_args_list[-1].args[0]
         for path in (recipe._SRC / "knative_function.py", recipe._SRC / "knative_protocol.py",
-                     recipe._SRC / "subscriber/src/requirements.txt"):
+                     recipe._SRC / "subscriber/src/requirements.txt",
+                     recipe._REPO / "docs/applications/image_classification.md"):
             self.assertIn(str(path), arguments)
 
     def test_unsupported_role_still_fails_before_acquisition(self):

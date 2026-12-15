@@ -56,6 +56,25 @@ class CheckDocsPathsTests(unittest.TestCase):
                 [check_docs_paths.MissingReference("docs/guide.md", retired)],
             )
 
+    def test_nested_guides_check_new_roots_without_inheriting_evidence_exceptions(self):
+        """Retired path exceptions apply only to the original evidence file."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            nested = root / "docs" / "projects"
+            nested.mkdir(parents=True)
+            name = "release_evidence_qemu_openfaas_image_2026-07-08.md"
+            paths = [
+                "applications/missing.py",
+                "configs/profiles/software/k8s-openfaas.yaml",
+                "modules/missing.py",
+                "projects/missing.yaml",
+            ]
+            (nested / name).write_text(" ".join(f"`{p}`" for p in paths), encoding="utf-8")
+            self.assertEqual(
+                check_docs_paths.find_missing_references(root),
+                [check_docs_paths.MissingReference(f"docs/projects/{name}", p) for p in paths],
+            )
+
     def test_existing_test_layout_paths_are_allowed(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)

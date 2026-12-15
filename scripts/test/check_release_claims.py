@@ -13,24 +13,24 @@ ROOT = Path(__file__).resolve().parents[2]
 MATRIX_PATH = Path("docs/release_certification_matrix.md")
 RELEASE_NOTES_PATH = Path("docs/release_notes_m1_draft.md")
 PUBLIC_RELEASE_DOCS = (
-    Path("README.md"),
+    Path("docs/README.md"),
     Path("docs/configuration_reference.md"),
     Path("docs/migration_notes.md"),
     Path("docs/cheatsheet.md"),
     Path("docs/operational_testing_strategy.md"),
     Path("docs/smoke_runner_isolation.md"),
-    Path("docs/phase_d_handoff.md"),
+    Path("docs/rework_release_handoff.md"),
     Path("docs/rework_plan_stack.md"),
     Path("docs/rework_kickoff.md"),
     Path("docs/rework_milestone_release_plan.md"),
     Path("docs/old_main_parity_issue_seed.md"),
-    Path("docs/post_release_roadmap.md"),
+    Path("docs/projects/README.md"),
     RELEASE_NOTES_PATH,
 )
 SCANNED_RELEASE_DOCS = (MATRIX_PATH, *PUBLIC_RELEASE_DOCS)
 MATRIX_REFERENCE_REQUIRED_DOCS = PUBLIC_RELEASE_DOCS
 ADDITIONAL_CLAIM_SCAN_GLOBS = (
-    "docs/*.md",
+    "docs/**/*.md",
     "configuration/**/*.md",
 )
 INLINE_CODE_RE = re.compile(r"`[^`]*`")

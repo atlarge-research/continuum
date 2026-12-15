@@ -1,6 +1,6 @@
 # Engineering decisions and evidence
 
-Use the [plan](rework_kickoff.md) for what to do next, the [case manifest](reproduction_inventory.md) for what to measure and the [matrix](release_certification_matrix.md) for certification. These results explain constraints on future changes. They do not authorize a launch.
+Use the [plan](rework_kickoff.md) for what to do next, the [case manifest](reproduction_inventory.md) for what to measure and the [matrix](../docs/release_certification_matrix.md) for certification. These results explain constraints on future changes. They do not authorize a launch.
 
 **Finding a receipt.** SCOPE means the private node4 directory `/mnt/sdc/matthijs/continuum-br23-scope-20261107.vD7drwN2`. Short source IDs refer to local Git commits. Staged tree IDs describe the bytes actually tested before commit. For original receipt names, full hashes, raw failure references and review limits use the immutable source below. Ranges in this document refer to that version. A fresh clone can guide implementation without private storage. Recover missing evidence before relying on its claims.
 
@@ -31,7 +31,7 @@ The [coverage table](rework_kickoff.md#r12-coverage) combines these results with
 
 ## R12 memory and figures
 
-Startup and memory use different holds and resource declarations. Follow the [study procedure](../projects/wasm-memory/README.md) for exact identities and window checks. A 110-slot worker and /24 cannot host 400 applications. Recheck actual capacity on a fresh 500-slot /22 cohort. Bind API, native runtime and worker samples during idle and loaded intervals. Discrete concurrent observations leave gaps. A private Metrics Server adds producer attribution, changes the input and still cannot prove every HTTP request or continuous coverage.
+Startup and memory use different holds and resource declarations. Follow the [study procedure](projects/wasm-memory.md) for exact identities and window checks. A 110-slot worker and /24 cannot host 400 applications. Recheck actual capacity on a fresh 500-slot /22 cohort. Bind API, native runtime and worker samples during idle and loaded intervals. Discrete concurrent observations leave gaps. A private Metrics Server adds producer attribution, changes the input and still cannot prove every HTTP request or continuous coverage.
 
 - **Python/runc.** The short window lost membership. A longer hold and two native passes enabled discrete checks. The first private 100-Pod run `bc42400` lacked repeated loaded points for 31 Pods. Keep it held even though the extended repeat `f927849` passed the discrete criterion. Lines 714–722, 758–849 and 501–516 bind the ten-, hundred- and 400-Pod captures.
 - **WAMR.** Stock checkpoints on `00ee05e`, `910cc7e` and `33976d7` cover 10, 100 and 400. Private 400 adds producer evidence. Keep the same RuntimeClass UID and matched pause and application tasks across passes (lines 343–380). WasmEdge required actual worker metrics before baseline. Wasmtime exposed conflicting observations at one timestamp. Quarantine the whole conflicting group. The repeat on `d325fbd` yielded five qualifying provisional loaded pairs without curing the first run (lines 233–242 and 267–274).
@@ -40,7 +40,7 @@ Startup and memory use different holds and resource declarations. Follow the [st
 
 ## Columbo and Kata
 
-**Instrumented Kubernetes.** Keep stock and instrumented artifacts separate. The [build guide](../projects/columbo/README.md) binds recovered sources, patch, compiler, archive and images. A successful build alone cannot prove deployment. For static Pods distinguish the API mirror object and owning Node from the native CRI UID identified through the file mirror annotation. Keep kube-proxy on its API UID. Require current image, process, attempt and Pod identity across observations.
+**Instrumented Kubernetes.** Keep stock and instrumented artifacts separate. The [build guide](projects/columbo.md) binds recovered sources, patch, compiler, archive and images. A successful build alone cannot prove deployment. For static Pods distinguish the API mirror object and owning Node from the native CRI UID identified through the file mirror annotation. Keep kube-proxy on its API UID. Require current image, process, attempt and Pod identity across observations.
 
 **R03.** The `95747df` run correctly withheld offsets without qualified clock observations. Strict `call_1` on `ca46e11`, node3 invocation `30cf23d6-4812-4fa3-ae49-36f1fe97e871`, replayed 210 artifacts and six finite bounded events with cleanup. See SCOPE `r03-strict-node3-20261127.Vqxx2Ii8/native-evidence.tar` and lines 744–749. The older Columbo pilot at lines 2001–2029 used a different source. Readiness or six populated fields alone cannot establish clock order. Retain raw deltas, signed bounds and nominal midpoints separately.
 

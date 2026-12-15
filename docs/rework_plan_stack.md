@@ -1,6 +1,6 @@
 # Engineering principles and source map
 
-The [rework plan](rework_kickoff.md) owns scope, progress and sequence. Use these constraints to evaluate proposals. Change an implementation choice when measured failures or simpler verified code justify it. Bring changes to scope, safety or public contracts to the maintainer. The former `docs/post_release_roadmap.md` is retired.
+The [rework plan](rework_kickoff.md) owns scope, progress and sequence. Use these constraints to evaluate proposals. Change an implementation choice when measured failures or simpler verified code justify it. Bring changes to scope, safety or public contracts to the maintainer. See `docs/rework_kickoff.md` for deferred work.
 
 ## Locked boundaries
 

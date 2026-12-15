@@ -19,6 +19,9 @@ INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
 KNOWN_PATH_PREFIXES = (
     "application/",
+    "applications/",
+    "modules/",
+    "projects/",
     "configs/",
     "configuration/",
     "docs/",
@@ -35,6 +38,8 @@ KNOWN_PATH_PREFIXES = (
 KNOWN_ROOT_PATHS = (
     ".ansible-lint",
     "README.md",
+    "AGENTS.md",
+    "CONTRIBUTING.md",
     "ansible.cfg",
     "continuum.py",
     "requirements.txt",
@@ -137,9 +142,11 @@ def find_missing_references(root: Path = ROOT) -> List[MissingReference]:
     """Return missing repo-local path references from Markdown docs under root/docs."""
     root = root.resolve()
     missing = []
-    for doc_path in sorted((root / "docs").glob("*.md")):
+    for doc_path in sorted((root / "docs").rglob("*.md")):
         rel_doc = doc_path.relative_to(root).as_posix()
-        references = set(iter_doc_references(doc_path)) - historical_references(doc_path.name)
+        references = set(iter_doc_references(doc_path)) - historical_references(
+            doc_path.relative_to(root / "docs").as_posix()
+        )
         for reference in sorted(references):
             if not (root / reference).exists():
                 missing.append(MissingReference(rel_doc, reference))
