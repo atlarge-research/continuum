@@ -14,7 +14,7 @@ Run these from the repository root in the Python environment. The tests exercise
 
 ```sh
 python3 continuum.py --help
-python3 -m unittest tests.unit.test_module_contract_validation tests.integration.test_run_tests
+env PYTHONPATH=. python3 -m unittest tests.unit.test_resolved_experiment tests.unit.test_owned_plan tests.integration.test_example_configs
 ```
 
 ## Run one QEMU guest
@@ -32,7 +32,17 @@ software:
   modules: []
 ```
 
-Run from the checkout with the qualified launcher. Point the example paths to your input and output locations.
+Check the copied files offline from the repository root. This validates composition and planning without provisioning or host admission.
+
+```sh
+python3 -c 'from pathlib import Path
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+plan = prepare_lock(resolve_experiment(Path("/path/to/private/experiment.yaml"))).plan
+print(plan.targets)'
+```
+
+Expect `('infrastructure',)`. With an authorized host allocation and the [required checks](smoke_runner_isolation.md#canonical-multi-host-admission), run from the checkout with the qualified launcher. Substitute the same private input path and a separate output location.
 
 ```sh
 python3 continuum.py /path/to/private/experiment.yaml --output-dir /path/to/private/results

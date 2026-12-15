@@ -22,11 +22,11 @@ Required audit gates include compile, all three shell syntax checks, whitespace,
 
 ## VM-backed work
 
-Actually running `run_tests.py --suite` or `--config` can create VMs and modify retained state. Do not do this from cloud-only/sandbox contexts. For explicitly authorized physical-host work use continuum-smoke-host-runner:
+Actually running `run_tests.py --suite` or `--config` can create VMs and modify retained state. Do not do this from cloud-only/sandbox contexts. For authorized physical work use continuum-smoke-host-runner and prepare the six private experiment mappings in `docs/smoke_runner_isolation.md`.
 
 ```bash
 sh scripts/test/setup_agent_host.sh verify
-sh scripts/test/run_smoke_host.sh operational_regression
+sh scripts/test/run_smoke_host.sh operational_regression --manifest /absolute/private/test-manifest.json
 ```
 
 This is normal-user execution from the live checkout, not the retired separate smoke account or installed hostctl/wrapper. No sudo repo scripts, account creation, dedicated-repo sync or automated ownership repair. Preserve failed artifacts and respect the approved scenario/gates. Suite listing and parser acceptance do not certify runtime support.

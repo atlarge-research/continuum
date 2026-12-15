@@ -1,103 +1,20 @@
-# Network
+# QEMU networking
 
-This file describes the host-side network setup used by Continuum's local QEMU/libvirt provider. It is operational guidance, not part of the YAML schema. For YAML network keys, see `docs/configuration_reference.md`.
+Separate physical attachment from guest link emulation. Record the [host allocation](smoke_runner_isolation.md#canonical-multi-host-admission) and configure the actual `provider.config.bridge`, `gateway` and `ip` values. Check the existing libvirt network, interface addresses, routes, guest and base ranges on every owner. Cross-host guests need a working path between owners. The local default bridge may be isolated.
 
-## When A Bridge Is Needed
-
-A bridge is needed when QEMU VMs must communicate directly across host or physical-machine boundaries. Single-host smoke paths can often use the host's existing libvirt/QEMU setup, but the operational smoke baseline still expects working `virsh`, SSH, and bridge/route discovery.
-
-The dedicated smoke wrapper can preserve explicit overrides when the host setup forwards them:
-
-```bash
-CONTINUUM_QEMU_BRIDGE_NAME=br0
-CONTINUUM_QEMU_BRIDGE_GATEWAY=192.168.100.1
+```sh
+virsh --connect qemu:///system net-list --all
+ip address show
+ip route show
 ```
 
-Use overrides only to describe the real host network. They should not be used to hide broken libvirt or route setup.
+Check coordinator reservations, live inventory, ARP and ping before launch. A silent address can still be occupied. Stop on conflict. If attachment, forwarding, firewall or bridge netfilter policy prevents connectivity, preserve the observations and involve the operator. Do not repair shared host networking from a test or bypass it with fictitious profile values.
 
-## Creating A Bridge On Ubuntu-like Hosts
+## Verify the intended link
 
-The exact netplan file depends on the host. The outline is:
+1. Read the [static profile and pair fields](configuration_reference.md#describe-vms-and-links) or [replay declarations](configuration_reference.md#br23-replay-trace-declarations). Verify the resolved VM IDs, allocation and both traffic directions. Zero delay can still require route evidence.
+2. [Fresh link setup](../modules/infrastructure/qemu/directed_links.py) discovers the actual guest interfaces. It requires a stock root qdisc (`fq_codel`, `pfifo_fast` or `noqueue`) before applying commands. On failure preserve the original state. Never flush an unexpected qdisc. Inspect `ip route get <peer-ip>`, `tc -j qdisc show dev <interface>`, classes and filters through [pinned SSH](vm_debugging_runbook.md).
+3. Inspect the invocation’s `network_validation.json` for allocations, guest bindings, links, interfaces, commands, raw traffic control and requested netperf measurements. Compare the observed policy and measured direction, rate and latency to the plan. A complete capture with `effective_tc_comparison: not_performed` alone cannot establish equivalence. The [retained path](runtime_execution_pipeline.md#continuation-and-cleanup) checks unchanged observations without reapplying policy.
+4. For replay verify `replay_validation.json`, trace identity, management bypass, finite probes where required and cleanup. Read [the study protocol](projects/cellular-network.md). A run without the finite check cannot establish that qualification.
 
-```bash
-# Inspect current interfaces and routes
-ip addr
-ip route
-
-# Inspect existing libvirt networks
-virsh net-list --all
-
-# Back up the current netplan file before editing
-sudo cp /etc/netplan/00-installer-config.yaml /etc/netplan/00-installer-config.yaml.bak
-```
-
-A typical bridge shape is:
-
-```yaml
-network:
-  version: 2
-  ethernets:
-    eno1:
-      dhcp4: false
-      dhcp6: false
-  bridges:
-    br0:
-      interfaces: [eno1]
-      addresses: [192.0.2.10/24]
-      routes:
-        - to: default
-          via: 192.0.2.1
-      nameservers:
-        addresses: [1.1.1.1, 8.8.8.8]
-      parameters:
-        stp: true
-      dhcp4: false
-      dhcp6: false
-```
-
-Apply and verify:
-
-```bash
-sudo netplan generate
-sudo netplan apply
-ip addr show br0
-ip route
-```
-
-## Bridge Netfilter
-
-If VMs cannot reach outside networks even though the bridge exists, check bridge netfilter settings:
-
-```bash
-sudo tee -a /etc/sysctl.conf <<EOF
-net.bridge.bridge-nf-call-ip6tables = 0
-net.bridge.bridge-nf-call-iptables = 0
-net.bridge.bridge-nf-call-arptables = 0
-EOF
-sudo sysctl -p /etc/sysctl.conf
-```
-
-## YAML Network Settings
-
-Active YAML configs set network intent under `infrastructure.network`:
-
-```yaml
-infrastructure:
-  network:
-    emulation: true
-    wireless_preset: 4g
-    overrides: {}
-```
-
-IP range defaults live in environment profiles under `provider.config.ip`:
-
-```yaml
-provider:
-  config:
-    ip:
-      prefix: "192.168"
-      middle: 100
-      middle_base: 90
-```
-
-Do not edit code to replace `br0` for normal runs. Prefer host setup, environment profiles, or the explicit wrapper bridge override variables when the host really uses a different bridge.
+Historical network runs can instead carry `netperf_results_*.ndjson`. Use `python3 scripts/test/verify_network_profiles.py --base-path <base_path>` for those logs. Above 100 Mbps, a positive finite throughput check leaves rate fidelity unresolved. Record actual versions and results.

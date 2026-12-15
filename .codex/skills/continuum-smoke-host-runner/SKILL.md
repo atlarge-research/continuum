@@ -7,9 +7,11 @@ description: Use when preparing or running Continuum QEMU/libvirt host suites, n
 
 Use only on an explicitly authorized physical host. These runs create VMs and mutate retained caches. This is high-trust normal-user execution, not a sandbox.
 
-Read `AGENTS.md`, `docs/smoke_runner_isolation.md`, `docs/rework_release_handoff.md`, both scripts under `scripts/test/` named in the description, and `scripts/test/test_config.json`.
+Read `AGENTS.md`, `docs/smoke_runner_isolation.md`, the selected packet in `docs/rework_kickoff.md`, both scripts under `scripts/test/` named in the description, and `scripts/test/test_config.json`.
 
 ## Current command contract
+
+Prepare the six equivalent private inputs in `scripts/test/test_manifest.json.example` as a separate operator manifest. Check the actual image pins, deployment and address ownership against `docs/smoke_runner_isolation.md`. Only use the live suite after authorization and successful preflight.
 
 Run from the reviewed live checkout as the normal user, never root:
 
@@ -18,12 +20,12 @@ sh scripts/test/setup_agent_host.sh show-config
 sh scripts/test/setup_agent_host.sh verify
 sh scripts/test/run_smoke_host.sh check-prereqs --suite smoke
 sh scripts/test/run_smoke_host.sh check-prereqs --suite benchmark_smoke
-sh scripts/test/run_smoke_host.sh operational_regression
+sh scripts/test/run_smoke_host.sh operational_regression --manifest /absolute/private/test-manifest.json
 ```
 
-Defaults are `$HOME/continuum_smoke` and `$HOME/venvs/continuum/bin/python3`. Preserve explicit `CONTINUUM_SMOKE_BASE_ROOT`/`CONTINUUM_SMOKE_PYTHON` exports for a migrated root; use the concrete exports documented in the host workflow. Setup offers `create-venv` for a new destination, not account/package/helper installation. Verify prerequisites and record clean source revision/status before runtime.
+Defaults are `$HOME/continuum_smoke` and `$HOME/venvs/continuum/bin/python3`. Preserve explicit `CONTINUUM_SMOKE_BASE_ROOT`/`CONTINUUM_SMOKE_PYTHON` exports for a migrated root; check canonical paths and live ownership before reuse. Setup offers `create-venv` for a new destination, not account/package/helper installation. Verify prerequisites and record clean source revision/status before runtime.
 
-The installed hostctl/wrapper and separate-account workflow is retired. Do not sync a dedicated repo, reinstall wrappers, sudo repository code, widen sudoers, or repair ownership automatically. A missing host capability is an operator issue, not permission to add privileges. Follow explicit approved migration gates before retiring old accounts, private homes or UID/ACL entries.
+The installed hostctl/wrapper and separate-account workflow is retired. Do not sync a dedicated repo, reinstall wrappers, sudo repository code, widen sudoers, or repair ownership automatically. A missing host capability is an operator issue, not permission to add privileges. The account migration is complete. Any new identity or permission changes require separate authority.
 
 ## Retained evidence
 

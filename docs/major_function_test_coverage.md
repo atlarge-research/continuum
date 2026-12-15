@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This is the tracked Phase-F audit for major runtime, parser, planner, infrastructure, application, and e2e-runner functions.
+This manual manifest records selected functions and test intent. Its guard checks the inventory. It cannot establish execution coverage or prove the complete rework path. See the [testing strategy](operational_testing_strategy.md#agreed-testing-changes) for retention and review.
 
 The executable source of truth is `scripts/test/coverage_manifest.json`. The broad cloud-safe gate is `scripts/test/run_cloud_static_audit.sh`, and the manifest-specific guard is `tests/unit/test_coverage_manifest.py`. That unit test validates that:
 
@@ -14,7 +14,7 @@ The executable source of truth is `scripts/test/coverage_manifest.json`. The bro
 
 ## Current Coverage Shape
 
-The audit covers these active major surfaces:
+The manifest includes these areas across current and transitional code.
 
 1. YAML loading, profile composition, schema validation, domain validation, selector/scope handling, module contracts, runtime option validation, image requirements, config access, lock writing, and resume-contract integrity.
 2. Runtime state persistence, QEMU base-image integrity, bridge/gateway discovery, Ansible inventory/group-vars generation, network validation artifacts, resource-manager planning, and application runtime helpers.

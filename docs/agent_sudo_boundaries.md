@@ -6,15 +6,15 @@ The previous separate smoke account, dedicated repo sync and installed `continuu
 
 ## Ordinary runtime
 
-Use `sh scripts/test/setup_agent_host.sh verify` and `sh scripts/test/run_smoke_host.sh <scenario>` as your normal user. These scripts create no account, sudoers rule or installed helper and perform no privilege escalation. Libvirt/KVM and Docker group access are high trust; normal-user execution is not isolation from the operator's home or credentials.
+Use `sh scripts/test/setup_agent_host.sh verify` and `sh scripts/test/run_smoke_host.sh <scenario>` as your normal user. These scripts create no account, sudoers rule or installed helper and perform no privilege escalation. Libvirt/KVM and Docker access are high trust. Treat the operator’s home and credentials as exposed to code the user runs.
 
 Do not grant blanket sudo, sudo shell/interpreter access, CAP_FOWNER or automatic recursive ownership repair. Never execute mutable repository Python/shell/Ansible code as root. Guest provisioning's existing privilege model is distinct from controller-side script execution.
 
-## Approved one-time migration
+## Completed migration
 
-The user explicitly authorized migration to matthijs on node4 and node3, private evidence preservation and removal of the old account/helpers after replacement verification. Existing host administrative access was discovered, not newly granted. Keep one-time administration bounded to reviewed exact paths and identities, using trusted system commands with explicit arguments. Do not turn it into product host-management or recovery machinery.
+On node4 and node3, replacement verification, private snapshots and scoped numeric UID/GID and ACL audits preceded retirement of the old smoke accounts, private groups and installed helpers. Root-private backups were recorded under `/var/lib/continuum-retired-20261027-node4` and the node3 counterpart. Protected container-store references were out of scope. See `git show 8373ad2:docs/rework_release_handoff.md` around line 1821. This one-time authorization is spent.
 
-Before identity changes, freeze numeric path metadata, modes and ACLs, preserve private old-home and helper snapshots, verify archive contents/checksums and record excluded disks. Preserve valid peer disk metadata through runtime validation. Before deleting an account, audit its remaining owned paths and named/default ACLs, resolve only approved exact targets, and reconfirm that no process/domain needs it. Removing account records while leaving live numeric UID/ACL references risks future UID reuse.
+Any new administrative action requires separate authority. Before an identity change preserve numeric path metadata, ownership, modes, named and default ACLs, archive checksums, verified contents and disk exclusions. Check every process and domain that could depend on the exact identity. Residual UID or ACL grants can become active on UID reuse. Keep this operator work outside the framework.
 
 ## Sandbox differences
 
