@@ -28,8 +28,12 @@ class WasmStartupNativeTests(unittest.TestCase):
                  'json': json, 'os': os, 'selectors': selectors, 'sys': sys,
                  'subprocess': subprocess, 'time': time, 'remaining': remaining,
                  'deadline': time.monotonic()+seconds, 'out': {'records': []}}
-        exec(compile(program[start:stop], '<startup-query-wave>', 'exec'), scope)
+        self._execute(program[start:stop], scope)
         return scope
+
+    @staticmethod
+    def _execute(program, scope):
+        exec(compile(program, '<startup-observer>', 'exec'), scope)
 
     def process_args(self, code, *args):
         return [sys.executable, '-B', '-c', code, *args]
@@ -187,6 +191,14 @@ def observe(program, request):
             self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
             self.assertEqual(len(timed['records']), 18 if failure else 59)
 
+    @staticmethod
+    def _run_observer(program, request, **scope):
+        stdout = io.StringIO()
+        with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
+              contextlib.redirect_stdout(stdout)):
+            exec(program, scope)
+        return json.loads(stdout.getvalue())
+
     def test_mapped_crun_startup400_wave_preserves_mapped_process_operands(self):
         stub = """
 def external_wave(calls):
@@ -216,11 +228,7 @@ def observe(program, request):
                 with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                     run = run_fixture(Path(tmp))
                     run.arm, run.count = arm, 400
-                    stdout = io.StringIO()
-                    with patch.object(sys, 'stdin', io.StringIO(json.dumps(
-                            {**request, 'action': action}))), contextlib.redirect_stdout(stdout):
-                        exec(program, {})
-                    document = json.loads(stdout.getvalue())
+                    document = self._run_observer(program, {**request, 'action': action})
                     self.assertNotIn('error_type', document)
                     self.assertNotIn('worker_monotonic_ns', document)
                     if action == 'bind':
@@ -262,6 +270,236 @@ def observe(program, request):
         scope['retain'](record, tasks, b'')
         self.assertEqual(base64.b64decode(record['stdout']), tasks)
         self.assertGreater(scope['remaining'], 0)
+
+    def _digests(self):
+        scope = {'deadline': time.monotonic()+10, 'time': time, 'os': os,
+                 'contextlib': contextlib}
+        self._execute(runtime.DENSE_GROUP_DIGESTS, scope)
+        self.addCleanup(scope['descriptors'].close)
+        return scope
+
+    def test_group_reuses_only_a_pinned_inode_and_hashes_from_zero_twice(self):
+        """Hold actual stream identities, even across closed readers and alias paths."""
+        scope = self._digests()
+        data = b'12345678'*10001
+        expected = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/'binary'
+            path.write_bytes(data)
+            alias = Path(tmp)/'alias'
+            alias.hardlink_to(path)
+            twin = Path(tmp)/'same-size'
+            twin.write_bytes(b'0'*len(data))
+            with patch.object(os, 'pread', wraps=os.pread) as reads:
+                with path.open('rb') as stream:
+                    stream.seek(42)
+                    self.assertEqual(scope['group_digest'](stream), expected)
+                    self.assertEqual(stream.tell(), 42)
+                first = reads.call_count
+                self.assertGreater(first, 0)
+                with alias.open('rb') as stream:
+                    self.assertEqual(scope['group_digest'](stream), expected)
+                self.assertEqual(reads.call_count, first)
+                with twin.open('rb') as stream:
+                    twin_digest = scope['group_digest'](stream)
+                    self.assertNotEqual(twin_digest, expected)
+                self.assertEqual(reads.call_count, 2*first)
+                self.assertEqual(scope['verify_group'](), 3)
+                self.assertEqual(reads.call_count, 4*first)
+                pinned = {call.args[0] for call in reads.call_args_list}
+                self.assertEqual(len(pinned), 2)
+                scope['descriptors'].close()
+                for fd in pinned:
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+
+    def test_group_rejects_changed_files_partial_reads_and_expiry(self):
+        """A missing byte, stale stamp, differing final hash or late read fails the group."""
+        for fault in ('changed', 'short', 'rehash', 'expired', 'mode'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                scope = self._digests()
+                path = Path(tmp)/'file'
+                path.write_bytes(b'example')
+                with path.open('rb') as stream:
+                    if fault == 'short':
+                        with patch.object(os, 'pread', return_value=b''), self.assertRaises(
+                                AssertionError):
+                            scope['group_digest'](stream)
+                        continue
+                    scope['group_digest'](stream)
+                    if fault == 'rehash':
+                        with (patch.object(os, 'pread', side_effect=[b'changed', b'']),
+                              self.assertRaisesRegex(AssertionError, 'digest changed')):
+                            scope['verify_group']()
+                    else:
+                        if fault == 'expired':
+                            scope['deadline'] = 0
+                        elif fault == 'mode':
+                            path.chmod(0o400)
+                        else:
+                            original = path.stat()
+                            path.write_bytes(b'changed')
+                            os.utime(path, ns=(original.st_atime_ns,
+                                               original.st_mtime_ns-1_000_000_000))
+                        with self.assertRaises(AssertionError):
+                            scope['group_digest'](stream)
+                        with self.assertRaises(AssertionError):
+                            scope['verify_group']()
+
+    def test_group_holds_at_most_four_files(self):
+        """A fifth distinct inode cannot grow the descriptor allowance."""
+        scope = self._digests()
+        with tempfile.TemporaryDirectory() as tmp:
+            for index in range(5):
+                path = Path(tmp)/str(index)
+                path.write_bytes(b'content')
+                with path.open('rb') as stream:
+                    if index < 4:
+                        scope['group_digest'](stream)
+                    else:
+                        with self.assertRaises(AssertionError):
+                            scope['group_digest'](stream)
+
+    def test_grouped_wasmtime_binds_wave_maps_before_final_census(self):
+        """Check exact group admission, wave operands, timing bounds and failure retention."""
+        self.assertEqual(hashlib.sha256(
+            runtime.DENSE_STARTUP_400_WASMTIME_NATIVE.encode()).hexdigest(),
+            'eb34f66eda45fb03ad30bfa83481539c1488cf04bce666c5f0b5aaec209e5664')
+        observer = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
+        for inline in (runtime.DENSE_GROUP_CENSUS, runtime.DENSE_GROUP_EXECUTABLE,
+                       runtime.DENSE_GROUP_WASMTIME_PROCESS):
+            self.assertIn(repr(inline), observer)
+            self.assertIn("group_digest(", inline)
+            compile(inline, '<grouped-reader>', 'exec')
+        self.assertEqual(runtime.DENSE_GROUP_CENSUS.count("digest=h.hexdigest()"), 1)
+        self.assertNotIn("group_digest", runtime.DENSE_GROUP_RUNTIME)
+        self.assertIn("deadline=time.monotonic()+30;remaining=3*1024*1024", observer)
+        self.assertIn("len(q['sandboxes'])<=24", runtime.DENSE_GROUP_RUNTIME)
+        self.assertIn("len(q['processes'])<=72", runtime.DENSE_GROUP_RUNTIME)
+        stub = """
+def external_wave(calls):
+    assert 1 <= len(calls) <= 4
+    out['records'].extend(calls)
+    return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)}} for args in calls]
+def external(args):
+    out['records'].append(args)
+def observe(program, request):
+    kind = {WASMTIME_EXEC: 'exe', WASMTIME_MAP: 'map', READER: 'read', RUNTIME: 'runtime'}
+    out['records'].append([kind[program], request])
+    if program == WASMTIME_EXEC:
+        group_digest(stream)
+        if request['pid'] == expired:
+            raise FileNotFoundError('expired')
+        return {'start_ticks': request['pid']+10}
+"""
+        tail = observer.index('\ntry:', observer.index('def observe('))
+        program = compile(observer[:tail]+stub+observer[tail:], '<wasmtime-group>', 'exec')
+
+        def observe(width, *, action='bind', arm='crun-wasmtime', expired=None, fail_close=False):
+            request = {'action': action, 'arm': arm, 'pods': [
+                {'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
+                 'container_id': f'{i:064x}'} for i in range(1, width+1)]}
+            with tempfile.TemporaryFile() as stream:
+                stream.write(b'live executable')
+                stream.flush()
+                closed = []
+                real_close = os.close
+
+                def close(fd):
+                    real_close(fd)
+                    closed.append(fd)
+                    if fail_close:
+                        raise OSError('injected close error')
+
+                with patch.object(os, 'close', side_effect=close):
+                    result = self._run_observer(program, request, expired=expired, stream=stream)
+                self.assertEqual(len(closed), 1)
+                with self.assertRaises(OSError):
+                    os.fstat(closed[0])
+                return result
+
+        for width in (9, 24):
+            result = observe(width)
+            self.assertNotIn('error_type', result)
+            self.assertEqual(result['digest_reads'], width)
+            rows = result['records']
+            self.assertEqual(len(rows), 7*width+3+(width+3)//4)
+            self.assertEqual(rows[0], ['crictl', 'info'])
+            self.assertEqual(rows[-2][-2:], ['tasks', 'list'])
+            self.assertEqual(rows[-1][0], 'runtime')
+            self.assertEqual(rows[-1][1]['task_pids'], list(range(1, width+1)))
+            for i, first in enumerate(range(1, width+1, 4)):
+                end = min(first+4, width+1)
+                self.assertEqual(rows[7*(end-1)+1+i], ['map', {'processes': {
+                    f'{pid:064x}': {'pid': pid, 'start_ticks': pid+10}
+                    for pid in range(first, end)}}])
+        failed = observe(9, fail_close=True)
+        self.assertEqual(failed['error_type'], 'OSError')
+        self.assertNotIn('digest_reads', failed)
+        failed = observe(24, expired=5)
+        self.assertNotIn('digest_reads', failed)
+        self.assertEqual(failed['error_type'], 'FileNotFoundError')
+        self.assertEqual(failed['records'][-1], ['exe', {'action': 'process', 'pid': 5}])
+        for options in ({'width': 8}, {'width': 25}, {'width': 9, 'action': 'logs'},
+                        {'width': 9, 'arm': 'crun-wamr'}):
+            with self.subTest(options=options), self.assertRaises(AssertionError):
+                observe(**options)
+
+    def test_large_stdout_is_exclusive_to_the_grouped_wasmtime_worker(self):
+        """Only the exact grouped worker command gets the larger stdout allowance."""
+        group = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
+        original = runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
+        for count, memory, arm, worker, program, allowed in (
+                (400, False, 'crun-wasmtime', True, group, True),
+                (400, False, 'crun-wasmtime', False, group, False),
+                (400, False, 'crun-wasmtime', True, original, False),
+                (400, False, 'crun-wamr', True, group, False),
+                (400, True, 'crun-wasmtime', True, group, False),
+                (100, False, 'crun-wasmtime', True, group, False)):
+            with self.subTest(count=count, memory=memory, arm=arm, worker=worker,
+                              grouped=program == group), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.count, run.memory, run.arm = count, memory, arm
+                argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program)
+                raw = b'x'*(runtime.NATIVE_STREAM_LIMIT+1) if allowed else b'{}'
+                with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')) as call:
+                    self.assertEqual(run.command(run.worker if worker else run.controller, argv),
+                                     raw)
+                self.assertEqual(call.call_args.kwargs.get('stdout_limit'),
+                                 runtime.DENSE_400_LIST_LIMIT if allowed else None)
+                if allowed:
+                    self.assertEqual(call.call_args.kwargs['stream_limit'],
+                                     runtime.NATIVE_STREAM_LIMIT)
+                    self.assertGreater(run.native_bytes, len(raw))
+
+    def test_grouped_wasmtime_owner_keeps_terminal_and_memory_bounds(self):
+        """Limit the larger envelope to the live startup action."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            run.arm, run.count = 'crun-wasmtime', 400
+            rows = [pod_reply(run, index) for index in range(25)]
+            run.serial = 1
+            reply = run.save('command-0001.stdout', b'{"records":[{}]}')
+            with patch.object(run, 'command', return_value=reply) as command:
+                for width in (8, 9, 24):
+                    if width > 8:
+                        with self.assertRaisesRegex(ValueError, 'digest'):
+                            run.dense_capture(rows[:width], 'bind')
+                        command.return_value = json.dumps({
+                            'records': [{}], 'digest_reads': 4*width+1}).encode()
+                    run.dense_capture(rows[:width], 'bind')
+                    self.assertEqual(command.call_args.args[1][-1],
+                        runtime.DENSE_STARTUP_400_WASMTIME_GROUP if width > 8
+                        else runtime.DENSE_STARTUP_400_WASMTIME_NATIVE)
+                    self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
+                command.return_value = json.dumps({'records': [{}]*193}).encode()
+                with self.assertRaisesRegex(ValueError, 'incomplete'):
+                    run.dense_capture(rows[:24], 'bind')
+                for width, action, memory in ((25, 'bind', False), (9, 'logs', False),
+                                              (9, 'bind', True)):
+                    run.memory = memory
+                    with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                        run.dense_capture(rows[:width], action)
 
     def test_owner_preserves_timed_transport_attempt_with_partial_stdout(self):
         argv = ('sudo','-n','/usr/bin/python3','-I','-B','-c',

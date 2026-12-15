@@ -2,6 +2,26 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## R12 crun Wasmtime startup at 400 Pods · December 15, 2026
+
+Three ordinary CLI development runs used the [same case](../projects/wasm-memory/r12-crun-wasmtime-pods400.yaml), private pinned Wasmtime 23.0.1 inputs, stock Metrics Server and two eight-vCPU, 100-GiB Jammy guests on node2. All kept 400 requested completions, a 60-second hold and a 300-second deadline. The [collector](../projects/wasm-memory/README.md) now checks up to 24 pending Pods in order of start, taking executable and mapped-file observations in waves of four. A group can reuse the hash of an open file only while its identity and metadata match. The worker rehashes each held file from byte zero before closing it. The concluding task census, per-Pod identity checks and guarded cleanup remain mandatory.
+
+| Invocation | Source on base `125f5ee` | CLI seconds | Live bindings | Peak sampled Running | Result |
+| --- | --- | ---: | ---: | ---: | --- |
+| `df6412da-1f60-4992-86f7-6bb933b07fb7` | Unchanged commit | 1,204.846 | 198 | 274 | A Running CRI reply preceded a missing executable for PID 42541 in command 105. |
+| `0f1495ce-a38f-41dc-a934-5887cd46979b` | Tree `48ab370e2bb35942ffb55d33d46b0cc523aa8d66` | 1,332.025 | 291 | 394 | Grouping alone left 18 missing and two stopped application tasks in command 81. |
+| `c532dc53-08ac-472b-afdc-5d2f406a6823` | Tree `3549abd36921570073b2338068a92a03624d100f` | 1,229.955 | 400 | 386 | Grouping and bounded file reuse passed. |
+
+The third run's exact-source replay verified 2,225 artifact pins, 21 live batches including 18 larger than eight, 400 application starts, 400 completions in 50 terminal batches and absence of 1,200 captured process generations. It verified the worker program SHA-256 `2d12161e3e7a3b5e3eb319e25983eca69700c0321a6901e764e27721e0421c9c`, every mapped wave, runtime and RuntimeClass custody, UID-guarded deletion, API and CRI absence, and teardown. The maximum elapsed time from the earliest native start marker in a batch to its first process observation was 42.138 seconds on the worker clock. This diagnostic leaves submission-to-last-start timing, simultaneous occupancy of 400 Pods, memory sampling, scientific interpretation and frozen acceptance open.
+
+Each failed run also verified API and CRI absence and all captured process generations. The first lacked generation evidence for 202 Pods and the second for 109, so both cleanup results remain held. All three removed the two test guests, nine seed paths, guest pins and owned registry without changing the protected inventory or shared registry. The first network checks observed cached addresses. Fresh checks on four hosts cleared all three addresses.
+
+| Private SCOPE child | Native archive SHA-256 | Exact-source replay SHA-256 |
+| --- | --- | --- |
+| `r12-wasmtime-startup400-node2-20261215.LZgVU9cX` | `c2a0795d7438a5c39a5ce0e90988d4653ac612bf71eb69a1c1fe5986576f866b` | `f21507f75e53b1a16ffae631193e36608cc376a481db5c3215468516750352bc` with supplemental absence checks |
+| `r12-wasmtime-startup400-group-node2-20261215.QmP9rTVq` | `975caaa72a211a02bf5735922422c9b5f3275fdbf090b930556e3c34527a92c2` | `82882e2b481b5197c570b7d681c680b38aed5b6909020c9da6e548a339a76111` |
+| `r12-wasmtime-startup400-digests-node2-20261215.ndnUbNWD` | `e5fb3a3e9faf237707df5ba7938076d909613d40b80ffaaaf9721e6bec2e9926` | `a332bf8f7980775f5d5fd2b3e242dbd588742bb8fc34fd2c18dd72202dce6120` |
+
 ## R12 private memory operands · December 15, 2026
 
 [Optional memory export](../projects/wasm-memory/README.md) replayed five archived private captures offline. All five default reports matched their prior values. The ten-Pod Python/runc run `a752fcc6-1af7-401b-8e72-f3598404c1fb` supplied 102 rows checked against the paired native streams and runtime identities. The Python/runc repeat at 100 Pods supplied 1,034 rows, Python/runc at 400 supplied 3,632 and crun/WAMR at 400 supplied 3,636. All fields shared with the independent dense tables matched. Those original SCOPE tables are `r12-memory-operands-20261127.cAXq6cNG/operands.jsonl` with SHA-256 `bd09d01d8d77d0b49a13f532489b6f28280931557b94cdbc16657655e91e7dd3` and `r12-wamr400-memory-operands-20261130.Ecfrv3Qp/operands.jsonl` with SHA-256 `cf5d52b8f8522bb63ae6aa35a9cb067f29d4c7c46a06ea36f97c837f0be5d82d`. The WAMR archive retains the source commit and RuntimeClass UID separately.

@@ -659,6 +659,102 @@ DENSE_STARTUP_400_WASMTIME_NATIVE = _dense_crun_native(
 DENSE_WASMER_NATIVE = _dense_crun_native('crun-wasmer', WASMER_EXECUTABLE, DENSE_WASMER_PROCESS)
 
 
+# Share one task and daemon census across several four-Pod query waves. Read each
+# wave's mapped inodes while the matching executable observations are still fresh.
+DENSE_GROUP_RUNTIME = NATIVE.replace(
+    "1<=len(q['sandboxes'])<=10", "9<=len(q['sandboxes'])<=24").replace(
+    "len(q['processes'])<=30", "len(q['processes'])<=72")
+
+
+# A group can reopen the same crun, library, daemon and shim many times. Keep
+# each original inode open until the end of this one worker request. A second
+# complete hash guards the interval. Positional reads leave shared offsets alone.
+DENSE_GROUP_DIGESTS = r'''
+import hashlib,stat
+descriptors = contextlib.ExitStack()
+held = {}
+digest_reads = 0
+
+def file_stamp(fd):
+    info = os.fstat(fd)
+    assert stat.S_ISREG(info.st_mode) and 0 < info.st_size <= 256*1024*1024
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, info.st_ctime_ns)
+
+def hash_open(fd, stamp):
+    assert file_stamp(fd) == stamp
+    digest = hashlib.sha256()
+    offset, size = 0, stamp[2]
+    while offset < size:
+        assert time.monotonic() < deadline, 'group hash deadline'
+        block = os.pread(fd, min(65536, size-offset), offset)
+        assert block, 'group file ended early'
+        digest.update(block)
+        offset += len(block)
+    assert offset == size and not os.pread(fd, 1, size) and file_stamp(fd) == stamp
+    return digest.hexdigest()
+
+def group_digest(stream):
+    global digest_reads
+    assert time.monotonic() < deadline, 'group digest deadline'
+    fd = stream.fileno()
+    stamp = file_stamp(fd)
+    key = stamp[:2]
+    if key not in held:
+        assert len(held) < 4, 'group file count exceeded'
+        pinned = os.dup(fd)
+        descriptors.callback(os.close, pinned)
+        held[key] = (pinned, stamp, hash_open(pinned, stamp))
+    pinned, original, digest = held[key]
+    assert stamp == original == file_stamp(pinned) == file_stamp(fd), 'group file changed'
+    digest_reads += 1
+    return digest
+
+def verify_group():
+    for pinned, original, digest in held.values():
+        assert hash_open(pinned, original) == digest, 'group digest changed'
+    return digest_reads
+'''
+
+
+DENSE_GROUP_EXECUTABLE = WASMTIME_EXECUTABLE.replace(
+    'expected_hash=digest(expected);actual_hash=digest(actual)',
+    'expected_hash=group_digest(expected);actual_hash=group_digest(actual)')
+DENSE_GROUP_WASMTIME_PROCESS = DENSE_WASMTIME_PROCESS.replace(
+    'digest=hashlib.sha256(stream.read(15371208+1)).hexdigest()', 'digest=group_digest(stream)')
+# Only the daemon and shims use this helper. Hash configured runc separately.
+DENSE_GROUP_CENSUS = DENSE_GROUP_RUNTIME.replace(
+    'h=hashlib.sha256()\n'
+    "        for chunk in iter(lambda:stream.read(65536),b''): h.update(chunk)\n"
+    '        digest=h.hexdigest()', 'digest=group_digest(stream)', 1)
+
+
+def _wasmtime_startup_group():
+    """Derive a bind-only observer without changing the prior eight-Pod programs."""
+    program = DENSE_STARTUP_400_WASMTIME_NATIVE.replace(repr(NATIVE), repr(DENSE_GROUP_CENSUS))
+    program = program.replace(repr(WASMTIME_EXECUTABLE), repr(DENSE_GROUP_EXECUTABLE))
+    program = program.replace(repr(DENSE_WASMTIME_PROCESS), repr(DENSE_GROUP_WASMTIME_PROCESS))
+    program = program.replace('exec(program,{})', "exec(program,{'group_digest':group_digest})")
+    program = program.replace("q['action'] in ('bind','logs')", "q['action']=='bind'")
+    program = program.replace("1<=len(q['pods'])<=8", "9<=len(q['pods'])<=24")
+    program = program.replace("deadline=time.monotonic()+15;remaining=1024*1024",
+                              "deadline=time.monotonic()+30;remaining=3*1024*1024")
+    mapping = "        observe(WASMTIME_MAP, {'processes': processes})\n"
+    program = program.replace(mapping, '')
+    census = "    if q['action'] == 'bind':\n        external(['ctr',"
+    program = program.replace(census, mapping+"        processes = {}\n"+census)
+    start = program.index('\ntry:\n', program.index('def observe('))
+    stop = program.index('\nexcept BaseException as error:out[', start)
+    body = program[start+len('\ntry:\n'):stop]
+    nested = '\n'.join('    '+line for line in body.splitlines() if line)
+    return (program[:start]+DENSE_GROUP_DIGESTS+"\ntry:\n    with descriptors:\n"+nested+
+            "\n        reads = verify_group()\n"
+            "    assert time.monotonic() < deadline, 'group close deadline'\n"
+            "    out['digest_reads'] = reads"+program[stop:])
+
+
+DENSE_STARTUP_400_WASMTIME_GROUP = _wasmtime_startup_group()
+
+
 def _dense_shim_runtime(arm, shim_path):
     """Keep the original host-shim checks, charging only relevant candidate rows."""
     program = NATIVE[:NATIVE.index('        sys.exit(0)')]
@@ -1134,6 +1230,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return self.scoped_startup_100 or (self.dense_startup_400 and self.arm == 'crun-wasmtime')
 
     @property
+    def startup_bind_limit(self):
+        """Only live Wasmtime startup400 can share checks across more than eight Pods."""
+        return 24 if self.dense_startup_400 and self.arm == 'crun-wasmtime' else 8
+
+    @property
     def dense_400(self):
         """Apply the separate native bounds for the admitted 400-Pod workloads."""
         return self.dense_startup_400 or (self.dense_memory and self.count == 400)
@@ -1239,7 +1340,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         elif self.dense_400:
             transport['stream_limit'] = NATIVE_STREAM_LIMIT
             owned = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
-            if (guest == self.controller and tuple(arguments) == (*memory_clock.KUBE,
+            grouped = (self.startup_bind_limit > 8 and guest == self.worker and tuple(
+                arguments) == ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                               DENSE_STARTUP_400_WASMTIME_GROUP))
+            if grouped or (guest == self.controller and tuple(arguments) == (*memory_clock.KUBE,
                     'get', 'pods', '-l', owned, '-o', 'json')):
                 transport['stdout_limit'] = DENSE_400_LIST_LIMIT
                 stdout['stream_limit'] = DENSE_400_LIST_LIMIT
@@ -1611,8 +1715,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """One bounded physical command; validators consume its retained replies exactly once."""
         require((self.scoped_startup_native
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
-                and 1 <= len(rows) <= 8,
+                and 1 <= len(rows) <= (self.startup_bind_limit if action == 'bind' else 8),
                 'dense native batch outside selected scope')
+        grouped = len(rows) > 8
         require(action in ('bind', 'logs'), 'unknown dense batch action')
         pods = []
         for row in rows:
@@ -1636,17 +1741,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if self.arm == 'crun-wamr':
                 observer = DENSE_STARTUP_400_WAMR_NATIVE
             elif self.arm == 'crun-wasmtime':
-                observer = DENSE_STARTUP_400_WASMTIME_NATIVE
+                observer = (DENSE_STARTUP_400_WASMTIME_GROUP if grouped
+                            else DENSE_STARTUP_400_WASMTIME_NATIVE)
             else:
                 observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
                             else DENSE_STARTUP_400_NATIVE)
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
-            payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}), timeout=20)
+            payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}),
+            timeout=35 if grouped else 20)
         serial = self.serial
         document = analysis.decode(raw)
         require('error_type' not in document and isinstance(document['records'], list)
-                and 1 <= len(document['records']) <= 64, 'dense native batch incomplete')
+                and 1 <= len(document['records']) <= (192 if grouped else 64),
+                'dense native batch incomplete')
         records, consumed = document['records'], set()
         observers = {raw_trace.NATIVE: DENSE_READER, WAMR_PROCESS: DENSE_WAMR_PROCESS,
                      WASMEDGE_PROCESS: DENSE_WASMEDGE_PROCESS,
@@ -1655,7 +1763,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         shim_runtime = {'shim-wasmtime': DENSE_SHIM_WASMTIME_RUNTIME,
                         'shim-wasmer': DENSE_SHIM_WASMER_RUNTIME,
                         'shim-wasmedge': DENSE_SHIM_WASMEDGE_RUNTIME}.get(self.arm)
-        if shim_runtime:
+        if grouped:
+            require(type(document.get('digest_reads')) is int
+                    and document['digest_reads'] == 4*len(rows)+1,
+                    'group digest coverage differs')
+            observers[NATIVE] = DENSE_GROUP_CENSUS
+            observers[WASMTIME_EXECUTABLE] = DENSE_GROUP_EXECUTABLE
+            observers[WASMTIME_PROCESS] = DENSE_GROUP_WASMTIME_PROCESS
+        elif shim_runtime:
             observers[NATIVE] = shim_runtime
         def command(guest, arguments, *, payload=None, **_kwargs):
             expected = list(arguments)
@@ -2025,8 +2140,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 if (self.dense_startup_400
                         or self.scoped_startup_100 and self.arm == 'crun-wasmedge'):
                     pending.sort(key=dense_running_priority)
-                for offset in range(0, len(pending), 8):
-                    batch = pending[offset:offset+8]
+                width = self.startup_bind_limit
+                for offset in range(0, len(pending), width):
+                    batch = pending[offset:offset+width]
                     if self.dense_startup_400 and self.arm == 'runc-python':
                         self.timed_startup_bind(batch, pod_list)
                     else:
@@ -2121,6 +2237,24 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'worker lacks ten pod slots')
         return rows
 
+    def mapped_processes(self, processes, boot, *, grouped):
+        """Join exact application handles in the same waves used by the worker."""
+        program = {'crun-wasmtime': WASMTIME_PROCESS, 'crun-wasmer': WASMER_PROCESS,
+                   'crun-wasmedge': WASMEDGE_PROCESS, 'crun-wamr': WAMR_PROCESS}[self.arm]
+        width = 4 if grouped else len(processes)
+        items = list(processes.items())
+        mapped = {}
+        for offset in range(0, len(items), width):
+            wave = dict(items[offset:offset+width])
+            request = {cid: {'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
+                       for cid, row in wave.items()}
+            observed = json.loads(self.command(self.worker,
+                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program),
+                payload=canonical_json({'processes': request})))
+            check_wamr_processes(observed, wave, boot, arm=self.arm)
+            mapped.update(observed['processes'])
+        return mapped
+
     def bind(self, rows, *, expected_count=10, native_batch=False, after=False):
         """Join current API UIDs through CRI/ctr to runtime daemons and live task handles."""
         # pylint: disable=too-many-locals
@@ -2129,7 +2263,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(expected_count == 10 if not native_batch else
                 (self.scoped_startup_native
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
-                and 1 <= expected_count == len(rows) <= 8, 'native binding batch bound differs')
+                and 1 <= expected_count == len(rows) <= self.startup_bind_limit,
+                'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
         config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
@@ -2352,20 +2487,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                           all_tasks if native_pause else processes).values()},
                       sandbox_processes=sandbox_processes)
         if self.arm in ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
-            program = (WASMTIME_PROCESS if self.arm == 'crun-wasmtime' else
-                       WASMER_PROCESS if self.arm == 'crun-wasmer' else
-                       WASMEDGE_PROCESS if self.arm == 'crun-wasmedge' else WAMR_PROCESS)
-            observed = json.loads(self.command(self.worker,
-                ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program),
-                payload=canonical_json({'processes': {cid: {'pid': process['host_pid'],
-                    'start_ticks': process['start_ticks']}
-                    for cid, process in processes.items()}})))
-            check_wamr_processes(observed, processes, boot, arm=self.arm)
+            mappings = self.mapped_processes(processes, boot,
+                                             grouped=native_batch and expected_count > 8)
             for cid, process in processes.items():
                 engine = {'crun-wasmtime': 'wasmtime', 'crun-wasmer': 'wasmer',
                           'crun-wasmedge': 'wasmedge'}.get(
                     self.arm, 'wamr')
-                mapped = observed['processes'][cid]
+                mapped = mappings[cid]
                 if (native_batch and self.scoped_startup_native
                         or self.memory and self.arm == 'crun-wasmtime'):
                     maps = mapped.get('maps')
@@ -2733,9 +2861,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         raw = (self.directory/batch['proof']['file']).read_bytes()
                         require(hashlib.sha256(raw).hexdigest() == batch['proof']['sha256'],
                                 'dense cleanup proof changed')
+                        proof = analysis.decode(raw)
+                        grouped = (self.startup_bind_limit > 8
+                                   and len(proof['application_processes']) > 8)
                         gone = json.loads(self.command(self.worker,
-                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
-                            payload=dense_cleanup_payload(analysis.decode(raw))))
+                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                             DENSE_GROUP_RUNTIME if grouped else NATIVE),
+                            payload=dense_cleanup_payload(proof)))
                         require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
                                 'dense cleanup boot changed')
                         all_gone = all_gone and gone['absent'] is True

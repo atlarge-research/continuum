@@ -677,6 +677,87 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             self.assertTrue(run.cleanup_rebind_incomplete)
             self.assertEqual(run.dense_batches, [])
 
+    def test_grouped_wasmtime_startup400_joins_every_wave_and_current_task(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for width in (9, 24):
+            observed = self._bind_ten('crun-wasmtime', dense=True, batch_size=width,
+                                      realistic=True, cohort=400)
+            self.assertEqual(observed['records'], 7*width+3+(width+3)//4)
+            self.assertLess(observed['decoded_bytes'], 3*1024**2)
+            self.assertLess(observed['receipt_bytes'], runtime.DENSE_400_LIST_LIMIT)
+        for mutation in ('library', 'raw-map-inode', 'pause-task', 'dense-extra',
+                         'dense-error', 'runtime-owner', 'dense-route', 'missing-map',
+                         'shift-map', 'task-overlap'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('crun-wasmtime', mutation, dense=True, batch_size=24, cohort=400)
+
+    def test_grouped_wasmtime_startup400_binds_oldest_first_and_preserves_partial_tail(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wasmtime', count=400)
+            rows = [pod_reply(run, index) for index in reversed(range(31))]
+            for index, row in enumerate(reversed(rows)):
+                state = row['status']['containerStatuses'][0]['state']['running']
+                state['startedAt'] = f'2026-12-15T14:00:{index:02d}Z'
+            created = job_reply(run)
+            batches = []
+
+            def kube(*args, **_kwargs):
+                return b'{"items":[]}' if args[0] == 'get' else json.dumps(created).encode()
+
+            def bind(batch):
+                batches.append([row['metadata']['name'] for row in batch])
+                if len(batches) == 2:
+                    raise ValueError('second native batch reached')
+
+            with (patch.object(run, 'dense_capacity'),
+                  patch.object(run, 'get_job', side_effect=[None, created]),
+                  patch.object(run, 'kube', side_effect=kube),
+                  patch.object(run, 'pods', return_value=rows),
+                  patch.object(run, 'dense_bind', side_effect=bind),
+                  self.assertRaisesRegex(ValueError, 'second native batch reached')):
+                run.execute()
+            names = [f'r12-pod-{index}' for index in range(31)]
+            self.assertEqual(batches, [names[:24], names[24:]])
+
+    def test_grouped_wasmtime_checks_generations_from_each_retained_proof_on_hold(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wasmtime', count=400, uid=UID)
+            run.nodes = {2: {'boot_id': UID}}
+            for size in (24, 8):
+                keys = [f'{size}-{i}' for i in range(size)]
+                proof = {'application_processes': {}, 'sandbox_processes': {},
+                         'runtime': {'shims': {}}}
+                for index, key in enumerate(keys):
+                    proof['application_processes'][key] = {
+                        'host_pid': 1000+index, 'start_ticks': size}
+                    proof['sandbox_processes'][key] = {
+                        'host_pid': 2000+index, 'start_ticks': size}
+                    proof['runtime']['shims'][key] = {'pid': 3000+index, 'start_ticks': size}
+                raw = runtime.canonical_json(proof)
+                name = f'proof-{size}.json'
+                run.save(name, raw)
+                run.dense_batches.append({'pod_uids': keys, 'proof': {
+                    'file': run.artifacts[name], 'sha256': hashlib.sha256(raw).hexdigest()}})
+            gone = json.dumps({'boot_id': UID, 'absent': True}).encode()
+            with (patch.object(run, 'get_job', return_value=None),
+                  patch.object(run, 'pods', return_value=[]),
+                  patch.object(run, 'command', side_effect=[
+                      b'{"items":[]}', b'{"containers":[]}', gone, gone]) as command,
+                  self.assertRaisesRegex(ValueError, 'process generations unverified')):
+                run.cleanup_dense()
+            grouped, regular = command.call_args_list[2:]
+            for call, program, size in ((grouped, runtime.DENSE_GROUP_RUNTIME, 24),
+                                        (regular, runtime.NATIVE, 8)):
+                self.assertEqual(call.args[1][-1], program)
+                payload = json.loads(call.kwargs['payload'])
+                self.assertEqual(payload['action'], 'gone')
+                self.assertEqual(len(payload['processes']), size*3)
+                self.assertEqual({row['start_ticks'] for row in payload['processes']}, {size})
+            self.assertNotIn('cleanup.json', run.artifacts)
+
     def test_wamr_four_hundred_replay_requires_contiguous_container_absence_receipt(self):
         from modules.benchmarks.wasm_memory import dense_memory_replay
 
@@ -879,7 +960,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_stock_400_full_task_census_fits_one_eight_pod_native_batch(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        observed = self._bind_ten('runc-python', dense=True, realistic=True, cohort=400)
+        observed = self._bind_ten('runc-python', dense=True, realistic=True, cohort=400,
+                                  memory=True)
         self.assertEqual(observed['records'], 59)
         self.assertLess(observed['decoded_bytes'], 1024**2)
         self.assertLess(observed['receipt_bytes'], runtime.NATIVE_STREAM_LIMIT)
@@ -3304,7 +3386,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             width = batch_size if dense else 10
             if dense:
                 run.count = cohort
-                run.memory = memory or cohort == 400
+                run.memory = memory
+            grouped = dense and cohort == 400 and not memory and width > 8
             hold = 6000 if run.memory else 60
             run.runtime_owner = 'software.module:wasmtime'
             run.uid = UID
@@ -3316,6 +3399,90 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 sids[0] = cids[0]
             measurements = {}
             route_calls = []
+
+            def dense_reply(_guest):
+                records = []
+                def observe(arguments, request=None):
+                    output = command(_guest, arguments, payload=(
+                        runtime.canonical_json(request) if request is not None else None))
+                    actual = list(arguments)
+                    if actual[-1] == runtime.raw_trace.NATIVE:
+                        actual[-1] = runtime.DENSE_READER
+                    if grouped and actual[-1] == runtime.WASMTIME_EXECUTABLE:
+                        actual[-1] = runtime.DENSE_GROUP_EXECUTABLE
+                    records.append({'argv': actual, 'input': request, 'returncode': 0,
+                                    'stdout': base64.b64encode(output).decode(), 'stderr': ''})
+                observe(('sudo', '-n', 'crictl', 'info'))
+                for i, cid in enumerate(cids):
+                    observe(('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid))
+                    observe(('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sids[i]))
+                    for identifier in (sids[i], cid):
+                        observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
+                                 '-n', 'k8s.io', 'containers', 'info', identifier))
+                    for pid in (1000+i, 2000+i):
+                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                            {'crun-wamr': runtime.WAMR_EXECUTABLE,
+                             'crun-wasmedge': runtime.WASMEDGE_EXECUTABLE,
+                             'crun-wasmtime': runtime.WASMTIME_EXECUTABLE,
+                             'crun-wasmer': runtime.WASMER_EXECUTABLE}.get(
+                                arm, runtime.raw_trace.NATIVE) if pid < 2000
+                            else runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
+                    metadata = pods[i]['metadata']
+                    observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                        runtime.raw_trace.NATIVE), {'action': 'log', 'path':
+                        '/var/log/pods/default_'+metadata['name']+'_'+metadata['uid']+
+                        '/empty/0.log'})
+                observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
+                         '-n', 'k8s.io', 'tasks', 'list'))
+                observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE),
+                    {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': '',
+                     'arm': arm, 'task_pids': list(range(1000, 1000+width)),
+                     'shim_path': spec['path'] if spec else ''})
+                if spec:
+                    records[-1]['argv'][-1] = getattr(
+                        runtime, f'DENSE_SHIM_{spec["handler"].upper()}_RUNTIME')
+                if grouped:
+                    records[-1]['argv'][-1] = runtime.DENSE_GROUP_CENSUS
+                wasm_batch = arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
+                if wasm_batch:
+                    engine = arm.removeprefix('crun-').upper()
+                    normal_program = getattr(runtime, engine+'_PROCESS')
+                    batch_program = getattr(runtime, 'DENSE_'+engine+'_PROCESS')
+                    if grouped:
+                        batch_program = runtime.DENSE_GROUP_WASMTIME_PROCESS
+                    step = 4 if grouped else width
+                    for first in range(0, width, step):
+                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                                 normal_program), {'processes': {
+                            cids[i]: {'pid': 1000+i, 'start_ticks': 10+i}
+                            for i in range(first, min(first+step, width))}})
+                        records[-1]['argv'][-1] = batch_program
+                if arm == 'shim-wasmer':
+                    records.sort(key=lambda row: (row['input'] or {}).get('action') == 'log')
+                maps = (width+3)//4 if grouped else int(wasm_batch)
+                self.assertEqual(len(records), 7*width+3+maps)
+                if mutation == 'missing-map':
+                    records.pop()
+                if mutation == 'shift-map':
+                    records[-1]['stdout'] = records[-2]['stdout']
+                document = {'records': records}
+                if grouped:
+                    document['digest_reads'] = 4*width+1
+                if mutation == 'dense-raw':
+                    records[-1]['stdout'] = 'invalid!'
+                if mutation == 'dense-extra':
+                    records.append(deepcopy(records[-1]))
+                if mutation == 'dense-error':
+                    document['error_type'] = 'TimeoutError'
+                raw = runtime.canonical_json(document)
+                measurements.update(records=len(records), receipt_bytes=len(raw),
+                    decoded_bytes=sum(len(base64.b64decode(row['stdout']))
+                                      for row in records))
+                run.serial += 1
+                limit = runtime.DENSE_400_LIST_LIMIT if grouped else runtime.NATIVE_STREAM_LIMIT
+                runtime._Run.save(run, f'command-{run.serial:04d}.stdout', raw, stream_limit=limit)
+                return raw
+
             def command(_guest, argv, *, payload=None, **_kwargs):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
@@ -3329,72 +3496,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         else runtime.DENSE_NATIVE)
                 else:
                     dense_program = None
+                if grouped:
+                    dense_program = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
                 if dense_program is not None and argv[-1] == dense_program:
                     self.assertEqual(json.loads(payload)['arm'], arm)
-                    records = []
-                    def observe(arguments, request=None):
-                        output = command(_guest, arguments, payload=(
-                            runtime.canonical_json(request) if request is not None else None))
-                        actual = list(arguments)
-                        if actual[-1] == runtime.raw_trace.NATIVE:
-                            actual[-1] = runtime.DENSE_READER
-                        records.append({'argv': actual, 'input': request, 'returncode': 0,
-                                        'stdout': base64.b64encode(output).decode(), 'stderr': ''})
-                    observe(('sudo', '-n', 'crictl', 'info'))
-                    for i, cid in enumerate(cids):
-                        observe(('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid))
-                        observe(('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sids[i]))
-                        for identifier in (sids[i], cid):
-                            observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
-                                     '-n', 'k8s.io', 'containers', 'info', identifier))
-                        for pid in (1000+i, 2000+i):
-                            observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
-                                {'crun-wamr': runtime.WAMR_EXECUTABLE,
-                                 'crun-wasmedge': runtime.WASMEDGE_EXECUTABLE,
-                                 'crun-wasmtime': runtime.WASMTIME_EXECUTABLE,
-                                 'crun-wasmer': runtime.WASMER_EXECUTABLE}.get(
-                                    arm, runtime.raw_trace.NATIVE) if pid < 2000
-                                else runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
-                        metadata = pods[i]['metadata']
-                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
-                            runtime.raw_trace.NATIVE), {'action': 'log', 'path':
-                            '/var/log/pods/default_'+metadata['name']+'_'+metadata['uid']+
-                            '/empty/0.log'})
-                    observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
-                             '-n', 'k8s.io', 'tasks', 'list'))
-                    observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE),
-                        {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': '',
-                         'arm': arm, 'task_pids': list(range(1000, 1000+width)),
-                         'shim_path': spec['path'] if spec else ''})
-                    if spec:
-                        records[-1]['argv'][-1] = getattr(
-                            runtime, f'DENSE_SHIM_{spec["handler"].upper()}_RUNTIME')
-                    wasm_batch = arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
-                    if wasm_batch:
-                        engine = arm.removeprefix('crun-').upper()
-                        normal_program = getattr(runtime, engine+'_PROCESS')
-                        batch_program = getattr(runtime, 'DENSE_'+engine+'_PROCESS')
-                        observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', normal_program),
-                            {'processes': {cid: {'pid': 1000+i, 'start_ticks': 10+i}
-                                           for i, cid in enumerate(cids)}})
-                        records[-1]['argv'][-1] = batch_program
-                    if arm == 'shim-wasmer':
-                        records.sort(key=lambda row: (row['input'] or {}).get('action') == 'log')
-                    self.assertEqual(len(records), 7*width+3+int(wasm_batch))
-                    document = {'records': records}
-                    if mutation == 'dense-raw':
-                        records[-1]['stdout'] = 'invalid!'
-                    if mutation == 'dense-extra':
-                        records.append(deepcopy(records[-1]))
-                    if mutation == 'dense-error':
-                        document['error_type'] = 'TimeoutError'
-                    raw = runtime.canonical_json(document)
-                    measurements.update(records=len(records), receipt_bytes=len(raw),
-                        decoded_bytes=sum(len(base64.b64decode(row['stdout']))
-                                          for row in records))
-                    run.serial += 1
-                    run.save(f'command-{run.serial:04d}.stdout', raw)
-                    return raw
+                    return dense_reply(_guest)
                 if arm == 'crun-python':
                     if argv[:3] == ('sudo', '-n', 'cat'):
                         route_calls.append((_guest, argv, payload))
@@ -3465,7 +3571,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         tasks += ''.join(sid+' '+str(2000+i)+
                             (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
                             for i, sid in enumerate(sids))
-                    if run.memory and dense:
+                    if dense and (run.memory or grouped):
                         tasks += ''.join(f'{90000+i:064x} {10000+i} RUNNING\n'
                                          for i in range(2 * (cohort-width)))
                     return tasks.encode()
