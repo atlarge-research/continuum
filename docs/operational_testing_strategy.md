@@ -1,6 +1,6 @@
 # Testing Continuum
 
-Choose the smallest check that can fail for the suspected reason. A parser pass can establish input shape. Only the matching deployment proves behavior on the selected platform. The [plan](rework_kickoff.md#integration-and-release) lists required coverage and `docs/release_certification_matrix.md` records factual status.
+Choose the smallest check that can fail for the suspected reason. A parser pass can establish input shape. Only the matching deployment proves behavior on the selected platform. The [plan](rework_kickoff.md#integration-and-release) records current results and remaining proof.
 
 ## Offline development
 
@@ -10,7 +10,7 @@ Choose the smallest check that can fail for the suspected reason. A parser pass 
 | Runtime or teardown | Exercise exact and conflicting ownership, missing or partial observations, cancellation and uncertain cleanup. | Compare actual before/after inventories, retained bindings and guest state. |
 | Benchmark or study | Test saved-bundle readers, bad hashes, absent roles, malformed data, clocks and incomplete cleanup. Recompute from raw data. | Prove complete outcomes, measurement protocol, repetitions, exclusions and comparability. |
 | Test runner | Use local integration fixtures for selection, prerequisite errors, manifests, child commands, receipt handling and stale evidence. | Inspect fresh summary entries, streams, metadata and live effects. |
-| Documentation or path | Check consumers, tracked inventories, links including fragments, release claims and matrix references. | A document change never renews evidence. |
+| Documentation or path | Check consumers, tracked inventories, links including fragments and the scope of support claims. | A document change never renews evidence. |
 
 Run from the root with repository dependencies. Use relevant individual test modules while editing. For full discovery and the audit, check that Git history includes the pinned old-main inventory at `59c3ce0ef74777aa33941475ced4bf5f283642f3` and the FAST and CCGrid source inputs at `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. A shallow clone may lack them. Verify the pinned commits and trees before diagnosing a missing case.
 
@@ -28,7 +28,7 @@ Consolidate only equivalent coverage at the same boundary. Remove tests for reti
 
 ## Release checks
 
-`scripts/test/run_cloud_static_audit.sh` runs one combined discovery plus compilation, syntax checks, whitespace, [documentation paths](../scripts/test/check_docs_paths.py), claims, the historical inventory and suite listing. The [audit](../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Check Markdown links and fragments as well. Use `--extended` to include YAML and Ansible lint and local suite prerequisites. These diagnostics are informational. Investigate regressions and lint changed files.
+`scripts/test/run_cloud_static_audit.sh` runs combined discovery once, including [suite selections and historical CFG coverage](../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../scripts/test/check_docs_paths.py), [explicit overclaims](../scripts/test/check_release_claims.py) and suite listing. The [audit](../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` to include YAML and Ansible lint and local suite prerequisites. These diagnostics are informational. Investigate regressions and lint changed files.
 
 Use the [result reader](../scripts/test/check_results.py) only for explicit saved summaries or [two operational passes](smoke_runner_isolation.md#candidate-evidence). It never discovers evidence from prose. Reports from the old M1 process remain historical. Only a clean extended audit on the exact frozen revision can precede candidate runs.
 

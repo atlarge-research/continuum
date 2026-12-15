@@ -11,7 +11,7 @@ Read `AGENTS.md` and use continuum-test-workflows for test selection. The gate l
 scripts/test/run_cloud_static_audit.sh
 ```
 
-The required checks are compilation, three shell syntax checks, Git whitespace, one combined unittest discovery, documentation paths, public claims, the historical matrix and suite listing. The command prints status and writes ignored JSON under `logs/cloud_static_audit/`. Read the failed check’s output. Negative test messages can be expected.
+The required checks are compilation, three shell syntax checks, Git whitespace, one combined unittest discovery (including live suite selections and the historical CFG inventory), documentation links and paths, explicit support claims and suite listing. The command prints status and writes ignored JSON under `logs/cloud_static_audit/`. Read the failed check’s output. Negative test messages can be expected.
 
 Add `--extended` for the release baseline with informational YAML and Ansible lint and local prerequisites. Check applicable changed-file lint separately. Use the exact clean extended report and two private pass roots for [candidate verification](../../../docs/smoke_runner_isolation.md#candidate-evidence). A static pass cannot qualify runtime support.
 

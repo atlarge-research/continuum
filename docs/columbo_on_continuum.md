@@ -1,6 +1,6 @@
 # Instrumented Kubernetes on Continuum
 
-[Columbo trace procedure](projects/columbo.md) · [Kata and metrics](kube_kata_on_continuum.md) · [Development evidence](rework_release_handoff.md#columbo-and-kata) · [Certification matrix](release_certification_matrix.md)
+[Columbo trace procedure](projects/columbo.md) · [Kata and metrics](kube_kata_on_continuum.md) · [Development evidence](rework_release_handoff.md#columbo-and-kata)
 
 ## BR23 instrumented Kubernetes
 
@@ -31,4 +31,4 @@ For release prove clean acquisition or build without a personal mount, empty eli
 
 ## Historical and current evidence
 
-The [July integration](release_evidence_qemu_kubecontrol_empty_2026-07-03.md) covered the legacy application phase, `CLOUD OUTPUT`, three dataframe families and metrics manifest. Missing control-plane columns prevented a full trace. The [stricter July case](release_evidence_qemu_kubecontrol_trace_2026-07-06.md) populated all six fields. Preserve the `qemu_kubecontrol_empty_parity` and `qemu_kubecontrol_empty_trace_parity` rows at their recorded scope. For the [current R03 requirement](reproduction_inventory.md#br23-projects-and-case-manifest) use the ordinary CLI, all three phases ending in `benchmark`, six finite current-Pod timings and bounds, machine-readable trace and CSV, and independent cleanup review. The case covers only `call_1`.
+The legacy `qemu_kubecontrol_empty_parity` case collected metrics but lacked control-plane columns. Only `qemu_kubecontrol_empty_trace_parity` populated all six fields. For the [current R03 requirement](reproduction_inventory.md#br23-projects-and-case-manifest) use the ordinary CLI, all three phases ending in `benchmark`, six finite current-Pod timings and bounds, machine-readable trace and CSV, and independent cleanup review. The case covers only `call_1`.

@@ -7,7 +7,7 @@ Read [repository guidelines](../AGENTS.md) and choose a bounded change from the 
 1. Inspect `continuum.py` and `input/configuration/` for composition, validation, discovery and the resolved experiment. Keep options with their module. [YAML reference](configuration_reference.md)
 2. Follow the [planner](software_module_architecture_plan.md) from selectors and dependencies to assigned resources. QEMU provisioning uses KVM and system libvirt. Ansible handles selected guest setup and software installation. Check the actual playbook and its roles when changing a baked input. [Cache identity](qemu_cache_contract.md)
 3. Check how a procedure under `modules/benchmarks/` launches its workload, observes identities and publishes results. A project under `projects/` uses those outputs for analysis. Keep its instructions under [project guides](projects/README.md).
-4. Exercise failure paths, ownership and teardown as well as successful results. Use the [testing strategy](operational_testing_strategy.md) for focused checks. Report what actually ran and any missing live evidence. Record support claims only against `docs/release_certification_matrix.md`.
+4. Exercise failure paths, ownership and teardown as well as successful results. Use the [testing strategy](operational_testing_strategy.md) for focused checks. Report what actually ran and any missing live evidence.
 
 ## Keep the change reviewable
 

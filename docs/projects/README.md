@@ -1,6 +1,6 @@
 # Research and teaching projects
 
-Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype. For certification status see [`docs/release_certification_matrix.md`](../release_certification_matrix.md).
+Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype.
 
 ## Papers
 

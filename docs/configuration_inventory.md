@@ -2,7 +2,7 @@
 
 ## Preserved evidence and refresh requirement
 
-CUT is open. The [release policy](rework_milestone_release_plan.md#2-approved-consolidated-policies) governs approval. The [case manifest](reproduction_inventory.md#br23-projects-and-case-manifest) defines replacements. The [matrix](release_certification_matrix.md) records claims. A path count establishes presence only. Classify every input, prove each retained behavior and check all callers before retiring anything.
+CUT is open. The [release policy](rework_milestone_release_plan.md#2-approved-consolidated-policies) governs approval. The [case manifest](reproduction_inventory.md#br23-projects-and-case-manifest) defines replacements. A path count establishes presence only. Classify every input, prove each retained behavior and check all callers before retiring anything.
 
 **Where to check.** The following records are relative to [SCOPE](rework_release_handoff.md). Early records use the node4 `/mnt/sdb` alias. Verify hashes before use. If a record is unavailable, recover it before acting on that authority.
 
@@ -10,7 +10,7 @@ CUT is open. The [release policy](rework_milestone_release_plan.md#2-approved-co
 | --- | --- | --- |
 | `proposed-paths-knative-and-assets-v2.json` | Exact 419 paths, source pins, targets, rationale and individual cut conditions | `51d429e184836f6abbd32d2fcbbeb9723ebb232fe29d6354ab2e97c76c0dd60d` |
 | `proposed-paths-knative-and-assets-v2-approval.json` | Conditional maintainer approval bound to that proposal | `49db74511687923f9fe2e650ab4e4fced120353b972e49e70fb23d64238a8669` |
-| `day1-dadeebd-20261126.bPotFQUT/cut-5b11f87/reconciliation.json` | All 430 rows including 11 additional OpenFaaS image-build paths, historical sources and shipped inventory. Addendum source SHA-256 `6ec4e1b7db2589078300873d12cb54fa10cd5c0cef6abcc2b1658dce4d426e11` | `66f0e41dde7170bbfd8175c84526ca8c45eaaedf12b6eb4afa870724630dec8a` |
+| `day1-dadeebd-20261126.bPotFQUT/cut-5b11f87/reconciliation.json` | All 430 rows including 11 additional OpenFaaS image-build paths, historical sources and shipped inventory. Addendum `scope-removal-and-storage-3adf7f9/proposed-openfaas-image-build-addendum.json` SHA-256 `6ec4e1b7db2589078300873d12cb54fa10cd5c0cef6abcc2b1658dce4d426e11` | `66f0e41dde7170bbfd8175c84526ca8c45eaaedf12b6eb4afa870724630dec8a` |
 | `r12-cut-readiness-8b3de1d-20261201.A7qhNRVc/inventory-readback-da07450.json` | Subsequent readback including three Kata archives and project additions | `e92afb3b17a103e83b70fd0a7ac2e8769e87eec12b0b02746a10b599db549905` |
 
 ## Reconciliation at 8373ad2
@@ -30,6 +30,12 @@ The `pending-257.json` population is different. It maps 131 ports (118 still at 
 1. Start from the exact clean tree. Enumerate tracked YAML, YML and CFG files, project catalogs, test and support carriers, JSON fixtures and metadata. Record each source hash, purpose, owner, dependencies and one disposition or explicit reason for exclusion. Include all templates. Redact credentials. Reconcile added, moved, changed and absent paths with the reviewed source blobs.
 2. Check topology, host capacity, phase targets, software, benchmark, cache, resume, cleanup and expected outputs against resolved experiments. Distinguish standalone schema checks, compositions, mocked plans, operator-dependent cases and native manifests. Report unvalidated outcomes explicitly. Zero unaccounted paths cannot establish runtime acceptance.
 3. Review each conditional row against actual replacement evidence, imports, tests, build and Ansible paths, historical reachability and [CUT criteria](rework_kickoff.md#integration-and-release). Keep supported behavior tests until equivalent coverage passes. Preserve failures and record the new inventory against its own source.
+
+## Historical coverage
+
+For historical comparisons, read the 35 claims with `git show 676d14597a4bceda29cb269831221a5721c0e377:docs/release_certification_matrix.md`. List all 34 reports, including earlier attempts, with `git ls-tree --name-only 676d145:docs | grep '^release_evidence_'`. Six M1 and three M2 rows plus 21 original cases and five narrower subsets had 21 source-specific passes, 13 historical dispositions and one static-only result. Use the SCOPE crosswalk for mapping only. Its status fields predate the retirement of `P-QEMU-07` and `P-QEMU-07-SW`. Resolve every row before CUT.
+
+The original 21 CFGs at `59c3ce0ef74777aa33941475ced4bf5f283642f3` cover ten QEMU, ten GCP and one AWS case. The 13 historical dispositions were GCP, AWS and two standalone Mist rows. Paired endpoints replace Mist. OpenFaaS passes remain specific to that backend. [Knative needs its own proof](reproduction_inventory.md#knative-serverless-qualification-for-br23). For [post-merge providers](reproduction_inventory.md#deferred-and-historical-dispositions), agree scope, access, cost or capacity, YAML, success checks and actual host or cloud evidence first.
 
 ## Historical anchors
 

@@ -12,7 +12,7 @@ Start offline with `python3 -m unittest tests.unit.test_wasm_startup_native test
 
 ## Agreed merge scope
 
-Keep the common contracts small enough for a new module to join through discovery. Ship only dependency-closed capabilities needed by the selected users, studies and lessons. Prove them through the ordinary CLI, including an independently sourced workload. Leave the tree usable from a clean checkout. Preserve historical sources and attribution without shipping obsolete execution paths. [Engineering principles](rework_plan_stack.md) · [Case and figure contracts](reproduction_inventory.md#br23-projects-and-case-manifest) · [Certification matrix](release_certification_matrix.md)
+Keep the common contracts small enough for a new module to join through discovery. Ship only dependency-closed capabilities needed by the selected users, studies and lessons. Prove them through the ordinary CLI, including an independently sourced workload. Leave the tree usable from a clean checkout. Preserve historical sources and attribution without shipping obsolete execution paths. [Engineering principles](rework_plan_stack.md) · [Case and figure contracts](reproduction_inventory.md#br23-projects-and-case-manifest)
 
 ### Retained module manifest
 
@@ -87,7 +87,7 @@ Work serially in the order below. Resume the active problem first. Revisit earli
 | --- | --- | --- | --- | --- |
 | **CUT** | SCOPE conditions, LAYOUT and all retained paths | Ordinary CLI active, legacy and adapter removal partial. | Archived CFG rejection and [walkthrough](developer_walkthrough.md) checks. | Resolve 119 port and seven archive conditions. Verify clean imports, single CLI, Ansible, builds, retired input rejection, project index, bundled and external digest-pinned proofs, placement, portable results, diagnosed failure and zero unaccounted paths. |
 | **ACCEPT** | CUT, pins, reviewed protocols, confirmed maintenance and upgraded-host proof | [Acceptance sequence](rework_milestone_release_plan.md#5-exact-candidate-acceptance) defined. | No frozen passes. | Freeze clean SHA. Audit and lint, two complete operational passes, remaining live gates and full studies, then retained Knative last. Inspect raw results and actual cleanup or retention. |
-| **RELEASE** | ACCEPT | [Claim inventory](release_certification_matrix.md) retained. | Historical rows only. See `docs/release_certification_matrix.md`. | Review exact delta, sources, inventories, backlog, figures, pins, authorized publication and cold pulls, Git storage, receipts and limitations independently. Request explicit maintainer decision. |
+| **RELEASE** | ACCEPT | [Historical coverage](configuration_inventory.md#historical-coverage) preserved. | Pending candidate review. | Review exact delta, sources, inventories, backlog, figures, pins, authorized publication and cold pulls, Git storage, receipts and limitations independently. Request explicit maintainer decision. |
 
 ### Lean first-slice sequence
 

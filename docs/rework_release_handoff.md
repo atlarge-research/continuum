@@ -1,6 +1,6 @@
 # Engineering decisions and evidence
 
-Use the [plan](rework_kickoff.md) for what to do next, the [case manifest](reproduction_inventory.md) for what to measure and the [matrix](../docs/release_certification_matrix.md) for certification. These results explain constraints on future changes. They do not authorize a launch.
+Use the [plan](rework_kickoff.md) for what to do next, the [case manifest](reproduction_inventory.md) for what to measure and the [release policy](rework_milestone_release_plan.md) for acceptance. These results explain constraints on future changes. They do not authorize a launch.
 
 **Finding a receipt.** SCOPE means the private node4 directory `/mnt/sdc/matthijs/continuum-br23-scope-20261107.vD7drwN2`. Short source IDs refer to local Git commits. Staged tree IDs describe the bytes actually tested before commit. For original receipt names, full hashes, raw failure references and review limits use the immutable source below. Ranges in this document refer to that version. A fresh clone can guide implementation without private storage. Recover missing evidence before relying on its claims.
 

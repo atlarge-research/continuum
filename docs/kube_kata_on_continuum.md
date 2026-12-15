@@ -2,7 +2,7 @@
 
 [Plan and status](rework_kickoff.md) · [Kubernetes artifacts](columbo_on_continuum.md#explicit-software-inputs) · [Development results and holds](rework_release_handoff.md#columbo-and-kata) · [R07 runnable cases](projects/kata-isolation.md) · [R12 Wasm](projects/wasm-memory.md)
 
-R04 is the independent 100-Pod startup gate. R07 is the [thesis study](#br23-thesis-reproduction). R12 uses the runc software route for its own benchmark. Keep their configurations, instruments, outcomes and remaining work separate. The [July wrapper result](release_evidence_qemu_kube_kata_empty_2026-07-09.md) covers the earlier `qemu_kube_kata_empty_startup_parity` case only. The current benchmark uses the ordinary CLI.
+R04 is the independent 100-Pod startup gate. R07 is the [thesis study](#br23-thesis-reproduction). R12 uses the runc software route for its own benchmark. Keep their configurations, instruments, outcomes and remaining work separate. The legacy `qemu_kube_kata_empty_startup_parity` wrapper cannot qualify the current CLI benchmark.
 
 ## Canonical maintained software inputs
 

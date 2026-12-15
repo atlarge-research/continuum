@@ -43,26 +43,40 @@ class CheckDocsPathsTests(unittest.TestCase):
 
             self.assertEqual(check_docs_paths.find_missing_references(root), [])
 
-    def test_retired_path_is_allowed_only_in_matching_historical_documents(self):
+    def test_links_resolve_from_each_guide_and_the_project_entry_points(self):
+        """Check relative paths, anchors and fenced examples across nested documents."""
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
-            retired = "configs/profiles/software/k8s-openfaas.yaml"
-            historical = "release_evidence_qemu_openfaas_image_2026-07-08.md"
-            self._write_doc(root, historical, f"Profile `{retired}`.")
-            self._write_doc(root, "guide.md", f"Use `{retired}`.")
-
-            self.assertEqual(
-                check_docs_paths.find_missing_references(root),
-                [check_docs_paths.MissingReference("docs/guide.md", retired)],
+            self._write_doc(root, "README.md", "# Start here\n[Guide](guides/topic.md#details)")
+            guide = root / "docs/guides/topic.md"
+            guide.parent.mkdir()
+            guide.write_text(
+                '## Details\n[Up](../README.md#start-here)\n<a id="old"></a>\n'
+                "[Same](#old)\n```\n[Example](missing.md)\n```",
+                encoding="utf-8",
+            )
+            (root / "AGENTS.md").write_text("[Index](docs/README.md)", encoding="utf-8")
+            skill = root / ".codex/skills/example/SKILL.md"
+            skill.parent.mkdir(parents=True)
+            skill.write_text("[Guide](../../../docs/guides/topic.md)", encoding="utf-8")
+            self.assertEqual(check_docs_paths.find_missing_references(root), [])
+            guide.write_text("[Missing](#other)", encoding="utf-8")
+            skill.write_text("[Bad](unknown.md)", encoding="utf-8")
+            (root / "AGENTS.md").write_text("[Missing](docs/no.md)", encoding="utf-8")
+            self.assertCountEqual(
+                [issue.reference for issue in check_docs_paths.find_missing_references(root)],
+                ["guides/topic.md#details", "#other", "unknown.md", "docs/no.md"],
             )
 
-    def test_nested_guides_check_new_roots_without_inheriting_evidence_exceptions(self):
-        """Retired path exceptions apply only to the original evidence file."""
+    def test_nested_guides_check_new_roots(self):
+        """Every guide must point to current files."""
+
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
+
             nested = root / "docs" / "projects"
             nested.mkdir(parents=True)
-            name = "release_evidence_qemu_openfaas_image_2026-07-08.md"
+            name = "example.md"
             paths = [
                 "applications/missing.py",
                 "configs/profiles/software/k8s-openfaas.yaml",

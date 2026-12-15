@@ -1,6 +1,6 @@
 # Migrating experiments to the ordinary CLI
 
-Start from the [three-file model](configuration_reference.md#file-model) and [one-VM walkthrough](developer_walkthrough.md). The tree includes old parser examples and historical inputs. Preserve their original settings and evidence. Use `docs/release_certification_matrix.md` for the status of each recorded workflow.
+Start from the [three-file model](configuration_reference.md#file-model) and [one-VM walkthrough](developer_walkthrough.md). The tree includes old parser examples and historical inputs. Preserve their original settings and evidence.
 
 | Older input or assumption | Current action |
 | --- | --- |

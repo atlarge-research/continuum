@@ -4,19 +4,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cache
 import re
 from pathlib import Path
-from typing import Iterable, List
-
-try:
-    from scripts.test.check_release_matrix import RETIRED_ROW_REFERENCES
-except ModuleNotFoundError:  # Direct script execution.
-    from check_release_matrix import RETIRED_ROW_REFERENCES
+from urllib.parse import unquote
 
 
 ROOT = Path(__file__).resolve().parents[2]
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
 
+LINK_RE = re.compile(r"\]\(([^\s)]+)\)")
 KNOWN_PATH_PREFIXES = (
     "application/",
     "applications/",
@@ -44,32 +41,6 @@ KNOWN_ROOT_PATHS = (
     "continuum.py",
     "requirements.txt",
 )
-
-HISTORICAL_EVIDENCE_ROWS = {
-    "release_evidence_qemu_mist_image_2026-06-02.md": "P-QEMU-07",
-    "release_evidence_qemu_mist_image_2026-07-08.md": "P-QEMU-07",
-    "release_evidence_qemu_mist_software_2026-05-31.md": "P-QEMU-07-SW",
-    "release_evidence_qemu_mist_software_2026-06-02.md": "P-QEMU-07-SW",
-    "release_evidence_qemu_mist_software_2026-07-08.md": "P-QEMU-07-SW",
-    "release_evidence_qemu_openfaas_image_2026-07-08.md": "P-QEMU-10",
-    "release_evidence_qemu_openfaas_image_local_2026-06-02.md": "P-QEMU-10-APP-LOCAL",
-    "release_evidence_qemu_openfaas_image_local_2026-07-08.md": "P-QEMU-10-APP-LOCAL",
-    "release_evidence_qemu_openfaas_software_2026-05-31.md": "P-QEMU-10-SW-LOCAL",
-    "release_evidence_qemu_openfaas_software_2026-06-02.md": "P-QEMU-10-SW-LOCAL",
-    "release_evidence_qemu_openfaas_software_2026-07-08.md": "P-QEMU-10-SW-LOCAL",
-}
-
-
-def historical_references(doc_name: str) -> set[str]:
-    """Return the retired source paths recorded by these frozen release documents."""
-    if doc_name == "release_certification_matrix.md":
-        return {ref for refs in RETIRED_ROW_REFERENCES.values() for ref in refs}
-    row = HISTORICAL_EVIDENCE_ROWS.get(doc_name)
-    if row is None:
-        return set()
-    profile = ("mist-endpoint-runtime.yaml" if row.startswith("P-QEMU-07")
-               else "k8s-openfaas.yaml")
-    return {*RETIRED_ROW_REFERENCES[row], "configs/profiles/software/" + profile}
 
 
 @dataclass(frozen=True)
@@ -106,13 +77,9 @@ def strip_fenced_code_blocks(text: str) -> str:
 def normalize_reference(token: str) -> str:
     """Return a normalized candidate path, or an empty string for non-path tokens."""
     reference = token.strip().strip(".,;)")
-    if not reference:
-        return ""
-    if reference.startswith(("http://", "https://", "/", "~")):
-        return ""
-    if any(char.isspace() for char in reference):
-        return ""
-    if any(char in reference for char in "<>|*$"):
+    if reference.startswith(("http://", "https://", "/", "~")) or re.search(
+        r"[\s<>|*$]", reference
+    ):
         return ""
 
     while reference.startswith("./"):
@@ -128,28 +95,45 @@ def normalize_reference(token: str) -> str:
     return ""
 
 
-def iter_doc_references(doc_path: Path) -> Iterable[str]:
-    """Yield normalized repo-local path references from a Markdown document."""
-    text = doc_path.read_text(encoding="utf-8", errors="ignore")
-    text = strip_fenced_code_blocks(text)
-    for token in INLINE_CODE_RE.findall(text):
-        reference = normalize_reference(token)
-        if reference:
-            yield reference
-
-
-def find_missing_references(root: Path = ROOT) -> List[MissingReference]:
-    """Return missing repo-local path references from Markdown docs under root/docs."""
+def find_missing_references(root: Path = ROOT) -> list[MissingReference]:
+    """Check root-relative code paths, relative Markdown links and local anchor targets."""
     root = root.resolve()
     missing = []
-    for doc_path in sorted((root / "docs").rglob("*.md")):
-        rel_doc = doc_path.relative_to(root).as_posix()
-        references = set(iter_doc_references(doc_path)) - historical_references(
-            doc_path.relative_to(root / "docs").as_posix()
-        )
-        for reference in sorted(references):
-            if not (root / reference).exists():
-                missing.append(MissingReference(rel_doc, reference))
+    docs = [
+        root / "AGENTS.md",
+        *(root / "docs").rglob("*.md"),
+        *(root / ".codex/skills").glob("*/SKILL.md"),
+    ]
+
+    @cache
+    def anchors(path):
+        content = strip_fenced_code_blocks(path.read_text(encoding="utf-8"))
+        explicit = set(re.findall(r'<a\s+(?:id|name)=["\x27]([^"\x27]+)', content))
+        headings = re.findall(r"^#{1,6}\s+(.+)$", content, re.MULTILINE)
+        return explicit | {
+            re.sub(r"[^\w -]", "", title.lower()).replace(" ", "-") for title in headings
+        }
+
+    for doc in sorted(docs):
+        if not doc.is_file():
+            continue
+        rel_doc = doc.relative_to(root).as_posix()
+        content = strip_fenced_code_blocks(doc.read_text(encoding="utf-8"))
+        paths = {normalize_reference(item) for item in INLINE_CODE_RE.findall(content)}
+        for path in sorted(paths):
+            if path and not (root / path).exists():
+                missing.append(MissingReference(rel_doc, path))
+        for link in sorted(set(LINK_RE.findall(INLINE_CODE_RE.sub("", content)))):
+            if re.match(r"[a-zA-Z][\w+.-]*:|//", link):
+                continue
+            path, _, anchor = unquote(link).partition("#")
+            target = (doc.parent / path).resolve() if path else doc
+            if (
+                not target.is_relative_to(root)
+                or not target.exists()
+                or (anchor and target.suffix == ".md" and anchor not in anchors(target))
+            ):
+                missing.append(MissingReference(rel_doc, link))
     return missing
 
 

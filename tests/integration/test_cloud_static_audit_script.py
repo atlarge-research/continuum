@@ -22,7 +22,7 @@ class CloudStaticAuditTests(unittest.TestCase):
         self.assertEqual(required["suites"][-1], "--list-suites")
         for key in ("audit_syntax", "runner_syntax", "setup_syntax"):
             self.assertEqual(required[key][1], "-n")
-        for key in ("docs", "claims", "matrix"):
+        for key in ("docs", "claims"):
             self.assertTrue((audit.ROOT / required[key][-1]).is_file())
         self.assertEqual(required["whitespace"], ["git", "diff", "--check", "HEAD"])
 

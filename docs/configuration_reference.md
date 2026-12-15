@@ -1,6 +1,6 @@
 # YAML configuration reference
 
-Start with the [one-VM walkthrough](developer_walkthrough.md) or a [study guide](projects/README.md). The [shipped inventory](#shipped-examples-and-profiles) includes transitional inputs and operator-copy templates. Use [migration notes](migration_notes.md) for old configurations. Check runtime claims in `docs/release_certification_matrix.md`.
+Start with the [one-VM walkthrough](developer_walkthrough.md) or a [study guide](projects/README.md). The [shipped inventory](#shipped-examples-and-profiles) includes transitional inputs and operator-copy templates. Use [migration notes](migration_notes.md) for old configurations.
 
 ## File Model
 
@@ -101,7 +101,7 @@ The selected serverless backend is Knative Serving. The historical OpenFaaS rows
 
 ### Seven-VM retained Knative release case
 
-Only after [final admission and every earlier live gate](rework_milestone_release_plan.md#5-exact-candidate-acceptance), run `ops-serverless-retained-knative`. Prepare the [seed](../configs/experiments/ops-serverless-retained-knative-seed.yaml), [benchmark](../configs/experiments/ops-serverless-retained-knative.yaml) and [pinned profile](../configs/profiles/software/k8s-knative135.yaml). These operator-copy templates preserve the [historical shape](release_evidence_qemu_openfaas_image_2026-07-08.md) with a different backend and licensed fixture. The [case contract](reproduction_inventory.md#knative-serverless-qualification-for-br23) owns qualification.
+Only after [final admission and every earlier live gate](rework_milestone_release_plan.md#5-exact-candidate-acceptance), run `ops-serverless-retained-knative`. Prepare the [seed](../configs/experiments/ops-serverless-retained-knative-seed.yaml), [benchmark](../configs/experiments/ops-serverless-retained-knative.yaml) and [pinned profile](../configs/profiles/software/k8s-knative135.yaml). These operator-copy templates preserve the historical OpenFaaS topology with a different backend and licensed fixture. The [case contract](reproduction_inventory.md#knative-serverless-qualification-for-br23) owns qualification.
 
 1. Supply `~/.continuum/configs/profiles/environment/ops-serverless-retained-env.yaml` from a QEMU profile. Set `guest_release: '22.04'`, `cpu_pin: true`, `delete_on_exit: false` and `netperf: false`. Leave emulation disabled. Provide a dedicated workspace, actual bridge and gateway, assigned workload and base ranges, guest Python bundle and manifest, regctl and the exact Flannel manifest. Keep machine values private.
 2. Use the same-login node3 worker in `external_physical_machines`. Place VM IDs `"1"`–`"4"` on `local` (node4 controller, two workers and first endpoint) and `"5"`–`"7"` on that exact worker entry (three endpoints). Keep the same configured absolute workspace spelling on both owners. Verify each actual root. The three cloud VMs each need six vCPUs, 4 GiB and quota 1. Each endpoint needs two vCPUs, 2 GiB and quota 0.5. Check at least 20 local and six remote representative cores and 20 GiB total guest memory. [Host admission](smoke_runner_isolation.md#canonical-multi-host-admission)

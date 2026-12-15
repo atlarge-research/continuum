@@ -16,7 +16,7 @@ The [rework plan](rework_kickoff.md) owns scope, progress and sequence. Use thes
 
 **Choose the smallest sufficient mechanism.** Prefer existing code, standard libraries and normal tools. Compare external tools where they could materially reduce implementation or operations. Record the reason, dependency, deployment and reproducibility costs once in the owning design. A new validator must improve composition, selector or module correctness. Share study code when semantics agree. Test the changed contract offline, then use proportionate native proof for the claim. [Testing choices](operational_testing_strategy.md#agreed-testing-changes) · [Measurement tools](runtime_execution_pipeline.md#reuse-for-measurement-and-analysis)
 
-**Keep claims bounded.** Runtime claims require VM-backed or cloud-backed evidence, or host-backed evidence where the gate permits. Intermediate rework milestones can cover a subset. Final main replacement requires approved reproduction scope, zero unaccounted rows in both inventories and explicit approval. `docs/rework_milestone_release_plan.md` governs gates and `docs/release_certification_matrix.md` records factual statuses.
+**Keep claims bounded.** Runtime claims require VM-backed or cloud-backed evidence, or host-backed evidence where the gate permits. Intermediate rework milestones can cover a subset. Final main replacement requires approved reproduction scope, zero unaccounted rows in both inventories and explicit approval. The [release policy](rework_milestone_release_plan.md) governs acceptance.
 
 ## Platform and teaching qualifications
 

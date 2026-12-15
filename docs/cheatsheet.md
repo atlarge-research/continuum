@@ -1,6 +1,6 @@
 # Quick reference
 
-Use the [walkthrough](developer_walkthrough.md) to create a private example, the [YAML reference](configuration_reference.md) for phase selection and `docs/release_certification_matrix.md` for recorded support. Run commands from the reviewed checkout.
+Use the [walkthrough](developer_walkthrough.md) to create a private example, the [YAML reference](configuration_reference.md) for phase selection and the [plan](rework_kickoff.md) for tested scope. Run commands from the reviewed checkout.
 
 ## Offline
 

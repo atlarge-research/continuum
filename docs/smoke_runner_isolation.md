@@ -1,6 +1,6 @@
 # Normal-user QEMU host workflow
 
-Use this guide on authorized physical hosts only. Running repository code with libvirt, KVM or Docker access is high trust. Follow [standing MCS conditions](../AGENTS.md#mcs-physical-validation), [privilege boundaries](agent_sudo_boundaries.md) and [release policy](rework_milestone_release_plan.md). Check factual claims in `docs/release_certification_matrix.md`.
+Use this guide on authorized physical hosts only. Running repository code with libvirt, KVM or Docker access is high trust. Follow [standing MCS conditions](../AGENTS.md#mcs-physical-validation), [privilege boundaries](agent_sudo_boundaries.md) and [release policy](rework_milestone_release_plan.md).
 
 ## Setup and verification
 

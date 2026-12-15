@@ -9,7 +9,7 @@ Continuum provisions cloud, edge and endpoint resources, installs software and b
 Resume from this checkout’s tracked [rework plan](docs/rework_kickoff.md). Old session notes and dated receipts provide historical evidence only. They cannot assign work or renew approvals.
 
 - **Implementing a change** — Read the [current position](docs/rework_kickoff.md#current-position), your [packet](docs/rework_kickoff.md#implementation-packets) and its linked contract and evidence. Check prerequisites against code and failed runs. Identify the smallest missing proof and the test that would expose a regression.
-- **Planning or reassessing scope** — Read the [whole plan](docs/rework_kickoff.md), [engineering principles](docs/rework_plan_stack.md), [selected cases](docs/reproduction_inventory.md#br23-projects-and-case-manifest) and [approval gates](docs/rework_milestone_release_plan.md). Compare the [inventory](docs/configuration_inventory.md), [evidence limits](docs/rework_release_handoff.md) and [certification rows](docs/release_certification_matrix.md) before changing direction.
+- **Planning or reassessing scope** — Read the [whole plan](docs/rework_kickoff.md), [engineering principles](docs/rework_plan_stack.md), [selected cases](docs/reproduction_inventory.md#br23-projects-and-case-manifest) and [approval gates](docs/rework_milestone_release_plan.md). Compare the [inventory](docs/configuration_inventory.md) and [evidence limits](docs/rework_release_handoff.md) before changing direction.
 
 ## Change and review
 

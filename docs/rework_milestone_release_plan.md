@@ -2,7 +2,7 @@
 
 ## 1. Authority and execution order
 
-The [rework plan](rework_kickoff.md) defines scope and dependencies. The [case manifest](reproduction_inventory.md#br23-projects-and-case-manifest) specifies the experiments. `docs/release_certification_matrix.md` owns source-bound factual rows. Use [repository review rules](../AGENTS.md) for each change. An old permission, completed development pilot or policy edit cannot certify a new candidate.
+The [rework plan](rework_kickoff.md) defines scope and dependencies. The [case manifest](reproduction_inventory.md#br23-projects-and-case-manifest) specifies the experiments. Use [repository review rules](../AGENTS.md) for each change. An old permission, completed development pilot or policy edit cannot certify a new candidate.
 
 ## 2. Approved consolidated policies
 
@@ -19,22 +19,13 @@ Keep allocation decisions with the operator and [deterministic planning](rework_
 
 **Maintenance precedes freeze.** After development validation, independently review a checkpoint recording source, diff, status, durable evidence locations and concise resume instructions. Only at that checkpoint is a push of the reviewed implementation branch authorized as a source backup, subject to current user restrictions. Tell the maintainer when node4 is ready. Pause while the maintainer upgrades it from Ubuntu 20.04 to 22.04. Resume only after confirmation. Exercise actual Continuum workflows on the upgraded host and refresh affected evidence before freezing. Physical 24.04 and mixed hosts are deferred. [Separate guest requirements](rework_plan_stack.md#platform-and-teaching-qualifications)
 
-## 4. Factual certification labels
+## 4. Recording results
 
-| Label | Evidence boundary |
-| --- | --- |
-| `core-ready` | Static, parser, unit and runner-contract checks only. |
-| `certified` | Exact row met its gate on the recorded source. Check freshness separately. |
-| `certified-candidate` | Prior pass requiring a fresh candidate run. |
-| `ported-unverified` | Code or configuration lacks full runtime evidence. |
-| `historical` | Legacy provenance without a current claim. |
-| `deprecated-proposed` | Proposed demotion requiring rationale and approval. |
-
-Require actual VM, cloud or explicitly permitted host evidence for runtime claims. Preserve the [parity backlog](old_main_parity_issue_seed.md) and [pinned old-main inventory check](operational_testing_strategy.md#offline-development). Full historical parity is outside the selected acceptance scope. Status or runner changes never renew old evidence.
+Update the feature’s [plan row](rework_kickoff.md#implementation-packets) in place. Name the check, observed result and remaining limit. A static pass proves only the checked contract. Runtime claims need matching VM, cloud or explicitly permitted host evidence on the named source. Retain the source and raw inputs, outputs and failures privately. Link a locator only when follow-up depends on it. Prior pilots and [historical cases](configuration_inventory.md#historical-coverage) cannot qualify a new candidate.
 
 ## 5. Exact-candidate acceptance
 
-1. After CUT, independent reviews and upgraded-host proof, freeze one clean locally committed candidate with qualified pins. Record HEAD, empty status, `git diff main...HEAD --stat` and `git diff main...HEAD --shortstat`. Keep receipts outside the tree. Run `scripts/test/run_cloud_static_audit.sh --extended` including full Python discovery, documentation paths, claims and matrix, then applicable lint. Resolve required failures. Keep this the latest audit until both passes are verified.
+1. After CUT, independent reviews and upgraded-host proof, freeze one clean locally committed candidate with qualified pins. Record HEAD, empty status, `git diff main...HEAD --stat` and `git diff main...HEAD --shortstat`. Keep receipts outside the tree. Run `scripts/test/run_cloud_static_audit.sh --extended` and applicable changed-file lint. Resolve required failures. Keep this the latest audit until both passes are verified.
 2. Before each physical run verify revision, clean status, live checkout and [normal-user prerequisites](smoke_runner_isolation.md). Complete **two consecutive physical `operational_regression` passes before any other frozen live gate**. Each must produce four fresh JSONs and six successful executions. Inspect `infra_one_vm`, `software_k8s_two_vm`, `network_netperf_two_vm` and all three `benchmark_k8s_resume` entries. Require zero exits, no timeouts, zero failed or unreachable Ansible hosts and actual requested teardown. Confirm [artifact audit coverage](smoke_runner_isolation.md#candidate-evidence) of both passes.
 3. Complete every other selected platform, module, monitoring, teaching and research gate, including sweeps and regenerated figures. Protect course and monitoring evidence. Inspect each JSON and result index against raw streams, metadata, lock/state, placement, image and workload identities, benchmark and network artifacts, limitations, guest cleanup and actual teardown or retention. Recover or replace unavailable proof.
 4. **Run [retained Knative](reproduction_inventory.md#knative-serverless-qualification-for-br23) last.** Verify the seven-VM node4→node3 placement, 600 exact responses, current run YAML, QCOW2 access, retained bindings and unrelated inventory without broad permission repair.
