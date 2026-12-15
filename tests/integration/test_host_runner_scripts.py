@@ -343,6 +343,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             fake_python.write_text(
                 "#!/bin/sh\n"
                 "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
+                "printf 'PASS_ID:%s\\n' \"$CONTINUUM_OPERATIONAL_PASS\"\n"
                 "printf 'PYARGS:%s\\n' \"$*\"\n",
                 encoding="utf-8",
             )
@@ -388,6 +389,11 @@ class HostRunnerScriptTests(unittest.TestCase):
                 result.stdout,
             )
             invocations = [line for line in result.stdout.splitlines() if line.startswith("PYARGS:")]
+            ids = [line.split(":")[1] for line in result.stdout.splitlines()
+                   if line.startswith("PASS_ID:")]
+            self.assertEqual(len(ids), 4)
+            self.assertEqual(len(set(ids)), 1)
+            self.assertRegex(ids[0], r"^[0-9a-f-]{36}$")
             self.assertEqual(len(invocations), 4)
             self.assertTrue(all('--manifest '+str(manifest) in line for line in invocations))
             self.assertTrue(all(line.endswith(" --delete-on-exit") for line in invocations[:3]))
@@ -596,29 +602,28 @@ class HostRunnerScriptTests(unittest.TestCase):
                 "#!/bin/sh\n"
                 "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
                 "printf 'HOME=%s\\n' \"$HOME\"\n"
-                "printf 'AUDIT_ROOT=%s\\n' \"$CONTINUUM_RELEASE_AUDIT_ROOT\"\n"
-                "printf 'PYARGS:%s\\n' \"$*\"\n",
+                "printf 'ARG:%s\\n' \"$@\"\n",
                 encoding="utf-8",
             )
             fake_python.chmod(0o755)
             smoke_base_root = temp_root / "smoke-base"
-            audit_root = temp_root / "live-repo"
 
             result = self._run_smoke_script(
-                "release-artifact-audit",
+                "release-artifact-audit", "--candidate", "/a/report.json", "/pass one", "/pass two",
                 extra_env={
                     "HOME": str(runner_home),
                     "CONTINUUM_REPO_ROOT": str(self.repo_root),
-                    "CONTINUUM_RELEASE_AUDIT_ROOT": str(audit_root),
                     "CONTINUUM_SMOKE_PYTHON": str(fake_python),
                     "CONTINUUM_SMOKE_BASE_ROOT": str(smoke_base_root),
                 },
             )
 
+            self.assertFalse(smoke_base_root.exists())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"HOME={runner_home}", result.stdout)
-        self.assertIn(f"AUDIT_ROOT={audit_root}", result.stdout)
-        self.assertIn("PYARGS:scripts/test/check_release_evidence_artifacts.py", result.stdout)
+        self.assertEqual([line[4:] for line in result.stdout.splitlines() if line.startswith("ARG:")],
+                         ["-B", "-m", "scripts.test.check_results", "--candidate",
+                          "/a/report.json", "/pass one", "/pass two"])
 
     def test_run_smoke_prime_registry_cache_rejects_unsafe_args(self):
         result = self._run_smoke_script(

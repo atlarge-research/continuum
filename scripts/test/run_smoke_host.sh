@@ -503,6 +503,8 @@ case "$SCENARIO" in
     exit 0
     ;;
   operational_regression)
+    read -r CONTINUUM_OPERATIONAL_PASS < /proc/sys/kernel/random/uuid
+    export CONTINUUM_OPERATIONAL_PASS
     run_child_scenarios phase_smoke_matrix benchmark_k8s_resume
     exit 0
     ;;
@@ -567,25 +569,10 @@ case "$SCENARIO" in
     set_suite_scenario qemu_kube_kata_empty_startup_parity qemu_kube_kata_empty_startup_parity
     ;;
   release-artifact-audit)
-    BASE_PATH="$BASE_ROOT/prereqs"
-    CONTINUUM_HOME="$BASE_PATH/.continuum"
-    MPLCONFIGDIR_PATH="$CONTINUUM_HOME/mplconfig"
-    XDG_CACHE_HOME_PATH="$BASE_ROOT/.cache"
-    mkdir -p "$BASE_PATH" "$CONTINUUM_HOME" "$MPLCONFIGDIR_PATH" "$XDG_CACHE_HOME_PATH"
-    chmod 0750 "$BASE_PATH" "$CONTINUUM_HOME" "$MPLCONFIGDIR_PATH" "$XDG_CACHE_HOME_PATH"
+    shift
     cd "$REPO_ROOT"
-    exec env -i \
-      HOME="$HOME" \
-      PATH="$VENV_BIN:$SAFE_PATH" \
-      PYTHONPATH=. \
-      PYTHONDONTWRITEBYTECODE=1 \
-      XDG_CACHE_HOME="$XDG_CACHE_HOME_PATH" \
-      MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
-      CONTINUUM_RELEASE_AUDIT_ROOT="${CONTINUUM_RELEASE_AUDIT_ROOT:-$REPO_ROOT}" \
-      CONTINUUM_SMOKE_BASE_ROOT="$BASE_ROOT" \
-      CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-      LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
-      "$PYTHON_BIN" scripts/test/check_release_evidence_artifacts.py
+    exec env -i HOME="$HOME" PATH="$VENV_BIN:$SAFE_PATH" PYTHONPATH=. \
+      "$PYTHON_BIN" -B -m scripts.test.check_results "$@"
     ;;
   check-prereqs)
     BASE_PATH="$BASE_ROOT/prereqs"
@@ -691,6 +678,7 @@ if [ "$RUN_MODE" = "suite" ]; then
     ${ANSIBLE_LOG_PATH:+ANSIBLE_LOG_PATH="$ANSIBLE_LOG_PATH"} \
     ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
     ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
+    CONTINUUM_OPERATIONAL_PASS="${CONTINUUM_OPERATIONAL_PASS:-}" \
     "$PYTHON_BIN" scripts/test/run_tests.py \
       --suite "$SUITE" \
       --base-path "$BASE_PATH" "$@"
@@ -717,6 +705,7 @@ exec env -i \
   ${ANSIBLE_LOG_PATH:+ANSIBLE_LOG_PATH="$ANSIBLE_LOG_PATH"} \
   ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
   ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
+  CONTINUUM_OPERATIONAL_PASS="${CONTINUUM_OPERATIONAL_PASS:-}" \
   "$PYTHON_BIN" scripts/test/run_tests.py \
     --config "$CONFIG" \
     --base-path "$BASE_PATH" "$@"

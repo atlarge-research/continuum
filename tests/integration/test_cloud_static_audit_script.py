@@ -1,119 +1,109 @@
-"""Regression tests for the cloud static audit script."""
+"""Protect the offline entry point, source identity and required failure semantics."""
 
-# pylint: disable=missing-class-docstring,missing-function-docstring
+# pylint: disable=missing-function-docstring
 
 import json
-import re
-import unittest
 from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest import mock
 
-from scripts.test import check_release_matrix
+from scripts.test import static_audit as audit
 
 
-class CloudStaticAuditScriptTests(unittest.TestCase):
-    def setUp(self):
-        self.repo_root = Path(__file__).resolve().parents[2]
-        self.audit_script = self.repo_root / "scripts/test/run_cloud_static_audit.sh"
+class CloudStaticAuditTests(unittest.TestCase):
+    """The audit reads source and local diagnostics only."""
 
-    def test_release_readiness_checks_are_informational(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
+    def test_offline_checks(self):
+        required = audit.REQUIRED
+        self.assertEqual(len([cmd for cmd in required.values() if "discover" in cmd]), 1)
+        self.assertEqual(required["tests"][-6:], ["unittest", "discover", "-s", "tests", "-t", "."])
+        self.assertEqual(required["suites"][-1], "--list-suites")
+        for key in ("audit_syntax", "runner_syntax", "setup_syntax"):
+            self.assertEqual(required[key][1], "-n")
+        for key in ("docs", "claims", "matrix"):
+            self.assertTrue((audit.ROOT / required[key][-1]).is_file())
+        self.assertEqual(required["whitespace"], ["git", "diff", "--check", "HEAD"])
 
-        self.assertIn(
-            'run_capture release_evidence_artifacts "release evidence artifact audit" optional',
-            script_text,
-        )
-        self.assertIn(
-            '"$PYTHON" -B scripts/test/check_release_evidence_artifacts.py',
-            script_text,
-        )
-        self.assertIn(
-            'run_capture release_pretag "M1 pre-tag readiness check" optional',
-            script_text,
-        )
-        self.assertIn(
-            '"$PYTHON" -B scripts/test/check_release_pretag.py',
-            script_text,
-        )
-        self.assertNotIn(
-            'run_capture release_evidence_artifacts "release evidence artifact audit" required',
-            script_text,
-        )
-        self.assertNotIn(
-            'run_capture release_pretag "M1 pre-tag readiness check" required',
-            script_text,
-        )
+    def test_extra_checks_are_read_only_prerequisites(self):
+        suites = json.loads((audit.ROOT / "scripts/test/test_config.json").read_bytes())[
+            "test_suites"
+        ]
+        checks = audit.extra_checks(audit.ROOT)
+        for suite in suites.keys() - {"full"}:
+            command = checks[suite]
+            self.assertIn(suite, command)
+            self.assertTrue("--check-only" in command or "--check-prereqs" in command)
+            self.assertNotIn("scripts/test/run_smoke_host.sh", command)
 
-    def test_shell_wrapper_syntax_checks_are_required_gates(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
-
-        self.assertIn(
-            'run_capture shell_syntax_audit "cloud audit shell syntax check" required',
-            script_text,
-        )
-        self.assertIn(
-            'run_capture shell_syntax_smoke "smoke wrapper shell syntax check" required',
-            script_text,
-        )
-        self.assertIn(
-            'run_capture shell_syntax_host_setup "host setup shell syntax check" required',
-            script_text,
-        )
-        self.assertIn("bash -n scripts/test/run_cloud_static_audit.sh", script_text)
-        self.assertIn("sh -n scripts/test/run_smoke_host.sh", script_text)
-        self.assertIn("sh -n scripts/test/setup_agent_host.sh", script_text)
-
-    def test_retained_release_checkers_remain_in_compile_sweep(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
-        compile_files = script_text.split("compile_files=(", 1)[1].split("\n)", 1)[0]
-        for name in ("claims", "matrix", "evidence_artifacts", "pretag"):
-            with self.subTest(checker=name):
-                self.assertIn("scripts/test/check_release_%s.py" % name, compile_files)
-
-    def test_required_gate_titles_match_release_matrix_contract(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
-
-        gate_titles = tuple(
-            re.findall(r'^run_capture\s+\S+\s+"([^"]+)"\s+required', script_text, re.MULTILINE)
-        )
-
-        self.assertEqual(gate_titles, check_release_matrix.REQUIRED_CLOUD_AUDIT_GATES)
-
-    def test_audit_runs_combined_unittest_once_under_current_policy(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
-        self.assertEqual(
-            re.findall(r"-m unittest discover ([^\n]+)", script_text),
-            ["-s tests -t ."],
-        )
-        self.assertIn(
-            'echo "- Gate policy: %s"' % check_release_matrix.CURRENT_CLOUD_AUDIT_GATE_POLICY,
-            script_text,
-        )
-
-    def test_all_parity_suites_have_cloud_safe_prereq_checks(self):
-        script_text = self.audit_script.read_text(encoding="utf-8")
-        test_config_path = self.repo_root / "scripts/test/test_config.json"
-        test_config = json.loads(test_config_path.read_text(encoding="utf-8"))
-        parity_suites = sorted(
-            suite_name
-            for suite_name, suite_config in test_config["test_suites"].items()
-            if any(
-                directory.startswith("configs/experiments/parity/")
-                for directory in suite_config.get("directories", [])
-            )
-        )
-
-        for suite_name in parity_suites:
-            has_runner_check = "--check-prereqs --suite %s" % (suite_name,) in script_text
-            has_cache_check = (
-                "prime_local_registry_cache.py" in script_text
-                and "--suite %s" % (suite_name,) in script_text
-                and "--check-only" in script_text
-            )
-            self.assertTrue(
-                has_runner_check or has_cache_check,
-                msg="%s should have an optional cloud-safe prerequisite check" % (suite_name,),
+    def test_configured_probes_cannot_prime_or_run_during_offline_audit(self):
+        helper = "scripts/test/prime_local_registry_cache.py"
+        probes = [{"command": ["python3", helper, "--suite", "example"]}]
+        suites = {"example": {"prerequisites": {"checks": probes}}}
+        with mock.patch.object(
+            Path, "read_bytes", return_value=json.dumps({"test_suites": suites})
+        ):
+            self.assertEqual(
+                audit.extra_checks(audit.ROOT)["example"],
+                audit.PYTHON + [helper, "--check-only", "--suite", "example"],
             )
 
+    def test_new_audit_records_exact_source_and_failures(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            audit, "ROOT", Path(folder)
+        ), mock.patch.object(audit, "extra_checks", return_value={"lint": []}), mock.patch.object(
+            audit, "clean_revision", side_effect=["a" * 40, None, "b" * 40, "b" * 40]
+        ):
 
-if __name__ == "__main__":
-    unittest.main()
+            def failed(name, _command, *, required):
+                return {"exit": int(name == "docs" or not required)}
+
+            with mock.patch.object(audit, "run_check", side_effect=failed), mock.patch.object(
+                audit.sys, "argv", ["audit"]
+            ):
+                self.assertEqual(audit.main(), 1)
+            reports = Path(folder) / audit.REPORTS
+            (path,) = reports.iterdir()
+            result = json.loads(path.read_bytes())
+            self.assertEqual(result["required"]["docs"]["exit"], 1)
+            self.assertEqual(result["python"], audit.sys.executable)
+            self.assertEqual(result["revision"], "a" * 40)
+            self.assertIsNone(result["final_revision"])
+            self.assertEqual(result["informational"], {})
+            with mock.patch.object(
+                audit, "run_check", side_effect=lambda *a, required: {"exit": int(not required)}
+            ), mock.patch.object(audit.sys, "argv", ["audit", "--extended"]):
+                self.assertEqual(audit.main(), 0)
+            self.assertEqual(len(list(reports.iterdir())), 2)
+            self.assertEqual(result, json.loads(path.read_bytes()))
+
+    def test_clean_revision_requires_repository_root_and_no_local_changes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
+
+            git("init", "-q")
+            git(
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "fixture",
+            )
+            self.assertEqual(audit.clean_revision(root), git("rev-parse", "HEAD"))
+            sub = root / "export"
+            sub.mkdir()
+            self.assertIsNone(audit.clean_revision(sub))
+            (sub / "change").touch()
+            self.assertIsNone(audit.clean_revision(root))
+            git("add", "export")
+            self.assertIsNone(audit.clean_revision(root))
+            with mock.patch.object(subprocess, "check_output", side_effect=FileNotFoundError):
+                self.assertIsNone(audit.clean_revision(root))

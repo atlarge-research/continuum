@@ -18,7 +18,7 @@ python3 scripts/test/run_tests.py --list-suites
 python3 scripts/test/run_tests.py --check-prereqs --suite smoke
 ```
 
-Required audit gates include compile, all three shell syntax checks, whitespace, one combined unittest discovery, docs paths, release claims/matrix and suite catalog. Focused pytest is available separately. Artifact/pre-tag audits, lint baselines, debt scan and prerequisite checks are informational in the canonical audit, not silently required or runtime evidence. Run applicable changed-file lint explicitly. Use a Python version supported by the static checker/test code; the historical physical-runner venv may be older and must not be silently upgraded. The required matrix gate owns release-command policy. Informational pre-tag readiness retains source/tree/report checks without historical wrapper/Kata runtime waivers; neither check renews old evidence for a later candidate.
+Use focused tests while editing. For broad verification the audit runs combined discovery once. Add `--extended` for informational lints and local prerequisites before candidate runs. Inspect its JSON report. Use the qualified Python 3.12 environment. Check private results separately as described in [candidate evidence](../../../docs/smoke_runner_isolation.md#candidate-evidence).
 
 ## VM-backed work
 

@@ -216,7 +216,7 @@ class EmptyClockTests(unittest.TestCase):
             self.assertIn('deadline exhausted', run.clock_holds[0])
 
     def test_strict_portable_trace_reader_replays_new_clock_files_and_keeps_old_path(self):
-        from scripts.test.check_release_evidence_artifacts import _check_canonical_trace
+        from scripts.test.check_results import _check_canonical_trace
         from modules.benchmarks.empty import trace
         from tests.unit.test_columbo_analysis import fixture
         for causal in (False, True):

@@ -30,16 +30,24 @@ _ORCHESTRATOR_MODULE_TYPES = module_registry.ORCHESTRATOR_MODULE_TYPES
 _VERIFY_NETWORK_PROFILES = None
 
 
+# Child order and the three retained legs are part of the operational contract.
+OPERATIONAL_CASES = {
+    "infra_one_vm": ("configs/experiments/smoke/infra_one_vm.yaml",),
+    "software_k8s_two_vm": ("configs/experiments/smoke/software_k8s_two_vm.yaml",),
+    "network_netperf_two_vm": ("configs/experiments/smoke/network_netperf_two_vm.yaml",),
+    "benchmark_k8s_resume": (
+        "configs/experiments/benchmark_smoke/01_infra_k8s_three_vm.yaml",
+        "configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml",
+        "configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml",
+    ),
+}
+
+
 def is_operational_case(path):
     """Identify the six maintained public operational selections, not private copies."""
-    root = Path(__file__).resolve().parents[3] / 'configs/experiments'
-    names = {
-        'smoke/infra_one_vm.yaml', 'smoke/software_k8s_two_vm.yaml',
-        'smoke/network_netperf_two_vm.yaml', 'benchmark_smoke/01_infra_k8s_three_vm.yaml',
-        'benchmark_smoke/02_software_k8s_three_vm.yaml',
-        'benchmark_smoke/03_application_k8s_image_classification.yaml',
-    }
-    return Path(path).resolve() in {root / name for name in names}
+    root = Path(__file__).resolve().parents[3]
+    return Path(path).resolve() in {root / name for cases in OPERATIONAL_CASES.values()
+                                    for name in cases}
 
 
 def prepare_canonical_case(config_path, run_id, *, output_dir=None, base_path=None,
@@ -177,7 +185,14 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
 
 
 def _canonical_network_result(directory, prepared):
-    """Compare bound native observations with the exact directed plan, without probes."""
+    """Check phase observations against their saved deployment and plan."""
+    report = json.loads((directory / 'network_validation.json').read_bytes())
+    state = json.loads((directory / 'deployment_state.json').read_bytes())
+    check_network_observations(prepared, report, state['guests'])
+
+
+def check_network_observations(prepared, report, guests):
+    """Compare native phase or benchmark observations with the exact plan, without probes."""
     from dataclasses import asdict  # pylint: disable=import-outside-toplevel
     from infrastructure.directed_links import (
         NetperfObservation, collect_observations, plan_netperf, plan_static_links, render_tc,
@@ -185,9 +200,9 @@ def _canonical_network_result(directory, prepared):
     from modules.infrastructure.qemu.deployment_state import GuestAllocation
     from modules.infrastructure.qemu.tc_policy import compare
 
-    report = json.loads((directory / 'network_validation.json').read_bytes())
-    state = json.loads((directory / 'deployment_state.json').read_bytes())
-    guests = state['guests']
+    if (not validation_utils.is_int(report.get('schema_version')) or report['schema_version'] != 1
+        or report.get('status') != 'complete'):
+        raise ValueError('network report is incomplete')
     allocations = tuple(GuestAllocation(**{key: guest[key] for key in
                         ('vm_id', 'owner_id', 'name', 'ip')}) for guest in guests)
     infrastructure = prepared.experiment.infrastructure
@@ -216,6 +231,7 @@ def _canonical_network_result(directory, prepared):
         if (report['probes'] != plain(probes)
             or report['measurements'] != plain(collect_observations(probes, observations))):
             raise ValueError('network measurements differ from exact native probe observations')
+    return links
 
 
 def _canonical_classification_metrics(directory, prepared, receipt, maximum):
@@ -1509,7 +1525,7 @@ def classify_test_failure(result: Dict) -> Optional[str]:
     return "runtime_failure"
 
 
-def _sanitize_artifact_name(config_path: str) -> str:
+def artifact_stem(config_path: str) -> str:
     """Return a filesystem-safe stem for one test result artifact directory."""
     stem = Path(config_path).stem
     safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
@@ -1540,7 +1556,7 @@ def save_test_results(results: List[Dict], output_dir: str) -> str:
 
         artifact_name = "%02d_%s" % (
             index,
-            _sanitize_artifact_name(serialized.get("config_path", "")),
+            artifact_stem(serialized.get("config_path", "")),
         )
         result_dir = os.path.join(artifacts_dir, artifact_name)
         os.makedirs(result_dir, exist_ok=True)

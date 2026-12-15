@@ -31,7 +31,7 @@ Ubuntu 22.04 is the physical-host baseline for this merge. Guest-image qualifica
 
 Use `continuum.py`, `input/configuration/` and `modules/` for the normal path. Check callers in `infrastructure/`, `resource_manager/` and `application/` during cutover. Workloads, studies, profiles and automation live under `applications/`, `projects/`, `configs/`, `playbooks/` and `roles/`. Legacy CFGs are historical. The Mahimahi role fetches into `<base_path>/.continuum/mahimahi`. Leave any root checkout alone unless explicitly targeted.
 
-Use Python 3.12 with `python3 -m pip install -r requirements.txt`. See the [walkthrough](docs/developer_walkthrough.md) and applicable `.codex/skills/`. Run focused offline tests first, then proportional checks. The canonical static audit includes combined discovery.
+Use Python 3.12 with `python3 -m pip install -r requirements.txt`. See the [walkthrough](docs/developer_walkthrough.md) and applicable `.codex/skills/`. Run focused offline tests first, then proportional checks. The static audit runs combined discovery once. Add `--extended` for release preparation. Private results are separate from routine checks.
 
 ```sh
 python3 continuum.py --help

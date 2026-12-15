@@ -5,16 +5,14 @@ description: Use when working on Continuum cloud-safe audit tasks, planning-doc 
 
 # Continuum Cloud Static Audit
 
-Read `AGENTS.md` and use continuum-test-workflows for test selection. The current `scripts/test/run_cloud_static_audit.sh` is the gate authority; inspect it when changing gates. Run it from the repository root:
+Read `AGENTS.md` and use continuum-test-workflows for test selection. The gate list lives in `scripts/test/static_audit.py`. Run it from the repository root:
 
 ```bash
 scripts/test/run_cloud_static_audit.sh
 ```
 
-Required gates cover the compile sweep, shell syntax for the audit, smoke runner and host setup, Git diff whitespace, one combined unittest discovery, documentation paths, public release claims, the certification matrix and the suite catalog.
+The required checks are compilation, three shell syntax checks, Git whitespace, one combined unittest discovery, documentation paths, public claims, the historical matrix and suite listing. The command prints status and writes ignored JSON under `logs/cloud_static_audit/`. Read the failed check’s output. Negative test messages can be expected.
 
-Informational by default: artifact audit, pre-tag readiness, TODO/FIXME inventory, YAML/Ansible lint baselines and suite prerequisites. Assess findings against changed scope; applicable changed-file lint still needs explicit validation. Historical evidence may be stale for pre-tagging without failing required cloud-safe gates. Never weaken freshness checks to make old evidence certify a new candidate. The required matrix gate owns release-command policy; informational pre-tag readiness owns source/tree/report checks without historical wrapper/Kata runtime waivers. See docs/operational_testing_strategy.md for retained checker responsibilities.
-
-Read the newest report under ignored `logs/cloud_static_audit/`; do not commit generated reports. Negative-path tests may intentionally log errors: inspect the final test summary. Static/parser success is not runtime certification.
+Add `--extended` for the release baseline with informational YAML and Ansible lint and local prerequisites. Check applicable changed-file lint separately. Use the exact clean extended report and two private pass roots for [candidate verification](../../../docs/smoke_runner_isolation.md#candidate-evidence). A static pass cannot qualify runtime support.
 
 Do not start VMs through this skill. For approved physical-host work use continuum-smoke-host-runner and `docs/smoke_runner_isolation.md`.

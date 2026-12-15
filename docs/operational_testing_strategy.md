@@ -28,12 +28,9 @@ Consolidate only equivalent coverage at the same boundary. Remove tests for reti
 
 ## Release checks
 
-Run `scripts/test/run_cloud_static_audit.sh`. Its required gates cover compilation, syntax of three shell scripts, `git diff --check`, combined Python discovery, documentation paths, public claims, release matrix and suite listing. Read the report under `logs/cloud_static_audit/`. Negative tests emit expected errors. Check the final summary and gate exit codes. Include staged whitespace separately with `git diff --cached --check`.
+`scripts/test/run_cloud_static_audit.sh` runs one combined discovery plus compilation, syntax checks, whitespace, [documentation paths](../scripts/test/check_docs_paths.py), claims, the historical inventory and suite listing. The [audit](../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Check Markdown links and fragments as well. Use `--extended` to include YAML and Ansible lint and local suite prerequisites. These diagnostics are informational. Investigate regressions and lint changed files.
 
-- [Path checker](../scripts/test/check_docs_paths.py) checks inline repository paths recursively. Verify relative Markdown links and heading fragments independently.
-- [Claims](../scripts/test/check_release_claims.py) checks matrix references and scope across nested guides. [Matrix](../scripts/test/check_release_matrix.py) checks rows, commands, backlog and evidence templates.
-- [Artifact audit](../scripts/test/check_release_evidence_artifacts.py) reads [matrix-linked evidence](smoke_runner_isolation.md#candidate-evidence). Verify actual coverage of candidate receipts. [Pre-tag](../scripts/test/check_release_pretag.py) checks clean source and report freshness without historical wrapper or Kata exceptions. Preserve the recorded commands for historical rows.
-- Artifact and pre-tag results, debt scan, lint baselines and host prerequisites are informational **in the static audit**. Diagnose regressions and run applicable changed-file lint separately. A green required summary cannot waive candidate gates.
+Use the [result reader](../scripts/test/check_results.py) only for explicit saved summaries or [two operational passes](smoke_runner_isolation.md#candidate-evidence). It never discovers evidence from prose. Reports from the old M1 process remain historical. Only a clean extended audit on the exact frozen revision can precede candidate runs.
 
 ## Physical verification
 

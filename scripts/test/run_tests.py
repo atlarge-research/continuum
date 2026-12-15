@@ -6,6 +6,7 @@ Discovers and executes test configurations, tracks results, and generates report
 
 import argparse
 import errno
+import importlib.util
 import json
 import os
 import signal
@@ -24,7 +25,7 @@ sys.path.insert(0, project_root)
 
 # Import e2e utilities from scripts.test.support.  The runner itself stays at
 # scripts/test/run_tests.py as the stable operator entrypoint.
-import importlib.util
+from scripts.test import static_audit  # pylint: disable=wrong-import-position
 
 test_utils_path = os.path.join(os.path.dirname(__file__), "support", "e2e_utils.py")
 spec = importlib.util.spec_from_file_location("test_utils", test_utils_path)
@@ -646,6 +647,10 @@ def _run_tests(
     print_colored(f"Running {len(config_files)} test(s)", Colors.BOLD)
     print_colored(f"{'='*80}\n", Colors.BOLD)
 
+    pass_id = os.environ.get("CONTINUUM_OPERATIONAL_PASS")
+    if pass_id:
+        checkout = Path(__file__).resolve().parents[2]
+
     for i, config_path in enumerate(config_files, 1):
         coordinator.raise_if_cancelled()
         print_colored(f"[{i}/{len(config_files)}] Testing: {config_path}", Colors.BLUE)
@@ -653,7 +658,13 @@ def _run_tests(
         # Physical placement comes only from the composed provider configuration.
         external_machines_override = external_physical_machines_override
 
-        # Run the test
+        if pass_id:
+            launch = {
+                "pass_id": pass_id,
+                "checkout": str(checkout),
+                "revision": static_audit.clean_revision(checkout),
+                "started_ns": time.time_ns(),
+            }
         result = _run_single_test(
             config_path,
             test_config,
@@ -667,6 +678,13 @@ def _run_tests(
             manifest=manifest,
             predecessor_state_sha256=predecessor_state_sha256,
         )
+
+        if pass_id:
+            result["operational"] = {
+                **launch,
+                "finished_ns": time.time_ns(),
+                "final_revision": static_audit.clean_revision(checkout),
+            }
 
         # Historical artifact field: the runner no longer deletes or rebuilds cache files.
         result["base_images_rebuilt"] = []

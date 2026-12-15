@@ -894,6 +894,21 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertEqual(result['case_binding']['experiment'], str(source))
         self.assertNotEqual(result['case_binding']['selection_path'], str(source))
 
+    def test_operational_child_records_source_changes_without_losing_results(self):
+        """Keep the original outcome and both source identities even if the checkout changed."""
+        row = {"success": True, "execution_time": 1.0, "success_reason": "ok"}
+        with mock.patch.dict(os.environ, {"CONTINUUM_OPERATIONAL_PASS": "pass-id"}), \
+                mock.patch.object(run_tests_module.test_utils, "validate_canonical_admissions"), \
+                mock.patch.object(run_tests_module, "_run_single_test", return_value=row), \
+                mock.patch("scripts.test.static_audit.clean_revision", side_effect=["a"*40, None]):
+            result, = run_tests_module.run_tests(["case"], {})
+        self.assertTrue(result["success"])
+        launch = result["operational"]
+        self.assertEqual(launch["pass_id"], "pass-id")
+        self.assertEqual(launch["revision"], "a"*40)
+        self.assertIsNone(launch["final_revision"])
+        self.assertLessEqual(launch["started_ns"], launch["finished_ns"])
+
     def test_manifest_sequence_carries_immutable_snapshot_and_stops_on_any_failure(self):
         manifest = {'experiments': {'one': {}, 'two': {}, 'three': {}}}
         results = [{'success': True, 'execution_time': 0, 'success_reason': 'ok',
