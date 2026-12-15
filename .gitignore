@@ -6,6 +6,7 @@ __pycache__
 id_rsa*
 *.tf
 .tmp
+/.superpowers/sdd/
 logs/
 *package-lock.json
 *node_modules
