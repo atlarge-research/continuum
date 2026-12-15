@@ -1,6 +1,6 @@
 # Research and teaching projects
 
-Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype. Factual support is bounded by `docs/release_certification_matrix.md`.
+Each guide links the source directory for cases, analysis and build inputs. Run commands from the repository root unless indicated. The [manifest](../reproduction_inventory.md#br23-projects-and-case-manifest) defines the selected results. Check [progress](../rework_kickoff.md#research-projects) before interpreting a prototype. For certification status see [`docs/release_certification_matrix.md`](../release_certification_matrix.md).
 
 ## Papers
 
@@ -17,7 +17,7 @@ Each guide links the source directory for cases, analysis and build inputs. Run 
 | --- | --- |
 | Antonios Sklavos (2023) · [Exploring the Performance of Kubernetes-Deployed Containers](kata-isolation.md) | R07 targets the full evaluation. R04 is a separate startup gate. |
 | Daniel Berzak (2023) · [Embedded Domain Specific Language: A Streamlined Approach for Framework Abstraction](typed-dsl.md) | R05 emits and verifies one typed experiment. |
-| Edgardo Reinoso Campos · [Edgeless](edgeless-signal.md) | R06 adapts the workflow to public PlantSounds data and Knative. The original proprietary workload is unavailable. |
+| Edgardo Reinoso Campos · [Serverless Computing at the Edge in Precise Agriculture](edgeless-signal.md) | R06 adapts Edgeless to public PlantSounds data and Knative. The original proprietary workload is unavailable. |
 | Gleb Mishchenko (2025) · [Network Simulation for AI in the Digital Continuum](cellular-network.md) | R14 compares the maintained translation workload on standard and Verizon LTE networks. |
 
 ## Teaching

@@ -1,5 +1,7 @@
-# Application: Empty
+# Empty control-plane workload
 
-[Source directory](../../application/empty) · [Documentation index](../README.md)
+[Benchmark inputs](../../modules/benchmarks/empty/descriptor.py) · [Columbo procedure](../projects/columbo.md) · [Legacy source](../../application/empty)
 
-The sleep workload emits start and end markers for control-plane measurements. Use the [Columbo guide](../projects/columbo.md) for the selected trace and its pinned inputs. The [Dockerfile](../../application/empty/src/Dockerfile) is in `application/empty/src/`. The historical [build script](../../application/empty/src/docker.sh) pushes public tags. Running it requires explicit publication authority.
+The [R03 case](../../configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml) pins a recovered Alpine shell image. Verify `Start the application` and `End the application` around the sleep against the current Pod and container. A printed marker alone cannot establish successful completion.
+
+The [Python recipe](../../application/empty/src/Dockerfile) uses different bytes. The historical [build script](../../application/empty/src/docker.sh) pushes public tags and requires explicit publication approval.

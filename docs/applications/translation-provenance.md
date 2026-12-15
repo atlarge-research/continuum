@@ -2,6 +2,8 @@
 
 [Source directory](../../application/text_translation) · [Documentation index](../README.md)
 
+This is the N-02 publication record. The runtime references and build commands below describe that release. For the current benchmark use the [matched fixture and deployment procedure](text_translation.md) and [R14 comparison](../projects/cellular-network.md). Publication requires separate approval.
+
 ## Release identity
 
 `en-nl-8aad73b-r1` is the maintained text-translation image release published on 2026-08-14. The publisher and subscriber are one matched release pair. Both are CPU-only `linux/amd64` images. This release makes no GPU, ARM, or other platform support claim.

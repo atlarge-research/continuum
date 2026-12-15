@@ -1,6 +1,6 @@
-# Typed authoring example
+# R05 typed authoring example
 
-[Source directory](../../projects/typed-dsl) · [Documentation index](../README.md)
+[Source](../../projects/typed-dsl) · [Selected case](../reproduction_inventory.md#additional-nominated-workflows) · [CLI pilot](../rework_release_handoff.md#workload-and-serving-evidence)
 
 This project ports Daniel Berzak's worked QEMU/Kubernetes image-classification example to canonical Continuum YAML. TypeScript checks the authoring structure. Continuum resolves profiles, validates numeric values and selectors, and creates the execution plan.
 
@@ -57,9 +57,9 @@ The type-error fixture puts a string in `frequency`. Verification requires TS232
 
 ## Runtime qualification
 
-The default emission preserves the historical authoring example and its existing profile references. For a live run, supply `--runtime-inputs` with a private JSON file selecting the qualified environment, software and exact publisher/subscriber image identities. This changes those references only: VM specs, quotas, frequency, 300-second duration and application allocations remain the historical values above. The default software profile selects Kubernetes 1.27; the currently qualified modern workflow uses an explicit Kubernetes 1.35/Jammy software/environment profile. Record that stack change and the licensed flower inputs in the live evidence.
+Default output preserves the historical authoring inputs and uses the Kubernetes 1.27 profile. For the [development workflow](../applications/image_classification.md) use `--runtime-inputs` with a private JSON file. Select the Kubernetes 1.35/Jammy profiles and both image identities. Keep the listed VM specs, quotas, preset, demand and allocations fixed. Record the stack change and licensed flower inputs.
 
-The JSON has exactly `environment`, `software` and `image_pins`; the pin family has exactly `publisher` and `subscriber`, each with nonempty `source_ref` and `config_digest` strings. Unknown arguments/fields and incomplete families fail before YAML emission. Continuum validates profile contents and image-reference/digest semantics. For example, replace the placeholders below with qualified identities and keep this file outside tracked source:
+Supply exactly `environment`, `software` and `image_pins`. Each of `publisher` and `subscriber` requires nonempty `source_ref` and `config_digest` strings. Unknown arguments or fields and incomplete families fail before YAML emission. Continuum validates profile contents and image semantics. Replace the placeholders with verified identities.
 
 ```json
 {
@@ -78,7 +78,7 @@ The JSON has exactly `environment`, `software` and `image_pins`; the pin family 
 }
 ```
 
-Profile references retain normal Continuum resolution from the emitted YAML, including relative paths; they are not relative to the JSON file. Absolute private profile paths also work. For the relative example, place `environment.yaml` and `software.yaml` beside `r05-emitted.yaml`:
+Resolve relative profiles from the emitted YAML. For this example place both beside `r05-emitted.yaml`. Absolute private profile paths also work. Run the emitter from `projects/typed-dsl/`.
 
 ```sh
 node .generated/build/author.js \
@@ -86,4 +86,4 @@ node .generated/build/author.js \
   > /absolute/private/r05-emitted.yaml
 ```
 
-The emitted YAML goes through the ordinary Continuum CLI, for example `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root, under the normal physical-host admission workflow. The first slice and selected-field `4g` implementation now have development evidence. The [emitted three-VM development run](../rework_release_handoff.md#workload-and-serving-evidence) passed on `647c3f7`. For candidate qualification record emitted bytes, resolved profiles and pins, source revision, CLI/benchmark outcomes, resource/link evidence and owned teardown. This authoring handoff grants no publication or scientific/frozen-candidate acceptance. [Selected case contract](../reproduction_inventory.md#additional-nominated-workflows)
+After [physical-host admission](../smoke_runner_isolation.md) use `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root. The `647c3f7` pilot completed the three-VM case. Candidate evidence still requires emitted bytes, source revision, resolved profiles and pins, CLI and benchmark outcomes, effective resource and `4g` link checks and owned teardown.
