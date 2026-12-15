@@ -2,6 +2,20 @@
 
 This is a record of dated operational checkpoints and evidence. Approval, restart and remaining-work instructions inside a checkpoint describe that period. Follow the [Continuum rework plan](rework_kickoff.md) for current work, the [release policy](rework_milestone_release_plan.md) for approval rules and the [certification matrix](release_certification_matrix.md) for factual rows.
 
+## R12 Python runc startup at 400 Pods · December 15, 2026
+
+The [Python/runc case](../projects/wasm-memory/r12-runc-python-pods400.yaml) completed on node2 with the same stock Metrics Server, private OCI image pinned to the published leaf and configuration, two eight-vCPU, 100-GiB Jammy guests, 60-second workload and 300-second deadline. Invocation `87c01792-3897-41f0-bffa-295d67fa2221` used staged tree `43154feaf508a6dcfe548cd5576251bd7a630460` on `2b234f4`. The ordinary CLI exited zero in 1,394.961 seconds. The private SCOPE child `r12-python-startup400-group-node2-20261215.quku8TA1` retains the source archive, patch, host checks, exact-source reader and 2,451 verified artifact pins.
+
+Replay verified 400 native bindings across 24 batches, including 18 larger than eight, and 400 terminal completions across 50 batches. The [collector](../projects/wasm-memory/README.md) kept each group's final current-task census, separate configured runc readback, process and shim identities and initial Start frames. All 24 owner intervals and corresponding worker phase sequences replayed. Twelve used all six query waves. Owner bind times had a 2.756-second median, 7.542-second maximum and 74.880-second sum. Worker intervals from entry to serialization had a 2.201-second median, 6.991-second maximum and 60.402-second sum. These separate clocks establish no cross-machine calibration. Peak sampled concurrency was 363 Running Pods. Simultaneous 400-Pod occupancy, scientific timing, figures and frozen qualification remain open. The [three prior attempts](#python400-timed-diagnostic-hold) remain held.
+
+UID-guarded API deletion, CRI absence, all 1,200 captured process generations absent, workload cleanup and outer teardown passed. The two test guest UUIDs, nine seed paths, guest pins and owned registry were retired. Protected inventory and the shared registry were unchanged. The initial address check found a cached MAC. A fresh check cleared the three addresses on four hosts.
+
+| Private file | SHA-256 |
+| --- | --- |
+| `native-evidence.tar` | `e5ec00e670a95887fdd54d33a5a81a35e001ebe012f1ac161c9c7178316ba932` |
+| `readback/readback-terminal.json` | `010d7b4d3cd31c3534c15abcb570e4c7d6fb7681a6740b11eaf868c121120091` |
+| `readback/binding-timing.json` | `38acf80655ee032afc575da83f603b3bf873bdf11fd686d24cde581ba2d456ca` |
+
 ## R12 crun Wasmtime startup at 400 Pods · December 15, 2026
 
 Three ordinary CLI development runs used the [same case](../projects/wasm-memory/r12-crun-wasmtime-pods400.yaml), private pinned Wasmtime 23.0.1 inputs, stock Metrics Server and two eight-vCPU, 100-GiB Jammy guests on node2. All kept 400 requested completions, a 60-second hold and a 300-second deadline. The [collector](../projects/wasm-memory/README.md) now checks up to 24 pending Pods in order of start, taking executable and mapped-file observations in waves of four. A group can reuse the hash of an open file only while its identity and metadata match. The worker rehashes each held file from byte zero before closing it. The concluding task census, per-Pod identity checks and guarded cleanup remain mandatory.

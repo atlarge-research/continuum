@@ -1250,6 +1250,46 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'stock Metrics Server'):
                 runtime.planned_scope(replace(lock.experiment, software=(private,)), lock.plan)
 
+    def test_grouped_python_400_validates_exact_runtime_and_task_replies(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for width in (9, 24):
+            measured = self._bind_ten('runc-python', dense=True, batch_size=width,
+                                      realistic=True, cohort=400)
+            self.assertEqual(measured['records'], 7*width+3)
+            self.assertLess(measured['decoded_bytes'], 3*1024**2)
+            self.assertLess(measured['receipt_bytes'], runtime.DENSE_400_LIST_LIMIT)
+        for mutation in ('pause-task', 'dense-error', 'dense-extra', 'dense-route',
+                         'task-overlap', 'short-digests', 'wrong-census'):
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                self._bind_ten('runc-python', mutation, dense=True, batch_size=24, cohort=400)
+
+    def test_grouped_python_400_keeps_small_logs_and_ordinary_memory(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), count=400)
+            rows = [pod_reply(run, i) for i in range(25)]
+            self.assertFalse(run.scoped_startup_native)
+            run.serial = 1
+            reply = run.save('command-0001.stdout', b'{"records":[{}],"digest_reads":25}')
+            with patch.object(run, 'command', return_value=reply) as command:
+                for width, action, observer in (
+                        (24, 'bind', runtime.DENSE_STARTUP_400_PYTHON_GROUP),
+                        (8, 'bind', runtime.DENSE_STARTUP_400_TIMED_NATIVE),
+                        (8, 'logs', runtime.DENSE_STARTUP_400_NATIVE)):
+                    run.dense_capture(rows[:width], action)
+                    self.assertEqual(command.call_args.args[1][-1], observer)
+                    self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
+                with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                    run.dense_capture(rows, 'bind')
+                with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                    run.dense_capture(rows[:9], 'logs')
+                run.memory = True
+                self.assertEqual(run.startup_bind_limit, 8)
+                with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                    run.dense_capture(rows[:9], 'bind')
+
     def test_python_startup400_prioritizes_oldest_and_retains_partial_summary_at_budget_edge(self):
         from modules.benchmarks.wasm_memory import runtime
 
@@ -1289,7 +1329,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                   patch.object(runtime.time, 'monotonic', side_effect=lambda: now[0]),
                   self.assertRaisesRegex(ValueError, 'native receipt bound exceeded')):
                 run.execute()
-            self.assertEqual(calls, [['r12-pod-'+str(index) for index in (9, 7, 8, 6, 5, 4, 3, 2)]])
+            expected = (9, 7, 8, 6, 5, 4, 3, 2, 1, 0)
+            self.assertEqual(calls, [['r12-pod-'+str(index) for index in expected]])
             proof = json.loads((run.directory/'benchmark/dense-proofs.json').read_bytes())
             self.assertFalse(proof['complete'])
             self.assertEqual(proof['terminal_batches'], [])
@@ -2035,10 +2076,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 run.count, run.uid, run.attempted = count, UID, True
                 run.nodes = {2: {'boot_id': UID}}
                 run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(100)}
-                for offset in range(0, 100, 8):
+                width = 24 if count == 400 else 8
+                for offset in range(0, 100, width):
                     proof = {'application_processes': {}, 'sandbox_processes': {},
                              'runtime': {'shims': {}}}
-                    for index in range(offset, min(offset+8, 100)):
+                    for index in range(offset, min(offset+width, 100)):
                         cid, sid, uid = f'{index+1:064x}', f'{index+101:064x}', 'uid-'+str(index)
                         run.cri[uid] = {'container_id': cid, 'sandbox_id': sid}
                         proof['application_processes'][cid] = {'host_pid': 1000+index,
@@ -2063,7 +2105,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         return b'{"items":[{"id":"unrelated","metadata":{"uid":"foreign"}}]}'
                     request = json.loads(payload)
                     self.assertEqual(request['action'], 'gone')
-                    self.assertLessEqual(len(request['processes']), 30)
+                    size = len(request['processes'])
+                    self.assertLessEqual(size, width*3)
+                    self.assertEqual(_argv[-1], runtime.DENSE_GROUP_RUNTIME if size > 24
+                                     else runtime.NATIVE)
                     checked.extend(row['pid'] for row in request['processes'])
                     return json.dumps({'boot_id': 'foreign' if fault == 'boot' else UID,
                                        'absent': True}).encode()
@@ -3459,7 +3504,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         records[-1]['argv'][-1] = batch_program
                 if arm == 'shim-wasmer':
                     records.sort(key=lambda row: (row['input'] or {}).get('action') == 'log')
-                maps = (width+3)//4 if grouped else int(wasm_batch)
+                maps = (width+3)//4 if grouped and wasm_batch else int(wasm_batch)
                 self.assertEqual(len(records), 7*width+3+maps)
                 if mutation == 'missing-map':
                     records.pop()
@@ -3467,7 +3512,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     records[-1]['stdout'] = records[-2]['stdout']
                 document = {'records': records}
                 if grouped:
-                    document['digest_reads'] = 4*width+1
+                    document['digest_reads'] = (4 if wasm_batch else 1)*width+1
+                    if mutation == 'short-digests':
+                        document['digest_reads'] -= 1
+                    if mutation == 'wrong-census':
+                        records[-1]['argv'][-1] = runtime.NATIVE
                 if mutation == 'dense-raw':
                     records[-1]['stdout'] = 'invalid!'
                 if mutation == 'dense-extra':
@@ -3497,7 +3546,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 else:
                     dense_program = None
                 if grouped:
-                    dense_program = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
+                    dense_program = (runtime.DENSE_STARTUP_400_PYTHON_GROUP if arm == 'runc-python'
+                                     else runtime.DENSE_STARTUP_400_WASMTIME_GROUP)
                 if dense_program is not None and argv[-1] == dense_program:
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
