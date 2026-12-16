@@ -12,9 +12,10 @@ OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
 MAPPED_CRUN_ARMS = ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge')
-DENSE_STARTUP_400_ARMS = ('runc-python', *MAPPED_CRUN_ARMS)
+SHIM_ARMS = ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
 DENSE_STARTUP_100_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
-                          'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
+                          *SHIM_ARMS)
+STARTUP_ARMS = (*DENSE_ARMS, *DENSE_STARTUP_100_ARMS)
 CRUN_STOCK_MEMORY_ARMS = ('crun-wasmedge', 'crun-wasmtime')
 CRUN_MEMORY_ARMS = ('crun-wamr', *CRUN_STOCK_MEMORY_ARMS)
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
@@ -36,9 +37,7 @@ def memory_densities(arm):
 
 def startup_densities(arm):
     """Admit the startup densities proved or prepared for this runtime arm."""
-    if arm in DENSE_STARTUP_400_ARMS:
-        return (10, 100, 400)
-    return (10, 100) if arm in DENSE_STARTUP_100_ARMS else (10,)
+    return (10, 100, 400) if arm in STARTUP_ARMS else ()
 
 
 def resolve_options(options, path, key):
@@ -50,10 +49,7 @@ def resolve_options(options, path, key):
     expected = {**(MEMORY_OPTIONS if memory else OPTIONS),
                 'arm': options.get('arm'), 'pods': options.get('pods')}
     densities = (memory_densities if memory else startup_densities)(expected['arm'])
-    if (values != expected or expected['arm'] not in (
-            'runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
-            'crun-wasmer', 'crun-wasmedge',
-            'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
+    if (values != expected
         or type(values.get('pods')) is not int
         or values['pods'] not in densities
         or any(type(values[key]) is not type(value) for key, value in OPTIONS.items())):

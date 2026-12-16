@@ -39,6 +39,8 @@ TOKEN = 'a'*32
 UID = 'a0000000-0000-0000-0000-000000000001'
 REF = '127.0.0.1:15300/r12-python-control@'+PIN['source_ref'].partition('@')[2]
 MAPPED_ARMS = ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge')
+SHIM_ARMS = ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
+ADDON_ARMS = (*MAPPED_ARMS, *SHIM_ARMS, 'crun-python')
 
 
 def run_fixture(root):
@@ -58,12 +60,15 @@ def binding_fixture(root, arm, count, memory):
     run.count = count
     run.memory = memory
     run.runtime_owner = 'software.module:wasmtime'
-    if count == 400 and not memory and arm in MAPPED_ARMS:
+    if count == 400 and not memory and arm in ADDON_ARMS:
         alias = 'r12-wamr' if arm == 'crun-wamr' else 'r12-'+arm
-        digest = descriptor.WAMR_PIN['source_ref'].partition('@')[2]
+        if arm in SHIM_ARMS:
+            alias = 'r12-'+arm.removeprefix('shim-')+'-shim'
+        pin = descriptor.IMAGE_PIN if arm == 'crun-python' else descriptor.WAMR_PIN
+        digest = pin['source_ref'].partition('@')[2]
         run.reference = f'127.0.0.1:15300/{alias}@{digest}'
-        run.config_digest = descriptor.WAMR_PIN['config_digest']
-        run.runtime_owner = 'software.module:'+alias.removeprefix('r12-')
+        run.config_digest = pin['config_digest']
+        run.runtime_owner = 'software.module:'+alias.removeprefix('r12-').removesuffix('-shim')
     run.uid = UID
     run.nodes = {2: {'boot_id': UID, 'node_uid': UID}}
     return run
@@ -162,6 +167,21 @@ def prepared(root, *, arm='runc-python'):
     for name, document in documents.items():
         (root/(name+'.yaml')).write_text(yaml.safe_dump(document))
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
+
+
+def shim_argv(spec, sid, mutation):
+    from modules.benchmarks.wasm_memory import runtime
+    argv = [spec['path'], '-namespace', 'k8s.io', '-id', sid,
+            '-address', runtime.CONTAINERD]
+    if mutation == 'wrong-address':
+        argv[-1] = '/run/other.sock'
+    if mutation == 'missing-address':
+        return argv[:-2]
+    if mutation == 'extra-shim-arg':
+        argv.append('-debug')
+    if mutation == 'wrong-argv0':
+        argv[0] = '/other/shim'
+    return argv
 
 
 class WasmMemoryRuntimeTests(unittest.TestCase):
@@ -617,23 +637,28 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             [unrelated, {**scoped, 'labels': {**scoped['labels'],
               'io.kubernetes.pod.namespace': 'foreign'}}], name, set(), set(), set()))
 
-    def test_mapped_crun_startup400_admits_exact_stock_cohort(self):
+    def test_addon_startup400_admits_exact_stock_cohort(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
         from modules.runtime_dispatch import software_action_groups
         from modules.software.kube_kata import metrics
         from modules.software.kube_kata import runtime as kube_kata
 
-        for arm in MAPPED_ARMS:
+        for arm in ADDON_ARMS:
             with self.subTest(arm=arm):
+                pin = descriptor.IMAGE_PIN if arm == 'crun-python' else descriptor.WAMR_PIN
                 options = {**descriptor.OPTIONS, 'arm': arm, 'pods': 400,
-                           'image_pins': {'worker': descriptor.WAMR_PIN}}
+                           'image_pins': {'worker': pin}}
                 self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-                image = descriptor.WAMR_PIN['source_ref']
+                image = pin['source_ref']
                 spec = runtime.job('owned', {}, 'worker', image, arm=arm, count=400)['spec']
                 self.assertEqual((spec['completions'], spec['parallelism'], spec['backoffLimit'],
                                   spec['activeDeadlineSeconds']), (400, 400, 0, 300))
                 container, = spec['template']['spec']['containers']
-                self.assertEqual(spec['template']['spec']['runtimeClassName'], arm)
+                shim = runtime.wamr.check_runtime.shim_spec(arm) if arm in SHIM_ARMS else None
+                runtime_class = shim['class'] if shim else arm
+                self.assertEqual(spec['template']['spec']['runtimeClassName'], runtime_class)
+                if arm not in MAPPED_ARMS:
+                    self.assertNotIn('annotations', spec['template']['metadata'])
                 self.assertEqual(container['resources'], {'requests': {'cpu': '15m', 'memory': '200Mi'}})
                 self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '60'}])
                 with tempfile.TemporaryDirectory() as temporary:
@@ -643,10 +668,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     case_path_source = ROOT/f'projects/wasm-memory/r12-{arm}-pods400.yaml'
                     case = yaml.safe_load(case_path_source.read_bytes())
                     name = 'wamr' if arm == 'crun-wamr' else arm
+                    if shim:
+                        name = shim['handler']+'-shim'
                     self.assertEqual(case['use'], {'environment': 'wasm-r12-local',
                                                   'software': f'wasm-r12-{name}-local'})
                     self.assertEqual(case['benchmark']['config'], options)
-                    if arm in ('crun-wasmer', 'crun-wasmedge'):
+                    if arm not in ('crun-wamr', 'crun-wasmtime'):
                         self.assertEqual(case['benchmark']['id'], f'r12-{arm}-startup400')
                         with self.assertRaises(ValueError):
                             descriptor.resolve_options({**options, 'pass': 'memory',
@@ -671,10 +698,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
                                               lock.plan)
 
-    def test_mapped_crun_startup400_holds_cleanup_without_full_native_bindings(self):
+    def test_addon_startup400_holds_cleanup_without_full_native_bindings(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        for arm in MAPPED_ARMS:
+        for arm in ADDON_ARMS:
             for bound in (0, 399, 400):
                 with self.subTest(arm=arm, bound=bound), tempfile.TemporaryDirectory() as temporary:
                     run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
@@ -704,13 +731,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                 run.cleanup_dense()
                             self.assertNotIn('cleanup.json', run.artifacts)
                     self.assertEqual(checked[:2], ['pods', 'ps'])
+                    shim_pid = 2000 if arm in SHIM_ARMS else 3000
                     self.assertCountEqual(checked[2:], [
-                        start+i for start in (1000, 2000, 3000) for i in range(bound)])
+                        start+i for start in (1000, 2000, shim_pid) for i in range(bound)])
+                    self.assertEqual(len(set(checked[2:])), (2 if arm in SHIM_ARMS else 3)*bound)
                     self.assertEqual(run.native_command_limit, 1024)
                     self.assertEqual(run.dense_cleanup_deadline, 340)
 
-    def test_mapped_startup400_preserves_failed_batch_hold(self):
-        for arm in MAPPED_ARMS:
+    def test_addon_startup400_preserves_failed_batch_hold(self):
+        for arm in ADDON_ARMS:
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
                 partial = b'{"error_type":"FileNotFoundError","records":[{}]}'
@@ -1278,7 +1307,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         self.assertEqual(request['spec']['template']['spec']['containers'][0]['resources'],
                          {'requests': {'cpu': '15m', 'memory': '200Mi'}})
         for change in ({'pods': 401}, {'pods': True}, {'pods': 100.0},
-                       {'arm': 'shim-wasmedge', 'pods': 400,
+                       {'arm': 'shim-wasmedge', 'pods': 401,
                         'image_pins': {'worker': descriptor.WAMR_PIN}},
                        {'sleep_time': 6000}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -1448,7 +1477,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                          {'module.wasm.image/variant': 'compat-smart'})
         for change in ({'pods': 401}, {'pods': True}, {'sleep_time': 6000}, {'pass': 'memory'},
                        {'arm': 'crun-python'},
-                       {'arm': 'shim-wasmer', 'pods': 400},
+                       {'arm': 'shim-wasmer', 'pods': 401},
                        {'image_pins': {'worker': PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
@@ -1664,9 +1693,37 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_wasmedge_shim_startup_joins_each_task_to_its_own_sandbox(self):
         for fault in ('missing-candidate', 'swapped-sids', 'stale-candidate', 'wrong-shim',
                       'candidate-namespace', 'candidate-argv', 'foreign-exe', 'python-cgroup',
-                      'app-namespace', 'sandbox-namespace', 'short-digests', 'wrong-census'):
+                      'app-namespace', 'sandbox-namespace', 'short-digests', 'wrong-census',
+                      'wrong-address'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self._bind_ten('shim-wasmedge', fault, dense=True)
+
+    def test_shim_and_crun_python_startup400_bind_exact_tasks_and_routes(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for arm in (*SHIM_ARMS, 'crun-python'):
+            for width in (1, 8, 9, 17, 24):
+                with self.subTest(arm=arm, width=width):
+                    result = self._bind_ten(arm, dense=True, batch_size=width, cohort=400,
+                                            realistic=True)
+                    self.assertEqual(result['records'], 7*width+3)
+                    self.assertLess(result['decoded_bytes'], (3 if width > 8 else 1)*1024**2)
+                    self.assertLess(result['receipt_bytes'], runtime.DENSE_400_LIST_LIMIT
+                                    if width > 8 else runtime.NATIVE_STREAM_LIMIT)
+            shared = ('wrong-hold', 'duplicate-hold', 'extra-arg', 'wrong-cwd', 'pause-arg',
+                      'app-options', 'pause-options', 'wrong-census', 'short-digests', 'truncated',
+                      'missing-task', 'pause-task', 'competing-cid', 'runtime-owner',
+                      'wrong-class', 'wrong-handler', 'app-attempt', 'sandbox-attempt',
+                      'python-cgroup', 'app-namespace')
+            faults = (('wrapper', 'native-route', 'executable') if arm == 'crun-python' else
+                      ('shim-truncated', 'missing-candidate', 'duplicate-candidate', 'swapped-sids',
+                       'stale-candidate', 'wrong-shim', 'candidate-namespace', 'candidate-argv',
+                       'foreign-exe', 'sandbox-namespace', 'app-cmdline', 'shim-cmdline',
+                       'changed-argv', 'wrong-address', 'missing-address', 'extra-shim-arg',
+                       'wrong-argv0'))
+            for fault in (*shared, *faults):
+                with self.subTest(arm=arm, fault=fault), self.assertRaises(ValueError):
+                    self._bind_ten(arm, fault, dense=True, batch_size=17, cohort=400)
 
     def _check_scoped_startup100(self, arm, library_bytes):
         from modules.benchmarks.wasm_memory import descriptor, runtime
@@ -1676,8 +1733,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                    'image_pins': {'worker': descriptor.IMAGE_PIN if native_python
                                   else descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        unsupported_pods = 401 if arm in MAPPED_ARMS else 400
-        for change in ({'pods': unsupported_pods}, {'pods': True},
+        for change in ({'pods': 401}, {'pods': True},
                        {'pass': 'memory', 'sleep_time': 6000},
                        {'image_pins': {'worker': descriptor.WAMR_PIN if native_python else PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -2040,7 +2096,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_dense_capacity_checks_remaining_slots_requests_available_memory_and_cni(self):
         cases = [('runc-python', 100, fault) for fault in (
             None, 'slots', 'memory', 'available', 'cni', 'ready')]
-        cases.extend((arm, 400, fault) for arm in MAPPED_ARMS for fault in (None, 'tasks'))
+        cases.extend((arm, 400, fault) for arm in ADDON_ARMS for fault in (None, 'tasks'))
         for arm, count, fault in cases:
             with self.subTest(arm=arm, fault=fault), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
@@ -2090,12 +2146,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         log = (start+b'2026-11-23T12:00:00.000000002Z stdout F Sleeping for 60 seconds\n'
                b'2026-11-23T12:01:00Z stdout F Goodbye, World!\n')
         for arm, count, fault in (
-                (arm, count, fault)
-                for arm, count in (('runc-python', 100), ('crun-python', 100), ('crun-wamr', 100),
-                                   ('crun-wasmedge', 100), ('crun-wasmtime', 100),
-                                   ('crun-wasmer', 100), ('shim-wasmtime', 100),
-                                   ('shim-wasmer', 100), ('shim-wasmedge', 100),
-                                   ('runc-python', 400), *((arm, 400) for arm in MAPPED_ARMS))
+                (arm, count, fault) for arm in ('runc-python', *ADDON_ARMS)
+                for count in (100, 400)
                 for fault in (None, 'start', 'boot', 'hash', 'cid', 'nested-cid',
                               'exit', 'goodbye')):
             with (self.subTest(arm=arm, count=count, fault=fault),
@@ -2492,10 +2544,18 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
     def test_dense_shim_census_excludes_foreign_sids_and_holds_ambiguous_candidates(self):
         self._shim_census('shim-wasmtime', dense=True)
 
-    def _shim_census(self, arm, *, dense=False):
+    def test_grouped_shim_census_charges_both_task_and_selected_shim_candidates(self):
+        for arm in SHIM_ARMS:
+            for width in (17, 24):
+                with self.subTest(arm=arm, width=width):
+                    self._shim_census(arm, dense=True, width=width)
+
+    def _shim_census(self, arm, *, dense=False, width=1):
         from modules.benchmarks.wasm_memory import runtime
         scenarios = (('foreign', 'duplicate', 'overflow', 'oversized', 'malformed') if dense
                      else ('missing', 'duplicate', 'overflow', 'shared-sandbox-daemon'))
+        if width > 8:
+            scenarios = ('foreign', 'overflow')
         for scenario in scenarios:
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -2524,14 +2584,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 foreign = root/'foreign'/shim.name
                 foreign.parent.mkdir()
                 foreign.write_bytes(b'foreign')
-                candidate(202, foreign, 'host', argv)
+                if width == 1:
+                    candidate(202, foreign, 'host', argv)
                 candidate(203, shim, 'host', ['shim', '-id', 'd'*64])
                 if scenario == 'duplicate':
                     candidate(204, shim, 'host', argv)
                     candidate(205, shim, 'host', argv)
                 if scenario == 'shared-sandbox-daemon':
                     candidate(204, shim, 'host', argv)
-                if scenario == 'overflow':
+                if width == 1 and scenario == 'overflow':
                     for pid in range(204, 240):
                         candidate(pid, shim, 'task', argv)
                 if dense:
@@ -2546,17 +2607,43 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                            'task_pids': [201], 'shim_path': str(shim)}
                 if dense:
                     request.update(task_pids=[200], binary='')
-                    source = runtime.DENSE_SHIM_WASMTIME_RUNTIME.replace(
-                        repr(runtime.wamr.check_runtime.SHIM_PATH), repr(str(shim)))
+                    if width > 8:
+                        source = runtime._SHIM_GROUP_CENSUS[arm]
+                        for index in range(1, width):
+                            other = f'{index:064x}'
+                            pid = 400+2*index
+                            request['sandboxes'].append(other)
+                            request['task_pids'].append(pid)
+                            candidate(pid, shim, 'task', [*argv[:-1], other])
+                            candidate(pid+1, shim, 'host', [*argv[:-1], other])
+                        if scenario == 'overflow':
+                            for pid in range(500, 500+49-2*width):
+                                candidate(pid, shim, 'host', argv)
+                    else:
+                        source = runtime.DENSE_SHIM_WASMTIME_RUNTIME
+                    source = source.replace(repr(runtime.wamr.check_runtime.shim_spec(arm)['path']),
+                                            repr(str(shim)))
                     source = source.replace("'/proc", repr(str(proc))[:-1])
-                    with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
-                            patch.object(sys, 'stdout', output):
-                        exec(compile(source, '<dense shim census>', 'exec'), {})
+                    def digest(stream):
+                        return hashlib.file_digest(stream, 'sha256').hexdigest()
+                    with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
+                          patch.object(sys, 'stdout', output)):
+                        compiled = compile(source, '<dense shim census>', 'exec')
+                        exec(compiled, {'group_digest': digest})
                     proof = json.loads(output.getvalue())
                     census = proof['shim_census']
                     reasons = {row['pid']: row['reason'] for row in census['candidates']}
-                    self.assertLessEqual(len(reasons), 32)
                     self.assertFalse(set(reasons) & {203, *range(300, 340)})
+                    if width > 8:
+                        overflow = scenario == 'overflow'
+                        self.assertEqual(len(reasons), 48 if overflow else 2*width)
+                        self.assertEqual(census['truncated'], overflow)
+                        if not overflow:
+                            self.assertEqual(set(proof['shims']), set(request['sandboxes']))
+                            self.assertCountEqual(reasons.values(),
+                                                  ['bound-task-pid', 'selected']*width)
+                        continue
+                    self.assertLessEqual(len(reasons), 32)
                     if scenario != 'overflow':
                         self.assertEqual(reasons[200], 'bound-task-pid')
                         self.assertEqual(reasons[202], 'executable-path')
@@ -3578,8 +3665,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             width = batch_size if dense else 10
             startup_400 = dense and cohort == 400 and not memory
             grouped = startup_400 and width > 8
-            edge = dense and cohort == 100 and not memory and arm.endswith('-wasmedge')
-            cached = grouped or edge or startup_400 and arm in ('crun-wasmer', 'crun-wasmedge')
+            cached = grouped or (
+                dense and cohort == 100 and not memory and arm.endswith('-wasmedge')) or (
+                startup_400 and (spec is not None or arm in ('crun-wasmer', 'crun-wasmedge')))
             hold = 6000 if run.memory else 60
             pods = run.check_pods([pod_reply(run, i) for i in range(width)])
             cids = [f'{i+10:064x}' for i in range(width)]
@@ -3596,7 +3684,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         runtime.canonical_json(request) if request is not None else None))
                     actual = list(arguments)
                     if actual[-1] == runtime.raw_trace.NATIVE:
-                        actual[-1] = (runtime.DENSE_SHIM_WASMEDGE_READER if edge and spec
+                        actual[-1] = (runtime.DENSE_SHIM_READER if cached and spec
                                       else runtime.DENSE_READER)
                     if cached and actual[-1] == runtime.WASMEDGE_EXECUTABLE:
                         actual[-1] = runtime.DENSE_GROUP_WASMEDGE_EXECUTABLE
@@ -3635,12 +3723,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                      'arm': arm, 'task_pids': list(range(1000, 1000+width)),
                      'shim_path': spec['path'] if spec else ''})
                 if spec:
-                    records[-1]['argv'][-1] = getattr(
-                        runtime, f'DENSE_SHIM_{spec["handler"].upper()}_RUNTIME')
+                    records[-1]['argv'][-1] = runtime._SHIM_RUNTIMES[arm]
                 if cached:
-                    census = runtime.DENSE_GROUP_CENSUS
-                    if not grouped:
-                        census = (runtime.DENSE_SHIM_WASMEDGE_CENSUS if spec
+                    if spec:
+                        census = (runtime._SHIM_GROUP_CENSUS if grouped
+                                  else runtime._SHIM_CENSUS)[arm]
+                    else:
+                        census = (runtime.DENSE_GROUP_CENSUS if grouped
                                   else runtime.DENSE_CACHED_CENSUS)
                     if mutation == 'wrong-census':
                         census = runtime.NATIVE
@@ -3658,7 +3747,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             cids[i]: {'pid': 1000+i, 'start_ticks': 10+i}
                             for i in range(first, min(first+step, width))}})
                         records[-1]['argv'][-1] = batch_program
-                if arm == 'shim-wasmer' or edge and spec:
+                if arm == 'shim-wasmer' or cached and spec:
                     records.sort(key=lambda row: (row['input'] or {}).get('action') == 'log')
                 maps = (width+3)//4 if wasm_batch and cached else int(wasm_batch)
                 self.assertEqual(len(records), 7*width+3+maps)
@@ -3705,18 +3794,16 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         else runtime.DENSE_NATIVE)
                 else:
                     dense_program = None
-                if cached and not grouped:
-                    dense_program = {'crun-wasmer': runtime.DENSE_WASMER_BIND_NATIVE,
-                                     'crun-wasmedge': runtime.DENSE_WASMEDGE_BIND_NATIVE,
-                                     'shim-wasmedge': runtime.DENSE_SHIM_WASMEDGE_BIND_NATIVE}[arm]
+                if grouped:
+                    dense_program = runtime._STARTUP_GROUPS[arm]
+                elif cached:
+                    dense_program = runtime._CACHED_BIND[arm]
                 elif startup_400:
-                    if arm == 'runc-python':
-                        dense_program = (runtime.DENSE_STARTUP_400_PYTHON_GROUP if grouped
-                                         else runtime.DENSE_STARTUP_400_TIMED_NATIVE)
-                    else:
-                        engine = arm.removeprefix('crun-').upper()
-                        kind = 'GROUP' if grouped else 'NATIVE'
-                        dense_program = getattr(runtime, f'DENSE_STARTUP_400_{engine}_{kind}')
+                    dense_program = {'runc-python': runtime.DENSE_STARTUP_400_TIMED_NATIVE,
+                                     'crun-python': runtime.DENSE_CRUN_PYTHON_BIND_NATIVE,
+                                     'crun-wamr': runtime.DENSE_STARTUP_400_WAMR_NATIVE,
+                                     'crun-wasmtime': runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
+                                     }[arm]
                 if dense_program is not None and argv[-1] == dense_program:
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
@@ -3840,7 +3927,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     if arm == 'crun-python' or dense and arm == 'runc-python':
                         process = result['Spec']['process']
                         process.update(args=[entrypoint] if sandbox else [entrypoint, 'app.py'],
-                                       cwd='/app')
+                                       cwd='/' if sandbox else '/app')
                     if realistic:
                         result['Spec']['annotations']['fixture.padding'] = 'x'*16384
                     if mutation == 'wrong-cwd' and not sandbox:
@@ -3855,6 +3942,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             options = options[:-1]+b'\x00'
                         result['Runtime']['Options'] = {'type_url': 'containerd.runc.v1.Options',
                                                        'value': base64.b64encode(options).decode()}
+                    if spec:
+                        altered = mutation == ('pause-options' if sandbox else 'app-options')
+                        result['Runtime']['Options'] = {} if altered else None
                     return json.dumps(result).encode()
                 request = json.loads(payload)
                 if request.get('action') == 'process':
@@ -3884,9 +3974,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'start_ticks': (20 if pause else 10)+index, 'executable': path,
                         'executable_sha256': digest, 'cmdline_sha256': 'b'*64,
                         'cgroup': '0::/kubepods/'+(sids[index] if pause else cids[index])}
+                    if cached and spec:
+                        command_line = shim_argv(spec, sids[index], mutation)
+                        if mutation != ('shim-cmdline' if pause else 'app-cmdline'):
+                            raw = ('\0'.join(command_line)+'\0').encode()
+                            native['cmdline_sha256'] = hashlib.sha256(raw).hexdigest()
                     if not pause and mutation == 'app-namespace':
                         native['namespace_pid'] = 7
-                    if pause and edge and spec and mutation != 'sandbox-namespace':
+                    if pause and cached and spec and mutation != 'sandbox-namespace':
                         native['namespace_pid'] = request['pid']
                     if (mutation == 'python-cgroup' and not pause
                         or mutation == 'pause-cgroup' and pause):
@@ -3960,15 +4055,19 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     native['shim_census'] = {'candidates': [], 'accepted_sandboxes': sorted(sids),
                         'missing_sandboxes': [], 'duplicate_sandboxes': [],
                         'truncated': mutation == 'shim-truncated'}
-                    if edge:
+                    if cached:
                         candidates = native['shim_census']['candidates']
                         for index, (sid, shim) in enumerate(native['shims'].items()):
-                            shim['argv'][0] = spec['path']
+                            shim['argv'] = shim_argv(spec, sid, mutation)
                             candidates.append(dict(shim, reason='selected', sandbox_id=sid,
                                                    argv_truncated=False, bound_task_pid=False))
                             candidates.append(dict(shim, reason='bound-task-pid', sandbox_id=sid,
                                 pid=1000+index, start_ticks=10+index, host_pid_namespace=False,
                                 argv_truncated=False, bound_task_pid=True))
+                        if mutation == 'duplicate-candidate':
+                            candidates.append(deepcopy(candidates[0]))
+                        if mutation == 'changed-argv':
+                            candidates[0]['argv'].append('other')
                         if mutation == 'missing-candidate':
                             candidates.pop()
                         if mutation == 'swapped-sids':
@@ -3983,11 +4082,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         if mutation == 'candidate-argv':
                             candidates[1]['argv_truncated'] = True
                 return json.dumps(native).encode()
-            api = {'handler': 'crun-wamr', 'metadata': {'uid': UID}}
+            api = {'handler': 'crun-wamr', 'metadata': {'uid': UID, 'name': 'crun-wamr'}}
             if spec or arm in ('crun-python', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge') \
                     or (dense or run.memory) and arm == 'crun-wamr':
                 api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
                 api['metadata']['uid'] = UID
+                if mutation == 'wrong-class':
+                    api['metadata']['name'] = 'another-class'
+                if mutation == 'wrong-handler':
+                    api['handler'] = 'another-handler'
                 if mutation == 'runtime-owner':
                     api['metadata']['annotations']['io.continuum.owner'] = 'foreign'
                 if mutation == 'runtime-artifact':
@@ -3995,12 +4098,17 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     api['metadata']['annotations'][key] = 'f'*64
                 if mutation == 'runtime-env-patch':
                     api['metadata']['annotations']['io.continuum.environment-patch'] = 'f'*64
-            with patch.object(runtime._Run, 'command', side_effect=command), \
-                    patch.object(runtime._Run, 'kube', return_value=json.dumps(api).encode()):
+            with patch.object(runtime._Run, 'command', side_effect=command) as worker_call, \
+                    patch.object(runtime._Run, 'kube',
+                                 return_value=json.dumps(api).encode()) as api_call:
                 if dense:
                     run.dense_bind(pods)
                     self.assertEqual(len(run.dense_starts), width)
                     self.assertEqual(len(run.dense_batches), 1)
+                    if startup_400 and arm in ADDON_ARMS:
+                        self.assertEqual(worker_call.call_count, 5 if arm == 'crun-python' else 1)
+                        self.assertEqual(api_call.call_count, 1)
+                        self.assertEqual(len(run.dense_processes), width*(2 if spec else 3))
                     if arm == 'crun-python':
                         self._assert_python_route(run, crun, route_calls)
                     if arm == 'crun-wamr' and run.memory:

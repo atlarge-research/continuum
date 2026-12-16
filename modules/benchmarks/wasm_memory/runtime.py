@@ -32,7 +32,7 @@ from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.benchmarks.wasm_memory.descriptor import (
     CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS,
-    DENSE_STARTUP_400_ARMS, MAPPED_CRUN_ARMS, OPTIONS,
+    MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS, STARTUP_ARMS,
     memory_densities, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -69,7 +69,7 @@ DENSE_MEMORY_RECHECK_SECONDS = 200
 DENSE_MEMORY_PHASE_CLOSE_SECONDS = 30
 DENSE_400_COMMANDS = 1024
 DENSE_400_CLEANUP_COMMANDS = 256
-MAPPED_CRUN_400_CLEANUP_COMMANDS = 384
+ADDON_400_CLEANUP_COMMANDS = 384
 DENSE_400_PORTABLE_LIMIT = 256 * 1024 * 1024
 DENSE_400_NATIVE_LIMIT = 248 * 1024 * 1024
 DENSE_400_CLEANUP_BYTES = 40 * 1024 * 1024
@@ -82,8 +82,8 @@ DENSE_400_JOB_SECONDS = 900
 DENSE_400_EXECUTION_SECONDS = 1200
 DENSE_400_RECHECK_SECONDS = 360
 DENSE_400_CLEANUP_SECONDS = 180
-MAPPED_CRUN_400_CLEANUP_SECONDS = 240
-MAPPED_CRUN_400_TASKS_PER_POD = 16
+ADDON_400_CLEANUP_SECONDS = 240
+ADDON_400_TASKS_PER_POD = 16
 DENSE_400_READY_POLLS = 96
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
@@ -592,7 +592,7 @@ def _startup_wave_program(arm='runc-python'):
     start = program.index(' sandboxes=[];pids=[];processes={}')
     stop = program.index('\nexcept BaseException as error:out[', start)
     tasks = _STARTUP_TASKS+_STARTUP_LOG+_STARTUP_CENSUS
-    if arm == 'shim-wasmedge':
+    if arm in SHIM_ARMS:
         path = wamr.check_runtime.shim_spec(arm)['path']
         census = _STARTUP_CENSUS.replace("'shim_path': ''", f"'shim_path': {path!r}")
         tasks = _STARTUP_TASKS+census+"    for pod in q['pods']:\n"+_STARTUP_LOG
@@ -772,12 +772,12 @@ def _cached_bind(program, census):
             "    out['digest_reads'] = reads"+program[stop:])
 
 
-def _startup_group(program):
+def _startup_group(program, census=DENSE_GROUP_CENSUS):
     """Apply the larger startup budget only to groups of 9–24 Pods."""
     program = program.replace("1<=len(q['pods'])<=8", "9<=len(q['pods'])<=24")
     program = program.replace("deadline=time.monotonic()+15;remaining=1024*1024",
                               "deadline=time.monotonic()+30;remaining=3*1024*1024")
-    return _cached_bind(program, DENSE_GROUP_CENSUS)
+    return _cached_bind(program, census)
 
 
 def _mapped_startup_waves(arm, executable, process):
@@ -803,11 +803,8 @@ DENSE_STARTUP_400_WAMR_GROUP = _startup_group(_mapped_startup_waves(
 DENSE_STARTUP_400_WASMTIME_GROUP = _startup_group(_mapped_startup_waves(
     'crun-wasmtime', DENSE_GROUP_EXECUTABLE, DENSE_GROUP_WASMTIME_PROCESS))
 DENSE_STARTUP_400_PYTHON_GROUP = _startup_group(DENSE_STARTUP_400_TIMED_NATIVE)
-_STARTUP_GROUPS = {'crun-wamr': DENSE_STARTUP_400_WAMR_GROUP,
-                   'crun-wasmtime': DENSE_STARTUP_400_WASMTIME_GROUP,
-                   'crun-wasmer': DENSE_STARTUP_400_WASMER_GROUP,
-                   'crun-wasmedge': DENSE_STARTUP_400_WASMEDGE_GROUP,
-                   'runc-python': DENSE_STARTUP_400_PYTHON_GROUP}
+DENSE_CRUN_PYTHON_BIND_NATIVE = _startup_wave_program('crun-python').replace(
+    "q['action'] in ('bind','logs')", "q['action']=='bind'")
 
 
 def _dense_shim_runtime(arm, shim_path):
@@ -862,17 +859,35 @@ DENSE_SHIM_WASMTIME_RUNTIME, DENSE_SHIM_WASMTIME_NATIVE = _dense_shim_observers(
 DENSE_SHIM_WASMER_RUNTIME, DENSE_SHIM_WASMER_NATIVE = _dense_shim_observers('shim-wasmer')
 DENSE_SHIM_WASMEDGE_RUNTIME, DENSE_SHIM_WASMEDGE_NATIVE = _dense_shim_observers('shim-wasmedge')
 
-# WasmEdge shares a large executable between task and host shim processes.
-# Keep the separate process, namespace, cgroup and generation observations.
-DENSE_SHIM_WASMEDGE_CENSUS = _cached_census(DENSE_SHIM_WASMEDGE_RUNTIME)
-DENSE_SHIM_WASMEDGE_READER = DENSE_READER.replace(
+# A shim and its application share the executable, but each task keeps its
+# own process identity. Read the CRI logs after the final live census.
+DENSE_SHIM_READER = DENSE_READER.replace(
     "h = hashlib.sha256()\n"
     "        for chunk in iter(lambda: f.read(65536), b''):\n"
     "            h.update(chunk)", "digest = group_digest(f)"
 ).replace("executable_sha256=h.hexdigest()", "executable_sha256=digest")
-DENSE_SHIM_WASMEDGE_BIND_NATIVE = _cached_bind(
-    _startup_wave_program('shim-wasmedge').replace(
-        repr(DENSE_READER), repr(DENSE_SHIM_WASMEDGE_READER)), DENSE_SHIM_WASMEDGE_CENSUS)
+_SHIM_RUNTIMES = {'shim-wasmtime': DENSE_SHIM_WASMTIME_RUNTIME,
+                  'shim-wasmer': DENSE_SHIM_WASMER_RUNTIME,
+                  'shim-wasmedge': DENSE_SHIM_WASMEDGE_RUNTIME}
+_SHIM_WAVES = {arm: _startup_wave_program(arm).replace(repr(DENSE_READER),
+                                                      repr(DENSE_SHIM_READER))
+               for arm in SHIM_ARMS}
+_SHIM_CENSUS = {arm: _cached_census(program) for arm, program in _SHIM_RUNTIMES.items()}
+_SHIM_GROUP_CENSUS = {
+    arm: program.replace("1<=len(q['sandboxes'])<=8", "9<=len(q['sandboxes'])<=24")
+                .replace("len(candidates)>=32", "len(candidates)>=48")
+    for arm, program in _SHIM_CENSUS.items()}
+_CACHED_BIND = {'crun-wasmer': DENSE_WASMER_BIND_NATIVE,
+                'crun-wasmedge': DENSE_WASMEDGE_BIND_NATIVE,
+                **{arm: _cached_bind(_SHIM_WAVES[arm], _SHIM_CENSUS[arm]) for arm in SHIM_ARMS}}
+_STARTUP_GROUPS = {
+    'crun-wamr': DENSE_STARTUP_400_WAMR_GROUP,
+    'crun-wasmtime': DENSE_STARTUP_400_WASMTIME_GROUP,
+    'crun-wasmer': DENSE_STARTUP_400_WASMER_GROUP,
+    'crun-wasmedge': DENSE_STARTUP_400_WASMEDGE_GROUP,
+    'runc-python': DENSE_STARTUP_400_PYTHON_GROUP,
+    'crun-python': _startup_group(DENSE_CRUN_PYTHON_BIND_NATIVE),
+    **{arm: _startup_group(_SHIM_WAVES[arm], _SHIM_GROUP_CENSUS[arm]) for arm in SHIM_ARMS}}
 
 # A live shim task can precede its application's first CRI frames. Observe all
 # current task identities first and retain the same one exact log read per Pod.
@@ -943,8 +958,7 @@ def planned_scope(experiment, plan):
             and len(addons) == (1 if addon_arm else 0), 'selected runtime addon differs')
     if addon_arm:
         expected = ({'shim_'+selection.config['arm'].removeprefix('shim-')}
-                    if selection.config['arm'] in (
-                        'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
+                    if selection.config['arm'] in SHIM_ARMS else
                     {'crun_python', 'libyajl'} if selection.config['arm'] == 'crun-python' else
                     {'crun_wasmtime', 'libwasmtime', 'libyajl'}
                     if selection.config['arm'] == 'crun-wasmtime' else
@@ -1030,11 +1044,8 @@ def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=
                 'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                     'resources': {'requests': {'cpu': '15m', 'memory': '200Mi'}},
                     'env': [{'name': 'SLEEP_TIME', 'value': '60'}]}]}}}}
-    require(arm in ('runc-python', 'crun-python', 'crun-wamr', 'crun-wasmtime',
-                   'crun-wasmer', 'crun-wasmedge',
-                   'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'),
-            'unknown startup arm')
-    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+    require(arm in STARTUP_ARMS, 'unknown startup arm')
+    if arm in SHIM_ARMS:
         request['spec']['template']['spec']['runtimeClassName'] = wamr.check_runtime.shim_spec(
             arm)['class']
     if arm in MAPPED_CRUN_ARMS:
@@ -1051,6 +1062,13 @@ def job(name, labels, worker, reference, *, arm='runc-python', count=10, memory=
         container.pop('resources')
         container['env'][0]['value'] = '6000'
     return request
+
+
+def check_oci_hold(environment, seconds, label):
+    """Match the exact hold on the launched task, including duplicate assignments."""
+    require(isinstance(environment, list) and all(isinstance(value, str) for value in environment)
+            and [value for value in environment if value.partition('=')[0] == 'SLEEP_TIME']
+            == [f'SLEEP_TIME={seconds}'], label+' OCI hold differs')
 
 
 def check_crun_options(info, arm):
@@ -1082,7 +1100,7 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                   sandbox_processes=None):
     """Bind current runtime daemons and the selected shim's shared sandbox task handles."""
     label = {'shim-wasmer': 'Wasmer', 'shim-wasmedge': 'WasmEdge'}.get(arm, 'Wasmtime')
-    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+    if arm in SHIM_ARMS:
         census = record.get('shim_census', {})
         require(set(record['shims']) == sandboxes
                 and not census.get('missing_sandboxes')
@@ -1091,7 +1109,7 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                 'see retained native stdout candidates')
     require(record['boot_id'] == boot and set(record['shims']) == sandboxes,
             'runtime boot/sandbox set differs')
-    require(arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') or (
+    require(arm in SHIM_ARMS or (
             Path(record['runc']['path']).is_absolute()
             and re.fullmatch('[0-9a-f]{64}', record['runc']['sha256'])
             and record['runc']['version'].startswith('runc version ')), 'runc binary differs')
@@ -1107,17 +1125,17 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
     for sid, shim in record['shims'].items():
         argv = shim['argv']
         spec = (wamr.check_runtime.shim_spec(arm)
-                if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
+                if arm in SHIM_ARMS else None)
         binary_matches = (shim['executable'] == spec['path']
                           and shim['sha256'] == spec['sha256']
                           and shim.get('host_pid_namespace') is True
-                          if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else
+                          if arm in SHIM_ARMS else
                           Path(shim['executable']).name == 'containerd-shim-runc-v2')
         require(binary_matches
                 and argv.count('-id') == 1 and argv.count('-namespace') == 1
                 and argv[argv.index('-id')+1] == sid
                 and argv[argv.index('-namespace')+1] == 'k8s.io', 'shim runtime/SID differs')
-        if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+        if arm in SHIM_ARMS:
             require(sandbox_processes is not None and set(sandbox_processes) == sandboxes,
                     f'{label} sandbox task handle set differs')
             task = sandbox_processes[sid]
@@ -1128,13 +1146,18 @@ def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=froze
                     f'{label} shim does not match the current sandbox task handle')
 
 
-def check_wasmedge_candidates(native, pods, applications):
+def check_shim_candidates(native, pods, applications, sandboxes):
     """Match both sides of each shim sandbox to the final live process census."""
     expected = {}
     for pod in pods.values():
         sid = pod['sandbox_id']
         shim = native['shims'][sid]
         task = applications[pod['container_id']]
+        argv = [shim['executable'], '-namespace', 'k8s.io', '-id', sid, '-address', CONTAINERD]
+        command = ('\0'.join(argv)+'\0').encode()
+        require(shim['argv'] == argv
+                and task['cmdline_sha256'] == sandboxes[sid]['cmdline_sha256']
+                == hashlib.sha256(command).hexdigest(), 'Wasm shim command line differs')
         expected['selected', sid] = (shim['pid'], shim['start_ticks'])
         expected['bound-task-pid', sid] = (task['host_pid'], task['start_ticks'])
     for row in native['shim_census']['candidates']:
@@ -1143,14 +1166,14 @@ def check_wasmedge_candidates(native, pods, applications):
         generation = expected.pop((reason, sid), None)
         require(type(row['pid']) is int and type(row['start_ticks']) is int
                 and generation == (row['pid'], row['start_ticks']),
-                'WasmEdge shim candidate generation differs')
+                'Wasm shim candidate generation differs')
         shim = native['shims'][sid]
         require(row['host_pid_namespace'] is (reason == 'selected')
                 and row['bound_task_pid'] is (reason == 'bound-task-pid')
                 and row['executable'] == shim['executable']
                 and row['argv_truncated'] is False and row['argv'] == shim['argv'],
-                'WasmEdge shim candidate identity differs')
-    require(not expected, 'WasmEdge shim candidate missing')
+                'Wasm shim candidate identity differs')
+    require(not expected, 'Wasm shim candidate missing')
 
 
 def check_wamr_executable(record, *, arm='crun-wamr'):
@@ -1311,7 +1334,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     @property
     def dense_startup_400(self):
         """Select the bounded 400-Pod startup development routes."""
-        return not self.memory and self.count == 400 and self.arm in DENSE_STARTUP_400_ARMS
+        return not self.memory and self.count == 400 and self.arm in STARTUP_ARMS
 
     @property
     def scoped_startup_100(self):
@@ -1327,18 +1350,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def cached_startup_waves(self):
         """Share file reads even on short batches for the larger runtimes."""
         return self.wasmedge_startup_100 or (
-            self.dense_startup_400 and self.arm in ('crun-wasmer', 'crun-wasmedge'))
+            self.dense_startup_400 and self.arm in _CACHED_BIND)
 
     @property
     def scoped_startup_native(self):
         """Require complete native ownership for these exact startup cohorts."""
         return self.scoped_startup_100 or (
-            self.dense_startup_400 and self.arm in MAPPED_CRUN_ARMS)
+            self.dense_startup_400 and self.arm != 'runc-python')
 
     @property
     def startup_bind_limit(self):
         """Keep larger live groups confined to the arm's exact startup400 observer."""
-        return 24 if self.dense_startup_400 and self.arm in _STARTUP_GROUPS else 8
+        return 24 if self.dense_startup_400 else 8
 
     @property
     def dense_400(self):
@@ -1349,7 +1372,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def native_command_limit(self):
         """Leave the 400-Pod route enough native calls to prove guarded cleanup."""
         if self.dense_400:
-            reserve = (MAPPED_CRUN_400_CLEANUP_COMMANDS if self.arm in MAPPED_CRUN_ARMS
+            reserve = (ADDON_400_CLEANUP_COMMANDS if self.arm != 'runc-python'
                        else DENSE_400_CLEANUP_COMMANDS)
             return DENSE_400_COMMANDS - (0 if self.dense_cleanup_started else reserve)
         return NATIVE_COMMAND_LIMIT
@@ -1815,8 +1838,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     '400-Pod worker Ready/disk/PID pressure differs')
             raw = self.command(self.worker, dense_capacity.COMMAND)
             self.save('dense-worker-headroom.json', raw)
-            task_floor = ({'tasks_per_pod': MAPPED_CRUN_400_TASKS_PER_POD}
-                          if self.arm in MAPPED_CRUN_ARMS else {})
+            task_floor = ({'tasks_per_pod': ADDON_400_TASKS_PER_POD}
+                          if self.arm != 'runc-python' else {})
             dense_capacity.validate(analysis.decode(raw), self.count, **task_floor)
 
     def dense_capture(self, rows, action):
@@ -1849,9 +1872,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if grouped:
             observer = _STARTUP_GROUPS[self.arm]
         elif cached:
-            observer = {'crun-wasmer': DENSE_WASMER_BIND_NATIVE,
-                        'crun-wasmedge': DENSE_WASMEDGE_BIND_NATIVE,
-                        'shim-wasmedge': DENSE_SHIM_WASMEDGE_BIND_NATIVE}[self.arm]
+            observer = _CACHED_BIND[self.arm]
         elif self.dense_startup_400:
             if self.arm == 'crun-wamr':
                 observer = DENSE_STARTUP_400_WAMR_NATIVE
@@ -1860,6 +1881,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             elif self.arm == 'runc-python':
                 observer = (DENSE_STARTUP_400_TIMED_NATIVE if action == 'bind'
                             else DENSE_STARTUP_400_NATIVE)
+            elif self.arm == 'crun-python' and action == 'bind':
+                observer = DENSE_CRUN_PYTHON_BIND_NATIVE
         raw = self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
             payload=canonical_json({'action': action, 'pods': pods, 'arm': self.arm}),
@@ -1874,13 +1897,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                      WASMEDGE_PROCESS: DENSE_WASMEDGE_PROCESS,
                      WASMTIME_PROCESS: DENSE_WASMTIME_PROCESS,
                      WASMER_PROCESS: DENSE_WASMER_PROCESS}
-        shim_runtime = {'shim-wasmtime': DENSE_SHIM_WASMTIME_RUNTIME,
-                        'shim-wasmer': DENSE_SHIM_WASMER_RUNTIME,
-                        'shim-wasmedge': DENSE_SHIM_WASMEDGE_RUNTIME}.get(self.arm)
+        shim_runtime = _SHIM_RUNTIMES.get(self.arm)
         if cached:
             # One daemon plus each shim. Mapped arms also read two crun paths and
-            # one library per task. The WasmEdge shim reads both task executables.
-            per_pod = {'runc-python': 1, 'shim-wasmedge': 3}.get(self.arm, 4)
+            # one library per task. The Wasm shims read both task executables.
+            per_pod = 4 if self.arm in MAPPED_CRUN_ARMS else 3 if shim_runtime else 1
             require(type(document.get('digest_reads')) is int
                     and document['digest_reads'] == 1+len(rows)*per_pod,
                     'group digest coverage differs')
@@ -1897,9 +1918,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             elif self.arm == 'crun-wasmedge':
                 observers[WASMEDGE_EXECUTABLE] = DENSE_GROUP_WASMEDGE_EXECUTABLE
                 observers[WASMEDGE_PROCESS] = DENSE_GROUP_WASMEDGE_PROCESS
-            elif self.arm == 'shim-wasmedge':
-                observers[NATIVE] = DENSE_SHIM_WASMEDGE_CENSUS
-                observers[raw_trace.NATIVE] = DENSE_SHIM_WASMEDGE_READER
+            elif shim_runtime:
+                observers[NATIVE] = (_SHIM_GROUP_CENSUS if grouped else _SHIM_CENSUS)[self.arm]
+                observers[raw_trace.NATIVE] = DENSE_SHIM_READER
         elif shim_runtime:
             observers[NATIVE] = shim_runtime
         def command(guest, arguments, *, payload=None, **_kwargs):
@@ -2407,10 +2428,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         containerd = config['config']['containerd']
         runtime = containerd['runtimes']['runc']
         shim_spec = (wamr.check_runtime.shim_spec(self.arm)
-                     if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
+                     if self.arm in SHIM_ARMS else None)
         native_pause = shim_spec is None and (self.arm == 'crun-python'
                                               or native_batch or self.memory)
-        edge_shim = native_batch and self.wasmedge_startup_100 and shim_spec is not None
+        verify_shim = native_batch and self.cached_startup_waves and shim_spec is not None
         require(containerd['defaultRuntimeName'] == 'runc'
                 and containerd['snapshotter'] == 'overlayfs'
                 and runtime['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
@@ -2420,12 +2441,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             runtime = containerd['runtimes'][handler]
             runtime_name = shim_spec['class'] if shim_spec else self.arm
             actual = json.loads(self.kube('get', 'runtimeclass', runtime_name, '-o', 'json'))
-            require(actual['handler'] == handler and actual['metadata'].get('uid')
+            require(actual['metadata'].get('name') == runtime_name
+                    and actual['handler'] == handler and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
                     'current Wasm RuntimeClass differs')
-            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge',
-                            'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge', 'crun-python') or (
-                                (native_batch or self.memory) and self.arm == 'crun-wamr'):
+            if self.arm != 'crun-wamr' or native_batch or self.memory:
                 require(shared._uid(actual['metadata']['uid'])
                     and actual['metadata'].get('annotations') == wamr.runtime_class(
                     self.runtime_owner, arm=self.arm
@@ -2479,7 +2499,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     CONTAINERD, '-n', 'k8s.io', 'containers', 'info', identifier)))
                 require(info['ID'] == identifier
                         and info['Runtime']['Name'] == (shim_spec['runtime_type']
-                            if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
+                            if shim_spec
                             else 'io.containerd.runc.v2')
                         and info['Snapshotter'] == 'overlayfs' and bool(info['SnapshotKey']),
                         'actual containerd runtime/snapshot differs')
@@ -2488,6 +2508,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 if self.arm == 'crun-python' or (
                         self.dense_startup_400 and self.arm in MAPPED_CRUN_ARMS):
                     check_crun_options(info, self.arm)
+                if self.dense_startup_400 and shim_spec:
+                    require(info['Runtime']['Options'] is None, 'Wasm shim runtime options differ')
+                if self.dense_startup_400 and self.arm != 'runc-python':
+                    task_spec = info['Spec']['process']
+                    if identifier == sid:
+                        require(task_spec['args'] == ['/pause'] and task_spec['cwd'] == '/',
+                                'startup sandbox arguments or working directory differ')
+                    else:
+                        python = self.arm == 'crun-python'
+                        require(task_spec['args'] == (['python3', 'app.py'] if python
+                                                      else ['/main.wasm'])
+                                and task_spec['cwd'] == ('/app' if python else '/'),
+                                'startup application arguments or working directory differ')
+                        check_oci_hold(task_spec['env'], 60, self.arm+' startup')
                 if self.arm == 'crun-python' or (
                         (native_batch or self.memory) and self.arm == 'runc-python'):
                     annotation = info['Spec']['annotations']
@@ -2514,28 +2548,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             'WAMR smart routing annotation or entrypoint differs')
                     require(identifier != sid or info['Image'] == config['config']['sandboxImage'],
                             'WAMR sandbox does not use the pinned native pause image')
-                    if self.dense_startup_400 and identifier == sid:
-                        require(arguments == ['/pause'], 'mapped crun pause arguments differ')
-                    if (self.memory or self.dense_startup_400) and identifier == cid:
+                    if self.memory and identifier == cid:
                         process_spec = info['Spec']['process']
-                        environment = process_spec['env']
                         engine = {'crun-wamr': 'WAMR', 'crun-wasmedge': 'WasmEdge',
-                                  'crun-wasmtime': 'Wasmtime', 'crun-wasmer': 'Wasmer'}[self.arm]
-                        phase = 'memory' if self.memory else 'startup'
-                        hold = 6000 if self.memory else 60
-                        require(arguments == ['/main.wasm'] and process_spec['cwd'] == '/'
-                                and isinstance(environment, list)
-                                and all(isinstance(value, str) for value in environment)
-                                and [value for value in environment
-                                     if value.partition('=')[0] == 'SLEEP_TIME']
-                                == [f'SLEEP_TIME={hold}'], f'{engine} {phase} OCI hold differs')
+                                  'crun-wasmtime': 'Wasmtime'}[self.arm]
+                        require(arguments == ['/main.wasm'] and process_spec['cwd'] == '/',
+                                engine+' memory OCI hold differs')
+                        check_oci_hold(process_spec['env'], 6000, engine+' memory')
                     if self.arm == 'crun-wasmedge' and identifier == cid:
                         environment = info['Spec']['process'].get('env', [])
                         require(isinstance(environment, list) and all(isinstance(value, str)
                                 and not value.startswith(('WASMEDGE_PLUGIN_PATH=',
                                                           'WASMEDGE_WASINN_PRELOAD='))
                                 for value in environment), 'WasmEdge OCI plugin override differs')
-                if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+                if shim_spec:
                     annotations = info['Spec']['annotations']
                     arguments = info['Spec'].get('process', {}).get('args', [])
                     require('module.wasm.image/variant' not in annotations
@@ -2559,14 +2585,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
             process = raw_trace.process_identity(native, boot=boot,
-                container_id=cid if not shim_spec or edge_shim else None,
+                container_id=cid if not shim_spec or verify_shim else None,
                 executable_sha256=shim_spec['sha256'] if shim_spec else None)
             require(process['host_pid'] == pid and
-                    (shim_spec and not edge_shim or process['namespace_pid'] == 1),
+                    (shim_spec and not verify_shim or process['namespace_pid'] == 1),
                     'application process identity differs')
-            if edge_shim:
+            if verify_shim:
                 require(process['executable'] == shim_spec['path'],
-                        'WasmEdge shim application executable differs')
+                        'Wasm shim application executable differs')
             elif self.arm in MAPPED_CRUN_ARMS:
                 check_wamr_executable(process, arm=self.arm)
             elif self.arm in ('runc-python', 'crun-python'):
@@ -2586,9 +2612,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     container_id=sid if native_pause else None)
                 require(sandbox_processes[sid]['host_pid'] == sandbox_pid,
                         'sandbox task PID differs')
-                if edge_shim:
+                if verify_shim:
                     require(sandbox_processes[sid]['namespace_pid'] == sandbox_pid,
-                            'WasmEdge sandbox task is outside the host PID namespace')
+                            'Wasm sandbox task is outside the host PID namespace')
                 elif native_pause:
                     require(sandbox_processes[sid]['namespace_pid'] == 1
                             and sandbox_processes[sid]['executable'] == '/pause',
@@ -2620,19 +2646,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     runtime.get('options', {}).get('BinaryName', ''),
                 'arm': self.arm, 'task_pids': sorted(row['host_pid'] for row in processes.values()),
                 'shim_path': shim_spec['path']
-                    if self.arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else ''})))
+                    if shim_spec else ''})))
         if native_batch and shim_spec:
             census = native['shim_census']
             require(census['accepted_sandboxes'] == sorted(sandboxes)
-                    and isinstance(census['candidates'], list) and len(census['candidates']) <= 32
+                    and isinstance(census['candidates'], list)
+                    and len(census['candidates']) <= (48 if expected_count > 8 else 32)
                     and census['missing_sandboxes'] == census['duplicate_sandboxes'] == []
                     and census['truncated'] is False, 'dense shim census differs')
         check_runtime(native, boot, sandboxes, arm=self.arm,
                       task_pids={row['host_pid'] for row in (
                           all_tasks if native_pause else processes).values()},
                       sandbox_processes=sandbox_processes)
-        if edge_shim:
-            check_wasmedge_candidates(native, self.cri, processes)
+        if verify_shim:
+            check_shim_candidates(native, self.cri, processes, sandbox_processes)
         if self.arm in MAPPED_CRUN_ARMS:
             waves = native_batch and (expected_count > 8 or self.cached_startup_waves)
             mappings = self.mapped_processes(processes, boot, grouped=waves)
@@ -2936,7 +2963,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Check one bounded generation of native applications, pause tasks and shims."""
         process_rows = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                         for row in proof['application_processes'].values()]
-        if self.arm not in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+        if self.arm not in SHIM_ARMS:
             process_rows += [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                              for row in proof.get('sandbox_processes', {}).values()]
         process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
@@ -2952,12 +2979,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
-        mapped_crun_400 = self.dense_400 and self.arm in MAPPED_CRUN_ARMS
+        addon_400 = self.dense_400 and self.arm != 'runc-python'
         scoped_startup = self.scoped_startup_native
         startup_incomplete = scoped_startup and len(self.cri) != self.count
-        if mapped_crun_400:
+        if addon_400:
             if self.dense_cleanup_deadline is None:
-                self.dense_cleanup_deadline = time.monotonic()+MAPPED_CRUN_400_CLEANUP_SECONDS
+                self.dense_cleanup_deadline = time.monotonic()+ADDON_400_CLEANUP_SECONDS
             self.deadline = self.dense_cleanup_deadline
         elif self.dense_400:
             self.deadline = time.monotonic()+DENSE_400_CLEANUP_SECONDS
@@ -3034,7 +3061,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             cleanup['unverified_process_pods'] = self.count-len(self.cri)
                         self.save('cleanup.json', canonical_json(cleanup))
                         return
-            time.sleep(1 if mapped_crun_400 or self.wasmedge_startup_100 else .5)
+            time.sleep(1 if addon_400 or self.wasmedge_startup_100 else .5)
         raise TimeoutError('Dense owned Job/Pod/sandbox/process cleanup is unverified')
 
     def dense_alternate_absence(self):

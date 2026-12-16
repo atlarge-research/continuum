@@ -16,6 +16,9 @@ import unittest
 from unittest.mock import patch
 
 from modules.benchmarks.wasm_memory import runtime
+from modules.benchmarks.wasm_memory.runtime import (
+    _CACHED_BIND, _SHIM_CENSUS, _SHIM_GROUP_CENSUS, _STARTUP_GROUPS,
+)
 from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
 
 
@@ -531,15 +534,26 @@ def observe(program, request):
             with self.subTest(options=options), self.assertRaises(AssertionError):
                 observe(**options)
 
-    def test_wasmedge_shim100_checks_all_live_generations_before_logs(self):
-        """Bind both task handles and the final shim census before the first log read."""
-        arm = 'shim-wasmedge'
-        observer = runtime.DENSE_SHIM_WASMEDGE_BIND_NATIVE
-        for inline in (runtime.DENSE_SHIM_WASMEDGE_CENSUS, runtime.DENSE_SHIM_WASMEDGE_READER):
-            compile(inline, '<wasmedge-reader>', 'exec')
-            self.assertIn(repr(inline), observer)
-            self.assertIn('group_digest(', inline)
-        self.assertIn('deadline=time.monotonic()+15;remaining=1024*1024', observer)
+    def test_shim_and_crun_python_waves_bind_all_live_generations(self):
+        """Check short and grouped observers with exact task, census and log order."""
+        for arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge', 'crun-python'):
+            for grouped in (False, True):
+                with self.subTest(arm=arm, grouped=grouped):
+                    self._check_startup_waves(arm, grouped)
+
+    def _check_startup_waves(self, arm, grouped):
+        python = arm == 'crun-python'
+        if python:
+            observer = (_STARTUP_GROUPS[arm] if grouped else runtime.DENSE_CRUN_PYTHON_BIND_NATIVE)
+        else:
+            observer = (_STARTUP_GROUPS if grouped else _CACHED_BIND)[arm]
+            census = (_SHIM_GROUP_CENSUS if grouped else _SHIM_CENSUS)[arm]
+            for inline in (census, runtime.DENSE_SHIM_READER):
+                compile(inline, '<shim-reader>', 'exec')
+                self.assertIn(repr(inline), observer)
+                self.assertIn('group_digest(', inline)
+        budget = "+30;remaining=3*1024*1024" if grouped else "+15;remaining=1024*1024"
+        self.assertIn("deadline=time.monotonic()"+budget, observer)
         stub = """
 def external_wave(calls):
     assert 1 <= len(calls) <= 4
@@ -555,25 +569,35 @@ def observe(program, request):
         raise FileNotFoundError('expired')
 """
         tail = observer.index('\ntry:', observer.index('def observe('))
-        program = compile(observer[:tail]+stub+observer[tail:], '<shim-waves>', 'exec')
+        program = compile(observer[:tail]+stub+observer[tail:], '<startup-waves>', 'exec')
         pods = [{'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
-                 'container_id': f'{i:064x}'} for i in range(1, 10)]
-        for width in (1, 4, 5, 8):
+                 'container_id': f'{i:064x}'} for i in range(1, 26)]
+        for width in ((9, 17, 24) if grouped else (1, 4, 5, 8)):
             request = {'action': 'bind', 'arm': arm, 'pods': pods[:width]}
             rows = self._run_observer(program, request, expired=-1)['records']
             self.assertEqual(len(rows), 7*width+3)
-            self.assertEqual(rows[-width-2][-2:], ['tasks', 'list'])
-            census = rows[-width-1]
-            self.assertEqual(census['shim_path'], runtime.wamr.check_runtime.shim_spec(arm)['path'])
+            before_logs = 0 if python else width
+            self.assertEqual(rows[-before_logs-2][-2:], ['tasks', 'list'])
+            census = rows[-before_logs-1]
+            self.assertEqual(census['arm'], arm)
+            self.assertEqual(census['shim_path'], '' if python else
+                             runtime.wamr.check_runtime.shim_spec(arm)['path'])
             self.assertEqual(census['task_pids'], list(range(1, width+1)))
             self.assertEqual(census['sandboxes'], [row['container_id'] for row in pods[:width]])
             self.assertEqual([r['pid'] for r in rows if isinstance(r, dict) and 'pid' in r],
                              [pid for i in range(1, width+1) for pid in (i, i+100)])
-            self.assertEqual([r['action'] for r in rows[-width:]], ['log']*width)
+            actions = [r['action'] for r in rows if isinstance(r, dict)]
+            if python:
+                self.assertEqual(actions, ['process', 'process', 'log']*width+['runtime'])
+            else:
+                self.assertEqual(actions, ['process']*(2*width)+['runtime']+['log']*width)
         failed = self._run_observer(program, request, expired=5)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
         self.assertNotIn('digest_reads', failed)
-        for change in ({'action': 'logs'}, {'arm': 'shim-wasmer'}, {'pods': pods}, {'pods': []}):
+        limit = 24 if grouped else 8
+        other = 'shim-wasmtime' if arm != 'shim-wasmtime' else 'shim-wasmer'
+        for change in ({'action': 'logs'}, {'arm': other}, {'pods': pods[:limit+1]},
+                       {'pods': pods[:8] if grouped else []}):
             with self.subTest(change=change), self.assertRaises(AssertionError):
                 self._run_observer(program, {**request, **change}, expired=-1)
 
@@ -582,7 +606,7 @@ def observe(program, request):
         for arm, live, terminal, reads in (
                 ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
                  runtime.DENSE_WASMEDGE_NATIVE, 33),
-                ('shim-wasmedge', runtime.DENSE_SHIM_WASMEDGE_BIND_NATIVE,
+                ('shim-wasmedge', _CACHED_BIND['shim-wasmedge'],
                  runtime.DENSE_SHIM_WASMEDGE_NATIVE, 25)):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
@@ -605,7 +629,7 @@ def observe(program, request):
                     with self.assertRaisesRegex(ValueError, 'outside selected scope'):
                         run.dense_capture(rows, 'bind')
 
-    def test_large_stdout_is_exclusive_to_the_grouped_crun_worker(self):
+    def test_large_stdout_is_exclusive_to_the_grouped_startup_worker(self):
         """Only the exact grouped worker command gets the larger stdout allowance."""
         group = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
         original = runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
@@ -613,6 +637,10 @@ def observe(program, request):
         wasmer = runtime.DENSE_STARTUP_400_WASMER_GROUP
         edge = runtime.DENSE_STARTUP_400_WASMEDGE_GROUP
         for count, memory, arm, worker, program, allowed in (
+                *((400, False, arm, True, _STARTUP_GROUPS[arm], True)
+                  for arm in ('crun-python', 'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')),
+                (400, False, 'shim-wasmer', True, _STARTUP_GROUPS['shim-wasmtime'], False),
+                (400, False, 'crun-python', True, runtime.DENSE_CRUN_PYTHON_BIND_NATIVE, False),
                 (400, False, 'crun-wasmer', True, wasmer, True),
                 (400, False, 'crun-wasmedge', True, edge, True),
                 (400, False, 'crun-wasmer', True, edge, False),
@@ -649,7 +677,7 @@ def observe(program, request):
                                      runtime.NATIVE_STREAM_LIMIT)
                     self.assertGreater(run.native_bytes, len(raw))
 
-    def test_grouped_crun_owner_keeps_terminal_and_memory_bounds(self):
+    def test_grouped_startup_owner_keeps_terminal_and_memory_bounds(self):
         """Limit the larger envelope to the live startup action."""
         for arm, small, group, terminal in (
                 ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_NATIVE,
@@ -660,7 +688,13 @@ def observe(program, request):
                 ('crun-wasmer', runtime.DENSE_WASMER_BIND_NATIVE,
                  runtime.DENSE_STARTUP_400_WASMER_GROUP, runtime.DENSE_WASMER_NATIVE),
                 ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
-                 runtime.DENSE_STARTUP_400_WASMEDGE_GROUP, runtime.DENSE_WASMEDGE_NATIVE)):
+                 runtime.DENSE_STARTUP_400_WASMEDGE_GROUP, runtime.DENSE_WASMEDGE_NATIVE),
+                ('crun-python', runtime.DENSE_CRUN_PYTHON_BIND_NATIVE,
+                 _STARTUP_GROUPS['crun-python'], runtime.DENSE_CRUN_PYTHON_NATIVE),
+                *((arm, _CACHED_BIND[arm], _STARTUP_GROUPS[arm], terminal)
+                  for arm, terminal in (('shim-wasmtime', runtime.DENSE_SHIM_WASMTIME_NATIVE),
+                                        ('shim-wasmer', runtime.DENSE_SHIM_WASMER_NATIVE),
+                                        ('shim-wasmedge', runtime.DENSE_SHIM_WASMEDGE_NATIVE)))):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.arm, run.count = arm, 400
@@ -672,11 +706,12 @@ def observe(program, request):
         reply = run.save('command-0001.stdout', b'{"records":[{}]}')
         with patch.object(run, 'command', return_value=reply) as command:
             for width in (8, 9, 24):
-                if width > 8 or small != terminal:
+                per_pod = 3 if run.arm.startswith('shim-') else 1 if run.arm == 'crun-python' else 4
+                if width > 8 or (small != terminal and run.arm != 'crun-python'):
                     with self.assertRaisesRegex(ValueError, 'digest'):
                         run.dense_capture(rows[:width], 'bind')
                     command.return_value = json.dumps({
-                        'records': [{}], 'digest_reads': 4*width+1}).encode()
+                        'records': [{}], 'digest_reads': per_pod*width+1}).encode()
                 run.dense_capture(rows[:width], 'bind')
                 self.assertEqual(command.call_args.args[1][-1], group if width > 8 else small)
                 self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
