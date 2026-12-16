@@ -77,6 +77,8 @@ At 400 Pods the [Wasmtime](../../projects/wasm-memory/r12-shim-wasmtime-pods400.
 
 Reusing a file digest within a batch requires the same open device/inode, size, mode, modification and change times. Keep at most four descriptors and verify full hashes again before closing. Only the 9–24 Pod groups allow 30 seconds, 3 MiB decoded native output and 8 MiB stdout for that exact worker command. Preserve Python process reads, configured runc checks and separate clock brackets. Terminal and dense memory batches still cover at most eight.
 
+When native capture fails, check `commands.jsonl` for the remote arguments, effective timeout, failure and a null return code. Check the same command number for the request and any partial streams. Storage or size limits can prevent individual receipts. A missing reply leaves the binding unverified. Check the primary failure, workload cleanup and VM teardown separately.
+
 ## Memory windows and replay
 
 Use the separate `pass: memory` cases with `sleep_time: 6000` and **no container requests**. The admission allowances still protect capacity. Require all initial Pods Running at checkpoints, exact native bindings before and after the loaded phase, bounded Job checks and deliberate UID-guarded deletion. Zero natural completions is expected. Verify sandbox and process absence. At 100 and 400 the Job deadlines are 480 and 900 seconds respectively. At 400 allow fifty eight-Pod batches per pass. Python reserves 256 commands and 180 seconds for cleanup. WAMR uses the larger reserve above.

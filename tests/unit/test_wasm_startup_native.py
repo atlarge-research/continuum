@@ -765,7 +765,16 @@ def observe(program, request):
         self.assertEqual(timing['receipt'], 'command-0001')
         self.assertEqual(timing['capture_failure'], failed)
         self.assertEqual(timing['pods'], width)
-        self.assertEqual('commands.jsonl' in run.artifacts, not failed)
+        entry = json.loads((run.directory/run.artifacts['commands.jsonl']).read_bytes())
+        self.assertEqual(entry['receipt'], timing['receipt'])
+        self.assertEqual(entry['argv'][-1], observer)
+        if failed:
+            self.assertIsNone(entry['returncode'])
+            self.assertEqual(entry['capture_failure'], 'elapsed')
+            self.assertEqual(entry['timeout_seconds'], 35 if width > 8 else 20)
+        else:
+            self.assertEqual(entry['returncode'], 0)
+            self.assertNotIn('capture_failure', entry)
         self.assertEqual((run.directory/run.artifacts['command-0001.stdout']).read_bytes(), raw)
         lifecycle = [timing[key] for key in ('bind_begin_ns', 'capture_begin_ns',
             'capture_end_ns', 'post_capture_receipts_end_ns', 'bind_end_ns')]

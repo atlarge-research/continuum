@@ -16,6 +16,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+import subprocess
 import sys
 import shlex
 from unittest.mock import Mock, patch
@@ -2827,6 +2828,17 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
 
     def test_primary_failure_and_cleanup_uncertainty_are_independent(self):
         from modules.benchmarks.wasm_memory import runtime
+        timeout = subprocess.TimeoutExpired(['ssh', '-i', '/private/owner-key'], 35)
+        for primary, detail in (
+            (RuntimeError('lost create reply'), 'lost create reply'),
+            (runtime.execution.CaptureFailure(timeout, b'', b''),
+             'Scoped benchmark command timed out'),
+        ):
+            with self.subTest(primary=primary):
+                self._unconfirmed_create(primary, detail)
+
+    def _unconfirmed_create(self, primary, detail):
+        from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             lock = prepared(root)
@@ -2835,7 +2847,6 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             image = SimpleNamespace(immutable_ref=REF, identity=SimpleNamespace(
                 config_digest=PIN['config_digest'],
                 manifest_digest=PIN['source_ref'].split('@')[1]))
-            primary = RuntimeError('lost create reply')
             def execute():
                 run.attempted = True
                 raise primary
@@ -2850,7 +2861,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 runtime.run_benchmark(lock.experiment, lock.plan, None, None,
                                       (), None, run.directory)
             self.assertIs(caught.exception.__cause__, primary)
-            self.assertEqual(caught.exception.evidence.detail, 'lost create reply')
+            self.assertEqual(caught.exception.evidence.detail, detail)
             self.assertEqual(caught.exception.evidence.cleanup, 'failed')
             self.assertIn('Unconfirmed create', caught.exception.evidence.cleanup_detail)
             self.assertEqual(caught.exception.evidence.metrics, {'runtime.bound_sandboxes': 0.0})
@@ -3511,6 +3522,89 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             PIN['source_ref'].partition('@')[2]
         with self.assertRaises(ValueError):
             descriptor.resolve_options(options, 'fixture', 'config')
+
+    def test_worker_capture_timeout_keeps_the_request_and_next_cleanup_serial(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for seconds, streams in ((35, (b'', b'')), (30, (b'partial', b'error'))):
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as temporary:
+                run = binding_fixture(Path(temporary), 'shim-wasmer', 400, False)
+                run.serial = 64
+                run.deadline = 130+seconds
+                pods = run.check_pods([pod_reply(run, index) for index in range(24)])
+                timeout = subprocess.TimeoutExpired(['ssh', '-i', '/private/owner-key'], seconds)
+                failure = runtime.execution.CaptureFailure(timeout, *streams)
+
+                def fail(*_args, **_kwargs):
+                    raise failure from timeout
+
+                with (patch.object(runtime.time, 'monotonic', return_value=130),
+                      patch.object(runtime.execution, 'capture', side_effect=fail) as call,
+                      self.assertRaises(runtime.execution.CaptureFailure) as raised):
+                    run.dense_bind(pods)
+                self.assertIs(raised.exception, failure)
+                self.assertIs(failure.__cause__, timeout)
+                self.assertTrue(run.cleanup_rebind_incomplete)
+                self.assertFalse(run.cri or run.dense_batches)
+                self.assertNotIn('/private/', str(failure))
+                self.assertEqual(call.call_args.args[2], seconds)
+                run.dense_cleanup_started = True
+                with patch.object(runtime.execution, 'capture', return_value=(0, b'', b'')):
+                    run.deadline = runtime.time.monotonic()+120
+                    self.assertIsNone(run.get_job())
+                root = run.directory/'benchmark'
+                first, second = map(json.loads, (root/'commands.jsonl').read_bytes().splitlines())
+                self.assertEqual(first, {'receipt': 'command-0065', 'vm_id': 2, 'argv': [
+                    'sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                    runtime._STARTUP_GROUPS[run.arm]], 'returncode': None,
+                    'capture_failure': 'Scoped benchmark command timed out',
+                    'timeout_seconds': seconds})
+                self.assertEqual(second['receipt'], 'command-0066')
+                self.assertEqual(second['returncode'], 0)
+                self.assertNotIn('capture_failure', second)
+                self.assertEqual((root/'command-0065.stdin').read_bytes(), call.call_args.args[1])
+                self.assertEqual((root/'command-0065.stdout').read_bytes(), streams[0])
+                self.assertEqual((root/'command-0065.stderr').read_bytes(), streams[1])
+                self.assertEqual(run.command_ledger_bytes, (root/'commands.jsonl').stat().st_size)
+                self.assertEqual(run.native_bytes,
+                                 sum(file.stat().st_size for file in root.iterdir()))
+
+    def test_failed_capture_preserves_primary_even_if_one_receipt_fails(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for blocked in ('ledger', 'stdout', 'stderr', 'stream-cap'):
+            with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as temporary:
+                run = binding_fixture(Path(temporary), 'shim-wasmer', 400, False)
+                if blocked == 'stream-cap':
+                    primary = RuntimeError('Scoped benchmark command output exceeded its limit')
+                    stdout = b'x'*(runtime.NATIVE_STREAM_LIMIT+1)
+                else:
+                    primary = TimeoutError('elapsed')
+                    stdout = b'out'
+                failure = runtime.execution.CaptureFailure(primary, stdout, b'err')
+                save = run.save
+
+                def store(role, raw, **options):
+                    if role.endswith('.'+blocked):
+                        raise OSError('write failed')
+                    return save(role, raw, **options)
+
+                if blocked == 'ledger':
+                    run.command_ledger_bytes = runtime.DENSE_400_LEDGER_LIMIT
+                with (patch.object(run, 'save', side_effect=store),
+                      patch.object(runtime.execution, 'capture', side_effect=failure),
+                      self.assertRaises(runtime.execution.CaptureFailure) as raised):
+                    run.command(run.worker, ('read',))
+                self.assertIs(raised.exception, failure)
+                failed_key = 'stdout' if blocked == 'stream-cap' else blocked
+                name = 'commands.jsonl' if blocked == 'ledger' else 'command-0001.'+failed_key
+                notes = getattr(failure, '__notes__', ())
+                self.assertEqual(len(notes), 1)
+                self.assertTrue(notes[0].startswith(name+' unavailable: '))
+                for key, name in (('ledger', 'commands.jsonl'), ('stdout', 'command-0001.stdout'),
+                                  ('stderr', 'command-0001.stderr')):
+                    self.assertEqual(name in run.artifacts, key != failed_key)
+                self.assertLessEqual(run.command_ledger_bytes, runtime.DENSE_400_LEDGER_LIMIT)
 
     def test_real_capture_retains_nonzero_and_unexpected_stderr_before_refusal(self):
         from modules.benchmarks.wasm_memory import runtime

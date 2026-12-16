@@ -65,7 +65,9 @@ class CaptureFailure(RuntimeError):
     """Incomplete bounded child streams retained when capture cannot return normally."""
 
     def __init__(self, cause, output, error):
-        super().__init__(str(cause))
+        # TimeoutExpired includes the local SSH arguments, including identity file paths.
+        super().__init__("Scoped benchmark command timed out"
+                         if isinstance(cause, subprocess.TimeoutExpired) else str(cause))
         self.stdout = output
         self.stderr = error
 

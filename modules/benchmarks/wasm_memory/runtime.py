@@ -1433,6 +1433,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                    'returncode': code}
             if failure is not None:
                 row['capture_failure'] = str(failure)[:256]
+                if not producer:
+                    row['timeout_seconds'] = limit_seconds
             record = canonical_json(row)+b'\n'
             if producer:
                 self.account_producer_bytes(len(record))
@@ -1479,6 +1481,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'get', '--raw', memory_clock.METRICS_PODS)):
                 transport['stdout_limit'] = DENSE_400_METRICS_LIMIT
                 stdout['stream_limit'] = DENSE_400_METRICS_LIMIT
+        limit_seconds = min(timeout, remaining)
         timing = None
         timed_python = (self.dense_startup_400 and self.arm == 'runc-python'
                         and tuple(arguments[:-1]) == (
@@ -1490,18 +1493,24 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             timing.update(receipt=name, capture_failure=False, capture_begin_ns=time.monotonic_ns())
         try:
             try:
-                code, output, error = execution.capture(argv, payload, min(timeout, remaining),
-                                                         **transport)
+                code, output, error = execution.capture(argv, payload, limit_seconds, **transport)
             finally:
                 if timing is not None:
                     timing['capture_end_ns'] = time.monotonic_ns()
         except execution.CaptureFailure as failure:
             if timing is not None:
                 timing['capture_failure'] = True
-            if producer:
+            # Keep each available stream and the original failure, even at a receipt limit.
+            try:
                 record_result(None, failure)
-            self.save(name+'.stdout', failure.stdout, **stdout)
-            self.save(name+'.stderr', failure.stderr, producer=producer)
+            except (OSError, ValueError) as error:
+                failure.add_note(f'{ledger} unavailable: {error}')
+            for suffix, raw, options in (('.stdout', failure.stdout, stdout),
+                                          ('.stderr', failure.stderr, {'producer': producer})):
+                try:
+                    self.save(name+suffix, raw, **options)
+                except (OSError, ValueError) as error:
+                    failure.add_note(f'{name}{suffix} unavailable: {error}')
             if timing is not None:
                 timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
             raise
