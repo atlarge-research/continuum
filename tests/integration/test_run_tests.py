@@ -239,91 +239,37 @@ class RunTestsCliTests(unittest.TestCase):
             self.assertEqual(image.read_bytes(), b"preserve")
             self.assertTrue(all(item["base_images_rebuilt"] == [] for item in results))
 
-    def test_kubecontrol_trace_suite_requires_full_metric_evidence(self):
-        config = run_tests_module.load_test_config(self.test_config_path)
-        suite = config["test_suites"]["qemu_kubecontrol_empty_trace_parity"]
-        success_detection = suite["success_detection"]
-        expected_columns = [
-            "controller_read_workload (s)",
-            "controller_unpacked_workload (s)",
-            "scheduler_read_pod (s)",
-            "kubelet_pod_received (s)",
-            "kubelet_applied_sandbox (s)",
-            "started_application (s)",
-        ]
+    def test_rejects_retired_suites_and_empty_selections_before_launch(self):
+        """A retired name and a filter with no matches both fail before execution."""
+        for suite in ("full", "qemu_kubecontrol_empty_trace_parity",
+                      "qemu_kube_kata_empty_startup_parity", "smoke"):
+            with (
+                self.subTest(suite=suite),
+                mock.patch.object(sys, "argv", ["run_tests.py", "--suite", suite]),
+                mock.patch.object(run_tests_module.shutil, "which", return_value="/bin/tool"),
+                mock.patch.object(run_tests_module.test_utils, "discover_config_files",
+                                  return_value=[]) as discover,
+                mock.patch.object(run_tests_module, "run_tests") as launch,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit) as exc,
+            ):
+                run_tests_module.main()
+            self.assertEqual(exc.exception.code, 1)
+            self.assertEqual(discover.called, suite == "smoke")
+            expected = "No config files" if suite == "smoke" else "Unknown test suite"
+            self.assertIn(expected, output.getvalue())
+            launch.assert_not_called()
 
-        stdout_table = success_detection["required_stdout_metric_tables"][0]
-        artifact_table = success_detection["required_benchmark_metric_artifacts"][0]
-
-        self.assertEqual(stdout_table["label"], "CLOUD OUTPUT")
-        self.assertEqual(stdout_table["columns"], expected_columns)
-        self.assertEqual(stdout_table["min_rows"], 1)
-        self.assertEqual(artifact_table["label"], "CLOUD OUTPUT")
-        self.assertEqual(artifact_table["columns"], expected_columns)
-        self.assertEqual(artifact_table["numeric_columns"], expected_columns)
-        self.assertEqual(artifact_table["min_rows"], 1)
-        checks_by_name = {
-            check["name"]: check["command"]
-            for check in suite["prerequisites"]["checks"]
-        }
-        self.assertEqual(
-            checks_by_name["Host helper interface"],
-            ["sh", "scripts/test/setup_agent_host.sh", "verify"],
-        )
-        helper_check = next(
-            check
-            for check in suite["prerequisites"]["checks"]
-            if check["name"] == "Host helper interface"
-        )
-        self.assertEqual(helper_check["skip_when_env"], ["CONTINUUM_SMOKE_BASE_ROOT"])
-        self.assertIn("--check-only", checks_by_name["Local registry cache"])
-
-    def test_kube_kata_empty_startup_suite_requires_kata_artifact_evidence(self):
-        config = run_tests_module.load_test_config(self.test_config_path)
-        suite = config["test_suites"]["qemu_kube_kata_empty_startup_parity"]
-        success_detection = suite["success_detection"]
-
-        self.assertTrue(success_detection["require_teardown"])
-        self.assertIn(
-            "configs/experiments/parity/qemu_kube_kata_empty_startup/",
-            suite["directories"],
-        )
-        self.assertIn(
-            "Wrote benchmark metric artifact manifest",
-            success_detection["required_stdout_markers"],
-        )
-
-        stdout_table = success_detection["required_stdout_metric_tables"][0]
-        self.assertEqual(stdout_table["label"], "CLOUD OUTPUT")
-        self.assertEqual(stdout_table["min_rows"], 100)
-
-        artifact_tables = {
-            table["label"]: table
-            for table in success_detection["required_benchmark_metric_artifacts"]
-        }
-        self.assertEqual(artifact_tables["CLOUD OUTPUT"]["min_rows"], 100)
-        self.assertEqual(artifact_tables["KATA OUTPUT"]["min_rows"], 100)
-        self.assertIn(
-            "kata_create_vm (s)",
-            artifact_tables["KATA OUTPUT"]["columns"],
-        )
-        checks_by_name = {
-            check["name"]: check["command"]
-            for check in suite["prerequisites"]["checks"]
-        }
-        self.assertEqual(
-            checks_by_name["Kata host prerequisites"],
-            [
-                "python3",
-                "scripts/test/check_kata_host_prereqs.py",
-                "--min-cores",
-                "16",
-                "--min-memory-gb",
-                "160",
-                "--require-nested-kvm",
-            ],
-        )
-        self.assertIn("--check-only", checks_by_name["Local registry cache"])
+    def test_custom_config_cannot_silently_drop_obsolete_evidence(self):
+        """Reject obsolete assertions or disabled network verification in custom suites."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "config.json"
+            for criteria in ({"required_stdout_markers": ["done"]},
+                             {"canonical_network_validation": False}):
+                with self.subTest(criteria=criteria), self.assertRaises(ValueError):
+                    path.write_text(json.dumps({"test_suites": {
+                        "custom": {"success_detection": criteria}}}), encoding="utf-8")
+                    run_tests_module.load_test_config(path)
 
     def test_main_accepts_dynamic_suite_from_loaded_config(self):
         fake_test_config = {
@@ -414,146 +360,72 @@ class RunTestsCliTests(unittest.TestCase):
             any("Unknown test suite 'network_validation'" in message for message in printed_messages)
         )
 
-    def test_main_uses_suite_stop_on_failure_default(self):
-        fake_test_config = {
-            "stop_on_failure": False,
-            "test_suites": {
-                "smoke": {
-                    "directories": ["configs/experiments/smoke/"],
-                    "stop_on_failure": True,
-                },
-            },
-            "exclude_patterns": ["template.yaml"],
-        }
+    def test_filtered_benchmark_cannot_skip_a_leg_or_teardown(self):
+        """Apply a real manifest filter before the first child can retain guests."""
+        selections = run_tests_module.test_utils.OPERATIONAL_CASES["benchmark_k8s_resume"]
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "manifest.json"
+            for omitted in selections:
+                path.write_text(json.dumps({"exclude": [omitted]}), encoding="utf-8")
+                with (
+                    self.subTest(omitted=omitted),
+                    mock.patch.object(sys, "argv", ["run_tests.py", "--suite", "benchmark_smoke",
+                                                   "--manifest", str(path)]),
+                    mock.patch.object(run_tests_module.shutil, "which", return_value="/bin/tool"),
+                    mock.patch.object(run_tests_module, "run_tests") as launch,
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
+                    redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exc,
+                ):
+                    run_tests_module.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("complete ordered selection", error.getvalue())
+                launch.assert_not_called()
 
+    def test_fixed_selections_and_benchmark_application_criteria(self):
+        """Preserve native network and latency checks across suite and individual launches."""
+        config = run_tests_module.load_test_config(self.test_config_path)
+        cases = run_tests_module.test_utils.OPERATIONAL_CASES["benchmark_k8s_resume"]
+        merge = run_tests_module.merge_success_detection_config
+        for suite, paths in (("benchmark_smoke", cases), (None, cases[-1:])):
+            with self.subTest(suite=suite):
+                self.assertEqual(merge(config, suite, paths)["success_detection"], {
+                    "canonical_network_validation": True,
+                    "canonical_classification_latency_max_ms": 600000.0,
+                })
+        self.assertNotIn("canonical_classification_latency_max_ms", config["success_detection"])
+        for suite, paths in (("benchmark_smoke", reversed(cases)),
+                             ("network_validation", cases[:1]),
+                             ("qemu_k8s_nobench_parity", cases[:1])):
+            with self.subTest(suite=suite), self.assertRaisesRegex(ValueError, "ordered"):
+                merge(config, suite, paths)
+        del config["test_suites"]["benchmark_smoke"]
+        with self.assertRaisesRegex(ValueError, "latency limit"):
+            merge(config, None, cases[-1:])
+
+    def test_single_application_launch_receives_the_benchmark_limit(self):
+        """The application alias invokes --config and must still recheck native samples."""
+        application = run_tests_module.test_utils.OPERATIONAL_CASES["benchmark_k8s_resume"][-1]
         with (
-            mock.patch.object(
-                run_tests_module.sys,
-                "argv",
-                [
-                    "run_tests.py",
-                    "--suite",
-                    "smoke",
-                    "--test-config",
-                    self.test_config_path,
-                ],
-            ),
-            mock.patch.object(
-                run_tests_module, "load_test_config", return_value=fake_test_config
-            ),
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "discover_config_files",
-                return_value=["configs/experiments/smoke/infra_one_vm.yaml"],
-            ),
-            mock.patch.object(
-                run_tests_module,
-                "run_tests",
-                return_value=[{"success": True, "execution_time": 0.1}],
-            ) as run_tests_mock,
-            mock.patch.object(run_tests_module, "print_summary"),
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "save_test_results",
-                return_value="logs/test_results/test.json",
-            ),
-            mock.patch.object(run_tests_module, "print_colored"),
+            mock.patch.object(sys, "argv", ["run_tests.py", "--config", application]),
+            mock.patch.object(run_tests_module, "run_tests", side_effect=SystemExit) as launch,
+            self.assertRaises(SystemExit),
         ):
-            with self.assertRaises(SystemExit) as exc:
-                run_tests_module.main()
+            run_tests_module.main()
+        files, config = launch.call_args.args
+        self.assertEqual(files, [application])
+        self.assertEqual(config["success_detection"]["canonical_classification_latency_max_ms"],
+                         600000.0)
 
-        self.assertEqual(exc.exception.code, 0)
-        self.assertTrue(run_tests_mock.call_args.kwargs["stop_on_failure"])
-
-    def test_main_merges_suite_success_detection_overrides(self):
-        fake_test_config = {
-            "success_detection": {
-                "require_exit_code_zero": True,
-            },
-            "test_suites": {
-                "benchmark_smoke": {
-                    "directories": ["configs/experiments/benchmark_smoke/"],
-                    "success_detection": {
-                        "require_teardown": True,
-                        "required_stdout_markers": ["ENDPOINT OUTPUT"],
-                    },
-                },
-            },
-            "exclude_patterns": [],
-        }
-
-        with (
-            mock.patch.object(
-                run_tests_module.sys,
-                "argv",
-                [
-                    "run_tests.py",
-                    "--suite",
-                    "benchmark_smoke",
-                    "--test-config",
-                    self.test_config_path,
-                ],
-            ),
-            mock.patch.object(
-                run_tests_module, "load_test_config", return_value=fake_test_config
-            ),
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "discover_config_files",
-                return_value=[
-                    "configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml"
-                ],
-            ),
-            mock.patch.object(
-                run_tests_module,
-                "run_tests",
-                return_value=[{"success": True, "execution_time": 0.1}],
-            ) as run_tests_mock,
-            mock.patch.object(run_tests_module, "print_summary"),
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "save_test_results",
-                return_value="logs/test_results/test.json",
-            ),
-            mock.patch.object(run_tests_module, "print_colored"),
-        ):
-            with self.assertRaises(SystemExit) as exc:
-                run_tests_module.main()
-
-        self.assertEqual(exc.exception.code, 0)
-        run_config = run_tests_mock.call_args.args[1]
-        self.assertTrue(run_config["success_detection"]["require_exit_code_zero"])
-        self.assertTrue(run_config["success_detection"]["require_teardown"])
-        self.assertEqual(
-            run_config["success_detection"]["required_stdout_markers"],
-            ["ENDPOINT OUTPUT"],
-        )
-
-    def test_merge_success_detection_allows_network_infra_override(self):
-        merged = run_tests_module.merge_success_detection_config(
-            {
-                "success_detection": {
-                    "require_exit_code_zero": True,
-                    "infra_only_override": {
-                        "require_ssh_output": False,
-                    },
-                }
-            },
-            {
-                "success_detection": {
-                    "infra_only_override": {
-                        "require_ssh_output": False,
-                        "require_network_validation_results": True,
-                    }
-                }
-            },
-        )
-
-        self.assertTrue(
-            merged["success_detection"]["infra_only_override"][
-                "require_network_validation_results"
-            ]
-        )
+    def test_invalid_latency_limits_fail_before_execution(self):
+        """Reject invalid JSON numbers, booleans and nonpositive limits at load time."""
+        with tempfile.TemporaryDirectory() as tempdir:
+            path = Path(tempdir) / "suite.json"
+            for limit in (False, None, 0, -1, "1", float("nan"), float("inf"), 10 ** 400):
+                with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "positive"):
+                    path.write_text(json.dumps({"success_detection": {
+                        "canonical_classification_latency_max_ms": limit,
+                    }}), encoding="utf-8")
+                    run_tests_module.load_test_config(path)
 
     def test_main_rejects_suite_when_prerequisite_commands_are_missing(self):
         fake_test_config = {
@@ -592,129 +464,30 @@ class RunTestsCliTests(unittest.TestCase):
 
         self.assertEqual(exc.exception.code, 1)
         printed_messages = [call.args[0] for call in print_mock.call_args_list]
-        self.assertTrue(any("Suite 'smoke' prerequisites" in message for message in printed_messages))
-        self.assertTrue(
-            any(
-                "Missing required host command(s) for suite 'smoke': virsh, ssh" in message
-                for message in printed_messages
-            )
-        )
+        self.assertTrue(any("Requires local QEMU/libvirt" in msg for msg in printed_messages))
+        self.assertTrue(any("Missing required host command(s): virsh, ssh" in msg
+                            for msg in printed_messages))
 
-    def test_main_rejects_suite_when_prerequisite_check_fails(self):
-        fake_test_config = {
-            "test_suites": {
-                "app_parity": {
-                    "directories": ["configs/experiments/parity/qemu_k8s_image/"],
-                    "prerequisites": {
-                        "summary": "Requires Docker daemon access",
-                        "commands": ["docker"],
-                        "checks": [
-                            {
-                                "name": "Docker daemon access",
-                                "command": ["docker", "info"],
-                            }
-                        ],
-                    },
-                },
-            },
-            "exclude_patterns": [],
-        }
-
-        failed_check = run_tests_module.subprocess.CompletedProcess(
-            args=["docker", "info"],
-            returncode=1,
-            stdout="",
-            stderr="permission denied while trying to connect to the Docker daemon socket\n",
-        )
-        with (
-            mock.patch.object(
-                run_tests_module.sys,
-                "argv",
-                [
-                    "run_tests.py",
-                    "--suite",
-                    "app_parity",
-                    "--test-config",
-                    self.test_config_path,
-                ],
-            ),
-            mock.patch.object(
-                run_tests_module, "load_test_config", return_value=fake_test_config
-            ),
-            mock.patch.object(run_tests_module.shutil, "which", return_value="/usr/bin/mock"),
-            mock.patch.object(run_tests_module.subprocess, "run", return_value=failed_check),
-            mock.patch.object(run_tests_module, "print_colored") as print_mock,
-        ):
-            with self.assertRaises(SystemExit) as exc:
+    def test_obsolete_prerequisite_commands_are_rejected_without_running_them(self):
+        """Neither preflight nor live selection can execute a command supplied in JSON."""
+        config = {"test_suites": {"smoke": {"prerequisites": {
+            "checks": [{"command": ["retired-helper"]}],
+        }}}}
+        for flags in ([], ["--check-prereqs"]):
+            with (
+                self.subTest(flags=flags),
+                mock.patch.object(sys, "argv", ["run_tests.py", *flags]),
+                mock.patch.object(run_tests_module, "load_test_config", return_value=config),
+                mock.patch.object(subprocess, "run") as command,
+                mock.patch.object(run_tests_module, "run_tests") as launch,
+                redirect_stdout(io.StringIO()) as output,
+                self.assertRaises(SystemExit) as exc,
+            ):
                 run_tests_module.main()
-
-        self.assertEqual(exc.exception.code, 1)
-        printed_messages = [call.args[0] for call in print_mock.call_args_list]
-        self.assertTrue(
-            any(
-                "Failed prerequisite check(s) for suite 'app_parity': Docker daemon access: permission denied"
-                in message
-                for message in printed_messages
-            )
-        )
-
-    def test_prerequisite_check_can_be_skipped_when_env_is_set(self):
-        suite_config = {
-            "prerequisites": {
-                "checks": [
-                    {
-                        "name": "Operator-only check",
-                        "command": ["false"],
-                        "skip_when_env": ["CONTINUUM_SMOKE_BASE_ROOT"],
-                    }
-                ]
-            }
-        }
-
-        with mock.patch.dict(
-            run_tests_module.os.environ,
-            {"CONTINUUM_SMOKE_BASE_ROOT": "/tmp/smoke"},
-        ):
-            failures = run_tests_module.validate_suite_prerequisite_checks(
-                "app_parity",
-                suite_config,
-            )
-
-        self.assertEqual(failures, [])
-
-    def test_prerequisite_check_rejects_invalid_skip_env_config(self):
-        suite_config = {
-            "prerequisites": {
-                "checks": [
-                    {
-                        "name": "Operator-only check",
-                        "command": ["true"],
-                        "skip_when_env": "CONTINUUM_SMOKE_BASE_ROOT",
-                    }
-                ]
-            }
-        }
-
-        with self.assertRaisesRegex(ValueError, "skip_when_env must be a list"):
-            run_tests_module.validate_suite_prerequisite_checks(
-                "app_parity",
-                suite_config,
-            )
-
-    def test_prerequisite_check_failure_prefers_actionable_stdout(self):
-        failed_check = run_tests_module.subprocess.CompletedProcess(
-            args=["python3", "scripts/test/prime_local_registry_cache.py"],
-            returncode=1,
-            stdout="MISSING config.yaml: 8 of 8 image(s) absent from 127.0.0.1:5000\n",
-            stderr="Matplotlib created a temporary cache directory at /tmp/mpl\n",
-        )
-
-        reason = run_tests_module._prerequisite_check_failure_reason(failed_check)
-
-        self.assertEqual(
-            reason,
-            "MISSING config.yaml: 8 of 8 image(s) absent from 127.0.0.1:5000",
-        )
+            self.assertEqual(exc.exception.code, 1)
+            self.assertIn("only commands and summary", output.getvalue())
+            command.assert_not_called()
+            launch.assert_not_called()
 
     def test_main_lists_configured_suites(self):
         fake_test_config = {
@@ -799,7 +572,7 @@ class RunTestsCliTests(unittest.TestCase):
         self.assertEqual(exc.exception.code, 0)
         colored_messages = [call.args[0] for call in print_mock.call_args_list]
         self.assertTrue(any("Suite 'smoke': Requires local QEMU/libvirt access" in message for message in colored_messages))
-        self.assertTrue(any("Prerequisites satisfied" in message for message in colored_messages))
+        self.assertTrue(any("Required commands found" in message for message in colored_messages))
 
     def test_resolve_results_dir_prefers_env_override(self):
         with mock.patch.dict(
@@ -948,7 +721,6 @@ class RunSingleTestTests(unittest.TestCase):
                     mock.patch.object(sys, 'argv', ['run_tests.py', '--suite', 'smoke',
                                                   '--manifest', str(manifest)]), \
                     mock.patch.object(run_tests_module, 'validate_suite_prerequisites', return_value=[]), \
-                    mock.patch.object(run_tests_module, 'validate_suite_prerequisite_checks', return_value=[]), \
                     mock.patch.object(run_tests_module.test_utils, 'discover_config_files',
                                       return_value=list(fixtures)), \
                     mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child), \
@@ -994,6 +766,24 @@ class RunSingleTestTests(unittest.TestCase):
                     run_tests_module.run_tests(selections, {}, manifest={"experiments": entries})
                 popen.assert_not_called()
 
+    def test_standalone_config_requires_a_real_mapping_before_any_launch(self):
+        """Neither direct execution nor the CLI can fall back to a public template."""
+        for case in (run_tests_module.test_utils.NETWORK_CASE,
+                     run_tests_module.test_utils.MONITORING_CASE):
+            with self.subTest(case=case.name), mock.patch.object(subprocess, "Popen") as popen:
+                result = run_tests_module.run_single_test(str(case), {})
+                self.assertIn("private experiment", result["error"])
+                with (
+                    mock.patch.object(sys, "argv", ["run_tests.py", "--config", str(case)]),
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
+                    self.assertRaises(SystemExit) as exc,
+                ):
+                    run_tests_module.main()
+                self.assertEqual(exc.exception.code, 2)
+                self.assertIn("private experiment", error.getvalue())
+                self.assertNotIn("Traceback", error.getvalue())
+                popen.assert_not_called()
+
     def test_public_operational_case_without_mapping_cannot_launch_legacy_path(self):
         path = Path(__file__).resolve().parents[2] / 'configs/experiments/smoke/infra_one_vm.yaml'
         with mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
@@ -1025,22 +815,19 @@ class RunSingleTestTests(unittest.TestCase):
                 self.assertFalse(result['success'])
                 popen.assert_not_called()
 
-    def test_unused_infra_only_legacy_criteria_do_not_refuse_a_software_case(self):
-        """Only active infra-only overrides participate in the refusal policy."""
+    def test_legacy_evidence_criteria_are_rejected_even_for_software(self):
+        """A stale requirement must never turn into an unchecked success."""
         fixture = pilot_fixture.PilotExecutionTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         source = fixture.fresh_case(software=True)
         config = {'success_detection': {'infra_only_override': {
-            'require_network_validation_results': True, 'required_stdout_markers': ['legacy']}}}
-        with mock.patch.dict(os.environ, {}), \
-                mock.patch.object(run_tests_module.subprocess, 'Popen',
-                                  return_value=_mock_process(7, b'', b'primary failure')) as popen, \
-                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError):
+            'require_network_validation_results': True}}}
+        with mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
             result = run_tests_module.run_single_test(str(source), config)
-        popen.assert_called_once()
+        popen.assert_not_called()
         self.assertFalse(result['success'])
-        self.assertIn('Exit code 7', result['success_reason'])
+        self.assertIn('migrated evidence criteria', result['error'])
 
     def test_delete_on_exit_override_is_visible_in_temporary_qemu_lock(self):
         with tempfile.TemporaryDirectory() as tempdir:

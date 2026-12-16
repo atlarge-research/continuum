@@ -190,20 +190,38 @@ def print_colored(message: str, color: str = Colors.RESET):
     print(f"{color}{message}{Colors.RESET}")
 
 
-def merge_success_detection_config(test_config: Dict, suite_config: Optional[Dict]) -> Dict:
-    """Return test config with suite-level success detection overrides applied."""
-    if not suite_config or "success_detection" not in suite_config:
-        return test_config
+def _success_criteria(config):
+    """Reject obsolete assertions before executing any child."""
+    criteria = config.get("success_detection", {})
+    allowed = {"canonical_network_validation", "canonical_classification_latency_max_ms"}
+    if not isinstance(criteria, dict) or set(criteria) - allowed:
+        raise ValueError("canonical runner requires migrated evidence criteria. "
+                         "Use only " + ", ".join(sorted(allowed)))
+    if criteria.get("canonical_network_validation", True) is not True:
+        raise ValueError("canonical network validation cannot be disabled")
+    if "canonical_classification_latency_max_ms" in criteria:
+        test_utils.validate_latency_limit(criteria["canonical_classification_latency_max_ms"])
+    return criteria
 
-    suite_success = suite_config.get("success_detection")
-    if not isinstance(suite_success, dict):
-        raise ValueError("Suite success_detection must be a mapping")
 
-    merged_config = dict(test_config)
-    merged_success = dict(test_config.get("success_detection", {}))
-    merged_success.update(suite_success)
-    merged_config["success_detection"] = merged_success
-    return merged_config
+def merge_success_detection_config(test_config: Dict, suite_name: Optional[str], files) -> Dict:
+    """Check the selection and apply the same benchmark limit to suites and single legs."""
+    selected = tuple(Path(path).resolve() for path in files)
+    required = test_utils.FIXED_SUITES.get(suite_name)
+    if required and selected != required:
+        raise ValueError(f"{suite_name} requires its complete ordered selection. "
+                         "Use --config for an individual leg.")
+
+    suites = test_config["test_suites"]
+    criteria = dict(_success_criteria(test_config))
+    application = test_utils.FIXED_SUITES["benchmark_smoke"][-1] in selected
+    if application and suite_name != "benchmark_smoke":
+        criteria.update(_success_criteria(suites.get("benchmark_smoke", {})))
+    if suite_name:
+        criteria.update(_success_criteria(suites[suite_name]))
+    if application and "canonical_classification_latency_max_ms" not in criteria:
+        raise ValueError("the benchmark application requires a classification latency limit")
+    return {**test_config, "success_detection": criteria}
 
 
 def load_test_config(config_path: str) -> Dict:
@@ -222,6 +240,7 @@ def load_test_config(config_path: str) -> Dict:
         ("suite %s" % name, suite) for name, suite in config.get("test_suites", {}).items()
     ]
     for location, values in locations:
+        _success_criteria(values)
         obsolete = retired.intersection(values)
         if obsolete:
             raise ValueError("%s: retired cache option(s) %s; QEMU owns authoritative "
@@ -233,99 +252,22 @@ def load_test_config(config_path: str) -> Dict:
 def validate_suite_prerequisites(suite_name: str, suite_config: Dict) -> List[str]:
     """Return missing host commands required by a suite preflight."""
     prerequisites = suite_config.get("prerequisites", {})
-    if not prerequisites:
-        return []
     if not isinstance(prerequisites, dict):
         raise ValueError("Suite '%s' prerequisites must be a mapping" % (suite_name))
+
+    if set(prerequisites) - {"commands", "summary"}:
+        raise ValueError(f"Suite '{suite_name}' prerequisites support only commands and summary")
 
     commands = prerequisites.get("commands", [])
     if not isinstance(commands, list) or any(
         not isinstance(command, str) or not command.strip() for command in commands
     ):
-        raise ValueError("Suite '%s' prerequisites.commands must be a list of strings" % (suite_name))
+        raise ValueError(f"Suite '{suite_name}' prerequisites.commands must be a list of strings")
 
-    missing = []
-    for command in commands:
-        if shutil.which(command) is None:
-            missing.append(command)
-    return missing
+    return [command for command in commands if shutil.which(command) is None]
 
 
-def validate_suite_prerequisite_checks(suite_name: str, suite_config: Dict) -> List[str]:
-    """Run active suite prerequisite checks and return human-readable failures."""
-    prerequisites = suite_config.get("prerequisites", {})
-    if not prerequisites:
-        return []
-    if not isinstance(prerequisites, dict):
-        raise ValueError("Suite '%s' prerequisites must be a mapping" % (suite_name))
-
-    checks = prerequisites.get("checks", [])
-    if checks is None:
-        checks = []
-    if not isinstance(checks, list):
-        raise ValueError("Suite '%s' prerequisites.checks must be a list" % (suite_name))
-
-    failures = []
-    for index, check in enumerate(checks):
-        prefix = "Suite '%s' prerequisites.checks[%s]" % (suite_name, index)
-        if not isinstance(check, dict):
-            raise ValueError("%s must be a mapping" % (prefix,))
-
-        name = check.get("name")
-        command = check.get("command")
-        skip_when_env = check.get("skip_when_env")
-        if not isinstance(name, str) or not name.strip():
-            raise ValueError("%s.name must be a non-empty string" % (prefix,))
-        if (
-            not isinstance(command, list)
-            or not command
-            or any(not isinstance(part, str) or not part.strip() for part in command)
-        ):
-            raise ValueError("%s.command must be a non-empty list of strings" % (prefix,))
-        if skip_when_env is not None and (
-            not isinstance(skip_when_env, list)
-            or any(not isinstance(name, str) or not name.strip() for name in skip_when_env)
-        ):
-            raise ValueError("%s.skip_when_env must be a list of non-empty strings" % (prefix,))
-        if skip_when_env and any(os.environ.get(name) for name in skip_when_env):
-            continue
-
-        try:
-            result = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            failures.append("%s: %s" % (name.strip(), exc))
-            continue
-
-        if result.returncode != 0:
-            reason = _prerequisite_check_failure_reason(result)
-            failures.append("%s: %s" % (name.strip(), reason))
-
-    return failures
-
-
-def _prerequisite_check_failure_reason(result: subprocess.CompletedProcess) -> str:
-    """Return the most actionable one-line reason from a failed prerequisite check."""
-    stdout_lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
-    stderr_lines = [line.strip() for line in (result.stderr or "").splitlines() if line.strip()]
-
-    for line in stdout_lines + stderr_lines:
-        if line.startswith(("MISSING ", "ERROR ", "FAILED ", "FAIL ")):
-            return line
-
-    detail = stderr_lines or stdout_lines
-    if detail:
-        return detail[0]
-    return "exit code %s" % (result.returncode,)
-
-
-def suite_prerequisite_summary(suite_name: str, suite_config: Dict) -> Optional[str]:
+def suite_prerequisite_summary(suite_config: Dict) -> Optional[str]:
     """Return a short human-facing suite prerequisite summary when configured."""
     prerequisites = suite_config.get("prerequisites", {})
     if not isinstance(prerequisites, dict):
@@ -334,8 +276,9 @@ def suite_prerequisite_summary(suite_name: str, suite_config: Dict) -> Optional[
     summary = prerequisites.get("summary")
     if isinstance(summary, str) and summary.strip():
         return summary.strip()
-    if prerequisites.get("commands"):
-        return "Requires host commands: %s" % (", ".join(prerequisites["commands"]))
+    commands = prerequisites.get("commands")
+    if commands and isinstance(commands, list) and all(isinstance(item, str) for item in commands):
+        return "Requires host commands: " + ", ".join(commands)
     return None
 
 
@@ -346,7 +289,7 @@ def print_suite_catalog(test_config: Dict):
     for suite_name in sorted(suites.keys()):
         suite_config = suites[suite_name]
         directories = suite_config.get("directories", [])
-        summary = suite_prerequisite_summary(suite_name, suite_config)
+        summary = suite_prerequisite_summary(suite_config)
         print_colored("- %s" % (suite_name), Colors.BLUE)
         print("  directories: %s" % (", ".join(directories) if directories else "<none>"))
         if summary:
@@ -354,20 +297,15 @@ def print_suite_catalog(test_config: Dict):
 
 
 def check_suite_prerequisites(selected_suites: Dict[str, Dict]) -> int:
-    """Validate suite prerequisites and print a short report.
-
-    Returns:
-        int: process exit code (0 when all selected suites are runnable).
-    """
+    """Report command availability without running probes or admitting a host."""
     overall_ok = True
     for suite_name in sorted(selected_suites.keys()):
         suite_config = selected_suites[suite_name]
-        summary = suite_prerequisite_summary(suite_name, suite_config)
+        summary = suite_prerequisite_summary(suite_config)
         if summary:
             print_colored("Suite '%s': %s" % (suite_name, summary), Colors.BLUE)
         try:
             missing_commands = validate_suite_prerequisites(suite_name, suite_config)
-            failed_checks = validate_suite_prerequisite_checks(suite_name, suite_config)
         except ValueError as exc:
             print_colored("Error: %s" % (exc), Colors.RED)
             overall_ok = False
@@ -379,14 +317,8 @@ def check_suite_prerequisites(selected_suites: Dict[str, Dict]) -> int:
                 Colors.RED,
             )
             overall_ok = False
-        if failed_checks:
-            print_colored(
-                "Failed prerequisite check(s): %s" % ("; ".join(failed_checks),),
-                Colors.RED,
-            )
-            overall_ok = False
-        if not missing_commands and not failed_checks:
-            print_colored("Prerequisites satisfied", Colors.GREEN)
+        else:
+            print_colored("Required commands found", Colors.GREEN)
 
     return 0 if overall_ok else 1
 
@@ -428,10 +360,10 @@ def _run_single_test(
     Args:
         config_path: Path to test config file
         test_config: Test configuration dictionary
-        base_path_override: Optional base_path override
-        middle_ip_override: Optional middleIP override
-        middle_ip_base_override: Optional middleIP_base override
-        external_physical_machines_override: Optional external_physical_machines override
+        base_path_override: Required base_path if supplied
+        middle_ip_override: Required middleIP if supplied
+        middle_ip_base_override: Required middleIP_base if supplied
+        external_physical_machines_override: Required external machine list if supplied
         timeout_minutes: Test timeout in minutes
 
     Returns:
@@ -451,10 +383,6 @@ def _run_single_test(
         "parameter_overrides": {},
         "timed_out": False,
     }
-    canonical = None
-    execution_path = config_path
-
-    # Parse config to get base images
     try:
         if any(name in os.environ for name in (
             'CONTINUUM_PILOT_ADMISSION',
@@ -462,33 +390,24 @@ def _run_single_test(
             'CONTINUUM_PILOT_EXPECTED_STATE_SHA256',
         )):
             raise ValueError('runner owns its child invocation handoff; remove inherited sidebands')
-        mapping = test_utils.canonical_case_mapping(config_path, manifest)
+        mapping = test_utils.canonical_case_mapping(config_path, manifest, for_launch=True)
         execution_path = mapping['experiment']
         result['case_binding'] = mapping
-        if mapping is not None:
-            legacy_checks = ('require_network_validation_results', 'required_stdout_markers',
-                             'required_stdout_metric_tables', 'required_benchmark_metric_artifacts')
-            if any(test_config.get('success_detection', {}).get(key) for key in legacy_checks):
-                raise ValueError('canonical runner requires migrated evidence criteria')
-            canonical = test_utils.prepare_canonical_case(
-                execution_path, uuid4().hex, base_path=base_path_override,
-                middle_ip=middle_ip_override, middle_ip_base=middle_ip_base_override,
-                external_physical_machines=external_physical_machines_override,
-                delete_on_exit=delete_on_exit)
-            if (canonical['prepared'].experiment.run.required_prior_phase is not None
-                and predecessor_state_sha256 is not None):
-                if canonical.get('expected_state_sha256') != predecessor_state_sha256:
-                    raise ValueError('live retained state differs from preceding immutable leg')
-            canonical['success_detection'] = test_config.get('success_detection', {})
-            if canonical['prepared'].plan.targets == ('infrastructure',):
-                criteria = test_config.get('success_detection', {}).get('infra_only_override', {})
-                if not isinstance(criteria, dict) or any(criteria.get(key) for key in legacy_checks):
-                    raise ValueError('canonical infra-only runner requires migrated evidence criteria')
-            config = {}
-            result.update(execution_contract='canonical-v3', run_id=canonical['run_id'],
-                          lock_sha256=canonical['lock_sha256'],
-                          invocation_directory=str(canonical['invocation'].evidence_root
-                                                   /canonical['run_id']))
+        criteria = _success_criteria(test_config)
+        canonical = test_utils.prepare_canonical_case(
+            execution_path, uuid4().hex, base_path=base_path_override,
+            middle_ip=middle_ip_override, middle_ip_base=middle_ip_base_override,
+            external_physical_machines=external_physical_machines_override,
+            delete_on_exit=delete_on_exit)
+        if (canonical['prepared'].experiment.run.required_prior_phase is not None
+            and predecessor_state_sha256 is not None
+            and canonical.get('expected_state_sha256') != predecessor_state_sha256):
+            raise ValueError('live retained state differs from preceding immutable leg')
+        canonical['success_detection'] = criteria
+        result.update(execution_contract='canonical-v3', run_id=canonical['run_id'],
+                      lock_sha256=canonical['lock_sha256'],
+                      invocation_directory=str(canonical['invocation'].evidence_root
+                                               / canonical['run_id']))
         result["parameter_overrides"] = {
             "base_path": base_path_override,
             "middleIP": middle_ip_override,
@@ -503,28 +422,21 @@ def _run_single_test(
         result["failure_class"] = test_utils.classify_test_failure(result)
         return result
 
-    # Run continuum.py
     try:
-        # Get the continuum.py path (assume we're in project root)
-        # Go up from scripts/test/run_tests.py to project root
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        project_root = os.path.dirname(os.path.dirname(script_dir))
-        continuum_script = os.path.join(project_root, "continuum.py")
-
-        cmd = [sys.executable, continuum_script, execution_path]
-        child_environment = {}
-        if canonical is not None:
-            cmd.extend(('--output-dir', str(canonical['invocation'].evidence_root)))
-            child_environment['env'] = {
-                **os.environ,
-                'CONTINUUM_PILOT_RUN_ID': canonical['run_id'],
-                'CONTINUUM_PILOT_EXPECTED_LOCK_SHA256': canonical['lock_sha256'],
-            }
-            if (canonical['prepared'].experiment.run.required_prior_phase is not None
-                and 'expected_state_sha256' in canonical):
-                child_environment['env']['CONTINUUM_PILOT_EXPECTED_STATE_SHA256'] = (
-                    canonical['expected_state_sha256'])
-                result['predecessor_state_sha256'] = canonical['expected_state_sha256']
+        cmd = [
+            sys.executable, os.path.join(project_root, "continuum.py"), execution_path,
+            "--output-dir", str(canonical["invocation"].evidence_root),
+        ]
+        child_environment = {
+            **os.environ,
+            "CONTINUUM_PILOT_RUN_ID": canonical["run_id"],
+            "CONTINUUM_PILOT_EXPECTED_LOCK_SHA256": canonical["lock_sha256"],
+        }
+        if "expected_state_sha256" in canonical:
+            child_environment["CONTINUUM_PILOT_EXPECTED_STATE_SHA256"] = (
+                canonical["expected_state_sha256"]
+            )
+            result["predecessor_state_sha256"] = canonical["expected_state_sha256"]
         coordinator.raise_if_cancelled()
         try:
             process = subprocess.Popen(
@@ -533,7 +445,7 @@ def _run_single_test(
                 stderr=subprocess.PIPE,
                 cwd=project_root,
                 start_new_session=True,
-                **child_environment,
+                env=child_environment,
             )
         except BaseException as exc:
             if coordinator.cancellation:
@@ -615,7 +527,6 @@ def _run_tests(
     middle_ip_base_override: Optional[int] = None,
     external_physical_machines_override: Optional[str] = None,
     delete_on_exit: bool = False,
-    stop_on_failure: bool = False,
     coordinator=None,
     manifest=None,
 ) -> List[Dict]:
@@ -624,11 +535,10 @@ def _run_tests(
     Args:
         config_files: List of config file paths to test
         test_config: Test configuration dictionary
-        base_path_override: Optional base_path override
-        middle_ip_override: Optional middleIP override
-        middle_ip_base_override: Optional middleIP_base override
-        external_physical_machines_override: Optional external_physical_machines override
-        stop_on_failure: Stop on first failure
+        base_path_override: Required base_path if supplied
+        middle_ip_override: Required middleIP if supplied
+        middle_ip_base_override: Required middleIP_base if supplied
+        external_physical_machines_override: Required external machine list if supplied
 
     Returns:
         List of test result dictionaries
@@ -655,9 +565,6 @@ def _run_tests(
         coordinator.raise_if_cancelled()
         print_colored(f"[{i}/{len(config_files)}] Testing: {config_path}", Colors.BLUE)
 
-        # Physical placement comes only from the composed provider configuration.
-        external_machines_override = external_physical_machines_override
-
         if pass_id:
             launch = {
                 "pass_id": pass_id,
@@ -671,7 +578,7 @@ def _run_tests(
             base_path_override=base_path_override,
             middle_ip_override=middle_ip_override,
             middle_ip_base_override=middle_ip_base_override,
-            external_physical_machines_override=external_machines_override,
+            external_physical_machines_override=external_physical_machines_override,
             delete_on_exit=delete_on_exit,
             timeout_minutes=timeout_minutes,
             coordinator=coordinator,
@@ -788,7 +695,7 @@ def main():
     parser.add_argument(
         "--check-prereqs",
         action="store_true",
-        help="Validate suite prerequisites without discovering or running tests",
+        help="Look for required commands without running them or starting tests",
     )
     parser.add_argument(
         "--config",
@@ -805,31 +712,25 @@ def main():
     )
     parser.add_argument(
         "--base-path",
-        help="Override base_path for all tests",
+        help="Require the configured base_path for every case",
     )
     parser.add_argument(
         "--delete-on-exit", action="store_true",
-        help="Request and verify QEMU teardown for one --config with an explicit --base-path",
+        help="Require teardown in the input for one --config with an explicit --base-path",
     )
     parser.add_argument(
         "--middle-ip",
         type=int,
-        help="Override middleIP for all tests",
+        help="Require this IP middle octet for every case",
     )
     parser.add_argument(
         "--middle-ip-base",
         type=int,
-        help="Override middleIP_base for all tests",
+        help="Require this base IP middle octet for every case",
     )
     parser.add_argument(
         "--external-physical-machines",
-        help="Override external_physical_machines for all tests",
-    )
-    parser.add_argument(
-        "--stop-on-failure",
-        action="store_true",
-        default=None,
-        help="Stop on first test failure",
+        help="Require this external machine list for every case",
     )
     parser.add_argument(
         "--test-config",
@@ -838,7 +739,9 @@ def main():
     )
 
     args = parser.parse_args()
-    if args.delete_on_exit and (not args.config or not args.base_path or args.suite):
+    if args.config and args.suite:
+        parser.error("--config and --suite are mutually exclusive")
+    if args.delete_on_exit and (not args.config or not args.base_path):
         parser.error("--delete-on-exit requires one --config and an explicit --base-path")
 
     # Resolve test config path relative to project root if needed
@@ -888,8 +791,6 @@ def main():
             selected_suites = test_config["test_suites"]
         sys.exit(check_suite_prerequisites(selected_suites))
 
-    stop_on_failure = test_config.get("stop_on_failure", False)
-
     # Determine which config files to test
     manifest = None
     if args.manifest:
@@ -900,7 +801,7 @@ def main():
             manifest = test_utils.load_test_manifest(str(manifest_path))
         except (OSError, ValueError) as exc:
             parser.error('invalid explicit manifest: '+str(exc))
-    selected_suite_config = None
+    suite_name = None
     if args.config:
         # Single config file
         if not os.path.exists(args.config):
@@ -908,46 +809,17 @@ def main():
             sys.exit(1)
         config_files = [args.config]
     else:
-        # Use test suite or discover all
+        # Prefer smoke when no suite was selected.
         suite_name = args.suite or ("smoke" if "smoke" in test_config["test_suites"] else None)
         if suite_name is None:
             suite_name = available_suites[0]
 
         suite_config = test_config["test_suites"][suite_name]
-        selected_suite_config = suite_config
-        try:
-            missing_commands = validate_suite_prerequisites(suite_name, suite_config)
-            failed_checks = validate_suite_prerequisite_checks(suite_name, suite_config)
-        except ValueError as exc:
-            print_colored("Error: %s" % (exc), Colors.RED)
-            sys.exit(1)
-        if missing_commands or failed_checks:
-            summary = suite_prerequisite_summary(suite_name, suite_config)
-            if summary:
-                print_colored(
-                    "Suite '%s' prerequisites: %s" % (suite_name, summary),
-                    Colors.YELLOW,
-                )
-            if missing_commands:
-                print_colored(
-                    "Error: Missing required host command(s) for suite '%s': %s"
-                    % (suite_name, ", ".join(missing_commands)),
-                    Colors.RED,
-                )
-            if failed_checks:
-                print_colored(
-                    "Error: Failed prerequisite check(s) for suite '%s': %s"
-                    % (suite_name, "; ".join(failed_checks)),
-                    Colors.RED,
-                )
+        if check_suite_prerequisites({suite_name: suite_config}):
             sys.exit(1)
 
         directories = suite_config["directories"]
-        stop_on_failure = suite_config.get("stop_on_failure", stop_on_failure)
-
         exclude_patterns = test_config.get("exclude_patterns", [])
-
-        # Load manifest if provided
 
         # Discover config files
         try:
@@ -962,34 +834,26 @@ def main():
             sys.exit(1)
 
         if not config_files:
-            print_colored("No config files found matching criteria", Colors.YELLOW)
+            print_colored("No config files found matching criteria", Colors.RED)
             print_colored(f"Searched in: {', '.join(directories)}", Colors.YELLOW)
             if manifest:
                 print_colored(f"Using manifest: {args.manifest}", Colors.YELLOW)
-            sys.exit(0)
-
-    # Override with command-line flags (applies to both single config and test suites)
-    if args.stop_on_failure is not None:
-        stop_on_failure = args.stop_on_failure
+            sys.exit(1)
 
     try:
-        run_test_config = merge_success_detection_config(test_config, selected_suite_config)
-    except ValueError as exc:
-        print_colored("Error: %s" % (exc), Colors.RED)
-        sys.exit(1)
-
-    # Run tests
-    results = run_tests(
-        config_files,
-        run_test_config,
-        base_path_override=args.base_path,
-        middle_ip_override=args.middle_ip,
-        middle_ip_base_override=args.middle_ip_base,
-        external_physical_machines_override=args.external_physical_machines,
-        delete_on_exit=args.delete_on_exit,
-        stop_on_failure=stop_on_failure,
-        manifest=manifest,
-    )
+        run_test_config = merge_success_detection_config(test_config, suite_name, config_files)
+        results = run_tests(
+            config_files,
+            run_test_config,
+            base_path_override=args.base_path,
+            middle_ip_override=args.middle_ip,
+            middle_ip_base_override=args.middle_ip_base,
+            external_physical_machines_override=args.external_physical_machines,
+            delete_on_exit=args.delete_on_exit,
+            manifest=manifest,
+        )
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
 
     # Print summary
     print_summary(results)

@@ -59,7 +59,9 @@ class ExampleConfigTests(unittest.TestCase):
 
         for experiment_path in experiment_paths:
             with self.subTest(experiment=str(experiment_path.relative_to(root))):
-                if experiment_path.parent.name in ('smoke', 'benchmark_smoke'):
+                if experiment_path.parent.name in (
+                    'smoke', 'benchmark_smoke', 'network_validation'
+                ):
                     with tempfile.TemporaryDirectory() as temporary:
                         home = Path(temporary)
                         profile = home / '.continuum/configs/profiles/software/operational-none.yaml'
@@ -69,6 +71,14 @@ class ExampleConfigTests(unittest.TestCase):
                         with mock.patch.object(yaml_io.Path, 'home', return_value=home):
                             prepared = prepare_lock(resolve_experiment(experiment_path))
                     self.assertEqual(prepared.experiment.provider.descriptor.name, 'qemu')
+                    if experiment_path.parent.name == 'network_validation':
+                        self.assertFalse(prepared.experiment.software)
+                        self.assertTrue(prepared.experiment.provider.config['netperf'])
+                        topology = prepared.experiment.infrastructure
+                        self.assertEqual([vm.tier for vm in topology.resources],
+                                         ['cloud', 'edge', 'endpoint'])
+                        self.assertTrue(topology.network.emulation)
+                        self.assertEqual(topology.network.wireless_preset, '4g')
                     if experiment_path.name.startswith('03_'):
                         # Public selection is deliberately not executable without private A3 pins.
                         with self.assertRaises((KeyError, ValueError)):

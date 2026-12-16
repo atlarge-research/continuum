@@ -4,7 +4,7 @@ Use this guide on authorized physical hosts only. Running repository code with l
 
 ## Setup and verification
 
-Run from the live reviewed checkout as a normal user. The operator provides system libvirt, read/write KVM access, `virsh`, QEMU and cloud-image tools, ACL tools, networking, SSH and a suitable Python. Docker access for cache priming is a separate capability. The separate smoke account, installed wrappers and dedicated checkout sync are retired.
+Run from the live reviewed checkout as a normal user. The operator provides system libvirt, read/write KVM access, `virsh`, QEMU and cloud-image tools, ACL tools, networking, SSH and a suitable Python. The separate smoke account, installed wrappers and dedicated checkout sync are retired.
 
 The defaults are `$HOME/continuum_smoke` and `$HOME/venvs/continuum/bin/python3`. Use canonical absolute HOME and runtime paths. Set `CONTINUUM_SMOKE_BASE_ROOT` and `CONTINUUM_SMOKE_PYTHON` explicitly when using a nondefault root or launcher. Preserve those values for inspection. Historical node4 evidence used `/mnt/sdc/continuum_smoke` and `/home/matthijs/venvs/continuum/bin/python3`. The node3 retained root was `/mnt/sdb/continuum_smoke`. Those are evidence locators, never default allocations for new work.
 
@@ -20,7 +20,7 @@ CONTINUUM_BOOTSTRAP_PYTHON=/usr/bin/python3.12 sh scripts/test/setup_agent_host.
 "$HOME/venvs/continuum/bin/ansible-galaxy" collection install -r collections/requirements.yml
 ```
 
-Install `requirements-dev.txt` for development tooling. Preserve the matching freeze for historical evidence. Run `sh scripts/test/setup_agent_host.sh verify` with the selected environment. It checks Python 3.12, KVM, libvirt and prerequisites, may create artifact directories and starts no guests. Retained result inspection can use the recorded launcher.
+Install `requirements-dev.txt` for development tooling. Preserve the matching freeze for historical evidence. Run `sh scripts/test/setup_agent_host.sh verify` with the selected environment. It checks Python 3.12, KVM, libvirt and required host commands without creating a runner workspace or starting guests. The runner’s `check-prereqs` only looks for commands. Guest traffic control and pinned image availability are verified during the actual workflow. Retained result inspection can use the recorded launcher.
 
 The controller needs Python 3.12, ansible-core 2.21.6 and both required collections. Local physical inventory uses the current qualified executable, remote physical hosts use `/usr/bin/python3` in Core’s 3.9–3.14 range. Admission binds UID, machine and boot identity, executable and Core bytes, environment, OpenSSL and CA paths and hashes. A normal-user Core command and certificate-verified HTTPS HEAD qualify the configured Ubuntu image origin. Core `get_url` runs in check mode without credentials or body transfer. Recheck under the account guard within 300 seconds and certificate validity before workspace creation. Direct QEMU starts check before keys or staging. Exact-owned cleanup remains available after later failure.
 
@@ -89,7 +89,14 @@ sh scripts/test/run_smoke_host.sh check-prereqs --suite benchmark_smoke
 sh scripts/test/run_smoke_host.sh operational_regression --manifest /absolute/private/test-manifest.json
 ```
 
-An operational pass produces **four fresh summaries for six executions**. Inspect `infra_one_vm`, `software_k8s_two_vm` and `network_netperf_two_vm` with verified teardown, then `benchmark_k8s_resume` with ordered infrastructure, software and benchmark entries sharing one deployment. The first two retain guests. The final leg requests verified teardown. Check each predecessor state hash against live state before launch and again under guard. Preserve the paired UUID and lock handoff. Failures, cancellations, name collisions, missing proof and uncertain cleanup stop the sequence. Use a fresh admitted allocation and evidence location for the next pass.
+An operational pass produces **four fresh summaries for six executions**. Inspect `infra_one_vm`, `software_k8s_two_vm` and `network_netperf_two_vm` with verified teardown, then `benchmark_k8s_resume` with ordered infrastructure, software and benchmark entries sharing one deployment. The first two retain guests. The final leg requests verified teardown. The benchmark suite requires all three legs in order. Use the individual `benchmark_k8s_resume_infra`, `benchmark_k8s_resume_software` or `benchmark_k8s_resume_application` scenario only for an intentional single leg with its required state. Check each predecessor state hash against live state before launch and again under guard. Preserve the paired UUID and lock handoff. Failures, cancellations, name collisions, missing proof and uncertain cleanup stop the sequence. Use a fresh admitted allocation and evidence location for the next pass.
+
+### Standalone cases
+
+Run `sh scripts/test/run_smoke_host.sh <suite> --manifest /absolute/private/case.json` after the same admission checks. Use a separate manifest mapping the linked repository path to a private experiment. Set its base to `$CONTINUUM_SMOKE_BASE_ROOT/<suite>` or the corresponding default. These cases are separate from the six operational inputs.
+
+- `network_validation` uses [three tiers and 4G shaping](../../configs/experiments/network_validation/bench_net_4g.yaml). Use `operational-none`, enable netperf and check [native observations](NETWORK.md). Set `delete_on_exit: true` for teardown or explicitly plan for retained guests.
+- `qemu_k8s_nobench_parity` uses the [four-guest monitoring case](../../configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml). Preserve its software pins and `delete_on_exit: false` for [health and forwarding checks](#observability-checks).
 
 ### Inspect a result
 
@@ -101,7 +108,7 @@ sh scripts/test/run_smoke_host.sh latest-result-tail benchmark_k8s_resume stderr
 sh scripts/test/run_smoke_host.sh latest-result-tail benchmark_k8s_resume metadata 2 --full
 ```
 
-Choose the exact child and one-based result index. The aggregate suite has no retained root. Benchmark aliases share the benchmark child. Tail accepts `<scenario> [stdout|stderr|metadata] [result-index] [--full]` with defaults stdout, index 1 and 120 lines. Keep `--full` last for complete bytes. Only the selected entry in the latest summary can identify its regular file under that child’s canonical results directory. Never substitute arbitrary paths or newer artifacts for earlier evidence.
+Historical scenario names still work for inspection. Use `list-suites` for current suites. Choose the exact child and one-based result index. The aggregate suite has no retained root. Benchmark aliases share the benchmark child. Tail accepts `<scenario> [stdout|stderr|metadata] [result-index] [--full]` with defaults stdout, index 1 and 120 lines. Keep `--full` last for complete bytes. Only the selected entry in the latest summary can identify its regular file under that child’s canonical results directory. Never substitute arbitrary paths or newer artifacts for earlier evidence.
 
 For raw Ansible recaps, optionally export `ANSIBLE_LOG_PATH` to a precreated `0600` file in an external `0700` directory. The cleared runner environment forwards nonempty values. Verify content and hash. Protect logs as possible secrets. Review every recap for failed or unreachable hosts. Use [VM diagnostics](vm_debugging_runbook.md) for missing observations.
 

@@ -34,7 +34,7 @@ SCENARIO="${1:-infra_one_vm}"
 MANIFEST_PATH=""
 DELETE_REQUEST=""
 case "$SCENARIO" in
-  phase_smoke_matrix|operational_regression|infra_one_vm|software_k8s_two_vm|network_netperf_two_vm|benchmark_k8s_resume*)
+  phase_smoke_matrix|operational_regression|infra_one_vm|software_k8s_two_vm|network_netperf_two_vm|benchmark_k8s_resume*|network_validation|qemu_k8s_nobench_parity)
     if [ "$#" -gt 0 ]; then shift; fi
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -43,10 +43,21 @@ case "$SCENARIO" in
           MANIFEST_PATH=$(realpath -- "$2")
           shift 2
           ;;
-        --delete-on-exit) DELETE_REQUEST=1; shift ;;
+        --delete-on-exit)
+          case "$SCENARIO" in
+            infra_one_vm|software_k8s_two_vm|network_netperf_two_vm) DELETE_REQUEST=1 ;;
+            *) echo "--delete-on-exit requires a standalone fresh operational case" >&2; exit 2 ;;
+          esac
+          shift
+          ;;
         *) echo "Unsupported operational argument: $1" >&2; exit 2 ;;
       esac
     done
+    case "$SCENARIO" in
+      network_validation|qemu_k8s_nobench_parity)
+        [ -n "$MANIFEST_PATH" ] || { echo "$SCENARIO requires --manifest FILE" >&2; exit 2; }
+        ;;
+    esac
     set -- "$SCENARIO"
     ;;
 esac
@@ -66,8 +77,7 @@ VENV_BIN=$(dirname -- "$PYTHON_BIN")
 LIBVIRT_URI="${LIBVIRT_DEFAULT_URI:-qemu:///system}"
 QEMU_BRIDGE_NAME="${CONTINUUM_QEMU_BRIDGE_NAME:-}"
 QEMU_BRIDGE_GATEWAY="${CONTINUUM_QEMU_BRIDGE_GATEWAY:-}"
-RUN_MODE="config"
-REMOTE_TMP_TAG="${CONTINUUM_SMOKE_REMOTE_TMP_TAG:-$(basename -- "$HOME")}"
+SUITE=""
 
 invalid_name_pattern() {
   case "$1" in
@@ -86,70 +96,6 @@ validate_scenario_name() {
     echo "Invalid smoke scenario name: $scenario" >&2
     return 2
   fi
-}
-
-validate_prime_registry_args() {
-  if [ "$#" -eq 0 ]; then
-    echo "Usage: $0 prime-registry-cache [--check-only] [--suite SUITE | --config CONFIG ...]" >&2
-    return 2
-  fi
-
-  mode=
-  while [ "$#" -gt 0 ]; do
-    case "$1" in
-      --check-only)
-        shift
-        ;;
-      --suite)
-        if [ "${mode:-}" = "config" ]; then
-          echo "Cannot mix --suite and --config for prime-registry-cache" >&2
-          return 2
-        fi
-        mode=suite
-        shift
-        if [ "$#" -eq 0 ]; then
-          echo "Missing suite name after --suite" >&2
-          return 2
-        fi
-        if invalid_name_pattern "$1"; then
-          echo "Unsafe suite name for prime-registry-cache: $1" >&2
-          return 2
-        fi
-        shift
-        ;;
-      --config)
-        if [ "${mode:-}" = "suite" ]; then
-          echo "Cannot mix --suite and --config for prime-registry-cache" >&2
-          return 2
-        fi
-        mode=config
-        shift
-        if [ "$#" -eq 0 ]; then
-          echo "Missing config path after --config" >&2
-          return 2
-        fi
-        case "$1" in
-          configs/experiments/*.yaml|configs/experiments/*.yml|configuration/tests/*.cfg)
-            ;;
-          *)
-            echo "Unsupported config path for prime-registry-cache: $1" >&2
-            return 2
-            ;;
-        esac
-        case "$1" in
-          /*|*..*|*';'*|*'&'*|*'|'*|*'`'*|*'$'*|*'\'*|*'<'*|*'>'*|*'('*|*')'*|*'{'*|*'}'*|*'['*|*']'*|*'!'*|*' '*|*'	'*)
-            echo "Unsafe config path for prime-registry-cache: $1" >&2
-            return 2
-            ;;
-        esac
-        shift
-        ;;
-      *)
-        echo "Unsupported prime-registry-cache argument: $1" >&2
-        return 2
-        ;;
-    esac
-  done
 }
 
 validate_check_prereqs_args() {
@@ -452,24 +398,23 @@ if [ "$SCENARIO" = "prune-scenario" ]; then
   exit $?
 fi
 
-if [ "$SCENARIO" = "prime-registry-cache" ]; then
-  shift
-  validate_prime_registry_args "$@"
-  set -- prime-registry-cache "$@"
-fi
-
 if [ "$SCENARIO" = "check-prereqs" ]; then
   shift
   validate_check_prereqs_args "$@"
-  set -- check-prereqs "$@"
+  set -- --suite "$CHECK_PREREQS_SUITE" --check-prereqs
+elif [ "$SCENARIO" = "list-suites" ]; then
+  [ "$#" -eq 1 ] || { echo "Usage: $0 list-suites" >&2; exit 2; }
+  set -- --list-suites
 fi
 
-if [ ! -x "$PYTHON_BIN" ]; then
-  echo "Could not find Continuum smoke Python interpreter: $PYTHON_BIN" >&2
-  echo "Create the normal-user runner venv first." >&2
-  exit 2
-fi
-"$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Continuum launcher requires Python 3.12")'
+require_runner_python() {
+  if [ ! -x "$PYTHON_BIN" ]; then
+    echo "Could not find Continuum smoke Python interpreter: $PYTHON_BIN" >&2
+    echo "Create the normal-user runner venv first." >&2
+    exit 2
+  fi
+  "$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Continuum launcher requires Python 3.12")'
+}
 
 run_child_scenarios() {
   for child_scenario in "$@"; do
@@ -480,14 +425,6 @@ run_child_scenarios() {
       sh "$0" "$child_scenario"
     fi
   done
-}
-
-set_suite_scenario() {
-  suite_name=$1
-  scenario_path=$2
-  RUN_MODE="suite"
-  SUITE="$suite_name"
-  BASE_PATH="$BASE_ROOT/$scenario_path"
 }
 
 case "$SCENARIO" in
@@ -532,163 +469,45 @@ case "$SCENARIO" in
     CONFIG="configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml"
     BASE_PATH="$BASE_ROOT/benchmark_k8s_resume"
     ;;
-  benchmark_k8s_resume)
-    set_suite_scenario benchmark_smoke benchmark_k8s_resume
-    ;;
-  network_validation)
-    set_suite_scenario network_validation network_validation
-    ;;
-  qemu_infra_parity)
-    set_suite_scenario qemu_infra_parity qemu_infra_parity
-    ;;
-  qemu_k8s_nobench_parity)
-    set_suite_scenario qemu_k8s_nobench_parity qemu_k8s_nobench_parity
-    ;;
-  qemu_k8s_image_parity)
-    set_suite_scenario qemu_k8s_image_parity qemu_k8s_image_parity
-    ;;
-  qemu_kubeedge_software_parity)
-    set_suite_scenario qemu_kubeedge_software_parity qemu_kubeedge_software_parity
-    ;;
-  qemu_kubeedge_image_parity)
-    set_suite_scenario qemu_kubeedge_image_parity qemu_kubeedge_image_parity
-    ;;
-  qemu_endpoint_software_parity)
-    set_suite_scenario qemu_endpoint_software_parity qemu_endpoint_software_parity
-    ;;
-  qemu_endpoint_image_parity)
-    set_suite_scenario qemu_endpoint_image_parity qemu_endpoint_image_parity
-    ;;
-  qemu_kubecontrol_empty_parity)
-    set_suite_scenario qemu_kubecontrol_empty_parity qemu_kubecontrol_empty_parity
-    ;;
-  qemu_kubecontrol_empty_trace_parity)
-    set_suite_scenario qemu_kubecontrol_empty_trace_parity qemu_kubecontrol_empty_trace_parity
-    ;;
-  qemu_kube_kata_empty_startup_parity)
-    set_suite_scenario qemu_kube_kata_empty_startup_parity qemu_kube_kata_empty_startup_parity
+  benchmark_k8s_resume|network_validation|qemu_k8s_nobench_parity)
+    SUITE=$SCENARIO
+    if [ "$SCENARIO" = "benchmark_k8s_resume" ]; then SUITE=benchmark_smoke; fi
+    BASE_PATH="$BASE_ROOT/$SCENARIO"
     ;;
   release-artifact-audit)
+    require_runner_python
     shift
     cd "$REPO_ROOT"
     exec env -i HOME="$HOME" PATH="$VENV_BIN:$SAFE_PATH" PYTHONPATH=. \
       "$PYTHON_BIN" -B -m scripts.test.check_results "$@"
     ;;
-  check-prereqs)
-    BASE_PATH="$BASE_ROOT/prereqs"
-    CONTINUUM_HOME="$BASE_PATH/.continuum"
-    TEST_RESULTS_DIR="$CONTINUUM_HOME/test_results"
-    MPLCONFIGDIR_PATH="$CONTINUUM_HOME/mplconfig"
-    mkdir -p "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH"
-    chmod 0755 "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH"
+  check-prereqs|list-suites)
+    require_runner_python
     cd "$REPO_ROOT"
-    exec env -i \
-      HOME="$HOME" \
-      PATH="$VENV_BIN:$SAFE_PATH" \
-      PYTHONPATH=. \
-      PYTHONDONTWRITEBYTECODE=1 \
-      XDG_CACHE_HOME="$BASE_ROOT/.cache" \
-      MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
-      LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
-      CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-      CONTINUUM_TEST_RESULTS_DIR="$TEST_RESULTS_DIR" \
-      ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
-      ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
-      "$PYTHON_BIN" scripts/test/run_tests.py --suite "$CHECK_PREREQS_SUITE" --check-prereqs
-    ;;
-  list-suites)
-    BASE_PATH="$BASE_ROOT/prereqs"
-    CONTINUUM_HOME="$BASE_PATH/.continuum"
-    TEST_RESULTS_DIR="$CONTINUUM_HOME/test_results"
-    MPLCONFIGDIR_PATH="$CONTINUUM_HOME/mplconfig"
-    mkdir -p "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH"
-    chmod 0755 "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH"
-    cd "$REPO_ROOT"
-    exec env -i \
-      HOME="$HOME" \
-      PATH="$VENV_BIN:$SAFE_PATH" \
-      PYTHONPATH=. \
-      PYTHONDONTWRITEBYTECODE=1 \
-      XDG_CACHE_HOME="$BASE_ROOT/.cache" \
-      MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
-      LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
-      CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-      CONTINUUM_TEST_RESULTS_DIR="$TEST_RESULTS_DIR" \
-      ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
-      ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
-      "$PYTHON_BIN" scripts/test/run_tests.py --list-suites
-    ;;
-  prime-registry-cache)
-    shift
-    validate_prime_registry_args "$@"
-    BASE_PATH="$BASE_ROOT/prereqs"
-    CONTINUUM_HOME="$BASE_PATH/.continuum"
-    TEST_RESULTS_DIR="$CONTINUUM_HOME/test_results"
-    MPLCONFIGDIR_PATH="$CONTINUUM_HOME/mplconfig"
-    XDG_CACHE_HOME_PATH="$BASE_ROOT/.cache"
-    mkdir -p "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH" \
-      "$XDG_CACHE_HOME_PATH"
-    chmod 0750 "$BASE_PATH" "$CONTINUUM_HOME" "$TEST_RESULTS_DIR" "$MPLCONFIGDIR_PATH" \
-      "$XDG_CACHE_HOME_PATH"
-    cd "$REPO_ROOT"
-    exec env -i \
-      HOME="$HOME" \
-      PATH="$VENV_BIN:$SAFE_PATH" \
-      PYTHONPATH=. \
-      PYTHONDONTWRITEBYTECODE=1 \
-      XDG_CACHE_HOME="$XDG_CACHE_HOME_PATH" \
-      MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
-      LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
-      CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-      CONTINUUM_TEST_RESULTS_DIR="$TEST_RESULTS_DIR" \
-      ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
-      ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
-      "$PYTHON_BIN" scripts/test/prime_local_registry_cache.py "$@"
+    exec env -i HOME="$HOME" PATH="$VENV_BIN:$SAFE_PATH" PYTHONPATH=. \
+      "$PYTHON_BIN" -B scripts/test/run_tests.py "$@"
     ;;
   *)
     echo "Unsupported smoke scenario: $SCENARIO" >&2
-    echo "Allowed values: phase_smoke_matrix, operational_regression, infra_one_vm, software_k8s_two_vm, network_netperf_two_vm, network_validation, qemu_infra_parity, qemu_k8s_nobench_parity, qemu_k8s_image_parity, qemu_kubeedge_software_parity, qemu_kubeedge_image_parity, qemu_endpoint_software_parity, qemu_endpoint_image_parity, qemu_kubecontrol_empty_parity, qemu_kubecontrol_empty_trace_parity, qemu_kube_kata_empty_startup_parity, benchmark_k8s_resume_infra, benchmark_k8s_resume_software, benchmark_k8s_resume_application, benchmark_k8s_resume, release-artifact-audit, check-prereqs, list-suites, prime-registry-cache, storage-report, latest-result-summary, latest-result-tail, prune-scenario" >&2
+    echo "See docs/guides/smoke_runner_isolation.md for supported commands." >&2
     exit 2
     ;;
 esac
 
-CONTINUUM_HOME="$BASE_PATH/.continuum"
-TEST_RESULTS_DIR="$CONTINUUM_HOME/test_results"
+require_runner_python
+TEST_RESULTS_DIR="$BASE_PATH/.continuum/test_results"
 MPLCONFIGDIR_PATH="$BASE_ROOT/.cache/$SCENARIO/mplconfig"
-ANSIBLE_LOCAL_TEMP_PATH="$BASE_ROOT/.cache/$SCENARIO/ansible/tmp"
-ANSIBLE_REMOTE_TMP_PATH="~/.continuum-ansible-$REMOTE_TMP_TAG/tmp"
-mkdir -p "$MPLCONFIGDIR_PATH" "$ANSIBLE_LOCAL_TEMP_PATH"
-chmod 0750 "$MPLCONFIGDIR_PATH" "$ANSIBLE_LOCAL_TEMP_PATH"
+mkdir -p "$MPLCONFIGDIR_PATH"
+chmod 0750 "$MPLCONFIGDIR_PATH"
 set --
 if [ -n "$MANIFEST_PATH" ]; then set -- --manifest "$MANIFEST_PATH"; fi
 
 cd "$REPO_ROOT"
-if [ "$RUN_MODE" = "suite" ]; then
-  exec env -i \
-    HOME="$HOME" \
-    PATH="$VENV_BIN:$SAFE_PATH" \
-    PYTHONPATH=. \
-    PYTHONDONTWRITEBYTECODE=1 \
-    XDG_CACHE_HOME="$BASE_ROOT/.cache" \
-    MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
-    CONTINUUM_SMOKE_BASE_ROOT="$BASE_ROOT" \
-    CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-    CONTINUUM_TEST_RESULTS_DIR="$TEST_RESULTS_DIR" \
-    LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
-    ${ANSIBLE_LOG_PATH:+ANSIBLE_LOG_PATH="$ANSIBLE_LOG_PATH"} \
-    ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
-    ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
-    CONTINUUM_OPERATIONAL_PASS="${CONTINUUM_OPERATIONAL_PASS:-}" \
-    "$PYTHON_BIN" scripts/test/run_tests.py \
-      --suite "$SUITE" \
-      --base-path "$BASE_PATH" "$@"
-fi
-
-if [ -n "$DELETE_REQUEST" ]; then
-  case "$SCENARIO" in
-    infra_one_vm|software_k8s_two_vm|network_netperf_two_vm) set -- "$@" --delete-on-exit ;;
-    *) echo "--delete-on-exit requires a standalone fresh operational case" >&2; exit 2 ;;
-  esac
+if [ -n "$DELETE_REQUEST" ]; then set -- "$@" --delete-on-exit; fi
+if [ -n "$SUITE" ]; then
+  set -- --suite "$SUITE" --base-path "$BASE_PATH" "$@"
+else
+  set -- --config "$CONFIG" --base-path "$BASE_PATH" "$@"
 fi
 
 exec env -i \
@@ -706,6 +525,4 @@ exec env -i \
   ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
   ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
   CONTINUUM_OPERATIONAL_PASS="${CONTINUUM_OPERATIONAL_PASS:-}" \
-  "$PYTHON_BIN" scripts/test/run_tests.py \
-    --config "$CONFIG" \
-    --base-path "$BASE_PATH" "$@"
+  "$PYTHON_BIN" scripts/test/run_tests.py "$@"

@@ -11,7 +11,7 @@ Read `AGENTS.md`, `docs/guides/smoke_runner_isolation.md`, the selected packet i
 
 ## Current command contract
 
-Prepare the six equivalent private inputs in `scripts/test/test_manifest.json.example` as a separate operator manifest. Check the actual image pins, deployment and address ownership against `docs/guides/smoke_runner_isolation.md`. Only use the live suite after authorization and successful preflight.
+Prepare the six equivalent private inputs in `scripts/test/test_manifest.json.example` as a separate operator manifest. Check the actual image pins, deployment and address ownership against `docs/guides/smoke_runner_isolation.md`. Check host commands with `check-prereqs`. Verify actual capacity and access before launch. The [standalone network and monitoring cases](../../../docs/guides/smoke_runner_isolation.md#standalone-cases) take their own manifests.
 
 Run from the reviewed live checkout as the normal user, never root:
 

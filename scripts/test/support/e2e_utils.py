@@ -43,11 +43,21 @@ OPERATIONAL_CASES = {
 }
 
 
+_ROOT = Path(__file__).resolve().parents[3]
+NETWORK_CASE = _ROOT / "configs/experiments/network_validation/bench_net_4g.yaml"
+MONITORING_CASE = _ROOT / "configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml"
+FIXED_SUITES = {
+    "benchmark_smoke": tuple(_ROOT / path for path in OPERATIONAL_CASES["benchmark_k8s_resume"]),
+    "network_validation": (NETWORK_CASE,),
+    "qemu_k8s_nobench_parity": (MONITORING_CASE,),
+}
+
+
 def is_operational_case(path):
     """Identify the six maintained public operational selections, not private copies."""
-    root = Path(__file__).resolve().parents[3]
-    return Path(path).resolve() in {root / name for cases in OPERATIONAL_CASES.values()
-                                    for name in cases}
+    return Path(path).resolve() in {
+        _ROOT / name for cases in OPERATIONAL_CASES.values() for name in cases
+    }
 
 
 def prepare_canonical_case(config_path, run_id, *, output_dir=None, base_path=None,
@@ -143,9 +153,9 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
             receipt = read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
             binding['deployment_state'] = receipt['deployment_state']
             network = prepared.experiment.infrastructure.network
-            if (context.get('success_detection', {}).get('canonical_network_validation')
+            if (context.get('success_detection', {}).get('canonical_network_validation', True)
                 and (network.emulation or prepared.experiment.provider.config.get('netperf'))):
-                _canonical_network_result(expected.parent, prepared)
+                check_phase_network(expected.parent, prepared)
         elif basename == 'retained_leg.json':
             receipt = read_retained_phase_result(expected.parent, prepared, run_id=context['run_id'])
             binding['deployment_state'] = receipt['deployment_state']
@@ -184,7 +194,7 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
         return False, 'Canonical evidence failed: '+str(error), binding
 
 
-def _canonical_network_result(directory, prepared):
+def check_phase_network(directory, prepared):
     """Check phase observations against their saved deployment and plan."""
     report = json.loads((directory / 'network_validation.json').read_bytes())
     state = json.loads((directory / 'deployment_state.json').read_bytes())
@@ -234,14 +244,19 @@ def check_network_observations(prepared, report, guests):
     return links
 
 
+def validate_latency_limit(maximum):
+    """Check the millisecond limit before launch and during saved evidence verification."""
+    if not validation_utils.is_float_representable_number(maximum) or maximum <= 0:
+        raise ValueError('classification latency limit must be a positive finite number')
+
+
 def _canonical_classification_metrics(directory, prepared, receipt, maximum):
     """Re-extract the existing bound native samples; apply the historical RTT bound."""
     from io import StringIO  # pylint: disable=import-outside-toplevel
     from modules.benchmarks.image_classification.measurements import extract
 
-    if (prepared.experiment.benchmark.descriptor.name != 'image_classification'
-        or isinstance(maximum, bool) or not isinstance(maximum, (int, float))
-        or not math.isfinite(maximum) or maximum <= 0):
+    validate_latency_limit(maximum)
+    if prepared.experiment.benchmark.descriptor.name != 'image_classification':
         raise ValueError('invalid canonical classification latency criterion')
     artifacts = receipt['artifacts']
     def artifact(role):
@@ -1636,13 +1651,26 @@ def load_test_manifest(manifest_path: str) -> Optional[Dict]:
     return manifest
 
 
-def canonical_case_mapping(selection, manifest, *, historical=False):
+def _software_roster(experiment, case):
+    # The monitoring case already specifies the complete stock and Flannel identities.
+    varying = () if case == MONITORING_CASE else ('image_pins', 'flannel_manifest_sha256')
+    return [(item.id, item.descriptor.name, item.assigned_vm_ids,
+             {key: value for key, value in item.config.items() if key not in varying})
+            for item in experiment.software]
+
+
+def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=False):
     """Bind a selected public case to an equivalent explicit operator copy."""
     from input.configuration.yaml_io import load_yaml  # pylint: disable=import-outside-toplevel
 
     entries = manifest.get('experiments', {}) if manifest else {}
     key = Path(selection).as_posix()
     entry = entries.get(key)
+    # Saved runs keep their original binding. Standalone launches need a private workspace.
+    case = Path(selection).resolve() if for_launch else None
+    if case in (NETWORK_CASE, MONITORING_CASE) and (
+            entry is None or Path(entry['experiment']).resolve() == case):
+        raise ValueError('manifest requires a private experiment for '+key)
     if entry is None:
         if entries:
             raise ValueError('manifest lacks the selected case experiment: '+key)
@@ -1663,13 +1691,13 @@ def canonical_case_mapping(selection, manifest, *, historical=False):
 
     selected = resolve_experiment(Path(selection))
     actual = resolve_experiment(Path(entry['experiment']))
-    def roster(experiment):
-        return [(item.id, item.descriptor.name, item.assigned_vm_ids,
-                 {key: value for key, value in item.config.items()
-                  if key not in ('image_pins', 'flannel_manifest_sha256')})
-                for item in experiment.software]
+    if case == NETWORK_CASE and (actual.software or not actual.provider.config['netperf']):
+        raise ValueError('network validation requires empty software and netperf')
+    if case == MONITORING_CASE and actual.provider.config['delete_on_exit']:
+        raise ValueError('monitoring requires retained guests')
+
     if (selected.provider.descriptor.name != actual.provider.descriptor.name
-        or roster(selected) != roster(actual)):
+        or _software_roster(selected, case) != _software_roster(actual, case)):
         raise ValueError('operator profiles change the selected software protocol or placement')
     locators = {'base_path', 'ip', 'external_physical_machines', 'placement'}
     if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):
@@ -1750,7 +1778,7 @@ def validate_canonical_admissions(selections, manifest, **assertions):
 
     retained_chain = None
     for selection in selections:
-        mapping = canonical_case_mapping(selection, manifest)
+        mapping = canonical_case_mapping(selection, manifest, for_launch=True)
         experiment = resolve_experiment(Path(mapping['experiment']))
         prepared = prepare_lock(experiment)
         _assert_canonical_options(experiment, **assertions)

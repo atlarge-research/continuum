@@ -29,6 +29,6 @@ Follow [artifact preparation](columbo.md#portable-artifact-preparation). The tab
 
 For release prove clean acquisition or build without a personal mount, empty eligible cache, refusal of missing or changed artifacts before installation, actual image and capability use, current source and durable approved access. Escalate unresolved distribution rights or provenance. Existing developer receipts grant no publication authority.
 
-## Historical and current evidence
+## Current R03 verification
 
-The legacy `qemu_kubecontrol_empty_parity` case collected metrics but lacked control-plane columns. Only `qemu_kubecontrol_empty_trace_parity` populated all six fields. For the [current R03 requirement](../development/reproduction_inventory.md#br23-projects-and-case-manifest) use the ordinary CLI, all three phases ending in `benchmark`, six finite current-Pod timings and bounds, machine-readable trace and CSV, and independent cleanup review. The case covers only `call_1`.
+For the [current R03 requirement](../development/reproduction_inventory.md#br23-projects-and-case-manifest) use the [call_1 input](../../configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml) with the ordinary CLI, all three phases ending in `benchmark`, six finite current-Pod timings and bounds, machine-readable trace and CSV, and independent cleanup review.

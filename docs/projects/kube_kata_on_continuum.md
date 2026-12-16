@@ -2,7 +2,7 @@
 
 [Plan and status](../rework_kickoff.md) · [Kubernetes artifacts](columbo_on_continuum.md#explicit-software-inputs) · [Development results and holds](../development/rework_release_handoff.md#columbo-and-kata) · [R07 runnable cases](kata-isolation.md) · [R12 Wasm](wasm-memory.md)
 
-R04 is the independent 100-Pod startup gate. R07 is the [thesis study](#br23-thesis-reproduction). R12 uses the runc software route for its own benchmark. Keep their configurations, instruments, outcomes and remaining work separate. The legacy `qemu_kube_kata_empty_startup_parity` wrapper cannot qualify the current CLI benchmark.
+R04 is the independent 100-Pod startup gate. R07 is the [thesis study](#br23-thesis-reproduction). R12 uses the runc software route for its own benchmark. Keep their configurations, instruments, outcomes and remaining work separate.
 
 ## Canonical maintained software inputs
 
@@ -61,7 +61,7 @@ Find the private shim under SCOPE `r04-kata-witness-nov30.g9WRuwMI/kata-shim-clo
 
 ## R04 startup procedure
 
-After [normal-user host admission](../guides/smoke_runner_isolation.md) supply `kata-r04-local.yaml` under both `~/.continuum/configs/profiles/environment/` and `~/.continuum/configs/profiles/software/`. Avoid a same-named file beside the experiment that shadows both profiles. Set `cpu_pin: true`, `delete_on_exit: true`, `guest_release: "22.04"`, `netperf: false` and private workspace, addresses and tools. The [case](../../configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml) uses two full-quota 8-vCPU/64-GiB guests without emulation. Match the benchmark and software assignments. Use the successor to capture all thirteen markers. Select measurement inputs before launch.
+After [normal-user host admission](../guides/smoke_runner_isolation.md) supply `kata-r04-local.yaml` under both `~/.continuum/configs/profiles/environment/` and `~/.continuum/configs/profiles/software/`. Avoid a same-named file beside the experiment that shadows both profiles. Set `cpu_pin: true`, `delete_on_exit: true`, `guest_release: "22.04"`, `netperf: false` and private workspace, addresses and tools. The [case](../../configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml) uses two full-quota 8-vCPU/64-GiB guests without emulation. Verify allocatable physical cores, available RAM and nested KVM on each assigned host. Match the benchmark and software assignments. Use the successor to capture all thirteen markers. Select measurement inputs before launch.
 
 ```sh
 python3 continuum.py configs/experiments/parity/qemu_kube_kata_empty_startup/01_kube_kata_empty_pod.yaml --output-dir /absolute/private/fresh-results

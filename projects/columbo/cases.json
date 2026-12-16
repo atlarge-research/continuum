@@ -113,8 +113,8 @@
       "image_pull_policy": "Never",
       "sleep_seconds": 30
     },
-    "current_outcome": "missing_required_data with all six offsets null and a nonzero CLI exit until independently bounded clock evidence exists",
-    "strict_suite_status": "Unaccepted. Existing RUN harness migration and fresh strict native/clock evidence are required before final acceptance."
+    "missing_clock_outcome": "missing_required_data with all six offsets null and a nonzero CLI exit",
+    "acceptance": "The strict call_1 development run on ca46e11 replayed six bounded events. Final acceptance requires fresh ordinary CLI evidence with native traces, independent clock bounds and verified cleanup."
   },
   "paper": "Columbo: A Reasoning Framework for Kubernetes' Configuration Space, ICPE 2025",
   "plan_review_sha256": "d56cb3369768a082aba060593fec4cbfb9557d4ca7b747aa77fcb102fbb6e823",
@@ -144,7 +144,7 @@
     "software": "kubecontrol"
   },
   "structured_configuration": "configs/experiments/parity/qemu_kubecontrol_empty/01_kubecontrol_empty_call.yaml",
-  "suite": "qemu_kubecontrol_empty_trace_parity",
+  "historical_suite": "qemu_kubecontrol_empty_trace_parity",
   "timings": [
     {
       "column": "controller_read_workload (s)",

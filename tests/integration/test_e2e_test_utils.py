@@ -110,6 +110,11 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 test_utils._canonical_classification_metrics(directory, prepared, receipt, 600000.)
 
     def test_canonical_network_rechecks_actual_native_producer_report(self):
+        for tiers in (('cloud', 'endpoint'), ('cloud', 'edge', 'endpoint')):
+            with self.subTest(tiers=tiers):
+                self._check_network_report(tiers)
+
+    def _check_network_report(self, tiers):
         from tests.unit.test_qemu_directed_links import QemuDirectedLinksTests
         from tests.unit.test_directed_links import _fixture, _network
         from modules.infrastructure.qemu import directed_links
@@ -117,7 +122,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         fixture = QemuDirectedLinksTests()
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            launch, deployment = fixture.launch(root)
+            launch, deployment = fixture.launch(root, tiers=tiers)
             launch.config['qemu_netperf'] = True
             deployment.bindings = deployment.allocations
             fixture.transport(launch)
@@ -135,14 +140,83 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 {'guests': [asdict(guest) for guest in deployment.bindings]}))
             prepared = SimpleNamespace(experiment=SimpleNamespace(
                 provider=SimpleNamespace(config={'netperf': True}),
-                infrastructure=SimpleNamespace(network=_network(), resources=_fixture(('cloud', 'endpoint'))[0])))
-            test_utils._canonical_network_result(directory, prepared)
-            for key in ('measurements', 'links', 'effective_tc_fields', 'observations'):
+                infrastructure=SimpleNamespace(network=_network(), resources=_fixture(tiers)[0])))
+            test_utils.check_phase_network(directory, prepared)
+            for key in ('schema_version', 'status', 'bindings', 'links', 'native_tc',
+                        'effective_tc_fields', 'probes', 'observations', 'measurements'):
                 changed = dict(report)
                 changed[key] = [] if isinstance(report[key], list) else {}
                 report_path.write_text(json.dumps(changed))
                 with self.subTest(key=key), self.assertRaises((ValueError, KeyError)):
-                    test_utils._canonical_network_result(directory, prepared)
+                    test_utils.check_phase_network(directory, prepared)
+            for raw in (b'', b'{', b'\xff'):
+                report_path.write_bytes(raw)
+                with self.subTest(raw=raw), self.assertRaises(ValueError):
+                    test_utils.check_phase_network(directory, prepared)
+            report_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                test_utils.check_phase_network(directory, prepared)
+
+    def test_standalone_network_and_monitoring_admit_only_equivalent_private_cases(self):
+        """Check the real selections with controlled local tools and no live guests."""
+        root = Path(__file__).resolve().parents[2]
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
+        self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
+        self.enterContext(mock.patch.object(yaml_io.Path, 'home', return_value=fixture.root))
+        empty = fixture.root / '.continuum/configs/profiles/software/operational-none.yaml'
+        empty.parent.mkdir(parents=True)
+        empty.write_text(yaml.safe_dump({'kind': 'ContinuumSoftware', 'schema_version': 1,
+                                         'software': {'modules': []}}))
+        for case in (test_utils.NETWORK_CASE, test_utils.MONITORING_CASE):
+            with self.subTest(case=case.name):
+                network = case == test_utils.NETWORK_CASE
+                selection = str(case)
+                for manifest in (None, {}, {'experiments': {selection: {'experiment': selection}}}):
+                    with self.assertRaisesRegex(ValueError, 'private experiment'):
+                        test_utils.validate_canonical_admissions([selection], manifest)
+                document = yaml.safe_load(case.read_bytes())
+                profiles = root / 'configs/profiles'
+                env = profiles / 'environment' / (document['use']['environment']+'.yaml')
+                environment = yaml.safe_load(env.read_bytes())
+                config = environment['provider']['config']
+                names = ['guest_python_bundle', 'guest_python_manifest']
+                if not network:
+                    names += ['regctl', 'flannel_manifest']
+                config.update(base_path=str(fixture.base), delete_on_exit=network,
+                              tools={name: fixture.raw[name] for name in names})
+                private_env = fixture.root / 'local-environment.yaml'
+                private_env.write_text(yaml.safe_dump(environment))
+                document['use']['environment'] = './'+private_env.name
+                copy = fixture.root / case.name
+                copy.write_text(yaml.safe_dump(document))
+                manifest = {'experiments': {selection: {'experiment': str(copy)}}}
+                test_utils.validate_canonical_admissions([selection], manifest,
+                                                         base_path=str(fixture.base))
+                if network:
+                    config['netperf'] = False
+                else:
+                    config['delete_on_exit'] = True
+                private_env.write_text(yaml.safe_dump(environment))
+                reason = 'netperf' if network else 'retained guests'
+                with self.assertRaisesRegex(ValueError, reason):
+                    test_utils.validate_canonical_admissions([selection], manifest)
+                if network:
+                    continue
+                config['delete_on_exit'] = False
+                private_env.write_text(yaml.safe_dump(environment))
+                public = profiles / 'software' / (document['use']['software']+'.yaml')
+                software = yaml.safe_load(public.read_bytes())
+                options = software['software']['modules'][0]['config']
+                options['image_pins']['pause']['config_digest'] = 'sha256:'+'1'*64
+                private = fixture.root / 'different-software.yaml'
+                private.write_text(yaml.safe_dump(software))
+                document['use']['software'] = './'+private.name
+                copy.write_text(yaml.safe_dump(document))
+                with self.assertRaisesRegex(ValueError, 'software protocol'):
+                    test_utils.validate_canonical_admissions([selection], manifest)
 
     def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
         from tests.unit.test_owned_plan import pilot_pin_fixture
