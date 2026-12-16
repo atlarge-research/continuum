@@ -2,13 +2,13 @@
 
 ## Current position
 
-BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Framework results cover work through `8373ad2`. Check the current diff, source and worktree before using it.
+BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `98be893`. Check the current diff, source and worktree before using it.
 
-**Next task · WASM-STUDY · crun/WAMR startup at 400 Pods**
+**Next task · WASM-STUDY · WasmEdge startup at 100 Pods**
 
-In the [held run](development/rework_release_handoff.md#wamr400-startup-hold), the observer bound 127 applications in batches of up to eight between two Pod lists 52.5 seconds apart. A later CRI inspection reported PID 39968 Running before its first process read failed. The cause remains unknown. The [collector](../modules/benchmarks/wasm_memory/runtime.py) now shares the final census across four-Pod waves for 9–24 live bindings. Verify the [case](../projects/wasm-memory/r12-crun-wamr-pods400.yaml) using the [startup procedure](projects/wasm-memory.md#wamr-startup-at-400-pods).
+The [held runs](development/rework_release_handoff.md#what-changed-for-the-other-engines) lost process visibility after 87 [crun](../projects/wasm-memory/r12-crun-wasmedge-pods100.yaml) and 40 [shim](../projects/wasm-memory/r12-shim-wasmedge-pods100.yaml) bindings. Neither verified a completion. Compare the work between Pod lists and the time of each live process read. A missing original generation must hold the run even if a later Job succeeds.
 
-Start offline with `python3 -m unittest tests.unit.test_wasm_startup_native tests.unit.test_wasm_memory_runtime`. Review a bounded plan including the original failure and rejection tests for missing, stale or substituted processes. A fresh authorized pilot must bind every current Pod, native runtime and start, verify all 400 completions, replay raw evidence and demonstrate guest cleanup and outer teardown separately. Never reuse a previous allocation. Follow [host admission](guides/smoke_runner_isolation.md#canonical-multi-host-admission).
+Exercise both routes with `python3 -m unittest tests.unit.test_wasm_startup_native tests.unit.test_wasm_memory_runtime`. Keep each batch within eight Pods and the existing [startup evidence](projects/wasm-memory.md#startup-evidence) limits. Verify each arm independently under [host admission](guides/smoke_runner_isolation.md#canonical-multi-host-admission) with a fresh allocation, raw replay, workload cleanup and outer teardown.
 
 **Maintainer dependencies.** Escalate blocked scientific cases, missing capacity, changed claims and removals outside the exact approvals with evidence and options. Confirm account and allocation authority before teaching runs. Publication, the node4 maintenance pause and final merge each have a separate decision point in the [release policy](development/rework_milestone_release_plan.md). This plan conveys no live or external authority.
 
@@ -67,7 +67,7 @@ Resume the active problem first. Work serially in the order below and revisit pr
 | **COL-RUN** | COL-ART, BENCH, SOFT | ✓ [R03 call_1](projects/columbo.md) replayed six bounded events on `ca46e11`. | Repeat clean-cache case with all six finite current-Pod times and bounds, annotated output, readiness and cleanup. |
 | **KATA** | SOFT, COL-ART, BENCH | Partial · [R04](projects/kube_kata_on_continuum.md) exercised devmapper reboot and 100-Pod QEMU/overlayfs. Repeat bounded 47/48 producer values. | Resolve clock and producer gaps. Verify runc, both hypervisors, nested KVM, guest-owned storage, retry, independent R04 traces, four CSV families and teardown. |
 | **WASM-RT** | SOFT, BENCH, IMAGE | ✓ [All nine R12 arms](development/reproduction_inventory.md#r12-webassembly-paper) passed ten-Pod startup on the runc/overlayfs cohort. | Verify each engine, shim and Python control independently with pinned native identities. Check worker memory, slots, CNI and cache isolation at density. |
-| **WASM-STUDY** (active) | WASM-RT, BENCH | **Hold** · [R12](#r12-coverage) has 18/27 startup passes, three holds and eight discrete memory inputs. [Offline checks](../tests/unit/test_wasm_startup_native.py) exercised WAMR400 groups through 24 and [rejected](../tests/unit/test_wasm_memory_runtime.py) stale mappings, missing tasks and incomplete cleanup. The held pilot verified zero completions. | Run WAMR400 with the grouped observer. Resolve holds and six missing inputs, qualify concurrent membership, both memory sources, startup timing and cleanup. Regenerate Figures 3–10. |
+| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 19/27 startup passes, two holds and eight discrete memory inputs. WAMR400 replay on `98be893` verified 400 original starts and zero-exit completions, absence of 1,200 process generations, workload cleanup and VM teardown. | Resolve the two WasmEdge holds and six missing inputs. Qualify concurrent membership, both memory sources, startup timing and cleanup. Regenerate Figures 3–10. |
 | **STRESS** | KATA, BENCH, IMAGE | ✓ [Timed Jobs](development/reproduction_inventory.md#cpu-stress-benchmark) measured eight runc Pods after separate warmup. | Extend to Kata. Verify explicit completions, runtime, placement, submission through completion, baseline and CPU coverage through last completion, scoped cleanup. |
 | **KATA-STUDY** | KATA, STRESS, capacity | Hold · [R07](projects/kube_kata_on_continuum.md#br23-thesis-reproduction) catalogs 42 cases. CPU pilot ran. Both 1,000-Pod attempts failed. | Complete startup and CPU strong/weak scaling, matched devmapper and two-worker breakdowns, memory at 100, capacity attribution and cleanup, analysis, figures and tables. |
 | **REPLAY** | LINK, HOST | ✓ [Guest replay](development/reproduction_inventory.md#cellular-trace-replay) exercised five presets and supplied traces on selected routes. | Close directional cloud and edge coverage, independent core delays, management bypass, failure cleanup, build and trace identities. |
@@ -83,13 +83,15 @@ Resume the active problem first. Work serially in the order below and revisit pr
 
 | Startup arm | 10 | 100 | 400 |
 | --- | --- | --- | --- |
-| crun/WAMR | Pass | Pass | Hold |
+| crun/WAMR | Pass | Pass | Pass |
 | crun/Wasmtime | Pass | Pass | Pass |
 | crun/Wasmer, crun/Python, shim/Wasmtime, shim/Wasmer | Pass | Pass | Missing |
 | crun/WasmEdge, shim/WasmEdge | Pass | Hold | Missing |
 | runc/Python | Pass | Pass | Pass |
 
-“Missing” means no maintained startup input. The latest Wasmtime and runc/Python runs each completed 400 Pods but peaked at 386 and 363 sampled Running respectively. Neither establishes simultaneous occupancy. Memory inputs cover WAMR and runc/Python at all three densities plus crun/Wasmtime and crun/WasmEdge at ten. Require separate qualified measurements and fresh plots.
+“Missing” means no maintained startup input. At 400 Pods, crun/WAMR, crun/Wasmtime and runc/Python completed all applications and peaked at 354, 386 and 363 sampled Running respectively. Simultaneous occupancy remains unproved. Memory inputs cover WAMR and runc/Python at all three densities plus crun/Wasmtime and crun/WasmEdge at ten. Require separate qualified measurements and fresh plots.
+
+The [WAMR case](../projects/wasm-memory/r12-crun-wamr-pods400.yaml) ran on node2 as `b10660fa-b4b8-4388-a5e4-e2073b190d1d`. The 263-command replay used `~/continuum-evidence/development/wasm-memory/r12-wamr-startup400-20261216.iM9LFKzI/native-evidence.tar`, SHA-256 `4804dd1c79a468eeaea105c0d33bce0fdfacc37ec7a445374ac665a8f8976a1b`. The four-host recheck cleared after stale neighbor entries expired. The [earlier failure](development/rework_release_handoff.md#wamr400-startup-hold) remains unexplained.
 
 ### Integration and release
 
