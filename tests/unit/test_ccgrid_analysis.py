@@ -1,12 +1,10 @@
 """CCGRID mathematical/catalog fixtures, never physical measurements."""
 
 import unittest
-import configparser
 import copy
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 from unittest import mock
 
@@ -17,30 +15,35 @@ from input.configuration.resolved_lock import _intent, prepare_lock
 from tests.unit.test_fastcontinuum_analysis import ROOT, load_project, selection_fixture
 
 
+def _vm_shape(cluster):
+    """Return tier, VM count, cores, memory in GiB and CPU quota."""
+    vms = cluster['resources']['vms']
+    spec = vms['spec']
+    return cluster['tier'], vms['count'], spec['cores'], spec['memory_gb'], spec['cpu_quota']
+
+
 class DeploymentInputTests(unittest.TestCase):
     """Keep complete deployment plans separate from their held physical qualification."""
 
-    def test_figure6_sources_resources_and_owned_plans(self):
-        """Historical declarations bind three managed shapes and ten explicit Mist pairs."""
+    def test_figure6_resources_and_owned_plans(self):
+        """Check three managed shapes and ten explicit Mist pairs."""
         # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
         from modules.benchmarks.image_classification import paired_runtime, runtime
         from tests.unit.test_distributed_classification import prepared_case as stock_case
         catalog = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
         cases = [case for case in catalog['cases'] if case['figure'] == 6]
-        self.assertEqual({case['case'] for case in cases}, {
-            'r02-f06-cloud', 'r02-f06-edge-large', 'r02-f06-edge-small', 'r02-f06-mist'})
+        shapes = {
+            'r02-f06-cloud': [('cloud', 11, 4, 4, 1.0), ('endpoint', 40, 1, 1, 0.5)],
+            'r02-f06-edge-large': [('cloud', 1, 4, 4, 1.0), ('edge', 10, 4, 4, 1.0),
+                                   ('endpoint', 40, 1, 1, 0.5)],
+            'r02-f06-edge-small': [('cloud', 1, 4, 4, 1.0), ('edge', 10, 2, 2, 0.75),
+                                   ('endpoint', 20, 1, 1, 0.5)],
+            'r02-f06-mist': [('endpoint', 10, 2, 2, 0.5), ('endpoint', 10, 1, 1, 0.5)],
+        }
+        self.assertEqual({case['case'] for case in cases}, shapes.keys())
         baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
-                source = subprocess.check_output(
-                    ['git', 'show', catalog['source_commit'] + ':' + case['source']], cwd=ROOT)
-                for key in ('current_source_SHA256', 'historical_source_SHA256'):
-                    self.assertEqual(hashlib.sha256(source).hexdigest(), case[key])
-                declarations = configparser.ConfigParser()
-                declarations.read_string(source.decode())
-                for section, values in case['source_declarations'].items():
-                    for key, value in values.items():
-                        self.assertEqual(declarations[section][key], value)
                 self.assertEqual(case['published_runs'], 3)
                 experiment = yaml.safe_load((ROOT / 'projects/ccgrid-2023' /
                                              (case['case'] + '.yaml')).read_bytes())
@@ -77,25 +80,10 @@ class DeploymentInputTests(unittest.TestCase):
                 config['image_pins'] = copy.deepcopy(
                     baseline[0]['benchmark']['config']['image_pins'])
                 clusters = experiment['infrastructure']['clusters']
+                self.assertEqual([_vm_shape(c) for c in clusters], shapes[case['case']])
                 if mist:
-                    self.assertEqual([(c['id'], c['tier'], c['resources']['vms'])
-                                      for c in clusters],
-                        [('processing-endpoints', 'endpoint', {'count': 10, 'spec': {
-                            'cores': 2, 'memory_gb': 2, 'cpu_quota': 0.5}}),
-                         ('sender-endpoints', 'endpoint', {'count': 10, 'spec': {
-                             'cores': 1, 'memory_gb': 1, 'cpu_quota': 0.5}})])
-                else:
-                    source_infra = case['source_declarations']['infrastructure']
-                    self.assertEqual([c['tier'] for c in clusters], ['cloud', 'edge', 'endpoint']
-                                     if edge else ['cloud', 'endpoint'])
-                    for cluster in clusters:
-                        tier = cluster['tier']
-                        self.assertEqual(cluster['resources']['vms'], {
-                            'count': int(source_infra[tier + '_nodes']), 'spec': {
-                                'cores': int(source_infra[tier + '_cores']),
-                                'cpu_quota': float(source_infra[tier + '_quota']),
-                                'memory_gb': 1 if tier == 'endpoint' else
-                                2 if tier == 'edge' and small else 4}})
+                    self.assertEqual([c['id'] for c in clusters],
+                                     ['processing-endpoints', 'sender-endpoints'])
                 network = {'emulation': True, 'wireless_preset': '4g', 'overrides': {}}
                 if case['case'].endswith('-edge-large'):
                     network['overrides'] = {'edge_endpoint_latency_avg': 30,
@@ -133,28 +121,25 @@ class DeploymentInputTests(unittest.TestCase):
 class ModelInputTests(unittest.TestCase):
     """Resolve model measurements separately from full-quota normalization inputs."""
 
-    def test_figure8_sources_resources_and_owned_plans(self):
-        """Private fixture profiles close all four literal historical topologies."""
+    def test_figure8_resources_and_owned_plans(self):
+        """Check the local and offloaded cases at measured and normalized quotas."""
         # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
         from modules.benchmarks.image_classification import local_runtime, runtime
         from tests.unit.test_distributed_classification import prepared_case as stock_case
         catalog = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
         cases = [case for case in catalog['cases'] if case['figure'] == 8]
-        self.assertEqual({case['case'] for case in cases}, {
-            'r02-f08-local', 'r02-f08-local-normalize',
-            'r02-f08-offload', 'r02-f08-offload-normalize'})
+        shapes = {
+            'r02-f08-local': [('endpoint', 1, 1, 1, 0.5)],
+            'r02-f08-local-normalize': [('endpoint', 1, 1, 1, 1.0)],
+            'r02-f08-offload': [('cloud', 1, 4, 4, 1.0), ('edge', 1, 2, 2, 0.75),
+                                ('endpoint', 2, 1, 1, 0.5)],
+            'r02-f08-offload-normalize': [('cloud', 1, 4, 4, 1.0), ('edge', 1, 4, 4, 1.0),
+                                          ('endpoint', 1, 1, 1, 1.0)],
+        }
+        self.assertEqual({case['case'] for case in cases}, shapes.keys())
         baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
-                source = subprocess.check_output(
-                    ['git', 'show', catalog['source_commit'] + ':' + case['source']], cwd=ROOT)
-                for key in ('current_source_SHA256', 'historical_source_SHA256'):
-                    self.assertEqual(hashlib.sha256(source).hexdigest(), case[key])
-                declarations = configparser.ConfigParser()
-                declarations.read_string(source.decode())
-                for section, values in case['source_declarations'].items():
-                    for key, value in values.items():
-                        self.assertEqual(declarations[section][key], value)
                 experiment = yaml.safe_load((ROOT / 'projects/ccgrid-2023' /
                                              (case['case'] + '.yaml')).read_bytes())
                 local = case.get('backend') == 'local_combined'
@@ -186,18 +171,8 @@ class ModelInputTests(unittest.TestCase):
                     'application_endpoint_cpu': 1, 'application_endpoint_memory': 1})
                 pins = copy.deepcopy(baseline[0]['benchmark']['config']['image_pins'])
                 config['image_pins'] = {'combined': pins['subscriber']} if local else pins
-                source_infra = case['source_declarations']['infrastructure']
                 clusters = experiment['infrastructure']['clusters']
-                self.assertEqual([cluster['tier'] for cluster in clusters],
-                                 ['endpoint'] if local else ['cloud', 'edge', 'endpoint'])
-                for cluster in clusters:
-                    tier = cluster['tier']
-                    self.assertEqual(cluster['resources']['vms'], {
-                        'count': int(source_infra[tier + '_nodes']),
-                        'spec': {'cores': int(source_infra[tier + '_cores']),
-                                 'cpu_quota': float(source_infra[tier + '_quota']),
-                                 'memory_gb': 4 if tier == 'cloud' else
-                                 (4 if normalize else 2) if tier == 'edge' else 1}})
+                self.assertEqual([_vm_shape(c) for c in clusters], shapes[case['case']])
                 self.assertEqual(experiment['infrastructure']['network'], {
                     'emulation': not local and not normalize, 'wireless_preset': '4g',
                     'overrides': {'edge_endpoint_throughput': 8.0}
@@ -400,9 +375,10 @@ class CcgridAnalysisTests(unittest.TestCase):
                           for f in (6, 7, 8)}, {6: 4, 7: 9, 8: 4})
         self.assertTrue(all(c["published_runs"] == 3 for c in cases if c["figure"] == 6))
         self.assertTrue(all("published_runs" not in c for c in cases if c["figure"] != 6))
-        for case in cases:
-            self.assertEqual(hashlib.sha256((ROOT / case["source"]).read_bytes()).hexdigest(),
-                             case["current_source_SHA256"])
+        # Figure 7 shares the FAST Figure 5 inputs.
+        project = ROOT / 'projects/ccgrid-2023'
+        self.assertEqual({path.stem for path in project.glob('r02-*.yaml')},
+                         {case['case'] for case in cases if case['figure'] != 7})
 
     def test_paper_viability_includes_equality_all_constraints(self):
         """Each independent inequality accepts equality and rejects strict excess."""

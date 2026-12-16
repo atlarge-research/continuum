@@ -14,7 +14,11 @@ Choose the smallest check that can fail for the suspected reason. A parser pass 
 
 Run the relevant test from the root, for example `python3 -m unittest tests.integration.test_example_configs`. For documentation, `python3 scripts/test/check_docs_paths.py` checks links and `python3 scripts/test/check_release_claims.py` flags common overclaims. Review the actual evidence before extending scope.
 
-Use `scripts/test/run_cloud_static_audit.sh` for broad changes. Its full discovery needs the old-main CFG inventory at `59c3ce0ef74777aa33941475ced4bf5f283642f3` and the FAST and CCGrid source inputs at `6879a42630a9f1d4ea6904c3236d93b5febb3e9f`. Check for missing history in shallow clones.
+For a quick check across configuration, planning, the CLI and results, run the following from the repository root. Broad verification uses `scripts/test/run_cloud_static_audit.sh`. Both work with a single revision. Compare historical sources only when deciding a remaining migration or substantiating a specific research claim.
+
+```bash
+python3 -m unittest tests.unit.test_resolved_experiment tests.unit.test_owned_plan tests.unit.test_resolved_lock tests.unit.test_pilot_cli tests.unit.test_benchmark_result_bundle
+```
 
 ### Agreed testing changes
 
@@ -26,7 +30,7 @@ Consolidate only equivalent coverage at the same boundary. Remove tests for reti
 
 ## Broad and release checks
 
-The [static audit](../../scripts/test/run_cloud_static_audit.sh) runs combined discovery once, including [suite selections and historical CFG coverage](../../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../../scripts/test/check_docs_paths.py), [explicit overclaims](../../scripts/test/check_release_claims.py) and suite listing. The [runner](../../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` for informational YAML and Ansible lint. Select the Python 3.12 environment with [development dependencies](../../requirements-dev.txt) and the [required collections](../../collections/requirements.yml). The audit reports missing or mismatched lint tools. Check host prerequisites when preparing the actual run.
+The [static audit](../../scripts/test/run_cloud_static_audit.sh) runs combined discovery once, including [runner suite selections](../../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../../scripts/test/check_docs_paths.py), [explicit overclaims](../../scripts/test/check_release_claims.py) and suite listing. The [runner](../../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` for informational YAML and Ansible lint. Select the Python 3.12 environment with [development dependencies](../../requirements-dev.txt) and the [required collections](../../collections/requirements.yml). The audit reports missing or mismatched lint tools. Check host prerequisites when preparing the actual run.
 
 To inspect a saved run offline, use `python3 -B -m scripts.test.check_results /absolute/test_results_TIMESTAMP.json` with the original inputs and results in place. The [reader](../../scripts/test/check_results.py) also verifies [two operational passes](smoke_runner_isolation.md#candidate-evidence) for acceptance after a clean extended audit on the exact frozen revision.
 

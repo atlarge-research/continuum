@@ -1,10 +1,7 @@
 """Resolve canonical FAST study inputs without guest or image operations."""
 
-import configparser
-import hashlib
 import json
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 
@@ -24,32 +21,21 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class FastContinuumInputTests(unittest.TestCase):
-    """Check source continuity and current owned plans, without native qualification."""
+    """Check current study inputs and their owned plans without native qualification."""
 
-    def test_figure7_grid_sources_resources_and_owned_plans(self):
+    def test_figure7_grid_resources_and_owned_plans(self):
         """All twelve cells retain selected VM policy and bind complete Knative providers."""
         # Synthetic workload pins are parser fixtures, never image provenance or live evidence.
         # pylint: disable=too-many-locals
         project = ROOT / 'projects/fastcontinuum-2023'
         catalog = json.loads((project / 'cases.json').read_bytes())
         cases = [case for case in catalog['cases'] if case['figure'] == 7]
-        expected = {f'r01-f07-knative-ep{endpoints}-cpu{cpu}'
-                    for endpoints in (1, 2, 4, 8) for cpu in (2, 4, 8)}
-        self.assertEqual({case['case'] for case in cases}, expected)
-        self.assertEqual({path.stem for path in project.glob('r01-f07-*.yaml')}, expected)
+        grid = {f'r01-f07-knative-ep{endpoints}-cpu{cpu}': (endpoints, cpu)
+                for endpoints in (1, 2, 4, 8) for cpu in (2, 4, 8)}
+        self.assertEqual({case['case'] for case in cases}, grid.keys())
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
-                source = subprocess.check_output(
-                    ['git', 'show', f"{catalog['source_commit']}:{case['source']}"], cwd=ROOT)
-                digest = hashlib.sha256(source).hexdigest()
-                self.assertEqual(digest, case['current_source_SHA256'])
-                self.assertEqual(digest, case['historical_source_SHA256'])
-                self.assertEqual(len(source), case['source_bytes'])
-                declarations = configparser.ConfigParser()
-                declarations.read_string(source.decode('utf-8'))
-                for section, values in case['source_declarations'].items():
-                    for key, value in values.items():
-                        self.assertEqual(declarations[section][key], value)
+                endpoints, cpu = grid[case['case']]
                 self.assertFalse(case['runtime_ready'])
                 self.assertTrue(case['held_gates'])
                 target = case['target']
@@ -81,9 +67,10 @@ class FastContinuumInputTests(unittest.TestCase):
                             'cpu_quota': target['endpoint_vm_cpu_quota']
                             if role == 'endpoint' else 1.0}})
                 self.assertEqual(len(clusters), 3)
-                self.assertEqual(target['worker_memory_gib'], target['worker_vcpus'])
-                self.assertEqual(target['controller_memory_gib'],
-                                 float(declarations['infrastructure']['cloud_memory']))
+                self.assertEqual(target['publishers'], endpoints)
+                self.assertEqual((target['worker_vcpus'], target['worker_memory_gib']), (cpu, cpu))
+                self.assertEqual((target['controller_vcpus'], target['controller_memory_gib']),
+                                 (cpu, cpu + 2))
                 root = Path(temporary)
                 environment = {'schema_version': 1, 'kind': 'ContinuumEnvironment', 'provider': {
                     'name': 'qemu', 'config': {'base_path': str(root / 'run'),
