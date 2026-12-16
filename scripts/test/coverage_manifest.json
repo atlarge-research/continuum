@@ -232,13 +232,13 @@
     },
     {
       "surface": "infrastructure/ansible.py",
-      "functions": ["check_output", "create_inventory_vm", "generate_group_vars"],
+      "functions": ["check_output", "has_failed_hosts", "create_inventory_vm", "generate_group_vars"],
       "test_paths": [
         "tests/unit/test_continuum_runtime.py",
         "tests/unit/test_role_contracts.py"
       ],
       "success": "inventory/group-vars generation uses canonical runtime data",
-      "failure": "playbook diagnostics include actionable stdout/stderr tails"
+      "failure": "failed or unreachable hosts on either stream reject a play or physical probe, with playbook diagnostics preserved"
     },
     {
       "surface": "resource_manager/plans.py",
@@ -294,9 +294,9 @@
         "classify_test_failure",
         "save_test_results"
       ],
-      "test_paths": ["tests/integration/test_e2e_test_utils.py"],
+      "test_paths": ["tests/integration/test_e2e_test_utils.py", "tests/unit/test_check_results.py"],
       "success": "Composed selection, private bindings, native receipts, teardown and persisted results",
-      "failure": "Changed inputs, stale invocation or lock, failed cleanup, and network or classification drift"
+      "failure": "Failed or unreachable hosts even on zero exit and saved readback, changed inputs, stale invocation or lock, failed cleanup, and network or classification drift"
     }
   ]
 }

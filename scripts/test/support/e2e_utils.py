@@ -101,12 +101,12 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
     """Check only this child's explicit receipt, exact lock and portable evidence."""
     # Only the admitted path needs the coordinator and portable receipt readers.
     # pylint: disable=import-outside-toplevel
+    from infrastructure import ansible
     from input.configuration.resolved_lock import load_lock, prepare_lock
     from modules.benchmarks.result_bundle import load_result_bundle
     from modules.pilot_execution import read_fresh_phase_result, read_retained_phase_result
     from modules.infrastructure.qemu.phase_attempt import _private_bytes
 
-    del stderr  # The actual exit code and structured receipts remain authoritative.
     prepared = context['prepared']
     benchmark = prepared.experiment.benchmark
     basename = 'result.json' if 'benchmark' in prepared.plan.targets else 'phase_leg.json'
@@ -133,8 +133,9 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
         binding['receipt_sha256'] = 'sha256:'+hashlib.sha256(raw).hexdigest()
         if exit_code != 0:
             return False, f'Exit code {exit_code} (expected 0)', binding
-        if _stdout_has_fatal_ansible_failure(stdout):
-            return False, 'Ansible reported FAILED in stdout despite exit_code=0', binding
+        for name, stream in (("stdout", stdout), ("stderr", stderr)):
+            if ansible.has_failed_hosts(stream.splitlines()) or "non-zero return code" in stream:
+                return False, f"Ansible reported FAILED or UNREACHABLE in {name}", binding
         if basename == 'phase_leg.json':
             receipt = read_fresh_phase_result(expected.parent, prepared, run_id=context['run_id'])
             binding['deployment_state'] = receipt['deployment_state']
@@ -340,17 +341,6 @@ def matches_provider(path, provider, manifest=None):
     if manifest and manifest.get("experiments"):
         path = canonical_case_mapping(path, manifest)["experiment"]
     return resolve_experiment(Path(path)).provider.descriptor.name == provider
-
-
-def _stdout_has_fatal_ansible_failure(stdout: str) -> bool:
-    """Return whether stdout contains a final Ansible failure, not retry noise."""
-    if "Ansible playbook reported FAILED!" in stdout:
-        return True
-    if re.search(r"(?m)^fatal: \[[^\]]+\]: FAILED!", stdout):
-        return True
-    if re.search(r"(?m)\bfailed=[1-9][0-9]*\b", stdout):
-        return True
-    return "non-zero return code" in stdout
 
 
 def classify_test_failure(result: Dict) -> Optional[str]:

@@ -394,8 +394,11 @@ def _physical_native(config, machine, interpreter, origin):
                 if process.poll() is None:
                     os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
-        evidence = (root / "stdout").read_bytes() + (root / "stderr").read_bytes()
-        if len(evidence) > 262144 or process.returncode or (root / "no-image").exists():
+        streams = [(root / name).read_bytes() for name in ("stdout", "stderr")]
+        evidence = b"".join(streams)
+        if (len(evidence) > 262144 or process.returncode or (root / "no-image").exists()
+                or any(has_failed_hosts(raw.decode(errors="replace").splitlines())
+                       for raw in streams)):
             raise ValueError("physical Core module proof failed: "
                              + evidence.decode(errors="replace"))
         return hashlib.sha256(evidence).hexdigest(), evidence.decode(errors="replace")
@@ -752,6 +755,21 @@ _RECAP_HOST = re.compile(
     r"\s+skipped=[0-9]+\s+rescued=([0-9]+)\s+ignored=0"
 )
 _FAILED_HOST = re.compile(r"fatal: \[(vm_[1-9][0-9]*)\]: FAILED! =>(?:\s|$)")
+_RECAP_FAILURE = re.compile(
+    r"(?:^|:)\s*(?:[a-z]+=[0-9]+\s+)*(?:failed|unreachable)=0*[1-9][0-9]*\b"
+)
+
+
+def has_failed_hosts(lines, *, expected_hosts=()):
+    """Only scoped, reconciled task failures can be rescued. Host failures are final."""
+    failed = False
+    for line in lines:
+        plain = re.sub(r"\x1b\[[0-9;]*m", "", line)
+        if "UNREACHABLE!" in plain or _RECAP_FAILURE.search(plain):
+            return True
+        if "FAILED!" in plain:
+            failed = True
+    return failed and not (expected_hosts and _rescued_play(lines, expected_hosts))
 
 
 def _rescued_play(output, expected_hosts):
@@ -846,8 +864,7 @@ def check_output(out, *, expected_hosts=()):
     if lines != [""]:
         logging.debug("\n".join(lines))
 
-    # Check if executino was succesful
-    if error != [] and not _warnings_only(error):
+    if error and (not _warnings_only(error) or has_failed_hosts(error)):
         failure_lines = ["Ansible command failed."]
         if output:
             failure_lines.append("stdout:")
@@ -857,9 +874,7 @@ def check_output(out, *, expected_hosts=()):
             failure_lines.extend(_tail(error))
         logging.error("\n".join(failure_lines))
         sys.exit(1)
-    elif any("FAILED!" in out for out in output) and not (
-        expected_hosts and _rescued_play(output, expected_hosts)
-    ):
+    if has_failed_hosts(output, expected_hosts=expected_hosts):
         failure_lines = ["Ansible playbook reported FAILED!"]
         failure_lines.extend(_failed_stdout(output))
         if error:

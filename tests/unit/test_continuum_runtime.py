@@ -4,6 +4,7 @@ import argparse
 import base64
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import os
@@ -871,6 +872,22 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
         infrastructure_ansible.check_output((output, []), expected_hosts=("vm_1",))
         with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit):
             infrastructure_ansible.check_output((output, []))
+
+    def test_failed_or_unreachable_hosts_are_never_warning_continuations(self):
+        """A warning or successful rescue must not mask another host's failure."""
+        clean = "vm_1 : ok=2 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0"
+        for failure in ("vm_2 : ok=1 changed=0 unreachable=1 failed=0",
+                        "vm_2 : ok=1 changed=0 unreachable=0 failed=11",
+                        "fatal: [vm_2]: UNREACHABLE! => connection failed"):
+            for output, error in (
+                (["PLAY RECAP ****", failure, clean], []),
+                ([failure, *self.RESCUED_PLAY], []),
+                ([clean], ["[WARNING]: retry", failure]),
+                (self.RESCUED_PLAY, ["[WARNING]: retry", failure]),
+            ):
+                with (self.subTest(failure=failure, error=error), self.assertLogs(level="ERROR"),
+                      self.assertRaises(SystemExit)):
+                    infrastructure_ansible.check_output((output, error), expected_hosts=("vm_1",))
 
     def test_scoped_playbook_checks_native_status_even_after_rescue(self):
         stdout = "\n".join(self.RESCUED_PLAY).encode()
@@ -4404,6 +4421,32 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                        "final": infrastructure_ansible._PHYSICAL_ORIGIN, "body_bytes": 0},
         }
 
+    def test_physical_module_probe_checks_both_streams_even_on_zero_exit(self):
+        """Admit the original probe bytes only when all host counters are clean."""
+
+        def finish(_command, *, stdout, stderr, **_kwargs):
+            stdout.write(output)
+            stderr.write(error)
+            return mock.Mock(returncode=0, **{"poll.return_value": 0})
+
+        clean = b"PLAY RECAP *****\nphysical : ok=2 changed=0 unreachable=0 failed=0\n"
+        with (
+            mock.patch.object(subprocess, "Popen", side_effect=finish),
+            mock.patch.object(infrastructure_ansible, "_physical_core_identity",
+                              return_value="core"),
+            mock.patch.object(infrastructure_ansible, "_physical_observe",
+                              return_value=self.observation),
+        ):
+            output, error = clean, b"[WARNING]: sample\n"
+            proofs = infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+            proof = proofs["local"]
+            self.assertEqual(proof.native_output, (output + error).decode())
+            self.assertEqual(proof.native_sha256, hashlib.sha256(output + error).hexdigest())
+            for output, error in ((clean.replace(b"failed=0", b"failed=1"), b""),
+                                  (clean, clean.replace(b"unreachable=0", b"unreachable=1"))):
+                with self.subTest(output=output), self.assertRaisesRegex(ValueError, "Core module"):
+                    infrastructure_ansible.admit_physical_python(self.config, (self.machine,))
+
     def test_scoped_callback_pins_builtin_after_hostile_environment(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
             "ANSIBLE_STDOUT_CALLBACK": "hostile", "ANSIBLE_COLLECTIONS_PATH": "/ambient",
@@ -4458,7 +4501,6 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                                 for option in arguments))
 
     def test_physical_callback_requires_exact_typed_bound_proof(self):
-        import hashlib
         output = "native stdout"
         proof = infrastructure_ansible.PhysicalPythonProof(
             (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
@@ -4548,8 +4590,6 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                 namespace["Redirect"]().redirect_request(request, None, 302, "Moved", {}, target)
 
     def test_cached_proof_requires_native_output_and_hash_before_probe(self):
-        import hashlib
-
         for native_hash, output in (("", ""), ("wrong", "native stdout"),
                                     (hashlib.sha256(b"").hexdigest(), ""), ("d" * 64, 17)):
             proof = infrastructure_ansible.PhysicalPythonProof(
@@ -4628,8 +4668,6 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                 )
 
     def test_typed_proof_recheck_has_no_new_head_or_native_effect(self):
-        import hashlib
-
         observation = copy.deepcopy(self.observation)
         after = copy.deepcopy(observation)
         after["time"], after["monotonic"] = 102.0, 12.0
@@ -4652,7 +4690,6 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
         self.assertTrue(all(call.kwargs["identity_only"] for call in observe.call_args_list[1:]))
 
     def test_jammy_selects_exact_origin_and_cannot_reuse_a_focal_tls_proof(self):
-        import hashlib
         from modules.infrastructure.qemu.guest_images import guest_image
 
         source = guest_image("22.04").source_url
@@ -4680,8 +4717,6 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
                 )
 
     def test_expired_changed_and_incomplete_proofs_reject(self):
-        import hashlib
-
         proof = infrastructure_ansible.PhysicalPythonProof(
             (self.machine.name, True, self.machine.user, self.machine.ip), sys.executable,
             "core", json.dumps(self.observation), hashlib.sha256(b"native stdout").hexdigest(),

@@ -119,6 +119,21 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "complete composed prepared lock"):
             check_results.read_summary(fixture.root, report)
 
+    def test_saved_zero_exit_rechecks_host_outcomes_even_when_all_stream_copies_agree(self):
+        fixture, report = self.phase()
+        original = json.loads(report.read_bytes())["results"][0]
+        for stream in ("stdout", "stderr"):
+            for counter in ("failed", "unreachable"):
+                with self.subTest(stream=stream, counter=counter):
+                    # Reproduce an older runner marking a real receipt and bad recap successful.
+                    row = {k: v for k, v in original.items() if not k.endswith("_artifact")}
+                    row[stream] = f"node : ok=1 changed=0 {counter}=1\n" + row[stream]
+                    saved = e2e_utils.save_test_results(
+                        [row], str(fixture.root / stream / counter)
+                    )
+                    with self.assertRaisesRegex(ValueError, "Ansible.*" + stream):
+                        check_results.read_summary(fixture.root, Path(saved))
+
     def test_network_and_cleanup_are_verified_without_any_document(self):
         fixture, report = self.phase(network=True)
         with mock.patch.object(

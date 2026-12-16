@@ -350,8 +350,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             read_retained_phase_result(previous, prepared, run_id=previous.name)
 
-    def test_current_phase_receipt_is_bound_to_exact_uuid_lock_and_teardown(self):
-        """A copied same-lock result cannot satisfy another child invocation."""
+    def _fresh_phase(self):
         fixture = pilot_fixture.PilotExecutionTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
@@ -361,27 +360,18 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         context = {'prepared': prepared, 'invocation': SimpleNamespace(evidence_root=fixture.evidence),
                    'run_id': completed.directory.name,
                    'lock_sha256': 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()}
-        path = completed.directory/'phase_leg.json'
+        return completed.directory / 'phase_leg.json', context
+
+    def test_current_phase_receipt_is_bound_to_exact_uuid_lock_and_teardown(self):
+        """A copied same-lock result cannot satisfy another child invocation."""
+        path, context = self._fresh_phase()
         success, reason, binding = test_utils.detect_canonical_success(str(path)+'\n', '', 0, context)
         self.assertTrue(success, reason)
         self.assertEqual(binding['receipt_sha256'],
                          'sha256:'+hashlib.sha256(path.read_bytes()).hexdigest())
-        for message, passed in (
-            ("FAILED - RETRYING: [node]: Install package", True),
-            ("node : ok=2 changed=1 failed=0", True),
-            ("fatal: [node]: FAILED! => msg=boom", False),
-            ("node : ok=1 changed=0 failed=1", False),
-        ):
-            with self.subTest(message=message):
-                status, detail, _ = test_utils.detect_canonical_success(
-                    f"{message}\n{path}\n", "", 0, context
-                )
-                self.assertEqual(status, passed, detail)
-                if not passed:
-                    self.assertIn("Ansible reported FAILED", detail)
         nonce = 'a0000000000040008000000000000001'
-        copied = fixture.evidence/nonce
-        shutil.copytree(completed.directory, copied)
+        copied = context["invocation"].evidence_root / nonce
+        shutil.copytree(path.parent, copied)
         for output, changed in ((str(path)+'\n', {**context, 'run_id': nonce}),
                                 (str(copied/'phase_leg.json')+'\n', {**context, 'run_id': nonce}),
                                 (str(path)+'\n'+str(path)+'\n', context),
@@ -395,6 +385,34 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
         failure = test_utils.detect_canonical_success('', 'primary error', 23, context)
         self.assertFalse(failure[0])
         self.assertIn('Exit code 23', failure[1])
+
+    def test_zero_exit_and_valid_receipt_cannot_override_failed_hosts_on_either_stream(self):
+        """Inspect every play even when the last recap is clean."""
+        path, context = self._fresh_phase()
+        clean = "PLAY RECAP *****\nnode : ok=2 changed=1 unreachable=0 failed=0 rescued=1\n"
+        for stream in ("stdout", "stderr"):
+            for message, passed in (
+                ("FAILED - RETRYING: [node]: Install package", True),
+                ("node : ok=2 changed=1 failed=0", True),
+                ("fatal: [node]: FAILED! => msg=boom", False),
+                ("fatal: [node]: UNREACHABLE! => msg=timeout", False),
+                ("node : ok=1 changed=0 failed=1", False),
+                ("other : ok=1 changed=0 unreachable=1 failed=0", False),
+                ("other : ok=1 changed=0 unreachable=0 failed=12", False),
+                ("other : ok=1 changed=0 \033[31munreachable=2\033[0m failed=0", False),
+            ):
+                with self.subTest(stream=stream, message=message):
+                    streams = {"stdout": "", "stderr": ""}
+                    streams[stream] = message + "\n" + clean
+                    status, detail, binding = test_utils.detect_canonical_success(
+                        streams["stdout"] + f"{path}\n", streams["stderr"], 0, context
+                    )
+                    self.assertEqual(status, passed, detail)
+                    self.assertIn("receipt_sha256", binding)
+                    if not passed:
+                        self.assertIn(stream, detail)
+                        self.assertEqual(test_utils.classify_test_failure(
+                            {"success_reason": detail}), "ansible_failure")
 
     def test_portable_bundle_replays_lock_and_rejects_held_or_corrupt_evidence(self):
         """Generic bundle validation preserves held outcomes and raw artifact hashes."""
