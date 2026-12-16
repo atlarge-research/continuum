@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from modules.benchmarks.wasm_memory import runtime
 from modules.benchmarks.wasm_memory.runtime import (
-    _CACHED_BIND, _SHIM_CENSUS, _SHIM_GROUP_CENSUS, _STARTUP_GROUPS,
+    _CACHED_BIND, _SHIM_CENSUS, _SHIM_GROUP_CENSUS, _STARTUP_GROUPS, _python_route_commands,
 )
 from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
 
@@ -533,6 +533,70 @@ def observe(program, request):
                         {'width': widths[0], 'route': other}):
             with self.subTest(options=options), self.assertRaises(AssertionError):
                 observe(**options)
+
+    def test_python_route_checks_pins_before_running_the_wrapper_as_the_login_user(self):
+        """Keep exact, ordered, bounded probe results even when a step fails."""
+        for fault, count in ((None, 4), ('wrapper', 1), ('binary', 2), ('version', 3),
+                             ('invalid-utf8', 3), ('stderr', 1), ('nonzero', 1), ('large', 1),
+                             ('root', 0), ('extra', 0), ('digest', 0), ('deadline', 0)):
+            with self.subTest(fault=fault):
+                self._check_python_route(fault, count)
+
+    def _check_python_route(self, fault, count):
+        crun = runtime.wamr.check_runtime.crun_spec('crun-python')
+        commands = _python_route_commands(crun)
+        outputs = (runtime.wamr.check_runtime.WRAPPER_BYTES.replace(
+                       runtime.wamr.PREFIX.encode(), crun['prefix'].encode()),
+                   (crun['sha256']+'  '+commands[1][-1]+'\n').encode(),
+                   ('crun version '+crun['version']+'\ncommit: '+crun['commit']+
+                    '\n+WASM:wamr\n').encode(), b'library')
+        popen = subprocess.Popen
+        calls = []
+        request = {'bind_sha256': 'x' * 64 if fault == 'digest' else '1' * 64}
+        if fault == 'extra':
+            request['commands'] = [['other']]
+
+        def probe(args, **options):
+            index = len(calls)
+            calls.append(args)
+            output = outputs[index]
+            if index == {'wrapper': 0, 'binary': 1, 'version': 2}.get(fault):
+                output = b'wrong'
+            if index == 2 and fault == 'invalid-utf8':
+                output += b'\xff'
+            code = f'import sys; sys.stdout.buffer.write({output!r})'
+            if fault == 'stderr':
+                code += '; sys.stderr.write("warning")'
+            elif fault == 'nonzero':
+                code += '; sys.exit(9)'
+            elif fault == 'large':
+                code += '; sys.stdout.buffer.write(b"x"*65537)'
+            return popen(self.process_args(code), **options)
+
+        program = runtime.CRUN_PYTHON_ROUTE
+        if fault == 'deadline':
+            program = program.replace('time.monotonic()+15', 'time.monotonic()-1')
+        with (patch.object(subprocess, 'Popen', side_effect=probe),
+              patch.object(os, 'getuid', return_value=1000),
+              patch.object(os, 'geteuid', return_value=0 if fault == 'root' else 1000)):
+            response = self._run_observer(program, request)
+        self.assertEqual(calls, list(commands[:count]))
+        records = response['records']
+        self.assertEqual([row['argv'] for row in records], [list(cmd) for cmd in calls])
+        self.assertEqual('error_type' in response, fault is not None)
+        if not fault:
+            self.assertEqual(response['bind_sha256'], request['bind_sha256'])
+            for row, output in zip(records, outputs, strict=True):
+                self.assertEqual(base64.b64decode(row['stdout']), output)
+                self.assertEqual((row['stderr'], row['returncode']), ('', 0))
+        elif fault == 'large':
+            self.assertTrue(records[0]['output_truncated'])
+            self.assertEqual(len(base64.b64decode(records[0]['stdout'])),
+                             64*1024)
+        elif fault == 'stderr':
+            self.assertEqual(base64.b64decode(records[0]['stderr']), b'warning')
+        elif fault == 'nonzero':
+            self.assertEqual(records[0]['returncode'], 9)
 
     def test_shim_and_crun_python_waves_bind_all_live_generations(self):
         """Check short and grouped observers with exact task, census and log order."""

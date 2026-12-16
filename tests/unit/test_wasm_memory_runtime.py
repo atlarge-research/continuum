@@ -1699,6 +1699,22 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self._bind_ten('shim-wasmedge', fault, dense=True)
 
+    def test_crun_python_startup400_rejects_bad_route_receipts_and_unavailable_tasks(self):
+        for size in (8, 24):
+            for fault, detail in (
+                ('missing-task', 'task missing'), ('extra-task', 'duplicate current'),
+                ('bad-task', 'task row malformed'), ('wrong-pid', 'task PID differs'),
+                ('stopped-task', 'task is not running'), ('pause-task', 'task is not running'),
+            ):
+                with self.subTest(size=size, fault=fault), \
+                        self.assertRaisesRegex(ValueError, detail):
+                    self._bind_ten('crun-python', fault, dense=True, batch_size=size, cohort=400)
+        for fault in ('route-stale', 'route-reorder', 'route-truncated', 'route-failure',
+                      'route-error', 'route-status', 'route-duplicate', 'route-missing',
+                      'route-large', 'bad-digest', 'bad-version', 'bad-library'):
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                self._bind_ten('crun-python', fault, dense=True, batch_size=24, cohort=400)
+
     def test_shim_and_crun_python_startup400_bind_exact_tasks_and_routes(self):
         from modules.benchmarks.wasm_memory import runtime
 
@@ -3745,6 +3761,62 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             (*env, '/usr/bin/ldd', '-r', binary),
         )])
 
+    @staticmethod
+    def _task_list(cids, sids, mutation, capacity):
+        tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
+            for i, cid in enumerate(cids) if i or mutation != 'missing-task')
+        if mutation == 'extra-task':
+            tasks += cids[0]+' 1000 RUNNING\n'
+        elif mutation == 'bad-task':
+            tasks = tasks.replace('1000 RUNNING', '1000', 1)
+        elif mutation == 'wrong-pid':
+            tasks = tasks.replace('1000 RUNNING', '3200 RUNNING', 1)
+        elif mutation == 'stopped-task':
+            tasks = tasks.replace('1000 RUNNING', '1000 STOPPED', 1)
+        tasks += ''.join(sid+' '+str(2000+i)+
+            (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
+            for i, sid in enumerate(sids))
+        if capacity:
+            tasks += ''.join(f'{90000+i:064x} {10000+i} RUNNING\n'
+                             for i in range(2 * (capacity-len(cids))))
+        return tasks.encode()
+
+    def _route_batch(self, run, command, payload, mutation):
+        from modules.benchmarks.wasm_memory import runtime
+        crun = runtime.wamr.check_runtime.crun_spec('crun-python')
+        original = (run.directory/run.artifacts['command-0001.stdout']).read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        self.assertEqual(payload, runtime.canonical_json({'bind_sha256': digest}))
+        replies = []
+        for step in runtime._python_route_commands(crun):
+            raw = command(run.worker, step)
+            replies.append({'argv': list(step), 'input': None, 'returncode': 0,
+                'stdout': base64.b64encode(raw).decode(), 'stderr': ''})
+        report = {'bind_sha256': digest, 'records': replies}
+        if mutation == 'route-stale':
+            report['bind_sha256'] = '0'*64
+        elif mutation == 'route-reorder':
+            replies.reverse()
+        elif mutation == 'route-truncated':
+            replies[0]['output_truncated'] = True
+        elif mutation == 'route-failure':
+            report['error_type'] = 'TimeoutError'
+        elif mutation == 'route-error':
+            replies[2]['stderr'] = 'YQ=='
+        elif mutation == 'route-status':
+            replies[3]['returncode'] = False
+        elif mutation == 'route-duplicate':
+            replies.append(replies[1])
+        elif mutation == 'route-missing':
+            replies.pop()
+        elif mutation == 'route-large':
+            raw = raw+b'\n'*runtime._ROUTE_LIMIT
+            replies[-1]['stdout'] = base64.b64encode(raw).decode()
+        elif mutation in ('bad-digest', 'bad-version', 'bad-library'):
+            position = ('bad-digest', 'bad-version', 'bad-library').index(mutation)
+            replies[1+position]['stdout'] = 'YQ=='
+        return runtime.canonical_json(report)
+
     def _bind_ten(self, arm, mutation=None, *, dense=False, batch_size=8, realistic=False,
                   cohort=100, memory=False):
         # pylint: disable=too-many-statements
@@ -3902,6 +3974,11 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
                 if arm == 'crun-python':
+                    if startup_400 and argv[:4] == ('/usr/bin/python3', '-I', '-B', '-c'):
+                        self.assertEqual(argv[-1], runtime.CRUN_PYTHON_ROUTE)
+                        self.assertEqual(_guest, run.worker)
+                        self.assertEqual(_kwargs['timeout'], 20)
+                        return self._route_batch(run, command, payload, mutation)
                     if argv[:3] == ('sudo', '-n', 'cat'):
                         route_calls.append((_guest, argv, payload))
                         return (b'wrong wrapper' if mutation == 'wrapper' else
@@ -3967,16 +4044,9 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         'info': {'pid': (1000+index if mutation == 'task-overlap'
                                          else 2000+index)}}).encode()
                 if argv[-2:] == ('tasks', 'list'):
-                    tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
-                        for i, cid in enumerate(cids) if i or mutation != 'missing-task')
-                    if spec or arm == 'crun-python' or dense or run.memory:
-                        tasks += ''.join(sid+' '+str(2000+i)+
-                            (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
-                            for i, sid in enumerate(sids))
-                    if dense and (run.memory or startup_400):
-                        tasks += ''.join(f'{90000+i:064x} {10000+i} RUNNING\n'
-                                         for i in range(2 * (cohort-width)))
-                    return tasks.encode()
+                    return self._task_list(cids, sids if (
+                        spec or arm == 'crun-python' or dense or run.memory) else (),
+                        mutation, cohort if dense and (run.memory or startup_400) else 0)
                 if 'containers' in argv:
                     sandbox = argv[-1] in sids
                     annotations = {'io.kubernetes.cri.container-type':
@@ -4200,7 +4270,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(len(run.dense_starts), width)
                     self.assertEqual(len(run.dense_batches), 1)
                     if startup_400 and arm in ADDON_ARMS:
-                        self.assertEqual(worker_call.call_count, 5 if arm == 'crun-python' else 1)
+                        self.assertEqual(worker_call.call_count, 2 if arm == 'crun-python' else 1)
                         self.assertEqual(api_call.call_count, 1)
                         self.assertEqual(len(run.dense_processes), width*(2 if spec else 3))
                     if arm == 'crun-python':

@@ -428,7 +428,7 @@ print(json.dumps(out,sort_keys=True))
 
 
 # Only independent, read-only CRI and ctr queries run in parallel.
-_STARTUP_WAVES = r'''
+_WAVE_CAPTURE = r'''
 def retain(row, stdout, stderr):
     global remaining
     kept_stdout = stdout[:remaining]
@@ -448,7 +448,7 @@ def external_wave(calls):
     try:
         for index, args in enumerate(calls):
             assert deadline > time.monotonic() and remaining > 0, 'dense batch deadline/byte cap'
-            row = {'argv': ['sudo', '-n', *args], 'input': None}
+            row = {'argv': RECORD_ARGV, 'input': None}
             out['records'].append(row)
             buffers = {'stdout': bytearray(), 'stderr': bytearray()}
             entries.append((args, row, buffers, None))
@@ -535,7 +535,10 @@ def external_wave(calls):
             elif primary is None:
                 primary = error
     if primary is not None:
-        raise primary
+        raise primary'''
+
+
+_STARTUP_WAVES = _WAVE_CAPTURE.replace('RECORD_ARGV', "['sudo', '-n', *args]") + r'''
     return [json.loads(buffers['stdout']) if args[-1] != 'list' else None
             for args, _, buffers, _ in entries]
 
@@ -1094,6 +1097,78 @@ def _python_route_commands(selected):
             ('sudo', '-n', 'sha256sum', binary),
             (*environment, selected['wrapper'], '--version'),
             (*environment, '/usr/bin/ldd', '-r', binary))
+
+
+_ROUTE_LIMIT = 64*1024
+
+
+def _python_route_pins(selected):
+    """Use the same wrapper bytes and version prefix on worker and owner."""
+    wrapper = wamr.check_runtime.WRAPPER_BYTES.replace(
+        wamr.PREFIX.encode(), selected['prefix'].encode())
+    version = 'crun version '+selected['version']+'\ncommit: '+selected['commit']+'\n'
+    return wrapper, version
+
+
+def _python_route_program():
+    """Launch as the guest login user. Only wrapper and digest reads use sudo."""
+    selected = wamr.check_runtime.crun_spec('crun-python')
+    commands = _python_route_commands(selected)
+    wrapper, version = _python_route_pins(selected)
+    return f'''
+import base64, json, os, re, selectors, subprocess, sys, time
+commands = {commands!r}
+deadline = time.monotonic()+15
+remaining = {_ROUTE_LIMIT}
+out = {{'records': []}}
+''' + _WAVE_CAPTURE.replace('RECORD_ARGV', 'list(args)') + f'''
+def read(args):
+    external_wave([args])
+    row = out['records'][-1]
+    assert not row['stderr'], 'unexpected route probe stderr'
+    return base64.b64decode(row['stdout'], validate=True)
+
+try:
+    assert os.geteuid() != 0 and os.getuid() != 0, 'route probes require a normal user'
+    request = json.load(sys.stdin)
+    assert set(request) == {{'bind_sha256'}}
+    assert re.fullmatch('[0-9a-f]{{64}}', request['bind_sha256'])
+    out.update(request)
+    wrapper = read(commands[0])
+    assert wrapper == {wrapper!r}, 'native crun wrapper differs'
+    binary = read(commands[1]).decode().split()
+    assert binary == {[selected['sha256'], commands[1][-1]]!r}, 'native crun binary differs'
+    version = read(commands[2]).decode()
+    assert version.startswith({version!r}) and '+WASM:wamr' in version, 'crun version differs'
+    read(commands[3])
+    assert time.monotonic() < deadline, 'route probe deadline'
+except BaseException as error:
+    out['error_type'] = type(error).__name__
+    out['detail'] = str(error)[:256]
+print(json.dumps(out, sort_keys=True))
+'''
+
+
+CRUN_PYTHON_ROUTE = _python_route_program()
+
+
+def check_live_tasks(tasks, processes, sandbox_processes):
+    """Match each observed process to exactly one current running containerd task."""
+    require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS'], 'task list header differs')
+    task_rows = [row.split() for row in tasks[1:] if row.strip()]
+    require(not set(processes) & set(sandbox_processes), 'application/sandbox task ID overlap')
+    all_tasks = {**processes, **sandbox_processes}
+    require(len({row['host_pid'] for row in all_tasks.values()}) == len(all_tasks),
+            'duplicate application/sandbox task PID')
+    for cid, process in all_tasks.items():
+        matches = [row for row in task_rows if row[0] == cid]
+        require(matches, 'current containerd task missing')
+        require(len(matches) == 1, 'duplicate current containerd task')
+        task = matches[0]
+        require(len(task) == 3, 'current containerd task row malformed')
+        require(task[1] == str(process['host_pid']), 'current containerd task PID differs')
+        require(task[2] == 'RUNNING', 'current containerd task is not running')
+    return all_tasks
 
 
 def check_runtime(record, boot, sandboxes, *, arm='runc-python', task_pids=frozenset(),
@@ -1954,6 +2029,25 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'file': self.artifacts[f'command-{serial:04d}.stdout'],
             'sha256': hashlib.sha256(raw).hexdigest()}
 
+    def python_route(self, digest, commands):
+        """Join fresh, ordered worker replies to this startup400 bind before using any."""
+        request = {'bind_sha256': digest}
+        raw = self.command(self.worker, ('/usr/bin/python3', '-I', '-B', '-c', CRUN_PYTHON_ROUTE),
+                           payload=canonical_json(request), timeout=20)
+        document = analysis.decode(raw)
+        require(set(document) == {'records', 'bind_sha256'} and document['bind_sha256'] == digest
+                and isinstance(document['records'], list) and len(document['records']) == 4,
+                'crun Python route batch incomplete or stale')
+        replies = {}
+        for argv, row in zip(commands, document['records'], strict=True):
+            require(set(row) == {'argv', 'input', 'returncode', 'stdout', 'stderr'}
+                    and row['argv'] == list(argv) and row['input'] is None
+                    and type(row['returncode']) is int and row['returncode'] == 0
+                    and row['stderr'] == '', 'crun Python route command differs')
+            replies[argv] = base64.b64decode(row['stdout'], validate=True)
+        require(sum(map(len, replies.values())) <= _ROUTE_LIMIT, 'crun Python route output limit')
+        return replies
+
     def dense_binding(self, rows, prefix, *, after=False):
         """Validate one exact batch without merging it into the invocation ledger."""
         command, used, total, native = self.dense_capture(rows, 'bind')
@@ -1969,12 +2063,18 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.save(prefix+name, raw)
             child.artifacts[name] = self.artifacts[prefix+name]
             return raw
+        route = None
         if self.arm == 'crun-python':
             allowed = _python_route_commands(wamr.check_runtime.crun_spec(self.arm))
             def python_command(guest, arguments, *, payload=None, **kwargs):
-                # The native batch runs as root. The route probes keep their original argv.
+                nonlocal route
                 if guest == self.worker and payload is None and tuple(arguments) in allowed:
-                    return self.command(guest, arguments, **kwargs)
+                    if not self.dense_startup_400:
+                        return self.command(guest, arguments, **kwargs)
+                    if route is None:
+                        route = self.python_route(native['sha256'], allowed)
+                    require(tuple(arguments) in route, 'crun Python route command reused')
+                    return route.pop(tuple(arguments))
                 return command(guest, arguments, payload=payload, **kwargs)
             child.command = python_command
         else:
@@ -1982,7 +2082,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         child.save = save
         child.kube = self.kube
         child.bind(rows, expected_count=len(rows), native_batch=True, after=after)
-        require(len(used) == total, 'dense batch has unexpected/unconsumed native records')
+        require(not route and len(used) == total,
+                'dense batch has unexpected/unconsumed native records')
         return child, native
 
     def dense_bind(self, rows):
@@ -2421,6 +2522,27 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             mapped.update(observed['processes'])
         return mapped
 
+    def read_python_route(self):
+        """Authenticate the configured crun/Python installation for this binding."""
+        selected = wamr.check_runtime.crun_spec(self.arm)
+        cat_wrapper, hash_binary, read_version, read_closure = _python_route_commands(selected)
+        expected, prefix = _python_route_pins(selected)
+        wrapper = self.command(self.worker, cat_wrapper)
+        require(wrapper == expected, 'native crun wrapper differs')
+        binary = selected['prefix']+'/bin/crun'
+        digest = self.command(self.worker, hash_binary)
+        require(digest.decode().split() == [selected['sha256'], binary],
+                'native crun private binary hash differs')
+        version = self.command(self.worker, read_version).decode()
+        require(version.startswith(prefix) and '+WASM:wamr' in version,
+                'native crun recovered version differs')
+        closure = self.command(self.worker, read_closure).decode()
+        wamr.check_runtime.private_yajl(closure, Path(selected['prefix'])/'lib/libyajl.so.2')
+        return {'path': binary, 'sha256': selected['sha256'], 'wrapper': selected['wrapper'],
+                'wrapper_sha256': hashlib.sha256(wrapper).hexdigest(),
+                'version': version, 'closure': closure,
+                'scope': 'configured native route readback; no transient crun exec trace'}
+
     def bind(self, rows, *, expected_count=10, native_batch=False, after=False):
         """Join current API UIDs through CRI/ctr to runtime daemons and live task handles."""
         # pylint: disable=too-many-locals
@@ -2460,29 +2582,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     self.runtime_owner, arm=self.arm
                     )['metadata']['annotations'],
                     'current Wasm shim RuntimeClass ownership differs')
-        native_crun = None
-        if self.arm == 'crun-python':
-            selected = wamr.check_runtime.crun_spec(self.arm)
-            cat_wrapper, hash_binary, read_version, read_closure = _python_route_commands(selected)
-            wrapper = self.command(self.worker, cat_wrapper)
-            require(wrapper == wamr.check_runtime.WRAPPER_BYTES.replace(
-                wamr.PREFIX.encode(), selected['prefix'].encode()), 'native crun wrapper differs')
-            binary = selected['prefix']+'/bin/crun'
-            digest = self.command(self.worker, hash_binary)
-            require(digest.decode().split() == [selected['sha256'], binary],
-                    'native crun private binary hash differs')
-            version = self.command(self.worker, read_version)
-            require(version.decode().startswith('crun version '+selected['version']+'\ncommit: '+
-                    selected['commit']+'\n') and '+WASM:wamr' in version.decode(),
-                    'native crun recovered version differs')
-            closure = self.command(self.worker, read_closure)
-            wamr.check_runtime.private_yajl(closure.decode(),
-                                           Path(selected['prefix'])/'lib/libyajl.so.2')
-            native_crun = {'path': binary, 'sha256': selected['sha256'],
-                'wrapper': selected['wrapper'],
-                'wrapper_sha256': hashlib.sha256(wrapper).hexdigest(),
-                'version': version.decode(), 'closure': closure.decode(),
-                'scope': 'configured native route readback; no transient crun exec trace'}
+        native_crun = self.read_python_route() if self.arm == 'crun-python' else None
         for pod in rows:
             state, = pod['status']['containerStatuses']
             require('running' in state['state'], 'application is not Running')
@@ -2637,16 +2737,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'duplicate or incomplete sandbox/application set')
         tasks = self.command(self.worker, ('sudo', '-n', 'ctr', '--address', CONTAINERD,
                                           '-n', 'k8s.io', 'tasks', 'list')).decode().splitlines()
-        require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS'], 'task list header differs')
-        task_rows = [row.split() for row in tasks[1:] if row.strip()]
-        require(not set(processes) & set(sandbox_processes), 'application/sandbox task ID overlap')
-        all_tasks = {**processes, **sandbox_processes}
-        require(len({row['host_pid'] for row in all_tasks.values()}) == len(all_tasks),
-                'duplicate application/sandbox task PID')
-        for cid, process in all_tasks.items():
-            task, = (row for row in task_rows if row[0] == cid)
-            require(len(task) == 3 and task[1] == str(process['host_pid']) and task[2] == 'RUNNING',
-                    'current containerd task PID differs')
+        all_tasks = check_live_tasks(tasks, processes, sandbox_processes)
         sandboxes = {row['sandbox_id'] for row in self.cri.values()}
         native = json.loads(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
