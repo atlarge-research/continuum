@@ -22,6 +22,15 @@ from modules.benchmarks.wasm_memory.runtime import (
 from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
 
 
+def _run_observer(program, request, **scope):
+    """Run an isolated observer against the supplied test inputs."""
+    stdout = io.StringIO()
+    with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
+          contextlib.redirect_stdout(stdout)):
+        exec(program, scope)
+    return json.loads(stdout.getvalue())
+
+
 class WasmStartupNativeTests(unittest.TestCase):
     def wave_scope(self, *, remaining=1024, seconds=4, program=None):
         program = program or runtime.DENSE_STARTUP_400_NATIVE
@@ -194,14 +203,6 @@ def observe(program, request):
             self.assertEqual([ns for _, ns in stamps], sorted(ns for _, ns in stamps))
             self.assertEqual(len(timed['records']), 18 if failure else 59)
 
-    @staticmethod
-    def _run_observer(program, request, **scope):
-        stdout = io.StringIO()
-        with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
-              contextlib.redirect_stdout(stdout)):
-            exec(program, scope)
-        return json.loads(stdout.getvalue())
-
     def test_mapped_crun_startup400_wave_preserves_mapped_process_operands(self):
         stub = """
 def external_wave(calls):
@@ -231,7 +232,7 @@ def observe(program, request):
                 with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                     run = run_fixture(Path(tmp))
                     run.arm, run.count = arm, 400
-                    document = self._run_observer(program, {**request, 'action': action})
+                    document = _run_observer(program, {**request, 'action': action})
                     self.assertNotIn('error_type', document)
                     self.assertNotIn('worker_monotonic_ns', document)
                     if action == 'bind':
@@ -305,7 +306,7 @@ def observe(program, request):
             request = {'action': action, 'arm': arm, 'pods': [
                 {'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
                  'container_id': f'{i:064x}'} for i in range(1, width+1)]}
-            return self._run_observer(program, request, expired=expired)
+            return _run_observer(program, request, expired=expired)
 
         for width in (9, 24):
             result = observe(width)
@@ -499,7 +500,7 @@ def observe(program, request):
                         raise OSError('injected close error')
 
                 with patch.object(os, 'close', side_effect=close):
-                    result = self._run_observer(program, request, expired=expired, stream=stream)
+                    result = _run_observer(program, request, expired=expired, stream=stream)
                 self.assertEqual(len(closed), 1)
                 with self.assertRaises(OSError):
                     os.fstat(closed[0])
@@ -579,7 +580,7 @@ def observe(program, request):
         with (patch.object(subprocess, 'Popen', side_effect=probe),
               patch.object(os, 'getuid', return_value=1000),
               patch.object(os, 'geteuid', return_value=0 if fault == 'root' else 1000)):
-            response = self._run_observer(program, request)
+            response = _run_observer(program, request)
         self.assertEqual(calls, list(commands[:count]))
         records = response['records']
         self.assertEqual([row['argv'] for row in records], [list(cmd) for cmd in calls])
@@ -627,7 +628,10 @@ def external_wave(calls):
 def external(args):
     out['records'].append(args)
 def observe(program, request):
-    assert program == (RUNTIME if request['action']=='runtime' else READER)
+    if request['action']=='log' and q['arm']=='shim-wasmer':
+        assert program == START_LOG
+    else:
+        assert program == (RUNTIME if request['action']=='runtime' else READER)
     out['records'].append(request)
     if request.get('pid') == expired:
         raise FileNotFoundError('expired')
@@ -638,7 +642,7 @@ def observe(program, request):
                  'container_id': f'{i:064x}'} for i in range(1, 26)]
         for width in ((9, 17, 24) if grouped else (1, 4, 5, 8)):
             request = {'action': 'bind', 'arm': arm, 'pods': pods[:width]}
-            rows = self._run_observer(program, request, expired=-1)['records']
+            rows = _run_observer(program, request, expired=-1)['records']
             self.assertEqual(len(rows), 7*width+3)
             before_logs = 0 if python else width
             self.assertEqual(rows[-before_logs-2][-2:], ['tasks', 'list'])
@@ -655,7 +659,7 @@ def observe(program, request):
                 self.assertEqual(actions, ['process', 'process', 'log']*width+['runtime'])
             else:
                 self.assertEqual(actions, ['process']*(2*width)+['runtime']+['log']*width)
-        failed = self._run_observer(program, request, expired=5)
+        failed = _run_observer(program, request, expired=5)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
         self.assertNotIn('digest_reads', failed)
         limit = 24 if grouped else 8
@@ -663,7 +667,7 @@ def observe(program, request):
         for change in ({'action': 'logs'}, {'arm': other}, {'pods': pods[:limit+1]},
                        {'pods': pods[:8] if grouped else []}):
             with self.subTest(change=change), self.assertRaises(AssertionError):
-                self._run_observer(program, {**request, **change}, expired=-1)
+                _run_observer(program, {**request, **change}, expired=-1)
 
     def test_wasmedge100_limits_digest_sharing_to_bindings(self):
         """Retain the eight-Pod limit and a separate terminal reader for each route."""
@@ -843,3 +847,103 @@ def observe(program, request):
         lifecycle = [timing[key] for key in ('bind_begin_ns', 'capture_begin_ns',
             'capture_end_ns', 'post_capture_receipts_end_ns', 'bind_end_ns')]
         self.assertEqual(lifecycle, sorted(lifecycle))
+
+
+class WasmerStartupLogTests(unittest.TestCase):
+    """Read the real log file with a simulated task census and worker clock."""
+
+    def _wasmer_log_batch(self, width, initial, changes):
+        """Use actual native log reads with a fake clock and inert task census."""
+        arm = 'shim-wasmer'
+        observer = (_CACHED_BIND if width <= 8 else _STARTUP_GROUPS)[arm]
+        tail = observer.index('\ntry:', observer.index('def observe('))
+        stub = """
+def external_wave(calls):
+    return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)}} for args in calls]
+def external(args):
+    pass
+native = observe
+def observe(program, request):
+    if request['action'] == 'log':
+        native(program, request)
+"""
+        pods = [{'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
+                 'container_id': f'{i:064x}'} for i in range(1, width+1)]
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            program = observer[:tail]+stub+observer[tail:]
+            program = program.replace('/var/log/pods/', str(base)+'/')
+            for pod in pods:
+                log = base/('default_'+pod['pod_name']+'_'+pod['pod_uid'])/'empty/0.log'
+                log.parent.mkdir(parents=True)
+                log.write_bytes(initial)
+            now = 0
+            updates = iter(changes)
+            if changes == 'append':
+                original = os.pread
+                def append(fd, size, offset):
+                    current = original(fd, size, offset)
+                    log.write_bytes(current+b'late\n')
+                    return current
+                self.enterContext(patch.object(os, 'pread', side_effect=append))
+            def advance(delay):
+                nonlocal now
+                self.assertGreater(delay, 0)
+                now += delay
+                self.assertLessEqual(now, 14 if width <= 8 else 29)
+                for path in base.glob('*/empty/0.log'):
+                    change = next(updates, None)
+                    if change == 'rotate':
+                        (path.parent/'1.log').touch()
+                    elif change == 'replace':
+                        path.unlink()
+                        path.write_bytes(initial)
+                    elif change is not None:
+                        path.write_bytes(change)
+            with (patch.object(time, 'monotonic', side_effect=lambda: now),
+                  patch.object(time, 'time_ns', side_effect=lambda: int(now*1e9)),
+                  patch.object(time, 'sleep', side_effect=advance)):
+                result = _run_observer(program, {'action': 'bind', 'arm': arm, 'pods': pods})
+        return now, result
+
+    def test_wasmer_waits_for_two_start_frames_with_one_shared_deadline(self):
+        """The census can precede both frames, even in a 21-Pod group."""
+        first = b'2026-12-16T21:06:29Z stdout F Hello, World!\n'
+        start = first+b'2026-12-16T21:06:29Z stdout F Sleeping for 60 seconds\n'
+        for width in (2, 21):
+            cutoff = 14 if width <= 8 else 29
+            for expected, changes, delay in ((start, [start]*width, .05),
+                                             (start, [first]*width+[start]*width, .1),
+                                             (first, [first]*width, cutoff), (b'', [], cutoff)):
+                with self.subTest(width=width, delay=delay, size=len(expected)):
+                    elapsed, result = self._wasmer_log_batch(width, b'', changes)
+                    self.assertNotIn('error_type', result)
+                    self.assertEqual(len(result['records']), width)
+                    self.assertEqual(elapsed, delay)
+                    for row in result['records']:
+                        self.assertEqual(row['returncode'], 0)
+                        log = json.loads(base64.b64decode(row['stdout'], validate=True))
+                        self.assertEqual(base64.b64decode(log['data'], validate=True), expected)
+                        self.assertEqual(log['wall_ns'], int(delay*1e9))
+
+    def test_wasmer_rechecks_file_after_reading_both_frames(self):
+        """Do not accept an obsolete prefix when the final stat already sees growth."""
+        start = (b'2026-12-16T21:06:29Z stdout F Hello, World!\n'
+                 b'2026-12-16T21:06:29Z stdout F Sleeping for 60 seconds\n')
+        _, result = self._wasmer_log_batch(1, start, 'append')
+        self.assertEqual(result['error_type'], 'AssertionError')
+
+    def test_wasmer_never_replaces_invalid_or_changed_start_frames(self):
+        """A missing start can wait. A broken or exchanged file cannot."""
+        first = b'2026-12-16T21:06:29Z stdout F Hello, World!\n'
+        for change in ('rotate', 'replace', b'', b'x'*len(first), b'x'*65537):
+            with self.subTest(change=str(change)[:24]):
+                elapsed, result = self._wasmer_log_batch(1, first, [change])
+                self.assertEqual(elapsed, .05)
+                self.assertEqual(result['error_type'], 'AssertionError')
+        for bad in (first[:-1], first.replace(b' F ', b' P '),
+                    first.replace(b'stdout', b'stderr'), first.replace(b'Hello', b'Wrong')):
+            elapsed, result = self._wasmer_log_batch(1, bad, [first])
+            self.assertEqual(elapsed, 0)
+            log = json.loads(base64.b64decode(result['records'][0]['stdout'], validate=True))
+            self.assertEqual(base64.b64decode(log['data'], validate=True), bad)

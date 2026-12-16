@@ -546,6 +546,47 @@ def external(args):
 '''
 
 
+# Wasmer may report a live task while its attempt-zero log is still empty.
+# All start reads share the time left after the group's final task census.
+_WASMER_START_LOG = r'''
+import base64, hashlib, json, os, re, stat, sys, time
+q = json.load(sys.stdin)
+path = q['path']
+assert q['action'] == 'log' and path.startswith('/var/log/pods/default_')
+assert path.endswith('/empty/0.log') and os.path.realpath(path) == path
+first = rb'\S+ stdout F Hello, World!\n'
+raw = b''
+fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+try:
+    while True:
+        s = os.fstat(fd)
+        assert stat.S_ISREG(s.st_mode) and len(raw) <= s.st_size <= 65536
+        current = os.pread(fd, s.st_size, 0)
+        assert len(current) == s.st_size and current.startswith(raw), 'CRI log changed'
+        linked = os.stat(path, follow_symlinks=False)
+        assert (s.st_dev, s.st_ino) == (linked.st_dev, linked.st_ino)
+        assert s.st_size <= linked.st_size <= 65536 and os.path.realpath(path) == path
+        assert os.listdir(os.path.dirname(path)) == ['0.log'], 'rotated log window'
+        raw = current
+        left = log_deadline - time.monotonic()
+        if left <= 0 or raw and not re.fullmatch(first, raw):
+            assert (s.st_size, s.st_mtime_ns, s.st_ctime_ns) == (
+                linked.st_size, linked.st_mtime_ns, linked.st_ctime_ns), 'unstable CRI log'
+            break
+        if linked.st_size == s.st_size:
+            time.sleep(min(.05, left))
+finally:
+    os.close(fd)
+# Even on expiry, retain the incomplete read. The owner requires both exact frames.
+out = dict(path=path, device=s.st_dev, inode=s.st_ino, wall_ns=time.time_ns(),
+           bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest(),
+           data=base64.b64encode(raw).decode())
+with open('/proc/sys/kernel/random/boot_id') as f:
+    out['boot_id'] = f.read().strip()
+json.dump(out, sys.stdout, sort_keys=True)
+'''
+
+
 _STARTUP_TASKS = r'''
     sandboxes, pids = [], []
     if q['action'] == 'bind':
@@ -608,7 +649,14 @@ def _startup_wave_program(arm='runc-python'):
             "'start_ticks': process['start_ticks']}",
         )
         tasks += "        observe(WAMR_MAP, {'processes': processes})\n"
-    return program[:start]+tasks+program[stop:]
+    program = program[:start]+tasks+program[stop:]
+    if arm == 'shim-wasmer':
+        # Leave one second for final digest checks, including on an incomplete read.
+        program = 'START_LOG='+repr(_WASMER_START_LOG)+'\n'+program
+        program = program.replace(_STARTUP_LOG, _STARTUP_LOG.replace('READER', 'START_LOG'))
+        program = program.replace('exec(program,{})',
+            "exec(program,{'group_digest':group_digest,'log_deadline':deadline-1})")
+    return program
 
 
 DENSE_STARTUP_400_NATIVE = _startup_wave_program()
@@ -1845,8 +1893,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Read the exact current UID/attempt-zero CRI log, preserving its framing."""
         path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
         path += '/empty/0.log'
+        wasmer_start = self.dense_startup_400 and self.arm == 'shim-wasmer' and stage == 'started'
+        reader = _WASMER_START_LOG if wasmer_start else raw_trace.NATIVE
         row = analysis.decode(self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', reader),
             payload=canonical_json({'action': 'log', 'path': path})))
         raw = base64.b64decode(row['data'], validate=True)
         require(row['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'] and row['path'] == path

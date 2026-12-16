@@ -4214,8 +4214,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                 arm, runtime.raw_trace.NATIVE) if pid < 2000
                             else runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
                     metadata = pods[i]['metadata']
+                    reader = (runtime._WASMER_START_LOG if startup_400 and arm == 'shim-wasmer'
+                              else runtime.raw_trace.NATIVE)
                     observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
-                        runtime.raw_trace.NATIVE), {'action': 'log', 'path':
+                        reader), {'action': 'log', 'path':
                         '/var/log/pods/default_'+metadata['name']+'_'+metadata['uid']+
                         '/empty/0.log'})
                 observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
