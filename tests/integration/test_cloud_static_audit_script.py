@@ -3,6 +3,7 @@
 # pylint: disable=missing-function-docstring
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -26,33 +27,39 @@ class CloudStaticAuditTests(unittest.TestCase):
             self.assertTrue((audit.ROOT / required[key][-1]).is_file())
         self.assertEqual(required["whitespace"], ["git", "diff", "--check", "HEAD"])
 
-    def test_extra_checks_are_read_only_prerequisites(self):
-        suites = json.loads((audit.ROOT / "scripts/test/test_config.json").read_bytes())[
-            "test_suites"
-        ]
-        checks = audit.extra_checks(audit.ROOT)
-        for suite in suites.keys() - {"full"}:
-            command = checks[suite]
-            self.assertIn(suite, command)
-            self.assertTrue("--check-only" in command or "--check-prereqs" in command)
-            self.assertNotIn("scripts/test/run_smoke_host.sh", command)
-
-    def test_configured_probes_cannot_prime_or_run_during_offline_audit(self):
-        helper = "scripts/test/prime_local_registry_cache.py"
-        probes = [{"command": ["python3", helper, "--suite", "example"]}]
-        suites = {"example": {"prerequisites": {"checks": probes}}}
+    def test_extended_audit_only_adds_offline_lint_from_selected_python(self):
+        self.assertEqual(set(audit.LINT), {"yaml", "ansible"})
+        for name, module in (("yaml", "yamllint"), ("ansible", "ansiblelint")):
+            self.assertEqual(audit.LINT[name][:4], [*audit.PYTHON, "-m", module])
+        self.assertIn("--offline", audit.LINT["ansible"])
         with mock.patch.object(
-            Path, "read_bytes", return_value=json.dumps({"test_suites": suites})
+            Path, "read_text", return_value="ansible-core==1\nansible-lint==1"
+        ), mock.patch.object(audit.metadata, "version", return_value="1"), mock.patch.dict(
+            os.environ, PATH="/elsewhere/bin"
         ):
+            env = audit.lint_environment("ansible")
             self.assertEqual(
-                audit.extra_checks(audit.ROOT)["example"],
-                audit.PYTHON + [helper, "--check-only", "--suite", "example"],
+                env["PATH"].split(os.pathsep)[0], str(Path(audit.sys.executable).parent)
             )
+            self.assertEqual(os.environ["PATH"], "/elsewhere/bin")
+
+    def test_wrong_or_missing_tool_is_reported_without_invoking_it(self):
+        for name, result in (
+            ("yaml", ["0.0"]),
+            ("ansible", [audit.metadata.PackageNotFoundError()]),
+        ):
+            with self.subTest(name=name), mock.patch.object(
+                audit.metadata, "version", side_effect=result
+            ), mock.patch.object(subprocess, "run") as run:
+                check = audit.run_check(name, audit.LINT[name], required=False)
+                run.assert_not_called()
+                self.assertNotEqual(check["exit"], 0)
+                self.assertIn("requirements-dev.txt", check["output"][0])
 
     def test_new_audit_records_exact_source_and_failures(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(
             audit, "ROOT", Path(folder)
-        ), mock.patch.object(audit, "extra_checks", return_value={"lint": []}), mock.patch.object(
+        ), mock.patch.object(
             audit, "clean_revision", side_effect=["a" * 40, None, "b" * 40, "b" * 40]
         ):
 
@@ -75,6 +82,8 @@ class CloudStaticAuditTests(unittest.TestCase):
                 audit, "run_check", side_effect=lambda *a, required: {"exit": int(not required)}
             ), mock.patch.object(audit.sys, "argv", ["audit", "--extended"]):
                 self.assertEqual(audit.main(), 0)
+            latest = json.loads(max(reports.iterdir()).read_bytes())
+            self.assertEqual(set(latest["informational"]), set(audit.LINT))
             self.assertEqual(len(list(reports.iterdir())), 2)
             self.assertEqual(result, json.loads(path.read_bytes()))
 

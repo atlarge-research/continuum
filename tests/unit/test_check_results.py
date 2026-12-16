@@ -771,14 +771,13 @@ class OperationalPassTests(unittest.TestCase):
             "required": {
                 key: {"exit": 0, "command": cmd} for key, cmd in static_audit.REQUIRED.items()
             },
-            "informational": {"lint": {"exit": 1, "command": ["lint"]}},
+            "informational": {
+                key: {"exit": 1, "command": cmd} for key, cmd in static_audit.LINT.items()
+            },
         }
         self.report.write_text(json.dumps(self.audit))
         self.revision_check = self.enterContext(
             mock.patch.object(static_audit, "clean_revision", return_value=self.revision)
-        )
-        self.enterContext(
-            mock.patch.object(static_audit, "extra_checks", return_value={"lint": ["lint"]})
         )
         self.enterContext(
             mock.patch.object(check_results, "_read_canonical_result", side_effect=self.validated)
@@ -874,16 +873,22 @@ class OperationalPassTests(unittest.TestCase):
 
     def test_match_commands_to_the_recorded_audit_interpreter(self):
         self.audit["python"] = "/another/venv/bin/python3"
-        for check in self.audit["required"].values():
-            command = check["command"]
-            if command[0] == static_audit.PYTHON[0]:
-                check["command"] = [self.audit["python"], *command[1:]]
+        for group in ("required", "informational"):
+            for check in self.audit[group].values():
+                command = check["command"]
+                if command[0] == static_audit.PYTHON[0]:
+                    check["command"] = [self.audit["python"], *command[1:]]
         self.report.write_bytes(json.dumps(self.audit).encode())
         self.verify()
-        self.audit["required"]["tests"]["command"] = static_audit.REQUIRED["tests"]
-        self.report.write_bytes(json.dumps(self.audit).encode())
-        with self.assertRaisesRegex(ValueError, "inconsistent static check"):
-            self.verify()
+        for group, name in (("required", "tests"), ("informational", "ansible")):
+            command = self.audit[group][name]["command"]
+            self.audit[group][name]["command"] = [static_audit.PYTHON[0], *command[1:]]
+            self.report.write_bytes(json.dumps(self.audit).encode())
+            with self.subTest(group=group), self.assertRaisesRegex(
+                ValueError, "inconsistent static check"
+            ):
+                self.verify()
+            self.audit[group][name]["command"] = command
 
     def test_stale_failed_or_incomplete_audit(self):
         failed = {

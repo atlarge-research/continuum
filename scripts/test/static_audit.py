@@ -1,7 +1,9 @@
 """Run offline checks once and retain their exit codes and diagnostics outside Git."""
 
 import argparse
+from importlib import metadata
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -34,6 +36,16 @@ REQUIRED = {
     "claims": PYTHON + ["scripts/test/check_release_claims.py"],
     "suites": PYTHON + ["scripts/test/run_tests.py", "--list-suites"],
 }
+LINT_PATHS = [
+    "playbooks",
+    "roles",
+    "application/image_classification/launch_benchmark_kubernetes.yml",
+    "application/text_translation/launch_benchmark_kubernetes.yml",
+]
+LINT = {
+    "yaml": PYTHON + ["-m", "yamllint", "-c", "sysconfig/yamllint.yml", "configs", *LINT_PATHS],
+    "ansible": PYTHON + ["-m", "ansiblelint", "--offline", "-c", ".ansible-lint", *LINT_PATHS],
+}
 
 
 def clean_revision(root):
@@ -54,48 +66,27 @@ def clean_revision(root):
     return None
 
 
-def extra_checks(root):
-    """Keep local lint and host readiness informational. Never launch host verification."""
-    paths = [
-        "playbooks",
-        "roles",
-        "application/image_classification/launch_benchmark_kubernetes.yml",
-        "application/text_translation/launch_benchmark_kubernetes.yml",
-    ]
-    checks = {
-        "yaml": ["yamllint", "-c", "sysconfig/yamllint.yml", "configs", *paths],
-        "ansible": [
-            "env",
-            "XDG_CACHE_HOME=/tmp/continuum-xdg-cache",
-            "ANSIBLE_LOCAL_TEMP=/tmp/continuum-ansible-local",
-            "ANSIBLE_REMOTE_TEMP=/tmp/continuum-ansible-remote",
-            "ansible-lint",
-            "-c",
-            ".ansible-lint",
-            *paths,
-        ],
+def lint_environment(name):
+    """Use only the selected interpreter's tools, including Ansible subprocesses."""
+    packages = ("yamllint",) if name == "yaml" else ("ansible-core", "ansible-lint")
+    pins = {
+        line.split("==")[0]: line
+        for file in ("requirements.txt", "requirements-dev.txt")
+        for line in (ROOT / file).read_text(encoding="utf-8").splitlines()
+        if "==" in line
     }
-    suites = json.loads((root / "scripts/test/test_config.json").read_bytes())["test_suites"]
-    for name, suite in suites.items():
-        if name == "full":
-            continue
-        probes = suite.get("prerequisites", {}).get("checks", [])
-        if probes:
-            # Never forward a configurable host command to the offline audit.
-            checks[name] = PYTHON + [
-                "scripts/test/prime_local_registry_cache.py",
-                "--check-only",
-                "--suite",
-                name,
-            ]
-        else:
-            checks[name] = PYTHON + [
-                "scripts/test/run_tests.py",
-                "--check-prereqs",
-                "--suite",
-                name,
-            ]
-    return checks
+    for package in packages:
+        try:
+            installed = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            installed = "missing"
+        if pins.get(package) != f"{package}=={installed}":
+            raise ValueError(
+                f"Skipped {name} lint. Found {package} {installed}. "
+                f"Use the environment from requirements-dev.txt ({pins.get(package, package)})."
+            )
+    path = os.pathsep.join((str(Path(sys.executable).parent), os.environ.get("PATH", "")))
+    return {**os.environ, "PATH": path}
 
 
 def run_check(name, command, *, required):
@@ -105,6 +96,7 @@ def run_check(name, command, *, required):
         result = subprocess.run(
             command,
             cwd=ROOT,
+            env=lint_environment(name) if name in LINT else None,
             check=False,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -112,10 +104,10 @@ def run_check(name, command, *, required):
             errors="replace",
         )
         code, output = result.returncode, result.stdout
-    except OSError as error:
+    except (OSError, ValueError) as error:
         code, output = 127, str(error)
     tail = output.splitlines()[-160:]
-    if code and required:
+    if code:
         print("\n".join(tail))
     print(
         name,
@@ -129,7 +121,7 @@ def main():
     """A dirty tree can pass development checks, but cannot supply candidate proof."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--extended", action="store_true", help="include lint and local prerequisites"
+        "--extended", action="store_true", help="include offline YAML and Ansible lint"
     )
     args = parser.parse_args()
     started = time.time_ns()
@@ -141,7 +133,7 @@ def main():
         checks = {k: run_check(k, cmd, required=True) for k, cmd in REQUIRED.items()}
         extra = {}
         if args.extended:
-            extra = {k: run_check(k, cmd, required=False) for k, cmd in extra_checks(ROOT).items()}
+            extra = {k: run_check(k, cmd, required=False) for k, cmd in LINT.items()}
         json.dump(
             {
                 "checkout": str(ROOT),

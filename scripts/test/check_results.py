@@ -597,7 +597,7 @@ def _check_audit(root, report, revision):
         raise ValueError("missing absolute audit interpreter")
     for group, commands in (
         ("required", static_audit.REQUIRED),
-        ("informational", static_audit.extra_checks(root)),
+        ("informational", static_audit.LINT),
     ):
         checks = data[group]
         if checks.keys() != commands.keys():

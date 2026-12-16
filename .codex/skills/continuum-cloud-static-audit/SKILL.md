@@ -13,6 +13,6 @@ scripts/test/run_cloud_static_audit.sh
 
 The required checks are compilation, three shell syntax checks, Git whitespace, one combined unittest discovery (including live suite selections and the historical CFG inventory), documentation links and paths, explicit support claims and suite listing. The command prints status and writes ignored JSON under `logs/cloud_static_audit/`. Read the failed check’s output. Negative test messages can be expected.
 
-Add `--extended` for the release baseline with informational YAML and Ansible lint and local prerequisites. Check applicable changed-file lint separately. Use the exact clean extended report and two private pass roots for [candidate verification](../../../docs/guides/smoke_runner_isolation.md#candidate-evidence). A static pass cannot qualify runtime support.
+Add `--extended` for the release baseline with offline YAML and Ansible lint. Use the Python 3.12 environment from `requirements-dev.txt` and installed collections. Check host readiness separately before live runs. Check applicable changed-file lint separately. Use the exact clean extended report and two private pass roots for [candidate verification](../../../docs/guides/smoke_runner_isolation.md#candidate-evidence). A static pass cannot qualify runtime support.
 
 Do not start VMs through this skill. For approved physical-host work use continuum-smoke-host-runner and `docs/guides/smoke_runner_isolation.md`.

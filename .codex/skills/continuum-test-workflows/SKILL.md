@@ -18,7 +18,7 @@ python3 scripts/test/run_tests.py --list-suites
 python3 scripts/test/run_tests.py --check-prereqs --suite smoke
 ```
 
-Use focused tests while editing. For broad verification the audit runs combined discovery once. Add `--extended` for informational lints and local prerequisites before candidate runs. Inspect its JSON report. Use the qualified Python 3.12 environment. Check private results separately as described in [candidate evidence](../../../docs/guides/smoke_runner_isolation.md#candidate-evidence).
+Use focused tests while editing. For broad verification the audit runs combined discovery once. Add `--extended` for informational offline lint with `requirements-dev.txt`. Check live prerequisites on the selected host. Inspect its JSON report. Use the qualified Python 3.12 environment. Check private results separately as described in [candidate evidence](../../../docs/guides/smoke_runner_isolation.md#candidate-evidence).
 
 ## VM-backed work
 
