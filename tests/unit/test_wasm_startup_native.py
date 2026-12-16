@@ -1,4 +1,4 @@
-"""Bounded read-only child waves for the exact Python startup400 observer."""
+"""Bounded read-only observations for dense startup."""
 
 import base64
 import contextlib
@@ -421,6 +421,8 @@ def observe(program, request):
             runtime.DENSE_STARTUP_400_WASMTIME_NATIVE.encode()).hexdigest(),
             'eb34f66eda45fb03ad30bfa83481539c1488cf04bce666c5f0b5aaec209e5664')
         for arm, observer, executable, mapping in (
+                ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
+                 runtime.DENSE_GROUP_WASMEDGE_EXECUTABLE, runtime.DENSE_GROUP_WASMEDGE_PROCESS),
                 ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_GROUP,
                  runtime.DENSE_GROUP_WAMR_EXECUTABLE, runtime.DENSE_GROUP_WAMR_PROCESS),
                 ('crun-wasmtime', runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
@@ -429,7 +431,10 @@ def observe(program, request):
                 self._check_mapped_group(arm, observer, executable, mapping)
 
     def _check_mapped_group(self, arm, observer, executable, mapping):
-        for inline in (runtime.DENSE_GROUP_CENSUS, executable, mapping):
+        edge = arm == 'crun-wasmedge'
+        widths = (1, 4, 5, 8) if edge else (9, 24)
+        census = runtime.DENSE_WASMEDGE_CENSUS if edge else runtime.DENSE_GROUP_CENSUS
+        for inline in (census, executable, mapping):
             self.assertIn(repr(inline), observer)
             self.assertIn("group_digest(", inline)
             compile(inline, '<grouped-reader>', 'exec')
@@ -437,9 +442,10 @@ def observe(program, request):
             self.assertIn("0<info.st_size<=8*1024*1024", mapping)
             self.assertIn(runtime.wamr.PREFIX+'/lib/libiwasm.so', mapping)
             self.assertIn(runtime.wamr.PREFIX+'/bin/crun', executable)
-        self.assertEqual(runtime.DENSE_GROUP_CENSUS.count("digest=h.hexdigest()"), 1)
+        self.assertEqual(census.count("digest=h.hexdigest()"), 1)
         self.assertNotIn("group_digest", runtime.DENSE_GROUP_RUNTIME)
-        self.assertIn("deadline=time.monotonic()+30;remaining=3*1024*1024", observer)
+        budget = "+15;remaining=1024*1024" if edge else "+30;remaining=3*1024*1024"
+        self.assertIn("deadline=time.monotonic()"+budget, observer)
         self.assertIn("len(q['sandboxes'])<=24", runtime.DENSE_GROUP_RUNTIME)
         self.assertIn("len(q['processes'])<=72", runtime.DENSE_GROUP_RUNTIME)
         stub = """
@@ -485,7 +491,7 @@ def observe(program, request):
                     os.fstat(closed[0])
                 return result
 
-        for width in (9, 24):
+        for width in widths:
             result = observe(width)
             self.assertNotIn('error_type', result)
             self.assertEqual(result['digest_reads'], width)
@@ -500,18 +506,93 @@ def observe(program, request):
                 self.assertEqual(rows[7*(end-1)+1+i], ['map', {'processes': {
                     f'{pid:064x}': {'pid': pid, 'start_ticks': pid+10}
                     for pid in range(first, end)}}])
-        failed = observe(9, fail_close=True)
+        failed = observe(widths[0], fail_close=True)
         self.assertEqual(failed['error_type'], 'OSError')
         self.assertNotIn('digest_reads', failed)
-        failed = observe(24, expired=5)
+        failed = observe(widths[-1], expired=5)
         self.assertNotIn('digest_reads', failed)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
         self.assertEqual(failed['records'][-1], ['exe', {'action': 'process', 'pid': 5}])
         other = 'crun-wasmtime' if arm == 'crun-wamr' else 'crun-wamr'
-        for options in ({'width': 8}, {'width': 25}, {'width': 9, 'action': 'logs'},
-                        {'width': 9, 'route': other}):
+        for options in ({'width': widths[0]-1}, {'width': widths[-1]+1},
+                        {'width': widths[0], 'action': 'logs'},
+                        {'width': widths[0], 'route': other}):
             with self.subTest(options=options), self.assertRaises(AssertionError):
                 observe(**options)
+
+    def test_wasmedge_shim100_checks_all_live_generations_before_logs(self):
+        """Bind both task handles and the final shim census before the first log read."""
+        arm = 'shim-wasmedge'
+        observer = runtime.DENSE_SHIM_WASMEDGE_BIND_NATIVE
+        for inline in (runtime.DENSE_SHIM_WASMEDGE_CENSUS, runtime.DENSE_SHIM_WASMEDGE_READER):
+            compile(inline, '<wasmedge-reader>', 'exec')
+            self.assertIn(repr(inline), observer)
+            self.assertIn('group_digest(', inline)
+        self.assertIn('deadline=time.monotonic()+15;remaining=1024*1024', observer)
+        stub = """
+def external_wave(calls):
+    assert 1 <= len(calls) <= 4
+    out['records'].extend(calls)
+    return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)+
+                      (100 if 'inspectp' in args else 0)}} for args in calls]
+def external(args):
+    out['records'].append(args)
+def observe(program, request):
+    assert program == (RUNTIME if request['action']=='runtime' else READER)
+    out['records'].append(request)
+    if request.get('pid') == expired:
+        raise FileNotFoundError('expired')
+"""
+        tail = observer.index('\ntry:', observer.index('def observe('))
+        program = compile(observer[:tail]+stub+observer[tail:], '<shim-waves>', 'exec')
+        pods = [{'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
+                 'container_id': f'{i:064x}'} for i in range(1, 10)]
+        for width in (1, 4, 5, 8):
+            request = {'action': 'bind', 'arm': arm, 'pods': pods[:width]}
+            rows = self._run_observer(program, request, expired=-1)['records']
+            self.assertEqual(len(rows), 7*width+3)
+            self.assertEqual(rows[-width-2][-2:], ['tasks', 'list'])
+            census = rows[-width-1]
+            self.assertEqual(census['shim_path'], runtime.wamr.check_runtime.shim_spec(arm)['path'])
+            self.assertEqual(census['task_pids'], list(range(1, width+1)))
+            self.assertEqual(census['sandboxes'], [row['container_id'] for row in pods[:width]])
+            self.assertEqual([r['pid'] for r in rows if isinstance(r, dict) and 'pid' in r],
+                             [pid for i in range(1, width+1) for pid in (i, i+100)])
+            self.assertEqual([r['action'] for r in rows[-width:]], ['log']*width)
+        failed = self._run_observer(program, request, expired=5)
+        self.assertEqual(failed['error_type'], 'FileNotFoundError')
+        self.assertNotIn('digest_reads', failed)
+        for change in ({'action': 'logs'}, {'arm': 'shim-wasmer'}, {'pods': pods}, {'pods': []}):
+            with self.subTest(change=change), self.assertRaises(AssertionError):
+                self._run_observer(program, {**request, **change}, expired=-1)
+
+    def test_wasmedge100_limits_digest_sharing_to_bindings(self):
+        """Retain the eight-Pod limit and a separate terminal reader for each route."""
+        for arm, live, terminal, reads in (
+                ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
+                 runtime.DENSE_WASMEDGE_NATIVE, 33),
+                ('shim-wasmedge', runtime.DENSE_SHIM_WASMEDGE_BIND_NATIVE,
+                 runtime.DENSE_SHIM_WASMEDGE_NATIVE, 25)):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.arm, run.count, run.serial = arm, 100, 1
+                rows = [pod_reply(run, i) for i in range(9)]
+                reply = run.save('command-0001.stdout', b'{"records":[{}]}')
+                with patch.object(run, 'command', return_value=reply) as command:
+                    run.dense_capture(rows[:8], 'logs')
+                    self.assertEqual(command.call_args.args[1][-1], terminal)
+                    for digest_reads in (None, float(reads), reads+1):
+                        command.return_value = json.dumps({
+                            'records': [{}], 'digest_reads': digest_reads}).encode()
+                        with self.assertRaisesRegex(ValueError, 'digest'):
+                            run.dense_capture(rows[:8], 'bind')
+                    command.return_value = json.dumps({
+                        'records': [{}], 'digest_reads': reads}).encode()
+                    run.dense_capture(rows[:8], 'bind')
+                    self.assertEqual(command.call_args.args[1][-1], live)
+                    self.assertEqual(command.call_args.kwargs['timeout'], 20)
+                    with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                        run.dense_capture(rows, 'bind')
 
     def test_large_stdout_is_exclusive_to_the_grouped_crun_worker(self):
         """Only the exact grouped worker command gets the larger stdout allowance."""
