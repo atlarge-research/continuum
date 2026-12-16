@@ -420,20 +420,25 @@ def observe(program, request):
         self.assertEqual(hashlib.sha256(
             runtime.DENSE_STARTUP_400_WASMTIME_NATIVE.encode()).hexdigest(),
             'eb34f66eda45fb03ad30bfa83481539c1488cf04bce666c5f0b5aaec209e5664')
-        for arm, observer, executable, mapping in (
-                ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
-                 runtime.DENSE_GROUP_WASMEDGE_EXECUTABLE, runtime.DENSE_GROUP_WASMEDGE_PROCESS),
-                ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_GROUP,
+        for arm, small, group, executable, mapping in (
+                ('crun-wamr', None, runtime.DENSE_STARTUP_400_WAMR_GROUP,
                  runtime.DENSE_GROUP_WAMR_EXECUTABLE, runtime.DENSE_GROUP_WAMR_PROCESS),
-                ('crun-wasmtime', runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
-                 runtime.DENSE_GROUP_EXECUTABLE, runtime.DENSE_GROUP_WASMTIME_PROCESS)):
+                ('crun-wasmtime', None, runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
+                 runtime.DENSE_GROUP_EXECUTABLE, runtime.DENSE_GROUP_WASMTIME_PROCESS),
+                ('crun-wasmer', runtime.DENSE_WASMER_BIND_NATIVE,
+                 runtime.DENSE_STARTUP_400_WASMER_GROUP, runtime.DENSE_GROUP_WASMER_EXECUTABLE,
+                 runtime.DENSE_GROUP_WASMER_PROCESS),
+                ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
+                 runtime.DENSE_STARTUP_400_WASMEDGE_GROUP, runtime.DENSE_GROUP_WASMEDGE_EXECUTABLE,
+                 runtime.DENSE_GROUP_WASMEDGE_PROCESS)):
             with self.subTest(arm=arm):
-                self._check_mapped_group(arm, observer, executable, mapping)
+                self._check_mapped_group(arm, group, executable, mapping)
+                if small:
+                    self._check_mapped_group(arm, small, executable, mapping, short=True)
 
-    def _check_mapped_group(self, arm, observer, executable, mapping):
-        edge = arm == 'crun-wasmedge'
-        widths = (1, 4, 5, 8) if edge else (9, 24)
-        census = runtime.DENSE_WASMEDGE_CENSUS if edge else runtime.DENSE_GROUP_CENSUS
+    def _check_mapped_group(self, arm, observer, executable, mapping, *, short=False):
+        widths = (1, 4, 5, 8) if short else (9, 24)
+        census = runtime.DENSE_CACHED_CENSUS if short else runtime.DENSE_GROUP_CENSUS
         for inline in (census, executable, mapping):
             self.assertIn(repr(inline), observer)
             self.assertIn("group_digest(", inline)
@@ -442,9 +447,15 @@ def observe(program, request):
             self.assertIn("0<info.st_size<=8*1024*1024", mapping)
             self.assertIn(runtime.wamr.PREFIX+'/lib/libiwasm.so', mapping)
             self.assertIn(runtime.wamr.PREFIX+'/bin/crun', executable)
+        if arm in ('crun-wasmer', 'crun-wasmedge'):
+            size = 42564312 if arm == 'crun-wasmer' else 85256016
+            spec = runtime.wamr.check_runtime.crun_spec(arm)
+            self.assertIn(f'info.st_size=={size}', mapping)
+            self.assertIn(spec['prefix']+'/lib/'+spec['library'], mapping)
+            self.assertIn(spec['prefix']+'/bin/crun', executable)
         self.assertEqual(census.count("digest=h.hexdigest()"), 1)
         self.assertNotIn("group_digest", runtime.DENSE_GROUP_RUNTIME)
-        budget = "+15;remaining=1024*1024" if edge else "+30;remaining=3*1024*1024"
+        budget = "+15;remaining=1024*1024" if short else "+30;remaining=3*1024*1024"
         self.assertIn("deadline=time.monotonic()"+budget, observer)
         self.assertIn("len(q['sandboxes'])<=24", runtime.DENSE_GROUP_RUNTIME)
         self.assertIn("len(q['processes'])<=72", runtime.DENSE_GROUP_RUNTIME)
@@ -599,7 +610,15 @@ def observe(program, request):
         group = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
         original = runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
         wamr = runtime.DENSE_STARTUP_400_WAMR_GROUP
+        wasmer = runtime.DENSE_STARTUP_400_WASMER_GROUP
+        edge = runtime.DENSE_STARTUP_400_WASMEDGE_GROUP
         for count, memory, arm, worker, program, allowed in (
+                (400, False, 'crun-wasmer', True, wasmer, True),
+                (400, False, 'crun-wasmedge', True, edge, True),
+                (400, False, 'crun-wasmer', True, edge, False),
+                (400, False, 'crun-wasmedge', False, edge, False),
+                (400, False, 'crun-wasmedge', True, runtime.DENSE_WASMEDGE_BIND_NATIVE, False),
+                (100, False, 'crun-wasmer', True, wasmer, False),
                 (400, False, 'crun-wamr', True, wamr, True),
                 (400, False, 'crun-wamr', False, wamr, False),
                 (400, False, 'crun-wamr', True, runtime.DENSE_STARTUP_400_WAMR_NATIVE, False),
@@ -632,23 +651,28 @@ def observe(program, request):
 
     def test_grouped_crun_owner_keeps_terminal_and_memory_bounds(self):
         """Limit the larger envelope to the live startup action."""
-        for arm, small, group in (
+        for arm, small, group, terminal in (
                 ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_NATIVE,
-                 runtime.DENSE_STARTUP_400_WAMR_GROUP),
+                 runtime.DENSE_STARTUP_400_WAMR_GROUP, runtime.DENSE_STARTUP_400_WAMR_NATIVE),
                 ('crun-wasmtime', runtime.DENSE_STARTUP_400_WASMTIME_NATIVE,
-                 runtime.DENSE_STARTUP_400_WASMTIME_GROUP)):
+                 runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
+                 runtime.DENSE_STARTUP_400_WASMTIME_NATIVE),
+                ('crun-wasmer', runtime.DENSE_WASMER_BIND_NATIVE,
+                 runtime.DENSE_STARTUP_400_WASMER_GROUP, runtime.DENSE_WASMER_NATIVE),
+                ('crun-wasmedge', runtime.DENSE_WASMEDGE_BIND_NATIVE,
+                 runtime.DENSE_STARTUP_400_WASMEDGE_GROUP, runtime.DENSE_WASMEDGE_NATIVE)):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.arm, run.count = arm, 400
-                self._check_group_bounds(run, small, group)
+                self._check_group_bounds(run, small, group, terminal)
 
-    def _check_group_bounds(self, run, small, group):
+    def _check_group_bounds(self, run, small, group, terminal):
         rows = [pod_reply(run, index) for index in range(25)]
         run.serial = 1
         reply = run.save('command-0001.stdout', b'{"records":[{}]}')
         with patch.object(run, 'command', return_value=reply) as command:
             for width in (8, 9, 24):
-                if width > 8:
+                if width > 8 or small != terminal:
                     with self.assertRaisesRegex(ValueError, 'digest'):
                         run.dense_capture(rows[:width], 'bind')
                     command.return_value = json.dumps({
@@ -656,8 +680,9 @@ def observe(program, request):
                 run.dense_capture(rows[:width], 'bind')
                 self.assertEqual(command.call_args.args[1][-1], group if width > 8 else small)
                 self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
+            command.return_value = reply
             run.dense_capture(rows[:8], 'logs')
-            self.assertEqual(command.call_args.args[1][-1], small)
+            self.assertEqual(command.call_args.args[1][-1], terminal)
             command.return_value = json.dumps({'records': [{}]*193}).encode()
             with self.assertRaisesRegex(ValueError, 'incomplete'):
                 run.dense_capture(rows[:24], 'bind')

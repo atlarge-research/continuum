@@ -11,7 +11,8 @@ from resource_manager.owned_plan import ModuleInvocation
 OPTIONS = {'arm': 'runc-python', 'pods': 10, 'pass': 'startup', 'sleep_time': 60}
 MEMORY_OPTIONS = {**OPTIONS, 'pass': 'memory', 'sleep_time': 6000}
 DENSE_ARMS = ('runc-python', 'crun-wamr')
-DENSE_STARTUP_400_ARMS = (*DENSE_ARMS, 'crun-wasmtime')
+MAPPED_CRUN_ARMS = ('crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge')
+DENSE_STARTUP_400_ARMS = ('runc-python', *MAPPED_CRUN_ARMS)
 DENSE_STARTUP_100_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
                           'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
 CRUN_STOCK_MEMORY_ARMS = ('crun-wasmedge', 'crun-wasmtime')

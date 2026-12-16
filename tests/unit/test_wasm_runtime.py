@@ -148,6 +148,27 @@ class WasmRuntimeTests(unittest.TestCase):
             self.assertEqual(phase.images[0].platform, 'linux/amd64')
             self.assertEqual(locked.experiment.benchmark.config['pods'], 100)
 
+    def test_loaded_crun_rejects_path_spec_and_snapshotter_overrides(self):
+        from modules.software.wasm_runtime import check_runtime, runtime
+
+        for arm in ('crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
+            annotations = [] if arm == 'crun-python' else ['module.wasm.image/variant']
+            route = {'runtimeType': 'io.containerd.runc.v2', 'PodAnnotations': annotations,
+                     'options': {'BinaryName': check_runtime.crun_spec(arm)['wrapper'],
+                                 'SystemdCgroup': True}}
+            live = {'config': {'containerd': {'defaultRuntimeName': 'runc',
+                    'snapshotter': 'overlayfs', 'runtimes': {arm: route}}}}
+            runtime.check_loaded(live, arm=arm)
+            route.update(runtimePath='', runtimeEngine='', runtimeRoot='', baseRuntimeSpec='',
+                         snapshotter='overlayfs')
+            runtime.check_loaded(live, arm=arm)
+            for field in ('runtimePath', 'runtimeEngine', 'runtimeRoot', 'baseRuntimeSpec',
+                          'snapshotter'):
+                for value in (None, False, 'devmapper' if field == 'snapshotter' else '/other'):
+                    with self.subTest(arm=arm, field=field, value=value), \
+                            patch.dict(route, {field: value}), self.assertRaises(ValueError):
+                        runtime.check_loaded(live, arm=arm)
+
     def test_crun_python_exact_recovered_native_route_never_loads_engine(self):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime as checker
         pins = {'crun_python': {'path': '/private/crun_exec',
@@ -874,6 +895,10 @@ class WasmRuntimeTests(unittest.TestCase):
                      'PodAnnotations': [], 'ContainerAnnotations': []}
             if mode[0] == 'path':
                 route['runtimePath'] = '/usr/bin/foreign-shim'
+            elif mode[0] == 'runtime-engine':
+                route['runtimeEngine'] = '/usr/bin/other'
+            elif mode[0] == 'snapshotter':
+                route['snapshotter'] = 'devmapper'
             elif mode[0] == 'options':
                 route['options'] = {'BinaryName': '/usr/bin/crun', 'SystemdCgroup': True}
             elif mode[0] == 'annotation':
@@ -888,7 +913,8 @@ class WasmRuntimeTests(unittest.TestCase):
             addon.after_action(0)
             addon.after_action(1)
             for fault in ('hash', 'executable', 'path', 'options', 'annotation', 'pause',
-                          'class', 'engine', 'mode', 'receipt-path'):
+                          'snapshotter', 'class', 'runtime-engine', 'engine', 'mode',
+                          'receipt-path'):
                 mode[0] = fault
                 with self.subTest(fault=fault), self.assertRaises(ValueError):
                     addon.after_action(1 if fault == 'class' else 0)

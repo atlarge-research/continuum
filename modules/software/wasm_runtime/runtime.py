@@ -349,26 +349,28 @@ def prepare(context):
 def check_loaded(live, *, arm='crun-wamr'):
     """Compare effective fields without treating normal containerd defaults as extra changes."""
     cri = live['config']['containerd']
-    if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
-        shim = check_runtime.shim_spec(arm)
-        route = cri['runtimes'][shim['handler']]
-        require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
-                and route['runtimeType'] == shim['runtime_type']
-                and route['runtimePath'] == shim['path']
+    shim = (check_runtime.shim_spec(arm)
+            if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else None)
+    require(shim is not None or arm in ('crun-python', 'crun-wamr', 'crun-wasmtime',
+                                        'crun-wasmer', 'crun-wasmedge'),
+            'Unsupported Wasm runtime arm')
+    route = cri['runtimes'][shim['handler'] if shim else arm]
+    require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
+            and route.get('snapshotter', '') in ('', 'overlayfs')
+            and route.get('runtimePath', '') == (shim['path'] if shim else '')
+            and all(route.get(key, '') == '' for key in (
+                'runtimeEngine', 'runtimeRoot', 'baseRuntimeSpec'))
+            and route.get('ContainerAnnotations', []) == [], 'Active Wasm handler differs')
+    if shim:
+        require(route['runtimeType'] == shim['runtime_type']
                 and route.get('PodAnnotations', []) == []
-                and route.get('ContainerAnnotations', []) == []
                 and route.get('options') in (None, {}), 'Active Wasm shim handler differs')
         return
-    require(arm in ('crun-python', 'crun-wamr', 'crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'),
-            'Unsupported Wasm runtime arm')
-    route = cri['runtimes'][arm]
-    require(cri['defaultRuntimeName'] == 'runc' and cri['snapshotter'] == 'overlayfs'
-            and route['runtimeType'] == 'io.containerd.runc.v2'
+    require(route['runtimeType'] == 'io.containerd.runc.v2'
             and route['PodAnnotations'] == ([] if arm == 'crun-python'
                                             else ['module.wasm.image/variant'])
-            and route.get('ContainerAnnotations', []) == []
             and route['options']['BinaryName'] == check_runtime.crun_spec(arm)['wrapper']
-            and route['options']['SystemdCgroup'] is True, 'Active WAMR handler differs')
+            and route['options']['SystemdCgroup'] is True, 'Active crun handler differs')
 
 
 RUNTIME = SoftwareRuntime('wasm_runtime', preflight, base_recipe, prepare)
