@@ -28,7 +28,7 @@ from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
-from modules.benchmarks.wasm_memory import metrics_producer
+from modules.benchmarks.wasm_memory import metrics_producer, startup_session
 from modules.benchmarks.wasm_memory.descriptor import (
     CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS,
     MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS, STARTUP_ARMS,
@@ -938,6 +938,7 @@ _STARTUP_GROUPS = {
     'runc-python': DENSE_STARTUP_400_PYTHON_GROUP,
     'crun-python': _startup_group(DENSE_CRUN_PYTHON_BIND_NATIVE),
     **{arm: _startup_group(_SHIM_WAVES[arm], _SHIM_GROUP_CENSUS[arm]) for arm in SHIM_ARMS}}
+WASMER_BINDINGS = (_CACHED_BIND['shim-wasmer'], _STARTUP_GROUPS['shim-wasmer'])
 
 # A live shim task can precede its application's first CRI frames. Observe all
 # current task identities first and retain the same one exact log read per Pod.
@@ -1446,6 +1447,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     dense_cleanup_started: bool = False
     dense_cleanup_deadline: Optional[float] = None
     command_ledger_bytes: int = 0
+    binding_session: startup_session.Session | None = None
     deadline: float = field(default_factory=lambda: time.monotonic()+600)
 
     @property
@@ -1549,6 +1551,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'Metrics producer receipt bound exceeded')
         self.producer_bytes += size
 
+    def ssh_argv(self, guest, arguments):
+        """Use only the admitted guest trust file and identity for this invocation."""
+        return ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
+                str(self.deployment.ssh_key), '--',
+                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+
+    def _capture(self, guest, arguments, payload, timeout, **transport):
+        if (self.dense_startup_400 and self.arm == 'shim-wasmer' and guest == self.worker
+                and tuple(arguments[:-1]) == startup_session.PREFIX
+                and arguments[-1] in WASMER_BINDINGS):
+            require(self.binding_session is not None, 'missing binding session')
+            return self.binding_session.capture(arguments, payload, timeout, **transport)
+        return execution.capture(self.ssh_argv(guest, arguments), payload, timeout, **transport)
+
     def command(self, guest, arguments, *, payload=None, timeout=30, producer=False):
         """Use existing capture and preserve raw streams/status before strict validation."""
         if producer:
@@ -1586,9 +1602,6 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(remaining > 0, 'native work deadline expired')
         if payload is not None:
             self.save(name+'.stdin', payload, producer=producer)
-        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
-                str(self.deployment.ssh_key), '--',
-                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
         transport = {}
         stdout = {'producer': producer}
         if producer and self.dense_producer:
@@ -1626,7 +1639,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             timing.update(receipt=name, capture_failure=False, capture_begin_ns=time.monotonic_ns())
         try:
             try:
-                code, output, error = execution.capture(argv, payload, limit_seconds, **transport)
+                code, output, error = self._capture(
+                    guest, arguments, payload, limit_seconds, **transport)
             finally:
                 if timing is not None:
                     timing['capture_end_ns'] = time.monotonic_ns()
@@ -1646,6 +1660,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     failure.add_note(f'{name}{suffix} unavailable: {error}')
             if timing is not None:
                 timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
+            cause = getattr(failure, '__cause__', None)
+            if isinstance(cause, BaseException) and not isinstance(cause, Exception):
+                for note in getattr(failure, '__notes__', ()):
+                    cause.add_note(note)
+                # Pylint infers the __cause__ descriptor despite the BaseException check.
+                raise cause from None  # pylint: disable=raising-non-exception
             raise
         if producer:
             record_result(code)
@@ -2505,6 +2525,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(self.get_job() is None and analysis.decode(self.kube(
             'get', 'pods', '-l', selector, '-o', 'json'))['items'] == [],
             'dense workload already exists')
+        if self.binding_session is not None:
+            self.binding_session.start()
         self.attempted = True
         reference_boot = owner_boot()
         before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -2558,6 +2580,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         self.timed_startup_bind(batch, pod_list)
                     else:
                         self.dense_bind(batch)
+                if pending and self.binding_session is not None and len(self.cri) == self.count:
+                    self.binding_session.finish()
                 if succeeded == self.count:
                     require(len(rows) == self.count and all(row['status']['phase'] == 'Succeeded'
                             for row in rows), 'dense terminal Pod union differs')
@@ -3458,7 +3482,10 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             run.dense_idle_empty = run.dense_memory_empty()
         run.snapshot('baseline')
         status = 'execution_failed'
-        run.execute()
+        if run.dense_startup_400 and run.arm == 'shim-wasmer':
+            startup_session.execute(run, WASMER_BINDINGS)
+        else:
+            run.execute()
         run.node_identities()
         if producer_image is not None and dense_capture is None:
             producer_after = metrics_producer.capture(run, *producer_image)
@@ -3496,6 +3523,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         roles = {100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}.get(count, MEMORY_ROLES)
     else:
         roles = {100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}.get(count, ROLES)
+        if count == 400 and experiment.benchmark.config['arm'] == 'shim-wasmer':
+            roles = (*roles, startup_session.ROLE)
     if dense_capture is not None:
         roles = (*roles, metrics_producer.DENSE_ROLE)
     elif producer_image is not None:

@@ -2,11 +2,11 @@
 
 ## Current position
 
-BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `7679744`. Check the current diff, source and worktree before using it.
+BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `dc26eb1`. Check the current diff, source and worktree before using it.
 
 **Next task · WASM-STUDY · shim/Wasmer at 400 Pods**
 
-Retry [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) with the bounded wait for original application output. Check both the short and grouped observers against the native ledger.
+Retry [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) with one [foreground worker connection](projects/wasm-memory.md#startup-evidence) for live bindings. Verify the per-command ledger and session receipt together. A lost session fails the run.
 
 Use [fresh admission](guides/smoke_runner_isolation.md#canonical-multi-host-admission) for each run. Verify 400 original starts, zero-exit completions and all process absences. Check workload cleanup and VM teardown independently.
 
@@ -67,7 +67,7 @@ Resume the active problem first. Work serially in the order below and revisit pr
 | **COL-RUN** | COL-ART, BENCH, SOFT | ✓ [R03 call_1](projects/columbo.md) replayed six bounded events on `ca46e11`. | Repeat clean-cache case with all six finite current-Pod times and bounds, annotated output, readiness and cleanup. |
 | **KATA** | SOFT, COL-ART, BENCH | Partial · [R04](projects/kube_kata_on_continuum.md) exercised devmapper reboot and 100-Pod QEMU/overlayfs. Repeat bounded 47/48 producer values. | Resolve clock and producer gaps. Verify runc, both hypervisors, nested KVM, guest-owned storage, retry, independent R04 traces, four CSV families and teardown. |
 | **WASM-RT** | SOFT, BENCH, IMAGE | ✓ [All nine R12 arms](development/reproduction_inventory.md#r12-webassembly-paper) passed ten-Pod startup on the runc/overlayfs cohort. | Verify each engine, shim and Python control independently with pinned native identities. Check worker memory, slots, CNI and cache isolation at density. |
-| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 26/27 functional startup passes and eight discrete memory inputs. [Shim/Wasmer tests](../tests/unit/test_wasm_startup_native.py) checked delayed writes, file changes and expiry within one batch deadline. Simulated replay of saved responses accepted 57 complete starts and rejected the batch with seven empty logs. | Retry shim/Wasmer at 400 Pods. Qualify startup timing, concurrent membership, both memory sources and cleanup. Regenerate Figures 3–10. |
+| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 26/27 functional startup passes and eight discrete memory inputs. Two further shim/Wasmer runs timed out after 81 and 63 verified starts. [Session tests](../tests/unit/test_wasm_startup_session.py) checked short and grouped commands, retained partial streams and rejected missing, mismatched and unsuccessful exits. | Retry shim/Wasmer at 400 Pods. Qualify startup timing, concurrent membership, both memory sources and cleanup. Regenerate Figures 3–10. |
 | **STRESS** | KATA, BENCH, IMAGE | ✓ [Timed Jobs](development/reproduction_inventory.md#cpu-stress-benchmark) measured eight runc Pods after separate warmup. | Extend to Kata. Verify explicit completions, runtime, placement, submission through completion, baseline and CPU coverage through last completion, scoped cleanup. |
 | **KATA-STUDY** | KATA, STRESS, capacity | Hold · [R07](projects/kube_kata_on_continuum.md#br23-thesis-reproduction) catalogs 42 cases. CPU pilot ran. Both 1,000-Pod attempts failed. | Complete startup and CPU strong/weak scaling, matched devmapper and two-worker breakdowns, memory at 100, capacity attribution and cleanup, analysis, figures and tables. |
 | **REPLAY** | LINK, HOST | ✓ [Guest replay](development/reproduction_inventory.md#cellular-trace-replay) exercised five presets and supplied traces on selected routes. | Close directional cloud and edge coverage, independent core delays, management bypass, failure cleanup, build and trace identities. |
@@ -105,9 +105,16 @@ At 400 Pods on node2, [crun/Wasmer](../projects/wasm-memory/r12-crun-wasmer-pods
 
 On node2 at `ede7982`, replay verified 400 original starts and zero-exit completions each for [shim/Wasmtime and shim/WasmEdge](projects/wasm-memory.md#startup-evidence). Both verified 800 distinct process absences. Workload cleanup, VM teardown and four-host rechecks passed. See `readback/readback-terminal.json` under `r12-shim-wasmtime-400-20261216.10FR1oXi` and `r12-shim-wasmedge-400-20261216.F9YMGCtH` respectively.
 
-The [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) run on the same revision timed out in SSH capture after 56 bindings. The pending 24-Pod request retained its input and empty streams. The command ledger lacked its arguments and status. The cause is unknown. Cleanup verified 112 process absences and workload removal. It failed because process generations for 344 Pods remained unverified. VM teardown and the four-host recheck passed. See `r12-shim-wasmer-400-20261216.1EexCadU/readback/held-terminal.json`.
+Four [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) runs on node2 failed before binding all 400 original Pods. All four verified absence of the captured process generations. Workload cleanup failed for the remaining Pods. VM teardown and four-host rechecks passed. See `readback/held-terminal.json` in each private run directory.
 
-The node2 repeat on `6516bbc` verified one binding. In the next batch, all 150 native replies succeeded but seven of 21 Running applications had empty logs at the read. Replay of 269 commands reproduced the missing start markers. It verified two process absences, leaving 399 Pods unverified. Workload cleanup failed. VM teardown and the four-host recheck passed. See `r12-shim-wasmer-400-20261216.MEBrGNVc/readback/held-terminal.json`.
+| Revision | Starts | Process absences | First incomplete batch | Private run |
+| --- | ---: | ---: | --- | --- |
+| `ede7982` | 56 | 112 | 24 Pods, SSH timeout. Only the request and empty streams survived. The ledger lacked arguments and status. | `r12-shim-wasmer-400-20261216.1EexCadU` |
+| `6516bbc` | 1 | 2 | 21 Pods, 150 successful native replies but seven empty application logs at first read. Replay of 269 commands reproduced the rejection. | `r12-shim-wasmer-400-20261216.MEBrGNVc` |
+| `dc26eb1` | 81 | 162 | 21 Pods, command 63 timed out after 35 s with empty streams. | `r12-shim-wasmer-400-20261216.1nMb8cS2` |
+| `dc26eb1` | 63 | 126 | 3 Pods, command 53 timed out after 20 s with empty streams. Replay verified the preceding 24 bindings from the same API list. | `r12-shim-wasmer-400-20261216.GFWwOsS5` |
+
+The last run’s `observer/pressure.jsonl` has 64 worker samples. Runnable tasks peaked at 2,944. Across the 19 intervals when the latest command file stayed `command-0053.stdin`, CPU pressure was 87% (`some`) and CPU idle time averaged 2.9%. The [Wasmer 4.1.2 task manager](https://github.com/wasmerio/wasmer/blob/v4.1.2/lib/wasix/src/runtime/task_manager/tokio.rs#L53-L71) requests 800 pool threads if it sees all eight vCPUs. The samples establish neither the active code path nor the timeout cause.
 
 [crun/Python](../projects/wasm-memory/r12-crun-python-pods400.yaml) verified 361 bindings on `ede7982`. The next 24 applications logged their starts. In the subsequent containerd list, four had stopped with unchanged PIDs and one was absent. All 24 sandbox tasks were running. Replay reproduced the batch rejection and verified 1,083 process absences. Workload cleanup failed for 39 unverified Pods. VM teardown and the four-host recheck passed. See `r12-crun-python-400-20261216.wErBJar6/readback/held-terminal.json`.
 

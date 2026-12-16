@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from modules.benchmarks.wasm_memory import runtime
 from modules.benchmarks.wasm_memory.runtime import (
@@ -735,9 +735,17 @@ def observe(program, request):
                 run.count, run.memory, run.arm = count, memory, arm
                 argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program)
                 raw = b'x'*(runtime.NATIVE_STREAM_LIMIT+1) if allowed else b'{}'
-                with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')) as call:
+                run.binding_session = Mock()
+                run.binding_session.capture.return_value = (0, raw, b'')
+                with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')) as ssh:
                     self.assertEqual(run.command(run.worker if worker else run.controller, argv),
                                      raw)
+                call = ssh
+                if arm == 'shim-wasmer' and allowed:
+                    ssh.assert_not_called()
+                    call = run.binding_session.capture
+                else:
+                    run.binding_session.capture.assert_not_called()
                 self.assertEqual(call.call_args.kwargs.get('stdout_limit'),
                                  runtime.DENSE_400_LIST_LIMIT if allowed else None)
                 if allowed:
