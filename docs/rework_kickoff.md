@@ -16,6 +16,14 @@ Start offline with `python3 -m unittest tests.unit.test_wasm_startup_native test
 
 Keep the common contracts small enough for a new module to join through discovery. Ship only dependency-closed capabilities needed by the selected users, studies and lessons. Prove them through the ordinary CLI, including an independently sourced workload. Leave the tree usable from a clean checkout. Preserve historical sources and attribution without shipping obsolete execution paths. [Engineering principles](development/rework_plan_stack.md) · [Case and figure contracts](development/reproduction_inventory.md#br23-projects-and-case-manifest)
 
+### Continuum 1.0 in one repository
+
+- **Framework** — Core coordinates reusable infrastructure, software and benchmark modules. Discovery, planning and execution must work without importing project or development code.
+- **Research and teaching** — Studies and lessons in `projects/` own their cases, protocols and analysis. They run the ordinary CLI and read saved results.
+- **Development** — `tests/` and `scripts/test/` exercise the same interfaces. Automate repetitive work and safeguards against costly mistakes.
+
+Apply these boundaries to new work. Use the existing [cutover](#integration-and-release) walkthrough to verify that a standalone experiment runs without project or development imports.
+
 ### Retained module manifest
 
 | Layer | Required coverage |
@@ -38,7 +46,7 @@ Work serially in the order below. Resume the active problem first. Revisit earli
 | **RUN** | CFG | ✓ [Planner and CLI](architecture/runtime_execution_pipeline.md) exercised same-tier pairs, cold/warm QEMU and retained locks. | Recheck heterogeneous specs through placement, defaults through image choice and replay, phase rejection, incompatible resume, credential, cache and teardown isolation. |
 | **IMAGE** | CFG descriptors | ✓ [Cold A3/B3 builds](architecture/runtime_execution_pipeline.md#br23-workload-image-release) matched role manifests for the pinned flower workload. Private builds only. | Close every selected build, acquisition and license check. Reject cache mismatches, qualify exact digests before freeze and obtain separate upload authority for `redplanet00` and public cold-pull proof. |
 | **BENCH** | RUN, IMAGE | ✓ [Scoped procedures and portable bundles](architecture/runtime_execution_pipeline.md#br23-benchmark-procedure-and-results) exercised offline readback and native replay. | Verify moved-bundle readback, invalid input, missing data and cleanup outcomes independently. Complete both integrated workload proofs at CUT. |
-| **LAYOUT** | CFG, RUN, BENCH | ✓ [Offline tests and pinned lint](guides/operational_testing_strategy.md#broad-and-release-checks) passed. Four [runner suites](guides/smoke_runner_isolation.md#scenarios-and-retained-results) use composed inputs and native receipts. [Acceptance](guides/smoke_runner_isolation.md#candidate-evidence) still needs live passes. | Keep suite selections and native success and failure tests intact across moves. Review equivalents before retiring the executable coverage guard. |
+| **LAYOUT** | CFG, RUN, BENCH | ✓ [Offline tests and pinned lint](guides/operational_testing_strategy.md#broad-and-release-checks) passed. Four [runner suites](guides/smoke_runner_isolation.md#scenarios-and-retained-results) use composed inputs and native receipts. [Acceptance](guides/smoke_runner_isolation.md#candidate-evidence) still needs live passes. | Move shared code out of `projects.columbo` so framework modules no longer import it. Verify the full offline suite with only the current revision available. Preserve suite selections and native success and failure tests. Review equivalent coverage before retiring the executable coverage guard. |
 
 ### Platform and shared workload paths
 
@@ -96,6 +104,8 @@ Work serially in the order below. Resume the active problem first. Revisit earli
 Prove the smallest representative case through normal tools. Check the real target once, build or resolve pinned inputs, run the ordinary CLI, inspect outputs and ownership, and diagnose the first failed boundary. Add an observer only for a specific missing fact. Preserve product admission, trust and state checks.
 
 ### What the evidence supports
+
+Compare historical sources when resolving [migration decisions](development/configuration_inventory.md) and during required source reviews. Retire each migration check when its purpose is fulfilled. Keep source pins, attribution and regression tests for current behavior.
 
 Development passes are bounded to their sources. Scientific qualification additionally requires a declared protocol, comparable measurements, complete coverage, uncertainty and reproducible analysis. Before CUT, supply runnable cases, pilot evidence, fixture-tested readers rejecting failed or missing inputs and full-run protocols. At ACCEPT regenerate selected outputs from exact candidate run IDs and explain deviations. A source change restarts exact-source gates.
 
