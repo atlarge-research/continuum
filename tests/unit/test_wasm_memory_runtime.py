@@ -666,31 +666,40 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertEqual(run.native_command_limit, 1024)
                     self.assertIsNotNone(run.dense_cleanup_deadline)
 
-    def test_wasmtime_startup400_preserves_failed_batch_hold(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            run = replace(run_fixture(Path(temporary)), arm='crun-wasmtime', count=400, uid=UID)
-            with (
-                patch.object(run, 'dense_binding', side_effect=ValueError('native batch held')),
-                self.assertRaisesRegex(ValueError, 'native batch held'),
-            ):
-                run.dense_bind([pod_reply(run)])
-            self.assertTrue(run.cleanup_rebind_incomplete)
-            self.assertEqual(run.dense_batches, [])
+    def test_mapped_startup400_preserves_failed_batch_hold(self):
+        for arm in ('crun-wamr', 'crun-wasmtime'):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
+                partial = b'{"error_type":"FileNotFoundError","records":[{}]}'
+                with (patch.object(run, 'command', return_value=partial),
+                      self.assertRaisesRegex(ValueError, 'native batch incomplete')):
+                    run.dense_bind([pod_reply(run, i) for i in range(9)])
+                self.assertTrue(run.cleanup_rebind_incomplete)
+                self.assertEqual(run.dense_batches, [])
+                self.assertEqual(run.dense_starts, {})
 
-    def test_grouped_wasmtime_startup400_joins_every_wave_and_current_task(self):
+    def test_mapped_startup400_joins_every_wave_and_current_task(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        for width in (9, 24):
-            observed = self._bind_ten('crun-wasmtime', dense=True, batch_size=width,
-                                      realistic=True, cohort=400)
-            self.assertEqual(observed['records'], 7*width+3+(width+3)//4)
-            self.assertLess(observed['decoded_bytes'], 3*1024**2)
-            self.assertLess(observed['receipt_bytes'], runtime.DENSE_400_LIST_LIMIT)
-        for mutation in ('library', 'raw-map-inode', 'pause-task', 'dense-extra',
-                         'dense-error', 'runtime-owner', 'dense-route', 'missing-map',
-                         'shift-map', 'task-overlap'):
-            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                self._bind_ten('crun-wasmtime', mutation, dense=True, batch_size=24, cohort=400)
+        for arm in ('crun-wamr', 'crun-wasmtime'):
+            for width in (1, 8, 9, 24):
+                with self.subTest(arm=arm, width=width):
+                    observed = self._bind_ten(arm, dense=True, batch_size=width,
+                                              realistic=True, cohort=400)
+                    maps = (width+3)//4 if width > 8 else 1
+                    self.assertEqual(observed['records'], 7*width+3+maps)
+                    self.assertLess(observed['decoded_bytes'], (3 if width > 8 else 1)*1024**2)
+                    self.assertLess(observed['receipt_bytes'], runtime.DENSE_400_LIST_LIMIT
+                                    if width > 8 else runtime.NATIVE_STREAM_LIMIT)
+            for mutation in ('executable', 'library', 'raw-map-inode', 'pause-task', 'pause-boot',
+                             'dense-extra', 'dense-error', 'runtime-owner', 'dense-route',
+                             'missing-map', 'shift-map', 'task-overlap', 'short-digests',
+                             'wrong-census', 'missing-task', 'stale-map', 'map-pid-type',
+                             'map-ticks-type', 'app-attempt', 'sandbox-attempt'):
+                with self.subTest(arm=arm, mutation=mutation), self.assertRaises(ValueError):
+                    self._bind_ten(arm, mutation, dense=True, batch_size=24, cohort=400)
+            with self.subTest(arm=arm, width=8), self.assertRaisesRegex(ValueError, 'mapping'):
+                self._bind_ten(arm, 'raw-map-inode', dense=True, batch_size=8, cohort=400)
 
     def test_grouped_wasmtime_startup400_binds_oldest_first_and_preserves_partial_tail(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3453,6 +3462,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     actual = list(arguments)
                     if actual[-1] == runtime.raw_trace.NATIVE:
                         actual[-1] = runtime.DENSE_READER
+                    if grouped and actual[-1] == runtime.WAMR_EXECUTABLE:
+                        actual[-1] = runtime.DENSE_GROUP_WAMR_EXECUTABLE
                     if grouped and actual[-1] == runtime.WASMTIME_EXECUTABLE:
                         actual[-1] = runtime.DENSE_GROUP_EXECUTABLE
                     records.append({'argv': actual, 'input': request, 'returncode': 0,
@@ -3487,14 +3498,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     records[-1]['argv'][-1] = getattr(
                         runtime, f'DENSE_SHIM_{spec["handler"].upper()}_RUNTIME')
                 if grouped:
-                    records[-1]['argv'][-1] = runtime.DENSE_GROUP_CENSUS
+                    records[-1]['argv'][-1] = (runtime.NATIVE if mutation == 'wrong-census'
+                                               else runtime.DENSE_GROUP_CENSUS)
                 wasm_batch = arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
                 if wasm_batch:
                     engine = arm.removeprefix('crun-').upper()
                     normal_program = getattr(runtime, engine+'_PROCESS')
-                    batch_program = getattr(runtime, 'DENSE_'+engine+'_PROCESS')
-                    if grouped:
-                        batch_program = runtime.DENSE_GROUP_WASMTIME_PROCESS
+                    prefix = 'DENSE_GROUP_' if grouped else 'DENSE_'
+                    batch_program = getattr(runtime, prefix+engine+'_PROCESS')
                     step = 4 if grouped else width
                     for first in range(0, width, step):
                         observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
@@ -3515,8 +3526,6 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     document['digest_reads'] = (4 if wasm_batch else 1)*width+1
                     if mutation == 'short-digests':
                         document['digest_reads'] -= 1
-                    if mutation == 'wrong-census':
-                        records[-1]['argv'][-1] = runtime.NATIVE
                 if mutation == 'dense-raw':
                     records[-1]['stdout'] = 'invalid!'
                 if mutation == 'dense-extra':
@@ -3545,9 +3554,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         else runtime.DENSE_NATIVE)
                 else:
                     dense_program = None
-                if grouped:
-                    dense_program = (runtime.DENSE_STARTUP_400_PYTHON_GROUP if arm == 'runc-python'
-                                     else runtime.DENSE_STARTUP_400_WASMTIME_GROUP)
+                if dense and cohort == 400 and not memory:
+                    if arm == 'runc-python':
+                        dense_program = (runtime.DENSE_STARTUP_400_PYTHON_GROUP if grouped
+                                         else runtime.DENSE_STARTUP_400_TIMED_NATIVE)
+                    else:
+                        engine = arm.removeprefix('crun-').upper()
+                        kind = 'GROUP' if grouped else 'NATIVE'
+                        dense_program = getattr(runtime, f'DENSE_STARTUP_400_{engine}_{kind}')
                 if dense_program is not None and argv[-1] == dense_program:
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
@@ -3600,7 +3614,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     index = cids.index(cid)
                     pod = pods[index]
                     return json.dumps({'status': {'id': cid, 'metadata': {'name': 'empty',
-                        'attempt': 0}, 'state': 'CONTAINER_RUNNING',
+                        'attempt': False if mutation == 'app-attempt' else 0},
+                        'state': 'CONTAINER_RUNNING',
                         'imageRef': PIN['config_digest'],
                         'labels': {'io.kubernetes.pod.uid': pod['metadata']['uid']},
                         'logPath': '/var/log/pods/default_'+pod['metadata']['name']+'_'+
@@ -3611,12 +3626,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     pod = pods[index]
                     return json.dumps({'status': {'id': argv[-1], 'state': 'SANDBOX_READY',
                         'metadata': {'uid': pod['metadata']['uid'], 'name': pod['metadata']['name'],
-                                     'namespace': 'default', 'attempt': 0}},
+                                     'namespace': 'default',
+                                     'attempt': 0.0 if mutation == 'sandbox-attempt' else 0}},
                         'info': {'pid': (1000+index if mutation == 'task-overlap'
                                          else 2000+index)}}).encode()
                 if argv[-2:] == ('tasks', 'list'):
                     tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
-                        for i, cid in enumerate(cids))
+                        for i, cid in enumerate(cids) if i or mutation != 'missing-task')
                     if spec or arm == 'crun-python' or dense or run.memory:
                         tasks += ''.join(sid+' '+str(2000+i)+
                             (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
@@ -3741,10 +3757,17 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 if 'processes' in request:
                     maps = ('x'*32768 if realistic else 'native maps')+str(run.serial)
                     if (dense and arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
+                            or dense and arm == 'crun-wamr' and cohort == 400 and not memory
                             or run.memory and arm == 'crun-wasmtime'):
                         inode = 101 if mutation == 'raw-map-inode' else 100
                         maps += (f'\n1000-2000 r--p 00000000 00:08 {inode} '
                                  +crun['prefix']+'/lib/'+crun['library']+'\n')
+                    if mutation == 'stale-map':
+                        next(iter(request['processes'].values()))['start_ticks'] += 1
+                    if mutation in ('map-pid-type', 'map-ticks-type'):
+                        field = 'pid' if mutation == 'map-pid-type' else 'start_ticks'
+                        row = next(iter(request['processes'].values()))
+                        row[field] = float(row[field])
                     return json.dumps({'boot_id': UID, 'processes': {cid: {**row,
                         'library_sha256': crun['library_sha256']
                             if mutation != 'library' else 'f'*64,

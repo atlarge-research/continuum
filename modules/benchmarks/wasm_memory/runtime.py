@@ -716,9 +716,16 @@ def verify_group():
 '''
 
 
-DENSE_GROUP_EXECUTABLE = WASMTIME_EXECUTABLE.replace(
-    'expected_hash=digest(expected);actual_hash=digest(actual)',
-    'expected_hash=group_digest(expected);actual_hash=group_digest(actual)')
+def _group_executable(program):
+    return program.replace(
+        'expected_hash=digest(expected);actual_hash=digest(actual)',
+        'expected_hash=group_digest(expected);actual_hash=group_digest(actual)')
+
+
+DENSE_GROUP_EXECUTABLE = _group_executable(WASMTIME_EXECUTABLE)
+DENSE_GROUP_WAMR_EXECUTABLE = _group_executable(WAMR_EXECUTABLE)
+DENSE_GROUP_WAMR_PROCESS = DENSE_WAMR_PROCESS.replace(
+    'digest=hashlib.sha256(stream.read(8*1024*1024+1)).hexdigest()', 'digest=group_digest(stream)')
 DENSE_GROUP_WASMTIME_PROCESS = DENSE_WASMTIME_PROCESS.replace(
     'digest=hashlib.sha256(stream.read(15371208+1)).hexdigest()', 'digest=group_digest(stream)')
 # Only the daemon and shims use this helper. Hash configured runc separately.
@@ -746,21 +753,24 @@ def _startup_group(program):
             "    out['digest_reads'] = reads"+program[stop:])
 
 
-def _wasmtime_startup_group():
+def _mapped_startup_group(arm, executable, process):
     """Derive a bind-only observer without changing the prior eight-Pod programs."""
-    program = DENSE_STARTUP_400_WASMTIME_NATIVE
-    program = program.replace(repr(WASMTIME_EXECUTABLE), repr(DENSE_GROUP_EXECUTABLE))
-    program = program.replace(repr(DENSE_WASMTIME_PROCESS), repr(DENSE_GROUP_WASMTIME_PROCESS))
-    mapping = "        observe(WASMTIME_MAP, {'processes': processes})\n"
+    program = _dense_crun_native(arm, executable, process, DENSE_STARTUP_400_WAMR_NATIVE)
+    engine = arm.removeprefix('crun-').upper()
+    mapping = f"        observe({engine}_MAP, {{'processes': processes}})\n"
     program = program.replace(mapping, '')
     census = "    if q['action'] == 'bind':\n        external(['ctr',"
     program = program.replace(census, mapping+"        processes = {}\n"+census)
     return _startup_group(program)
 
 
-DENSE_STARTUP_400_WASMTIME_GROUP = _wasmtime_startup_group()
+DENSE_STARTUP_400_WAMR_GROUP = _mapped_startup_group(
+    'crun-wamr', DENSE_GROUP_WAMR_EXECUTABLE, DENSE_GROUP_WAMR_PROCESS)
+DENSE_STARTUP_400_WASMTIME_GROUP = _mapped_startup_group(
+    'crun-wasmtime', DENSE_GROUP_EXECUTABLE, DENSE_GROUP_WASMTIME_PROCESS)
 DENSE_STARTUP_400_PYTHON_GROUP = _startup_group(DENSE_STARTUP_400_TIMED_NATIVE)
-_STARTUP_GROUPS = {'crun-wasmtime': DENSE_STARTUP_400_WASMTIME_GROUP,
+_STARTUP_GROUPS = {'crun-wamr': DENSE_STARTUP_400_WAMR_GROUP,
+                   'crun-wasmtime': DENSE_STARTUP_400_WASMTIME_GROUP,
                    'runc-python': DENSE_STARTUP_400_PYTHON_GROUP}
 
 
@@ -1105,7 +1115,9 @@ def check_wamr_processes(record, processes, boot, *, arm='crun-wamr'):
             'WAMR mapped process set/boot differs')
     for cid, row in record['processes'].items():
         process = processes[cid]
-        require(row['pid'] == process['host_pid'] and row['start_ticks'] == process['start_ticks']
+        require(type(row['pid']) is int and type(row['start_ticks']) is int
+                and row['pid'] == process['host_pid']
+                and row['start_ticks'] == process['start_ticks']
                 and row['library_sha256'] == selected['library_sha256']
                 and row['library_path'] == selected['prefix']+'/lib/'+selected['library']
                 and isinstance(row['mapped_inode'], int)
@@ -1236,7 +1248,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     @property
     def scoped_startup_native(self):
         """Require complete native ownership for these exact startup cohorts."""
-        return self.scoped_startup_100 or (self.dense_startup_400 and self.arm == 'crun-wasmtime')
+        return self.scoped_startup_100 or (
+            self.dense_startup_400 and self.arm in ('crun-wamr', 'crun-wasmtime'))
 
     @property
     def startup_bind_limit(self):
@@ -1778,13 +1791,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'shim-wasmedge': DENSE_SHIM_WASMEDGE_RUNTIME}.get(self.arm)
         if grouped:
             # One daemon and one shim per Pod, plus the two crun paths and mapped
-            # library for each Wasmtime application. Python keeps its ordinary reader.
+            # library for each mapped application. Python keeps its ordinary reader.
             digest_reads = 1+len(rows)*(1 if self.arm == 'runc-python' else 4)
             require(type(document.get('digest_reads')) is int
                     and document['digest_reads'] == digest_reads,
                     'group digest coverage differs')
             observers[NATIVE] = DENSE_GROUP_CENSUS
-            if self.arm == 'crun-wasmtime':
+            if self.arm == 'crun-wamr':
+                observers[WAMR_EXECUTABLE] = DENSE_GROUP_WAMR_EXECUTABLE
+                observers[WAMR_PROCESS] = DENSE_GROUP_WAMR_PROCESS
+            elif self.arm == 'crun-wasmtime':
                 observers[WASMTIME_EXECUTABLE] = DENSE_GROUP_EXECUTABLE
                 observers[WASMTIME_PROCESS] = DENSE_GROUP_WASMTIME_PROCESS
         elif shim_runtime:
@@ -2345,10 +2361,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid current sandbox ID')
             sandbox = json.loads(self.command(self.worker,
                 ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
-            if self.memory:
+            if self.memory or self.scoped_startup_native:
                 require(type(record['status']['metadata']['attempt']) is int
                         and type(sandbox['status']['metadata']['attempt']) is int,
-                        'memory native attempt types differ')
+                        'native attempt types differ')
             identity = kata.cri_identity(record, sandbox, pod, cid, self.reference,
                                          self.config_digest)
             require(record['status']['state'] == 'CONTAINER_RUNNING'

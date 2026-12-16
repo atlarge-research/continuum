@@ -16,7 +16,7 @@ UID-scoped API and CRI absence and 663 same-boot process absences passed. The ot
 
 ### What changed for the other engines
 
-Compare [the collector](../../modules/benchmarks/wasm_memory/runtime.py) and [native rejection tests](../../tests/unit/test_wasm_startup_native.py). At 400 Pods only crun/Wasmtime and runc/Python group up to 24 observations. WAMR groups at most eight. Keep each group’s final task census, handler-specific executable, library, shim, sandbox and generation checks, initial Start frames, independent terminal reads and guarded deletion. Job success cannot replace native identity.
+In these 400-Pod runs crun/Wasmtime and runc/Python grouped up to 24 observations. The held WAMR run grouped at most eight. See the [current WAMR procedure](../projects/wasm-memory.md#wamr-startup-at-400-pods), [collector](../../modules/benchmarks/wasm_memory/runtime.py) and [native rejection tests](../../tests/unit/test_wasm_startup_native.py). Keep each group’s final task census, handler-specific executable, library, shim, sandbox and generation checks, initial Start frames, independent terminal reads and guarded deletion. Job success cannot replace native identity.
 
 Both node2 repeats verified 400 native bindings, 400 completions, 1,200 absent generations and both cleanup layers on two eight-vCPU, 100-GiB Jammy guests (5–37). Neither proves simultaneous occupancy or submission-to-last-start latency.
 

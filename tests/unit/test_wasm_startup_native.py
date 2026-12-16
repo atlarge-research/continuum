@@ -415,17 +415,28 @@ def observe(program, request):
                         with self.assertRaises(AssertionError):
                             scope['group_digest'](stream)
 
-    def test_grouped_wasmtime_binds_wave_maps_before_final_census(self):
+    def test_grouped_crun_binds_wave_maps_before_final_census(self):
         """Check exact group admission, wave operands, timing bounds and failure retention."""
         self.assertEqual(hashlib.sha256(
             runtime.DENSE_STARTUP_400_WASMTIME_NATIVE.encode()).hexdigest(),
             'eb34f66eda45fb03ad30bfa83481539c1488cf04bce666c5f0b5aaec209e5664')
-        observer = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
-        for inline in (runtime.DENSE_GROUP_CENSUS, runtime.DENSE_GROUP_EXECUTABLE,
-                       runtime.DENSE_GROUP_WASMTIME_PROCESS):
+        for arm, observer, executable, mapping in (
+                ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_GROUP,
+                 runtime.DENSE_GROUP_WAMR_EXECUTABLE, runtime.DENSE_GROUP_WAMR_PROCESS),
+                ('crun-wasmtime', runtime.DENSE_STARTUP_400_WASMTIME_GROUP,
+                 runtime.DENSE_GROUP_EXECUTABLE, runtime.DENSE_GROUP_WASMTIME_PROCESS)):
+            with self.subTest(arm=arm):
+                self._check_mapped_group(arm, observer, executable, mapping)
+
+    def _check_mapped_group(self, arm, observer, executable, mapping):
+        for inline in (runtime.DENSE_GROUP_CENSUS, executable, mapping):
             self.assertIn(repr(inline), observer)
             self.assertIn("group_digest(", inline)
             compile(inline, '<grouped-reader>', 'exec')
+        if arm == 'crun-wamr':
+            self.assertIn("0<info.st_size<=8*1024*1024", mapping)
+            self.assertIn(runtime.wamr.PREFIX+'/lib/libiwasm.so', mapping)
+            self.assertIn(runtime.wamr.PREFIX+'/bin/crun', executable)
         self.assertEqual(runtime.DENSE_GROUP_CENSUS.count("digest=h.hexdigest()"), 1)
         self.assertNotIn("group_digest", runtime.DENSE_GROUP_RUNTIME)
         self.assertIn("deadline=time.monotonic()+30;remaining=3*1024*1024", observer)
@@ -448,10 +459,11 @@ def observe(program, request):
         return {'start_ticks': request['pid']+10}
 """
         tail = observer.index('\ntry:', observer.index('def observe('))
-        program = compile(observer[:tail]+stub+observer[tail:], '<wasmtime-group>', 'exec')
+        stub = stub.replace('WASMTIME', arm.removeprefix('crun-').upper())
+        program = compile(observer[:tail]+stub+observer[tail:], '<crun-group>', 'exec')
 
-        def observe(width, *, action='bind', arm='crun-wasmtime', expired=None, fail_close=False):
-            request = {'action': action, 'arm': arm, 'pods': [
+        def observe(width, *, action='bind', route=arm, expired=None, fail_close=False):
+            request = {'action': action, 'arm': route, 'pods': [
                 {'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
                  'container_id': f'{i:064x}'} for i in range(1, width+1)]}
             with tempfile.TemporaryFile() as stream:
@@ -495,16 +507,24 @@ def observe(program, request):
         self.assertNotIn('digest_reads', failed)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
         self.assertEqual(failed['records'][-1], ['exe', {'action': 'process', 'pid': 5}])
+        other = 'crun-wasmtime' if arm == 'crun-wamr' else 'crun-wamr'
         for options in ({'width': 8}, {'width': 25}, {'width': 9, 'action': 'logs'},
-                        {'width': 9, 'arm': 'crun-wamr'}):
+                        {'width': 9, 'route': other}):
             with self.subTest(options=options), self.assertRaises(AssertionError):
                 observe(**options)
 
-    def test_large_stdout_is_exclusive_to_the_grouped_wasmtime_worker(self):
+    def test_large_stdout_is_exclusive_to_the_grouped_crun_worker(self):
         """Only the exact grouped worker command gets the larger stdout allowance."""
         group = runtime.DENSE_STARTUP_400_WASMTIME_GROUP
         original = runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
+        wamr = runtime.DENSE_STARTUP_400_WAMR_GROUP
         for count, memory, arm, worker, program, allowed in (
+                (400, False, 'crun-wamr', True, wamr, True),
+                (400, False, 'crun-wamr', False, wamr, False),
+                (400, False, 'crun-wamr', True, runtime.DENSE_STARTUP_400_WAMR_NATIVE, False),
+                (400, False, 'crun-wasmtime', True, wamr, False),
+                (400, True, 'crun-wamr', True, wamr, False),
+                (100, False, 'crun-wamr', True, wamr, False),
                 (400, False, 'crun-wasmtime', True, group, True),
                 (400, False, 'crun-wasmtime', False, group, False),
                 (400, False, 'crun-wasmtime', True, original, False),
@@ -514,7 +534,7 @@ def observe(program, request):
                 (400, True, 'crun-wasmtime', True, group, False),
                 (100, False, 'crun-wasmtime', True, group, False)):
             with self.subTest(count=count, memory=memory, arm=arm, worker=worker,
-                              grouped=program == group), tempfile.TemporaryDirectory() as tmp:
+                              group=program in (group, wamr)), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.count, run.memory, run.arm = count, memory, arm
                 argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program)
@@ -529,34 +549,42 @@ def observe(program, request):
                                      runtime.NATIVE_STREAM_LIMIT)
                     self.assertGreater(run.native_bytes, len(raw))
 
-    def test_grouped_wasmtime_owner_keeps_terminal_and_memory_bounds(self):
+    def test_grouped_crun_owner_keeps_terminal_and_memory_bounds(self):
         """Limit the larger envelope to the live startup action."""
-        with tempfile.TemporaryDirectory() as tmp:
-            run = run_fixture(Path(tmp))
-            run.arm, run.count = 'crun-wasmtime', 400
-            rows = [pod_reply(run, index) for index in range(25)]
-            run.serial = 1
-            reply = run.save('command-0001.stdout', b'{"records":[{}]}')
-            with patch.object(run, 'command', return_value=reply) as command:
-                for width in (8, 9, 24):
-                    if width > 8:
-                        with self.assertRaisesRegex(ValueError, 'digest'):
-                            run.dense_capture(rows[:width], 'bind')
-                        command.return_value = json.dumps({
-                            'records': [{}], 'digest_reads': 4*width+1}).encode()
-                    run.dense_capture(rows[:width], 'bind')
-                    self.assertEqual(command.call_args.args[1][-1],
-                        runtime.DENSE_STARTUP_400_WASMTIME_GROUP if width > 8
-                        else runtime.DENSE_STARTUP_400_WASMTIME_NATIVE)
-                    self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
-                command.return_value = json.dumps({'records': [{}]*193}).encode()
-                with self.assertRaisesRegex(ValueError, 'incomplete'):
-                    run.dense_capture(rows[:24], 'bind')
-                for width, action, memory in ((25, 'bind', False), (9, 'logs', False),
-                                              (9, 'bind', True)):
-                    run.memory = memory
-                    with self.assertRaisesRegex(ValueError, 'outside selected scope'):
-                        run.dense_capture(rows[:width], action)
+        for arm, small, group in (
+                ('crun-wamr', runtime.DENSE_STARTUP_400_WAMR_NATIVE,
+                 runtime.DENSE_STARTUP_400_WAMR_GROUP),
+                ('crun-wasmtime', runtime.DENSE_STARTUP_400_WASMTIME_NATIVE,
+                 runtime.DENSE_STARTUP_400_WASMTIME_GROUP)):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.arm, run.count = arm, 400
+                self._check_group_bounds(run, small, group)
+
+    def _check_group_bounds(self, run, small, group):
+        rows = [pod_reply(run, index) for index in range(25)]
+        run.serial = 1
+        reply = run.save('command-0001.stdout', b'{"records":[{}]}')
+        with patch.object(run, 'command', return_value=reply) as command:
+            for width in (8, 9, 24):
+                if width > 8:
+                    with self.assertRaisesRegex(ValueError, 'digest'):
+                        run.dense_capture(rows[:width], 'bind')
+                    command.return_value = json.dumps({
+                        'records': [{}], 'digest_reads': 4*width+1}).encode()
+                run.dense_capture(rows[:width], 'bind')
+                self.assertEqual(command.call_args.args[1][-1], group if width > 8 else small)
+                self.assertEqual(command.call_args.kwargs['timeout'], 35 if width > 8 else 20)
+            run.dense_capture(rows[:8], 'logs')
+            self.assertEqual(command.call_args.args[1][-1], small)
+            command.return_value = json.dumps({'records': [{}]*193}).encode()
+            with self.assertRaisesRegex(ValueError, 'incomplete'):
+                run.dense_capture(rows[:24], 'bind')
+            for width, action, memory in ((25, 'bind', False), (9, 'logs', False),
+                                          (9, 'bind', True)):
+                run.memory = memory
+                with self.assertRaisesRegex(ValueError, 'outside selected scope'):
+                    run.dense_capture(rows[:width], action)
 
     def test_owner_preserves_timed_transport_attempt_with_partial_stdout(self):
         """Keep both timed observers' brackets, raw bytes and transport failure status."""
