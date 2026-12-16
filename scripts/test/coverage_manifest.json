@@ -287,14 +287,16 @@
       "surface": "scripts/test/support/e2e_utils.py",
       "functions": [
         "discover_config_files",
-        "detect_success",
-        "verify_qemu_teardown",
-        "verify_benchmark_metric_artifacts",
-        "classify_test_failure"
+        "canonical_case_mapping",
+        "validate_canonical_admissions",
+        "detect_canonical_success",
+        "check_network_observations",
+        "classify_test_failure",
+        "save_test_results"
       ],
       "test_paths": ["tests/integration/test_e2e_test_utils.py"],
-      "success": "YAML discovery, persistent state validation, owner-scoped QEMU teardown checks, and result persistence",
-      "failure": "missing, stale, or timestamp-misattributed lock/state evidence, malformed QEMU owners, network/benchmark drift, and retained QEMU domains"
+      "success": "Composed selection, private bindings, native receipts, teardown and persisted results",
+      "failure": "Changed inputs, stale invocation or lock, failed cleanup, and network or classification drift"
     }
   ]
 }

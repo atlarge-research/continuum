@@ -1,6 +1,5 @@
 """Regression tests for the end-to-end test runner CLI."""
 
-import importlib.util
 from contextlib import redirect_stdout
 import io
 import json
@@ -15,18 +14,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+from scripts.test import run_tests as run_tests_module
 from tests.unit import test_pilot_execution as pilot_fixture
-
-
-def _load_run_tests_module():
-    module_path = Path(__file__).resolve().parents[2] / "scripts/test/run_tests.py"
-    spec = importlib.util.spec_from_file_location("continuum_run_tests", module_path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-run_tests_module = _load_run_tests_module()
 
 
 def _wait_for_path(path, timeout=2.0):
@@ -146,13 +135,6 @@ class _SignalingProcess:
         return self._process.communicate(*args, **kwargs)
 
 
-def _basic_config():
-    return {
-        "infrastructure": {"base_path": "/tmp", "infra_only": False},
-        "benchmark": {"resource_manager_only": False},
-    }
-
-
 def _mock_process(returncode=0, stdout=b"output\n", stderr=b""):
     process = mock.Mock(pid=424242)
     process.returncode = returncode
@@ -161,10 +143,8 @@ def _mock_process(returncode=0, stdout=b"output\n", stderr=b""):
     return process
 
 
-def _run_with_process(process, detection=(True, "ok"), **kwargs):
+def _run_with_process(process, **kwargs):
     with (
-        mock.patch.object(run_tests_module.test_utils, "parse_config_simple", return_value=_basic_config()),
-        mock.patch.object(run_tests_module.test_utils, "detect_success", return_value=detection),
         mock.patch.object(run_tests_module.subprocess, "Popen", return_value=process) as popen,
         mock.patch.object(run_tests_module.os, "killpg", side_effect=ProcessLookupError),
     ):
@@ -180,9 +160,8 @@ def _process_context(*_args, **_kwargs):
             'run_id': 'a0000000000040008000000000000001', 'lock_sha256': 'sha256:'+'a'*64}
 
 
-def _process_detection(stdout, stderr, code, _context):
-    passed, reason = run_tests_module.test_utils.detect_success(stdout, stderr, code, {}, {})
-    return passed, reason, {}
+def _process_detection(_stdout, _stderr, code, _context):
+    return code == 0, f"Exit code {code}", {}
 
 
 class RunTestsCliTests(unittest.TestCase):
@@ -229,13 +208,12 @@ class RunTestsCliTests(unittest.TestCase):
             image = Path(tempdir) / ".continuum/images" / ("base0_" + getpass.getuser() + ".qcow2")
             image.parent.mkdir(parents=True)
             image.write_bytes(b"preserve")
-            config = {"infrastructure": {"infra_only": True, "base_path": tempdir}}
             result = {"success": True, "execution_time": 0, "success_reason": "mocked VM boundary"}
-            with mock.patch.object(run_tests_module.test_utils, "parse_config_simple", return_value=config):
-                with mock.patch.object(run_tests_module, "_run_single_test", side_effect=lambda *a, **k: dict(result)):
-                    results = run_tests_module.run_tests(
-                        ["mock.yaml"] * 10, {}, external_physical_machines_override="",
-                    )
+            with mock.patch.object(run_tests_module, "_run_single_test",
+                                   side_effect=lambda *a, **k: dict(result)):
+                results = run_tests_module.run_tests(
+                    ["mock.yaml"] * 10, {}, base_path_override=tempdir,
+                )
             self.assertEqual(image.read_bytes(), b"preserve")
             self.assertTrue(all(item["base_images_rebuilt"] == [] for item in results))
 
@@ -249,7 +227,8 @@ class RunTestsCliTests(unittest.TestCase):
                 mock.patch.object(run_tests_module.shutil, "which", return_value="/bin/tool"),
                 mock.patch.object(run_tests_module.test_utils, "discover_config_files",
                                   return_value=[]) as discover,
-                mock.patch.object(run_tests_module, "run_tests") as launch,
+                mock.patch.object(run_tests_module, "run_tests",
+                                  side_effect=AssertionError("unexpected launch")) as launch,
                 redirect_stdout(io.StringIO()) as output,
                 self.assertRaises(SystemExit) as exc,
             ):
@@ -372,7 +351,8 @@ class RunTestsCliTests(unittest.TestCase):
                     mock.patch.object(sys, "argv", ["run_tests.py", "--suite", "benchmark_smoke",
                                                    "--manifest", str(path)]),
                     mock.patch.object(run_tests_module.shutil, "which", return_value="/bin/tool"),
-                    mock.patch.object(run_tests_module, "run_tests") as launch,
+                    mock.patch.object(run_tests_module, "run_tests",
+                                      side_effect=AssertionError("unexpected launch")) as launch,
                     mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
                     redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exc,
                 ):
@@ -479,7 +459,8 @@ class RunTestsCliTests(unittest.TestCase):
                 mock.patch.object(sys, "argv", ["run_tests.py", *flags]),
                 mock.patch.object(run_tests_module, "load_test_config", return_value=config),
                 mock.patch.object(subprocess, "run") as command,
-                mock.patch.object(run_tests_module, "run_tests") as launch,
+                mock.patch.object(run_tests_module, "run_tests",
+                                  side_effect=AssertionError("unexpected launch")) as launch,
                 redirect_stdout(io.StringIO()) as output,
                 self.assertRaises(SystemExit) as exc,
             ):
@@ -605,24 +586,15 @@ class RunSingleTestTests(unittest.TestCase):
         self.enterContext(mock.patch.object(runtime, 'admit_hosts',
             return_value=(HostCapacity('local', tuple(range(64))),)))
         self.enterContext(mock.patch.object(pilot_execution, '_trusted_ancestors'))
-        process_tests = ('direct_wrapper', 'normal_nonzero', 'child_inherits', 'timeout_result',
-                         'graceful_tree', 'sigterm_ignoring', 'real_tree', 'cancellation_during',
-                         'popen_failure', 'cancellation_between', 'unresolved_cleanup')
-        if any(self._testMethodName.startswith('test_'+name) for name in process_tests):
-            self.enterContext(mock.patch.object(run_tests_module.test_utils,
-                'canonical_case_mapping', return_value={'experiment': 'config.yaml'}))
-            self.enterContext(mock.patch.object(run_tests_module.test_utils,
-                'prepare_canonical_case', side_effect=_process_context))
-            self.enterContext(mock.patch.object(run_tests_module.test_utils,
-                'detect_canonical_success', side_effect=_process_detection))
-            self.enterContext(mock.patch.object(run_tests_module.test_utils,
-                'validate_canonical_admissions'))
+
     def test_canonical_case_uses_same_popen_with_real_cli_nonce_receipt_and_no_overrides(self):
         """Exercise real admission/CLI/receipts with only infrastructure effects mocked."""
         fixture = pilot_fixture.PilotExecutionTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
         source = fixture.fresh_case(software=False, delete=True)
+        original = source.read_bytes()
+
         def child(_argv, **kwargs):
             output = io.StringIO()
             with mock.patch.dict(os.environ, kwargs['env'], clear=True), redirect_stdout(output):
@@ -630,9 +602,7 @@ class RunSingleTestTests(unittest.TestCase):
             return _mock_process(code, output.getvalue().encode(), b'')
         with mock.patch.dict(os.environ, {}, clear=True), \
                 mock.patch.object(run_tests_module.subprocess, 'Popen', side_effect=child) as popen, \
-                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError), \
-                mock.patch.object(run_tests_module.test_utils, 'parse_config_simple') as legacy, \
-                mock.patch.object(run_tests_module.test_utils, 'override_config_parameters') as rewrite:
+                mock.patch.object(run_tests_module.os, 'killpg', side_effect=ProcessLookupError):
             result = run_tests_module.run_single_test(str(source), {},
                                                        base_path_override=str(fixture.base))
         self.assertTrue(result['success'], result)
@@ -641,8 +611,7 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertTrue(popen.call_args.kwargs['start_new_session'])
         self.assertEqual(popen.call_args.kwargs['env']['CONTINUUM_PILOT_RUN_ID'], result['run_id'])
         self.assertEqual(popen.call_args.args[0][2], str(source))
-        legacy.assert_not_called()
-        rewrite.assert_not_called()
+        self.assertEqual(source.read_bytes(), original)
 
     def test_manifest_selects_private_copy_with_actual_admission_and_current_cli_receipt(self):
         fixture = pilot_fixture.PilotExecutionTests()
@@ -674,9 +643,10 @@ class RunSingleTestTests(unittest.TestCase):
                 mock.patch.object(run_tests_module.test_utils, "validate_canonical_admissions"), \
                 mock.patch.object(run_tests_module, "_run_single_test", return_value=row), \
                 mock.patch("scripts.test.static_audit.clean_revision", side_effect=["a"*40, None]):
-            result, = run_tests_module.run_tests(["case"], {})
-        self.assertTrue(result["success"])
-        launch = result["operational"]
+            results = run_tests_module.run_tests(["case"], {})
+        self.assertEqual(len(results), 1)
+        self.assertTrue(results[0]["success"])
+        launch = results[0]["operational"]
         self.assertEqual(launch["pass_id"], "pass-id")
         self.assertEqual(launch["revision"], "a"*40)
         self.assertIsNone(launch["final_revision"])
@@ -786,7 +756,11 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_public_operational_case_without_mapping_cannot_launch_legacy_path(self):
         path = Path(__file__).resolve().parents[2] / 'configs/experiments/smoke/infra_one_vm.yaml'
-        with mock.patch.object(run_tests_module.subprocess, 'Popen') as popen:
+        with (
+            tempfile.TemporaryDirectory() as home,
+            mock.patch.object(Path, 'home', return_value=Path(home)),
+            mock.patch.object(run_tests_module.subprocess, 'Popen') as popen,
+        ):
             result = run_tests_module.run_single_test(str(path), {})
         self.assertFalse(result['success'])
         self.assertIn('operational-none', result['error'])
@@ -829,27 +803,71 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertFalse(result['success'])
         self.assertIn('migrated evidence criteria', result['error'])
 
-    def test_delete_on_exit_override_is_visible_in_temporary_qemu_lock(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = Path(tempdir) / "input.yaml"
-            source = (
-                "kind: ContinuumExperimentLock\nnormalized_config:\n"
-                "  provider: {name: qemu, config: {delete_on_exit: false}}\n"
-                "  run: {targets: [infrastructure]}\n"
-            )
-            path.write_text(source, encoding="utf-8")
-            result = run_tests_module.test_utils.override_config_parameters(
-                str(path), base_path=tempdir, delete_on_exit=True,
-            )
-            override = Path(result)
-            try:
-                parsed = run_tests_module.test_utils.parse_config_simple(str(override))
-                self.assertTrue(parsed["infrastructure"]["delete_on_exit"])
-                self.assertEqual(path.read_text(encoding="utf-8"), source)
-            finally:
-                override.unlink()
+    def test_invalid_mapped_provider_input_is_an_actionable_cli_error(self):
+        """Neither YAML syntax nor malformed fields should escape as a traceback."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case()
+        private = fixture.root / "private.yaml"
+        manifest = fixture.root / "manifest.json"
+        manifest.write_text(json.dumps({"experiments": {
+            str(source): {"experiment": str(private)},
+        }}), encoding="utf-8")
+        for document in ("invalid: [", source.read_text(encoding="utf-8") + "benchmark: []\n"):
+            private.write_text(document, encoding="utf-8")
+            with (
+                self.subTest(document=document[:20]),
+                mock.patch.object(sys, "argv", ["run_tests.py", "--config", str(source),
+                                               "--provider", "qemu", "--manifest", str(manifest)]),
+                mock.patch.object(run_tests_module, "run_tests",
+                                  side_effect=AssertionError("unexpected launch")) as launch,
+                mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
+                self.assertRaises(SystemExit) as exc,
+            ):
+                run_tests_module.main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertIn(str(private), error.getvalue())
+            self.assertNotIn("Traceback", error.getvalue())
+            launch.assert_not_called()
 
-    def test_flagged_config_is_discoverable_but_never_executed(self):
+    def test_single_config_cannot_ignore_a_mismatched_provider(self):
+        """An explicit provider filter also applies to the single-input CLI."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case()
+        with (
+            mock.patch.object(sys, "argv", ["run_tests.py", "--config", str(source),
+                                           "--provider", "aws"]),
+            mock.patch.object(run_tests_module, "run_tests",
+                              side_effect=AssertionError("unexpected launch")) as launch,
+            mock.patch.object(sys, "stderr", new_callable=io.StringIO) as error,
+            self.assertRaises(SystemExit) as exc,
+        ):
+            run_tests_module.main()
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("provider aws", error.getvalue())
+        launch.assert_not_called()
+
+    def test_delete_request_must_match_the_composed_experiment(self):
+        """The runner must never rewrite the input to force teardown."""
+        fixture = pilot_fixture.PilotExecutionTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        source = fixture.fresh_case(delete=False)
+        original = source.read_bytes()
+        with mock.patch.object(subprocess, "Popen") as popen:
+            result = run_tests_module.run_single_test(
+                str(source), {}, delete_on_exit=True, base_path_override=str(fixture.base)
+            )
+        popen.assert_not_called()
+        self.assertFalse(result["success"])
+        self.assertIn("no overrides", result["error"])
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_legacy_lock_fails_provider_selection_and_cannot_launch(self):
+        """Do not skip broken locks or rewrite them as runnable experiments."""
         with tempfile.TemporaryDirectory() as tempdir:
             path = Path(tempdir) / "invalid.yaml"
             path.write_text(
@@ -858,95 +876,52 @@ class RunSingleTestTests(unittest.TestCase):
                 "  run: {targets: [infrastructure], dry_run: false}\n",
                 encoding="utf-8",
             )
-            self.assertIn(str(path), run_tests_module.test_utils.discover_config_files(
-                [tempdir], [], provider="qemu",
-            ))
-            with (
-                mock.patch.object(run_tests_module.subprocess, "Popen") as popen,
-                mock.patch.object(run_tests_module.test_utils, "override_config_parameters") as override,
-            ):
-                result = run_tests_module.run_single_test(
-                    str(path), {"success_detection": {"require_exit_code_zero": False}},
-                    base_path_override=tempdir,
-                )
-            self.assertFalse(result["success"])
-            self.assertIn("normalized_config: unexpected key", result["error"])
-            override.assert_not_called()
-            popen.assert_not_called()
-
-    def test_rejected_overridden_lock_is_removed_before_returning(self):
-        with tempfile.TemporaryDirectory() as tempdir:
-            path = Path(tempdir) / "input.yaml"
-            override = Path(tempdir) / "override.yaml"
-            config = (
-                "kind: ContinuumExperimentLock\nnormalized_config:\n"
-                "  provider: {name: qemu, config: {}}\n"
-                "  run: {targets: [software]%s}\n"
-            )
-            path.write_text(config % "", encoding="utf-8")
-            override.write_text(config % ", clean: false", encoding="utf-8")
-            with (
-                mock.patch.object(run_tests_module.subprocess, "Popen") as popen,
-                mock.patch.object(
-                    run_tests_module.test_utils, "override_config_parameters",
-                    return_value=str(override),
-                ),
-            ):
+            with self.assertRaises(ValueError):
+                run_tests_module.test_utils.discover_config_files([tempdir], [], provider="qemu")
+            with mock.patch.object(subprocess, "Popen") as popen:
                 result = run_tests_module.run_single_test(str(path), {}, base_path_override=tempdir)
             self.assertFalse(result["success"])
             self.assertIn("normalized_config: unexpected key", result["error"])
-            self.assertTrue(override.exists())
             popen.assert_not_called()
+            self.assertEqual(list(Path(tempdir).iterdir()), [path])
 
-    def test_direct_wrapper_preserves_success_temp_cleanup_and_session_launch(self):
+
+class RunnerProcessTests(unittest.TestCase):
+    """Isolate process ownership and cancellation from admission and receipt parsing."""
+
+    def setUp(self):
+        helpers = run_tests_module.test_utils
+        self.enterContext(mock.patch.object(
+            helpers, "canonical_case_mapping", return_value={"experiment": "config.yaml"}
+        ))
+        self.enterContext(mock.patch.object(
+            helpers, "prepare_canonical_case", side_effect=_process_context
+        ))
+        self.enterContext(mock.patch.object(
+            helpers, "detect_canonical_success", side_effect=_process_detection
+        ))
+        self.enterContext(mock.patch.object(helpers, "validate_canonical_admissions"))
+
+    def test_direct_wrapper_preserves_handlers_and_starts_a_session(self):
         previous = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
-        with tempfile.TemporaryDirectory() as tempdir:
-            override = Path(tempdir) / "override.yaml"
-            override.write_text("infrastructure: {}\n", encoding="utf-8")
-            process = _mock_process()
-            with (
-                mock.patch.object(
-                    run_tests_module.test_utils,
-                    "parse_config_simple",
-                    side_effect=[_basic_config(), _basic_config()],
-                ),
-                mock.patch.object(
-                    run_tests_module.test_utils,
-                    "override_config_parameters",
-                    return_value=str(override),
-                ),
-                mock.patch.object(
-                    run_tests_module.test_utils,
-                    "detect_success",
-                    return_value=(True, "completed"),
-                ),
-                mock.patch.object(
-                    run_tests_module.subprocess, "Popen", return_value=process
-                ) as popen,
-                mock.patch.object(
-                    run_tests_module.os, "killpg", side_effect=ProcessLookupError
-                ),
-            ):
-                result = run_tests_module.run_single_test(
-                    "config.yaml", {}, base_path_override=tempdir
-                )
+        result, popen = _run_with_process(_mock_process())
         self.assertTrue(result["success"])
-        self.assertFalse(override.exists())
         self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertEqual(
             previous,
             (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)),
         )
+
     def test_normal_nonzero_execution_preserves_output(self):
         result, _ = _run_with_process(
             _mock_process(23, b"normal output\n", b"normal error\n"),
-            detection=(False, "nonzero"),
         )
         self.assertEqual(result["exit_code"], 23)
         self.assertEqual(result["stdout"], "normal output\n")
         self.assertEqual(result["stderr"], "normal error\n")
         self.assertFalse(result["success"])
         self.assertFalse(result["timed_out"])
+
     def test_child_inherits_unblocked_sigint_and_sigterm(self):
         child_code = """
 import signal
@@ -960,20 +935,11 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
         def launch(_cmd, **kwargs):
             return real_popen([sys.executable, "-u", "-c", child_code], **kwargs)
         with (
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "parse_config_simple",
-                return_value=_basic_config(),
-            ),
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "detect_success",
-                return_value=(True, "probe"),
-            ),
             mock.patch.object(run_tests_module.subprocess, "Popen", side_effect=launch),
         ):
             result = run_tests_module.run_single_test("config.yaml", {})
         self.assertEqual(result["stdout"].strip(), "0 0")
+
     def test_timeout_result_contract_and_already_absent_group(self):
         process = _mock_process(stdout=b"before timeout\n", stderr=b"timeout error\n")
         process.communicate.side_effect = [
@@ -985,6 +951,7 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
         self.assertEqual(result["exit_code"], -1)
         self.assertEqual(result["stdout"], "before timeout\n")
         self.assertEqual(result["stderr"], "timeout error\n")
+
     def _run_real_timeout(self, ignore_term):
         real_killpg = os.killpg
         with tempfile.TemporaryDirectory() as tempdir:
@@ -995,11 +962,6 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             try:
                 with (
                     coordinator,
-                    mock.patch.object(
-                        run_tests_module.test_utils,
-                        "parse_config_simple",
-                        return_value=_basic_config(),
-                    ),
                     mock.patch.object(
                         run_tests_module.subprocess, "Popen", return_value=process
                     ),
@@ -1023,11 +985,13 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             self.assertIn("parent-output", result["stdout"])
             self.assertIn("child-output", result["stdout"])
             return result, [call.args[1] for call in killpg.call_args_list]
+
     def test_graceful_tree_timeout_uses_sigterm_and_drains_pipes(self):
         result, signals = self._run_real_timeout(ignore_term=False)
         self.assertTrue(result["timed_out"])
         self.assertIn(signal.SIGTERM, signals)
         self.assertNotIn(signal.SIGKILL, signals)
+
     def test_sigterm_ignoring_descendant_requires_sigkill_without_sentinel(self):
         result, signals = self._run_real_timeout(ignore_term=True)
         self.assertTrue(result["timed_out"])
@@ -1042,11 +1006,6 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
                 with (
                     self.assertRaises(expected_exception) as raised,
                     coordinator,
-                    mock.patch.object(
-                        run_tests_module.test_utils,
-                        "parse_config_simple",
-                        return_value=_basic_config(),
-                    ),
                     mock.patch.object(
                         run_tests_module.subprocess,
                         "Popen",
@@ -1069,22 +1028,20 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             self.assertTrue(coordinator.group_absent)
             self.assertIsNone(coordinator.process)
             return raised.exception
+
     def test_real_tree_sigint_cleans_then_raises_keyboard_interrupt(self):
         self._assert_real_cancellation(signal.SIGINT, KeyboardInterrupt)
+
     def test_real_tree_sigterm_cleans_then_exits_143(self):
         exception = self._assert_real_cancellation(signal.SIGTERM, SystemExit)
         self.assertEqual(exception.code, 143)
+
     def test_cancellation_during_popen_claims_and_cleans_returned_process(self):
         process = _mock_process()
         def launch(_cmd, **_kwargs):
             os.kill(os.getpid(), signal.SIGINT)
             return process
         with (
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "parse_config_simple",
-                return_value=_basic_config(),
-            ),
             mock.patch.object(run_tests_module.subprocess, "Popen", side_effect=launch),
             mock.patch.object(
                 run_tests_module.os, "killpg", side_effect=ProcessLookupError
@@ -1094,23 +1051,20 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
                 run_tests_module.run_single_test("config.yaml", {})
         self.assertEqual(killpg.call_args.args, (process.pid, signal.SIGTERM))
         process.communicate.assert_called_once()
+
     def test_popen_failure_gives_recorded_cancellation_precedence_and_context(self):
         launch_error = OSError("launch failed")
         def launch(_cmd, **_kwargs):
             os.kill(os.getpid(), signal.SIGTERM)
             raise launch_error
         with (
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "parse_config_simple",
-                return_value=_basic_config(),
-            ),
             mock.patch.object(run_tests_module.subprocess, "Popen", side_effect=launch),
         ):
             with self.assertRaises(SystemExit) as raised:
                 run_tests_module.run_single_test("config.yaml", {})
         self.assertEqual(raised.exception.code, 143)
         self.assertIs(raised.exception.__context__, launch_error)
+
     def test_cancellation_between_tests_prevents_launch_and_handlers_are_scoped_once(self):
         calls = []
         real_signal = signal.signal
@@ -1120,11 +1074,6 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             kwargs["coordinator"]._record_cancellation(signal.SIGINT, None)
             return {"success": True, "execution_time": 0, "success_reason": "ok"}
         with (
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "parse_config_simple",
-                return_value=_basic_config(),
-            ),
             mock.patch.object(run_tests_module, "_run_single_test", side_effect=execute),
             mock.patch.object(
                 run_tests_module.signal, "signal", wraps=real_signal
@@ -1168,11 +1117,6 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             raise run_tests_module._RunnerInfrastructureError("cleanup failed")
 
         with (
-            mock.patch.object(
-                run_tests_module.test_utils,
-                "parse_config_simple",
-                return_value=_basic_config(),
-            ),
             mock.patch.object(run_tests_module, "_run_single_test", side_effect=fail),
             mock.patch.object(run_tests_module.signal, "signal") as signal_mock,
         ):
@@ -1258,6 +1202,7 @@ print(int(bool(mask & (1 << (signal.SIGINT - 1)))),
             _emergency_cleanup(process, coordinator)
         killpg.assert_not_called()
         process.communicate.assert_not_called()
+
     def test_process_tree_setup_failure_uses_owned_emergency_cleanup(self):
         process = _mock_process()
         setup_error = RuntimeError("setup failed")

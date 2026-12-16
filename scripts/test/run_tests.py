@@ -6,7 +6,6 @@ Discovers and executes test configurations, tracks results, and generates report
 
 import argparse
 import errno
-import importlib.util
 import json
 import os
 import signal
@@ -18,19 +17,12 @@ from pathlib import Path
 from typing import Dict, List, Optional
 from uuid import uuid4
 
-# Add project root to path to import test_utils
-script_dir = os.path.dirname(os.path.abspath(__file__))
-project_root = os.path.dirname(os.path.dirname(script_dir))
-sys.path.insert(0, project_root)
+# Keep the direct scripts/test/run_tests.py entry point usable from a checkout.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(PROJECT_ROOT))
 
-# Import e2e utilities from scripts.test.support.  The runner itself stays at
-# scripts/test/run_tests.py as the stable operator entrypoint.
 from scripts.test import static_audit  # pylint: disable=wrong-import-position
-
-test_utils_path = os.path.join(os.path.dirname(__file__), "support", "e2e_utils.py")
-spec = importlib.util.spec_from_file_location("test_utils", test_utils_path)
-test_utils = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(test_utils)
+from scripts.test.support import e2e_utils as test_utils  # pylint: disable=wrong-import-position
 
 
 _PROCESS_GROUP_CLEANUP_GRACE_SECONDS = 5.0
@@ -331,9 +323,7 @@ def resolve_results_dir(base_path_override: Optional[str] = None) -> str:
     if base_path_override:
         return os.path.join(os.path.expanduser(base_path_override), ".continuum", "test_results")
 
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(os.path.dirname(script_dir))
-    return os.path.join(project_root, "logs", "test_results")
+    return str(PROJECT_ROOT / "logs/test_results")
 
 
 def run_single_test(*args, **kwargs) -> Dict:
@@ -424,7 +414,7 @@ def _run_single_test(
 
     try:
         cmd = [
-            sys.executable, os.path.join(project_root, "continuum.py"), execution_path,
+            sys.executable, str(PROJECT_ROOT / "continuum.py"), execution_path,
             "--output-dir", str(canonical["invocation"].evidence_root),
         ]
         child_environment = {
@@ -443,7 +433,7 @@ def _run_single_test(
                 cmd,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                cwd=project_root,
+                cwd=PROJECT_ROOT,
                 start_new_session=True,
                 env=child_environment,
             )
@@ -558,8 +548,6 @@ def _run_tests(
     print_colored(f"{'='*80}\n", Colors.BOLD)
 
     pass_id = os.environ.get("CONTINUUM_OPERATIONAL_PASS")
-    if pass_id:
-        checkout = Path(__file__).resolve().parents[2]
 
     for i, config_path in enumerate(config_files, 1):
         coordinator.raise_if_cancelled()
@@ -568,8 +556,8 @@ def _run_tests(
         if pass_id:
             launch = {
                 "pass_id": pass_id,
-                "checkout": str(checkout),
-                "revision": static_audit.clean_revision(checkout),
+                "checkout": str(PROJECT_ROOT),
+                "revision": static_audit.clean_revision(PROJECT_ROOT),
                 "started_ns": time.time_ns(),
             }
         result = _run_single_test(
@@ -590,7 +578,7 @@ def _run_tests(
             result["operational"] = {
                 **launch,
                 "finished_ns": time.time_ns(),
-                "final_revision": static_audit.clean_revision(checkout),
+                "final_revision": static_audit.clean_revision(PROJECT_ROOT),
             }
 
         # Historical artifact field: the runner no longer deletes or rebuilds cache files.
@@ -704,7 +692,7 @@ def main():
     parser.add_argument(
         "--provider",
         choices=["qemu", "gcp", "aws"],
-        help="Filter tests by provider",
+        help="Filter composed inputs by provider",
     )
     parser.add_argument(
         "--manifest",
@@ -744,18 +732,9 @@ def main():
     if args.delete_on_exit and (not args.config or not args.base_path):
         parser.error("--delete-on-exit requires one --config and an explicit --base-path")
 
-    # Resolve test config path relative to project root if needed
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    project_root = os.path.dirname(os.path.dirname(script_dir))
-
-    if not os.path.isabs(args.test_config):
-        # Relative path - try relative to project root first
-        test_config_path = os.path.join(project_root, args.test_config)
-        if not os.path.exists(test_config_path):
-            # Try relative to current directory
-            test_config_path = args.test_config
-    else:
-        test_config_path = args.test_config
+    test_config_path = PROJECT_ROOT / args.test_config
+    if not test_config_path.exists():
+        test_config_path = Path(args.test_config)
 
     # Load test configuration
     if not os.path.exists(test_config_path):
@@ -797,7 +776,7 @@ def main():
         try:
             manifest_path = Path(args.manifest)
             if not manifest_path.is_absolute() and not manifest_path.exists():
-                manifest_path = Path(project_root) / manifest_path
+                manifest_path = PROJECT_ROOT / manifest_path
             manifest = test_utils.load_test_manifest(str(manifest_path))
         except (OSError, ValueError) as exc:
             parser.error('invalid explicit manifest: '+str(exc))
@@ -841,6 +820,10 @@ def main():
             sys.exit(1)
 
     try:
+        if args.config and args.provider and not test_utils.matches_provider(
+            args.config, args.provider, manifest
+        ):
+            parser.error(f"Selected experiment does not use provider {args.provider}")
         run_test_config = merge_success_detection_config(test_config, suite_name, config_files)
         results = run_tests(
             config_files,
