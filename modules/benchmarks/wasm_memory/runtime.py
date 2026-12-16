@@ -9,7 +9,6 @@ import copy
 from dataclasses import dataclass, field
 import hashlib
 import ipaddress
-import json
 from pathlib import Path
 import re
 import shlex
@@ -916,7 +915,7 @@ def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1):
     while True:
         remaining = deadline-time.monotonic()
         require(remaining > 0, 'Node metrics acquisition deadline exceeded')
-        nodes = json.loads(kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
+        nodes = analysis.decode(kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
                                 timeout=remaining))
         require(isinstance(nodes['items'], list), 'invalid Node metrics list')
         samples = {}
@@ -1349,6 +1348,14 @@ def advancing_metrics(observations, names):
             identities[stamp] = identity
 
 
+def running_container(pod):
+    """Distinguish a live application from a Pod whose phase still lags termination."""
+    states = pod['status'].get('containerStatuses', [])
+    return (pod['status']['phase'] == 'Running' and len(states) == 1
+            and set(states[0]['state']) == {'running'}
+            and isinstance(states[0]['state']['running'], dict))
+
+
 @dataclass
 class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-methods,method-hidden
     directory: Path
@@ -1383,6 +1390,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     dense_batches: list = field(default_factory=list)
     startup_400_timings: list = field(default_factory=list)
     dense_starts: dict = field(default_factory=dict)
+    startup_logs: dict = field(default_factory=dict)
+    observed_containers: dict = field(default_factory=dict)
+    terminated_pods: set = field(default_factory=set)
     dense_processes: set = field(default_factory=set)
     dense_idle_empty: int | None = None
     dense_cleanup_started: bool = False
@@ -1597,7 +1607,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             record_result(code)
         if timing is not None:
             timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
-        require(code == 0, 'native command failed')
+        require(type(code) is int and code == 0, 'native command failed')
         if error:
             if guest.vm_id == self.controller.vm_id and arguments[0] == '/usr/bin/kubectl':
                 accepted = accept_kubectl_trace_stderr(error)
@@ -1619,9 +1629,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and metadata.get('namespace') == 'default'
                 and shared._matches_labels(metadata, self.labels)
                 and self.uid in (None, metadata['uid']), 'foreign Job UID')
-        require(all(record['spec'].get(key) == wanted[key] for key in
-                    ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds')),
-                'Job protocol differs')
+        for key in ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds'):
+            require(type(record['spec'].get(key)) is int and record['spec'][key] == wanted[key],
+                    'Job protocol differs')
         actual, expected = record['spec']['template']['spec'], wanted['template']['spec']
         require(not any(actual.get(key) for key in ('nodeName',
                     'initContainers', 'volumes', 'hostNetwork', 'hostPID', 'hostIPC'))
@@ -1643,21 +1653,79 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def get_job(self):
         """Read only this exact name and refuse replacement."""
         raw = self.kube('get', 'job', self.name, '--ignore-not-found', '-o', 'json')
-        return self.check_job(json.loads(raw)) if raw.strip() else None
+        return self.check_job(analysis.decode(raw)) if raw.strip() else None
+
+    def job_completions(self, record, *, active=None):
+        """Accept controller lag, never a failure or completion before live binding."""
+        require(record is not None and not record['metadata'].get('deletionTimestamp'),
+                'owned Job disappeared/deleting')
+        state = record.get('status', {})
+        require(isinstance(state, dict), 'invalid Job status')
+        succeeded = state.get('succeeded', 0)
+        running = state.get('active', 0)
+        failed = state.get('failed', 0)
+        conditions = state.get('conditions', [])
+        require(type(failed) is int and failed == 0, 'owned Job disappeared/failed')
+        require(type(running) is int and 0 <= running <= self.count
+                and (active is None or running == active), 'Job active count differs')
+        require(isinstance(conditions, list), 'invalid Job conditions')
+        for row in conditions:
+            require(isinstance(row, dict) and isinstance(row.get('type'), str)
+                    and row.get('status') in ('True', 'False', 'Unknown'),
+                    'invalid Job condition')
+            if row['status'] == 'True':
+                require(row['type'] not in ('Failed', 'FailureTarget'),
+                        'owned Job disappeared/failed')
+                if row['type'] in ('Complete', 'SuccessCriteriaMet'):
+                    require(not self.memory and len(self.cri) == self.count,
+                            'Job finished before live binding')
+        require(type(succeeded) is int and 0 <= succeeded <= (0 if self.memory else len(self.cri)),
+                'Job completions exceed live bindings or have invalid type')
+        require(running + succeeded <= self.count, 'Job counts exceed requested Pods')
+        return succeeded
+
+    def _active_state(self, pod, states):
+        uid = pod['metadata']['uid']
+        phase = pod['status']['phase']
+        if phase == 'Pending':
+            require(uid not in self.observed_containers and uid not in self.cri
+                    and all(set(row.get('state', {})) <= {'waiting'} for row in states),
+                    'Pending Pod already ran')
+        if phase not in ('Running', 'Succeeded'):
+            return
+        require(pod['spec'].get('nodeName') == shared._hostname(self.worker)
+                and len(states) == 1 and re.fullmatch('containerd://[0-9a-f]{64}',
+                                                       states[0].get('containerID', '')),
+                'container or worker differs')
+        container = states[0]['containerID']
+        require(self.observed_containers.setdefault(uid, container) == container,
+                'first container ID changed')
+        if self.memory:
+            require(running_container(pod), 'memory application left Running')
+        elif running_container(pod):
+            require(uid not in self.terminated_pods, 'terminated startup container ran again')
+        else:
+            # Pod phase can lag a clean termination while the final Job count catches up.
+            self.check_completion(pod)
+            self.terminated_pods.add(uid)
 
     def check_pods(self, rows, *, deleting=False):
         """Retain all first-observed UIDs and reject replacement or additional attempts."""
-        require(len(rows) <= self.count and self.uid is not None, 'unexpected Pod set')
+        require(isinstance(rows, list) and len(rows) <= self.count and self.uid is not None,
+                'unexpected Pod set')
         observed = {}
         wanted = self.request['spec']['template']['spec']
         for pod in rows:
             metadata, spec = pod['metadata'], pod['spec']
             name, uid = metadata['name'], metadata['uid']
+            controllers = [ref for ref in metadata.get('ownerReferences', [])
+                           if ref.get('controller') is True]
             require(shared._uid(uid) and uid not in observed.values()
                     and name not in observed and shared._matches_labels(metadata, self.labels)
-                    and any(ref.get('kind') == 'Job' and ref.get('controller') is True
-                            and ref.get('uid') == self.uid
-                            for ref in metadata.get('ownerReferences', []))
+                    and metadata.get('namespace') == 'default' and len(controllers) == 1
+                    and controllers[0].get('kind') == 'Job'
+                    and controllers[0].get('name') == self.name
+                    and controllers[0].get('uid') == self.uid
                     and self.pod_uids.get(name) in (None, uid), 'foreign/replaced Pod UID')
             require(spec.get('nodeName') in (None, shared._hostname(self.worker))
                     and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
@@ -1682,7 +1750,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     and not any(container.get(key) for key in ('command', 'args', 'envFrom',
                                      'lifecycle', 'securityContext')), 'Pod workload differs')
             states = pod.get('status', {}).get('containerStatuses', [])
-            require(len(states) <= 1, 'extra container status')
+            require(isinstance(states, list) and len(states) <= 1, 'extra container status')
             if states:
                 state, = states
                 require(state['name'] == 'empty' and type(state['restartCount']) is int
@@ -1694,11 +1762,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 bound = self.cri.get(uid)
                 require(bound is None or state.get('containerID') ==
                         'containerd://'+bound['container_id'], 'current container ID changed')
+            if not deleting:
+                require(not metadata.get('deletionTimestamp'), 'owned Pod deleting')
+                require(not states or not states[0].get('lastState'), 'prior container state')
+                self._active_state(pod, states)
             observed[name] = uid
         if not deleting:
             require(set(self.pod_uids.items()) <= set(observed.items()), 'owned Pod disappeared')
-            require(len(set(self.pod_uids) | set(observed)) <= self.count,
-                    'additional Pod attempts')
+        require(len(set(self.pod_uids) | set(observed)) <= self.count,
+                'additional Pod attempts')
         self.pod_uids.update(observed)
         if not deleting and any(pod.get('status', {}).get('phase') not in
                                 ('Pending', 'Running', 'Succeeded') for pod in rows):
@@ -1741,7 +1813,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.deadline = min(deadline, time.monotonic()+12)
         try:
             try:
-                record = json.loads(self.command(self.worker,
+                record = analysis.decode(self.command(self.worker,
                     ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))['status']
                 require(record['id'] == cid and record['state'] == 'CONTAINER_EXITED'
                         and record['metadata'] == {'name': 'empty', 'attempt': 0}
@@ -1766,24 +1838,45 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def pods(self, *, deleting=False):
         """The label query is followed by exact ownership/spec/attempt checks."""
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
-        rows = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
+        rows = analysis.decode(self.kube('get', 'pods', '-l', selector, '-o', 'json'))['items']
         return self.check_pods(rows, deleting=deleting)
 
     def application_log(self, pod, *, stage='completed'):
         """Read the exact current UID/attempt-zero CRI log, preserving its framing."""
         path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
         path += '/empty/0.log'
-        row = json.loads(self.command(self.worker,
+        row = analysis.decode(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
             payload=canonical_json({'action': 'log', 'path': path})))
         raw = base64.b64decode(row['data'], validate=True)
         require(row['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'] and row['path'] == path
-                and row['bytes'] == len(raw) and row['sha256'] == hashlib.sha256(raw).hexdigest(),
+                and type(row['bytes']) is int and row['bytes'] == len(raw)
+                and row['sha256'] == hashlib.sha256(raw).hexdigest(),
                 'application CRI log identity differs')
         self.save(pod['metadata']['uid']+'.'+stage+'.application.cri', raw)
         messages = raw_trace.cri_messages(raw)
         self.save(pod['metadata']['uid']+'.'+stage+'.application.log', messages)
+        if not self.memory and stage in ('started', 'completed'):
+            self.check_startup_log(pod['metadata']['uid'], stage, row, raw)
+            return messages.decode().split('\n')[:-1]
         return messages.decode().splitlines()
+
+    def check_startup_log(self, uid, stage, row, raw):
+        """The two original stdout frames must survive in the same attempt-zero file."""
+        lines = raw.splitlines(keepends=True)
+        require(len(lines) == (2 if stage == 'started' else 3)
+                and all(line.split(b' ', 3)[1:3] == [b'stdout', b'F'] for line in lines),
+                'startup CRI frames differ')
+        device, inode = analysis.integer(row.get('device')), analysis.integer(row.get('inode'))
+        require(device > 0 and inode > 0, 'startup log file identity differs')
+        identity = (device, inode, analysis.sha(b''.join(lines[:2])))
+        if stage == 'started':
+            require(uid not in self.startup_logs and all(
+                prior[:2] != identity[:2] for prior in self.startup_logs.values()),
+                'duplicate startup log')
+            self.startup_logs[uid] = identity
+        else:
+            require(self.startup_logs.get(uid) == identity, 'startup log file or prefix changed')
 
     def execute(self):
         """Require all ten current containers concurrently Running before native binding."""
@@ -1795,19 +1888,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             return
         require(self.get_job() is None, 'Job already exists')
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
-        prior = json.loads(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
-        require(not prior['items'], 'preexisting labelled Pods')
+        prior = analysis.decode(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
+        require(prior['items'] == [], 'preexisting labelled Pods')
         self.attempted = True
-        created = self.check_job(json.loads(self.owned_job_command('create', 'create',
+        created = self.check_job(analysis.decode(self.owned_job_command('create', 'create',
                                                      '-f', '-', '-o', 'json',
                                                      payload=canonical_json(self.request))))
         self.uid = created['metadata']['uid']
+        self.job_completions(created)
         self.deadline = min(self.deadline, time.monotonic()+300)
         deadline = self.deadline
         while time.monotonic() < deadline:
-            require(self.get_job() is not None, 'owned Job disappeared')
+            self.job_completions(self.get_job())
             rows = self.pods()
-            if len(rows) == 10 and all(pod['status']['phase'] == 'Running' for pod in rows):
+            if len(rows) == 10 and all(map(running_container, rows)):
                 break
             require(not any(pod['status']['phase'] == 'Succeeded' for pod in rows),
                     'container finished before ten concurrent Running Pods')
@@ -1821,48 +1915,40 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.execute_memory()
             return
         loaded = self.pods()
-        require(len(loaded) == 10 and all(row['status']['phase'] == 'Running' for row in loaded),
+        require(len(loaded) == 10 and all(map(running_container, loaded)),
                 'loaded Pod membership/concurrency differs')
         self.snapshot('loaded')
         loaded = self.pods()
-        require(len(loaded) == 10 and all(row['status']['phase'] == 'Running' for row in loaded),
+        require(len(loaded) == 10 and all(map(running_container, loaded)),
                 'loaded observation straddled container completion')
         while time.monotonic() < deadline:
             record = self.get_job()
-            state = record.get('status', {}) if record is not None else {}
-            require(record is not None and not state.get('failed')
-                    and not any(row['type'] == 'Failed' and row['status'] == 'True'
-                                for row in state.get('conditions', [])),
-                    'owned Job failed/disappeared')
+            succeeded = self.job_completions(record)
             rows = self.pods()
-            require(state.get('succeeded', 0) <= 10, 'extra Job completions')
-            if (len(rows) == 10 and all(pod['status']['phase'] == 'Succeeded' for pod in rows)
-                and state.get('succeeded') == 10):
+            if (succeeded == len(rows) == self.count
+                    and all(pod['status']['phase'] == 'Succeeded' for pod in rows)):
                 break
             time.sleep(1)
         else:
             raise TimeoutError('Ten initial containers did not complete')
         for pod in rows:
-            state, = pod['status']['containerStatuses']
-            terminated = state.get('state', {}).get('terminated', {})
-            require(terminated.get('exitCode') == 0 and state.get('containerID') ==
-                    'containerd://'+self.cri[pod['metadata']['uid']]['container_id'],
-                    'initial container completion differs')
             goodbye = ('Goodbye, World! #WASM-RUST'
                        if self.arm not in ('runc-python', 'crun-python')
                        else 'Goodbye, World!')
             require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                                                  goodbye], 'application markers differ')
-        self.pods()
+        final = self.pods()
+        require(len(final) == self.count and all(pod['status']['phase'] == 'Succeeded'
+                for pod in final), 'terminal Pod set changed after reading logs')
         self.completed = 10
         self.save('completed.json', canonical_json({'job': record, 'pods': rows}))
 
     def dense_capacity(self):
         """Admit the capacity allowance and current IPv4/slot allocation before create."""
         name = shared._hostname(self.worker)
-        node, = (row for row in json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+        node, = (row for row in analysis.decode(self.kube('get', 'nodes', '-o', 'json'))['items']
                  if row['metadata']['name'] == name)
-        assigned = [row for row in json.loads(self.kube('get', 'pods', '--all-namespaces',
+        assigned = [row for row in analysis.decode(self.kube('get', 'pods', '--all-namespaces',
                     '-o', 'json'))['items'] if row['spec'].get('nodeName') == name]
         memory = self.command(self.worker, ('cat', '/proc/meminfo')).decode()
         basis = ({'conservative_per_pod_allowance': {'cpu': '15m', 'memory': '200Mi'},
@@ -2007,7 +2093,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 observers[raw_trace.NATIVE] = DENSE_SHIM_READER
         elif shim_runtime:
             observers[NATIVE] = shim_runtime
+        remaining = (3 if grouped else 1)*1024*1024
         def command(guest, arguments, *, payload=None, **_kwargs):
+            nonlocal remaining
             expected = list(arguments)
             expected[-1] = observers.get(expected[-1], expected[-1])
             request = canonical_json(analysis.decode(payload) if payload is not None else None)
@@ -2017,11 +2105,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'dense native command identity missing/ambiguous/reused')
             consumed.add(matches[0])
             row = records[matches[0]]
-            require(type(row['returncode']) is int and row['returncode'] == 0
-                    and not row.get('cleanup_errors') and not row.get('output_truncated'),
+            require(set(row) == {'argv', 'input', 'returncode', 'stdout', 'stderr'}
+                    and type(row['returncode']) is int and row['returncode'] == 0,
                     'dense native command failed')
             output = base64.b64decode(row['stdout'], validate=True)
             error = base64.b64decode(row['stderr'], validate=True)
+            remaining -= len(output)+len(error)
+            require(remaining >= 0, 'dense batch byte cap exceeded')
             require(not error or kata._ctr_registry_warnings(arguments, error),
                     'unexpected dense native command stderr')
             return output
@@ -2100,7 +2190,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         def task_ids(bindings):
             return {row[key] for row in bindings.values() for key in ('container_id', 'sandbox_id')}
 
-        require(self.cri.keys().isdisjoint(child.cri)
+        require(all(uid not in self.cri for uid in child.cri)
                 and task_ids(self.cri).isdisjoint(task_ids(child.cri)), 'dense identity reused')
         processes = [*child.proof['application_processes'].values(),
                      *child.proof['sandbox_processes'].values()]
@@ -2108,6 +2198,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         process_keys.update((row['pid'], row['start_ticks'])
                             for row in child.proof['runtime']['shims'].values())
         require(not self.dense_processes & process_keys, 'dense native process identity reused')
+        require({log[:2] for log in self.startup_logs.values()}.isdisjoint(
+            log[:2] for log in child.startup_logs.values()), 'dense startup log reused')
         if self.dense_batches:
             first = analysis.decode((self.directory/self.dense_batches[0]['proof']['file'])
                                     .read_bytes())
@@ -2128,7 +2220,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                        if line.split(b' ', 3)[-1] == b'Hello, World!']
             require(len(markers) == 1, 'dense application Start is ambiguous')
             number, line = markers[0]
-            starts[uid] = {'file': file, 'file_sha256': hashlib.sha256(raw).hexdigest(),
+            digest = analysis.sha(raw)
+            if not self.memory:
+                require(digest == child.startup_logs[uid][2], 'dense startup log changed')
+            starts[uid] = {'file': file, 'file_sha256': digest,
                 'line': number, 'raw_sha256': hashlib.sha256(line).hexdigest(),
                 'cri_start_ns': analysis.timestamp(line.split(b' ', 1)[0].decode()),
                 'clock_qualified': False}
@@ -2139,6 +2234,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.cri.update(child.cri)
         self.dense_processes.update(process_keys)
         self.dense_starts.update(starts)
+        self.startup_logs.update(child.startup_logs)
         kind = 'R12DenseMemoryProofIndex' if self.dense_memory else 'R12DenseStartupProofIndex'
         self.proof = {'kind': kind, 'batches': self.dense_batches,
                       'starts': self.dense_starts, 'memory_window_qualified': False}
@@ -2185,8 +2281,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def dense_memory_empty(self):
         """Observe no owned Job or Pods at the idle and pre-create checkpoints."""
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
-        require(self.get_job() is None and not json.loads(self.kube(
-            'get', 'pods', '-l', selector, '-o', 'json'))['items'],
+        require(self.get_job() is None and analysis.decode(self.kube(
+            'get', 'pods', '-l', selector, '-o', 'json'))['items'] == [],
             'dense memory workload already exists')
         return self.serial
 
@@ -2246,9 +2342,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         empty = self.dense_memory_empty()
         self.attempted = True
         started = time.monotonic()
-        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+        created = self.check_job(analysis.decode(self.kube('create', '-f', '-', '-o', 'json',
                                                      payload=canonical_json(self.request))))
         self.uid = created['metadata']['uid']
+        self.job_completions(created)
         self.deadline = min(self.deadline, started + self.request['spec']['activeDeadlineSeconds'])
         duration, _attempts = self.memory_sample_contract('loaded')
         minimum = duration + self.dense_recheck_seconds + self.dense_close_reserve()
@@ -2296,16 +2393,19 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'continuous_coverage': False}))
         self.memory_completion()
 
-    def check_dense_completion(self, pod):
+    def check_completion(self, pod):
         """Require the original bound container in every successful Pod observation."""
         uid = pod['metadata']['uid']
-        require(uid in self.cri, 'dense Pod completed before native binding')
-        state = pod['status']['containerStatuses'][0]
+        require(uid in self.cri, 'Pod completed before native binding')
+        states = pod['status'].get('containerStatuses', [])
+        require(len(states) == 1 and set(states[0].get('state', {})) == {'terminated'},
+                'initial completion state differs')
+        state, = states
         terminal = state['state']['terminated']
         cid = 'containerd://'+self.cri[uid]['container_id']
-        require(type(terminal['exitCode']) is int and terminal['exitCode'] == 0
-                and state['containerID'] == cid and terminal.get('containerID', cid) == cid,
-                'dense initial completion differs')
+        require(type(terminal.get('exitCode')) is int and terminal['exitCode'] == 0
+                and state.get('containerID') == terminal.get('containerID') == cid,
+                'initial completion differs')
 
     def dense_complete(self, rows):
         """Retain final native frames, with the same bound initial Start in each completed log."""
@@ -2316,7 +2416,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.command = command
             for pod in rows:
                 uid = pod['metadata']['uid']
-                self.check_dense_completion(pod)
+                self.check_completion(pod)
                 goodbye = ('Goodbye, World! #WASM-RUST'
                            if self.arm not in ('runc-python', 'crun-python')
                            else 'Goodbye, World!')
@@ -2352,17 +2452,19 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and self.count in startup_densities(self.arm), 'dense startup not admitted')
         self.dense_capacity()
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
-        require(self.get_job() is None and not json.loads(self.kube('get', 'pods', '-l', selector,
-                '-o', 'json'))['items'], 'dense workload already exists')
+        require(self.get_job() is None and analysis.decode(self.kube(
+            'get', 'pods', '-l', selector, '-o', 'json'))['items'] == [],
+            'dense workload already exists')
         self.attempted = True
         reference_boot = owner_boot()
         before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         if self.dense_startup_400:
             self.deadline = min(self.deadline, time.monotonic()+300)
-        created = self.check_job(json.loads(self.kube('create', '-f', '-', '-o', 'json',
+        created = self.check_job(analysis.decode(self.kube('create', '-f', '-', '-o', 'json',
                                                      payload=canonical_json(self.request))))
         after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         self.uid = created['metadata']['uid']
+        self.job_completions(created)
         require(owner_boot() == reference_boot, 'submission owner boot changed')
         self.save('submission.json', canonical_json({'job_uid': self.uid,
             'owner_before_ns': before, 'owner_after_ns': after, 'clock': 'CLOCK_MONOTONIC_RAW',
@@ -2379,12 +2481,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         try:
             while time.monotonic() < self.deadline:
                 record = self.get_job()
-                require(record is not None and not record.get('status', {}).get('failed')
-                        and not any(row.get('type') == 'Failed' and row.get('status') == 'True'
-                                    for row in record.get('status', {}).get('conditions', [])),
-                        'dense owned Job disappeared/failed')
-                succeeded = record.get('status', {}).get('succeeded', 0)
-                require(succeeded <= self.count, 'dense Job has extra completions')
+                succeeded = self.job_completions(record)
                 # After all initial tasks are bound, retain small Job readbacks during the
                 # sleep hold; terminal success still requires a fresh full Pod snapshot.
                 if len(self.cri) == self.count and succeeded < self.count:
@@ -2394,11 +2491,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 pod_list = f'command-{self.serial:04d}'
                 pending = []
                 for pod in rows:
-                    uid, phase = pod['metadata']['uid'], pod['status']['phase']
-                    if phase == 'Running' and uid not in self.cri:
+                    if running_container(pod) and pod['metadata']['uid'] not in self.cri:
                         pending.append(pod)
-                    if phase == 'Succeeded':
-                        self.check_dense_completion(pod)
                 snapshots.append({'owner_monotonic_ns': time.monotonic_ns(),
                     'observed': len(rows), 'running': sum(row['status']['phase'] == 'Running'
                                                        for row in rows),
@@ -2485,7 +2579,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def node_identities(self):
         """Bind the two actual Ready nodes, worker pod capacity, UID and boot continuity."""
-        rows = json.loads(self.kube('get', 'nodes', '-o', 'json'))['items']
+        rows = analysis.decode(self.kube('get', 'nodes', '-o', 'json'))['items']
         require(len(rows) == 2, 'expected two Kubernetes nodes')
         for guest in (self.controller, self.worker):
             node, = (row for row in rows if row['metadata']['name'] == shared._hostname(guest))
@@ -2515,7 +2609,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             wave = dict(items[offset:offset+width])
             request = {cid: {'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
                        for cid, row in wave.items()}
-            observed = json.loads(self.command(self.worker,
+            observed = analysis.decode(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program),
                 payload=canonical_json({'processes': request})))
             check_wamr_processes(observed, wave, boot, arm=self.arm)
@@ -2555,7 +2649,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'native binding batch bound differs')
         boot = self.nodes[self.worker.vm_id]['boot_id']
         processes, containers, sandbox_processes = {}, {}, {}
-        config = json.loads(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
+        config = analysis.decode(self.command(self.worker, ('sudo', '-n', 'crictl', 'info')))
         containerd = config['config']['containerd']
         runtime = containerd['runtimes']['runc']
         shim_spec = (wamr.check_runtime.shim_spec(self.arm)
@@ -2571,7 +2665,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             handler = shim_spec['handler'] if shim_spec else self.arm
             runtime = containerd['runtimes'][handler]
             runtime_name = shim_spec['class'] if shim_spec else self.arm
-            actual = json.loads(self.kube('get', 'runtimeclass', runtime_name, '-o', 'json'))
+            actual = analysis.decode(self.kube('get', 'runtimeclass', runtime_name, '-o', 'json'))
             require(actual['metadata'].get('name') == runtime_name
                     and actual['handler'] == handler and actual['metadata'].get('uid')
                     and not actual.get('overhead') and not actual.get('scheduling'),
@@ -2585,26 +2679,26 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         native_crun = self.read_python_route() if self.arm == 'crun-python' else None
         for pod in rows:
             state, = pod['status']['containerStatuses']
-            require('running' in state['state'], 'application is not Running')
+            require(running_container(pod), 'application is not Running')
             cid = state['containerID'].removeprefix('containerd://')
-            require(re.fullmatch('[0-9a-f]{64}', cid), 'invalid current container ID')
-            record = json.loads(self.command(self.worker,
+            require(state['containerID'] == 'containerd://'+cid
+                    and re.fullmatch('[0-9a-f]{64}', cid), 'invalid current container ID')
+            record = analysis.decode(self.command(self.worker,
                 ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))
             sid = record['info']['sandboxID']
             require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid current sandbox ID')
-            sandbox = json.loads(self.command(self.worker,
+            sandbox = analysis.decode(self.command(self.worker,
                 ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
-            if self.memory or self.scoped_startup_native:
-                require(type(record['status']['metadata']['attempt']) is int
-                        and type(sandbox['status']['metadata']['attempt']) is int,
-                        'native attempt types differ')
+            require(type(record['status']['metadata']['attempt']) is int
+                    and type(sandbox['status']['metadata']['attempt']) is int,
+                    'native attempt types differ')
             identity = kata.cri_identity(record, sandbox, pod, cid, self.reference,
                                          self.config_digest)
             require(record['status']['state'] == 'CONTAINER_RUNNING'
                     and sandbox['status']['state'] == 'SANDBOX_READY', 'CRI is not Running/Ready')
             self.cri[pod['metadata']['uid']] = identity
             for identifier in (sid, cid):
-                info = json.loads(self.command(self.worker, ('sudo', '-n', 'ctr', '--address',
+                info = analysis.decode(self.command(self.worker, ('sudo', '-n', 'ctr', '--address',
                     CONTAINERD, '-n', 'k8s.io', 'containers', 'info', identifier)))
                 require(info['ID'] == identifier
                         and info['Runtime']['Name'] == (shim_spec['runtime_type']
@@ -2690,7 +2784,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         WASMER_EXECUTABLE if self.arm == 'crun-wasmer' else
                         WASMEDGE_EXECUTABLE if self.arm == 'crun-wasmedge' else
                         WAMR_EXECUTABLE if self.arm == 'crun-wamr' else raw_trace.NATIVE)
-            native = json.loads(self.command(self.worker,
+            native = analysis.decode(self.command(self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', observer),
                 payload=canonical_json({'action': 'process', 'pid': pid})))
             process = raw_trace.process_identity(native, boot=boot,
@@ -2714,7 +2808,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 sandbox_pid = sandbox['info']['pid']
                 require(isinstance(sandbox_pid, int) and not isinstance(sandbox_pid, bool)
                         and sandbox_pid > 0, 'invalid sandbox task PID')
-                sandbox_native = json.loads(self.command(self.worker,
+                sandbox_native = analysis.decode(self.command(self.worker,
                     ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', raw_trace.NATIVE),
                     payload=canonical_json({'action': 'process', 'pid': sandbox_pid})))
                 sandbox_processes[sid] = raw_trace.process_identity(sandbox_native, boot=boot,
@@ -2732,14 +2826,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'Hello, World!', f'Sleeping for {6000 if self.memory else 60} seconds'],
                 'application start markers differ')
         require(len(self.cri) == expected_count
-                and len({row['sandbox_id'] for row in self.cri.values()}) == expected_count
+                and len({row[key] for row in self.cri.values()
+                         for key in ('container_id', 'sandbox_id')}) == 2*expected_count
                 and len({row['host_pid'] for row in processes.values()}) == expected_count,
                 'duplicate or incomplete sandbox/application set')
         tasks = self.command(self.worker, ('sudo', '-n', 'ctr', '--address', CONTAINERD,
                                           '-n', 'k8s.io', 'tasks', 'list')).decode().splitlines()
         all_tasks = check_live_tasks(tasks, processes, sandbox_processes)
         sandboxes = {row['sandbox_id'] for row in self.cri.values()}
-        native = json.loads(self.command(self.worker,
+        native = analysis.decode(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
             payload=canonical_json({'action': 'runtime', 'sandboxes': sorted(sandboxes),
                 'binary': '' if self.arm != 'runc-python' else
@@ -2807,15 +2902,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         deadline = min(self.deadline, time.monotonic()+20)
         node = worker_metrics(self.kube, worker, deadline, baseline=phase == 'baseline')
         while True:
-            pods = json.loads(self.kube('get', '--raw',
+            pods = analysis.decode(self.kube('get', '--raw',
                                        '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
             if names <= {row['metadata']['name'] for row in pods['items']}:
                 break
             require(phase == 'loaded' and time.monotonic() < deadline,
                     'current Pod metrics coverage missing')
             current = self.pods()
-            require(len(current) == 10 and all(row['status']['phase'] == 'Running'
-                                             for row in current),
+            require(len(current) == 10 and all(map(running_container, current)),
                     'Pod metrics unavailable during concurrent Running interval')
             time.sleep(1)
         free = self.command(self.worker, ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
@@ -2828,15 +2922,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def memory_job(self, *, active=None):
         """Verify exact owned Job liveness and an optional reported active count."""
-        record = self.get_job()
-        require(record is not None and not record.get('metadata', {}).get('deletionTimestamp')
-                and not record.get('status', {}).get('failed')
-                and not record.get('status', {}).get('succeeded')
-                and not any(row['type'] in ('Failed', 'Complete') and row['status'] == 'True'
-                            for row in record.get('status', {}).get('conditions', [])),
-                'memory Job exited/deleting/failed')
-        require(active is None or record.get('status', {}).get('active') == active,
-                'dense memory Job active count differs')
+        self.job_completions(self.get_job(), active=active)
 
     def memory_running(self):
         """Recheck the exact owned live initial Pod set."""
@@ -2910,7 +2996,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 worker_clock.commands.clear()
                 node = worker_metrics(node_request, worker, self.deadline,
                                       baseline=phase == 'baseline')
-                pods = json.loads(worker_clock.measure('pods', self.kube, 'get', '--raw',
+                pods = analysis.decode(worker_clock.measure('pods', self.kube, 'get', '--raw',
                                                        memory_clock.METRICS_PODS))
                 free = worker_clock.measure('free', self.command, self.worker, memory_clock.FREE)
                 meminfo = worker_clock.measure('meminfo', self.command, self.worker,
@@ -3019,25 +3105,64 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             return self.kube(*args, **kwargs)
         return self.membership.command(self.membership.commands, operation, *args, **kwargs)
 
-    def cleanup(self):
+    def _delete_job(self, *, require_delete=False):
+        """Require the UID-guarded write on success and allow absence on recovery."""
+        current = self.get_job()
+        if require_delete:
+            require(self.job_completions(current) == (0 if self.memory else self.count),
+                    'Job completion count changed before deletion')
+        elif current is None:
+            return
+        uri = '/apis/batch/v1/namespaces/default/jobs/'+self.name
+        raw = self.owned_job_command('delete', 'delete', '--raw', uri, '-f', '-',
+                                     payload=canonical_json(shared._delete_options(self.uid)))
+        response = analysis.decode(raw)
+        if response['kind'] == 'Job':
+            uid = response['metadata']['uid']
+        else:
+            require(response['kind'] == 'Status' and response.get('status') == 'Success',
+                    'Job deletion did not succeed')
+            uid = response['details']['uid']
+        require(uid == self.uid, 'Job deletion UID differs')
+
+    def _worker_sandboxes(self):
+        """Require a real list, including when proving final absence."""
+        raw = self.command(self.worker, ('sudo', '-n', 'crictl', 'pods', '-o', 'json'))
+        rows = analysis.decode(raw)['items']
+        require(isinstance(rows, list), 'invalid worker CRI sandbox inventory')
+        return rows
+
+    def _processes_gone(self, payload, *, grouped=False):
+        """A live PID must be a typed, ordered occurrence in this generation query."""
+        program = DENSE_GROUP_RUNTIME if grouped else NATIVE
+        raw = self.command(self.worker, ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
+                                         program), payload=payload)
+        result = analysis.decode(raw)
+        require(result['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
+                'cleanup boot changed')
+        alive = result.get('alive')
+        requested = (row['pid'] for row in analysis.decode(payload)['processes'])
+        require(isinstance(alive, list) and result.get('absent') is (not alive)
+                and all(type(pid) is int and pid in requested for pid in alive),
+                'cleanup process absence differs')
+        return result['absent']
+
+    def cleanup(self, *, require_delete=False):
         """Delete only a bound Job UID; then require all exact owned sandboxes absent."""
         if not self.attempted:
+            require(not require_delete, 'Job creation was not attempted')
             return
         if self.count != 10:
-            self.cleanup_dense()
+            self.cleanup_dense(require_delete=require_delete)
             return
         require(self.uid is not None, 'Unconfirmed create cleanup')
         self.deadline = time.monotonic()+120
-        if self.get_job() is not None:
-            uri = '/apis/batch/v1/namespaces/default/jobs/'+self.name
-            self.owned_job_command('delete', 'delete', '--raw', uri, '-f', '-',
-                                   payload=canonical_json(shared._delete_options(self.uid)))
+        self._delete_job(require_delete=require_delete)
         deadline = time.monotonic()+120
         while time.monotonic() < deadline:
             api_gone = self.get_job() is None and not self.pods(deleting=True)
             if api_gone:
-                rows = json.loads(self.command(self.worker,
-                    ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+                rows = self._worker_sandboxes()
                 owned = {row['sandbox_id'] for row in self.cri.values()}
                 if self.cleanup_rebind is not None or self.cleanup_rebind_incomplete:
                     owned.update(row['sandbox_id'] for row in self.proof['pods'].values())
@@ -3068,14 +3193,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                              for row in proof.get('sandbox_processes', {}).values()]
         process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
                          for row in proof['runtime']['shims'].values()]
-        gone = json.loads(self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', NATIVE),
-            payload=canonical_json({'action': 'gone', 'processes': process_rows})))
-        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
-                'cleanup boot changed')
-        return gone['absent']
+        return self._processes_gone(canonical_json({'action': 'gone', 'processes': process_rows}))
 
-    def cleanup_dense(self):
+    def cleanup_dense(self, *, require_delete=False):
         """Delete only the exact owned Job and finalize each already bound process batch."""
         require(self.uid is not None, 'Unconfirmed dense create cleanup')
         wamr_400 = self.dense_400 and self.arm == 'crun-wamr'
@@ -3095,14 +3215,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.native_byte_limit = DENSE_400_NATIVE_LIMIT
         if self.dense_memory and not self.dense_400:
             self.native_byte_limit = DENSE_MEMORY_BYTE_LIMIT
-        if self.get_job() is not None:
-            self.kube('delete', '--raw', '/apis/batch/v1/namespaces/default/jobs/'+self.name,
-                      '-f', '-', payload=canonical_json(shared._delete_options(self.uid)))
+        self._delete_job(require_delete=require_delete)
         while time.monotonic() < self.deadline:
             api_gone = self.get_job() is None and not self.pods(deleting=True)
             if api_gone:
-                rows = json.loads(self.command(self.worker,
-                    ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+                rows = self._worker_sandboxes()
                 owned = {row['sandbox_id'] for row in self.cri.values()}
                 if self.cleanup_rebind is not None:
                     owned.update(row['sandbox_id'] for row in self.cleanup_rebind['pods'].values())
@@ -3137,13 +3254,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         proof = analysis.decode(raw)
                         grouped = (self.startup_bind_limit > 8
                                    and len(proof['application_processes']) > 8)
-                        gone = json.loads(self.command(self.worker,
-                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
-                             DENSE_GROUP_RUNTIME if grouped else NATIVE),
-                            payload=dense_cleanup_payload(proof)))
-                        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
-                                'dense cleanup boot changed')
-                        all_gone = all_gone and gone['absent'] is True
+                        gone = self._processes_gone(dense_cleanup_payload(proof), grouped=grouped)
+                        all_gone = all_gone and gone
                         absence['processes'].append(f'command-{self.serial:04d}')
                     if self.cleanup_rebind is not None:
                         all_gone = self.cleanup_processes_gone(self.cleanup_rebind) and all_gone
@@ -3278,7 +3390,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         status = 'launch_failed'
         run.node_identities()
         run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
-        inspected = json.loads(run.command(run.worker,
+        inspected = analysis.decode(run.command(run.worker,
             ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
         check_cri_image(inspected, run.reference, run.config_digest)
         images = ({'role': 'worker', 'vm_id': worker,
@@ -3306,7 +3418,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             dense_capture.observe('after')
         if run.membership is not None:
             run.membership.snapshot('final')
-        run.cleanup()
+        run.cleanup(require_delete=True)
         cleanup, status = 'succeeded', 'succeeded'
         if run.membership is not None:
             run.membership.finish()

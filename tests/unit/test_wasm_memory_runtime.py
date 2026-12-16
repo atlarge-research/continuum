@@ -95,11 +95,14 @@ def pod_reply(run, index=0, *, phase='Running'):
         status['containerStatuses'] = [{'name': 'empty', 'restartCount': 0,
             'containerID': 'containerd://'+identifier,
             'state': {'terminated': {'exitCode': 0 if phase == 'Succeeded' else 1,
+                                     'containerID': 'containerd://'+identifier,
                                      'reason': 'Completed' if phase == 'Succeeded' else 'Error'}}}]
     return {'metadata': {'uid': uid, 'name': 'r12-pod-'+str(index), 'labels': run.labels,
+                        'namespace': 'default',
                         'annotations': run.request['spec']['template']['metadata'].get(
                             'annotations', {}),
-                        'ownerReferences': [{'kind': 'Job', 'controller': True, 'uid': UID}]},
+                        'ownerReferences': [{'kind': 'Job', 'name': run.name,
+                                             'controller': True, 'uid': UID}]},
             'spec': spec, 'status': status}
 
 
@@ -487,7 +490,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with (
                 patch.object(runtime._Run, 'get_job', side_effect=[{}, None]),
                 patch.object(runtime._Run, 'pods', return_value=[]),
-                patch.object(runtime._Run, 'kube') as delete,
+                patch.object(runtime._Run, 'kube',
+                             return_value=json.dumps(job_reply(run)).encode()) as delete,
                 patch.object(runtime._Run, 'command', return_value=b'{"items":[]}') as native,
                 self.assertRaisesRegex(ValueError, 'initial binding incomplete'),
             ):
@@ -718,7 +722,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         request = json.loads(payload)
                         self.assertEqual(request['action'], 'gone')
                         checked.extend(row['pid'] for row in request['processes'])
-                        return runtime.canonical_json({'boot_id': UID, 'absent': True})
+                        return runtime.canonical_json({'boot_id': UID, 'absent': True, 'alive': []})
 
                     with (patch.object(run, 'get_job', return_value=None),
                           patch.object(run, 'pods', return_value=[]),
@@ -834,7 +838,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 run.save(name, raw)
                 run.dense_batches.append({'pod_uids': keys, 'proof': {
                     'file': run.artifacts[name], 'sha256': hashlib.sha256(raw).hexdigest()}})
-            gone = json.dumps({'boot_id': UID, 'absent': True}).encode()
+            gone = json.dumps({'boot_id': UID, 'absent': True, 'alive': []}).encode()
             with (patch.object(run, 'get_job', return_value=None),
                   patch.object(run, 'pods', return_value=[]),
                   patch.object(run, 'command', side_effect=[
@@ -1531,7 +1535,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
         for arm, mutation in ((arm, mutation)
                 for arm in ('crun-wamr', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
                             'shim-wasmtime')
-                for mutation in (None, 'class', 'route', 'process', 'cid-as-sid', 'sid-as-cid')):
+                for mutation in (None, 'class', 'route', 'process', 'cid-as-sid', 'sid-as-cid',
+                                 'start-changed', 'log-reused', 'uid')):
             with self.subTest(arm=arm, mutation=mutation), tempfile.TemporaryDirectory() as temporary:
                 run = run_fixture(Path(temporary))
                 run.arm, run.count, run.uid = arm, 100, UID
@@ -1567,8 +1572,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                             'pid': (2000 if shim else 3000)+index, 'start_ticks': 1}}}}
                     if not shim:
                         child.proof['runtime']['runc'] = {'path': 'same'}
-                    child.save(uid+'.started.application.cri',
-                               b'2026-11-25T00:00:00Z stdout F Hello, World!\n')
+                    raw = (b'2026-11-25T00:00:00Z stdout F Hello, World!\n'
+                           b'2026-11-25T00:00:00Z stdout F Sleeping for 60 seconds\n')
+                    inode = 123 if mutation == 'log-reused' else index+123
+                    child.startup_logs[uid] = (1, inode, hashlib.sha256(raw).hexdigest())
+                    if index and mutation == 'start-changed':
+                        raw = raw.replace(b'00Z stdout F Sleeping', b'01Z stdout F Sleeping')
+                    child.save(uid+'.started.application.cri', raw)
                     child.save('runtime-proof.json', runtime.canonical_json(child.proof))
                     state['batch'] += 1
                 worker = Mock(side_effect=AssertionError('controller read entered worker batch'))
@@ -1576,7 +1586,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         patch.object(run, 'dense_capture', return_value=(worker, set(), 0, {})), \
                         patch.object(runtime._Run, 'bind', autospec=True, side_effect=bind):
                     run.dense_bind([{'metadata': {'uid': 'first'}}])
-                    if mutation:
+                    if mutation == 'uid':
+                        with self.assertRaisesRegex(ValueError, 'dense identity reused'):
+                            run.dense_bind([{'metadata': {'uid': 'first'}}])
+                        self.assertEqual(len(run.dense_batches), 1)
+                        self.assertEqual(run.cri, {'first': {
+                            'container_id': f'{1:064x}', 'sandbox_id': f'{101:064x}'}})
+                    elif mutation:
                         with self.assertRaises(ValueError):
                             run.dense_bind([{'metadata': {'uid': 'second'}}])
                     else:
@@ -1699,6 +1715,14 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self._bind_ten('shim-wasmedge', fault, dense=True)
 
+    def test_startup_native_cap_charges_each_decoded_stream(self):
+        for size in (1, 9):
+            self._bind_ten('shim-wasmtime', 'exact-batch-bytes', dense=True, batch_size=size,
+                           cohort=400)
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, 'batch byte cap'):
+                self._bind_ten('shim-wasmtime', 'batch-bytes', dense=True, batch_size=size,
+                               cohort=400)
+
     def test_crun_python_startup400_rejects_bad_route_receipts_and_unavailable_tasks(self):
         for size in (8, 24):
             for fault, detail in (
@@ -1731,7 +1755,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                       'app-options', 'pause-options', 'wrong-census', 'short-digests', 'truncated',
                       'missing-task', 'pause-task', 'competing-cid', 'runtime-owner',
                       'wrong-class', 'wrong-handler', 'app-attempt', 'sandbox-attempt',
-                      'python-cgroup', 'app-namespace')
+                      'python-cgroup', 'app-namespace', 'log-reused')
             faults = (('wrapper', 'native-route', 'executable') if arm == 'crun-python' else
                       ('shim-truncated', 'missing-candidate', 'duplicate-candidate', 'swapped-sids',
                        'stale-candidate', 'wrong-shim', 'candidate-namespace', 'candidate-argv',
@@ -1911,6 +1935,47 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             result['artifacts']['experiment.lock']['path'] = 'benchmark/experiment.lock'
             with self.assertRaisesRegex(ValueError, 'artifact path differs'):
                 memory_membership._locked_crun_owner(read, result)
+
+    def test_ten_and_dense_startup_reject_noninteger_native_attempts(self):
+        for count in (10, 100):
+            for fault in ('app-attempt', 'sandbox-attempt'):
+                with self.subTest(count=count, fault=fault), self.assertRaises(ValueError):
+                    self._bind_ten('runc-python', fault, dense=count == 100)
+
+    def test_startup_logs_bind_distinct_physical_frames_to_the_initial_file(self):
+        start = (b'2026-11-23T12:00:00Z stdout F Hello, World!\n'
+                 b'2026-11-23T12:00:00Z stdout F Sleeping for 60 seconds\n')
+        end = start+b'2026-11-23T12:01:00Z stdout F Goodbye, World!\n'
+        for fault in (None, 'stream', 'separator', 'inode', 'device', 'prefix', 'replaced', 'zero'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = binding_fixture(Path(temporary), 'runc-python', 10, False)
+                pod = pod_reply(run)
+                first = start
+                if fault == 'stream':
+                    first = start.replace(b'stdout', b'stderr')
+                if fault == 'separator':
+                    first = start.replace(b'\n2026-11-23T12:00:00Z stdout F ', '\u2028'.encode())
+                def log(_guest, _argv, *, payload):
+                    raw = first if not run.startup_logs else end
+                    if run.startup_logs and fault == 'prefix':
+                        raw = raw.replace(b'00Z stdout F Sleeping', b'01Z stdout F Sleeping')
+                    return json.dumps({'path': json.loads(payload)['path'], 'boot_id': UID,
+                        'device': True if fault == 'device' else 0 if fault == 'zero' else 1,
+                        'inode': 0 if fault == 'inode' else
+                                 20 if fault == 'replaced' and run.startup_logs else 21,
+                        'bytes': len(raw), 'sha256': hashlib.sha256(raw).hexdigest(),
+                        'data': base64.b64encode(raw).decode()}).encode()
+                run.command = log
+                if fault in ('stream', 'separator', 'inode', 'device', 'zero'):
+                    with self.assertRaises(ValueError):
+                        run.application_log(pod, stage='started')
+                else:
+                    run.application_log(pod, stage='started')
+                    if fault:
+                        with self.assertRaises(ValueError):
+                            run.application_log(pod)
+                    else:
+                        self.assertEqual(run.application_log(pod)[-1], 'Goodbye, World!')
 
     def test_dense_native_batch_reuses_current_route_process_task_and_raw_validators(self):
         self._bind_ten('runc-python', dense=True)
@@ -2166,7 +2231,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 (arm, count, fault) for arm in ('runc-python', *ADDON_ARMS)
                 for count in (100, 400)
                 for fault in (None, 'start', 'boot', 'hash', 'cid', 'nested-cid',
-                              'exit', 'goodbye')):
+                              'no-terminal-id', 'mixed', 'exit', 'sleep-frame', 'stderr',
+                              'inode', 'device', 'bytes-type', 'goodbye')):
             with (self.subTest(arm=arm, count=count, fault=fault),
                   tempfile.TemporaryDirectory() as temporary):
                 run = run_fixture(Path(temporary))
@@ -2178,11 +2244,17 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 run.cri[uid] = {'container_id': cid.removeprefix('containerd://')}
                 run.dense_starts[uid] = {'raw_sha256': hashlib.sha256(
                     start.rstrip(b'\n')).hexdigest()}
+                prefix = b''.join(log.splitlines(keepends=True)[:2])
+                run.startup_logs[uid] = (10, 20, hashlib.sha256(prefix).hexdigest())
                 if fault == 'cid':
                     run.cri[uid]['container_id'] = 'f'*64
                 terminal = pod['status']['containerStatuses'][0]['state']['terminated']
                 if fault == 'nested-cid':
                     terminal['containerID'] = 'containerd://'+'f'*64
+                if fault == 'no-terminal-id':
+                    del terminal['containerID']
+                if fault == 'mixed':
+                    pod['status']['containerStatuses'][0]['state']['running'] = {}
                 if fault == 'exit':
                     terminal['exitCode'] = False
                 wasm = arm not in ('runc-python', 'crun-python')
@@ -2194,8 +2266,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     raw = wasm_log if wasm != (fault == 'goodbye') else log
                     if fault == 'start':
                         raw = raw.replace(b'000000001Z', b'000000003Z')
+                    if fault == 'sleep-frame':
+                        raw = raw.replace(b'000000002Z', b'000000003Z')
+                    if fault == 'stderr':
+                        raw = raw.replace(b'stdout F Goodbye', b'stderr F Goodbye')
                     return json.dumps({'path': request['path'], 'boot_id':
-                        'foreign' if fault == 'boot' else UID, 'bytes': len(raw),
+                        'foreign' if fault == 'boot' else UID,
+                        'device': 11 if fault == 'device' else 10,
+                        'inode': 21 if fault == 'inode' else 20,
+                        'bytes': float(len(raw)) if fault == 'bytes-type' else len(raw),
                         'sha256': 'f'*64 if fault == 'hash' else hashlib.sha256(raw).hexdigest(),
                         'data': base64.b64encode(raw).decode()}).encode()
                 native = {'file': 'benchmark/command-0001.stdout', 'sha256': 'a'*64}
@@ -2271,7 +2350,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     self.assertLessEqual(len(request['processes']), 24)
                     self.assertEqual(request['action'], 'gone')
                     observed.append('processes')
-                    return runtime.canonical_json({'boot_id': UID, 'absent': True})
+                    return runtime.canonical_json({'boot_id': UID, 'absent': True, 'alive': []})
                 with (patch.object(run, 'get_job', return_value=None),
                       patch.object(run, 'pods', return_value=[]),
                       patch.object(run, 'command', side_effect=command),
@@ -2302,7 +2381,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 deletes, checked = [], []
                 def kube(*args, payload=None, **_kwargs):
                     deletes.append((args, json.loads(payload)))
-                    return b'{}'
+                    return json.dumps(job_reply(run)).encode()
                 def command(_guest, _argv, *, payload=None):
                     if _argv == ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'):
                         self.assertEqual(count, 400)
@@ -2317,7 +2396,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                      else runtime.NATIVE)
                     checked.extend(row['pid'] for row in request['processes'])
                     return json.dumps({'boot_id': 'foreign' if fault == 'boot' else UID,
-                                       'absent': True}).encode()
+                                       'absent': True, 'alive': []}).encode()
                 with (patch.object(run, 'get_job', side_effect=[{'metadata': {'uid': UID}}, None]),
                       patch.object(run, 'pods', return_value=[]),
                       patch.object(run, 'kube', side_effect=kube),
@@ -2797,6 +2876,113 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     load_benchmark_runtime(changed, repo_root=ROOT)
 
+    def test_success_requires_a_guarded_delete_before_absence(self):
+        for count in (10, 100, 400):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), uid=UID, count=count, attempted=True)
+                with (patch.object(run, 'get_job', return_value=None),
+                      patch.object(run, 'kube') as delete):
+                    with self.assertRaisesRegex(ValueError, 'Job disappeared'):
+                        run.cleanup(require_delete=True)
+                    self.assertNotIn('cleanup.json', run.artifacts)
+                    delete.assert_not_called()
+
+    def test_first_container_id_is_stable_while_waiting_for_other_pods(self):
+        for memory, count in ((False, 10), (True, 10), (True, 100)):
+            with (self.subTest(memory=memory, count=count),
+                  tempfile.TemporaryDirectory() as temporary):
+                run = replace(run_fixture(Path(temporary)), memory=memory, uid=UID, count=count)
+                running = pod_reply(run)
+                pending = pod_reply(run, 1, phase='Pending')
+                run.check_pods([running, pending])
+                other = deepcopy(running)
+                other['status']['containerStatuses'][0]['containerID'] = 'containerd://'+'f'*64
+                for first in (other, pod_reply(run, phase='Pending')):
+                    with self.assertRaises(ValueError):
+                        run.check_pods([first, pod_reply(run, 1)])
+                ran = pod_reply(run, 1, phase='Succeeded')
+                ran['status']['phase'] = 'Pending'
+                with self.assertRaises(ValueError):
+                    run.check_pods([running, ran])
+                restarted = pod_reply(run, 1)
+                restarted['status']['containerStatuses'][0]['lastState'] = {'terminated': {}}
+                with self.assertRaises(ValueError):
+                    run.check_pods([running, restarted])
+                run.check_pods([running, pod_reply(run, 1)])
+
+    def test_job_status_rejects_invalid_counts_failed_conditions_and_early_success(self):
+        for memory in (False, True):
+            with tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), memory=memory)
+                record = job_reply(run)
+                for state in ({'succeeded': 1}, {'succeeded': 0.0}, {'failed': False},
+                              {'failed': 0.0}, {'active': False}, {'active': 10.0},
+                              {'conditions': [{'type': 'Failed', 'status': True}]},
+                              {'conditions': [{'type': 'FailureTarget', 'status': 'True'}]},
+                              {'conditions': [{'type': 'Complete', 'status': 'True'}]}):
+                    record['status'] = state
+                    with self.subTest(memory=memory, state=state), self.assertRaises(ValueError):
+                        if memory:
+                            with patch.object(run, 'get_job', return_value=record):
+                                run.memory_job()
+                        else:
+                            run.job_completions(record)
+
+    def test_cleanup_rejects_mismatched_deletion_even_if_job_then_disappears(self):
+        for count in (10, 100, 400):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), uid=UID, count=count, attempted=True)
+                bad = json.dumps({'kind': 'Job', 'metadata': {'uid': 'other'}}).encode()
+                with patch.object(run, 'get_job', side_effect=[job_reply(run), None, None]), \
+                        patch.object(run, 'kube', return_value=bad) as delete, \
+                        patch.object(run, 'pods', return_value=[]), \
+                        patch.object(run, 'command', side_effect=[
+                            b'{"items":[]}', b'{"containers":[]}']):
+                    with self.assertRaisesRegex(ValueError, 'deletion UID'):
+                        run.cleanup()
+                    self.assertNotIn('cleanup.json', run.artifacts)
+                    run.cleanup()
+                    self.assertIn('cleanup.json', run.artifacts)
+                    delete.assert_called_once()
+
+    def test_cleanup_requires_real_inventory_lists_and_no_extra_attempts(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), uid=UID)
+            run.pod_uids = {f'pod-{n}': f'uid-{n}' for n in range(run.count)}
+            extra = pod_reply(run)
+            with self.assertRaisesRegex(ValueError, 'additional Pod'):
+                run.check_pods([extra], deleting=True)
+            self.assertNotIn(extra['metadata']['name'], run.pod_uids)
+            for raw in (b'{"items":{}}', b'{"items":""}', b'{"items":false}', b'{"items":null}'):
+                with self.subTest(raw=raw), patch.object(run, 'command', return_value=raw):
+                    with self.assertRaisesRegex(ValueError, 'sandbox inventory'):
+                        run._worker_sandboxes()
+                    with self.assertRaisesRegex(ValueError, 'unexpected Pod'):
+                        run.pods(deleting=True)
+                    with patch.object(run, 'get_job', return_value=None), \
+                            self.assertRaisesRegex(ValueError, 'preexisting labelled'):
+                        run.execute()
+                    self.assertFalse(run.attempted)
+
+    def test_cleanup_accepts_only_consistent_ordered_live_pid_subsets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.nodes = {2: {'boot_id': UID}}
+            query = json.dumps({'action': 'gone', 'processes': [
+                {'pid': pid, 'start_ticks': 100+pid} for pid in (1, 2, 2, 3)]}).encode()
+            for absent, alive, expected in (
+                    (True, [], True), (False, [1, 2, 2], False), (False, [2, 3], False),
+                    (True, [3], None), (False, [], None), (1, [], None), (True, {}, None),
+                    (False, [True], None), (False, [1.0], None), (False, [2, 2, 2], None),
+                    (False, [3, 1], None), (False, [4], None)):
+                reply = json.dumps({'boot_id': UID, 'absent': absent, 'alive': alive}).encode()
+                with self.subTest(reply=reply), patch.object(run, 'command', return_value=reply):
+                    if expected is None:
+                        with self.assertRaisesRegex(ValueError, 'process absence'):
+                            run._processes_gone(query, grouped=True)
+                    else:
+                        self.assertIs(run._processes_gone(query), expected)
+
     def test_cleanup_uses_uid_precondition_and_waits_for_all_owned_sandboxes(self):
         from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
@@ -2805,13 +2991,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             run.pod_uids = {'current': UID}
             run.cri = {UID: {'sandbox_id': 'a'*64}}
             seen = []
+            reply = {'kind': 'Status', 'status': 'Success', 'details': {'uid': UID}}
             def command(_guest, argv, **_kwargs):
                 seen.append(argv)
                 return json.dumps({'items': [] if len(seen) > 1 else [
                     {'id': 'a'*64, 'metadata': {'uid': UID}}]}).encode()
             with patch.object(runtime._Run, 'get_job', side_effect=[job_reply(run), None, None]), \
                     patch.object(runtime._Run, 'pods', return_value=[]), \
-                    patch.object(runtime._Run, 'kube') as delete, \
+                    patch.object(runtime._Run, 'kube',
+                                 return_value=json.dumps(reply).encode()) as delete, \
                     patch.object(runtime._Run, 'command', side_effect=command), \
                     patch.object(runtime.time, 'sleep'):
                 run.cleanup()
@@ -2835,7 +3023,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 request = json.loads(payload)
                 self.assertEqual(request['processes'], [
                     {'pid': 1000, 'start_ticks': 10}, {'pid': 2000, 'start_ticks': 20}])
-                return json.dumps({'boot_id': UID, 'absent': True}).encode()
+                return json.dumps({'boot_id': UID, 'absent': True, 'alive': []}).encode()
             with patch.object(runtime._Run, 'get_job', return_value=None), \
                     patch.object(runtime._Run, 'pods', return_value=[]), \
                     patch.object(runtime._Run, 'command', side_effect=command):
@@ -2910,7 +3098,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 run.cri = {str(index): {} for index in range(10)}
                 for role in ('running.json', 'runtime-proof.json', 'completed.json'):
                     run.save(role, b'{"synthetic":true}\n')
-            def cleanup():
+            def cleanup(*, require_delete=False):
+                self.assertTrue(require_delete)
                 events.append('cleanup')
                 run.save('cleanup.json', b'{"synthetic":true}\n')
             with patch.object(runtime.shared, '_bound_images', return_value=(
@@ -2953,6 +3142,125 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     {'pid': os.getpid(), 'start_ticks': expected}]}).encode(), 5)
             self.assertEqual((status, error), (0, b''))
             self.assertEqual(json.loads(output)['absent'], absent)
+
+    def test_running_phase_can_lag_only_an_already_bound_clean_termination(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            active = pod_reply(run)
+            done = pod_reply(run, phase='Succeeded')
+            transitional = deepcopy(done)
+            transitional['status']['phase'] = 'Running'
+            uid = active['metadata']['uid']
+            run.cri[uid] = {'container_id': f'{10:064x}'}
+            self.assertTrue(runtime.running_container(active))
+            self.assertFalse(runtime.running_container(transitional))
+            for change in ({'exitCode': 1}, {'exitCode': False},
+                           {'containerID': 'containerd://'+'b'*64}):
+                failed = deepcopy(transitional)
+                failed['status']['containerStatuses'][0]['state']['terminated'].update(change)
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    run.check_pods([failed])
+            run.check_pods([active])
+            run.check_pods([transitional])
+            with self.assertRaisesRegex(ValueError, 'ran again'):
+                run.check_pods([active])
+            run.check_pods([done])
+
+    def test_running_requires_one_current_container_attempt_on_the_worker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            for change in ('empty', 'node', 'scheme', 'malformed', 'stopped', 'mixed'):
+                row = pod_reply(run)
+                states = row['status']['containerStatuses']
+                if change == 'empty':
+                    states.clear()
+                elif change == 'node':
+                    del row['spec']['nodeName']
+                elif change == 'scheme':
+                    states[0]['containerID'] = 'a'*64
+                elif change == 'malformed':
+                    states[0]['containerID'] = 'containerd://other'
+                elif change == 'stopped':
+                    states[0]['state'] = {'terminated': {'exitCode': 0}}
+                else:
+                    states[0]['state']['waiting'] = {}
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    run.check_pods([row])
+            self.assertFalse(run.pod_uids)
+
+    def test_native_json_rejects_duplicate_keys_and_invalid_return_code_types(self):
+        from modules.benchmarks.wasm_memory import runtime
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            for status in (False, 0.0):
+                with self.subTest(status=status), patch.object(runtime.execution, 'capture',
+                        return_value=(status, b'body', b'')), self.assertRaises(ValueError):
+                    run.command(run.worker, ('/usr/bin/true',))
+            response = b'{"items":[],"items":[{"metadata":{"name":"worker"}}]}'
+            with patch.object(run, 'kube', return_value=response), self.assertRaises(ValueError):
+                runtime.worker_metrics(run.kube, 'worker', run.deadline, baseline=False)
+        with self.assertRaises(ValueError):
+            self._bind_ten('runc-python', 'duplicate-config')
+        with self.assertRaises(ValueError):
+            self._bind_ten('runc-python', 'id-overlap')
+
+    def test_pod_must_have_one_current_job_controller_in_the_default_namespace(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = run_fixture(Path(temporary))
+            run.uid = UID
+            row = pod_reply(run, phase='Pending')
+            row['metadata']['ownerReferences'].append({'kind': 'Test', 'controller': False})
+            run.check_pods([row])
+            for mutation in ('namespace', 'name', 'duplicate', 'second-controller'):
+                bad = deepcopy(row)
+                references = bad['metadata']['ownerReferences']
+                if mutation == 'namespace':
+                    bad['metadata']['namespace'] = 'another'
+                elif mutation == 'name':
+                    references[0]['name'] = 'another'
+                elif mutation == 'duplicate':
+                    references.append(deepcopy(references[0]))
+                else:
+                    references[1]['controller'] = True
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                    run.check_pods([bad], deleting=True)
+
+    def test_memory_first_poll_refuses_deletion_or_mixed_state_without_losing_create_uid(self):
+        for fault in ('create', 'job', 'deletion', 'worker', 'mixed'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), memory=True)
+                created = job_reply(run)
+                current = deepcopy(created)
+                rows = [pod_reply(run, index) for index in range(10)]
+                if fault == 'create':
+                    created['metadata']['deletionTimestamp'] = 'now'
+                elif fault == 'job':
+                    current['metadata']['deletionTimestamp'] = 'now'
+                elif fault == 'deletion':
+                    rows[0]['metadata']['deletionTimestamp'] = 'now'
+                elif fault == 'worker':
+                    del rows[0]['spec']['nodeName']
+                else:
+                    rows[0]['status']['containerStatuses'][0]['state']['terminated'] = {}
+                replies = [b'', b'{"items":[]}', json.dumps(created).encode(),
+                           json.dumps(current).encode(), json.dumps({'items': rows}).encode()]
+                with (patch.object(run, 'kube', side_effect=replies),
+                      patch.object(run, 'bind', side_effect=AssertionError('unexpected bind')),
+                      self.assertRaises(ValueError)):
+                    run.execute()
+                self.assertEqual(run.uid, UID)
+                reply = json.dumps(created).encode()
+                with (patch.object(run, 'get_job', return_value=created),
+                      patch.object(run, 'kube', return_value=reply) as delete):
+                    run._delete_job()
+                self.assertEqual(json.loads(delete.call_args.kwargs['payload'])['preconditions'],
+                                 {'uid': UID})
+                retiring = pod_reply(run, phase='Succeeded')
+                retiring['metadata']['deletionTimestamp'] = 'now'
+                run.check_pods([retiring], deleting=True)
 
     def test_current_pods_refuse_replacement_restarts_and_injected_workloads(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3017,6 +3325,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 events.append('log')
                 limits.append(timeout)
                 return 0, log, b''
+            reply = json.dumps(job_reply(run)).encode()
             with patch.object(runtime.execution, 'capture', side_effect=capture):
                 with self.assertRaisesRegex(ValueError, 'R12 control: Pod failed or unknown'):
                     run.check_pods(rows)
@@ -3024,7 +3333,7 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 with patch.object(run, 'get_job', side_effect=[job_reply(run), None]), \
                         patch.object(run, 'pods', return_value=[]), \
                         patch.object(run, 'kube', side_effect=lambda *_args, **_kwargs:
-                                     events.append('delete') or b'{}'):
+                                     events.append('delete') or reply):
                     run.cleanup()
             self.assertEqual(events, ['inspect', 'log', 'delete', 'cleanup-pods'])
             self.assertTrue(0 < limits[1] <= limits[0] <= 12)
@@ -3139,6 +3448,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 query.assert_not_called()
 
     def test_execute_waits_for_job_accounting_after_exact_ten_pods_complete(self):
+        for fault in (None, 'lagged', 'nested', 'post-logs', 'reverted', 'count', 'failed',
+                      'premature', 'created', 'overlap'):
+            with self.subTest(fault=fault):
+                self._exercise_ten_accounting_lag(fault)
+
+    def _exercise_ten_accounting_lag(self, fault):
         from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
@@ -3146,27 +3461,48 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             running = [pod_reply(run, index) for index in range(10)]
             completed = [pod_reply(run, index, phase='Succeeded') for index in range(10)]
             record = job_reply(run)
-            record['status'] = {'succeeded': 10}
-            lagged = deepcopy(record)
-            lagged['status']['succeeded'] = 0
+            record['status'] = {'succeeded': 10.0 if fault == 'count' else 10}
+            created, first, lagged = job_reply(run), job_reply(run), job_reply(run)
+            if fault == 'failed':
+                first['status'] = {'failed': 1}
+            if fault == 'premature':
+                first['status'] = {'succeeded': 1}
+            if fault == 'created':
+                created['status'] = {'failed': 1}
+            if fault == 'overlap':
+                record['status']['active'] = 1
             def pods():
                 return run.check_pods(next(observations))
             def bind(rows):
                 run.cri = {pod['metadata']['uid']: {'container_id':
                     pod['status']['containerStatuses'][0]['containerID'].partition('://')[2]}
                     for pod in rows}
-            observations = iter([pending, running, running, running,
-                                 completed, completed, completed])
-            replies = [b'{"items":[]}', json.dumps(record).encode()]
+            early, final = deepcopy(completed), deepcopy(completed)
+            terminal = early[0]['status']['containerStatuses'][0]['state']['terminated']
+            if fault == 'lagged':
+                terminal['exitCode'] = False
+            if fault == 'nested':
+                del terminal['containerID']
+            if fault == 'post-logs':
+                final[0]['status']['containerStatuses'][0]['state']['terminated']['exitCode'] = 1
+            if fault == 'reverted':
+                final[0] = running[0]
+            observations = iter([pending, running, running, running, early, completed, final])
+            replies = [b'{"items":[]}', json.dumps(created).encode()]
             with patch.object(runtime._Run, 'kube', side_effect=replies) as api, \
                     patch.object(runtime._Run, 'get_job',
-                                 side_effect=[None, record, record, lagged, record]), \
+                                 side_effect=[None, first, lagged, lagged, record]), \
                     patch.object(runtime._Run, 'pods', side_effect=pods), \
                     patch.object(runtime._Run, 'bind', side_effect=bind) as bound, \
                     patch.object(runtime._Run, 'snapshot') as snapshot, \
                     patch.object(runtime._Run, 'application_log', return_value=[
                         'Hello, World!', 'Sleeping for 60 seconds', 'Goodbye, World!']), \
                     patch.object(runtime.time, 'sleep'):
+                if fault:
+                    with self.assertRaises(ValueError):
+                        run.execute()
+                    self.assertNotIn('completed.json', run.artifacts)
+                    return
                 run.execute()
             self.assertEqual(bound.call_count, 1)
             self.assertEqual(snapshot.call_args.args[0], 'loaded')
@@ -3926,6 +4262,15 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                     identity['start_ticks'] = float(identity['start_ticks'])
                 if mutation == 'truncated':
                     records[0]['output_truncated'] = True
+                if mutation in ('batch-bytes', 'exact-batch-bytes'):
+                    from tests.unit.test_empty_runtime import CTR_WARNINGS
+                    task = next(r for r in records if r['argv'][-2:] == ['tasks', 'list'])
+                    task['stderr'] = base64.b64encode(CTR_WARNINGS).decode()
+                    remaining = (3 if grouped else 1)*1024**2-len(CTR_WARNINGS)
+                    remaining -= sum(len(base64.b64decode(r['stdout'])) for r in records[1:])
+                    data = base64.b64decode(records[0]['stdout'])
+                    raw = data.ljust(remaining+int(mutation == 'batch-bytes'))
+                    records[0]['stdout'] = base64.b64encode(raw).decode()
                 document = {'records': records}
                 if cached:
                     reads = 3 if spec else 4 if wasm_batch else 1
@@ -4021,7 +4366,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         live['config']['containerd']['runtimes'][spec['handler']] = {
                             'runtimeType': spec['runtime_type'],
                             'runtimePath': spec['path']}
-                    return json.dumps(live).encode()
+                    raw = json.dumps(live).encode()
+                    return b'{"config":{},'+raw[1:] if mutation == 'duplicate-config' else raw
                 if argv[2:4] == ('crictl', 'inspect'):
                     cid = argv[-1]
                     index = cids.index(cid)
@@ -4178,6 +4524,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                            + f'2026-11-23T12:00:00.000000002Z stdout F Sleeping for {hold} seconds\n'
                            .encode())
                     return json.dumps({'boot_id': UID, 'path': request['path'], 'bytes': len(raw),
+                        'device': 10, 'inode': 20 if mutation == 'log-reused' else
+                            int(request['path'].split('/')[-3].split('-')[-1]),
                         'sha256': hashlib.sha256(raw).hexdigest(),
                         'data': base64.b64encode(raw).decode()}).encode()
                 if 'processes' in request:

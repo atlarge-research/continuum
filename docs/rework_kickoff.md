@@ -2,11 +2,11 @@
 
 ## Current position
 
-BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `6516bbc`. Check the current diff, source and worktree before using it.
+BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `7679744`. Check the current diff, source and worktree before using it.
 
-**Next task · WASM-STUDY · crun/Python and shim/Wasmer at 400 Pods**
+**Next task · WASM-STUDY · shim/Wasmer at 400 Pods**
 
-Retry [crun/Python](../projects/wasm-memory/r12-crun-python-pods400.yaml) with the grouped route checks. For [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml), handle the interval between a Running task and the first complete application frames within the existing batch deadline. Preserve file identity and reject partial, replaced or malformed records.
+For [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml), handle the interval between a Running task and the first complete application frames within the existing batch deadline. Preserve file identity and reject partial, replaced or malformed records.
 
 Use [fresh admission](guides/smoke_runner_isolation.md#canonical-multi-host-admission) for each run. Verify 400 original starts, zero-exit completions and all process absences. Check workload cleanup and VM teardown independently.
 
@@ -67,7 +67,7 @@ Resume the active problem first. Work serially in the order below and revisit pr
 | **COL-RUN** | COL-ART, BENCH, SOFT | ✓ [R03 call_1](projects/columbo.md) replayed six bounded events on `ca46e11`. | Repeat clean-cache case with all six finite current-Pod times and bounds, annotated output, readiness and cleanup. |
 | **KATA** | SOFT, COL-ART, BENCH | Partial · [R04](projects/kube_kata_on_continuum.md) exercised devmapper reboot and 100-Pod QEMU/overlayfs. Repeat bounded 47/48 producer values. | Resolve clock and producer gaps. Verify runc, both hypervisors, nested KVM, guest-owned storage, retry, independent R04 traces, four CSV families and teardown. |
 | **WASM-RT** | SOFT, BENCH, IMAGE | ✓ [All nine R12 arms](development/reproduction_inventory.md#r12-webassembly-paper) passed ten-Pod startup on the runc/overlayfs cohort. | Verify each engine, shim and Python control independently with pinned native identities. Check worker memory, slots, CNI and cache isolation at density. |
-| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 25/27 functional startup passes and eight discrete memory inputs. [Tests](../tests/unit/test_wasm_memory_runtime.py) checked ordered crun/Python probes and distinct task failures. Grouping 84 archived probes into 21 simulated replies preserved the rejection. Both 400-Pod holds remain. | Retry crun/Python. Verify shim/Wasmer application frames. Qualify startup timing, concurrent membership, both memory sources and cleanup. Regenerate Figures 3–10. |
+| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 26/27 functional startup passes and eight discrete memory inputs. [Tests](../tests/unit/test_wasm_memory_runtime.py) checked original container IDs, framed logs, Job counts and guarded deletion. Eight archived runs replayed through those checks. | Verify shim/Wasmer startup at 400 Pods. Qualify startup timing, concurrent membership, both memory sources and cleanup. Regenerate Figures 3–10. |
 | **STRESS** | KATA, BENCH, IMAGE | ✓ [Timed Jobs](development/reproduction_inventory.md#cpu-stress-benchmark) measured eight runc Pods after separate warmup. | Extend to Kata. Verify explicit completions, runtime, placement, submission through completion, baseline and CPU coverage through last completion, scoped cleanup. |
 | **KATA-STUDY** | KATA, STRESS, capacity | Hold · [R07](projects/kube_kata_on_continuum.md#br23-thesis-reproduction) catalogs 42 cases. CPU pilot ran. Both 1,000-Pod attempts failed. | Complete startup and CPU strong/weak scaling, matched devmapper and two-worker breakdowns, memory at 100, capacity attribution and cleanup, analysis, figures and tables. |
 | **REPLAY** | LINK, HOST | ✓ [Guest replay](development/reproduction_inventory.md#cellular-trace-replay) exercised five presets and supplied traces on selected routes. | Close directional cloud and edge coverage, independent core delays, management bypass, failure cleanup, build and trace identities. |
@@ -90,10 +90,10 @@ Resume the active problem first. Work serially in the order below and revisit pr
 | shim/Wasmtime | Pass | Pass | Pass | 348 | 343 |
 | shim/Wasmer | Pass | Pass | Hold | — | — |
 | shim/WasmEdge | Pass | Pass | Pass | 391 | 389 |
-| crun/Python | Pass | Pass | Hold | — | — |
+| crun/Python | Pass | Pass | Pass | 331 | 329 |
 | runc/Python | Pass | Pass | Pass | 363 | 361 |
 
-Both peaks come from the same API lists and may occur at different times. Across 135 lists from seven completed runs, 28 Pods each appeared once in the Running phase with a successful exit already recorded for the bound application. See `r12-shim-wasmedge-400-20261216.F9YMGCtH/sampling.AB7V4O1P/peak_receipts_7.jsonl` in the private evidence root below. Simultaneous occupancy and comparable startup times remain unproved. Memory inputs cover WAMR and runc/Python at all three densities plus crun/Wasmtime and crun/WasmEdge at ten. Require separate qualified measurements and fresh plots.
+Both peaks come from the same API lists and may occur at different times. Across 155 lists from eight completed runs, 30 Pods each appeared once in the Running phase with a successful exit already recorded for the bound application. See `r12-crun-python-400-20261216.aITLAWfe/sampling.YwcWP9Hh/peak_receipts_8.jsonl` in the private evidence root below. Simultaneous occupancy and comparable startup times remain unproved. Memory inputs cover WAMR and runc/Python at all three densities plus crun/Wasmtime and crun/WasmEdge at ten. Require separate qualified measurements and fresh plots.
 
 The [WAMR case](../projects/wasm-memory/r12-crun-wamr-pods400.yaml) ran on node2 at `98be893` as `b10660fa-b4b8-4388-a5e4-e2073b190d1d`. Replay verified 400 original starts and zero-exit completions, absence of 1,200 process generations, workload cleanup and VM teardown. The 263-command replay used `~/continuum-evidence/development/wasm-memory/r12-wamr-startup400-20261216.iM9LFKzI/native-evidence.tar`, SHA-256 `4804dd1c79a468eeaea105c0d33bce0fdfacc37ec7a445374ac665a8f8976a1b`. The four-host recheck cleared after stale neighbor entries expired. The [earlier failure](development/rework_release_handoff.md#wamr400-startup-hold) remains unexplained. The largest worker wall-clock difference between an application’s Hello frame and its executable observation was 57.1 s across the earlier 221 bindings and 42.9 s across the repeat’s 400.
 
@@ -110,6 +110,8 @@ The [shim/Wasmer](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) run on t
 The node2 repeat on `6516bbc` verified one binding. In the next batch, all 150 native replies succeeded but seven of 21 Running applications had empty logs at the read. Replay of 269 commands reproduced the missing start markers. It verified two process absences, leaving 399 Pods unverified. Workload cleanup failed. VM teardown and the four-host recheck passed. See `r12-shim-wasmer-400-20261216.MEBrGNVc/readback/held-terminal.json`.
 
 [crun/Python](../projects/wasm-memory/r12-crun-python-pods400.yaml) verified 361 bindings on `ede7982`. The next 24 applications logged their starts. In the subsequent containerd list, four had stopped with unchanged PIDs and one was absent. All 24 sandbox tasks were running. Replay reproduced the batch rejection and verified 1,083 process absences. Workload cleanup failed for 39 unverified Pods. VM teardown and the four-host recheck passed. See `r12-crun-python-400-20261216.wErBJar6/readback/held-terminal.json`.
+
+The crun/Python repeat on node2 at `7679744` used grouped route checks. Replay verified 370 commands, 400 original starts and zero-exit completions and absence of 1,200 process generations. Workload cleanup, VM teardown and the four-host recheck passed. See `r12-crun-python-400-20261216.aITLAWfe/readback/readback-terminal.json`.
 
 ### Integration and release
 
