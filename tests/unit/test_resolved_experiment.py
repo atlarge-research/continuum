@@ -26,7 +26,6 @@ class ResolvedExperimentTests(unittest.TestCase):
         self.path = Path(workspace.name) / "experiment.yaml"
         self.profile = self.path.with_name("software.yaml")
         self.experiment = yaml.safe_load(CASE.read_bytes())
-        self.experiment["benchmark"] = self.experiment["benchmark"]["pipeline"][0]
         self.experiment["run"]["targets"] = ["benchmark", "software", "infrastructure"]
         self.experiment["use"]["software"] = str(self.profile)
         profile = ROOT / "configs/profiles/software/k8s-endpoint-runtime.yaml"

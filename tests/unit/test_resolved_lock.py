@@ -37,8 +37,6 @@ class ResolvedLockTests(unittest.TestCase):
         self.software_path = self.root / "software.yaml"
         self.lock_path = self.root / "private" / "experiment.lock.json"
         self.source = yaml.safe_load(CASE.read_bytes())
-        self.source["benchmark"] = self.source["benchmark"]["pipeline"][0]
-        self.source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
         self.source["use"] = {"environment": "environment.yaml", "software": "software.yaml"}
         profiles = ROOT / "configs/profiles"
         self.environment = yaml.safe_load(

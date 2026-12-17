@@ -78,47 +78,33 @@ def prepared(root):
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
-def operator_profiles(root):
-    """Synthetic private inputs exercise the shipped case without binary assets or hosts."""
-    home = root/'operator-home'
-    paths = {}
-    environment = yaml.safe_load((ROOT/'configs/profiles/environment/local-qemu-cpupin.yaml')
-                                 .read_text())
-    environment['provider']['config'].update(base_path=str(root/'runtime'), guest_release='22.04',
-                                              delete_on_exit=True)
-    software = yaml.safe_load((ROOT/'configs/profiles/software/kubecontrol.yaml').read_text())
+def operator_profiles(root, *, kata=False):
+    """Complete each shipped operator template with inert archive paths and pins."""
+    profiles = ROOT/'configs/profiles'
+    name = 'kata-r04-local' if kata else 'columbo-r03-local'
+    template = 'kube-kata' if kata else 'kubecontrol'
+    environment, _ = yaml_io.load_yaml_source(
+        profiles/'environment/local-qemu-cpupin-delete-on-exit.yaml')
+    environment['provider']['config'].update(base_path=str(root/'runtime'), guest_release='22.04')
+    software, _ = yaml_io.load_yaml_source(profiles/f'software/{template}.yaml')
     options = test_kubecontrol_inputs.KubecontrolInputTests().options()
+    if kata:
+        options['kata_artifact'] = {
+            'archive': '/operator/kata.tar.xz',
+            'sha256': '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'}
+        options['image_pins']['jaeger'] = {
+            'source_ref': 'jaegertracing/all-in-one@sha256:'
+                '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf',
+            'config_digest': 'sha256:'
+                'fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6'}
     software['software']['modules'][0]['config'].update(options)
-    for name, document in (('environment', environment), ('software', software)):
-        path = home/'.continuum/configs/profiles'/name/'columbo-r03-local.yaml'
+    home, paths = root/'operator-home', {}
+    for kind, document in (('environment', environment), ('software', software)):
+        path = home/'.continuum/configs/profiles'/kind/f'{name}.yaml'
         path.parent.mkdir(parents=True)
         path.write_text(yaml.safe_dump(document), encoding='utf-8')
-        paths[name] = path
+        paths[kind] = path
     return home, paths
-
-
-def kata_operator_profiles(root):
-    """Explicit local Kata inputs keep the shipped hundred-pod case asset-free in tests."""
-    prepared(root)
-    environment = yaml.safe_load((root/'environment.yaml').read_text())
-    environment['provider']['config'].update(guest_release='22.04', delete_on_exit=True)
-    software = yaml.safe_load((root/'software.yaml').read_text())
-    selected = software['software']['modules'][0]
-    selected['type'] = 'kube_kata'
-    selected['config'].update(runtime='kata-qemu', runtime_filesystem='overlayfs',
-        kata_artifact={'archive': '/operator/kata.tar.xz',
-            'sha256': '266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26'})
-    selected['config']['image_pins']['jaeger'] = {
-        'source_ref': 'jaegertracing/all-in-one@sha256:'
-            '232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf',
-        'config_digest': 'sha256:'
-            'fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6'}
-    home = root/'operator-home'
-    for kind, document in (('environment', environment), ('software', software)):
-        path = home/'.continuum/configs/profiles'/kind/'kata-r04-local.yaml'
-        path.parent.mkdir(parents=True)
-        path.write_text(yaml.safe_dump(document))
-    return home
 
 
 def run_fixture(root):

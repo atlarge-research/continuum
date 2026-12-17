@@ -3,7 +3,7 @@ schema_version: 1
 kind: ContinuumExperiment
 
 use:
-  environment: local-qemu
+  environment: local-qemu-22.04
   software: kubeedge-endpoint-runtime
 
 run:

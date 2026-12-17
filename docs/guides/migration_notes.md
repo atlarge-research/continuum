@@ -1,6 +1,6 @@
 # Migrating experiments to the ordinary CLI
 
-Start from the [three-file model](configuration_reference.md#file-model) and [one-VM walkthrough](developer_walkthrough.md). The tree includes old parser examples and historical inputs. Preserve their original settings and evidence.
+Start from the [three-file model](configuration_reference.md#file-model) and [one-VM walkthrough](developer_walkthrough.md). Use the [shipped examples](configuration_reference.md#shipped-examples-and-profiles) for current syntax. Preserve each historical input’s original settings and evidence.
 
 | Older input or assumption | Current action |
 | --- | --- |
@@ -12,4 +12,4 @@ Start from the [three-file model](configuration_reference.md#file-model) and [on
 | OpenFaaS or standalone Mist modules | Consult the [Knative case](../development/reproduction_inventory.md#knative-serverless-qualification-for-br23) or use explicit paired endpoints with `endpoint_runtime` and classification. Record differences in fixture, network, resource units and timing. |
 | Old lock, shared logs or changed deployment | Regenerate a lock from reviewed YAML. Use a fresh authorized workspace for incompatible state. Preserve each prior invocation separately. Never edit a predecessor to force continuation. |
 
-Check the resolved resources, selectors, role images, phase plan, network and resume fingerprint, then run [offline tests](operational_testing_strategy.md). A parser pass can still lack the private inputs or native dependencies to execute. The temporary projection and legacy test consumers remain subject to the [inventory and removal conditions](../development/configuration_inventory.md).
+Check the resolved resources, selectors, role images, phase plan, network and resume fingerprint, then run [offline tests](operational_testing_strategy.md). A valid plan can still lack the private inputs or native dependencies to execute. The temporary projection and legacy test consumers remain subject to the [inventory and removal conditions](../development/configuration_inventory.md).

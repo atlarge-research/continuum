@@ -39,9 +39,7 @@ class DeploymentStateTests(unittest.TestCase):
         self.path = self.root / "experiment.yaml"
         self.environment_path = self.root / "environment.yaml"
         self.source = yaml.safe_load(_CASE.read_bytes())
-        self.source["benchmark"] = self.source["benchmark"]["pipeline"][0]
         self.source["use"]["environment"] = "environment.yaml"
-        self.source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
         self.environment = {
             "schema_version": 1,
             "kind": "ContinuumEnvironment",

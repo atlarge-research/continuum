@@ -13,6 +13,29 @@ software:
       config:
         kube_version: "v1.27.0"
         cache_worker: false
+        image_pins:
+          coredns:
+            source_ref: registry.k8s.io/coredns/coredns@sha256:be7652ce0b43b1339f3d14d9b14af9f588578011092c1f7893bd55432d83a378
+            config_digest: sha256:ead0a4a53df89fd173874b46093b6e62d8c72967bbf606d672c9e8c9b601a4fc
+          etcd:
+            source_ref: registry.k8s.io/etcd@sha256:8ae03c7bbd43d5c301eea33a39ac5eda2964f826050cb2ccf3486f18917590c9
+            config_digest: sha256:86b6af7dd652c1b38118be1c338e9354b33469e69a218f7e290a0ca5304ad681
+          kube-apiserver:
+            source_ref: registry.k8s.io/kube-apiserver@sha256:7c28e72e375572a940d183059d7b31835498e36c0208de8bc743e63279076cb2
+            config_digest: sha256:6f707f569b572e0dacadd681aeaf1c111d116b2f12a2dcc37db1f1be57380b60
+          kube-controller-manager:
+            source_ref: registry.k8s.io/kube-controller-manager@sha256:3856815e5208a6d1c8787f0f572accc4f23e3a189a1e84c251b79c3a22e4f147
+            config_digest: sha256:95fe52ed445700fb8c481e1ff75ca6fa062744ff5b246c56d20f5e84ab409d1e
+          kube-proxy:
+            source_ref: registry.k8s.io/kube-proxy@sha256:d13b4571200af516e05da2d104e0790cad034c768d99b397e373effe161b1d23
+            config_digest: sha256:5f82fc39fa8164872a717ce77451c7e0849558d8bdf0dfcc6088096d41c02c3a
+          kube-scheduler:
+            source_ref: registry.k8s.io/kube-scheduler@sha256:f7be5edd985c8177d205c5ceafd543015ac3a1bd95481c391022faa3d432e4f4
+            config_digest: sha256:f73f1b39c3fe8cae156b9990a2db9344e17f7a164471996c35869f8c3693c46f
+          pause:
+            source_ref: registry.k8s.io/pause@sha256:8d4106c88ec0bd28001e34c975d65175d994072d65341f62a8ab0754b0fafe10
+            config_digest: sha256:e6f1816883972d4be47bd48879a08919b96afcd344132622e4d444987919323c
+        flannel_manifest_sha256: 8ed2000245afcb87a85419059bace600f184a89acf48700fb7efb460bf58193c
     - id: endpoint-runtime
       type: endpoint_runtime
       assign_to:

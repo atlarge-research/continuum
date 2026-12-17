@@ -27,6 +27,8 @@ The `pending-257.json` population is different. It maps 131 ports (118 still at 
 
 ### Refresh for CUT and freeze
 
+The [Jammy guest environment](../../configs/profiles/environment/local-qemu-22.04.yaml) brings the example and profile count to 47. Three KubeEdge experiments select it. Reconcile this addition separately from the 43 proposed treatments and three Knative files above.
+
 1. Start from the exact clean tree. Enumerate tracked YAML, YML and CFG files, project catalogs, test and support carriers, JSON fixtures and metadata. Record each source hash, purpose, owner, dependencies and one disposition or explicit reason for exclusion. Include all templates. Redact credentials. Reconcile added, moved, changed and absent paths with the reviewed source blobs.
 2. Check topology, host capacity, phase targets, software, benchmark, cache, resume, cleanup and expected outputs against resolved experiments. Distinguish standalone schema checks, compositions, mocked plans, operator-dependent cases and native manifests. Report unvalidated outcomes explicitly. Zero unaccounted paths cannot establish runtime acceptance.
 3. Review each conditional row against actual replacement evidence, imports, tests, build and Ansible paths, historical reachability and [CUT criteria](../rework_kickoff.md#integration-and-release). Keep supported behavior tests until equivalent coverage passes. Preserve failures and record the new inventory against its own source.

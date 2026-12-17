@@ -7,7 +7,7 @@ use:
   software: k8s-endpoint-runtime
 
 run:
-  targets: [infrastructure, software, application]
+  targets: [infrastructure, software, benchmark]
   registry_refresh: missing
 
 infrastructure:
@@ -36,19 +36,19 @@ infrastructure:
     overrides: {}
 
 benchmark:
-  pipeline:
-    - id: classify-images
-      type: image_classification
-      assign_to:
-        match:
-          cluster: cloud-1
-      tags:
-        benchmark.role: classify
-      config:
-        frequency: 5
-        duration: 30
-        applications_per_worker: 1
-        application_worker_cpu: 0.5
-        application_worker_memory: 1.0
-        application_endpoint_cpu: 0.5
-        application_endpoint_memory: 1.0
+  id: classify-images
+  type: image_classification
+  assign_to:
+    match:
+      cluster: cloud-1
+  tags:
+    benchmark.role: classify
+  config:
+    frequency: 5
+    duration: 30
+    applications_per_worker: 1
+    application_worker_cpu: 0.5
+    application_worker_memory: 1.0
+    application_endpoint_cpu: 0.5
+    application_endpoint_memory: 1.0
+    # Use a private copy with teardown enabled and pinned publisher and subscriber images.

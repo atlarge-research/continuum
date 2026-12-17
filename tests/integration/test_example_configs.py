@@ -1,8 +1,7 @@
 """Plan shipped examples without inheriting operator profiles or contacting a host."""
 
-# pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
+# pylint: disable=missing-class-docstring,missing-function-docstring
 
-import argparse
 import os
 from pathlib import Path
 import tempfile
@@ -11,22 +10,16 @@ from unittest import mock
 
 import yaml
 
-from input import input as input_module
-from input.configuration import yaml_io, yaml_parser
+from input.configuration import yaml_io
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit import test_empty_runtime, test_ops_serverless_retained
+from tests.unit.test_owned_plan import pilot_pin_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / 'configs/experiments'
 PROFILES = ROOT / 'configs/profiles'
-LEGACY = {
-    'bench_edge.yaml',
-    'parity/qemu_kubeedge_software/06_kubeedge_software.yaml',
-    'parity/qemu_k8s_image/05_kubernetes_image_classification.yaml',
-    'parity/qemu_kubeedge_image/06_kubeedge_image_classification.yaml',
-}
 
 
 def _yaml_paths(directory):
@@ -39,29 +32,44 @@ def _prepare(path, home):
         return prepare_lock(resolve_experiment(path))
 
 
-class ExampleConfigTests(unittest.TestCase):
-    def _check_legacy(self, path, home):
-        with (mock.patch.dict(os.environ, {'HOME': str(home)}),
-              mock.patch('input.configuration.runtime_module_loader.socket_lib.socket') as socket):
-            sock = socket.return_value.__enter__.return_value
-            sock.getsockname.return_value = ('127.0.0.1', 5000)
-            config = input_module.start(argparse.ArgumentParser(), str(path))
-        self.assertEqual(config['config_format'], 'yaml')
-        self.assertIn('domains', config)
-        self.assertIn('sources', config['normalized'])
+def _pinned_mqtt(experiment, home):
+    """Supply private image roles and opt into fresh benchmark teardown."""
+    case, environment, software = (yaml_io.load_yaml_source(item.path)[0]
+                                   for item in experiment.sources)
+    kube, mqtt = pilot_pin_fixture()
+    selected = software['software']['modules'][0]
+    if selected['type'] == 'kubernetes':
+        selected['config']['image_pins'] = kube
+    environment['provider']['config']['delete_on_exit'] = True
+    case['benchmark']['config']['image_pins'] = mqtt
+    for role, doc in (('environment', environment), ('software', software)):
+        profile = home / f'{role}.yaml'
+        profile.write_text(yaml.safe_dump(doc))
+        case['use'][role] = str(profile)
+    private = home / 'experiment.yaml'
+    private.write_text(yaml.safe_dump(case))
+    return _prepare(private, home)
 
+
+class ExampleConfigTests(unittest.TestCase):
     def _operator_plan(self, path, temporary):
-        if path == test_empty_runtime.CASE:
-            home, profiles = test_empty_runtime.operator_profiles(temporary)
+        kata = path.parent.name == 'qemu_kube_kata_empty_startup'
+        if path == test_empty_runtime.CASE or kata:
+            home, profiles = test_empty_runtime.operator_profiles(temporary, kata=kata)
             prepared = _prepare(path, home)
             self.assertEqual({source.path for source in prepared.experiment.sources},
                              {path, *profiles.values()})
-            procedure = 'empty'
-        elif path.parent.name == 'qemu_kube_kata_empty_startup':
-            prepared = _prepare(path, test_empty_runtime.kata_operator_profiles(temporary))
-            self.assertEqual(prepared.experiment.benchmark.config['applications_per_worker'], 100)
-            procedure = 'empty_kata'
+            selected, = prepared.experiment.software
+            self.assertEqual(selected.id, 'kube-kata-main' if kata else 'kubecontrol-main')
+            self.assertEqual(selected.config['kube_deployment'], 'pod' if kata else 'call')
+            self.assertTrue(selected.config['cache_worker'])
+            load_software_runtimes(prepared.experiment, prepared.plan, repo_root=ROOT)
+            if kata:
+                config = prepared.experiment.benchmark.config
+                self.assertEqual(config['applications_per_worker'], 100)
+            procedure = 'empty_kata' if kata else 'empty'
         elif path in (test_ops_serverless_retained.SEED, test_ops_serverless_retained.BENCHMARK):
+            yaml_io.load_yaml_source(path)
             home, copies = test_ops_serverless_retained.operator_cases(temporary)
             seed = path == test_ops_serverless_retained.SEED
             prepared = _prepare(copies[0 if seed else 1], home)
@@ -85,9 +93,6 @@ class ExampleConfigTests(unittest.TestCase):
             relative = path.relative_to(CASES).as_posix()
             with self.subTest(case=relative), tempfile.TemporaryDirectory() as directory:
                 home = Path(directory)
-                if relative in LEGACY:
-                    self._check_legacy(path, home)
-                    continue
                 if path.parent.name in ('smoke', 'network_validation'):
                     profile = home / '.continuum/configs/profiles/software/operational-none.yaml'
                     profile.parent.mkdir(parents=True)
@@ -96,6 +101,10 @@ class ExampleConfigTests(unittest.TestCase):
                 experiment = prepared.experiment
                 self.assertEqual(experiment.provider.descriptor.name, 'qemu')
                 covered.update(source.path for source in experiment.sources)
+                for module in experiment.software:
+                    if module.descriptor.name in ('kubecontrol', 'kube_kata'):
+                        template = module.descriptor.name.replace('_', '-')
+                        covered.add(PROFILES / f'software/{template}.yaml')
                 if path.parent.name == 'network_validation':
                     self.assertFalse(experiment.software)
                     self.assertTrue(experiment.provider.config['netperf'])
@@ -115,13 +124,29 @@ class ExampleConfigTests(unittest.TestCase):
                 if path.parent.name == 'benchmark_smoke' and path.name.startswith('03_'):
                     with self.assertRaisesRegex(ValueError, 'image_pins.*publisher and subscriber'):
                         load_benchmark_runtime(prepared, repo_root=ROOT)
-        # Keep template checks for profiles that have no direct public composition.
-        for directory, validate in (('environment', yaml_parser._validate_environment),
-                                    ('software', yaml_parser._validate_software_profile)):
-            for path in _yaml_paths(PROFILES / directory):
-                if path not in covered:
-                    with self.subTest(profile=path.name):
-                        validate(yaml_io.load_yaml_source(path)[0], path)
+        self._plan_unreferenced_profiles(covered)
+
+    def _plan_unreferenced_profiles(self, covered):
+        for profile in sorted(set(_yaml_paths(PROFILES)) - covered):
+            with self.subTest(profile=profile.name), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                if profile.parent.name == 'environment':
+                    document, _ = yaml_io.load_yaml_source(CASES / 'infra_only.yaml')
+                    document['use']['environment'] = str(profile)
+                elif profile.name == 'kubeedge.yaml':
+                    document, _ = yaml_io.load_yaml_source(CASES / 'bench_edge.yaml')
+                    clusters = document['infrastructure']['clusters']
+                    self.assertEqual(clusters.pop()['tier'], 'endpoint')
+                    document['use']['software'] = str(profile)
+                else:
+                    document, _ = yaml_io.load_yaml_source(CASES / 'bench_cloud.yaml')
+                    document['use']['software'] = str(profile)
+                case = home / 'experiment.yaml'
+                case.write_text(yaml.safe_dump(document))
+                prepared = _prepare(case, home)
+                self.assertIn(profile, [item.path for item in prepared.experiment.sources])
+                if profile.name == 'kubeedge.yaml':
+                    self._check_edge(prepared, (1, 2), ())
 
     def test_software_free_infrastructure(self):
         cases = {'infra_only.yaml': 'none', 'parity/qemu/01_infraonly_cloud.yaml': 'none',
@@ -190,6 +215,81 @@ class ExampleConfigTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'combined image requires exactly one'):
                     _prepare(copy, home)
 
+    def _check_edge(self, prepared, managed, endpoints):
+        experiment = prepared.experiment
+        self.assertEqual(experiment.provider.config['guest_release'], '22.04')
+        edge = experiment.software[0]
+        self.assertEqual(edge.assigned_vm_ids, managed)
+        self.assertEqual(edge.descriptor.name, 'kubeedge')
+        stock, _ = yaml_io.load_yaml_source(
+            PROFILES / 'software/k8s-observability-endpoint-runtime.yaml')
+        reference = stock['software']['modules'][0]['config']
+        for key in ('image_pins', 'flannel_manifest_sha256'):
+            self.assertEqual(edge.config[key], reference[key])
+        self.assertEqual(len(prepared.plan.phases[1].images), 13)
+        runtimes = load_software_runtimes(experiment, prepared.plan, repo_root=ROOT)
+        self.assertCountEqual([runtime.module_type for runtime in runtimes.values()],
+                              ['kubeedge', 'endpoint_runtime'] if endpoints else ['kubeedge'])
+        if endpoints:
+            self.assertEqual(experiment.software[1].assigned_vm_ids, endpoints)
+
+    def test_kubeedge_placements(self):
+        cases = {'bench_edge.yaml': ((1, 2), (3,), True),
+                 'parity/qemu_kubeedge_software/06_kubeedge_software.yaml':
+                     ((1, 2, 3), (4, 5), False),
+                 'parity/qemu_kubeedge_image/06_kubeedge_image_classification.yaml':
+                     ((1, 2, 3), (4, 5), False)}
+        for name, (managed, endpoints, emulation) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                path = CASES / name
+                prepared = _prepare(path, Path(directory))
+                experiment = prepared.experiment
+                self.assertEqual(experiment.sources[1].path,
+                                 PROFILES / 'environment/local-qemu-22.04.yaml')
+                self.assertEqual(experiment.sources[2].path,
+                                 PROFILES / 'software/kubeedge-endpoint-runtime.yaml')
+                self.assertEqual(experiment.infrastructure.network.emulation, emulation)
+                self.assertFalse(experiment.provider.config['delete_on_exit'])
+                if path.parent.name != 'qemu_kubeedge_image':
+                    self.assertEqual(prepared.plan.targets, ('infrastructure', 'software'))
+                self._check_edge(prepared, managed, endpoints)
+
+    def test_private_mqtt_examples_preflight_with_pins_and_teardown(self):
+        cases = {'parity/qemu_k8s_image/05_kubernetes_image_classification.yaml':
+                     ((1, 2), (2,), (3, 4), 30),
+                 'parity/qemu_kubeedge_image/06_kubeedge_image_classification.yaml':
+                     ((2, 3), (2, 3), (4, 5), 300)}
+        for name, (assigned, workers, endpoints, duration) in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                path, home = CASES / name, Path(directory)
+                public = _prepare(path, home)
+                self.assertEqual(public.plan.targets, ('infrastructure', 'software', 'benchmark'))
+                experiment = public.experiment
+                self.assertFalse(experiment.provider.config['delete_on_exit'])
+                self.assertEqual(experiment.benchmark.assigned_vm_ids, assigned)
+                config = experiment.benchmark.config
+                self.assertEqual((config['frequency'], config['duration']), (5, duration))
+                self.assertFalse(public.plan.phases[-1].images)
+                with self.assertRaisesRegex(ValueError, 'image_pins.*publisher and subscriber'):
+                    load_benchmark_runtime(public, repo_root=ROOT)
+                cloud = path.parent.name == 'qemu_k8s_image'
+                env = experiment.provider.config
+                self.assertEqual(env['netperf'], cloud)
+                self.assertEqual(experiment.infrastructure.network.emulation, cloud)
+                self.assertEqual(experiment.infrastructure.network.wireless_preset, '4g')
+                if cloud:
+                    self.assertEqual((env['ip']['middle'], env['ip']['middle_base']), (101, 91))
+                    with self.assertRaisesRegex(ValueError, 'stock and Flannel inputs'):
+                        load_software_runtimes(experiment, public.plan, repo_root=ROOT)
+                pinned = _pinned_mqtt(experiment, home)
+                self.assertTrue(pinned.experiment.provider.config['delete_on_exit'])
+                load_software_runtimes(pinned.experiment, pinned.plan, repo_root=ROOT)
+                runtime = load_benchmark_runtime(pinned, repo_root=ROOT)
+                self.assertEqual(runtime.procedure_id, 'image_classification')
+                self.assertEqual({row.role: row.target_vm_ids
+                                  for row in pinned.plan.phases[-1].images},
+                                 {'subscriber': workers, 'publisher': endpoints})
+
     def test_benchmark_smoke_infra_opts_into_resume_prep(self):
         with tempfile.TemporaryDirectory() as directory:
             prepared = _prepare(CASES / 'benchmark_smoke/01_infra_k8s_three_vm.yaml',
@@ -198,7 +298,7 @@ class ExampleConfigTests(unittest.TestCase):
         self.assertEqual({module.id for module in prepared.experiment.software},
                          {'k8s-main', 'endpoint-runtime'})
 
-    def test_all_shipped_yaml_has_parser_coverage(self):
+    def test_all_shipped_yaml_has_plan_coverage(self):
         configs = ROOT / 'configs'
         covered = [path for folder in ('experiments', 'profiles/environment', 'profiles/software')
                    for path in _yaml_paths(configs / folder)]

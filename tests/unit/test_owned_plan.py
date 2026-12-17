@@ -68,9 +68,7 @@ class OwnedPlanTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "experiment.yaml"
             source = yaml.safe_load(_CASE.read_bytes())
-            source["benchmark"] = source["benchmark"]["pipeline"][0]
             source["benchmark"]["assign_to"]["match"]["role"] = "worker"
-            source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
             path.write_text(yaml.safe_dump(source), encoding="utf-8")
             self.experiment = resolve_experiment(path)
         self.k8s, self.endpoint = self.experiment.software
@@ -235,14 +233,7 @@ class OwnedPlanTests(unittest.TestCase):
 
     def test_original_cluster_selector_can_include_controller_without_subscriber_image(self):
         """The original cloud-cluster selection still narrows workload images by role."""
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "experiment.yaml"
-            source = yaml.safe_load(_CASE.read_bytes())
-            source["benchmark"] = source["benchmark"]["pipeline"][0]
-            source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
-            self.assertEqual(source["benchmark"]["assign_to"]["match"], {"cluster": "cloud-1"})
-            path.write_text(yaml.safe_dump(source), encoding="utf-8")
-            experiment = resolve_experiment(path)
+        experiment = resolve_experiment(_CASE)
         self.assertEqual(experiment.benchmark.assigned_vm_ids, (1, 2))
         pinned = self._pinned_experiment(experiment)
         plan = build_plan(pinned)
@@ -411,8 +402,6 @@ class OwnedPlanTests(unittest.TestCase):
         modules = profile["software"]["modules"]
         modules.append(dict(modules[1], id="alpha"))
         source = yaml.safe_load(_CASE.read_bytes())
-        source["benchmark"] = source["benchmark"]["pipeline"][0]
-        source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
         with tempfile.TemporaryDirectory() as tmp:
             software = Path(tmp) / "software.yaml"
             experiment = Path(tmp) / "experiment.yaml"

@@ -41,7 +41,7 @@ Follow [host admission](../guides/smoke_runner_isolation.md) and [configuration]
 python3 continuum.py /path/to/private/r01-f04-qemu-cloud.yaml --output-dir /path/to/private/results
 ```
 
-- Start managed MQTT from [stock Kubernetes](../../configs/profiles/software/k8s-endpoint-runtime.yaml) or [KubeEdge](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) with endpoint runtime. Supply seven Kubernetes v1.27.0 pins and the Flannel manifest hash. With two Flannel and four [KubeEdge assets](../../modules/software/kubeedge/runtime_assets.py) the edge profile uses thirteen images. This is the maintained v1.22.0 KubeEdge cohort.
+- Start managed MQTT from [stock Kubernetes](../../configs/profiles/software/k8s-endpoint-runtime.yaml) or [KubeEdge](../../configs/profiles/software/kubeedge-endpoint-runtime.yaml) with endpoint runtime. Both routes require seven Kubernetes v1.27.0 pins and the Flannel manifest hash. The KubeEdge profile supplies them. Add them to a private copy for stock Kubernetes. With two Flannel and four [KubeEdge assets](../../modules/software/kubeedge/runtime_assets.py) the edge profile uses thirteen images. This is the maintained v1.22.0 KubeEdge cohort.
 - Use only `endpoint_runtime` on all endpoints for direct Mist and local. For the one-VM local case, use this private software document. Worker budget fields remain required placeholders.
 
 ```yaml

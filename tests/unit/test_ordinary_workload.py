@@ -32,7 +32,6 @@ class OrdinaryWorkloadTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.directory)
         self.source = yaml.safe_load(_CASE.read_bytes())
         self.source["use"].pop("software")
-        self.source["run"]["targets"] = ["infrastructure", "software", "benchmark"]
         clusters = self.source["infrastructure"]["clusters"]
         other_endpoint = deepcopy(clusters[1])
         other_endpoint["id"] = "endpoint-2"
