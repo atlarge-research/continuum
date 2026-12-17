@@ -34,7 +34,7 @@ from modules.runtime_dispatch import BenchmarkRuntime
 from modules.software.kubecontrol import runtime as kubecontrol
 from modules.software.kubecontrol.node_artifact import verify_node_artifact, NodeArtifact
 from modules.software.kubernetes.runtime_assets import check_cri_image, static_mirror_native_uid
-from projects.columbo import analysis
+from modules.benchmarks.empty import analysis
 from resource_manager.owned_plan import ModuleInvocation
 
 _CID = re.compile(r'[0-9a-f]{64}')

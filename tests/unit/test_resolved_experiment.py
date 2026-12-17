@@ -329,6 +329,11 @@ assert (ModuleKind.SOFTWARE, "kubecontrol") in registry
 case = root / "configs/experiments/template.yaml"
 prepared = prepare_lock(resolve_experiment(case, descriptors=registry))
 assert len(prepared.experiment.infrastructure.resources) == 2
+
+from importlib import import_module
+
+for kind, name in registry:
+    import_module(f"modules.{kind.value}.{name}.runtime")
 """
         subprocess.run(
             [sys.executable, "-I", "-B", "-c", source, str(ROOT)],

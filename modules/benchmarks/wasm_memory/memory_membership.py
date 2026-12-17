@@ -15,8 +15,8 @@ from modules.benchmarks.wasm_memory import memory_clock
 from modules.benchmarks.wasm_memory.descriptor import CRUN_MEMORY_ARMS, memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.wasm_runtime import check_runtime, runtime as wasm_runtime
-from projects.columbo import analysis
-from projects.columbo.analysis import require
+from modules.benchmarks import analysis
+from modules.benchmarks.analysis import require
 
 ROLE = 'memory-membership.json'
 LIST_TIMEOUT = 5

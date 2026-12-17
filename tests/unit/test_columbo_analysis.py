@@ -1,8 +1,8 @@
 """Synthetic explicit-provenance fixtures, never live Columbo evidence."""
 import copy
 import hashlib
-import importlib.util
 import json
+import os
 import re
 import subprocess
 import sys
@@ -11,10 +11,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from modules.benchmarks import analysis as evidence
+from modules.benchmarks.empty import analysis
+
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("columbo_analysis", ROOT / "projects/columbo/analysis.py")
-analysis = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(analysis)
 
 
 def digest(raw):
@@ -667,6 +667,27 @@ class ColumboAnalysisTests(unittest.TestCase):
                     source.symlink_to(root / "original")
                 self.assertFalse(analysis.analyze(manifest, root)["analysis_complete"])
 
+    def test_file_replaced_by_fifo_during_open_is_rejected_before_read(self):
+        """A path can change after the initial regular-file check."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "proof"
+            path.touch()
+            row = {"path": path.name, "bytes": 0, "sha256": digest(b"")}
+            open_file = os.open
+
+            def replace_at_open(name, flags):
+                self.assertTrue(flags & os.O_NONBLOCK, "refusing to block the test on a FIFO")
+                path.rename(root / "original")
+                os.mkfifo(path)
+                return open_file(name, flags)
+
+            with patch.object(os, "open", side_effect=replace_at_open), \
+                    patch.object(os, "read") as read:
+                with self.assertRaisesRegex(ValueError, "input replaced at open"):
+                    evidence.read_input(root, row, 0)
+                read.assert_not_called()
+
     def test_strict_timestamp_and_auxiliary_marker_preservation(self):
         for raw in (b"99999999999999999999 [CONTINUUM] 0028 job=default/empty-1\n",
                     b"NaN [CONTINUUM] 0028 job=default/empty-1\n",
@@ -747,7 +768,8 @@ class ColumboAnalysisTests(unittest.TestCase):
                 self.assertTrue(any("cap" in hold for hold in result["holds"]))
 
     def test_json_ambiguity_rejected_and_normal_cli_only_emits_json(self):
-        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}'):
+        self.assertEqual(analysis.decode('{"finite":1e-7}'), {"finite": 1e-7})
+        for raw in (b'{"a":1,"a":2}', b'{"a":NaN}', "1e999", b'{"a":[-1e999]}'):
             with self.assertRaises(ValueError):
                 analysis.decode(raw)
         with tempfile.TemporaryDirectory() as temporary:
@@ -756,15 +778,24 @@ class ColumboAnalysisTests(unittest.TestCase):
             raw = analysis.encode(manifest)
             path = root / "manifest.json"
             path.write_bytes(raw)
-            command = [sys.executable, "-B", str(ROOT / "projects/columbo/analysis.py"),
+            command = [sys.executable, "-I", "-S", "-B", str(ROOT / "projects/columbo/analysis.py"),
                        "--manifest", str(path), "--sha256", digest(raw)]
-            child = subprocess.run(command, capture_output=True, check=False, timeout=5)
+            child = subprocess.run(command, cwd=root, capture_output=True, check=False, timeout=5)
             self.assertEqual(child.returncode, 0, child.stderr)
+            self.assertEqual(child.stdout, analysis.encode(analysis.analyze(manifest, root)))
             result = json.loads(child.stdout)
             self.assertTrue(result["analysis_complete"])
             self.assertFalse(result["qualified"])
-            child = subprocess.run(command[:-1] + ["0" * 64], capture_output=True,
-                                   check=False, timeout=5)
+            held = {**manifest, "files": manifest["files"][:-1]}
+            raw = analysis.encode(held)
+            path.write_bytes(raw)
+            child = subprocess.run(command[:-1] + [digest(raw)], cwd=root,
+                                   capture_output=True, check=False, timeout=5)
+            self.assertEqual(child.returncode, 1, child.stderr)
+            self.assertEqual(child.stdout, analysis.encode(analysis.analyze(held, root)))
+            self.assertFalse(json.loads(child.stdout)["analysis_complete"])
+            child = subprocess.run(command[:-1] + ["0" * 64], cwd=root,
+                                   capture_output=True, check=False, timeout=5)
             self.assertNotEqual(child.returncode, 0)
             self.assertEqual(child.stdout, b"")
 

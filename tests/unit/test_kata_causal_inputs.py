@@ -16,7 +16,7 @@ from unittest.mock import patch
 from modules.benchmarks import result_bundle
 from modules.benchmarks.execution import CaptureFailure
 from modules.benchmarks.empty_kata import resource_replay, timing_inputs, trace
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 from tests.unit.test_empty_clock import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
@@ -745,12 +745,14 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
                 if admitted:
                     query.assert_called_once_with()
                     acquire.assert_called_once_with('measured_boundary')
-                    self.assertEqual(resources.cutoff['job_recheck']['command'],
-                                     'command-0041')
+                    self.assertEqual(resources.cutoff['job_recheck'], {
+                        'command': 'command-0041', 'owner_ns': 205_000_000_000,
+                    })
                     self.assertEqual(resources.final_relation, 'historical_cutoff_sample')
                 else:
                     query.assert_not_called()
                     acquire.assert_not_called()
+                    self.assertIsNone(resources.cutoff['job_recheck'])
                     self.assertEqual(self.now[0], 195)
 
     def test_historical_cutoff_replay_verifies_first_list_and_post_completion_job(self):

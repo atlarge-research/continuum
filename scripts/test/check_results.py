@@ -24,7 +24,7 @@ from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu.directed_links import _route_observations, _tc_comparison
 from modules.infrastructure.qemu.phase_attempt import _private_bytes
 from modules.pilot_execution import _retained_document
-from projects.columbo import analysis
+from modules.benchmarks.empty import analysis
 from scripts.test import static_audit
 from scripts.test.support import e2e_utils
 

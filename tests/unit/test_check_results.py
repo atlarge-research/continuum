@@ -364,7 +364,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
 
     def test_strict_r03_uses_actual_analyzer_and_rejects_held_and_nonfinite_offsets(self):
         import csv
-        from projects.columbo import analysis
+        from modules.benchmarks.empty import analysis
         from tests.unit.test_columbo_analysis import correlated_fixture
 
         with tempfile.TemporaryDirectory() as temporary:

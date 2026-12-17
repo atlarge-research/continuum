@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from modules.benchmarks.wasm_memory import metrics_producer, producer_replay as replay
 from modules.software.kube_kata import metrics
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 
 class WasmProducerReplayTests(unittest.TestCase):

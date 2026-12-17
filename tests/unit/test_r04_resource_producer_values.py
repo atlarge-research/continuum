@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty_kata import resource_producer_values as replay
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 from tests.unit.test_empty_clock import observation
 
 CONTROLLER_UID = '7b7f8e0d-f702-49f1-a0dc-17051d9c2d01'

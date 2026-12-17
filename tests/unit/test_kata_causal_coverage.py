@@ -13,7 +13,7 @@ from unittest.mock import patch
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty_kata import resource_replay, trace
 from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH, LEGACY_CODES
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 from tests.unit import test_empty_clock as clocks
 from tests.unit import test_kata_timing_inputs as fixtures
 

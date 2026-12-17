@@ -3,7 +3,7 @@
 from collections import Counter
 
 from modules.benchmarks.empty_kata import trace
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 _MAX_EVENTS = 24
 _NO_ROUTE = ('unbound_target', 'record_limit')

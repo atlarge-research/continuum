@@ -15,7 +15,7 @@ from modules.benchmarks.empty_kata.timing_inputs import (
     Resources, full_population)
 from modules.benchmarks.image_classification.resources import _quantity
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 READ_CAP = 8 * 1024 * 1024
 STDOUT_CAP = RESOURCE_READ_LIMIT

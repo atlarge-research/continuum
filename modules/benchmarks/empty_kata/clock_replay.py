@@ -10,7 +10,7 @@ from modules.benchmarks.empty_kata import resource_producer_replay as producer
 from modules.benchmarks.empty_kata.descriptor import IMAGE_PIN
 from modules.benchmarks.empty_kata.trace import require
 from modules.software.kube_kata import artifact
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 # runtime.archive_hashes on the release pinned by artifact.RELEASE_SHA256.
 HASHES = {

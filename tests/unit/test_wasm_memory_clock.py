@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.wasm_memory import memory_clock as mc
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 from tests.unit.test_empty_clock import observation
 
 RUN = 'a'*32

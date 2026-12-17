@@ -8,7 +8,7 @@ from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory.descriptor import memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 PHASES = ('baseline', 'loaded')

@@ -17,7 +17,7 @@ from modules.benchmarks.wasm_memory import memory_clock, memory_membership, metr
 from modules.software.kube_kata import metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.wasm_runtime.descriptor import resolve_options as resolve_wamr_options
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 _RECEIPT = re.compile(r'command-[0-9]{4}\Z')
 _PRODUCER_FILE = re.compile(r'producer-command-[0-9]{4}\.(?:stdin|stdout|stderr)\Z')

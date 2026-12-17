@@ -15,7 +15,8 @@ from types import SimpleNamespace
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty.trace import require
-from projects.columbo import analysis
+from modules.benchmarks import analysis
+from modules.benchmarks.empty.analysis import correlated_selection, parse_event
 
 CID = re.compile(r'[0-9a-f]{64}')
 R04_BUNDLE_CAP = 320 * 1024 * 1024
@@ -165,7 +166,7 @@ def _r04_submission(inputs, job, controller, run_id, successor=False):
             require(re.fullmatch(rb'I\S+ \S+ +[0-9]+ kubectl\.go:32\] '
                     rb'%!s\(int64=[0-9]+\) \[CONTINUUM\] 0400', line) is not None,
                     'R04 measured submit producer framing differs')
-            event = analysis.parse_event(line.decode())
+            event = parse_event(line.decode())
             require(event['event'] == '0400' and event['lexical_payload'] == '',
                     'R04 measured submit marker differs')
             markers.append((marker_number, line, event['timestamp_ns']))
@@ -364,7 +365,7 @@ def _r04_streams(inputs, timing, nodes, worker, successor=False):
             if successor and '[CONTINUUM-R04-CORRELATED-v1]' in text:
                 parsed = _r04_parse(text)
             elif '[CONTINUUM-R03-CORRELATED-v1]' in text:
-                parsed = analysis.parse_event(text)
+                parsed = parse_event(text)
             else:
                 continue
             body = parsed['structured']
@@ -637,7 +638,7 @@ def _r04_causal_report(inputs, pods, nodes, worker, *, submission=None,
                     and analysis.digest(start['raw_sha256']) == analysis.sha(markers[0][1])
                     == pod['application']['raw_sha256'],
                     'R04 causal Start marker differs/ambiguous')
-            event = analysis.parse_event(markers[0][1].decode())
+            event = parse_event(markers[0][1].decode())
             require(event['event'] == 'application', 'R04 causal marker is not application Start')
             before, after = (analysis.integer(start['owner_before_ns']),
                              analysis.integer(start['owner_after_ns']))
@@ -935,7 +936,7 @@ def _r04_coverage(inputs):
         terminal_identity['attempt_id'] = str(creates[0]['structured']['create_id'])
         cri = {**current, 'container_id': 'containerd://'+cid, 'container_name': 'empty',
                'container_inspect_sha256': record_sha, 'sandbox_inspect_sha256': sandbox_sha}
-        selected, results = analysis.correlated_selection(events, terminal_identity, cri)
+        selected, results = correlated_selection(events, terminal_identity, cri)
         for event in [*selected.values(), *results.values()]:
             body = event['structured']
             require(body['namespace'] == 'default', 'R04 typed namespace differs')
@@ -961,7 +962,7 @@ def _r04_coverage(inputs):
                 and base64.b64decode(capture['data'], validate=True) == raw,
                 'R04 exact application native log differs')
         raw_trace.cri_messages(raw)
-        starts = [(number, analysis.parse_event(line.decode()), line)
+        starts = [(number, parse_event(line.decode()), line)
                   for number, line in enumerate(raw.splitlines(), 1)
                   if b'Start the application' in line]
         require(len(starts) == 1 and starts[0][1]['event'] == 'application',

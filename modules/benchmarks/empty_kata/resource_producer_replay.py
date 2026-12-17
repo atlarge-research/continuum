@@ -19,7 +19,7 @@ from modules.benchmarks.image_classification.runtime import _delete_options, _ui
 from modules.benchmarks.wasm_memory import metrics_producer
 from modules.software.kube_kata import artifact, metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 READ_CAP = 24 * 1024 * 1024
 KUBE = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s')

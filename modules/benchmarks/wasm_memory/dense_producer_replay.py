@@ -12,7 +12,7 @@ from modules.benchmarks.wasm_memory import (
     dense_memory_replay, memory_clock, memory_operands, metrics_producer, producer_replay,
 )
 from modules.software.kube_kata import metrics
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 _MAX_SCRAPES = 64
 _MAX_SELECTIONS = 2048

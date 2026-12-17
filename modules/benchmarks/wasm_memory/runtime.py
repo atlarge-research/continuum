@@ -20,7 +20,7 @@ from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.descriptor_discovery import ModuleKind
-from modules.benchmarks import execution
+from modules.benchmarks import analysis, execution
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.empty_kata import runtime as kata
@@ -44,7 +44,6 @@ from modules.software.kube_kata.metrics import (
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
 from resource_manager.owned_plan import ModuleInvocation
-from projects.columbo import analysis
 
 CONTAINERD = '/run/containerd/containerd.sock'
 ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json', 'loaded.json',

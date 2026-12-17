@@ -15,7 +15,8 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from projects.columbo import analysis
+from modules.benchmarks import analysis
+from modules.benchmarks.empty.analysis import analyze
 from modules.benchmarks.empty import runtime
 from tests.unit.test_empty_runtime import run_fixture, POD
 from tests.unit.test_columbo_analysis import correlated_fixture, save_proof
@@ -350,7 +351,7 @@ for raw in sys.stdin:
             manifest, proof = causal_fixture(root)
             proof['clocks'] = {}
             save_proof(root, manifest, proof)
-            actual = analysis.analyze(manifest, root)
+            actual = analyze(manifest, root)
             self.assertTrue(actual['analysis_complete'], actual['holds'])
             self.assertEqual(actual['clock_protocol'], 'r03-causal-envelope-v1')
             self.assertEqual(actual['timings'][0]['nominal_basis'], 'causal interval midpoint')
@@ -392,7 +393,7 @@ for raw in sys.stdin:
                 (root/'clock.json').write_bytes(raw)
                 proof['clock_files']['clock'].update(bytes=len(raw), sha256=analysis.sha(raw))
                 save_proof(root, manifest, proof)
-                result = analysis.analyze(manifest, root)
+                result = analyze(manifest, root)
                 self.assertFalse(result['analysis_complete'])
                 self.assertTrue(result['holds'])
 

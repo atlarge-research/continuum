@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.wasm_memory import dense_producer_replay as replay
-from projects.columbo.analysis import sha
+from modules.benchmarks.analysis import sha
 
 _IDENTITY = {'node': 'worker', 'node_uid': 'bound-node'}
 _ENDPOINT = 'https://192.0.2.3:10250/metrics/resource'

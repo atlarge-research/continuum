@@ -20,7 +20,7 @@ Check `CLOUD OUTPUT`, `result.json`, `benchmark/manifest.json`, `benchmark/proof
 
 ## Explicit offline analysis
 
-Use the canonical absolute path to the invocation’s benchmark manifest and its independently retained SHA-256 from the authenticated artifact inventory. The [reader](../../projects/columbo/analysis.py) emits JSON and exits 0 for internal completeness or 1 for a hold. Malformed or unpinned manifests can fail before output. `qualified` stays false. Review source, native identity, clock discipline and receipt authenticity separately.
+Use the canonical absolute path to the invocation’s benchmark manifest and its independently retained SHA-256 from the authenticated artifact inventory. The [project CLI](../../projects/columbo/analysis.py) calls the [empty benchmark reader](../../modules/benchmarks/empty/analysis.py) and emits JSON and exits 0 for internal completeness or 1 for a hold. Malformed or unpinned manifests can fail before output. `qualified` stays false. Review source, native identity, clock discipline and receipt authenticity separately.
 
 ```sh
 python3 projects/columbo/analysis.py --manifest /absolute/private/invocation/benchmark/manifest.json --sha256 "$MANIFEST_SHA256"

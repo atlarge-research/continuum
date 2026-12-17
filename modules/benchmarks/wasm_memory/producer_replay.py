@@ -19,7 +19,7 @@ from modules.benchmarks.wasm_memory import (
     memory_clock, memory_membership, memory_operands, metrics_producer,
 )
 from modules.software.kube_kata import metrics
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 _SECOND = 10**9
 _MILLISECOND = 10**6

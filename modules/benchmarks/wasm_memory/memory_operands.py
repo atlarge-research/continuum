@@ -2,7 +2,7 @@
 
 import re
 
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 _LIMIT = 32 * 1024**2
 _COLUMNS = ('total', 'used', 'free', 'shared', 'buff/cache', 'available')

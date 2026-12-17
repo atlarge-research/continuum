@@ -8,7 +8,7 @@ import csv
 import io
 import re
 
-from projects.columbo import analysis
+from modules.benchmarks.empty import analysis
 
 PROTOCOL = 'r03-correlated-v1'
 PATCH_SHA256 = '142f104fbc21710a7cab6be3411fb66113e52fa730fbb4db112b9558bceeca1c'

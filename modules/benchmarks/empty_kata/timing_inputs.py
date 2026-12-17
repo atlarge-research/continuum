@@ -16,7 +16,8 @@ from modules.benchmarks.empty import runtime as r03, trace
 from modules.benchmarks.empty import clock
 from modules.software.kubecontrol.node_artifact import verify_node_artifact
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
-from projects.columbo import analysis
+from modules.benchmarks import analysis
+from modules.benchmarks.empty.analysis import parse_event
 
 COMPONENTS = ('apiserver', 'controller-manager', 'scheduler')
 LEGACY_CODES = ('0400', '0401', '0200', '0028', '0277', '0202', '0124', '0204',
@@ -831,7 +832,7 @@ class Capture(r03._Run):
                           if b'Start the application' in line]
                 if not starts:
                     continue
-                trace.require(len(starts) == 1 and analysis.parse_event(starts[0][1].decode())
+                trace.require(len(starts) == 1 and parse_event(starts[0][1].decode())
                               ['event'] == 'application', 'R04 ambiguous native Start')
                 name = 'start-'+uid+'.cri'
                 self.save(name, raw)

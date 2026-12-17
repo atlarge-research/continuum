@@ -12,7 +12,7 @@ from modules.benchmarks.empty_kata import resource_producer, resource_producer_r
 from modules.benchmarks.empty_kata import resource_replay, resource_transport, trace
 from modules.benchmarks.wasm_memory import metrics_producer, producer_replay
 from modules.software.kube_kata import metrics
-from projects.columbo import analysis
+from modules.benchmarks import analysis
 
 MAX_SCRAPES = 128
 MAX_SELECTIONS = 1024
