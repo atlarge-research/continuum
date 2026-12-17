@@ -120,6 +120,22 @@ def _ledger(inputs):
     return {row['receipt']: row for row in records}
 
 
+def _check_result(result, scope):
+    """Require exact completed counts and both successful cleanups."""
+    count = scope['pods']
+    counts = {'applications.requested': count, 'applications.started': count,
+              'applications.completed': 0, 'runtime.bound_sandboxes': count}
+    succeeded = {'status': 'succeeded', 'detail': None}
+    analysis.require(result['procedure_id'] == 'wasm_memory'
+                     and result['resolved_inputs'] == scope
+                     and result['acceptance']['passed'] is True
+                     and canonical_json(result['counts']) == canonical_json(counts)
+                     and result['outcome'] == result['workload_cleanup'] == succeeded
+                     and canonical_json(result['deployment_teardown']) == canonical_json(
+                         {**succeeded, 'requested': True}),
+                     'R12 exact dense functional result or cleanup differs')
+
+
 def _scope(inputs):
     """Bind the selected controls, exact cohort and declared readiness images."""
     result = inputs.result
@@ -128,13 +144,8 @@ def _scope(inputs):
     arm = result['resolved_inputs']['arm']
     wamr = arm == 'crun-wamr'
     scope = {**_SCOPE, 'pods': count, 'arm': arm}
-    require(arm in runtime.DENSE_ARMS and count in (100, 400)
-            and result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == scope
-            and result['counts'] == {'applications.requested': count, 'applications.started': count,
-                                     'applications.completed': 0, 'runtime.bound_sandboxes': count}
-            and all(result[key]['status'] == 'succeeded'
-                    for key in ('outcome', 'workload_cleanup', 'deployment_teardown')),
-            'R12 exact dense functional result or cleanup differs')
+    require(arm in runtime.DENSE_ARMS and count in (100, 400), 'R12 dense arm or count differs')
+    _check_result(result, scope)
     raw = inputs.read('experiment.lock')
     lock = analysis.decode(raw)
     payload = lock['payload']
@@ -257,7 +268,7 @@ def _checkpoint(inputs, ledger, run, check, *, absent=False):
     pod_response = inputs.native(ledger, pod_label, run.controller, _pod_args(run), cap=cap)
     pods = analysis.decode(pod_response)['items']
     if absent:
-        analysis.require(not job.strip() and not pods, 'R12 dense absence checkpoint differs')
+        analysis.require(not job.strip() and pods == [], 'R12 dense absence checkpoint differs')
         return []
 
     def kube(*args):
@@ -265,6 +276,10 @@ def _checkpoint(inputs, ledger, run, check, *, absent=False):
         analysis.require(argv in (_job_args(run), _pod_args(run)),
                          'R12 dense replay attempted an unexpected API query')
         return job if argv == _job_args(run) else canonical_json({'items': pods})
+
+    # Failed live Pods trigger diagnostic captures and writes in the owner.
+    analysis.require(all(row['status']['phase'] == 'Running' for row in pods),
+                     'R12 dense checkpoint Pod is not Running')
 
     run.kube = kube
     rows = run.memory_running()
@@ -328,6 +343,8 @@ def _binding(inputs, ledger, run, batch, rows, *, prefix, after):
         analysis.require(native_status['id'] == container and nanoseconds > 0,
                          'R12 dense CRI creation identity differs')
         created[uid] = {'container_id': container, 'created_ns': nanoseconds, 'batch': label}
+    if not after:
+        run.remember_dense_logs(child)
     return label, last_label, child.cri, created, child.proof
 
 

@@ -21,7 +21,8 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit.wasm_memory_fixtures import (
-    ADDON_ARMS, PIN, REF, ROOT, UID, WasmRuntimeCase, job_reply, prepared, run_fixture,
+    ADDON_ARMS, PIN, REF, ROOT, UID, WasmRuntimeCase, binding_fixture, job_reply,
+    pod_reply, prepared, run_fixture,
 )
 
 
@@ -46,6 +47,33 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         observed = self._bind_ten('crun-wamr', dense=True, memory=True, realistic=True)
         self.assertLessEqual(observed['records'], 64)
         self.assertLess(observed['decoded_bytes'], 1024**2)
+
+    def test_dense_checkpoint_cannot_trigger_live_diagnostics(self):
+        from modules.benchmarks.wasm_memory import dense_memory_replay as dense, runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            run = binding_fixture(Path(temporary), 'runc-python', 100, True)
+            pods = [pod_reply(run, index) for index in range(run.count)]
+            job = runtime.canonical_json(job_reply(run))
+            check = {'job_receipt': 'command-0001', 'pods_receipt': 'command-0002'}
+            def native(_ledger, label, _guest, _argv, **_kwargs):
+                return job if label == 'command-0001' else runtime.canonical_json({'items': pods})
+            inputs = SimpleNamespace(native=native, dense_400=False)
+            with (patch.object(runtime._Run, '_capture') as capture,
+                  patch.object(runtime._Run, '_write') as write):
+                self.assertEqual(dense._checkpoint(inputs, {}, run, check), pods)
+                pods[-1] = pod_reply(run, run.count-1, phase='Failed')
+                with self.assertRaises(ValueError):
+                    dense._checkpoint(inputs, {}, run, check)
+                with self.subTest(phase='Failed'):
+                    self.assertEqual((capture.call_count, write.call_count), (0, 0))
+            job = b''
+            for pods in (None, False, 0, {}, ''):
+                with self.subTest(items=pods), self.assertRaises(ValueError):
+                    dense._checkpoint(inputs, {}, run, check['pods_receipt'], absent=True)
+            pods = []
+            self.assertEqual(dense._checkpoint(inputs, {}, run, check['pods_receipt'],
+                                               absent=True), [])
 
     def test_dense_wamr_replay_requires_the_adjacent_exact_controller_read(self):
         from input.configuration.runtime_receipt import canonical_json
@@ -77,7 +105,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 self.assertEqual(run.command(run.worker, command, payload=request), raw)
                 self.assertEqual(run.kube(*class_args), proof)
                 self.assertEqual(run.save(proof_role, canonical_json({})), proof)
-                return SimpleNamespace(cri={}, proof={}), batch['native']
+                return SimpleNamespace(cri={}, proof={}, startup_logs={}), batch['native']
 
             with patch.object(run, 'dense_binding', side_effect=binding):
                 answer = dense_memory_replay._binding(inputs,
@@ -445,8 +473,112 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertEqual(observed['records'], 59)
         self.assertLess(observed['decoded_bytes'], 1024**2)
         self.assertLess(observed['receipt_bytes'], runtime.NATIVE_STREAM_LIMIT)
-        self.assertLess(100 * observed['artifact_bytes'],
+        self.assertLess(50 * observed['artifact_bytes'],
                         runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES)
+
+    def test_dense_memory_rechecks_the_original_stdout_frames_and_file(self):
+        for arm in ('runc-python', 'crun-wamr'):
+            self._bind_ten(arm, dense=True, memory=True, batch_size=2)
+            for mutation, error in (
+                ('log-reused', 'duplicate startup log'),
+                ('log-stderr', 'CRI frames'),
+                ('log-moved', 'log file or prefix'),
+                ('log-replaced', 'log file or prefix'),
+                ('log-restamped', 'log file or prefix'),
+            ):
+                with self.subTest(arm=arm, mutation=mutation), self.assertRaisesRegex(
+                        ValueError, error):
+                    self._bind_ten(arm, mutation, dense=True, memory=True, batch_size=2)
+
+    def test_dense_memory_checks_displaced_processes_and_late_sandboxes(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for count in (100, 400):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
+                run = binding_fixture(Path(temporary), 'runc-python', count, True)
+                self._cleanup_bindings(run, count)
+                first = run.dense_batches[0]
+                proof = json.loads(run._read(first['proof']['file']))
+                proof['pods'] = {uid: deepcopy(run.cri[uid]) for uid in first['pod_uids']}
+                row = proof['pods']['uid-0']
+                for bindings, kind, value in (
+                        (proof['application_processes'], 'container_id', 'b'*64),
+                        (proof['sandbox_processes'], 'sandbox_id', 'f'*64),
+                        (proof['runtime']['shims'], 'sandbox_id', 'f'*64)):
+                    bindings[value] = {**bindings.pop(row[kind]), 'start_ticks': 9999}
+                row.update(container_id='b'*64, sandbox_id='f'*64)
+                name = 'after.runtime-proof.json'
+                run.save(name, runtime.canonical_json(proof))
+                other = SimpleNamespace(proof=proof, artifacts={name: run.artifacts[name]})
+                with (patch.object(run, 'dense_binding', return_value=(other, {})),
+                      self.assertRaisesRegex(ValueError, 'binding changed')):
+                    run.dense_memory_rebind([{'metadata': {'uid': uid}} for uid in run.cri])
+                self.assertEqual(run.cleanup_rebind, proof)
+                gone = runtime.canonical_json({'boot_id': UID, 'absent': True, 'alive': []})
+                late = {'uid': 'new-uid', 'namespace': 'default', 'name': run.name+'-abc12'}
+                sandboxes = [[{'id': 'f'*64}], [{'id': 'a'*64, 'metadata': late}],
+                             [{'id': 'd'*64, 'metadata': {**late, 'namespace': 'other'}}]]
+                with (patch.object(run, 'get_job', return_value=None),
+                      patch.object(run, 'pods', return_value=[]),
+                      patch.object(run, '_worker_sandboxes', side_effect=sandboxes),
+                      patch.object(run, '_pause') as delay,
+                      patch.object(run, '_capture', return_value=(0, gone, b''))):
+                    run.cleanup_dense()
+                    self.assertEqual(delay.call_count, 2)
+                self.assertEqual(run.serial, len(run.dense_batches)+1)
+                last = f'command-{run.serial:04d}'
+                def pids(key):
+                    raw = run._read(run.artifacts[key+'.stdin'])
+                    return {p['pid']: p['start_ticks'] for p in json.loads(raw)['processes']}
+                self.assertEqual(pids('command-0001')[1000], 1)
+                self.assertEqual(pids(last)[1000], 9999)
+                cleanup = json.loads(run._read(run.artifacts['cleanup.json']))
+                self.assertIn('f'*64, cleanup['sandbox_ids'])
+                if count == 400:
+                    self.assertEqual(cleanup['native_absence']['alternate']['receipt'], last)
+
+    def test_partial_dense_memory_keeps_known_process_checks_and_holds_cleanup(self):
+        for arm in ('runc-python', 'crun-wamr'):
+            for count, bound in ((100, 0), (100, 99), (400, 399)):
+                with (self.subTest(arm=arm, count=count, bound=bound),
+                      tempfile.TemporaryDirectory() as temporary):
+                    run = binding_fixture(Path(temporary), arm, count, True)
+                    self._cleanup_bindings(run, bound)
+                    seen = []
+                    def absent(body, **_kwargs):
+                        seen.extend(p['pid'] for p in json.loads(body)['processes'])
+                        return True
+                    with (patch.object(run, 'get_job', return_value=None),
+                          patch.object(run, 'pods', return_value=[]),
+                          patch.object(run, '_worker_sandboxes', return_value=[]),
+                          patch.object(run, '_active_containers', return_value=False),
+                          patch.object(run, '_processes_gone', side_effect=absent),
+                          self.assertRaisesRegex(ValueError, 'process generations')):
+                        run.cleanup_dense()
+                    self.assertNotIn('cleanup.json', run.artifacts)
+                    self.assertCountEqual(seen, [base+i for base in (1000, 2000, 3000)
+                                                for i in range(bound)])
+
+    def test_dense_memory_incomplete_rebind_stays_unverified_during_recovery(self):
+        for fault in ('missing', 'interrupted'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
+                run = binding_fixture(Path(temporary), 'runc-python', 100, True)
+                self._cleanup_bindings(run, run.count)
+                rows = [{'metadata': {'uid': uid}} for uid in run.cri]
+                if fault == 'missing':
+                    rows.pop()
+                with (patch.object(run, 'dense_binding', side_effect=ValueError),
+                      self.assertRaises(ValueError)):
+                    run.dense_memory_rebind(rows)
+                self.assertTrue(run.cleanup_rebind_incomplete)
+                with (patch.object(run, 'get_job', return_value=None),
+                      patch.object(run, 'pods', return_value=[]),
+                      patch.object(run, '_worker_sandboxes', return_value=[]),
+                      patch.object(run, '_processes_gone', return_value=True) as verify):
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, 'process generations'):
+                            run.cleanup_dense()
+                    self.assertEqual(verify.call_count, 2*len(run.dense_batches))
+                self.assertNotIn('cleanup.json', run.artifacts)
 
     def test_dense_memory_rebind_preserves_initial_cleanup_and_rejects_changed_task(self):
         from input.configuration.runtime_receipt import canonical_json
@@ -473,10 +605,15 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 capture.assert_called_once_with(rows, 'dense-after-001.', after=True)
                 self.assertEqual(repeated[0]['proof']['sha256'], initial['proof']['sha256'])
                 self.assertEqual(run.dense_batches, [initial])
+                self.assertIsNone(run.cleanup_rebind)
+                self.assertFalse(run.cleanup_rebind_incomplete)
                 observed.proof['application_processes']['a'*64]['start_ticks'] = 78
+                (run.directory/after_path).write_bytes(canonical_json(observed.proof))
                 with self.assertRaisesRegex(ValueError, 'native container or process binding'):
                     run.dense_memory_rebind(rows)
                 self.assertEqual(run.dense_batches, [initial])
+                self.assertEqual(run.cleanup_rebind, observed.proof)
+                self.assertFalse(run.cleanup_rebind_incomplete)
 
     def test_private_producer_requires_complete_growing_same_process_prefixes(self):
         from modules.benchmarks.wasm_memory import metrics_producer

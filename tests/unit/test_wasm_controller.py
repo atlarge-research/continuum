@@ -107,13 +107,9 @@ class WasmControllerTests(WasmRuntimeCase):
                     with self.assertRaisesRegex(ValueError, 'deletion UID'):
                         run.cleanup()
                     self.assertNotIn('cleanup.json', run.artifacts)
-                    if count == 10:
-                        with self.assertRaisesRegex(ValueError, 'initial binding incomplete'):
-                            run.cleanup()
-                        self.assertNotIn('cleanup.json', run.artifacts)
-                    else:
+                    with self.assertRaisesRegex(ValueError, 'binding incomplete'):
                         run.cleanup()
-                        self.assertIn('cleanup.json', run.artifacts)
+                    self.assertNotIn('cleanup.json', run.artifacts)
                     delete.assert_called_once()
 
     def test_cleanup_requires_real_inventory_lists_and_no_extra_attempts(self):

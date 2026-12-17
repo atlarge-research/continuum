@@ -471,17 +471,28 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                             'observed_images': [{'role': 'worker', 'vm_id': 2, **WAMR_PIN,
                                 'manifest_digest': WAMR_PIN['source_ref'].partition('@')[2],
                                 'staged_ref': WAMR_PIN['source_ref']}]}
-                        dense_result.update({key: {'status': 'succeeded'} for key
-                            in ('outcome', 'workload_cleanup', 'deployment_teardown')})
+                        passed = {'status': 'succeeded', 'detail': None}
+                        dense_result.update(outcome=passed, workload_cleanup=passed,
+                            deployment_teardown={**passed, 'requested': True},
+                            acceptance={'passed': True})
                         raw_lock = lock.serialized
                         dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
                         dense_inputs = SimpleNamespace(count=count, result=dense_result,
                             private_400=False, read=lambda _role: raw_lock)
                         self.assertEqual(dense_memory_replay._scope(dense_inputs)[-1],
                                          'software.module:wamr')
+                        for invalid in (
+                                {'acceptance': {'passed': False}},
+                                {'workload_cleanup': {**passed, 'detail': 'failed'}},
+                                {'deployment_teardown': {**passed, 'requested': 1}},
+                                {'counts': {**dense_result['counts'],
+                                            'applications.completed': False}}):
+                            with (self.subTest(fault=invalid), patch.dict(dense_result, invalid),
+                                  self.assertRaises(ValueError)):
+                                dense_memory_replay._scope(dense_inputs)
                         changed = json.loads(raw_lock)
-                        addons = changed['payload']['settings']['software']['modules']
-                        addons[1]['config']['libiwasm']['sha256'] = '0'*64
+                        changed['payload']['settings']['software']['modules'][1]['config'][
+                            'libiwasm']['sha256'] = '0'*64
                         changed['payload_sha256'] = hashlib.sha256(runtime.canonical_json(
                             changed['payload'])).hexdigest()
                         raw_lock = runtime.canonical_json(changed)+b'\n'

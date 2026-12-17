@@ -89,14 +89,15 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                         runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
                                               lock.plan)
 
-    def test_addon_startup400_holds_cleanup_without_full_native_bindings(self):
+    def test_startup400_holds_cleanup_without_full_native_bindings(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        for arm in ADDON_ARMS:
+        for arm in ('runc-python', *ADDON_ARMS):
             for bound in (0, 399, 400):
                 with self.subTest(arm=arm, bound=bound), tempfile.TemporaryDirectory() as temporary:
                     run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
-                    self.assertEqual(run.native_command_limit, 640)
+                    self.assertEqual(run.native_command_limit,
+                                     768 if arm == 'runc-python' else 640)
                     run.nodes = {2: {'boot_id': UID}}
                     self._cleanup_bindings(run, bound)
                     checked = []
@@ -127,10 +128,13 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                         start+i for start in (1000, 2000, shim_pid) for i in range(bound)])
                     self.assertEqual(len(set(checked[2:])), (2 if arm in SHIM_ARMS else 3)*bound)
                     self.assertEqual(run.native_command_limit, 1024)
-                    self.assertEqual(run.dense_cleanup_deadline, 340)
+                    if arm == 'runc-python':
+                        self.assertEqual(run.deadline, 280)
+                    else:
+                        self.assertEqual(run.dense_cleanup_deadline, 340)
 
-    def test_addon_startup400_preserves_failed_batch_hold(self):
-        for arm in ADDON_ARMS:
+    def test_startup400_preserves_failed_batch_hold(self):
+        for arm in ('runc-python', *ADDON_ARMS):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 run = replace(run_fixture(Path(temporary)), arm=arm, count=400, uid=UID)
                 partial = b'{"error_type":"FileNotFoundError","records":[{}]}'
@@ -853,31 +857,6 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                         else:
                             self.assertIsNone(result)
 
-    @staticmethod
-    def _cleanup_bindings(run, bound, *, corrupt=False):
-        from modules.benchmarks.wasm_memory import runtime
-        run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(run.count)}
-        width = 24 if run.count == 400 else 8
-        for offset in range(0, bound, width):
-            proof = {'application_processes': {}, 'sandbox_processes': {},
-                     'runtime': {'shims': {}}}
-            for index in range(offset, min(offset+width, bound)):
-                cid, sid = f'{index+1:064x}', f'{index+run.count+1:064x}'
-                uid = 'uid-'+str(index)
-                run.cri[uid] = {'container_id': cid, 'sandbox_id': sid}
-                proof['application_processes'][cid] = {'host_pid': 1000+index,
-                                                       'start_ticks': index+1}
-                proof['sandbox_processes'][sid] = {'host_pid': 2000+index,
-                                                  'start_ticks': index+1}
-                shim_pid = (2000 if run.arm.startswith('shim-') else 3000)+index
-                proof['runtime']['shims'][sid] = {'pid': shim_pid, 'start_ticks': index+1}
-            raw = runtime.canonical_json(proof)
-            name = 'proof-'+str(offset)+'.json'
-            run.save(name, raw)
-            run.dense_batches.append({'proof': {'file': run.artifacts[name],
-                'sha256': 'f'*64 if corrupt else hashlib.sha256(raw).hexdigest()}})
-        return width
-
     def test_dense_crun_startup_late_containers_and_incomplete_binding_hold_cleanup(self):
         from modules.benchmarks.wasm_memory import runtime
         for arm, bound in ((a, n) for a in sorted(runtime.DENSE_STARTUP_100_ARMS)
@@ -930,7 +909,7 @@ class WasmDenseStartupTests(WasmRuntimeCase):
 
     def test_dense_cleanup_uses_exact_job_precondition_and_bounded_proof_batches(self):
         from modules.benchmarks.wasm_memory import runtime
-        for count, fault in ((100, None), (100, 'boot'), (100, 'proof'), (400, None)):
+        for count, fault in ((100, None), (100, 'boot'), (100, 'proof'), (400, 'partial')):
             with (self.subTest(count=count, fault=fault),
                   tempfile.TemporaryDirectory() as temporary):
                 run = run_fixture(Path(temporary))
@@ -966,12 +945,7 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                         self.assertNotIn('cleanup.json', run.artifacts)
                     else:
                         run.cleanup()
+                    if fault in (None, 'partial'):
                         self.assertEqual(set(checked), set(range(1000, 1100)) |
                                          set(range(2000, 2100)) | set(range(3000, 3100)))
-                        if count == 400:
-                            cleanup = json.loads(
-                                (run.directory/'benchmark/cleanup.json').read_bytes())
-                            self.assertEqual(cleanup['captured_process_pods'], 100)
-                            self.assertEqual(cleanup['unverified_process_pods'], 300)
-                            self.assertIn('containers', cleanup['native_absence'])
                 self.assertEqual(deletes[0][1]['preconditions']['uid'], UID)

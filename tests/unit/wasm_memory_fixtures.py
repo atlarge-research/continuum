@@ -146,6 +146,25 @@ def prepared(root, *, arm='runc-python'):
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
+def _application_log(path, hold, recheck, mutation):
+    """Match the worker's CRI frames and log identity on both sides of sampling."""
+    raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
+           + f'2026-11-23T12:00:00.000000002Z stdout F Sleeping for {hold} seconds\n'
+           .encode())
+    inode = int(path.split('/')[-3].split('-')[-1])
+    if mutation == 'log-stderr':
+        raw = raw.replace(b'stdout F', b'stderr F')
+    if recheck and mutation == 'log-restamped':
+        raw = raw.replace(b'002Z', b'003Z')
+    if recheck and mutation == 'log-replaced':
+        inode += 100
+    return json.dumps({'boot_id': UID, 'path': path, 'bytes': len(raw),
+        'device': 11 if recheck and mutation == 'log-moved' else 10,
+        'inode': 20 if mutation == 'log-reused' else inode,
+        'sha256': hashlib.sha256(raw).hexdigest(),
+        'data': base64.b64encode(raw).decode()}).encode()
+
+
 def shim_argv(spec, sid, mutation):
     from modules.benchmarks.wasm_memory import runtime
     argv = [spec['path'], '-namespace', 'k8s.io', '-id', sid,
@@ -621,14 +640,7 @@ class WasmRuntimeCase(unittest.TestCase):
                         self.assertEqual(argv[-1], runtime.raw_trace.NATIVE)
                     return json.dumps(native).encode()
                 if request.get('action') == 'log':
-                    raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
-                           + f'2026-11-23T12:00:00.000000002Z stdout F Sleeping for {hold} seconds\n'
-                           .encode())
-                    return json.dumps({'boot_id': UID, 'path': request['path'], 'bytes': len(raw),
-                        'device': 10, 'inode': 20 if mutation == 'log-reused' else
-                            int(request['path'].split('/')[-3].split('-')[-1]),
-                        'sha256': hashlib.sha256(raw).hexdigest(),
-                        'data': base64.b64encode(raw).decode()}).encode()
+                    return _application_log(request['path'], hold, bool(run.serial), mutation)
                 if 'processes' in request:
                     maps = ('x'*32768 if realistic else 'native maps')+str(run.serial)
                     if arm in MAPPED_ARMS and (
@@ -727,11 +739,12 @@ class WasmRuntimeCase(unittest.TestCase):
                         self.assertEqual(len(run.dense_processes), width*(2 if spec else 3))
                     if arm == 'crun-python':
                         self._assert_python_route(run, crun, route_calls)
-                    if arm == 'crun-wamr' and run.memory:
+                    if run.memory:
                         rebound = run.dense_memory_rebind(pods)
                         self.assertEqual(len(rebound), 1)
-                        self.assertNotEqual(rebound[0]['proof']['sha256'],
-                                            run.dense_batches[0]['proof']['sha256'])
+                        if arm == 'crun-wamr':
+                            self.assertNotEqual(rebound[0]['proof']['sha256'],
+                                                run.dense_batches[0]['proof']['sha256'])
                         self.assertIsNone(run.cleanup_rebind)
                     return {**measurements, 'artifact_bytes': run.native_bytes}
                 run.bind(pods)
@@ -749,3 +762,29 @@ class WasmRuntimeCase(unittest.TestCase):
             compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')
             compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
             return run.proof, run.runtime_owner
+
+    @staticmethod
+    def _cleanup_bindings(run, bound, *, corrupt=False):
+        from modules.benchmarks.wasm_memory import runtime
+        run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(run.count)}
+        width = run.startup_bind_limit
+        for offset in range(0, bound, width):
+            proof = {'application_processes': {}, 'sandbox_processes': {},
+                     'runtime': {'shims': {}}}
+            for index in range(offset, min(offset+width, bound)):
+                cid, sid = f'{index+1:064x}', f'{index+run.count+1:064x}'
+                uid = 'uid-'+str(index)
+                run.cri[uid] = {'container_id': cid, 'sandbox_id': sid}
+                proof['application_processes'][cid] = {'host_pid': 1000+index,
+                                                       'start_ticks': index+1}
+                proof['sandbox_processes'][sid] = {'host_pid': 2000+index,
+                                                  'start_ticks': index+1}
+                shim_pid = (2000 if run.arm.startswith('shim-') else 3000)+index
+                proof['runtime']['shims'][sid] = {'pid': shim_pid, 'start_ticks': index+1}
+            raw = runtime.canonical_json(proof)
+            name = 'proof-'+str(offset)+'.json'
+            run.save(name, raw)
+            uids = [f'uid-{i}' for i in range(offset, min(offset+width, bound))]
+            run.dense_batches.append({'pod_uids': uids, 'proof': {'file': run.artifacts[name],
+                'sha256': 'f'*64 if corrupt else hashlib.sha256(raw).hexdigest()}})
+        return width
