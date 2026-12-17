@@ -47,7 +47,7 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
             and bool(runtime_owner.removeprefix('software.module:').strip()),
             label+' RuntimeClass owner unavailable')
     require(type(expected_count) is int and (
-        expected_count == 10 or (arm == 'crun-wamr' and 1 <= expected_count <= 8)),
+        expected_count == 10 or (100 in memory_densities(arm) and 1 <= expected_count <= 8)),
         label+' native process batch size differs')
     expected = wasm_runtime.runtime_class(runtime_owner, arm=arm)
 

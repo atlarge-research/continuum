@@ -27,6 +27,80 @@ from tests.unit.wasm_memory_fixtures import (
 
 
 class WasmDenseMemoryTests(WasmRuntimeCase):
+    def test_stock_mapped_hundred_memory_uses_exact_handler_and_full_paired_batches(self):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+
+        for arm in ('crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
+            with self.subTest(arm=arm):
+                self.assertEqual(descriptor.memory_densities(arm), (10, 100))
+                request = runtime.job('owned', {}, 'worker', REF, arm=arm, count=100, memory=True)
+                self.assertEqual(request['spec']['activeDeadlineSeconds'], 480)
+                pod = request['spec']['template']['spec']
+                self.assertEqual(pod['runtimeClassName'], arm)
+                worker, = pod['containers']
+                self.assertEqual(worker['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
+                self.assertNotIn('resources', worker)
+                for width in (8, 4):
+                    metrics = self._bind_ten(arm, dense=True, batch_size=width, memory=True,
+                                             realistic=True)
+                    expected = 4+7*width+int(arm == 'crun-wasmedge' and width == 8)
+                    self.assertEqual(metrics['records'], expected)
+                    self.assertLess(metrics['decoded_bytes'], 1024**2)
+                    self.assertLess(metrics['receipt_bytes'], runtime.NATIVE_STREAM_LIMIT)
+            for fault in ('wrong-kind', 'deleting-class', 'cri-started', 'cri-handler',
+                          'info-handler', 'raw-map-inode', 'app-options', 'pause-options',
+                          'short-hold', 'wrong-cwd', 'stale-map', 'log-moved'):
+                with self.subTest(arm=arm, fault=fault), self.assertRaises(ValueError):
+                    self._bind_ten(arm, fault, dense=True, memory=True, batch_size=4)
+
+    def test_stock_hundred_cleanup_fits_ten_complete_process_checks(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        for blocker in ('last-pid', 'container', 'stuck'):
+            with self.subTest(blocker=blocker), tempfile.TemporaryDirectory() as temp:
+                run = binding_fixture(Path(temp), 'crun-wasmtime', 100, True)
+                self._cleanup_bindings(run, 100)
+                # Allow 48 commands between the last loaded attempt and the first poll.
+                run.serial = run.native_command_limit - runtime.LOADED_COMMAND_RESERVE + 48
+                latency = 1 if blocker == 'stuck' else 0
+                now, polls, batches = 0, [], []
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def capture(_guest, argv, payload, _timeout):
+                    if argv[3:5] == ('get', 'job'):
+                        polls.append(now)
+                        return 0, b'', b''
+                    if argv[3] == 'pods' or argv[3:5] == ('get', 'pods'):
+                        return 0, b'{"items":[]}', b''
+                    if argv[3] == 'ps':
+                        retained = blocker == 'container' and now < 108
+                        rows = [{'id': run.cri['uid-0']['container_id']}] if retained else []
+                        return 0, json.dumps({'containers': rows}).encode(), b''
+                    pid = json.loads(payload)['processes'][-1]['pid']
+                    batches.append(pid)
+                    held = pid == 3099 and (blocker == 'stuck' or now < 108)
+                    return 0, json.dumps({'boot_id': UID, 'absent': not held,
+                                          'alive': [pid] if held else []}).encode(), b''
+
+                with (patch.object(runtime.time, 'monotonic', side_effect=lambda: now),
+                      patch.object(run, '_delete_job', side_effect=lambda **_: advance(latency)),
+                      patch.object(run, '_pause', side_effect=advance),
+                      patch.object(run, '_capture', side_effect=capture)):
+                    if blocker == 'stuck':
+                        with self.assertRaisesRegex(TimeoutError, 'cleanup is unverified'):
+                            run.cleanup_dense()
+                        self.assertEqual(now, 120)
+                        self.assertNotIn('cleanup.json', run.artifacts)
+                    else:
+                        run.cleanup_dense()
+                        self.assertIn('cleanup.json', run.artifacts)
+                self.assertEqual(polls, list(range(latency, 120, 12)))
+                self.assertEqual(len(batches), 13 if blocker == 'container' else 130)
+                self.assertLess(run.serial, run.native_command_limit)
+
     def test_wamr_hundred_memory_keeps_the_bounded_dense_stock_contract(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
 
@@ -101,7 +175,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         self.assertEqual(runtime.job('owned', {}, 'worker', REF, memory=True)
                          ['spec']['activeDeadlineSeconds'], 300)
-        for changes in ({'pods': 401}, {'arm': 'crun-python'}, {'sleep_time': 60}):
+        for changes in ({'pods': 401}, {'arm': 'crun-python', 'pods': 400}, {'sleep_time': 60}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
 

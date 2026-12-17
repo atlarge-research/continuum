@@ -46,7 +46,7 @@ def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
     if arm in DENSE_ARMS:
         return (10, 100, 400)
-    return (10,) if arm in STOCK_MEMORY_ARMS else ()
+    return (10, 100) if arm in STOCK_MEMORY_ARMS else ()
 
 
 def startup_densities(arm):

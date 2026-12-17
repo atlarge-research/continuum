@@ -3,7 +3,6 @@
 # Reuse the same inert command reader as the stock and startup paths.
 # pylint: disable=protected-access
 import base64
-from ipaddress import IPv4Network
 from pathlib import Path
 
 from modules.benchmarks import analysis
@@ -66,39 +65,6 @@ def _400_wide_roles(inputs, ledger, run):
                          '400-Pod large native artifact is outside the scoped PodList roles')
 
 
-def _nodes(inputs, ledger, run, *, checks, phases, first_rebind, deletion):
-    """Bind every native Node list at its exact position around the two sample phases."""
-    args = [*memory_clock.KUBE, 'get', 'nodes', '-o', 'json']
-    labels = [label for label, row in ledger.items() if row['argv'] == args]
-    start, idle_before, idle_after, capacity, loaded_before, loaded_after, rebind, finish = labels
-    idle, loaded = (phases[phase]['data']['observations'] for phase in ('baseline', 'loaded'))
-    require = analysis.require
-    require(start < checks['idle_absent_pods_receipt'] < idle_before
-            < idle[0]['raw_commands']['node']['receipt']
-            <= idle[-1]['raw_commands']['meminfo']['receipt'] < idle_after < capacity
-            < checks['precreate_absent_pods_receipt'] < checks['before_loaded']['pods_receipt']
-            < loaded_before < loaded[0]['raw_commands']['node']['receipt']
-            <= loaded[-1]['raw_commands']['meminfo']['receipt'] < loaded_after
-            < checks['after_loaded']['pods_receipt'] < rebind < first_rebind
-            < checks['final']['job_receipt']
-            < finish < deletion, 'R12 dense native Node list order differs')
-    name = run.worker.name.replace('_', '')
-    for label in labels:
-        raw = inputs.native(ledger, label, run.controller, args)
-
-        def kube(*suffix, body=raw):
-            require([*memory_clock.KUBE, *suffix] == args, 'R12 dense Node read route differs')
-            return body
-
-        run.kube = kube
-        worker, = (node for node in run.node_identities() if node['metadata']['name'] == name)
-        spec = worker['spec']
-        require(worker['status']['allocatable']['pods'] == '500'
-                and IPv4Network(spec['podCIDR']).prefixlen == 22
-                and spec['podCIDRs'] == [spec['podCIDR']],
-                'R12 dense native worker advertised capacity differs')
-
-
 def _phase(inputs, ledger, run, phase, *, submission):
     """Replay the same raw Linux and Metric pairs under their actual worker clock."""
     data = run.memory_phase(phase)
@@ -158,8 +124,6 @@ def _authenticate(directory, *, allow_private_400=False):
     created = _created(inputs, run)
     phases = {phase: _phase(inputs, ledger, run, phase, submission=submission)
               for phase in memory_clock.PHASES}
-    _nodes(inputs, ledger, run, checks=checks, phases=phases,
-           first_rebind=min(row['after_batch'] for row in created.values()), deletion=deletion)
     idle, loaded = phases['baseline'], phases['loaded']
     analysis.require(idle['owner'] == loaded['owner'] and idle['bounds'][1] < loaded['bounds'][0],
                      'R12 dense idle/loaded owner clock differs')

@@ -177,7 +177,7 @@ def _running_population(read, proof, job, worker, pods):
             pod, 'containerd://'+proof['pods'][uid]['container_id']),
             'R12 loaded Running population differs')
         observed[metadata['name']] = uid
-    analysis.require(len(running) == len(observed) == 10 and observed == pods
+    analysis.require(len(running) == len(observed) == len(pods) and observed == pods
                      and set(observed.values()) == set(proof['pods']),
                      'R12 loaded Running population differs')
 
@@ -264,8 +264,10 @@ def _replay_phase(read, result, phase, report):
     pods = data['pod_uids']
     if phase == 'loaded':
         window = analysis.decode(read('memory-window.json'))
-        analysis.require(pods == window['pod_uids'] and len(pods) == len(set(pods.values())) == 10
-                         and proof['job_uid'] == window['job_uid'], 'R12 loaded population differs')
+        analysis.require(pods == window['pod_uids'] and proof['job_uid'] == window['job_uid']
+                         and len(pods) == len(set(pods.values()))
+                         == analysis.integer(result['resolved_inputs']['pods']),
+                         'R12 loaded population differs')
     else:
         analysis.require(not pods, 'R12 idle phase contains workload Pods')
     observer, start, end = _phase_observer(read, data, result['run_id'], worker, identity)

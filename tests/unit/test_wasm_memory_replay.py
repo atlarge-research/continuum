@@ -18,7 +18,7 @@ from modules.benchmarks.wasm_memory import (
 from tests.unit.test_empty_clock import observation
 from tests.unit.test_wasm_memory_membership import frames
 from tests.unit.wasm_memory_fixtures import (
-    UID, WasmRuntimeCase, job_reply, pod_reply,
+    UID, WasmRuntimeCase, binding_fixture, job_reply, pod_reply,
 )
 from tests.unit.test_wasm_startup_replay import _bindings, _nodes, _profile, _repin, _seal
 
@@ -364,7 +364,11 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         yield nodes
         yield b'Pulled'
         yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
-        yield from (b'', empty, nodes, empty)
+        yield from (b'', empty)
+        if run.stock_memory_100:
+            worker_metrics, *_ = _sample_inputs(run, [], 10)
+            yield worker_metrics
+        yield from (nodes, empty)
         for second in (35, 46):
             yield from _sample_inputs(run, [], second)
         yield from (nodes, nodes, {'items': [flannel]}, b'MemAvailable: 90000000 kB\n')
@@ -390,7 +394,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         yield from (nodes, active, ready, nodes)
         yield from bindings()
         yield from (active, ready, nodes, active, job, active, b'', empty, empty)
-        if run.dense_400 and run.arm == 'crun-wamr':
+        if run.stock_memory_100 or (run.dense_400 and run.arm == 'crun-wamr'):
             yield {'containers': []}
         for _ in range(0, run.count, 8):
             yield {'boot_id': UID, 'absent': True, 'alive': []}
@@ -586,3 +590,128 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         (path/'result.json').write_bytes(canonical_json(result)+b'\n')
         self.assertTrue(replay.Inputs(path).result['acceptance']['passed'])
         self.assertIn('unexpected or missing evidence', self._checked(path)['holds'][0])
+
+    def test_replay_the_paired_hundred_pod_runs_without_live_operations(self):
+        for arm in ('crun-wasmtime', 'crun-wasmer', 'crun-wasmedge', 'crun-python',
+                    'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
+            with self.subTest(arm=arm):
+                path = self._fixture(arm)
+                with (patch.object(runtime.execution, 'capture', side_effect=AssertionError),
+                      patch.object(runtime.time, 'sleep', side_effect=AssertionError),
+                      patch.object(runtime, 'owner_boot', side_effect=AssertionError),
+                      patch.object(memory_clock, 'PhaseClock', side_effect=AssertionError),
+                      patch.object(memory_membership, 'Capture', side_effect=AssertionError),
+                      patch.object(runtime._Run, '_read', side_effect=AssertionError),
+                      patch.object(runtime._Run, '_write', side_effect=AssertionError)):
+                    report = replay.memory(path)
+                self.assertEqual(report['holds'], [])
+                self.assertEqual(report['status'], 'discrete_samples_verified')
+                self.assertEqual(report['started'], 100)
+                root = path/'benchmark'
+                self.assertLess((root/'commands.jsonl').stat().st_size, runtime.NATIVE_STREAM_LIMIT)
+                absence = json.loads((root/'cleanup.json').read_bytes())['native_absence']
+                scale = 2 if arm.startswith('shim-') else 3
+                pids = set()
+                for n, label in enumerate(absence['processes']):
+                    tasks = json.loads((root/(label+'.stdin')).read_bytes())['processes']
+                    self.assertEqual(len(tasks), (8 if n < 12 else 4)*scale)
+                    pids.update(task['pid'] for task in tasks)
+                self.assertEqual(len(pids), 100*scale)
+                self.assertEqual(report['phases']['loaded']['joint_attempts'], [2, 3])
+                self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
+                self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
+
+    def test_stock_hundred_requires_dense_capacity_and_both_nodes_at_every_fence(self):
+        path = self._fixture('crun-wasmer')
+        root = path/'benchmark'
+        ledger = map(json.loads, (root/'commands.jsonl').read_bytes().splitlines())
+        nodes = [row['receipt']+'.stdout' for row in ledger
+                 if row['argv'] == [*memory_clock.KUBE, 'get', 'nodes', '-o', 'json']]
+        self.assertEqual(len(nodes), 8)
+        for label, change in ((nodes[0], 'cidr'), (nodes[3], 'controller'), (nodes[-1], 'slots')):
+            replies = json.loads((root/label).read_bytes())
+            controller, worker = replies['items']
+            if change == 'cidr':
+                worker['spec']['podCIDRs'].append('10.245.0.0/22')
+            elif change == 'controller':
+                controller['metadata']['uid'] = '11111111-1111-4111-8111-111111111111'
+            else:
+                worker['status']['allocatable']['pods'] = '499'
+            with self.subTest(change=change), _repin(path, {label: canonical_json(replies)}):
+                self.assertEqual(replay.memory(path)['status'], 'held')
+
+    def test_dense_replay_rejects_changed_commands_generations_clocks_and_cleanup(self):
+        path = self._fixture('crun-wasmer')
+        root = path/'benchmark'
+
+        def read(role):
+            return json.loads((root/role).read_bytes())
+
+        def held(changes, reason):
+            with self.subTest(reason=reason), _repin(path, changes) as result:
+                self.assertTrue(result['acceptance']['passed'])
+                report = replay.memory(path)
+                self.assertEqual(report['status'], 'held')
+                self.assertIn(reason, report['holds'][0])
+
+        index = read('dense-proofs.json')
+        first, second = index['batches'][:2]
+        native = Path(second['native']['file']).name
+        proof = Path(second['proof']['file']).name
+        label = int(Path(native).stem.removeprefix('command-'))
+        ledger = [json.loads(row) for row in (root/'commands.jsonl').read_bytes().splitlines()]
+        lookup = ledger[label]
+        lookup['vm_id'] = 2
+        held({'commands.jsonl': b''.join(canonical_json(row)+b'\n' for row in ledger)},
+             f'command {label+1} differs')
+        changed = read(proof)
+        changed['runtime_class']['metadata']['uid'] = 'f0000000-0000-0000-0000-000000000001'
+        held({lookup['receipt']+'.stdout': canonical_json(changed['runtime_class']),
+              proof: canonical_json(changed)}, 'runtime route/class changed')
+
+        # Another live sandbox cannot own the same PID, even with a different tick.
+        prior = read(Path(first['proof']['file']).name)['runtime']['shims']
+        peer = read(native)
+        census, = (r for r in peer['records'] if (r['input'] or {}).get('action') == 'runtime')
+        value = json.loads(b64decode(census['stdout']))
+        sandbox, shim = next(iter(value['shims'].items()))
+        shim.update(pid=next(iter(prior.values()))['pid'], start_ticks=777)
+        census['stdout'] = b64encode(canonical_json(value)).decode()
+        changed = read(proof)
+        changed['runtime']['shims'][sandbox] = shim
+        held({native: canonical_json(peer), proof: canonical_json(changed)}, 'live PID reused')
+
+        loaded = read('loaded.json')
+        observer = read('loaded-clock-node-2.json')
+        observer['reference']['boot_id'] = observer['owner_boot_id_after'] = 'another-boot'
+        raw = canonical_json(observer)
+        loaded['clock_capture']['clock'].update(bytes=len(raw), sha256=analysis.sha(raw))
+        loaded['capture_bounds']['owner_boot_id'] = 'another-boot'
+        held({'loaded.json': canonical_json(loaded), 'loaded-clock-node-2.json': raw},
+             'owner clock changed')
+        loaded = read('loaded.json')
+        loaded['clock_capture']['before_ns'] = read('baseline.json')['clock_capture']['after_ns']
+        held({'loaded.json': canonical_json(loaded)}, 'owner clock changed')
+        for reason in (memory_clock.LOADED_RESERVE_STOP, 'dense_memory_sample_byte_reserve'):
+            loaded = read('loaded.json')
+            loaded['sample_stop_reason'] = reason
+            held({'loaded.json': canonical_json(loaded)}, 'unexpected memory reserve stop')
+        absence = read('cleanup.json')['native_absence']
+        self.assertEqual(len(absence['processes']), 13)
+        held({absence['containers']+'.stdout': b'{}'}, 'containers')
+        last = absence['processes'][-1]
+        pid = read(last+'.stdin')['processes'][0]['pid']
+        held({last+'.stdout': canonical_json({'boot_id': UID, 'absent': False, 'alive': [pid]})},
+             'command')
+
+    def test_dense_loaded_attempt_preserves_bytes_and_command_reserves(self):
+        run = binding_fixture(_replay_root(self),
+                              'crun-wasmtime', 100, True)
+        run.native_byte_limit = 64*1024**2
+        run.native_bytes = 48*1024**2
+        run.serial = 512-240-8
+        self.assertIsNone(run.loaded_reserve())
+        run.native_bytes += 1
+        self.assertEqual(run.loaded_reserve(), 'dense_memory_sample_byte_reserve')
+        run.serial += 1
+        self.assertEqual(run.loaded_reserve(), memory_clock.LOADED_RESERVE_STOP)

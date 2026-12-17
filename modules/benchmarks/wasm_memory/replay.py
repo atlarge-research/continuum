@@ -646,12 +646,15 @@ def startup(directory):
 
 
 def memory(directory):
-    """Verify one stock ten-Pod result. Clock reports remain separate and provisional."""
+    """Verify one stock memory result. Clock reports remain separate and provisional."""
     result = {'kind': 'R12MemoryReplayV1', 'status': 'held', 'holds': [], 'phases': {},
               'continuous_coverage': False, 'scientific_qualified': False}
     try:
         inputs = Inputs(directory)
-        require(inputs.count == 10, 'R12 stock memory replay requires ten Pods')
+        arm = inputs.result['resolved_inputs']['arm']
+        require(inputs.count == 10 or (inputs.count == 100 and arm in runtime.STOCK_MEMORY_ARMS
+                                       and inputs.count in runtime.memory_densities(arm)),
+                'R12 stock memory replay scope differs')
         run = _StoredRun(inputs, memory_pass=True)
         run.verify()
         for phase in memory_clock.PHASES:

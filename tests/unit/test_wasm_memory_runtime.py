@@ -139,13 +139,13 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
                 self._bind_ten('crun-wamr', mutation, memory=True)
 
-    def test_wasmedge_memory_admits_only_ten_and_requires_exact_oci_hold(self):
+    def test_wasmedge_ten_pod_memory_requires_exact_oci_hold(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
 
         options = {**descriptor.MEMORY_OPTIONS, 'arm': 'crun-wasmedge',
                    'image_pins': {'worker': descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        for changes in ({'pods': 100}, {'pods': 400}, {'sleep_time': 60}):
+        for changes in ({'pods': 99}, {'pods': 400}, {'sleep_time': 60}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
         request = runtime.job('owned', {}, 'worker', REF, arm='crun-wasmedge', memory=True)
@@ -208,7 +208,11 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 self.assertFalse(memory_membership.binding_matches(
                     arm, before, changed_class, runtime_owner=owner))
                 with self.assertRaisesRegex(ValueError, 'native process batch size'):
-                    memory_membership.binding_matches(arm, before, after, runtime_owner=owner, expected_count=8)
+                    memory_membership.binding_matches(
+                        arm, before, after, runtime_owner=owner, expected_count=9)
+                with self.assertRaisesRegex(ValueError, 'application process set'):
+                    memory_membership.binding_matches(
+                        arm, before, after, runtime_owner=owner, expected_count=8)
 
     def test_wasmtime_memory10_binds_its_stock_case_and_native_hold(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
@@ -217,7 +221,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         options = {**descriptor.MEMORY_OPTIONS, 'arm': arm,
                    'image_pins': {'worker': descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
-        for change in ({'pods': 100}, {'pods': 400}, {'sleep_time': 60}, {'arm': 'unknown'}):
+        for change in ({'pods': 99}, {'pods': 400}, {'sleep_time': 60}, {'arm': 'unknown'}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
         request = runtime.job('owned', {}, 'worker', REF, arm=arm, memory=True)
@@ -233,7 +237,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, error):
                 self._bind_ten(arm, mutation, memory=True)
 
-    def test_ten_memory_cases_select_the_startup_route_and_stock_metrics(self):
+    def test_stock_memory_cases_select_the_startup_route_and_stock_metrics(self):
         from input.configuration.runtime_receipt import canonical_json
         from modules.benchmarks.wasm_memory import descriptor, memory_membership
 
@@ -249,7 +253,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 benchmark['config'].update({'pass': 'memory', 'sleep_time': 6000})
                 self.assertEqual(yaml.safe_load(case.read_bytes()), start)
                 options = benchmark['config']
-                for count in (100, 400):
+                for count in (101, 400):
                     with self.assertRaises(ValueError):
                         descriptor.resolve_options({**options, 'pods': count}, 'fixture', 'config')
                 for kind, name in start['use'].items():
@@ -280,6 +284,17 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         memory_membership._locked_owner(lambda _name: raw, portable)
                     software = yaml.safe_load(profile.read_bytes())
                     cohort = software['software']['modules'][0]['config']
+                    dense = cases/f'r12-{arm}-memory-pods100.yaml'
+                    benchmark['config']['pods'] = 100
+                    self.assertEqual(yaml.safe_load(dense.read_bytes()), start)
+                    with self.assertRaisesRegex(ValueError, '500-Pod'):
+                        invalid = prepare_lock(resolve_experiment(dense))
+                        load_benchmark_runtime(invalid, repo_root=ROOT)
+                    cohort['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
+                    profile.write_text(yaml.safe_dump(software))
+                    resolved = prepare_lock(resolve_experiment(dense))
+                    selected = load_benchmark_runtime(resolved, repo_root=ROOT)
+                    self.assertEqual(selected.procedure_id, 'wasm_memory')
                     cohort['resource_metrics']['kubelet_insecure_tls'] = False
                     profile.write_text(yaml.safe_dump(software))
                     with self.assertRaisesRegex(ValueError, 'stock Metrics'):

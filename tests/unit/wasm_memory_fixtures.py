@@ -159,6 +159,56 @@ def prepared(root, *, arm='runc-python'):
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
+def _expected_observer(arm, *, grouped, cached, startup_400):
+    """Select the native binding program for the batch under test."""
+    from modules.benchmarks.wasm_memory import runtime
+    if grouped:
+        return runtime._STARTUP_GROUPS[arm]
+    if cached:
+        return runtime._CACHED_BIND[arm]
+    if startup_400:
+        return {'runc-python': runtime.DENSE_STARTUP_400_TIMED_NATIVE,
+                'crun-python': runtime.DENSE_CRUN_PYTHON_BIND_NATIVE,
+                'crun-wamr': runtime.DENSE_STARTUP_400_WAMR_NATIVE,
+                'crun-wasmtime': runtime.DENSE_STARTUP_400_WASMTIME_NATIVE}[arm]
+    return {
+        'crun-python': runtime.DENSE_CRUN_PYTHON_NATIVE,
+        'crun-wasmedge': runtime.DENSE_WASMEDGE_NATIVE,
+        'crun-wasmer': runtime.DENSE_WASMER_NATIVE,
+        'crun-wasmtime': runtime.DENSE_WASMTIME_NATIVE,
+        'shim-wasmtime': runtime.DENSE_SHIM_WASMTIME_NATIVE,
+        'shim-wasmer': runtime.DENSE_SHIM_WASMER_BIND_NATIVE,
+        'shim-wasmedge': runtime.DENSE_SHIM_WASMEDGE_NATIVE,
+        'crun-wamr': runtime.DENSE_NATIVE,
+        'runc-python': runtime.DENSE_NATIVE,
+    }[arm]
+
+
+def _runtime_class_reply(run, mutation):
+    """Match the selected runtime's class or inject the requested class change."""
+    from modules.benchmarks.wasm_memory import runtime
+    if run.arm == 'runc-python':
+        return None
+    api = runtime.wamr.runtime_class(run.runtime_owner, arm=run.arm)
+    api['metadata']['uid'] = UID
+    if mutation == 'wrong-kind':
+        api['kind'] = 'other'
+    if mutation == 'deleting-class':
+        api['metadata']['deletionTimestamp'] = 'now'
+    if mutation == 'wrong-class':
+        api['metadata']['name'] = 'another-class'
+    if mutation == 'wrong-handler':
+        api['handler'] = 'another-handler'
+    if mutation == 'runtime-owner':
+        api['metadata']['annotations']['io.continuum.owner'] = 'foreign'
+    if mutation == 'runtime-artifact':
+        key = 'io.continuum.crun' if run.arm.startswith('crun-') else 'io.continuum.artifact'
+        api['metadata']['annotations'][key] = 'f'*64
+    if mutation == 'runtime-env-patch':
+        api['metadata']['annotations']['io.continuum.environment-patch'] = 'f'*64
+    return api
+
+
 def _application_log(path, hold, recheck, mutation):
     """Match the worker's CRI frames and log identity on both sides of sampling."""
     raw = (b'2026-11-23T12:00:00.000000001Z stdout F Hello, World!\n'
@@ -225,12 +275,15 @@ class WasmRuntimeCase(unittest.TestCase):
                              for i in range(2 * (capacity-len(cids))))
         return tasks.encode()
 
-    def _route_batch(self, run, command, payload, mutation):
+    def _route_batch(self, run, command, original, mutation, *, payload=None):
         from modules.benchmarks.wasm_memory import runtime
         crun = runtime.wamr.check_runtime.crun_spec('crun-python')
-        original = (run.directory/run.artifacts['command-0001.stdout']).read_bytes()
+        recorded = original is None
+        if recorded:
+            original = run._read(run.artifacts[f'command-{run.serial:04d}.stdout'])
         digest = hashlib.sha256(original).hexdigest()
-        self.assertEqual(payload, runtime.canonical_json({'bind_sha256': digest}))
+        if recorded:
+            self.assertEqual(payload, runtime.canonical_json({'bind_sha256': digest}))
         replies = []
         for step in runtime._python_route_commands(crun):
             raw = command(run.worker, step)
@@ -276,7 +329,7 @@ class WasmRuntimeCase(unittest.TestCase):
             startup_400 = dense and cohort == 400 and not memory
             grouped = startup_400 and width > 8
             cached = grouped or (
-                dense and cohort == 100 and not memory and arm.endswith('-wasmedge')) or (
+                dense and cohort == 100 and arm.endswith('-wasmedge')) or (
                 startup_400 and (spec is not None or arm in ('crun-wasmer', 'crun-wasmedge')))
             strict_shim = spec is not None and (cached or memory or not dense)
             handler = spec['handler'] if spec else '' if arm == 'runc-python' else arm
@@ -408,35 +461,17 @@ class WasmRuntimeCase(unittest.TestCase):
             def command(_guest, argv, *, payload=None, **_kwargs):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
-                if dense:
-                    dense_program = (getattr(runtime,
-                        'DENSE_'+arm.removeprefix('crun-').upper()+'_NATIVE')
-                        if arm in ('crun-wasmedge', 'crun-wasmtime', 'crun-wasmer')
-                        else runtime.DENSE_CRUN_PYTHON_NATIVE if arm == 'crun-python'
-                        else runtime.DENSE_SHIM_WASMER_BIND_NATIVE if arm == 'shim-wasmer'
-                        else getattr(runtime, f'DENSE_SHIM_{spec["handler"].upper()}_NATIVE') if spec
-                        else runtime.DENSE_NATIVE)
-                else:
-                    dense_program = None
-                if grouped:
-                    dense_program = runtime._STARTUP_GROUPS[arm]
-                elif cached:
-                    dense_program = runtime._CACHED_BIND[arm]
-                elif startup_400:
-                    dense_program = {'runc-python': runtime.DENSE_STARTUP_400_TIMED_NATIVE,
-                                     'crun-python': runtime.DENSE_CRUN_PYTHON_BIND_NATIVE,
-                                     'crun-wamr': runtime.DENSE_STARTUP_400_WAMR_NATIVE,
-                                     'crun-wasmtime': runtime.DENSE_STARTUP_400_WASMTIME_NATIVE
-                                     }[arm]
-                if dense_program is not None and argv[-1] == dense_program:
+                if dense and argv[-1] == _expected_observer(
+                        arm, grouped=grouped, cached=cached, startup_400=startup_400):
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
                 if arm == 'crun-python':
-                    if startup_400 and argv[:4] == ('/usr/bin/python3', '-I', '-B', '-c'):
+                    if (startup_400 or dense and memory) and argv[:4] == (
+                            '/usr/bin/python3', '-I', '-B', '-c'):
                         self.assertEqual(argv[-1], runtime.CRUN_PYTHON_ROUTE)
                         self.assertEqual(_guest, run.worker)
                         self.assertEqual(_kwargs['timeout'], 20)
-                        return self._route_batch(run, command, payload, mutation)
+                        return self._route_batch(run, command, None, mutation, payload=payload)
                     if argv[:3] == ('sudo', '-n', 'cat'):
                         route_calls.append((_guest, argv, payload))
                         return (b'wrong wrapper' if mutation == 'wrapper' else
@@ -450,8 +485,9 @@ class WasmRuntimeCase(unittest.TestCase):
                         if argv[-1] == '--version':
                             return ('crun version '+crun['version']+'\ncommit: '+crun['commit']+
                                     '\n+WASM:wamr\n').encode()
-                        return ('libyajl.so.2 => '+crun['prefix']+'/lib/libyajl.so.2 (0x123)\n'
-                                ).encode()
+                        address = '456' if replay_owner and replay_owner.started else '123'
+                        return ('libyajl.so.2 => '+crun['prefix']+'/lib/libyajl.so.2 (0x'
+                                +address+')\n').encode()
                 if argv[-1] == 'info' and argv[2] == 'crictl':
                     live = {'config': {'sandboxImage': 'pinned-pause',
                         'containerd': {'defaultRuntimeName': 'runc',
@@ -681,7 +717,7 @@ class WasmRuntimeCase(unittest.TestCase):
                     'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
                     'path': '/usr/bin/runc', 'sha256': 'a'*64, 'configured_binary': '',
                     'version': 'runc version 1.1.12'},
-                    'shims': {sid: {'pid': (2000+i if mutation != 'unrelated-shim' else 3000+i)
+                    'shims': {sid: {'pid': (pauses+i if mutation != 'unrelated-shim' else 3000+i)
                         if spec else 200+offset+i,
                         'start_ticks': (21 if mutation == 'shim-start-ticks' else 20)+i,
                         'sha256': spec['sha256'] if spec and mutation != 'shim-hash' else 'c'*64,
@@ -701,8 +737,10 @@ class WasmRuntimeCase(unittest.TestCase):
                             candidates.append(dict(shim, reason='selected', sandbox_id=sid,
                                                    argv_truncated=False, bound_task_pid=False))
                             candidates.append(dict(shim, reason='bound-task-pid', sandbox_id=sid,
-                                pid=1000+index, start_ticks=10+index, host_pid_namespace=False,
+                                pid=apps+index, start_ticks=10+index, host_pid_namespace=False,
                                 argv_truncated=False, bound_task_pid=True))
+                        if replay_owner and replay_owner.started:
+                            candidates.reverse()
                         if mutation == 'duplicate-candidate':
                             candidates.append(deepcopy(candidates[0]))
                         if mutation == 'changed-argv':
@@ -721,64 +759,55 @@ class WasmRuntimeCase(unittest.TestCase):
                         if mutation == 'candidate-argv':
                             candidates[1]['argv_truncated'] = True
                 return json.dumps(native).encode()
-            api = None
-            if arm != 'runc-python':
-                api = runtime.wamr.runtime_class(run.runtime_owner, arm=arm)
-                api['metadata']['uid'] = UID
-                if mutation == 'wrong-kind':
-                    api['kind'] = 'other'
-                if mutation == 'deleting-class':
-                    api['metadata']['deletionTimestamp'] = 'now'
-                if mutation == 'wrong-class':
-                    api['metadata']['name'] = 'another-class'
-                if mutation == 'wrong-handler':
-                    api['handler'] = 'another-handler'
-                if mutation == 'runtime-owner':
-                    api['metadata']['annotations']['io.continuum.owner'] = 'foreign'
-                if mutation == 'runtime-artifact':
-                    key = 'io.continuum.crun' if crun else 'io.continuum.artifact'
-                    api['metadata']['annotations'][key] = 'f'*64
-                if mutation == 'runtime-env-patch':
-                    api['metadata']['annotations']['io.continuum.environment-patch'] = 'f'*64
-            if replay_owner is not None:
-                native = dense_reply(run.worker)
-                return (native,) if arm == 'runc-python' else (native, api)
-            with patch.object(runtime._Run, 'command', side_effect=command) as worker_call, \
-                    patch.object(runtime._Run, 'kube',
-                                 return_value=json.dumps(api).encode()) as api_call:
-                if dense:
-                    run.dense_bind(pods)
-                    self.assertEqual(len(run.dense_starts), width)
-                    self.assertEqual(len(run.dense_batches), 1)
-                    if startup_400 and arm in ADDON_ARMS:
-                        self.assertEqual(worker_call.call_count, 2 if arm == 'crun-python' else 1)
-                        self.assertEqual(api_call.call_count, 1)
-                        self.assertEqual(len(run.dense_processes), width*(2 if spec else 3))
-                    if arm == 'crun-python':
-                        self._assert_python_route(run, crun, route_calls)
-                    if run.memory:
-                        rebound = run.dense_memory_rebind(pods)
-                        self.assertEqual(len(rebound), 1)
-                        if arm == 'crun-wamr':
-                            self.assertNotEqual(rebound[0]['proof']['sha256'],
-                                                run.dense_batches[0]['proof']['sha256'])
-                        self.assertIsNone(run.cleanup_rebind)
-                    return {**measurements, 'artifact_bytes': run.native_bytes}
-                run.bind(pods)
-            self.assertEqual(len(run.cri), 10)
-            self.assertEqual(len(run.proof['application_processes']), 10)
-            if mutation == 'detached-executable':
-                self.assertEqual({row['executable'] for row in
-                                  run.proof['application_processes'].values()}, {'/'})
-            self.assertEqual(len(run.proof['containerd']), 20)
-            self.assertEqual(len(run.proof['sandbox_processes']), 10)
-            if arm in ADDON_ARMS:
-                self.assertEqual(run.proof['runtime_class'], api)
-            self.assertIn('runtime-proof.json', run.artifacts)
-            compile(runtime.NATIVE, '<fixed-native>', 'exec')
-            compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')
-            compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
-            return run.proof, run.runtime_owner
+            return self._check_binding(run, pods, command, mutation=mutation,
+                                       measurements=measurements, route_calls=route_calls,
+                                       native=dense_reply(run.worker) if replay_owner else None)
+
+    def _check_binding(self, run, pods, command, *, mutation, measurements, route_calls, native):
+        from modules.benchmarks.wasm_memory import runtime
+        arm, width = run.arm, len(pods)
+        api = _runtime_class_reply(run, mutation)
+        if native is not None:
+            if arm == 'crun-python':
+                return native, api, self._route_batch(run, command, native, mutation)
+            return (native,) if arm == 'runc-python' else (native, api)
+        with patch.object(runtime._Run, 'command', side_effect=command) as worker_call, \
+                patch.object(runtime._Run, 'kube',
+                             return_value=json.dumps(api).encode()) as api_call:
+            if run.count != 10:
+                run.dense_bind(pods)
+                self.assertEqual(len(run.dense_starts), width)
+                self.assertEqual(len(run.dense_batches), 1)
+                if (run.dense_startup_400 or run.memory) and arm in ADDON_ARMS:
+                    self.assertEqual(worker_call.call_count, 2 if arm == 'crun-python' else 1)
+                    self.assertEqual(api_call.call_count, 1)
+                    self.assertEqual(len(run.dense_processes), width*(2 if arm in SHIM_ARMS else 3))
+                if arm == 'crun-python':
+                    crun = runtime.wamr.check_runtime.crun_spec(arm)
+                    self._assert_python_route(run, crun, route_calls)
+                if run.memory:
+                    rebound = run.dense_memory_rebind(pods)
+                    self.assertEqual(len(rebound), 1)
+                    if arm in MAPPED_ARMS:
+                        self.assertNotEqual(rebound[0]['proof']['sha256'],
+                                            run.dense_batches[0]['proof']['sha256'])
+                    self.assertIsNone(run.cleanup_rebind)
+                return {**measurements, 'artifact_bytes': run.native_bytes}
+            run.bind(pods)
+        self.assertEqual(len(run.cri), 10)
+        self.assertEqual(len(run.proof['application_processes']), 10)
+        if mutation == 'detached-executable':
+            self.assertEqual({row['executable'] for row in
+                              run.proof['application_processes'].values()}, {'/'})
+        self.assertEqual(len(run.proof['containerd']), 20)
+        self.assertEqual(len(run.proof['sandbox_processes']), 10)
+        if arm in ADDON_ARMS:
+            self.assertEqual(run.proof['runtime_class'], api)
+        self.assertIn('runtime-proof.json', run.artifacts)
+        compile(runtime.NATIVE, '<fixed-native>', 'exec')
+        compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')
+        compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
+        return run.proof, run.runtime_owner
 
     @staticmethod
     def _worker_headroom():
@@ -798,12 +827,13 @@ class WasmRuntimeCase(unittest.TestCase):
         run.pod_uids = {'pod-'+str(i): 'uid-'+str(i) for i in range(run.count)}
         width = run.startup_bind_limit
         for offset in range(0, bound, width):
-            proof = {'application_processes': {}, 'sandbox_processes': {},
+            proof = {'pods': {}, 'application_processes': {}, 'sandbox_processes': {},
                      'runtime': {'shims': {}}}
             for index in range(offset, min(offset+width, bound)):
                 cid, sid = f'{index+1:064x}', f'{index+run.count+1:064x}'
                 uid = 'uid-'+str(index)
                 run.cri[uid] = {'container_id': cid, 'sandbox_id': sid}
+                proof['pods'][uid] = run.cri[uid]
                 proof['application_processes'][cid] = {'host_pid': 1000+index,
                                                        'start_ticks': index+1}
                 proof['sandbox_processes'][sid] = {'host_pid': 2000+index,

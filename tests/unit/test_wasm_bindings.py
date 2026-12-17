@@ -40,8 +40,7 @@ class WasmBindingTests(WasmRuntimeCase):
                    'image_pins': {'worker': descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
         for change in ({'pods': 401}, {'pods': True}, {'sleep_time': 6000},
-                       {'pass': 'memory', 'sleep_time': 6000},
-                       {'image_pins': {'worker': PIN}}):
+                       {'pass': 'memory'}, {'image_pins': {'worker': PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
         request = runtime.job('owned', {}, 'worker', 'pinned', arm=arm, count=100)
@@ -164,7 +163,7 @@ class WasmBindingTests(WasmRuntimeCase):
                                   else descriptor.WAMR_PIN}}
         self.assertEqual(descriptor.resolve_options(options, 'fixture', 'config'), options)
         for change in ({'pods': 401}, {'pods': True},
-                       {'pass': 'memory', 'sleep_time': 6000},
+                       {'pass': 'memory'},
                        {'image_pins': {'worker': descriptor.WAMR_PIN if native_python else PIN}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **change}, 'fixture', 'config')
