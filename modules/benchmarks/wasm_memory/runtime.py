@@ -3302,23 +3302,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(self.uid is not None, 'Unconfirmed create cleanup')
         self.deadline = time.monotonic()+120
         self._delete_job(require_delete=require_delete)
-        deadline = time.monotonic()+120
-        while time.monotonic() < deadline:
-            api_gone = self.get_job() is None and not self.pods(deleting=True)
-            if api_gone:
+        delay = 5 if self.memory and self.arm in STOCK_MEMORY_ARMS else .5
+        while time.monotonic() < self.deadline:
+            if self.get_job() is None and not self.pods(deleting=True):
                 rows = self._worker_sandboxes()
                 owned = {row['sandbox_id'] for row in self.cri.values()}
                 if self.cleanup_rebind is not None or self.cleanup_rebind_incomplete:
                     owned.update(row['sandbox_id'] for row in self.proof['pods'].values())
-                if not any(self._owned_sandbox(row, owned, match_name=True) for row in rows):
-                    if self._active_containers(owned):
-                        self._pause(.5)
-                        continue
-                    proofs = (proof for proof in (self.proof, self.cleanup_rebind)
-                              if proof is not None)
-                    if not all(self.cleanup_processes_gone(proof) for proof in proofs):
-                        self._pause(.5)
-                        continue
+                proofs = (proof for proof in (self.proof, self.cleanup_rebind) if proof is not None)
+                if (not any(self._owned_sandbox(row, owned, match_name=True) for row in rows)
+                        and not self._active_containers(owned)
+                        and all(self.cleanup_processes_gone(proof) for proof in proofs)):
                     require(self.proof is not None,
                             'initial binding incomplete; process generations unverified')
                     require(not self.cleanup_rebind_incomplete,
@@ -3326,7 +3320,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     self.save('cleanup.json', canonical_json({'job_uid': self.uid,
                         'pod_uids': self.pod_uids, 'sandbox_ids': sorted(owned), 'absent': True}))
                     return
-            self._pause(.5)
+            self._pause(min(delay, max(0, self.deadline-time.monotonic())))
         raise TimeoutError('Owned Job/Pod/sandbox cleanup is unverified')
 
     def cleanup_processes_gone(self, proof):

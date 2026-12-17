@@ -337,9 +337,10 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         self.assertFalse(memory_membership.binding_matches(arm, first, second, runtime_owner=owner))
 
     def test_ten_memory_requires_verified_initial_process_cleanup(self):
-        for arm in ('crun-wasmtime', 'runc-python'):
-            with (self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary):
-                run = replace(run_fixture(Path(temporary)), arm=arm, memory=True,
+        for arm, memory, delay in (('crun-wasmtime', True, 5), ('crun-wasmtime', False, .5),
+                                   ('crun-wamr', True, .5), ('runc-python', True, .5)):
+            with (self.subTest(arm=arm, memory=memory), tempfile.TemporaryDirectory() as temporary):
+                run = replace(run_fixture(Path(temporary)), arm=arm, memory=memory,
                               uid=UID, attempted=True)
                 late = {'id': 'e'*64, 'metadata': {
                     'name': run.name+'-abc12', 'uid': 'late', 'namespace': 'default'}}
@@ -358,12 +359,74 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     run.cleanup()
                 self.assertEqual(json.loads(delete.call_args.kwargs['payload'])['preconditions'],
                                  {'uid': UID})
-                pause.assert_called_once_with(.5)
+                pause.assert_called_once_with(delay)
                 self.assertEqual([call.args[1][3] for call in native.call_args_list],
                                  ['pods', 'pods', 'ps'])
                 self.assertEqual(native.call_args.args[1],
                                  ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'))
                 self.assertNotIn('cleanup.json', run.artifacts)
+
+    def test_stock_ten_cleanup_keeps_commands_for_loaded_watches(self):
+        from modules.benchmarks.wasm_memory import memory_membership, runtime
+
+        proof, _ = self._bind_ten('crun-python', memory=True)
+        for delete_seconds, stuck in ((0, False), (4, False), (1, True)):
+            with self.subTest(delete=delete_seconds), tempfile.TemporaryDirectory() as temp:
+                run = binding_fixture(Path(temp), 'crun-python', 10, True)
+                run.attempted, run.proof, run.cri = True, proof, proof['pods']
+                # The crun/Python repeat spent 87 commands from the last sample to delete prep.
+                run.serial = run.native_command_limit - runtime.LOADED_COMMAND_RESERVE + 87
+                run.membership = memory_membership.Capture(run)
+                resources = ('jobs', 'pods')
+                run.membership.lists['loaded'] = {key: {'version': '42'} for key in resources}
+                now, polls = 0, []
+
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+
+                def capture(_guest, argv, payload, _timeout):
+                    if argv[3] == 'delete':
+                        advance(delete_seconds)
+                    if argv[3] == 'delete' or not run.membership.commands:
+                        return 0, json.dumps(job_reply(run)).encode(), b''
+                    if argv[3:5] == ('get', 'job'):
+                        polls.append(now)
+                        return 0, b'', b''
+                    if argv[3:5] == ('get', '--raw'):
+                        self.assertIn('watch=true', argv[-1])
+                        return 0, b'', b''
+                    if argv[3] == 'pods' or argv[3:5] == ('get', 'pods'):
+                        return 0, b'{"items":[]}', b''
+                    if argv[3] == 'ps':
+                        row = next(iter(run.cri.values()))
+                        active = [{'id': row['container_id']}] if len(polls) == 1 else []
+                        return 0, json.dumps({'containers': active}).encode(), b''
+                    pid = json.loads(payload)['processes'][0]['pid']
+                    alive = [pid] if stuck or now < delete_seconds+100 else []
+                    return 0, json.dumps({'boot_id': UID, 'absent': not alive,
+                                          'alive': alive}).encode(), b''
+
+                with (patch.object(runtime.time, 'monotonic', side_effect=lambda: now),
+                      patch.object(run, '_pause', side_effect=advance),
+                      patch.object(run, '_capture', side_effect=capture)):
+                    if stuck:
+                        with self.assertRaisesRegex(TimeoutError, 'cleanup is unverified'):
+                            run.cleanup(require_delete=True)
+                        self.assertNotIn('cleanup.json', run.artifacts)
+                        self.assertEqual(now, 120)
+                    else:
+                        run.cleanup(require_delete=True)
+                        run.membership.finish()
+                        self.assertIn('cleanup.json', run.artifacts)
+                        if delete_seconds:
+                            self.assertEqual(run.membership.errors,
+                                ['loaded: insufficient deadline for optional watches'])
+                        else:
+                            self.assertEqual(set(run.membership.watches['loaded']), set(resources))
+                            self.assertFalse(run.membership.errors)
+                self.assertEqual(polls, list(range(delete_seconds, 120 if stuck else 105, 5)))
+                self.assertLess(run.serial, run.native_command_limit)
 
     def test_shipped_wamr_cases_use_existing_private_software_and_wasi(self):
         from modules.benchmarks.wasm_memory import (
