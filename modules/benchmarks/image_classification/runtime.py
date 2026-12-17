@@ -174,6 +174,10 @@ def _planned_scope(experiment, plan, *, procedure_id="image_classification"):
 
 def preflight(prepared):
     """Check classification scope, capabilities and pins before any runtime effects."""
+    benchmark = prepared.experiment.benchmark
+    if benchmark is not None and "image_pins" not in benchmark.config:
+        raise ValueError("Set benchmark.config.image_pins to combined for one local endpoint "
+                         "or use publisher and subscriber for MQTT classification")
     if _local_intent(prepared.experiment):
         from modules.benchmarks.image_classification import local_runtime  # pylint: disable=import-outside-toplevel
         local_runtime.planned_scope(prepared.experiment, prepared.plan)

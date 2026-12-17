@@ -7,7 +7,7 @@ use:
   software: endpoint-runtime
 
 run:
-  targets: [infrastructure, software, application]
+  targets: [infrastructure, software, benchmark]
   registry_refresh: missing
 
 infrastructure:
@@ -16,7 +16,7 @@ infrastructure:
       tier: endpoint
       resources:
         vms:
-          count: 2
+          count: 1
           spec:
             cores: 2
             memory_gb: 3
@@ -27,19 +27,19 @@ infrastructure:
     overrides: {}
 
 benchmark:
-  pipeline:
-    - id: classify-images
-      type: image_classification
-      assign_to:
-        match:
-          cluster: endpoint-1
-      tags:
-        benchmark.role: classify
-      config:
-        frequency: 5
-        duration: 300
-        applications_per_worker: 1
-        application_worker_cpu: 1.0
-        application_worker_memory: 1.0
-        application_endpoint_cpu: 2.0
-        application_endpoint_memory: 3.0
+  id: classify-images
+  type: image_classification
+  assign_to:
+    match:
+      cluster: endpoint-1
+  tags:
+    benchmark.role: classify
+  config:
+    frequency: 5
+    duration: 300
+    applications_per_worker: 1
+    application_worker_cpu: 1.0
+    application_worker_memory: 1.0
+    application_endpoint_cpu: 2.0
+    application_endpoint_memory: 3.0
+    # Supply the reviewed combined image pin in a private copy.
