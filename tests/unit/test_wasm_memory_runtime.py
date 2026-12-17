@@ -3890,9 +3890,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 def fail(*_args, **_kwargs):
                     raise failure from timeout
 
-                run.binding_session = Mock()
                 with (patch.object(runtime.time, 'monotonic', return_value=130),
-                      patch.object(run.binding_session, 'capture', side_effect=fail) as call,
+                      patch.object(runtime.execution, 'capture', side_effect=fail) as call,
                       self.assertRaises(runtime.execution.CaptureFailure) as raised):
                     run.dense_bind(pods)
                 self.assertIs(raised.exception, failure)

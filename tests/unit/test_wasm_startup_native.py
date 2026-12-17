@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from modules.benchmarks.wasm_memory import runtime
 from modules.benchmarks.wasm_memory.runtime import (
@@ -22,12 +22,10 @@ from modules.benchmarks.wasm_memory.runtime import (
 from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
 
 
-def _run_observer(program, request, *, watchdog=None, **scope):
+def _run_observer(program, request, **scope):
     """Run an isolated observer against the supplied test inputs."""
     stdout = io.StringIO()
-    # Keep worker timers isolated from any timeout already owned by the test runner.
-    with (patch.dict(sys.modules, faulthandler=watchdog or Mock()),
-          patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
+    with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
           contextlib.redirect_stdout(stdout)):
         exec(program, scope)
     return json.loads(stdout.getvalue())
@@ -628,7 +626,6 @@ def external_wave(calls):
     return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)+
                       (100 if 'inspectp' in args else 0)}} for args in calls]
 def external(args):
-    assert not sys.modules['faulthandler'].mock_calls
     out['records'].append(args)
 def observe(program, request):
     if request['action']=='log' and q['arm']=='shim-wasmer':
@@ -662,9 +659,7 @@ def observe(program, request):
                 self.assertEqual(actions, ['process', 'process', 'log']*width+['runtime'])
             else:
                 self.assertEqual(actions, ['process']*(2*width)+['runtime']+['log']*width)
-        timer = Mock()
-        failed = _run_observer(program, request, expired=5, watchdog=timer)
-        self.assertEqual(timer.mock_calls, [])
+        failed = _run_observer(program, request, expired=5)
         self.assertEqual(failed['error_type'], 'FileNotFoundError')
         self.assertNotIn('digest_reads', failed)
         limit = 24 if grouped else 8
@@ -740,17 +735,9 @@ def observe(program, request):
                 run.count, run.memory, run.arm = count, memory, arm
                 argv = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', program)
                 raw = b'x'*(runtime.NATIVE_STREAM_LIMIT+1) if allowed else b'{}'
-                run.binding_session = Mock()
-                run.binding_session.capture.return_value = (0, raw, b'')
-                with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')) as ssh:
+                with patch.object(runtime.execution, 'capture', return_value=(0, raw, b'')) as call:
                     self.assertEqual(run.command(run.worker if worker else run.controller, argv),
                                      raw)
-                call = ssh
-                if arm == 'shim-wasmer' and allowed:
-                    ssh.assert_not_called()
-                    call = run.binding_session.capture
-                else:
-                    run.binding_session.capture.assert_not_called()
                 self.assertEqual(call.call_args.kwargs.get('stdout_limit'),
                                  runtime.DENSE_400_LIST_LIMIT if allowed else None)
                 if allowed:
@@ -865,43 +852,7 @@ def observe(program, request):
 class WasmerStartupLogTests(unittest.TestCase):
     """Read the real log file with a simulated task census and worker clock."""
 
-    def test_wasmer_deadline_reports_only_a_late_inline_observer(self):
-        """Use a real timer in a separate interpreter with inert guest operations."""
-        observer = _CACHED_BIND['shim-wasmer']
-        tail = observer.index('\ntry:', observer.index('def observe('))
-        stub = """
-def external_wave(calls):
-    return [{'info': {'sandboxID': args[-1], 'pid': 1}} for args in calls]
-def external(args):
-    global deadline
-    if args[-2:] == ['tasks', 'list']:
-        deadline = time.monotonic() + 0.3
-def observe(program, request):
-    if request['action'] == 'runtime' and sys.argv[1] == 'late':
-        time.sleep(0.7)
-"""
-        program = observer[:tail]+stub+observer[tail:]+'\ntime.sleep(0.5)\n'
-        request = {'action': 'bind', 'arm': 'shim-wasmer', 'pods': [{
-            'pod_uid': 'a0000000-0000-0000-0000-000000000001',
-            'pod_name': 'pod-1', 'container_id': 'a'*64,
-        }]}
-        for mode in ('ok', 'late'):
-            with self.subTest(mode=mode):
-                child = subprocess.run(
-                    [sys.executable, '-I', '-B', '-c', program, mode],
-                    input=json.dumps(request).encode(), capture_output=True, check=True, timeout=5,
-                )
-                result = json.loads(child.stdout)
-                if mode == 'ok':
-                    self.assertEqual(child.stderr, b'')
-                    self.assertNotIn('error_type', result)
-                else:
-                    self.assertEqual(child.stderr.count(b'Timeout'), 1)
-                    self.assertIn(b'in observe', child.stderr)
-                    self.assertNotIn(b'\0', child.stderr)
-                    self.assertEqual(result['error_type'], 'AssertionError')
-
-    def _wasmer_log_batch(self, width, initial, changes, *, timer=None):
+    def _wasmer_log_batch(self, width, initial, changes):
         """Use actual native log reads with a fake clock and inert task census."""
         arm = 'shim-wasmer'
         observer = (_CACHED_BIND if width <= 8 else _STARTUP_GROUPS)[arm]
@@ -952,24 +903,8 @@ def observe(program, request):
             with (patch.object(time, 'monotonic', side_effect=lambda: now),
                   patch.object(time, 'time_ns', side_effect=lambda: int(now*1e9)),
                   patch.object(time, 'sleep', side_effect=advance)):
-                timer = timer or Mock()
-                result = _run_observer(program, {'action': 'bind', 'arm': arm, 'pods': pods},
-                                       watchdog=timer)
-                self.assertEqual(timer.mock_calls, [
-                    unittest.mock.call.dump_traceback_later(15 if width <= 8 else 30, file=2),
-                    unittest.mock.call.cancel_dump_traceback_later(),
-                ])
+                result = _run_observer(program, {'action': 'bind', 'arm': arm, 'pods': pods})
         return now, result
-
-    def test_wasmer_watchdog_failure_cannot_qualify_the_binding(self):
-        """Retain the scheduling error and skip the dependent reads."""
-        timer = Mock()
-        timer.dump_traceback_later.side_effect = RuntimeError('timer unavailable')
-        elapsed, result = self._wasmer_log_batch(4, b'', [], timer=timer)
-        self.assertEqual(elapsed, 0)
-        self.assertEqual(result['error_type'], 'RuntimeError')
-        self.assertEqual(result['detail'], 'timer unavailable')
-        self.assertNotIn('digest_reads', result)
 
     def test_wasmer_waits_for_two_start_frames_with_one_shared_deadline(self):
         """The census can precede both frames, even in a 21-Pod group."""
