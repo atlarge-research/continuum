@@ -32,7 +32,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
 
         for arm in ('crun-wasmtime', 'crun-wasmer', 'crun-wasmedge'):
             with self.subTest(arm=arm):
-                self.assertEqual(descriptor.memory_densities(arm), (10, 100))
+                self.assertEqual(descriptor.memory_densities(arm), (10, 100, 400))
                 request = runtime.job('owned', {}, 'worker', REF, arm=arm, count=100, memory=True)
                 self.assertEqual(request['spec']['activeDeadlineSeconds'], 480)
                 pod = request['spec']['template']['spec']
@@ -53,15 +53,27 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 with self.subTest(arm=arm, fault=fault), self.assertRaises(ValueError):
                     self._bind_ten(arm, fault, dense=True, memory=True, batch_size=4)
 
-    def test_stock_hundred_cleanup_fits_ten_complete_process_checks(self):
+    def test_dense_stock_cleanup_stays_within_process_sweep_and_time_limits(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        for blocker in ('last-pid', 'container', 'stuck'):
-            with self.subTest(blocker=blocker), tempfile.TemporaryDirectory() as temp:
-                run = binding_fixture(Path(temp), 'crun-wasmtime', 100, True)
-                self._cleanup_bindings(run, 100)
-                # Allow 48 commands between the last loaded attempt and the first poll.
-                run.serial = run.native_command_limit - runtime.LOADED_COMMAND_RESERVE + 48
+        cases = ((100, 'last-pid'), (100, 'container'), (100, 'stuck'),
+                 (400, 'alternate'), (400, 'container'), (400, 'stuck'))
+        for count, blocker in cases:
+            with self.subTest(count=count, blocker=blocker), tempfile.TemporaryDirectory() as temp:
+                run = binding_fixture(Path(temp), 'crun-wasmtime', count, True)
+                self._cleanup_bindings(run, count)
+                if blocker == 'alternate':
+                    raw = run._read(run.dense_batches[0]['proof']['file'])
+                    changed = run.cleanup_rebind = json.loads(raw)
+                    first = next(iter(changed['application_processes'].values()))
+                    first['start_ticks'] += 1
+                    run.save('changed.json', runtime.canonical_json(changed))
+                    run.cleanup_rebind_artifact = run.artifacts['changed.json']
+                # Dense 400 has its own cleanup reserve. At 100 allow 48 post-sample calls.
+                run.serial = run.native_command_limit - (192 if count == 100 else 0)
+                duration = 120 if count == 100 else 240
+                interval = 12 if count == 100 else 60
+                final = duration-interval
                 latency = 1 if blocker == 'stuck' else 0
                 now, polls, batches = 0, [], []
 
@@ -69,19 +81,22 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                     nonlocal now
                     now += seconds
 
-                def capture(_guest, argv, payload, _timeout):
+                def capture(_guest, argv, payload, _timeout, **_transport):
                     if argv[3:5] == ('get', 'job'):
                         polls.append(now)
                         return 0, b'', b''
                     if argv[3] == 'pods' or argv[3:5] == ('get', 'pods'):
                         return 0, b'{"items":[]}', b''
                     if argv[3] == 'ps':
-                        retained = blocker == 'container' and now < 108
+                        retained = blocker == 'container' and now < final
                         rows = [{'id': run.cri['uid-0']['container_id']}] if retained else []
                         return 0, json.dumps({'containers': rows}).encode(), b''
-                    pid = json.loads(payload)['processes'][-1]['pid']
+                    tasks = json.loads(payload)['processes']
+                    pid = tasks[-1]['pid']
                     batches.append(pid)
-                    held = pid == 3099 and (blocker == 'stuck' or now < 108)
+                    held = pid == 2999+count and (blocker == 'stuck' or now < final)
+                    if blocker == 'alternate':
+                        held = tasks[0] == {'pid': 1000, 'start_ticks': 2} and now < final
                     return 0, json.dumps({'boot_id': UID, 'absent': not held,
                                           'alive': [pid] if held else []}).encode(), b''
 
@@ -92,13 +107,15 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                     if blocker == 'stuck':
                         with self.assertRaisesRegex(TimeoutError, 'cleanup is unverified'):
                             run.cleanup_dense()
-                        self.assertEqual(now, 120)
+                        self.assertEqual(now, duration)
                         self.assertNotIn('cleanup.json', run.artifacts)
                     else:
                         run.cleanup_dense()
                         self.assertIn('cleanup.json', run.artifacts)
-                self.assertEqual(polls, list(range(latency, 120, 12)))
-                self.assertEqual(len(batches), 13 if blocker == 'container' else 130)
+                self.assertEqual(polls, list(range(latency, duration, interval)))
+                per_poll = len(run.dense_batches) + int(blocker == 'alternate')
+                rounds = 1 if blocker == 'container' else len(polls)
+                self.assertEqual(len(batches), per_poll*rounds)
                 self.assertLess(run.serial, run.native_command_limit)
 
     def test_wamr_hundred_memory_keeps_the_bounded_dense_stock_contract(self):
@@ -175,7 +192,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         self.assertEqual(runtime.job('owned', {}, 'worker', REF, memory=True)
                          ['spec']['activeDeadlineSeconds'], 300)
-        for changes in ({'pods': 401}, {'arm': 'crun-python', 'pods': 400}, {'sleep_time': 60}):
+        for changes in ({'pods': 401}, {'arm': 'crun-python', 'pods': 399}, {'sleep_time': 60}):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 descriptor.resolve_options({**options, **changes}, 'fixture', 'config')
 
@@ -210,7 +227,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertNotIn('resources', container)
         self.assertEqual(container['env'], [{'name': 'SLEEP_TIME', 'value': '6000'}])
         with self.assertRaises(ValueError):
-            runtime.job('owned', {}, 'worker', REF, arm='crun-wasmtime', count=400, memory=True)
+            runtime.job('owned', {}, 'worker', REF, arm='shim-wasmer', count=400, memory=True)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             prepared(root)
@@ -459,13 +476,18 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
     def test_stock_400_full_task_census_fits_one_eight_pod_native_batch(self):
         from modules.benchmarks.wasm_memory import runtime
 
-        observed = self._bind_ten('runc-python', dense=True, realistic=True, cohort=400,
-                                  memory=True)
-        self.assertEqual(observed['records'], 59)
-        self.assertLess(observed['decoded_bytes'], 1024**2)
-        self.assertLess(observed['receipt_bytes'], runtime.NATIVE_STREAM_LIMIT)
-        self.assertLess(50 * observed['artifact_bytes'],
-                        runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES)
+        for arm in ('runc-python', *ADDON_ARMS):
+            if arm == 'shim-wasmer':
+                continue
+            with self.subTest(arm=arm):
+                observed = self._bind_ten(arm, dense=True, realistic=True, cohort=400,
+                                          memory=True)
+                records = 59+int(arm in runtime.MAPPED_CRUN_ARMS)+int(arm == 'crun-wasmedge')
+                self.assertEqual(observed['records'], records)
+                self.assertLess(observed['decoded_bytes'], 1024**2)
+                self.assertLess(observed['receipt_bytes'], runtime.NATIVE_STREAM_LIMIT)
+                self.assertLess(50 * observed['artifact_bytes'],
+                                runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES)
 
     def test_dense_memory_rechecks_the_original_stdout_frames_and_file(self):
         for arm in ('runc-python', 'crun-wamr', 'shim-wasmer'):

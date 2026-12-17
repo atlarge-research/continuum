@@ -245,7 +245,7 @@ def _phase_observer(read, data, run_id, worker, identity):
     return observer, start, end
 
 
-def _replay_phase(read, result, phase, report):
+def _replay_phase(read, result, phase, report, *, command_limit=512):
     """Verify one clock and bound each measured source to its native command sequence."""
     data = analysis.decode(read(phase+'.json'))
     analysis.require('clock_capture' in data, 'R12 memory phase has no clock capture receipt')
@@ -257,9 +257,8 @@ def _replay_phase(read, result, phase, report):
     placement, = [row for row in result['placements'] if row['role'] == 'worker']
     worker, name = placement['vm_id'], placement['runtime_node']
     proof = analysis.decode(read('runtime-proof.json'))
-    nodes = proof['nodes']
-    controller, = [int(vm) for vm in nodes if vm != str(worker)]
-    identity = nodes[str(worker)]
+    controller, = [int(vm) for vm in proof['nodes'] if vm != str(worker)]
+    identity = proof['nodes'][str(worker)]
     analysis.require(data['node'] == identity, 'R12 memory worker Node/boot differs')
     pods = data['pod_uids']
     if phase == 'loaded':
@@ -280,7 +279,8 @@ def _replay_phase(read, result, phase, report):
     for line in read('commands.jsonl').splitlines():
         command = analysis.decode(line)
         label = command['receipt']
-        analysis.require(label not in log and len(log) < 512, 'R12 command index differs')
+        analysis.require(label not in log and len(log) < command_limit,
+                         'R12 command index differs')
         log[label] = command
     job, = [key for key, command in log.items()
             if analysis.integer(command['vm_id']) == controller

@@ -1496,9 +1496,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and self.count in memory_densities(self.arm))
 
     @property
-    def stock_memory_100(self):
-        """Apply the stock memory checks to the 100-Pod crun and shim routes."""
-        return self.memory and self.count == 100 and self.arm in STOCK_MEMORY_ARMS
+    def dense_stock_memory(self):
+        """Apply the stock-only checks to admitted dense crun and shim routes."""
+        return self.dense_memory and self.arm in STOCK_MEMORY_ARMS
 
     @property
     def dense_startup_400(self):
@@ -1519,7 +1519,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def cached_bind_waves(self):
         """Share file reads even on short batches for the larger runtimes."""
         return (self.wasmedge_startup_100
-                or self.stock_memory_100 and self.arm.endswith('-wasmedge')
+                or self.dense_stock_memory and self.arm.endswith('-wasmedge')
                 or self.dense_startup_400 and self.arm in _CACHED_BIND)
 
     @property
@@ -1981,7 +1981,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
         path += '/empty/0.log'
         wasmer_start = (self.arm == 'shim-wasmer' and stage == 'started'
-                        and (self.dense_startup_400 or self.stock_memory_100))
+                        and (self.dense_startup_400 or self.dense_stock_memory))
         reader = _WASMER_START_LOG if wasmer_start else raw_trace.NATIVE
         row = analysis.decode(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', reader),
@@ -2169,7 +2169,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_capture(self, rows, action, *, after=False):
         """One bounded physical command; validators consume its retained replies exactly once."""
-        require((self.scoped_startup_native or self.stock_memory_100
+        require((self.scoped_startup_native or self.dense_stock_memory
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= len(rows) <= (self.startup_bind_limit if action == 'bind' else 8),
                 'dense native batch outside selected scope')
@@ -2198,7 +2198,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             observer = _STARTUP_GROUPS[self.arm]
         elif cached:
             observer = _CACHED_BIND[self.arm]
-        elif self.stock_memory_100 and self.arm == 'shim-wasmer' and action == 'bind' and not after:
+        elif (self.dense_stock_memory and self.arm == 'shim-wasmer'
+              and action == 'bind' and not after):
             observer = DENSE_SHIM_WASMER_MEMORY_BIND_NATIVE
         elif self.dense_startup_400:
             if self.arm == 'crun-wamr':
@@ -2318,7 +2319,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             def python_command(guest, arguments, *, payload=None, **kwargs):
                 nonlocal route
                 if guest == self.worker and payload is None and tuple(arguments) in allowed:
-                    if not (self.dense_startup_400 or self.stock_memory_100):
+                    if not (self.dense_startup_400 or self.dense_stock_memory):
                         return self.command(guest, arguments, **kwargs)
                     if route is None:
                         route = self.python_route(native['sha256'], allowed)
@@ -2359,7 +2360,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         process_keys.update((row['pid'], row['start_ticks'])
                             for row in child.proof['runtime']['shims'].values())
         require(not self.dense_processes & process_keys, 'dense native process identity reused')
-        if self.stock_memory_100:
+        if self.dense_stock_memory:
             pids = {pid for pid, _ in self.dense_processes | process_keys}
             per_pod = 2 if self.arm in SHIM_ARMS else 3
             require(len(pids) == per_pod*(len(self.cri)+len(child.cri)), 'dense live PID reused')
@@ -2805,7 +2806,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 and not actual.get('scheduling'), 'current Wasm RuntimeClass differs')
         require(metadata.get('annotations') == expected['metadata']['annotations'],
                 'current Wasm RuntimeClass ownership differs')
-        if self.count == 10 or self.stock_memory_100:
+        if self.count == 10 or self.dense_stock_memory:
             require(not metadata.get('deletionTimestamp')
                     and all(actual[k] == expected[k] for k in ('kind', 'apiVersion')),
                     'current RuntimeClass is deleting or has wrong type')
@@ -2855,7 +2856,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(info['Image'] == (pause_image if sandbox else self.reference),
                 'actual container image differs')
         mapped = self.arm in MAPPED_CRUN_ARMS
-        strict = (self.count == 10 or self.stock_memory_100 or
+        strict = (self.count == 10 or self.dense_stock_memory or
                   self.dense_startup_400 and self.arm != 'runc-python')
         if self.arm == 'crun-python' or (strict and mapped):
             check_crun_options(info, self.arm)
@@ -2882,7 +2883,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(type(expected_count) is int and type(native_batch) is bool,
                 'native binding batch operand types differ')
         require(expected_count == self.count == len(rows) == 10 if not native_batch else
-                (self.scoped_startup_native or self.stock_memory_100
+                (self.scoped_startup_native or self.dense_stock_memory
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
                 and 1 <= expected_count == len(rows) <= self.startup_bind_limit,
                 'native binding batch bound differs')
@@ -2919,7 +2920,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                          self.config_digest)
             require(record['status']['state'] == 'CONTAINER_RUNNING'
                     and sandbox['status']['state'] == 'SANDBOX_READY', 'CRI is not Running/Ready')
-            if self.count == 10 or self.stock_memory_100:
+            if self.count == 10 or self.dense_stock_memory:
                 identity.update(cri_lifetime(record, sandbox, handler))
             self.cri[pod['metadata']['uid']] = identity
             for identifier in (sid, cid):
@@ -3147,7 +3148,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def loaded_reserve(self):
         """Keep enough commands and bytes for phase close, rebind and cleanup."""
-        reserve = 64 if self.dense_400 else LOADED_COMMAND_RESERVE
+        reserve = LOADED_COMMAND_RESERVE
+        if self.dense_400:
+            # At 400 Pods crun/Python uses 150 rebind calls plus seven phase and Node checks.
+            reserve = 160 if self.dense_stock_memory else 64
         if self.serial + LOADED_ATTEMPT_COMMANDS > self.native_command_limit-reserve:
             return memory_clock.LOADED_RESERVE_STOP
         # Six dense reads plus the two phase-finalization artifacts.
@@ -3338,9 +3342,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return match_name and bool(re.fullmatch(re.escape(self.name)+r'-[a-z0-9]{1,16}', name))
 
     def _pause_cleanup(self, delay):
-        """Keep stock retries inside the command reserve, including 13 dense process queries."""
-        if self.stock_memory_100:
-            delay = 12
+        """Bound full Pod lists and process sweeps to four polls at 400 and ten at 100."""
+        if self.dense_stock_memory:
+            delay = 60 if self.dense_400 else 12
         elif self.memory and self.count == 10 and self.arm in STOCK_MEMORY_ARMS:
             delay = 5
         self._wait_cleanup(delay)
@@ -3390,7 +3394,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                              for row in proof['sandbox_processes'].values()]
         process_rows += [{'pid': row['pid'], 'start_ticks': row['start_ticks']}
                          for row in proof['runtime']['shims'].values()]
-        if self.count == 10 or self.stock_memory_100:
+        if self.count == 10 or self.dense_stock_memory:
             size = 10 if self.count == 10 else len(proof['pods'])
             expected = (2 if self.arm in SHIM_ARMS else 3)*size
             require(size > 0
@@ -3435,7 +3439,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                'pods': f'command-{self.serial-1:04d}',
                                'sandboxes': f'command-{self.serial:04d}', 'processes': []}
                     if (wamr_400 or self.dense_startup_400 or scoped_startup
-                            or self.stock_memory_100):
+                            or self.dense_stock_memory):
                         if self._active_containers(owned):
                             self._pause_cleanup(1)
                             continue
@@ -3462,7 +3466,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                 'process generations unverified')
                         cleanup = {'job_uid': self.uid, 'pod_uids': self.pod_uids,
                                    'sandbox_ids': sorted(owned), 'absent': True}
-                        if self.dense_400 or scoped_startup or self.stock_memory_100:
+                        if self.dense_400 or scoped_startup or self.dense_stock_memory:
                             cleanup['native_absence'] = absence
                         if self.dense_startup_400:
                             cleanup['captured_process_pods'] = len(self.cri)
@@ -3622,7 +3626,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                     cause.add_note('R12 dense producer status could not be retained: '+str(error))
     count = experiment.benchmark.config['pods']
     if experiment.benchmark.config['pass'] == 'memory':
-        roles = {100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}.get(count, MEMORY_ROLES)
+        roles = MEMORY_ROLES_BY_COUNT.get(count, MEMORY_ROLES)
     else:
         roles = STARTUP_ROLES_BY_COUNT.get(count, STARTUP_ROLES)
     if dense_capture is not None:

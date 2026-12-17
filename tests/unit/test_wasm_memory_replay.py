@@ -418,7 +418,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         yield b'Pulled'
         yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
         yield from (b'', empty)
-        if run.stock_memory_100:
+        if run.dense_stock_memory:
             worker_metrics, *_ = _sample_inputs(run, [], 10)
             yield from [empty]*warmup_retries
             yield worker_metrics
@@ -434,7 +434,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
             job['spec']['selector'] = {'matchLabels': {'batch.kubernetes.io/controller-uid': UID}}
             names = ('\n'.join('pod/'+row['metadata']['name'] for row in pods)+'\n').encode()
             yield from (headroom, b'', empty, job)
-            for _ in range(2):
+            for _ in range(52 if run.dense_stock_memory else 2):
                 yield from (job, b'')
             yield from (active, names)
         else:
@@ -452,7 +452,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         for _ in range(retained_polls):
             yield active
         yield from (b'', empty, empty)
-        if run.stock_memory_100 or (run.dense_400 and run.arm == 'crun-wamr'):
+        if run.dense_stock_memory or (run.dense_400 and run.arm == 'crun-wamr'):
             yield {'containers': []}
         for _ in range(0, run.count, 8):
             yield {'boot_id': UID, 'absent': True, 'alive': []}
@@ -856,3 +856,60 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         self.assertEqual(run.loaded_reserve(), 'dense_memory_sample_byte_reserve')
         run.serial += 1
         self.assertEqual(run.loaded_reserve(), memory_clock.LOADED_RESERVE_STOP)
+
+    def test_four_hundred_replay_checks_compact_readiness_and_fifty_process_batches(self):
+        path = self._fixture('crun-python', count=400, retained_polls=3)
+        root = path/'benchmark'
+        with (patch.object(runtime.execution, 'capture', side_effect=AssertionError),
+              patch.object(runtime.time, 'sleep', side_effect=AssertionError)):
+            report = replay.memory(path)
+            self.assertEqual(report['holds'], [])
+            self.assertEqual(report['status'], 'discrete_samples_verified')
+            self.assertEqual(report['started'], 400)
+            absence = json.loads((root/'cleanup.json').read_bytes())['native_absence']
+            self.assertEqual(len(absence['processes']), 50)
+            self.assertGreater((root/'commands.jsonl').stat().st_size, runtime.NATIVE_STREAM_LIMIT)
+            hints = [row['receipt']+'.stdout' for row in map(
+                json.loads, (root/'commands.jsonl').read_bytes().splitlines())
+                if '--field-selector=status.phase=Running' in row['argv']]
+            self.assertGreater(report['native_commands'], runtime.NATIVE_COMMAND_LIMIT)
+            self.assertEqual(len(hints), 53)
+            names = (root/hints[-1]).read_bytes().splitlines()
+            self.assertEqual(len(names), 400)
+            names[0] += b'x'
+            with _repin(path, {hints[-1]: b'\n'.join(names)+b'\n'}):
+                self.assertIn('Running', replay.memory(path)['holds'][0])
+            self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
+
+            # The 52 incomplete Running lists require 156 s after the idle phase.
+            baseline = json.loads((root/'baseline.json').read_bytes())
+            capture = baseline['clock_capture']
+            with patch.dict(capture, after_ns=capture['after_ns']+5*SECOND):
+                # The RAW gap can be one second shorter than the mandatory pauses.
+                with _repin(path, {'baseline.json': canonical_json(baseline)}):
+                    self.assertEqual(replay.memory(path)['status'], 'discrete_samples_verified')
+                capture['after_ns'] += 1
+                with _repin(path, {'baseline.json': canonical_json(baseline)}):
+                    self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
+            for key in ('monotonic_start_ns', 'monotonic_end_ns'):
+                baseline['capture_bounds'][key] += 5*SECOND
+            with _repin(path, {'baseline.json': canonical_json(baseline)}):
+                self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
+
+    def test_four_hundred_replay_rejects_an_extra_cleanup_poll(self):
+        path = self._fixture('crun-wasmtime', 400, retained_polls=4)
+        self.assertIn('cleanup waits', ' '.join(replay.memory(path)['holds']))
+
+    def test_four_hundred_loaded_attempt_reserves_full_rebind_and_separate_cleanup(self):
+        run = binding_fixture(_replay_root(self),
+                              'crun-python', 400, True)
+        run.native_byte_limit = runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES
+        run.limit_memory_samples()
+        self.assertEqual(run.native_byte_limit, 176*1024**2)
+        self.assertEqual(run.native_command_limit, 640)
+        run.serial = 640-160-runtime.LOADED_ATTEMPT_COMMANDS
+        self.assertIsNone(run.loaded_reserve())
+        run.serial += 1
+        self.assertEqual(run.loaded_reserve(), memory_clock.LOADED_RESERVE_STOP)
+        run.dense_cleanup_started = True
+        self.assertEqual(run.native_command_limit, 1024)

@@ -438,15 +438,16 @@ class _StoredRun(runtime._Run):
             self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
             require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
                     'R12 worker metrics warmup waits exhaust the deadline')
-        if self.stock_memory_100 and self.writes == ['create']:
+        if self.dense_stock_memory and self.writes == ['create']:
             self.readiness_wait += seconds
 
     def _wait_cleanup(self, delay):
         """A clipped last wait cannot precede another successful poll."""
-        if self.stock_memory_100:
+        if self.dense_stock_memory:
             self.cleanup_wait += delay
-            require(self.cleanup_wait < runtime.CLEANUP_SECONDS,
-                    'R12 cleanup waits exhaust the deadline')
+            limit = (runtime.ADDON_400_CLEANUP_SECONDS if self.dense_400
+                     else runtime.CLEANUP_SECONDS)
+            require(self.cleanup_wait < limit, 'R12 cleanup waits exhaust the deadline')
 
     def _stamp(self):
         require(self.stamps, 'R12 extra owner clock observation')
@@ -502,11 +503,17 @@ class _StoredRun(runtime._Run):
             return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
         return super().memory_sample_contract(phase)
 
+    def memory_input(self, role):
+        """Read only the dense list roles at their larger live caps."""
+        if role == 'commands.jsonl':
+            return self.ledger
+        if self.dense_400 and role in ('loaded.json', 'running.json'):
+            return self.inputs.read(role, runtime.DENSE_400_LIST_LIMIT)
+        return self.inputs.read(role)
+
     def memory_phase(self, phase):
-        """Only the 400-Pod loaded phase may use the wider list limit."""
-        cap = (runtime.DENSE_400_LIST_LIMIT if self.dense_400 and phase == 'loaded'
-               else runtime.NATIVE_STREAM_LIMIT)
-        return self.inputs.document(phase+'.json', cap)
+        """Read only the two phase summaries."""
+        return analysis.decode(self.memory_input(phase+'.json'))
 
     def check_phase_order(self, phase, data, start):
         """Check owner identity and time between the end of idle and the loaded phase."""
@@ -519,8 +526,10 @@ class _StoredRun(runtime._Run):
         boot = data['capture_bounds']['owner_boot_id']
         require(baseline['capture_bounds']['owner_boot_id'] == boot
                 and raw_gap > 0, 'R12 memory owner clock changed')
-        if self.stock_memory_100:
-            require(self.readiness_wait*10**9 < start-self.last_phase_end,
+        if self.dense_stock_memory:
+            # The two clocks have independent epochs. Allow one second of rate difference.
+            require(self.readiness_wait*10**9 < start-self.last_phase_end
+                    and (self.readiness_wait-1)*10**9 <= raw_gap,
                     'R12 readiness waits exceed the owner phase gap')
 
     def memory_samples(self, phase):
@@ -690,15 +699,15 @@ def memory(directory):
     try:
         inputs = Inputs(directory)
         arm = inputs.result['resolved_inputs']['arm']
-        require(inputs.count == 10 or (inputs.count == 100 and arm in runtime.STOCK_MEMORY_ARMS
-                                       and inputs.count in runtime.memory_densities(arm)),
-                'R12 stock memory replay scope differs')
+        stock = arm in runtime.STOCK_MEMORY_ARMS and inputs.count in runtime.memory_densities(arm)
+        require(inputs.count == 10 or stock, 'R12 stock memory replay scope differs')
         run = _StoredRun(inputs, memory_pass=True)
         run.verify()
         for phase in memory_clock.PHASES:
             report = memory_clock.phase_report(phase)
             result['phases'][phase] = report
-            memory_clock._replay_phase(inputs.read, inputs.result, phase, report)
+            memory_clock._replay_phase(run.memory_input, inputs.result, phase, report,
+                                       command_limit=run.native_command_limit)
             result['holds'].extend(report['holds'])
         result.update(run_id=inputs.result['run_id'], arm=run.arm, started=run.started,
                       native_commands=run.serial)

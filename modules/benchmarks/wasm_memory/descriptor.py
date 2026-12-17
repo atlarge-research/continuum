@@ -44,9 +44,9 @@ def addon_keys(arm):
 
 def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
-    if arm in DENSE_ARMS:
-        return (10, 100, 400)
-    return (10, 100) if arm in STOCK_MEMORY_ARMS else ()
+    if arm not in DENSE_ARMS and arm not in STOCK_MEMORY_ARMS:
+        return ()
+    return (10, 100) if arm == 'shim-wasmer' else (10, 100, 400)
 
 
 def startup_densities(arm):

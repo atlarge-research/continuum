@@ -331,7 +331,7 @@ class WasmRuntimeCase(unittest.TestCase):
             startup_400 = dense and cohort == 400 and not memory
             grouped = startup_400 and width > 8
             cached = grouped or (
-                dense and cohort == 100 and arm.endswith('-wasmedge')) or (
+                dense and (cohort == 100 or memory) and arm.endswith('-wasmedge')) or (
                 startup_400 and (spec is not None or arm in ('crun-wasmer', 'crun-wasmedge')))
             strict_shim = spec is not None and (cached or memory or not dense)
             handler = spec['handler'] if spec else '' if arm == 'runc-python' else arm

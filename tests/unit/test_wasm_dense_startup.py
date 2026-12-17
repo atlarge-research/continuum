@@ -66,6 +66,7 @@ class WasmDenseStartupTests(WasmRuntimeCase):
                     self.assertEqual(case['benchmark']['config'], options)
                     if arm not in ('crun-wamr', 'crun-wasmtime'):
                         self.assertEqual(case['benchmark']['id'], f'r12-{arm}-startup400')
+                    if arm == 'shim-wasmer':
                         with self.assertRaises(ValueError):
                             descriptor.resolve_options({**options, 'pass': 'memory',
                                                         'sleep_time': 6000}, 'fixture', 'config')
