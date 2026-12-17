@@ -11,7 +11,7 @@ from modules.benchmarks import analysis
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import runtime, startup_clock
 from tests.unit.test_empty_clock import observation
-from tests.unit.test_wasm_memory_runtime import UID, run_fixture
+from tests.unit.wasm_memory_fixtures import UID, run_fixture
 
 
 def _worker(run):

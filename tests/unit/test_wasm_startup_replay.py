@@ -20,7 +20,7 @@ from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import dense_memory_replay, replay, runtime
 from tests.unit.test_empty_clock import observation
-from tests.unit.test_wasm_memory_runtime import UID, job_reply, pod_reply, prepared
+from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply, prepared
 
 
 def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):

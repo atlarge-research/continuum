@@ -9,7 +9,7 @@ The [verified repeat](../rework_kickoff.md#r12-coverage) bound all 400 original 
 **Inspect offline.** Read [the case](../../projects/wasm-memory/r12-crun-wamr-pods400.yaml) and [collector](../../modules/benchmarks/wasm_memory/runtime.py). Under `benchmark/` in the earlier failed bundle inspect `command-0109.stdin` and `command-0109.stdout`, then `dense-proofs.json`, `dense-concurrency.json` and the cleanup reads indexed in `commands.jsonl`. Follow `execute_dense` → `dense_bind` → `dense_binding` → `dense_capture` and the WAMR native program. Check `startup_bind_limit`, `_STARTUP_GROUPS` and `cleanup_dense`. Run from the repository root.
 
 ```sh
-python3 -m unittest tests.unit.test_wasm_startup_native tests.unit.test_wasm_memory_runtime
+python3 -m unittest discover -s tests/unit -t . -p 'test_wasm*.py'
 ```
 
 - WAMR selects the oldest pending Running containers first. At 400 Pods, groups of 9–24 check the crun executable and mapped `libiwasm.so` in each four-Pod wave before one final task and runtime census. The 1–8 Pod observer checks mappings after its census. Each wave issues at most four concurrent CRI or containerd commands. A process can disappear after CRI inspection on either path. Reject the entire binding on any missing generation or task.

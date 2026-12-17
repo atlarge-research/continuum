@@ -19,7 +19,7 @@ from modules.benchmarks.wasm_memory import runtime
 from modules.benchmarks.wasm_memory.runtime import (
     _CACHED_BIND, _SHIM_CENSUS, _SHIM_GROUP_CENSUS, _STARTUP_GROUPS, _python_route_commands,
 )
-from tests.unit.test_wasm_memory_runtime import pod_reply, run_fixture
+from tests.unit.wasm_memory_fixtures import pod_reply, run_fixture
 
 
 def _run_observer(program, request, **scope):

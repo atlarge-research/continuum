@@ -22,7 +22,7 @@ from input.configuration.descriptor_discovery import ModuleKind, discover_module
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from modules.software.kube_kata import metrics
-from tests.unit.test_wasm_memory_runtime import prepared
+from tests.unit.wasm_memory_fixtures import prepared
 
 ROOT = Path(__file__).resolve().parents[2]
 

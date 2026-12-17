@@ -14,7 +14,7 @@ from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import memory_clock, memory_membership, replay, runtime
 from tests.unit.test_empty_clock import observation
 from tests.unit.test_wasm_memory_membership import frames
-from tests.unit.test_wasm_memory_runtime import UID, job_reply, pod_reply
+from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply
 from tests.unit.test_wasm_startup_replay import _bindings, _nodes, _profile, _repin, _seal
 
 SECOND = 10**9

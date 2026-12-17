@@ -42,7 +42,7 @@ from modules.software.kube_kata.metrics import (
     R12_DENSE_400_OPTION, capture_path, r12_capture_pods, r12_capture_supported,
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
-from modules.software.wasm_runtime import runtime as wamr, descriptor as wamr_descriptor
+from modules.software.wasm_runtime import runtime as wamr
 from resource_manager.owned_plan import ModuleInvocation
 
 CONTAINERD = '/run/containerd/containerd.sock'
