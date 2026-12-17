@@ -1,4 +1,4 @@
-"""Regression cases for the bounds of the private hundred-Pod producer replay."""
+"""Regression cases for the bounds of the private producer replay."""
 
 # pylint: disable=protected-access
 import base64
@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks.wasm_memory import dense_producer_replay as replay
+from modules.benchmarks.wasm_memory import dense_producer_replay as replay, producer_replay
 from modules.benchmarks.analysis import sha
 
 _IDENTITY = {'node': 'worker', 'node_uid': 'bound-node'}
@@ -34,6 +34,11 @@ def _selection(ref):
                           'status': 'recorded_pair', 'latest': point, 'previous': point,
                           'storage_timestamp_ns': 2, 'storage_created_ns': 2,
                           'output_window_ns': 1, 'cpu': '0', 'memory': '1Ki'}}
+
+
+def _ten(*records):
+    body = b'\n'.join(canonical_json(row) for row in records)
+    return producer_replay._inputs_and_selections(body, _IDENTITY, _ENDPOINT)
 
 
 class DenseProducerLedgerTests(unittest.TestCase):
@@ -63,12 +68,37 @@ class DenseProducerLedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'selection limit misplaced'):
             self.decode(_source(1), {'kind': 'metrics_selection_limit'})
 
-    def test_forward_or_foreign_storage_operands_are_held(self):
-        """The storage reference must identify an earlier row from the bound worker."""
-        with self.assertRaisesRegex(ValueError, 'missing, changed or forward'):
-            self.decode(_selection(_REF), _source(1))
-        with self.assertRaisesRegex(ValueError, 'missing, changed or forward'):
-            self.decode(_source(1), _selection({**_REF, 'node_uid': 'foreign'}))
+    def test_private_ledger_kinds_do_not_confuse_scrapes_and_selections(self):
+        """Only untagged scrapes can supply an input to a later selection."""
+        for decode in (_ten, self.decode):
+            for kind in (None, 'metrics_selection_typo', 'metrics_selection_limit'):
+                with self.subTest(reader=decode.__name__, kind=kind), self.assertRaises(ValueError):
+                    decode({**_source(1), 'kind': kind}, _selection(_REF))
+            mixed = {**_source(2), **_selection(_REF)}
+            with self.subTest(reader=decode.__name__, kind='mixed'), self.assertRaises(ValueError):
+                decode(_source(1), mixed)
+            del mixed['kind']
+            with self.subTest(reader=decode.__name__, kind='untagged'), self.assertRaises(
+                ValueError,
+            ):
+                decode(_source(1), mixed, _selection(_REF))
+
+    def test_private_selections_require_both_prior_references(self):
+        """Each decoder reference must be present in the prefix at selection time."""
+        for decode in (_ten, self.decode):
+            with self.subTest(reader=decode.__name__):
+                decode(_source(1), _selection(_REF))
+                for status in ('previous_unbound', 'query_uid_differs'):
+                    entry = _selection(_REF)
+                    entry['selection'].update(status=status, previous={})
+                    decode(_source(1), entry)
+                for side in ('latest', 'previous'):
+                    for ref in (None, {**_REF, 'ordinal': 2}, {**_REF, 'sha256': '0'*64},
+                                {**_REF, 'node_uid': 'foreign'}):
+                        entry = _selection(_REF)
+                        entry['selection'][side] = {'decoder_input': ref}
+                        with self.subTest(side=side, ref=ref), self.assertRaises(ValueError):
+                            decode(_source(1), entry, _source(2))
 
     def test_scrape_limit_uses_exact_next_scrape_ordinal(self):
         """The record-limit marker belongs at the first excluded scrape ordinal."""

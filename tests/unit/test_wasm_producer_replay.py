@@ -9,8 +9,98 @@ from modules.software.kube_kata import metrics
 from modules.benchmarks import analysis
 
 
+def _point(scrapes, stamp, *, cpu, memory, pod_start):
+    """Decode a fresh scrape, preserving the timestamp even on repeated readings."""
+    labels = '{namespace="default",pod="pod",container="app"}' if pod_start else ''
+    prefix = 'container_' if pod_start else 'node_'
+    lines = (f'{prefix}cpu_usage_seconds_total{labels} {cpu} {stamp//10**6}\n'
+             f'{prefix}memory_working_set_bytes{labels} {memory} {stamp//10**6}\n')
+    if pod_start:
+        lines += f'container_start_time_seconds{labels} {pod_start//10**9}\n'
+    ordinal = len(scrapes)+1
+    pin = analysis.sha(lines.encode())
+    # pylint: disable=protected-access
+    scrapes[ordinal] = {'request_time_ns': stamp, 'observed_time_ns': stamp+10**6,
+                        'node_uid': 'worker', 'decoder_input_sha256': pin,
+                        'series': replay._series(lines.encode(), stamp)}
+    return {'timestamp_ns': stamp, 'start_time_ns': pod_start, 'cumulative_cpu': cpu*10**9,
+            'memory_bytes': memory, 'synthetic_container_start': False,
+            'decoder_input': {'ordinal': ordinal, 'node_uid': 'worker', 'sha256': pin}}
+
+
+def _phase(timeline, *, conflict=None):
+    """Project exact worker and Pod points in milliseconds on an identity test clock."""
+    # pylint: disable=protected-access
+    start = analysis.timestamp('2026-11-27T09:12:00Z')
+    scrapes, selections, observations = {}, {}, []
+    worker = {'vm_id': 2, 'runtime_node': 'worker'}
+    for attempt, offsets in enumerate(timeline, 1):
+        created = f'2026-11-27T09:12:{30+attempt:02d}Z'
+        acquired = analysis.timestamp(created)
+        bracket = {'before_ns': acquired-1, 'after_ns': acquired+1}
+        records = {}
+        for name, offset in zip(('worker', 'pod'), offsets, strict=True):
+            pod = name == 'pod'
+            metadata = {'name': name, 'creationTimestamp': created}
+            kib = 2 if conflict == (attempt, name, 'value') else 1
+            usage = {'memory': f'{kib}Ki', 'cpu': '0'}
+            seconds = 10 + (offset or 0)//1000
+            api = records[name] = {'metadata': metadata, 'window': '10s',
+                                   'timestamp': f'2026-11-27T09:12:{seconds:02d}Z'}
+            if pod:
+                metadata['namespace'] = 'default'
+                api['containers'] = [{'name': 'app', 'usage': usage}]
+            else:
+                api['usage'] = usage
+            if offset is None:
+                continue
+            latest = start + 10**10 + offset*10**6
+            cpu = 2 if conflict == (attempt, name, 'operand') else 1
+            row = {'kind': 'PodMetrics' if pod else 'NodeMetrics', 'name': name,
+                   'query_uid': name, 'status': 'recorded_pair', 'storage_created_ns': acquired,
+                   'storage_timestamp_ns': latest, 'output_window_ns': 10**10, **usage}
+            if pod:
+                row.update(namespace='default', container='app')
+            for key, stamp in (('latest', latest), ('previous', latest-10**10)):
+                row[key] = _point(scrapes, stamp, cpu=cpu, memory=kib*1024,
+                                  pod_start=start if pod else 0)
+            selections[replay._selection_key(row)] = [(attempt, row)]
+        observations.append({'attempt': attempt, 'node_metrics': records['worker'],
+            'pod_metrics': {'pod': records['pod']},
+            'raw_commands': dict.fromkeys(('node', 'pods', 'free', 'meminfo'), bracket)})
+    data = {'clock_capture': {'before_ns': start}, 'node': {'node_uid': 'worker'},
+            'pod_uids': {'pod': 'pod'}, 'observations': observations}
+    clock = {'samples': [{'attempt': row['attempt'], 'linux_enclosed': True}
+                         for row in observations]}
+    with (patch.object(analysis, 'validate_causal_clock', return_value=None),
+          patch.object(replay, '_clock_range', side_effect=lambda _, a, b: (a, b))):
+        return replay._phase(lambda _: b'{}', {'run_id': 'run'}, worker, 'loaded',
+            data=data, clock_report=clock, inputs=scrapes, selected=selections,
+            created={'pod': {'created_ns': start}})
+
+
 class WasmProducerReplayTests(unittest.TestCase):
     """Keep exact native time provenance distinct from encoded API fields."""
+
+    def test_exact_points_keep_repeats_and_subsecond_advances(self):
+        """A new reply and a new decoder ordinal can still denote the same measurement."""
+        phase = _phase([(1100, 3100), (1100, 3100), (1200, 3100), (2100, 4200)])
+        self.assertEqual(phase['joint_attempts'], [1, 2, 3, 4])
+        self.assertEqual(phase['distinct_joint_points'], {'node/worker': 3, 'pod/pod': 2})
+
+    def test_exact_regression_holds_even_across_excluded_pairs(self):
+        """Check each source before the joint filter, including ties on the wire."""
+        for points in ([(1100, 3100), (1000, 3100), (2100, 4200)],
+                       [(1100, 3100), (None, 3900), (1200, 3200), (2100, 4200)],
+                       [(1100, 3100), (None, 3200), (1000, 3300), (2100, 4200)]):
+            with self.subTest(points=points), self.assertRaisesRegex(ValueError, 'regressed'):
+                _phase(points)
+
+    def test_same_exact_time_requires_matching_operands(self):
+        """Equal memory alone cannot excuse different cumulative CPU readings."""
+        for conflict in ((2, 'worker', 'value'), (2, 'pod', 'operand')):
+            with self.subTest(conflict=conflict), self.assertRaisesRegex(ValueError, 'conflicting'):
+                _phase([(1100, 3100), (1100, 3100), (2100, 4200)], conflict=conflict)
 
     def test_explicit_and_fallback_timestamps_preserve_decoder_assignment_order(self):
         """Verify the actual point chosen when the second handler applies fallback."""
@@ -76,7 +166,7 @@ class WasmProducerReplayTests(unittest.TestCase):
         key = replay._selection_key(selection)  # pylint: disable=protected-access
         result = replay._row_projection(  # pylint: disable=protected-access
             record, 'current', None, {}, phase_start=0, selected={key: [(1, selection)]},
-            scrapes={1: entry}, created={'created_ns': start})
+            scrapes={1: entry}, created={'created_ns': start}, history={})
         self.assertTrue(result['value_attributed'])
         self.assertEqual((result['status'], result['hold']),
                          ('held', 'R12 synthetic previous point'))

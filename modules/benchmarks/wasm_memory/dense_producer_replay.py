@@ -23,10 +23,6 @@ _SCRAPE_HOLDS = {
     'transport_error', 'response_status', 'body_read_error', 'body_limit',
     'compression_error', 'unbound_target', 'redirect_or_route_mismatch',
 }
-_SELECTION_STATES = {
-    'recorded_pair', 'synthetic_previous', 'previous_unbound', 'point_scope_differs',
-    'query_uid_differs',
-}
 _FAILURES = (*dense_memory_replay._FAILURES, EOFError, StopIteration)
 
 
@@ -196,30 +192,6 @@ def _scrape(row, identity, endpoint, ordinal, *, dense_400=False):
     return None
 
 
-def _selection(row, scrapes, identity):
-    """Verify each referenced decoder input predates the selection in the same stream."""
-    require = analysis.require
-    status = row['status']
-    node = row['kind'] == 'NodeMetrics'
-    require(status in _SELECTION_STATES and row['kind'] in ('NodeMetrics', 'PodMetrics')
-            and (not node or (row['name'] == identity['node'] and not row.get('namespace')
-                              and not row.get('container'))),
-            'R12 dense storage selection identity differs')
-    latest, previous = row['latest']['decoder_input'], row['previous'].get('decoder_input')
-    require((status == 'query_uid_differs'
-             or (previous is None) == (status == 'previous_unbound'))
-            and (status != 'synthetic_previous' or previous == latest),
-            'R12 dense storage previous operand differs')
-    for ref in (latest, previous):
-        if ref is None:
-            continue
-        source = scrapes.get(analysis.integer(ref['ordinal']))
-        require(source is not None and ref['node_uid'] == source['node_uid']
-                and ref['sha256'] == source['decoder_input_sha256'],
-                'R12 dense storage reference is missing, changed or forward')
-    return producer_replay._selection_key(row)
-
-
 def _decode_ledger(after, endpoint, *, dense_400=False):
     """Decode the independent bounded scrape and selection streams in one writer."""
     identity = after.identity
@@ -236,8 +208,8 @@ def _decode_ledger(after, endpoint, *, dense_400=False):
             analysis.require(not selection_marker and selection_count <= maximum_selections
                              and analysis.integer(row['selection_ordinal']) == selection_count,
                              'R12 dense storage selection order differs')
-            item = row['selection']
-            selections[_selection(item, normal, identity)].append((selection_count, item))
+            key, item = producer_replay._selection(row, normal, identity)
+            selections[key].append((selection_count, item))
             continue
         if kind == 'metrics_selection_limit':
             analysis.require(not selection_marker and selection_count == maximum_selections
@@ -249,7 +221,8 @@ def _decode_ledger(after, endpoint, *, dense_400=False):
                              'R12 dense capture file limit misplaced')
             file_marker = True
             continue
-        analysis.require(kind is None, 'R12 dense producer record kind differs')
+        analysis.require(producer_replay._SELECTION_FIELDS.isdisjoint(row),
+                         'R12 dense scrape record fields differ')
         scrape_count += 1
         decoded = _scrape(row, identity, endpoint, scrape_count, dense_400=dense_400)
         if decoded is not None:

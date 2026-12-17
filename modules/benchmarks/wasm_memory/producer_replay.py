@@ -26,6 +26,11 @@ _MILLISECOND = 10**6
 _BODY_LIMIT = 128*1024
 _MAX_SELECTIONS = 1024
 _MAX_SCRAPES = 64
+_SELECTION_FIELDS = {'kind', 'selection_ordinal', 'selection'}
+_SELECTION_STATES = {
+    'recorded_pair', 'synthetic_previous', 'previous_unbound', 'point_scope_differs',
+    'query_uid_differs',
+}
 _CPU = 'cpu_usage_seconds_total'
 _MEMORY = 'memory_working_set_bytes'
 _START = 'container_start_time_seconds'
@@ -263,6 +268,33 @@ def _decode_input(row, endpoint, *, body_limit=_BODY_LIMIT):
     return {**row, 'series': _series(decoded, request)}
 
 
+def _selection(event, scrapes, identity):
+    """Verify each referenced decoder input predates the selection in the same stream."""
+    require = analysis.require
+    require(set(event) == _SELECTION_FIELDS, 'R12 storage selection fields differ')
+    row = event['selection']
+    status = row['status']
+    node = row['kind'] == 'NodeMetrics'
+    require(status in _SELECTION_STATES and row['kind'] in ('NodeMetrics', 'PodMetrics')
+            and (not node or (row['name'] == identity['node'] and not row.get('namespace')
+                              and not row.get('container'))),
+            'R12 storage selection identity differs')
+    latest, previous = row['latest']['decoder_input'], row['previous'].get('decoder_input')
+    require(isinstance(latest, dict)
+            and (status == 'query_uid_differs'
+                 or (previous is None) == (status == 'previous_unbound'))
+            and (status != 'synthetic_previous' or previous == latest),
+            'R12 storage operand reference differs')
+    for ref in (latest, previous):
+        if ref is None:
+            continue
+        source = scrapes.get(analysis.integer(ref['ordinal']))
+        require(source is not None and ref['node_uid'] == source['node_uid']
+                and ref['sha256'] == source['decoder_input_sha256'],
+                'R12 storage reference is missing, changed or forward')
+    return _selection_key(row), row
+
+
 def _inputs_and_selections(body, identity, endpoint):
     scrapes, selected = {}, defaultdict(list)
     series_count = selection_count = 0
@@ -273,9 +305,10 @@ def _inputs_and_selections(body, identity, endpoint):
             analysis.require(selection_count <= _MAX_SELECTIONS
                              and analysis.integer(row['selection_ordinal']) == selection_count,
                              'R12 selection ledger order differs')
-            selection = row['selection']
-            selected[_selection_key(selection)].append((selection_count, selection))
+            key, selection = _selection(row, scrapes, identity)
+            selected[key].append((selection_count, selection))
             continue
+        analysis.require(_SELECTION_FIELDS.isdisjoint(row), 'R12 scrape record fields differ')
         series_count += 1
         analysis.require(series_count <= _MAX_SCRAPES
                          and analysis.integer(row['ordinal']) == series_count
@@ -352,7 +385,24 @@ def _clock_range(observer, start, end):
     return left['lower_ns'], right['upper_ns']
 
 
-def _row_projection(api, uid, observer, acquisition, *, phase_start, selected, scrapes, created):
+def _advance(history, api, row):
+    """Check every enclosed source, even when another source excludes the attempt."""
+    key = row['kind'], row['query_uid']
+    stamp = row['storage_timestamp_ns']
+    # A new scrape can carry the same measurements and a different decoder ordinal.
+    operands = [{k: v for k, v in row[side].items() if k != 'decoder_input'}
+                for side in ('latest', 'previous')]
+    identity = memory_clock.metric_identity(api), operands
+    if key in history:
+        previous, prior = history[key]
+        analysis.require(stamp >= previous, 'R12 exact producer timestamp regressed')
+        analysis.require(stamp != previous or identity == prior,
+                         'R12 conflicting exact producer point')
+    history[key] = stamp, identity
+
+
+def _row_projection(api, uid, observer, acquisition, *, phase_start, selected, scrapes, created,
+                    history):
     """Match one aggregate value, then check its actual decoder and clock operands."""
     # pylint: disable=too-many-arguments,too-many-locals
     output = {'status': 'held', 'value_attributed': False}
@@ -403,6 +453,8 @@ def _row_projection(api, uid, observer, acquisition, *, phase_start, selected, s
         output.update(status='phase_enclosed', bounds=bounds)
     except (IndexError, KeyError, TypeError, ValueError) as error:
         output['hold'] = (str(error) or type(error).__name__)[:256]
+        return output
+    _advance(history, api, row)
     return output
 
 
@@ -418,16 +470,19 @@ def _phase(read, result, worker, phase, *, data, clock_report, inputs, selected,
     counts = {source: set() for source in ('node/'+name, *('pod/'+pod for pod in pods))}
     linux = {row['attempt']: row['linux_enclosed'] for row in clock_report['samples']}
     report = {'attempts': [], 'joint_attempts': []}
+    history = {}
     for observation in data['observations']:
         serial = observation['attempt']
         native = observation['raw_commands']
         values = {'node/'+name: _row_projection(
             observation['node_metrics'], identity['node_uid'], observer, native['node'],
-            phase_start=phase_start, selected=selected, scrapes=inputs, created=None)}
+            phase_start=phase_start, selected=selected, scrapes=inputs,
+            created=None, history=history)}
         values.update({'pod/'+pod: _row_projection(
             observation['pod_metrics'][pod], uid, observer, native['pods'],
             phase_start=phase_start,
-            selected=selected, scrapes=inputs, created=created[uid]) for pod, uid in pods.items()})
+            selected=selected, scrapes=inputs, created=created[uid], history=history)
+            for pod, uid in pods.items()})
         report['attempts'].append({'attempt': serial, 'linux_enclosed': linux[serial],
             'linux_commands': {key: native[key] for key in ('free', 'meminfo')},
             'metrics_commands': {key: native[key] for key in ('node', 'pods')}, 'values': values})
