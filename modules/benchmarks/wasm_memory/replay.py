@@ -423,6 +423,7 @@ class _StoredRun(runtime._Run):
         if self.memory and not self.dense_memory:
             self.membership = _Membership(self)
         self.last_phase_end = 0
+        self.warmup_wait = 0
         self.readiness_wait = 0
         self.cleanup_wait = 0
         self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
@@ -431,7 +432,12 @@ class _StoredRun(runtime._Run):
         self.offset = 0
 
     def _pause(self, seconds):
-        """Count mandatory readiness waits after creation without sleeping during replay."""
+        """Check mandatory waits without sleeping during replay."""
+        if self.memory and self.arm in runtime.STOCK_MEMORY_ARMS and not self.last_phase_end:
+            # A clipped wait can only be the last one before a timeout.
+            self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
+            require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
+                    'R12 worker metrics warmup waits exhaust the deadline')
         if self.stock_memory_100 and self.writes == ['create']:
             self.readiness_wait += seconds
 
@@ -530,9 +536,9 @@ class _StoredRun(runtime._Run):
         observations, labels = [], {}
 
         def measure(key, command, *args, **kwargs):
-            nonlocal retries
+            nonlocal node_wait
             if key == 'node' and key in labels:
-                retries += 1
+                node_wait += runtime.NODE_METRICS_RETRY_SECONDS
             raw = command(*args, **kwargs)
             labels[key] = f'command-{self.serial:04d}'
             return raw
@@ -552,7 +558,7 @@ class _StoredRun(runtime._Run):
                 require(self.loaded_reserve() is None, 'R12 memory cleanup reserve exceeded')
                 self.memory_sample_checkpoint()
             labels.clear()
-            retries = 0
+            node_wait = 0
             row = self.memory_attempt(names, worker, measure)
             # Even an attempt without complete PodMetrics consumes the wait before the next.
             prior = observations[-1]['attempt'] if observations else 1
@@ -571,8 +577,9 @@ class _StoredRun(runtime._Run):
                             'R12 sample diagnostics differ')
                     last = stamp['monotonic_ns']
                     row[fence] = stamp
-                require(last-before >= retries*runtime.NODE_METRICS_RETRY_SECONDS*10**9,
-                        'R12 memory Node retry exceeds capture')
+                require(node_wait < runtime.MEMORY_ATTEMPT_SECONDS
+                        and last-before >= node_wait*10**9,
+                        'R12 memory Node retry exceeds capture or attempt deadline')
                 row.update(raw_commands=pins, attempt=attempt)
                 observations.append(row)
             if names:

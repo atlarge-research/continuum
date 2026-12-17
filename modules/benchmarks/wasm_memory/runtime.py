@@ -89,6 +89,9 @@ ADDON_400_TASKS_PER_POD = 16
 DENSE_400_READY_POLLS = 96
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
+WORKER_METRICS_WARMUP_SECONDS = 45
+WORKER_METRICS_POLL_SECONDS = 3
+MEMORY_ATTEMPT_SECONDS = 12
 NODE_METRICS_RETRY_SECONDS = 1
 LOADED_ATTEMPT_COMMANDS = 8
 LOADED_COMMAND_RESERVE = 240
@@ -3023,9 +3026,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if phase == 'baseline' and self.arm in STOCK_MEMORY_ARMS:
                 # Keep worker scrape reappearance outside the measured idle phase and
                 # leave the ordinary attempt cadence and cleanup ledger reserve intact.
-                deadline = min(self.deadline, time.monotonic()+45)
+                deadline = min(self.deadline, time.monotonic()+WORKER_METRICS_WARMUP_SECONDS)
                 worker_metrics(self.kube, shared._hostname(self.worker), deadline,
-                               baseline=True, poll_seconds=3, pause=self._pause)
+                               baseline=True, poll_seconds=WORKER_METRICS_POLL_SECONDS,
+                               pause=self._pause)
             self.memory_samples(phase)
             return
         self.node_identities()
@@ -3175,7 +3179,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 if loaded and (reason := self.loaded_reserve()):
                     stop['sample_stop_reason'] = reason
                     break
-                self.deadline = min(end, tick+12)
+                self.deadline = min(end, tick+MEMORY_ATTEMPT_SECONDS)
                 if names:
                     self.memory_sample_checkpoint()
                 before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}

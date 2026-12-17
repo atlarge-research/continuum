@@ -60,7 +60,7 @@ def _sample_inputs(run, pods, second):
     yield b'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
 
 
-def _phase(run, phase):
+def _phase(run, phase, baseline_retries=1):
     """Retain the first lagging loaded read and two complete readings in both phases."""
     loaded = phase == 'loaded'
     base = 240*SECOND if loaded else 0
@@ -75,11 +75,13 @@ def _phase(run, phase):
         if loaded:
             run.memory_sample_checkpoint()
         start = base+owner*SECOND
-        stamps = range(start, start+10)
+        retries = baseline_retries if not loaded and index == 0 else 0
+        before = start-retries*SECOND
+        stamps = [tick+offset for tick in range(before, start, SECOND) for offset in (0, 1)]
+        stamps.extend(range(start, start+8))
         with patch.object(timer, 'stamp', side_effect=stamps):
             row = run.memory_attempt(names, worker, timer.measure)
         if row:
-            before = start-SECOND if not loaded and index == 0 else start
             row.update(raw_commands=deepcopy(timer.commands), attempt=index+1,
                        capture_before={'wall_ns': EPOCH+before, 'monotonic_ns': before},
                        capture_after={'wall_ns': EPOCH+start+10, 'monotonic_ns': start+10})
@@ -332,7 +334,7 @@ class MemoryReplayTests(unittest.TestCase):
 
 
 class DenseMemoryReplayTests(WasmRuntimeCase):
-    def _responses(self, run, retained_polls):
+    def _responses(self, run, retained_polls, warmup_retries, baseline_retries):
         """Recreate delayed readiness, paired native batches and a cleanup retry."""
         worker = runtime.shared._hostname(run.worker)
         nodes = _nodes(run)
@@ -367,8 +369,10 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         yield from (b'', empty)
         if run.stock_memory_100:
             worker_metrics, *_ = _sample_inputs(run, [], 10)
+            yield from [empty]*warmup_retries
             yield worker_metrics
-        yield from (nodes, empty)
+        yield nodes
+        yield from [empty]*baseline_retries
         for second in (35, 46):
             yield from _sample_inputs(run, [], second)
         yield from (nodes, nodes, {'items': [flannel]}, b'MemAvailable: 90000000 kB\n')
@@ -402,7 +406,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         for _ in range(0, run.count, 8):
             yield {'boot_id': UID, 'absent': True, 'alive': []}
 
-    def _fixture(self, arm, count=100, *, retained_polls=1):
+    def _fixture(self, arm, count=100, *, retained_polls=1, warmup_retries=0, baseline_retries=1):
         root = _replay_root(self)
         source = _profile(root/'profile', arm=arm, count=count, memory=True)
         run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
@@ -414,11 +418,13 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         else:
             run.native_byte_limit = (runtime.DENSE_MEMORY_BYTE_LIMIT
                                      - runtime.DENSE_MEMORY_CLEANUP_RESERVE)
+        rows = self._responses(run, retained_polls, warmup_retries, baseline_retries)
         responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
-                     for row in self._responses(run, retained_polls))
+                     for row in rows)
         with (patch.object(run, '_capture', side_effect=responses),
               patch.object(run, '_pause'),
-              patch.object(run, 'memory_samples', side_effect=lambda phase: _phase(run, phase))):
+              patch.object(run, 'memory_samples',
+                           side_effect=lambda phase: _phase(run, phase, baseline_retries))):
             run.record_protocol(source.result['resolved_inputs'])
             run.node_identities()
             run.pre_pull()
@@ -623,6 +629,28 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
                 self.assertEqual(report['phases']['loaded']['joint_attempts'], [2, 3])
                 self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
                 self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
+
+    def test_worker_metrics_retries_must_leave_time_for_the_successful_read(self):
+        # Warmup waits three seconds per miss. The first idle sample waits one.
+        for warmup, baseline, reason in ((14, 11, None), (15, 1, 'warmup'), (0, 12, 'Node retry')):
+            with self.subTest(warmup=warmup, baseline=baseline):
+                path = self._fixture('crun-wasmer', warmup_retries=warmup,
+                                     baseline_retries=baseline)
+                report = replay.memory(path)
+                if reason:
+                    self.assertEqual(report['status'], 'held')
+                    self.assertIn(reason, ' '.join(report['holds']))
+                else:
+                    self.assertEqual(report['status'], 'discrete_samples_verified', report)
+
+    def test_clipped_warmup_wait_cannot_allow_an_extra_success(self):
+        path = self._fixture('crun-wasmer')
+        run = replay._StoredRun(replay.Inputs(path), memory_pass=True)
+        for _ in range(14):
+            run._pause(3)
+        # A clipped last wait reaches the deadline before the next request.
+        with self.assertRaisesRegex(ValueError, 'warmup'):
+            run._pause(2)
 
     def test_stock_hundred_replay_requires_time_for_readiness_and_cleanup_retries(self):
         path = self._fixture('crun-wasmtime', retained_polls=9)
