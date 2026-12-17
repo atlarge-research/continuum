@@ -332,7 +332,7 @@ class MemoryReplayTests(unittest.TestCase):
 
 
 class DenseMemoryReplayTests(WasmRuntimeCase):
-    def _responses(self, run):
+    def _responses(self, run, retained_polls):
         """Recreate delayed readiness, paired native batches and a cleanup retry."""
         worker = runtime.shared._hostname(run.worker)
         nodes = _nodes(run)
@@ -393,13 +393,16 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
             yield active
         yield from (nodes, active, ready, nodes)
         yield from bindings()
-        yield from (active, ready, nodes, active, job, active, b'', empty, empty)
+        yield from (active, ready, nodes, active, job)
+        for _ in range(retained_polls):
+            yield active
+        yield from (b'', empty, empty)
         if run.stock_memory_100 or (run.dense_400 and run.arm == 'crun-wamr'):
             yield {'containers': []}
         for _ in range(0, run.count, 8):
             yield {'boot_id': UID, 'absent': True, 'alive': []}
 
-    def _fixture(self, arm, count=100):
+    def _fixture(self, arm, count=100, *, retained_polls=1):
         root = _replay_root(self)
         source = _profile(root/'profile', arm=arm, count=count, memory=True)
         run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
@@ -412,7 +415,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
             run.native_byte_limit = (runtime.DENSE_MEMORY_BYTE_LIMIT
                                      - runtime.DENSE_MEMORY_CLEANUP_RESERVE)
         responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
-                     for row in self._responses(run))
+                     for row in self._responses(run, retained_polls))
         with (patch.object(run, '_capture', side_effect=responses),
               patch.object(run, '_pause'),
               patch.object(run, 'memory_samples', side_effect=lambda phase: _phase(run, phase))):
@@ -620,6 +623,21 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
                 self.assertEqual(report['phases']['loaded']['joint_attempts'], [2, 3])
                 self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
                 self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
+
+    def test_stock_hundred_replay_requires_time_for_readiness_and_cleanup_retries(self):
+        path = self._fixture('crun-wasmtime', retained_polls=9)
+        self.assertEqual(replay.memory(path)['status'], 'discrete_samples_verified')
+        baseline = json.loads((path/'benchmark/baseline.json').read_bytes())
+        loaded = json.loads((path/'benchmark/loaded.json').read_bytes())
+        # Leave half a second for a mandatory one-second wait after the Pending list.
+        loaded['capture_bounds']['monotonic_start_ns'] = (
+            baseline['capture_bounds']['monotonic_end_ns']+SECOND//2)
+        with self.subTest(stage='readiness'), _repin(path, {'loaded.json': canonical_json(loaded)}):
+            self.assertIn('readiness waits', ' '.join(replay.memory(path)['holds']))
+
+        # Ten failed polls already require the entire 120-second cleanup budget.
+        path = self._fixture('crun-wasmtime', retained_polls=10)
+        self.assertIn('cleanup waits', ' '.join(replay.memory(path)['holds']))
 
     def test_stock_hundred_requires_dense_capacity_and_both_nodes_at_every_fence(self):
         path = self._fixture('crun-wasmer')

@@ -82,6 +82,7 @@ DENSE_400_LEDGER_LIMIT = 4 * 1024 * 1024
 DENSE_400_JOB_SECONDS = 900
 DENSE_400_EXECUTION_SECONDS = 1200
 DENSE_400_RECHECK_SECONDS = 360
+CLEANUP_SECONDS = 120
 DENSE_400_CLEANUP_SECONDS = 180
 ADDON_400_CLEANUP_SECONDS = 240
 ADDON_400_TASKS_PER_POD = 16
@@ -1559,8 +1560,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
         return execution.capture(argv, payload, timeout, **transport)
 
-    @staticmethod
-    def _pause(seconds):
+    def _pause(self, seconds):
         time.sleep(seconds)
 
     def _stamp(self):
@@ -3328,6 +3328,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             delay = 12
         elif self.memory and self.count == 10 and self.arm in STOCK_MEMORY_ARMS:
             delay = 5
+        self._wait_cleanup(delay)
+
+    def _wait_cleanup(self, delay):
+        """Clip the final wait to the time left for cleanup."""
         self._pause(min(delay, max(0, self.deadline-time.monotonic())))
 
     def cleanup(self, *, require_delete=False):
@@ -3339,7 +3343,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             self.cleanup_dense(require_delete=require_delete)
             return
         require(self.uid is not None, 'Unconfirmed create cleanup')
-        self.deadline = time.monotonic()+120
+        self.deadline = time.monotonic()+CLEANUP_SECONDS
         self._delete_job(require_delete=require_delete)
         while time.monotonic() < self.deadline:
             if self.get_job() is None and not self.pods(deleting=True):
@@ -3396,7 +3400,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         elif self.dense_400:
             self.deadline = time.monotonic()+DENSE_400_CLEANUP_SECONDS
         else:
-            self.deadline = time.monotonic()+120
+            self.deadline = time.monotonic()+CLEANUP_SECONDS
         if self.dense_400:
             self.dense_cleanup_started = True
             self.native_byte_limit = DENSE_400_NATIVE_LIMIT

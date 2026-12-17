@@ -423,14 +423,24 @@ class _StoredRun(runtime._Run):
         if self.memory and not self.dense_memory:
             self.membership = _Membership(self)
         self.last_phase_end = 0
+        self.readiness_wait = 0
+        self.cleanup_wait = 0
         self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
         self.ledger = inputs.read('commands.jsonl', runtime.DENSE_400_LEDGER_LIMIT
                                   if self.dense_400 else runtime.NATIVE_STREAM_LIMIT)
         self.offset = 0
 
-    @staticmethod
-    def _pause(seconds):
-        pass
+    def _pause(self, seconds):
+        """Count mandatory readiness waits after creation without sleeping during replay."""
+        if self.stock_memory_100 and self.writes == ['create']:
+            self.readiness_wait += seconds
+
+    def _wait_cleanup(self, delay):
+        """A clipped last wait cannot precede another successful poll."""
+        if self.stock_memory_100:
+            self.cleanup_wait += delay
+            require(self.cleanup_wait < runtime.CLEANUP_SECONDS,
+                    'R12 cleanup waits exhaust the deadline')
 
     def _stamp(self):
         require(self.stamps, 'R12 extra owner clock observation')
@@ -507,6 +517,9 @@ class _StoredRun(runtime._Run):
         contract = self.memory_sample_contract(phase)
         last, phase_end = _memory_bounds(data, contract[0])
         require(last > self.last_phase_end, 'R12 memory phase order differs')
+        if self.stock_memory_100 and names:
+            require(self.readiness_wait*10**9 < last-self.last_phase_end,
+                    'R12 readiness waits exceed the owner phase gap')
         self.last_phase_end = phase_end
         if names:
             baseline = self.inputs.document('baseline.json')
