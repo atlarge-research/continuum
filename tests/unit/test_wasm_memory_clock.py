@@ -32,7 +32,7 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
     epoch = analysis.timestamp('2026-11-26T00:00:00Z')
     observer = observation('node-2', NODE['node_uid'], NODE['boot_id'])
     observer['run_id'] = RUN
-    long_phase = contract == (110, 16) and fault != 'short'
+    long_phase = contract in ((80, 16), (110, 16)) and fault != 'short'
     for i, row in enumerate(observer['samples']):
         elapsed = 140*SECOND if long_phase and i == 9 else i*10*SECOND
         row.update(before_ns=elapsed+100, after_ns=elapsed+200)
@@ -44,8 +44,10 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
         observer['owner_boot_id_after'] = 'other-boot'
     pin = save(phase+'-clock-node-2.json', observer)
     pods = {'pod-'+str(i): 'pod-uid-'+str(i) for i in range(10)} if phase == 'loaded' else {}
-    runtime = {'nodes': {'1': {}, '2': NODE}, 'job_uid': 'owned-job',
-               'pods': {uid: {} for uid in pods.values()}}
+    identity = {'node_uid': NODE['node_uid']} if fault == 'missing-boot' else NODE
+    runtime = {'nodes': {'1': {}, '2': identity}, 'job_uid': 'owned-job',
+               'pods': {uid: {'container_id': str(index)}
+                        for index, uid in enumerate(pods.values())}}
     save('runtime-proof.json', runtime)
     if pods:
         if fault != 'budget_missing_window':
@@ -53,10 +55,21 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
         owner = {'kind': 'Job', 'controller': True, 'uid': runtime['job_uid'], 'name': 'run-job'}
         running = [{'metadata': {'name': name, 'namespace': 'default', 'uid': uid,
                                 'ownerReferences': [owner]},
-                    'status': {'phase': 'Running'}, 'spec': {'nodeName': 'worker'}}
+                    'status': {'phase': 'Running', 'containerStatuses': [{
+                        'name': 'empty', 'restartCount': 0, 'state': {'running': {}},
+                        'containerID': 'containerd://'+runtime['pods'][uid]['container_id']}]},
+                    'spec': {'nodeName': 'worker'}}
                    for name, uid in pods.items()]
         if fault == 'running':
             running[0]['metadata']['uid'] = 'another-uid'
+        if fault == 'mixed':
+            running[0]['status']['containerStatuses'][0]['state']['terminated'] = {}
+        if fault == 'deleted':
+            running[0]['metadata']['deletionTimestamp'] = 'now'
+        if fault == 'restart':
+            running[0]['status']['containerStatuses'][0]['restartCount'] = False
+        if fault == 'changed':
+            running[0]['status']['containerStatuses'][0]['containerID'] = 'containerd://another'
         if fault == 'native':
             save('runtime-proof.json', {**runtime, 'pods': {}})
         save('running.json', running)
@@ -64,7 +77,8 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
     job = 'command-0001' if pods else 'command-0050'
     save(job+'.stdout', {'metadata': {'uid': runtime['job_uid'], 'name': 'run-job',
                                       'namespace': 'default'}})
-    commands.append({'receipt': job, 'vm_id': 1, 'returncode': 0,
+    controller = True if fault == 'boolean-controller' else 1
+    commands.append({'receipt': job, 'vm_id': controller, 'returncode': 0,
                      'argv': mc.KUBE+['create', '-f', '-', '-o', 'json']})
     tick = 2
     sequence = ((28, 42), (45, 52), (50, 62)) if fault == 'joint' else (
@@ -124,7 +138,7 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
         if fault == 'quarantine_all':
             groups.append({'source': 'pod/pod-0', 'timestamp_ns': epoch+46*SECOND,
                            'attempts': [3, 4]})
-    save(phase+'.json', {'phase': phase, 'node': NODE, 'pod_uids': pods,
+    save(phase+'.json', {'phase': phase, 'node': identity, 'pod_uids': pods,
         **({'metrics_quarantine': groups} if groups else {}),
         **({'requested_duration_seconds': contract[0], 'max_attempts': contract[1]}
            if contract else {}),
@@ -132,7 +146,8 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
            if fault in ('budget', 'budget_missing_window') else {}),
         'capture_bounds': {'owner_boot_id': 'owner-boot'},
         'clock_capture': {'clock': pin, 'reference': mc.RAW_CLOCK, 'errors': [],
-                          'before_ns': 23*SECOND, 'after_ns': (133 if long_phase else 63)*SECOND},
+                          'before_ns': 23*SECOND,
+                          'after_ns': (23+contract[0] if long_phase else 63)*SECOND},
         'observations': observations})
     result_bundle.write_result_bundle(root, result={
         'run_id': RUN, 'procedure_id': 'wasm_memory', 'lock_sha256': 'sha256:'+'b'*64,
@@ -198,7 +213,7 @@ class WasmMemoryClockTests(unittest.TestCase):
 
     def test_clock_identity_copied_rows_and_post_manifest_change_hold(self):
         """Reject changed clocks, copied values, and corrupted native files."""
-        for fault in ('boot', 'copied', 'tampered'):
+        for fault in ('boot', 'missing-boot', 'boolean-controller', 'copied', 'tampered'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 sealed_memory_bundle(root, 'loaded', fault)
@@ -210,7 +225,7 @@ class WasmMemoryClockTests(unittest.TestCase):
 
     def test_loaded_population_must_match_running_and_runtime_proof(self):
         """Hold when other role bytes disagree with UID-less Metrics responses."""
-        for fault in ('running', 'native'):
+        for fault in ('running', 'native', 'mixed', 'deleted', 'restart', 'changed'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 sealed_memory_bundle(root, 'loaded', fault)
@@ -218,10 +233,31 @@ class WasmMemoryClockTests(unittest.TestCase):
                 self.assertEqual(report['status'], 'held')
                 self.assertIn('R12 loaded Running population differs', report['holds'])
 
+    def test_ten_stock_memory_requires_current_windows_and_quarantines_all_conflicts(self):
+        """Require both current windows and every member of each conflicting timestamp group."""
+        for arm in ('shim-wasmer', 'shim-wasmtime', 'shim-wasmedge', 'crun-wasmer', 'crun-python'):
+            for phase, contract, fault, success in (
+                ('loaded', (110, 16), 'quarantine_valid', True),
+                ('baseline', (80, 16), None, True),
+                ('loaded', (80, 16), None, False),
+                ('baseline', None, None, False),
+                ('baseline', (80, 16), 'short', False),
+                ('loaded', (110, 16), 'quarantine_missing', False),
+            ):
+                with (self.subTest(arm=arm, phase=phase, contract=contract, fault=fault),
+                      tempfile.TemporaryDirectory() as temporary):
+                    root = Path(temporary)
+                    sealed_memory_bundle(root, phase, fault, contract, arm=arm)
+                    report = mc.replay(root, phase)
+                    self.assertEqual(report['status'], 'provisional_enclosures_observed'
+                                     if success else 'held', report)
+                    if success and phase == 'loaded':
+                        self.assertEqual(report['joint_attempts'], [3, 4])
+
     def test_wasmtime_loaded_quarantine_preserves_native_rows_and_excludes_both_pairs(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            sealed_memory_bundle(root, 'loaded', 'quarantine_valid', arm='crun-wasmtime')
+            sealed_memory_bundle(root, 'loaded', 'quarantine_valid', (110, 16), arm='crun-wasmtime')
             report = mc.replay(root, 'loaded')
             self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
             self.assertEqual([row['attempt'] for row in report['samples']], [1, 2, 3, 4])
@@ -245,7 +281,7 @@ class WasmMemoryClockTests(unittest.TestCase):
         for fault, reason in faults.items():
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                sealed_memory_bundle(root, 'loaded', fault, arm='crun-wasmtime')
+                sealed_memory_bundle(root, 'loaded', fault, (110, 16), arm='crun-wasmtime')
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'held', report)
                 self.assertTrue(any(reason in issue for issue in report['holds']), report)
@@ -253,12 +289,13 @@ class WasmMemoryClockTests(unittest.TestCase):
                     self.assertEqual(set(report['distinct_enclosed_metrics'].values()), {0})
                     self.assertEqual(set(report['distinct_joint_metrics'].values()), {0})
 
-    def test_wasmtime_legacy_no_conflict_and_other_arms_keep_the_prior_replay(self):
+    def test_quarantine_is_scoped_to_the_stock_memory_cohort(self):
+        """Keep the original Python control independent of the stock quarantine rule."""
         for arm, fault, expected in (('crun-wasmtime', None, [2, 3]),
                                      ('runc-python', 'quarantine_valid', [1, 2, 3, 4])):
             with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                sealed_memory_bundle(root, 'loaded', fault, arm=arm)
+                sealed_memory_bundle(root, 'loaded', fault, (110, 16), arm=arm)
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
                 self.assertEqual(report['joint_attempts'], expected)

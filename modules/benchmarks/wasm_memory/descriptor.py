@@ -16,8 +16,8 @@ SHIM_ARMS = ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
 DENSE_STARTUP_100_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
                           *SHIM_ARMS)
 STARTUP_ARMS = (*DENSE_ARMS, *DENSE_STARTUP_100_ARMS)
-CRUN_STOCK_MEMORY_ARMS = ('crun-wasmedge', 'crun-wasmtime')
-CRUN_MEMORY_ARMS = ('crun-wamr', *CRUN_STOCK_MEMORY_ARMS)
+STOCK_MEMORY_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
+                     'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'
@@ -28,11 +28,25 @@ WAMR_PIN = {'source_ref': 'docker.io/macko99vu/wasmrust@sha256:'
             'ef235c23bc9fc557460d61da28ceaa014c6cc81a0f24683d418a270c59436398'}
 
 
+def addon_keys(arm):
+    """Match the selected handler to exactly one runtime addon configuration."""
+    if arm in SHIM_ARMS:
+        return {'shim_'+arm.removeprefix('shim-')}
+    if arm == 'crun-wamr':
+        return {'crun', 'libiwasm', 'libyajl'}
+    if arm == 'crun-python':
+        return {'crun_python', 'libyajl'}
+    if arm in MAPPED_CRUN_ARMS:
+        engine = arm.removeprefix('crun-')
+        return {'crun_'+engine, 'lib'+engine, 'libyajl'}
+    raise ValueError('unknown runtime addon')
+
+
 def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
     if arm in DENSE_ARMS:
         return (10, 100, 400)
-    return (10,) if arm in CRUN_MEMORY_ARMS else ()
+    return (10,) if arm in STOCK_MEMORY_ARMS else ()
 
 
 def startup_densities(arm):

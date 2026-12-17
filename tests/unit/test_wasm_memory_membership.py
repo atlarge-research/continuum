@@ -83,6 +83,10 @@ def portable_membership(root, fault=None, *, early=False):  # pylint: disable=to
             pod_at(i, 'init-'+str(i)) for i in range(10)]
         final = [job_at('final')] if resource == 'jobs' else [
             pod_at(i, 'final-'+str(i)) for i in range(10)]
+        if resource == 'pods' and fault == 'mixed':
+            final[0]['status']['containerStatuses'][0]['state']['terminated'] = {}
+        if resource == 'pods' and fault == 'restart':
+            first[0]['status']['containerStatuses'][0]['restartCount'] = False
         for phase, items, when in (('baseline', [], 1), ('loaded', first, 33),
                                    ('final', final, 52)):
             version = phase+'-list'
@@ -174,7 +178,7 @@ class WasmMemoryMembershipTests(unittest.TestCase):
 
     def test_portable_replay_requires_scoped_get_and_exact_cleanup(self):
         """The moved portable result verifies only with matching routes and all deletion tails."""
-        for fault in (None, 'delete', 'version', 'tail'):
+        for fault in (None, 'delete', 'version', 'tail', 'mixed', 'restart'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)/'original'
                 root.mkdir(mode=0o700)

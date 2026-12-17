@@ -6,7 +6,7 @@ import time
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import clock
-from modules.benchmarks.wasm_memory.descriptor import memory_densities
+from modules.benchmarks.wasm_memory.descriptor import STOCK_MEMORY_ARMS, memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.benchmarks import analysis
 
@@ -145,6 +145,20 @@ def _enclosed_metric(row, observer, phase_start, read_end):
     return phase_start <= start['lower_ns'] <= end['upper_ns'] <= read_end
 
 
+def live_application(pod, expected_id):
+    """Match one original Running application across clock and membership evidence."""
+    status = pod['status']
+    states = status.get('containerStatuses', [])
+    if not isinstance(states, list) or len(states) != 1:
+        return False
+    state, = states
+    return (not pod['metadata'].get('deletionTimestamp') and status['phase'] == 'Running'
+            and state['name'] == 'empty' and isinstance(state['restartCount'], int)
+            and not isinstance(state['restartCount'], bool) and state['restartCount'] == 0
+            and set(state['state']) == {'running'} and isinstance(state['state']['running'], dict)
+            and state['containerID'] == expected_id)
+
+
 def _running_population(read, proof, job, worker, pods):
     """Join the claimed loaded sources to the Running snapshot and native proof."""
     running = analysis.decode(read('running.json'))
@@ -157,17 +171,23 @@ def _running_population(read, proof, job, worker, pods):
             and metadata['namespace'] == job['namespace'] == 'default'
             and pod['status']['phase'] == 'Running' and pod['spec']['nodeName'] == worker,
             'R12 loaded Running Pod ownership differs')
-        observed[metadata['name']] = metadata['uid']
+        uid = metadata['uid']
+        analysis.require(uid in proof['pods'] and live_application(
+            pod, 'containerd://'+proof['pods'][uid]['container_id']),
+            'R12 loaded Running population differs')
+        observed[metadata['name']] = uid
     analysis.require(len(running) == len(observed) == 10 and observed == pods
                      and set(observed.values()) == set(proof['pods']),
                      'R12 loaded Running population differs')
 
 
-def _phase_attempt_limit(data, phase, report):
+def _phase_attempt_limit(data, phase, report, *, stock):
     """Validate the encoded acquisition contract and preserve a reserve stop."""
-    contract = data.get('requested_duration_seconds', 40), data.get('max_attempts', 9)
+    contract = (analysis.integer(data.get('requested_duration_seconds', 40)),
+                analysis.integer(data.get('max_attempts', 9)))
     extended = phase == 'loaded' and contract == (LOADED_WINDOW_SECONDS, MAX_ATTEMPTS)
-    analysis.require(contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)) or extended,
+    current = extended if phase == 'loaded' else contract == (WINDOW_SECONDS, MAX_ATTEMPTS)
+    analysis.require(current or not stock and contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)),
                      'R12 memory phase duration or attempt limit differs')
     if 'sample_stop_reason' in data:
         analysis.require(extended and data['sample_stop_reason'] == LOADED_RESERVE_STOP,
@@ -204,6 +224,25 @@ def conflicting_metric_attempts(observations, pods):
     return conflicts
 
 
+def _phase_observer(read, data, run_id, worker, identity):
+    """Match the worker's pinned clock to this run and the owner's entire phase."""
+    capture = data['clock_capture']
+    clock_id = 'node-'+str(worker)
+    role = data['phase']+'-clock-'+clock_id+'.json'
+    raw = read(role)
+    pin = {'path': 'benchmark/'+role, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
+    analysis.require(capture['clock'] == pin, 'R12 phase clock pin differs')
+    observer = analysis.validate_causal_clock(analysis.decode(raw),
+        run_id.replace('-', ''), clock_id)
+    start, end = (analysis.integer(capture[key]) for key in ('before_ns', 'after_ns'))
+    analysis.require(identity == {key: observer[key] for key in ('node_uid', 'boot_id')}
+        and observer['reference']['boot_id'] == data['capture_bounds']['owner_boot_id']
+        and observer['samples'][0]['after_ns'] <= start < end
+        <= observer['samples'][-1]['before_ns'],
+        'R12 phase outside authenticated owner clock fences')
+    return observer, start, end
+
+
 def _replay_phase(read, result, phase, report):
     """Verify one clock and bound each measured source to its native command sequence."""
     data = analysis.decode(read(phase+'.json'))
@@ -211,7 +250,8 @@ def _replay_phase(read, result, phase, report):
     capture = data['clock_capture']
     analysis.require(data['phase'] == phase and capture['reference'] == RAW_CLOCK
                      and capture['errors'] == [], 'R12 phase clock unavailable')
-    max_attempts = _phase_attempt_limit(data, phase, report)
+    stock = result['resolved_inputs']['arm'] in STOCK_MEMORY_ARMS
+    max_attempts = _phase_attempt_limit(data, phase, report, stock=stock)
     placement, = [row for row in result['placements'] if row['role'] == 'worker']
     worker, name = placement['vm_id'], placement['runtime_node']
     proof = analysis.decode(read('runtime-proof.json'))
@@ -226,33 +266,22 @@ def _replay_phase(read, result, phase, report):
                          and proof['job_uid'] == window['job_uid'], 'R12 loaded population differs')
     else:
         analysis.require(not pods, 'R12 idle phase contains workload Pods')
-    clock_id = 'node-'+str(worker)
-    role = phase+'-clock-'+clock_id+'.json'
-    raw = read(role)
-    pin = {'path': 'benchmark/'+role, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
-    analysis.require(capture['clock'] == pin, 'R12 phase clock pin differs')
-    observer = analysis.validate_causal_clock(analysis.decode(raw),
-        result['run_id'].replace('-', ''), clock_id)
-    start, end = (analysis.integer(capture[key]) for key in ('before_ns', 'after_ns'))
-    analysis.require(all(observer[key] == value for key, value in identity.items())
-        and observer['reference']['boot_id'] == data['capture_bounds']['owner_boot_id']
-        and observer['samples'][0]['after_ns'] <= start < end
-        <= observer['samples'][-1]['before_ns'],
-        'R12 phase outside authenticated owner clock fences')
+    observer, start, end = _phase_observer(read, data, result['run_id'], worker, identity)
     # Scheduling uses MONOTONIC, while portable bounds use MONOTONIC_RAW.
     # Allow one second for clock rate differences and the phase-start read.
-    if (data.get('requested_duration_seconds') == LOADED_WINDOW_SECONDS
-            and end - start < (LOADED_WINDOW_SECONDS - 1)*10**9):
-        report['holds'].append('R12 loaded memory phase ended before the requested duration')
+    duration = data.get('requested_duration_seconds', 40)
+    if (stock or duration == LOADED_WINDOW_SECONDS) and end-start < (duration-1)*10**9:
+        report['holds'].append('R12 '+phase+' memory phase ended before the requested duration')
     log = {}
     for line in read('commands.jsonl').splitlines():
         command = analysis.decode(line)
         label = command['receipt']
         analysis.require(label not in log and len(log) < 512, 'R12 command index differs')
         log[label] = command
-    job, = [key for key, command in log.items() if command['vm_id'] == controller
+    job, = [key for key, command in log.items()
+            if analysis.integer(command['vm_id']) == controller
             and command['argv'] == KUBE+['create', '-f', '-', '-o', 'json']
-            and command['returncode'] == 0]
+            and analysis.integer(command['returncode']) == 0]
     submitted = analysis.decode(read(job+'.stdout'))['metadata']
     analysis.require(submitted['uid'] == proof['job_uid'],
                      'R12 phase Job submission differs')
@@ -262,7 +291,7 @@ def _replay_phase(read, result, phase, report):
               'pods': (controller, KUBE+['get', '--raw', METRICS_PODS]),
               'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
     excluded = set()
-    if phase == 'loaded' and result['resolved_inputs']['arm'] == 'crun-wasmtime':
+    if phase == 'loaded' and stock:
         conflicts = conflicting_metric_attempts(data['observations'], pods)
         analysis.require(analysis.encode(data.get('metrics_quarantine', []))
                          == analysis.encode(conflicts), 'R12 Metrics quarantine differs')

@@ -12,7 +12,9 @@ from modules.benchmarks import result_bundle
 from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.image_classification.runtime import _uid
 from modules.benchmarks.wasm_memory import memory_clock
-from modules.benchmarks.wasm_memory.descriptor import CRUN_MEMORY_ARMS, memory_densities
+from modules.benchmarks.wasm_memory.descriptor import (
+    SHIM_ARMS, STOCK_MEMORY_ARMS, addon_keys, memory_densities,
+)
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.wasm_runtime import check_runtime, runtime as wasm_runtime
 from modules.benchmarks import analysis
@@ -35,21 +37,18 @@ def route(run_id, resource, version=None):
 
 
 def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10):
-    """Allow only volatile maps text to change in the pinned crun memory process identity."""
-    if arm not in CRUN_MEMORY_ARMS:
-        return before == after
+    """Compare independently bound snapshots, tolerating only verified volatile fields."""
+    if arm == 'runc-python':
+        return canonical_json(before) == canonical_json(after)
 
-    edge = arm == 'crun-wasmedge'
-    label, key = {'crun-wasmedge': ('WasmEdge', 'wasmedge'),
-                  'crun-wasmtime': ('Wasmtime', 'wasmtime'),
-                  'crun-wamr': ('WAMR', 'wamr')}[arm]
+    key = arm.removeprefix('crun-')
+    label = {'wamr': 'WAMR', 'wasmedge': 'WasmEdge'}.get(key, key.capitalize())
     require(isinstance(runtime_owner, str) and runtime_owner.startswith('software.module:')
             and bool(runtime_owner.removeprefix('software.module:').strip()),
             label+' RuntimeClass owner unavailable')
     require(type(expected_count) is int and (
         expected_count == 10 or (arm == 'crun-wamr' and 1 <= expected_count <= 8)),
         label+' native process batch size differs')
-    selected = check_runtime.crun_spec(arm)
     expected = wasm_runtime.runtime_class(runtime_owner, arm=arm)
 
     def stable(proof):
@@ -66,6 +65,20 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
         require(len(proof['pods']) == len(containers) == expected_count
                 and set(proof['application_processes']) == containers,
                 label+' application process set differs')
+        if arm in SHIM_ARMS:
+            runtime = proof['runtime']
+            census = runtime['shim_census']
+            candidates = sorted(census['candidates'], key=lambda row: row['pid'])
+            return {**proof, 'runtime': {**runtime, 'shim_census': {**census,
+                                                                    'candidates': candidates}}}
+        selected = check_runtime.crun_spec(arm)
+        if arm == 'crun-python':
+            native = proof['native_crun']
+            closure = native['closure']
+            check_runtime.private_yajl(closure, Path(selected['prefix'])/'lib/libyajl.so.2')
+            # ldd uses fresh load addresses for each invocation. Keep all library paths.
+            stable_closure = re.sub(r' \(0x[0-9a-f]+\)$', '', closure, flags=re.MULTILINE)
+            return {**proof, 'native_crun': {**native, 'closure': stable_closure}}
         apps = {}
         for cid, process in proof['application_processes'].items():
             engine = dict(process[key])
@@ -79,15 +92,14 @@ def binding_matches(arm, before, after, *, runtime_owner=None, expected_count=10
                     and type(engine['mapped_inode']) is int and engine['mapped_inode'] > 0
                     and type(engine['mapped_device']) is int and engine['mapped_device'] >= 0,
                     label+' mapped library/process identity differs')
-            if edge:
+            if arm == 'crun-wasmedge':
                 require(process.get('plugin_environment_absent') is True,
                         'WasmEdge current process plugin override differs')
-            if arm != 'crun-wamr':
-                check_mapped_library(maps, engine, selected['library'], label)
+            check_mapped_library(maps, engine, selected['library'], label)
             apps[cid] = {**process, key: engine}
         return {**proof, 'application_processes': apps}
 
-    return stable(before) == stable(after)
+    return canonical_json(stable(before)) == canonical_json(stable(after))
 
 
 def check_mapped_library(maps, engine, library, label):
@@ -208,11 +220,8 @@ def _live(obj, resource, pods, worker):
                 and not any(row['type'] in ('Failed', 'Complete') and row['status'] == 'True'
                             for row in status.get('conditions', ())), 'R12 watched Job stopped')
     else:
-        state, = status['containerStatuses']
-        require(obj['spec']['nodeName'] == worker and status['phase'] == 'Running'
-                and state['name'] == 'empty' and analysis.integer(state['restartCount']) == 0
-                and 'running' in state['state']
-                and state['containerID'] == pods[metadata['uid']][1],
+        require(obj['spec']['nodeName'] == worker
+                and memory_clock.live_application(obj, pods[metadata['uid']][1]),
                 'R12 watched Pod stopped or changed native container')
 
 
@@ -317,7 +326,7 @@ def _phase_fence(data, phase, boot):
     return begin, end
 
 
-def _locked_crun_owner(read, result):
+def _locked_owner(read, result):
     raw = read('experiment.lock')
     lock = analysis.decode(raw)
     payload = lock['payload']
@@ -326,17 +335,21 @@ def _locked_crun_owner(read, result):
             and lock['kind'] == resolved_lock._KIND
             and analysis.integer(lock['schema_version']) == resolved_lock._VERSION
             and lock['payload_sha256'] == analysis.sha(canonical_json(payload)),
-            'R12 crun portable lock differs')
+            'R12 portable lock differs')
     settings = payload['settings']
     scope = result['resolved_inputs']
     require(settings['benchmark']['type'] == 'wasm_memory'
-            and all(settings['benchmark']['config'][key] == value for key, value in scope.items()),
-            'R12 crun locked workload differs')
-    addon, = (row for row in settings['software']['modules'] if row['type'] == 'wasm_runtime')
-    engine = scope['arm'].removeprefix('crun-')
-    expected = ({'crun', 'libiwasm', 'libyajl'} if engine == 'wamr' else
-                {'crun_'+engine, 'lib'+engine, 'libyajl'})
-    require(set(addon['config']) == expected, 'R12 crun locked runtime addon differs')
+            and all(canonical_json(settings['benchmark']['config'][key]) == canonical_json(value)
+                    for key, value in scope.items()), 'R12 locked workload differs')
+    modules = settings['software']['modules']
+    addon, = (row for row in modules if row['type'] == 'wasm_runtime')
+    software, = (row for row in modules if row['type'] == 'kube_kata')
+    require(len(modules) == 2 and set(addon['config']) == addon_keys(scope['arm']),
+            'R12 locked runtime addon differs')
+    if scope['arm'] in STOCK_MEMORY_ARMS:
+        require(canonical_json(software['config']['resource_metrics'])
+                == canonical_json({'kubelet_insecure_tls': True}),
+                'R12 locked Metrics Server differs')
     return 'software.module:'+addon['id']
 
 
@@ -348,7 +361,7 @@ def _verify(read, result, receipt):
     run_id = result['run_id'].replace('-', '')
     before = analysis.decode(read('runtime-proof.json'))
     arm = result['resolved_inputs']['arm']
-    runtime_owner = _locked_crun_owner(read, result) if arm in CRUN_MEMORY_ARMS else None
+    runtime_owner = _locked_owner(read, result) if arm != 'runc-python' else None
     require(binding_matches(arm, before, analysis.decode(read('after.runtime-proof.json')),
                             runtime_owner=runtime_owner),
             'R12 membership native proof changed')
