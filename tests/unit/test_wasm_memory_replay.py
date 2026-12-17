@@ -261,12 +261,63 @@ class MemoryReplayTests(unittest.TestCase):
                 with self.subTest(phase=phase, attempt=row['attempt']):
                     stamp = row['capture_before']
                     stamp['monotonic_ns'] = previous+pause*SECOND
+                    row['capture_after']['monotonic_ns'] = stamp['monotonic_ns']+SECOND
                     with _repin(self.directory, {role: canonical_json(data)}):
                         report = replay.memory(self.directory)
                         self.assertEqual(report['status'], 'discrete_samples_verified', report)
                     stamp['monotonic_ns'] -= 1
                     self._held({role: canonical_json(data)}, reason='attempt spacing')
                     stamp['monotonic_ns'] += 1
+
+    def test_attempt_must_still_fit_before_the_last_five_seconds(self):
+        for phase, pause in (('baseline', 5), ('loaded', 7)):
+            role = phase+'.json'
+            data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+            first, last = data['observations']
+            end = data['capture_bounds']['monotonic_end_ns']
+            # The Job check can delay capture_before beyond the latest allowed start.
+            first['capture_before']['monotonic_ns'] = end-(7+pause)*SECOND
+            first['capture_after']['monotonic_ns'] = end-(5+pause)*SECOND
+            last['capture_before']['monotonic_ns'] = end-4*SECOND
+            last['capture_after']['monotonic_ns'] = end-3*SECOND
+            with self.subTest(phase=phase):
+                with _repin(self.directory, {role: canonical_json(data)}):
+                    self.assertEqual(replay.memory(self.directory)['status'],
+                                     'discrete_samples_verified')
+                first['capture_after']['monotonic_ns'] += 1
+                self._held({role: canonical_json(data)}, reason='attempt spacing')
+
+    def test_phase_close_time_cannot_extend_a_node_read(self):
+        role = 'baseline.json'
+        data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+        bounds = data['capture_bounds']
+        end = bounds['monotonic_end_ns']
+        bounds['monotonic_end_ns'] += SECOND
+        last = data['observations'][-1]
+        # A command can finish on time while parsing its response ends later.
+        last['capture_before']['monotonic_ns'] = end-SECOND
+        last['capture_after']['monotonic_ns'] = end+1
+        with _repin(self.directory, {role: canonical_json(data)}):
+            self.assertEqual(replay.memory(self.directory)['status'], 'discrete_samples_verified')
+        last['capture_before']['monotonic_ns'] = end
+        self._held({role: canonical_json(data)}, reason='Node retry')
+
+    def test_loaded_checkpoint_needs_time_in_both_phase_and_attempt(self):
+        role = 'loaded.json'
+        data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+        bounds = data['capture_bounds']
+        end = bounds['monotonic_end_ns']
+        bounds['monotonic_end_ns'] += SECOND
+        last = data['observations'][-1]
+        for before, deadline in ((end-SECOND, end), (end-20*SECOND, end-8*SECOND)):
+            with self.subTest(before=before):
+                last['capture_before']['monotonic_ns'] = before
+                last['capture_after']['monotonic_ns'] = deadline-1
+                with _repin(self.directory, {role: canonical_json(data)}):
+                    self.assertEqual(replay.memory(self.directory)['status'],
+                                     'discrete_samples_verified')
+                last['capture_after']['monotonic_ns'] += 1
+                self._held({role: canonical_json(data)}, reason='loaded checkpoint')
 
     def test_independently_resealed_native_operands_are_held(self):
         root = self.directory/'benchmark'
@@ -772,6 +823,27 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         pid = read(last+'.stdin')['processes'][0]['pid']
         held({last+'.stdout': canonical_json({'boot_id': UID, 'absent': False, 'alive': [pid]})},
              'command')
+
+    def test_recorded_reserve_stop_needs_time_to_begin_another_attempt(self):
+        path = self._fixture('runc-python')
+        role = 'loaded.json'
+        data = analysis.decode((path/'benchmark'/role).read_bytes())
+        reason = memory_clock.LOADED_RESERVE_STOP
+        data['sample_stop_reason'] = reason
+        end = data['capture_bounds']['monotonic_end_ns']
+        last = data['observations'][-1]
+        last['capture_before']['monotonic_ns'] = end-13*SECOND
+        # The reserve is checked on the fourth attempt, after a seven-second wait.
+        for delay in (0, 1):
+            last['capture_after']['monotonic_ns'] = end-12*SECOND+delay
+            with (self.subTest(delay=delay), _repin(path, {role: canonical_json(data)}),
+                  patch.object(replay._StoredRun, 'loaded_reserve',
+                               side_effect=[None, None, None, reason])):
+                result = self._checked(path)
+                if delay:
+                    self.assertIn('attempt spacing', ' '.join(result['holds']))
+                else:
+                    self.assertEqual(result['status'], 'discrete_native_scope_verified', result)
 
     def test_dense_loaded_attempt_preserves_bytes_and_command_reserves(self):
         run = binding_fixture(_replay_root(self),

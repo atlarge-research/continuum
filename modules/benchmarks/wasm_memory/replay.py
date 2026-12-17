@@ -508,6 +508,21 @@ class _StoredRun(runtime._Run):
                else runtime.NATIVE_STREAM_LIMIT)
         return self.inputs.document(phase+'.json', cap)
 
+    def check_phase_order(self, phase, data, start):
+        """Check owner identity and time between the end of idle and the loaded phase."""
+        require(start > self.last_phase_end, 'R12 memory phase order differs')
+        if phase != 'loaded':
+            return
+        baseline = self.inputs.document('baseline.json')
+        raw_gap = (integer(data['clock_capture']['before_ns'])
+                   - integer(baseline['clock_capture']['after_ns']))
+        boot = data['capture_bounds']['owner_boot_id']
+        require(baseline['capture_bounds']['owner_boot_id'] == boot
+                and raw_gap > 0, 'R12 memory owner clock changed')
+        if self.stock_memory_100:
+            require(self.readiness_wait*10**9 < start-self.last_phase_end,
+                    'R12 readiness waits exceed the owner phase gap')
+
     def memory_samples(self, phase):
         """Decode every attempt, including early reads without a complete PodMetrics list."""
         self.node_identities()
@@ -519,19 +534,12 @@ class _StoredRun(runtime._Run):
         stop = {}
         worker = self.inputs.result['placements'][0]['runtime_node']
         names = set(self.pod_uids) if phase == 'loaded' else set()
-        bounds = data['capture_bounds']
         contract = self.memory_sample_contract(phase)
         last, phase_end = _memory_bounds(data, contract[0])
-        require(last > self.last_phase_end, 'R12 memory phase order differs')
-        if self.stock_memory_100 and names:
-            require(self.readiness_wait*10**9 < last-self.last_phase_end,
-                    'R12 readiness waits exceed the owner phase gap')
+        self.check_phase_order(phase, data, last)
         self.last_phase_end = phase_end
-        if names:
-            baseline = self.inputs.document('baseline.json')
-            require(baseline['capture_bounds']['owner_boot_id'] == bounds['owner_boot_id']
-                    and integer(baseline['clock_capture']['after_ns'])
-                    < integer(data['clock_capture']['before_ns']), 'R12 memory owner clock changed')
+        # The live deadline starts just before the saved start. Closing can finish later.
+        deadline = last+contract[0]*10**9
         pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]*10**9
         observations, labels = [], {}
 
@@ -545,14 +553,22 @@ class _StoredRun(runtime._Run):
 
         for attempt in range(1, contract[1]+1):
             end = self.ledger.index(b'\n', self.offset)
-            if analysis.decode(self.ledger[self.offset:end])['argv'] == (
-                    memory_clock.KUBE+['get', 'nodes', '-o', 'json']):
-                if 'sample_stop_reason' in data:
-                    reason = self.loaded_reserve()
-                    require(names and self.dense_memory and self.arm in runtime.DENSE_ARMS
-                            and reason and data['sample_stop_reason'] == reason,
-                            'R12 unexpected memory reserve stop')
-                    stop['sample_stop_reason'] = reason
+            closing = analysis.decode(self.ledger[self.offset:end])['argv'] == (
+                memory_clock.KUBE+['get', 'nodes', '-o', 'json'])
+            if closing and 'sample_stop_reason' not in data:
+                break
+            # Even an attempt without complete PodMetrics consumes the wait before the next.
+            prior = observations[-1]['attempt'] if observations else 1
+            earliest = last+(attempt-prior)*pause
+            require(earliest <= deadline-runtime.MEMORY_MIN_REMAINING_SECONDS*10**9,
+                    'R12 memory attempt spacing exceeds phase')
+            if closing:
+                # The collector checks time before it can record a reserve stop.
+                reason = self.loaded_reserve()
+                require(names and self.dense_memory and self.arm in runtime.DENSE_ARMS
+                        and reason and data['sample_stop_reason'] == reason,
+                        'R12 unexpected memory reserve stop')
+                stop['sample_stop_reason'] = reason
                 break
             if names:
                 require(self.loaded_reserve() is None, 'R12 memory cleanup reserve exceeded')
@@ -560,10 +576,6 @@ class _StoredRun(runtime._Run):
             labels.clear()
             node_wait = 0
             row = self.memory_attempt(names, worker, measure)
-            # Even an attempt without complete PodMetrics consumes the wait before the next.
-            prior = observations[-1]['attempt'] if observations else 1
-            earliest = last+(attempt-prior)*pause
-            require(earliest < phase_end, 'R12 memory attempt spacing exceeds phase')
             if row is not None:
                 saved = data['observations'][len(observations)]
                 before = integer(saved['capture_before']['monotonic_ns'])
@@ -578,8 +590,13 @@ class _StoredRun(runtime._Run):
                     last = stamp['monotonic_ns']
                     row[fence] = stamp
                 require(node_wait < runtime.MEMORY_ATTEMPT_SECONDS
+                        and before+node_wait*10**9 < deadline
                         and last-before >= node_wait*10**9,
-                        'R12 memory Node retry exceeds capture or attempt deadline')
+                        'R12 memory Node retry or read exceeds capture or deadline')
+                if names:
+                    # One more live checkpoint must start before both deadlines.
+                    require(last < min(deadline, before+runtime.MEMORY_ATTEMPT_SECONDS*10**9),
+                            'R12 loaded checkpoint exceeds capture deadline')
                 row.update(raw_commands=pins, attempt=attempt)
                 observations.append(row)
             if names:
@@ -591,7 +608,8 @@ class _StoredRun(runtime._Run):
         require(observer['argv'] == clock.observer_argv(self.deployment, self.worker)
                 and observer['stderr_encoding'] == 'base64', 'R12 memory observer command differs')
         self.save(role, self.inputs.read(role))
-        self.save_samples(phase, bounds, data['clock_capture'], observations, stop=stop)
+        self.save_samples(phase, data['capture_bounds'], data['clock_capture'], observations,
+                          stop=stop)
         self.native_byte_limit = previous_limit
         self.node_identities()
 

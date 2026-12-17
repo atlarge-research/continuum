@@ -92,6 +92,7 @@ DENSE_400_READY_POLLS = 96
 WORKER_METRICS_WARMUP_SECONDS = 45
 WORKER_METRICS_POLL_SECONDS = 3
 MEMORY_ATTEMPT_SECONDS = 12
+MEMORY_MIN_REMAINING_SECONDS = 5
 NODE_METRICS_RETRY_SECONDS = 1
 LOADED_ATTEMPT_COMMANDS = 8
 LOADED_COMMAND_RESERVE = 240
@@ -3184,7 +3185,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             phase_start = worker_clock.stamp()
             for attempt in range(max_attempts):
                 tick = time.monotonic()
-                if end-tick < 5:
+                if end-tick < MEMORY_MIN_REMAINING_SECONDS:
                     break
                 if loaded and (reason := self.loaded_reserve()):
                     stop['sample_stop_reason'] = reason
