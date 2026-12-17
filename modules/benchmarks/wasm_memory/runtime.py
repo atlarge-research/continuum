@@ -618,12 +618,30 @@ _STARTUP_LOG = (
     "pod['pod_uid'] + '/empty/0.log'\n"
     "            observe(READER, {'action': 'log', 'path': path})\n"
 )
-_STARTUP_CENSUS = '''\
+
+
+def _startup_census(arm):
+    """Sample all tasks once after the last wave, then inspect the runtime in process."""
+    path = wamr.check_runtime.shim_spec(arm)['path'] if arm in SHIM_ARMS else ''
+    script = '''\
     if q['action'] == 'bind':
         external(['ctr', '--address', '/run/containerd/containerd.sock', '-n', 'k8s.io', 'tasks', 'list'])
-        observe(RUNTIME, {'action': 'runtime', 'sandboxes': sorted(sandboxes), 'binary': '',
-                          'arm': q['arm'], 'task_pids': sorted(pids), 'shim_path': ''})
 '''
+    if arm == 'shim-wasmer':
+        # No more forks. A blocked inline read can outlive the command that must report it.
+        script += '''\
+        import faulthandler
+        descriptors.callback(faulthandler.cancel_dump_traceback_later)
+        delay = deadline - time.monotonic()
+        assert delay > 0, 'dense batch deadline'
+        faulthandler.dump_traceback_later(delay, file=2)
+'''
+    return script + (
+        "        observe(RUNTIME, {'action': 'runtime', 'sandboxes': sorted(sandboxes), "
+        "'binary': '',\n"
+        "                          'arm': q['arm'], 'task_pids': sorted(pids), "
+        f"'shim_path': {path!r}}})\n"
+    )
 
 
 def _startup_wave_program(arm='runc-python'):
@@ -634,10 +652,9 @@ def _startup_wave_program(arm='runc-python'):
     program = program[:start]+_STARTUP_WAVES+program[stop:]
     start = program.index(' sandboxes=[];pids=[];processes={}')
     stop = program.index('\nexcept BaseException as error:out[', start)
-    tasks = _STARTUP_TASKS+_STARTUP_LOG+_STARTUP_CENSUS
+    census = _startup_census(arm)
+    tasks = _STARTUP_TASKS+_STARTUP_LOG+census
     if arm in SHIM_ARMS:
-        path = wamr.check_runtime.shim_spec(arm)['path']
-        census = _STARTUP_CENSUS.replace("'shim_path': ''", f"'shim_path': {path!r}")
         tasks = _STARTUP_TASKS+census+"    for pod in q['pods']:\n"+_STARTUP_LOG
     elif arm == 'crun-wamr':
         tasks = tasks.replace('    sandboxes, pids = [], []',
