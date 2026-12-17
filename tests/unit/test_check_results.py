@@ -574,7 +574,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
         from modules.benchmarks.result_bundle import write_result_bundle
         from modules.benchmarks.image_classification.measurements import extract
         from modules.benchmarks.image_classification.runtime import _publisher_metrics
-        from tests.unit.test_owned_plan import pilot_pin_fixture
+        from tests.unit.workload_fixtures import pilot_pin_fixture
         from tests.unit.test_classification_measurements import component, worker
         from tests.unit.test_scoped_image_classification import _publisher_logs
         from tests.unit.test_benchmark_result_bundle import _result

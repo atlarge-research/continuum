@@ -22,37 +22,17 @@ from input.configuration.resolved_lock import load_lock, write_lock
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256
 from resource_manager.owned_plan import ModuleInvocation, PlaybookAction, build_plan, plan_snapshot
 from tests.unit.test_oci_image_identity import WASI_CONFIG, WASI_MANIFEST
+from tests.unit.workload_fixtures import classification_experiment, pinned_classification
 
 
 _ROOT = Path(__file__).resolve().parents[2]
 _CASE = _ROOT / "configs/experiments/parity/qemu_k8s_image/05_kubernetes_image_classification.yaml"
 
 
-def pilot_pin_fixture():
-    """Return synthetic immutable pins without retaining temporary public pilot inputs."""
-    def pin(repository, label):
-        digest = "sha256:" + hashlib.sha256(label.encode()).hexdigest()
-        return {"source_ref": f"{repository}@{digest}", "config_digest": digest}
-
-    kube_names = (
-        "kube-proxy", "kube-controller-manager", "kube-scheduler", "kube-apiserver",
-        "etcd", "coredns", "pause",
-    )
-    kube = {
-        name: pin("registry.k8s.io/" + ("coredns/coredns" if name == "coredns" else name), name)
-        for name in kube_names
-    }
-    benchmark = {
-        name: pin("docker.io/example/image-classification", name)
-        for name in ("publisher", "subscriber")
-    }
-    return kube, benchmark
-
-
 class OwnedPlanTests(unittest.TestCase):
     def test_endpoint_pair_uses_public_assignment_without_role_tag(self):
         """The subscriber target comes from the exact assigned endpoint, not cloud roles."""
-        experiment = self._pinned_experiment()
+        experiment = pinned_classification(self.experiment)
         endpoints = tuple(vm for vm in experiment.infrastructure.resources if vm.tier == "endpoint")
         worker, publisher = endpoints
         selection = replace(experiment.benchmark, assigned_vm_ids=(worker.vm_id,))
@@ -65,12 +45,7 @@ class OwnedPlanTests(unittest.TestCase):
                          [("publisher", (publisher.vm_id,)), ("subscriber", (worker.vm_id,))])
 
     def setUp(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "experiment.yaml"
-            source = yaml.safe_load(_CASE.read_bytes())
-            source["benchmark"]["assign_to"]["match"]["role"] = "worker"
-            path.write_text(yaml.safe_dump(source), encoding="utf-8")
-            self.experiment = resolve_experiment(path)
+        self.experiment = classification_experiment()
         self.k8s, self.endpoint = self.experiment.software
 
     def test_first_slice_has_owned_and_scoped_actions(self):
@@ -93,7 +68,7 @@ class OwnedPlanTests(unittest.TestCase):
 
     def test_wasi_image_callback_preserves_mixed_platform_identity_and_assignment_scope(self):
         """A synthetic descriptor uses the existing API without an installed Wasm module."""
-        experiment = self._pinned_experiment()
+        experiment = pinned_classification(self.experiment)
         leaf = "sha256:" + hashlib.sha256(WASI_MANIFEST).hexdigest()
         config = "sha256:" + hashlib.sha256(WASI_CONFIG).hexdigest()
         source = "docker.io/example/wasm@" + leaf
@@ -129,7 +104,7 @@ class OwnedPlanTests(unittest.TestCase):
 
     def test_wasi_callback_cannot_change_owner_target_authority_or_cross_phase_alias(self):
         """Image platform never grants new action, assignment or alias authority."""
-        experiment = self._pinned_experiment()
+        experiment = pinned_classification(self.experiment)
         leaf = "sha256:" + hashlib.sha256(WASI_MANIFEST).hexdigest()
         source = "docker.io/example/wasm@" + leaf
         for owner, targets, alias, expected in (
@@ -182,23 +157,9 @@ class OwnedPlanTests(unittest.TestCase):
                 replace(experiment, benchmark=replace(experiment.benchmark, descriptor=descriptor))
             )
 
-    def _pinned_experiment(self, experiment=None):
-        kube, vision = pilot_pin_fixture()
-        experiment = self.experiment if experiment is None else experiment
-        k8s, endpoint = experiment.software
-        benchmark = experiment.benchmark
-        return replace(
-            experiment,
-            software=(replace(k8s, config={
-                **k8s.config, "image_pins": kube,
-                "flannel_manifest_sha256": FLANNEL_MANIFEST_SHA256,
-            }), endpoint),
-            benchmark=replace(benchmark, config={**benchmark.config, "image_pins": vision}),
-        )
-
     def test_pilot_images_follow_exact_owned_roles_and_capability_targets(self):
         """Lock every exact role, alias and VM ID in its approved phase."""
-        plan = build_plan(self._pinned_experiment())
+        plan = build_plan(pinned_classification(self.experiment))
         images = [phase.get("images", []) for phase in plan_snapshot(plan)["phases"]]
         self.assertEqual(images[0], [])
         expected_kube = {
@@ -235,7 +196,7 @@ class OwnedPlanTests(unittest.TestCase):
         """The original cloud-cluster selection still narrows workload images by role."""
         experiment = resolve_experiment(_CASE)
         self.assertEqual(experiment.benchmark.assigned_vm_ids, (1, 2))
-        pinned = self._pinned_experiment(experiment)
+        pinned = pinned_classification(experiment)
         plan = build_plan(pinned)
         self.assertEqual(plan.phases[2].actions[0].action.vm_ids, (1, 2, 3, 4))
         self.assertEqual(
@@ -272,7 +233,7 @@ class OwnedPlanTests(unittest.TestCase):
 
     def test_cross_phase_alias_collision_fails_before_staging(self):
         """Require one identity for each local alias across the complete plan."""
-        experiment = self._pinned_experiment()
+        experiment = pinned_classification(self.experiment)
         benchmark = experiment.benchmark
         pin = benchmark.config["image_pins"]["publisher"]
 

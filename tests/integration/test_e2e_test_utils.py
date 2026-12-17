@@ -23,19 +23,17 @@ from scripts.test.support import e2e_utils as test_utils
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from tests.unit import test_empty_runtime as empty_fixture
 from tests.unit import test_pilot_execution as pilot_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture, pinned_classification
 
 
 class CanonicalRunnerEvidenceTests(unittest.TestCase):
     """Use real coordinator phase receipts to check the runner's offline evidence boundary."""
 
     def test_canonical_classification_reads_native_samples_and_keeps_clock_exclusions(self):
-        from tests.unit.test_owned_plan import OwnedPlanTests
         from tests.unit.test_classification_measurements import component, worker
         from tests.unit.test_scoped_image_classification import _publisher_logs
         from modules.benchmarks.image_classification.measurements import extract
-        fixture = OwnedPlanTests()
-        fixture.setUp()
-        experiment = fixture._pinned_experiment()
+        experiment = pinned_classification()
         experiment = replace(experiment, benchmark=replace(experiment.benchmark,
             config={**experiment.benchmark.config, 'frequency': 1, 'duration': 2}))
         prepared = prepare_lock(experiment)
@@ -207,7 +205,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     test_utils.validate_canonical_admissions([selection], manifest)
 
     def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
-        from tests.unit.test_owned_plan import pilot_pin_fixture
         from modules.runtime_dispatch import load_benchmark_runtime
         root = Path(__file__).resolve().parents[2]
         authority = pilot_fixture.PilotExecutionTests()

@@ -27,7 +27,7 @@ from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.runtime_dispatch import SoftwareContext, load_software_runtimes
 from modules.software.kubeedge import runtime as kubeedge_runtime
 from modules.software.kubernetes.runtime_assets import KubernetesAssets, RuntimeImage
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 from tests.unit.test_scoped_software import flannel_fixture
 
 

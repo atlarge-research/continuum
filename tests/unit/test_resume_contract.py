@@ -13,7 +13,7 @@ from input.configuration import resume_contract
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
 class ResumeContractTests(unittest.TestCase):

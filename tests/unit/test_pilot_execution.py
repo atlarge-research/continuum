@@ -47,8 +47,7 @@ from modules.benchmarks.execution import BenchmarkExecution
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import ModuleIdentity
 from input.configuration.descriptor_discovery import ModuleKind
-from tests.unit import test_owned_plan
-from tests.unit import test_ordinary_workload
+from tests.unit.workload_fixtures import OrdinaryWorkload, pinned_classification
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.test_scoped_software import flannel_fixture as _flannel_fixture
 from infrastructure.pinned_image_registry import PreparedImageBatch, StagedImage
@@ -1311,14 +1310,11 @@ class PilotExecutionTests(unittest.TestCase):
 
     def ordinary_endpoint(self, source_ref):
         """Build actual YAML for one endpoint; image pins are offline fixtures only."""
-        fixture = test_ordinary_workload.OrdinaryWorkloadTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = OrdinaryWorkload(self)
         environment = yaml.safe_load((Path(__file__).resolve().parents[2] /
             "configs/profiles/environment/local-qemu-delete-on-exit.yaml").read_bytes())
         environment["provider"]["config"]["base_path"] = str(self.base)
-        environment_path = fixture.directory / "environment.yaml"
-        environment_path.write_text(yaml.safe_dump(environment), encoding="utf-8")
+        environment_path = fixture.write_yaml("environment.yaml", environment)
         fixture.source["use"]["environment"] = str(environment_path)
         fixture.source["infrastructure"]["clusters"] = [
             fixture.source["infrastructure"]["clusters"][1],
@@ -1364,9 +1360,7 @@ class PilotExecutionTests(unittest.TestCase):
         self.base.mkdir(mode=0o711)
         self.evidence = self.base.with_name(self.base.name + '-results')
         self.evidence.mkdir(mode=0o700)
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        experiment = fixture._pinned_experiment()
+        experiment = pinned_classification()
         self.experiment = replace(
             experiment,
             provider=replace(experiment.provider, config={

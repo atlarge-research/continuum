@@ -44,7 +44,7 @@ from modules.software.kubernetes.runtime_assets import (
 )
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
 from resource_manager.owned_plan import build_plan
-from tests.unit import test_owned_plan
+from tests.unit.workload_fixtures import pinned_classification
 
 
 _KUBEADM_ETCD_FALLBACK = (
@@ -218,9 +218,7 @@ class ScopedSoftwareTests(unittest.TestCase):
         self.runner.run_command.assert_not_called()
 
     def setUp(self):
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        self.experiment = fixture._pinned_experiment()
+        self.experiment = pinned_classification()
         self.plan = build_plan(self.experiment)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

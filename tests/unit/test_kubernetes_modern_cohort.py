@@ -14,21 +14,19 @@ from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.software.endpoint_runtime import runtime as endpoint_runtime
 from modules.software.kubernetes import descriptor, runtime, runtime_assets
 from resource_manager.owned_plan import build_plan
-from tests.unit import test_owned_plan
+from tests.unit.workload_fixtures import pilot_pin_fixture, pinned_classification
 
 
 class ModernKubernetesCohortTests(unittest.TestCase):
     """Exercise actual configuration, image planning and base-recipe selection."""
 
     def setUp(self):
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        self.experiment = fixture._pinned_experiment()  # pylint: disable=protected-access
+        self.experiment = pinned_classification()
         self.selection = self.experiment.software[0]
 
     def modern(self):
         """Resolve explicit modern inputs using the real canonical descriptor."""
-        pins, _ = test_owned_plan.pilot_pin_fixture()
+        pins, _ = pilot_pin_fixture()
         config = descriptor.DESCRIPTOR.resolve_options(
             {"kube_version": "v1.35.0", "image_pins": pins}, "fixture", "config",
         )

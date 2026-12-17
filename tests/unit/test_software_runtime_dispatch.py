@@ -25,7 +25,7 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import freeze
 from input.configuration.runtime_receipt import write_private_receipt
 from tests.unit import test_scoped_software as scoped_fixture
-from tests.unit import test_ordinary_workload as ordinary_fixture
+from tests.unit.workload_fixtures import OrdinaryWorkload
 from tests.unit import test_qemu_runtime as qemu_fixture
 from resource_manager.owned_plan import build_plan
 
@@ -475,9 +475,7 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
 
     def test_installed_software_extension_needs_no_core_name_switch(self):
         """A third module supplies its exact origin-bound typed handlers independently."""
-        fixture = ordinary_fixture.OrdinaryWorkloadTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = OrdinaryWorkload(self)
         experiment = fixture.resolve()
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)

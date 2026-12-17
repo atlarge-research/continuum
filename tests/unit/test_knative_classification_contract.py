@@ -12,7 +12,7 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import ModuleIdentity
 from input.configuration.descriptor_discovery import ModuleKind
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 from tests.unit.test_knative_assets import fixture as knative_fixture
 
 from modules.benchmarks.knative_image_classification import contract

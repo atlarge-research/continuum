@@ -15,7 +15,7 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit import test_empty_runtime, test_ops_serverless_retained
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = ROOT / 'configs/experiments'

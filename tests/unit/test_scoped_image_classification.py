@@ -16,7 +16,7 @@ from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
 from input.configuration.resolved_lock import _intent, prepare_lock
 from input.configuration.resolve_experiment import resolve_experiment
-from tests.unit import test_owned_plan as plan_fixture
+from tests.unit.workload_fixtures import pinned_classification
 from tests.unit.test_classification_resources import options as resource_options, cri_record
 from tests.unit.test_benchmark_result_bundle import _result as bundle_result
 
@@ -142,9 +142,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
 
     def test_single_worker_scaling_uses_exact_resolved_participants_and_native_requirements(self):
         """Changing endpoint count must propagate through the real YAML/plan boundary."""
-        fixture = plan_fixture.OwnedPlanTests()
-        fixture.setUp()
-        settings = json.loads(prepare_lock(fixture._pinned_experiment()).serialized)[
+        settings = json.loads(prepare_lock(pinned_classification()).serialized)[
             'payload']['settings']
         experiment, environment, software = _intent(settings)
         for document, kind in ((experiment, 'Experiment'), (environment, 'Environment'),
@@ -245,9 +243,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
 
     def test_pure_preflight_checks_owned_roles_before_deployment(self):
         """A controller assignment cannot become a subscriber execution target."""
-        fixture = plan_fixture.OwnedPlanTests()
-        fixture.setUp()
-        prepared = prepare_lock(fixture._pinned_experiment())
+        prepared = prepare_lock(pinned_classification())
         self.assertIsNone(runtime.preflight(prepared))
         phase = prepared.plan.phases[-1]
         changed = replace(phase, images=tuple(
@@ -259,9 +255,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
             runtime.preflight(replace(prepared, plan=plan))
 
     def test_first_slice_shape_software_and_images_remain_module_owned(self):
-        fixture = plan_fixture.OwnedPlanTests()
-        fixture.setUp()
-        prepared = prepare_lock(fixture._pinned_experiment())
+        prepared = prepare_lock(pinned_classification())
         experiment = prepared.experiment
         worker = next(vm for vm in experiment.infrastructure.resources
                       if vm.tags.get("role") == "worker")

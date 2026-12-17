@@ -17,7 +17,7 @@ import yaml
 from input.configuration.runtime_receipt import canonical_json
 from modules.infrastructure.qemu.placement import HostCapacity
 from projects.course import prepare_seed as seed
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
 _ROOT = Path(__file__).resolve().parents[2]

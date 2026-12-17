@@ -13,7 +13,7 @@ from input.configuration.resolved_lock import prepare_lock
 from modules.benchmarks.image_classification import distributed_runtime, runtime
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit import test_kubeedge_runtime as edge_fixture
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 from tests.unit import test_scoped_image_classification as native_fixture
 from tests.unit.test_classification_resources import cri_record
 

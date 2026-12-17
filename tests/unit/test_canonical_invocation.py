@@ -10,7 +10,7 @@ from unittest.mock import patch
 import continuum
 from modules import pilot_execution
 from modules.infrastructure.qemu import runtime
-from tests.unit import test_owned_plan
+from tests.unit.workload_fixtures import pinned_classification
 
 
 class CanonicalInvocationTests(unittest.TestCase):
@@ -20,10 +20,7 @@ class CanonicalInvocationTests(unittest.TestCase):
         from input.configuration.resolve_experiment import resolve_experiment
         from modules.runtime_dispatch import load_benchmark_runtime
         from scripts.test.support import e2e_utils
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        settings = json.loads(prepare_lock(fixture._pinned_experiment()).serialized)[
+        settings = json.loads(prepare_lock(pinned_classification()).serialized)[
             'payload']['settings']
         experiment, environment, software = _intent(settings)
         experiment.update(kind='ContinuumExperiment', schema_version=1,
@@ -109,10 +106,7 @@ class CanonicalInvocationTests(unittest.TestCase):
                                     handoff={})
 
     def test_allocation_views_do_not_include_base_addresses_in_retained_scope(self):
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        experiment = fixture._pinned_experiment()
+        experiment = pinned_classification()
         experiment = replace(experiment, provider=replace(experiment.provider,
             config={**experiment.provider.config, 'base_path': '/tmp/canonical-view-fixture'}))
         from modules.infrastructure.qemu.placement import HostCapacity
@@ -122,10 +116,7 @@ class CanonicalInvocationTests(unittest.TestCase):
         self.assertLess(launch.workload_addresses, launch.addresses)
 
     def test_preparation_consumes_only_selected_tools_and_derives_route_addresses(self):
-        fixture = test_owned_plan.OwnedPlanTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        original = fixture._pinned_experiment()
+        original = pinned_classification()
         from modules.infrastructure.qemu.placement import HostCapacity
         from infrastructure.qemu.qemu import BaseRecipe
         with tempfile.TemporaryDirectory() as directory:

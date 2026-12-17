@@ -16,8 +16,7 @@ from input.configuration.resolved_lock import load_lock, prepare_lock, write_loc
 from modules.runtime_dispatch import (
     BenchmarkRuntime, load_benchmark_runtime, load_software_runtimes,
 )
-from tests.unit import test_ordinary_workload as ordinary_fixture
-from tests.unit import test_owned_plan as classification_fixture
+from tests.unit.workload_fixtures import OrdinaryWorkload, pinned_classification
 
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -28,9 +27,7 @@ class RuntimeDispatchTests(unittest.TestCase):
     """Only the selected installed sibling can provide an executable runtime."""
 
     def setUp(self):
-        self.fixture = ordinary_fixture.OrdinaryWorkloadTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
+        self.fixture = OrdinaryWorkload(self)
         self.prepared = prepare_lock(self.fixture.resolve())
         self.repo = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.repo)
@@ -76,10 +73,7 @@ class RuntimeDispatchTests(unittest.TestCase):
 
     def test_classification_runtime_loads_its_installed_preflight_binding(self):
         """The same loader admits classification without a procedure-name switch."""
-        # pylint: disable=protected-access
-        fixture = classification_fixture.OwnedPlanTests()
-        fixture.setUp()
-        prepared = prepare_lock(fixture._pinned_experiment())
+        prepared = prepare_lock(pinned_classification())
         runtime = load_benchmark_runtime(prepared, repo_root=_ROOT)
         self.assertEqual(runtime.procedure_id, "image_classification")
 

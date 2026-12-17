@@ -18,7 +18,7 @@ from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from resource_manager.owned_plan import build_plan
 from input.configuration.resolved_lock import prepare_lock
-from tests.unit import test_ordinary_workload as ordinary_fixture
+from tests.unit.workload_fixtures import OrdinaryWorkload
 
 
 TOKEN = "a" * 32
@@ -29,9 +29,7 @@ class OrdinaryRuntimeTests(unittest.TestCase):
     """Simulate Docker responses through the authenticated SSH capture boundary."""
 
     def setUp(self):
-        fixture = ordinary_fixture.OrdinaryWorkloadTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = OrdinaryWorkload(self)
         self.experiment = fixture.resolve()
         self.plan = build_plan(self.experiment)
         self.root = Path(tempfile.mkdtemp())

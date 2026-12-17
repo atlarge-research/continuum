@@ -23,16 +23,14 @@ from modules.benchmarks.text_translation.fixture import FIXTURE, PINS
 from modules.benchmarks.image_classification import runtime as mqtt
 from modules.benchmarks import result_bundle
 from modules.benchmarks.execution import BenchmarkFailure
-from tests.unit import test_owned_plan as plan_fixture
+from tests.unit.workload_fixtures import pinned_classification
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from tests.unit import test_scoped_image_classification as lifecycle_fixture
 
 
 def documents():
     """Use the real closed YAML composition and selected software/image contracts."""
-    fixture = plan_fixture.OwnedPlanTests()
-    fixture.setUp()
-    settings = json.loads(prepare_lock(fixture._pinned_experiment()).serialized)[
+    settings = json.loads(prepare_lock(pinned_classification()).serialized)[
         'payload']['settings']
     experiment, environment, software = _intent(settings)
     for document, kind in ((experiment, 'Experiment'), (environment, 'Environment'),

@@ -16,7 +16,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
 from modules.benchmarks.image_classification import runtime
-from tests.unit import test_owned_plan
+from tests.unit.workload_fixtures import pinned_classification
 from tests.unit.test_classification_resources import options as resource_options
 from tests.unit import test_scoped_image_classification as native_fixture
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
@@ -25,9 +25,7 @@ from modules.benchmarks import result_bundle
 
 def prepared_case(workers, publishers):
     """Compose real source documents; the largest shape requests 51 guests/84 vCPUs."""
-    fixture = test_owned_plan.OwnedPlanTests()
-    fixture.setUp()
-    settings = json.loads(prepare_lock(fixture._pinned_experiment()).serialized)[
+    settings = json.loads(prepare_lock(pinned_classification()).serialized)[
         'payload']['settings']
     experiment, environment, software = _intent(settings)
     for document, kind in ((experiment, 'Experiment'), (environment, 'Environment'),

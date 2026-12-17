@@ -20,7 +20,7 @@ from input.configuration.resolved_lock import (
     write_lock,
 )
 from resource_manager.owned_plan import plan_snapshot
-from tests.unit.test_owned_plan import pilot_pin_fixture
+from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
 ROOT = Path(__file__).resolve().parents[2]
