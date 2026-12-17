@@ -53,6 +53,7 @@ DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baselin
                'submission.json', 'completed.json', 'cleanup.json')
 STARTUP_ROLES = (*ROLES, 'submission.json', startup_clock.ROLE)
 DENSE_400_STARTUP_ROLES = (*DENSE_ROLES, 'dense-worker-headroom.json', startup_clock.ROLE)
+STARTUP_ROLES_BY_COUNT = {10: STARTUP_ROLES, 100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
                       'dense-memory-checkpoints.json')
@@ -958,7 +959,7 @@ def require(condition, message):
         raise ValueError('R12 control: '+message)
 
 
-def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1):
+def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1, pause=None):
     """Select one unique worker metric, waiting only for an absent baseline scrape."""
     while True:
         remaining = deadline-time.monotonic()
@@ -977,7 +978,7 @@ def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1):
         if exact_worker in samples:
             return samples[exact_worker]
         require(baseline, 'current worker metrics missing')
-        time.sleep(min(poll_seconds, remaining))
+        (pause or time.sleep)(min(poll_seconds, remaining))
 
 
 def planned_scope(experiment, plan):
@@ -1521,6 +1522,68 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return job(self.name, self.labels, shared._hostname(self.worker), self.reference,
                    arm=self.arm, count=self.count, memory=self.memory)
 
+    def _write(self, path, raw, *, append=False):
+        with (self.directory/path).open('ab' if append else 'wb') as stream:
+            stream.write(raw)
+
+    def _read(self, path):
+        return (self.directory/path).read_bytes()
+
+    def _capture(self, guest, arguments, payload, timeout, **transport):
+        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
+                str(self.deployment.ssh_key), '--',
+                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+        return execution.capture(argv, payload, timeout, **transport)
+
+    @staticmethod
+    def _pause(seconds):
+        time.sleep(seconds)
+
+    def _stamp(self):
+        return time.monotonic_ns()
+
+    def _submission_clock(self, *, closing):
+        if closing:
+            stamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            return owner_boot(), stamp
+        return owner_boot(), time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+
+    def record_protocol(self, options):
+        """Pin the selected procedure and its qualification limits."""
+        self.save('protocol.json', canonical_json({'kind': {
+            'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
+            'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
+            'crun-wasmer': 'R12CrunWasmerStartupControl',
+            'crun-wasmedge': 'R12CrunWasmEdgeStartupControl',
+            'crun-python': 'R12CrunPythonStartupControl',
+            'shim-wasmer': 'R12WasmerStartupControl',
+            'shim-wasmedge': 'R12WasmEdgeStartupControl',
+            'runc-python': 'R12PythonRuncStartupControl'}[self.arm]
+                if not self.memory else ('R12DenseWamrMemoryDevelopmentPilot'
+                    if self.arm == 'crun-wamr' and self.dense_memory
+                    else 'R12WamrMemoryDevelopmentPilot' if self.arm == 'crun-wamr'
+                    else 'R12CrunWasmEdgeMemoryDevelopmentPilot' if self.arm == 'crun-wasmedge'
+                    else 'R12CrunWasmtimeMemoryDevelopmentPilot' if self.arm == 'crun-wasmtime'
+                    else 'R12DensePythonRuncMemoryDevelopmentPilot' if self.dense_memory
+                    else 'R12PythonRuncMemoryDevelopmentPilot'),
+            'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
+            'job_change': (f'explicit completions={self.count}/backoffLimit=0; '
+                           'no historical workqueue equivalence'),
+            'cohort': ('maintained corrected Kubernetes derivative; '
+                       'not historical runtime binaries')}))
+        self.save('qualification.json', canonical_json({'functional_control_only': True,
+            'clock_qualified': False, 'scientific_qualified': False, 'matrix_qualified': False,
+            'memory_window_qualified': False, 'historical_equivalence': False,
+            'continuous_coverage': False}))
+
+    def pre_pull(self):
+        """Check the selected worker image before taking a baseline."""
+        self.command(self.worker, ('sudo', '-n', 'crictl', 'pull', self.reference), timeout=120)
+        inspected = analysis.decode(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', self.reference)))
+        check_cri_image(inspected, self.reference, self.config_digest)
+        return inspected
+
     def save(self, name, raw, *, producer=False, stream_limit=NATIVE_STREAM_LIMIT):
         """Retain bounded original bytes before interpreting native responses."""
         if self.dense_400 and name in ('running.json', 'loaded.json'):
@@ -1533,7 +1596,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             require(self.native_bytes+len(raw) <= self.native_byte_limit,
                     'native receipt bound exceeded')
             self.native_bytes += len(raw)
-        (self.directory/'benchmark'/name).write_bytes(raw)
+        self._write('benchmark/'+name, raw)
         self.artifacts[name] = 'benchmark/'+name
         return raw
 
@@ -1548,12 +1611,6 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(self.producer_bytes+size <= limit,
                 'Metrics producer receipt bound exceeded')
         self.producer_bytes += size
-
-    def _capture(self, guest, arguments, payload, timeout, **transport):
-        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
-                str(self.deployment.ssh_key), '--',
-                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
-        return execution.capture(argv, payload, timeout, **transport)
 
     def command(self, guest, arguments, *, payload=None, timeout=30, producer=False):
         """Use existing capture and preserve raw streams/status before strict validation."""
@@ -1584,8 +1641,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 self.command_ledger_bytes += len(record)
                 self.native_bytes += len(record)
             path = 'benchmark/'+ledger
-            with (self.directory/path).open('ab') as stream:
-                stream.write(record)
+            self._write(path, record, append=True)
             self.artifacts[ledger] = path
 
         remaining = self.deadline-time.monotonic()
@@ -1626,14 +1682,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                               DENSE_STARTUP_400_PYTHON_GROUP))
         if self.startup_400_timings and not producer and guest == self.worker and timed_python:
             timing = self.startup_400_timings[-1]
-            timing.update(receipt=name, capture_failure=False, capture_begin_ns=time.monotonic_ns())
+            timing.update(receipt=name, capture_failure=False, capture_begin_ns=self._stamp())
         try:
             try:
                 code, output, error = self._capture(
                     guest, arguments, payload, limit_seconds, **transport)
             finally:
                 if timing is not None:
-                    timing['capture_end_ns'] = time.monotonic_ns()
+                    timing['capture_end_ns'] = self._stamp()
         except execution.CaptureFailure as failure:
             if timing is not None:
                 timing['capture_failure'] = True
@@ -1649,7 +1705,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 except (OSError, ValueError) as error:
                     failure.add_note(f'{name}{suffix} unavailable: {error}')
             if timing is not None:
-                timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
+                timing['post_capture_receipts_end_ns'] = self._stamp()
             raise
         if producer:
             record_result(code)
@@ -1658,7 +1714,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         if not producer:
             record_result(code)
         if timing is not None:
-            timing['post_capture_receipts_end_ns'] = time.monotonic_ns()
+            timing['post_capture_receipts_end_ns'] = self._stamp()
         require(type(code) is int and code == 0, 'native command failed')
         if error:
             if guest.vm_id == self.controller.vm_id and arguments[0] == '/usr/bin/kubectl':
@@ -1936,16 +1992,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Keep a confirmed UID for cleanup even when the closing clock read fails."""
         payload = canonical_json(self.request)
         if not self.memory:
-            boot = owner_boot()
-            before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            boot, before = self._submission_clock(closing=False)
         self.attempted = True
         raw = self.owned_job_command('create', 'create', '-f', '-', '-o', 'json', payload=payload)
         created = self.check_job(analysis.decode(raw))
         self.uid = created['metadata']['uid']
         self.job_completions(created)
         if not self.memory:
-            after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-            require(owner_boot() == boot, 'submission owner boot changed')
+            current, after = self._submission_clock(closing=True)
+            require(current == boot, 'submission owner boot changed')
             receipt = {'job_uid': self.uid, 'owner_before_ns': before, 'owner_after_ns': after,
                        'clock': 'CLOCK_MONOTONIC_RAW', 'owner_boot_id': boot,
                        'clock_qualified': False, 'request_sha256': analysis.sha(payload)}
@@ -1975,7 +2030,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 break
             require(not any(pod['status']['phase'] == 'Succeeded' for pod in rows),
                     'container finished before ten concurrent Running Pods')
-            time.sleep(1)
+            self._pause(1)
         else:
             raise TimeoutError('Ten concurrent Running Pods were not observed')
         self.save('running.json', canonical_json(rows))
@@ -1998,7 +2053,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if (succeeded == len(rows) == self.count
                     and all(pod['status']['phase'] == 'Succeeded' for pod in rows)):
                 break
-            time.sleep(1)
+            self._pause(1)
         else:
             raise TimeoutError('Ten initial containers did not complete')
         for pod in rows:
@@ -2271,8 +2326,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require({log[:2] for log in self.startup_logs.values()}.isdisjoint(
             log[:2] for log in child.startup_logs.values()), 'dense startup log reused')
         if self.dense_batches:
-            first = analysis.decode((self.directory/self.dense_batches[0]['proof']['file'])
-                                    .read_bytes())
+            first = analysis.decode(self._read(self.dense_batches[0]['proof']['file']))
             require(child.proof['runtime']['containerd'] == first['runtime']['containerd']
                     and child.proof['runtime'].get('runc') == first['runtime'].get('runc'),
                     'dense runtime daemon or configured runc changed')
@@ -2285,7 +2339,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         for pod in rows:
             uid = pod['metadata']['uid']
             file = child.artifacts[uid+'.started.application.cri']
-            raw = (self.directory/file).read_bytes()
+            raw = self._read(file)
             markers = [(number, line) for number, line in enumerate(raw.splitlines(), 1)
                        if line.split(b' ', 3)[-1] == b'Hello, World!']
             require(len(markers) == 1, 'dense application Start is ambiguous')
@@ -2299,8 +2353,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'clock_qualified': False}
         file = child.artifacts['runtime-proof.json']
         self.dense_batches.append({'pod_uids': sorted(child.cri), 'native': native,
-            'proof': {'file': file, 'sha256': hashlib.sha256((self.directory/file).read_bytes())
-                       .hexdigest()}})
+            'proof': {'file': file, 'sha256': analysis.sha(self._read(file))}})
         self.cri.update(child.cri)
         self.dense_processes.update(process_keys)
         self.dense_starts.update(starts)
@@ -2493,7 +2546,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 require(self.application_log(pod) == ['Hello, World!', 'Sleeping for 60 seconds',
                         goodbye], 'dense completed application markers differ')
                 path = self.artifacts[uid+'.completed.application.cri']
-                raw = (self.directory/path).read_bytes()
+                raw = self._read(path)
                 markers = [line for line in raw.splitlines()
                            if line.split(b' ', 3)[-1] == b'Hello, World!']
                 require(len(markers) == 1 and hashlib.sha256(markers[0]).hexdigest() ==
@@ -2509,12 +2562,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def timed_startup_bind(self, rows, pod_list):
         """Retain the owner bracket for an attempted Python400 binding."""
         timing = {'preceding_pod_list': pod_list, 'pods': len(rows),
-                  'bind_begin_ns': time.monotonic_ns()}
+                  'bind_begin_ns': self._stamp()}
         self.startup_400_timings.append(timing)
         try:
             self.dense_bind(rows)
         finally:
-            timing['bind_end_ns'] = time.monotonic_ns()
+            timing['bind_end_ns'] = self._stamp()
 
     def execute_dense(self):
         """Bind each newly Running initial Pod; concurrency and calibrated timing stay separate."""
@@ -2542,7 +2595,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 # After all initial tasks are bound, retain small Job readbacks during the
                 # sleep hold; terminal success still requires a fresh full Pod snapshot.
                 if len(self.cri) == self.count and succeeded < self.count:
-                    time.sleep(1)
+                    self._pause(1)
                     continue
                 rows = self.pods()
                 pod_list = f'command-{self.serial:04d}'
@@ -2550,7 +2603,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 for pod in rows:
                     if running_container(pod) and pod['metadata']['uid'] not in self.cri:
                         pending.append(pod)
-                snapshots.append({'owner_monotonic_ns': time.monotonic_ns(),
+                snapshots.append({'owner_monotonic_ns': self._stamp(),
                     'observed': len(rows), 'running': sum(row['status']['phase'] == 'Running'
                                                        for row in rows),
                     'bound': len(self.cri), 'completed': sum(row['status']['phase'] == 'Succeeded'
@@ -2587,7 +2640,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                         'pod_uids': sorted(completed),
                         'applications_completed': self.completed}))
                     return
-                time.sleep(1)
+                self._pause(1)
             raise TimeoutError('Dense initial workload did not complete')
         except BaseException as error:
             primary = error
@@ -2957,7 +3010,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         names = set(self.pod_uids) if phase == 'loaded' else set()
         worker = shared._hostname(self.worker)
         deadline = min(self.deadline, time.monotonic()+20)
-        node = worker_metrics(self.kube, worker, deadline, baseline=phase == 'baseline')
+        node = worker_metrics(self.kube, worker, deadline, baseline=phase == 'baseline',
+                              pause=self._pause)
         while True:
             pods = analysis.decode(self.kube('get', '--raw',
                                        '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
@@ -2968,7 +3022,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             current = self.pods()
             require(len(current) == 10 and all(map(running_container, current)),
                     'Pod metrics unavailable during concurrent Running interval')
-            time.sleep(1)
+            self._pause(1)
         free = self.command(self.worker, ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes'))
         self.command(self.worker, ('/usr/bin/cat', '/proc/meminfo'))
         observation = resource_observation(node, pods, free, worker, names)
@@ -3228,7 +3282,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     proofs = (proof for proof in (self.proof, self.cleanup_rebind)
                               if proof is not None)
                     if not all(self.cleanup_processes_gone(proof) for proof in proofs):
-                        time.sleep(.5)
+                        self._pause(.5)
                         continue
                     require(not (self.memory and self.arm == 'crun-wasmtime'
                                  and self.proof is None),
@@ -3238,7 +3292,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     self.save('cleanup.json', canonical_json({'job_uid': self.uid,
                         'pod_uids': self.pod_uids, 'sandbox_ids': sorted(owned), 'absent': True}))
                     return
-            time.sleep(.5)
+            self._pause(.5)
         raise TimeoutError('Owned Job/Pod/sandbox cleanup is unverified')
 
     def cleanup_processes_gone(self, proof):
@@ -3300,12 +3354,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                                         for row in self.cleanup_rebind['pods'].values())
                         if dense_owned_containers(active, self.name, set(self.pod_uids.values()),
                                                   owned, cids):
-                            time.sleep(1)
+                            self._pause(1)
                             continue
                         absence['containers'] = f'command-{self.serial:04d}'
                     all_gone = True
                     for batch in self.dense_batches:
-                        raw = (self.directory/batch['proof']['file']).read_bytes()
+                        raw = self._read(batch['proof']['file'])
                         require(hashlib.sha256(raw).hexdigest() == batch['proof']['sha256'],
                                 'dense cleanup proof changed')
                         proof = analysis.decode(raw)
@@ -3330,14 +3384,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             cleanup['unverified_process_pods'] = self.count-len(self.cri)
                         self.save('cleanup.json', canonical_json(cleanup))
                         return
-            time.sleep(1 if addon_400 or self.wasmedge_startup_100 else .5)
+            self._pause(1 if addon_400 or self.wasmedge_startup_100 else .5)
         raise TimeoutError('Dense owned Job/Pod/sandbox/process cleanup is unverified')
 
     def dense_alternate_absence(self):
         """Link a failed binding generation to its saved proof and native absence command."""
         path = self.cleanup_rebind_artifact
         require(path is not None, 'alternate WAMR native proof artifact is unavailable')
-        raw = (self.directory/path).read_bytes()
+        raw = self._read(path)
         require(raw == canonical_json(self.cleanup_rebind), 'alternate WAMR native proof changed')
         return {'file': path, 'sha256': hashlib.sha256(raw).hexdigest(),
                 'receipt': f'command-{self.serial:04d}'}
@@ -3375,6 +3429,16 @@ def dense_cleanup_payload(proof):
     return canonical_json({'action': 'gone', 'processes': processes})
 
 
+def _workload_images(experiment, plan, deployment, staged, forwards):
+    """Match the planned controller and worker to the staged workload image."""
+    owner, controller, worker, declarations = planned_scope(experiment, plan)
+    platform = ('linux/amd64' if experiment.benchmark.config['arm'] in
+                ('runc-python', 'crun-python') else 'wasi/wasm')
+    guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
+                                         owner, declarations, expected_platform=platform)
+    return guests[controller], guests[worker], declarations['worker'], bound['worker'][1]
+
+
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Run the selected R12 control through the normal benchmark boundary."""
     # Established dispatcher interface.
@@ -3389,20 +3453,14 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     try:
         directory = Path(directory)
         require(re.fullmatch('[0-9a-f]{32}', directory.name), 'invalid invocation token')
-        owner, controller, worker, declarations = planned_scope(experiment, plan)
-        guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
-            owner, declarations, expected_platform=(
-                'wasi/wasm' if experiment.benchmark.config['arm'] not in (
-                    'runc-python', 'crun-python')
-                else 'linux/amd64'))
-        image = bound['worker'][1]
+        controller, worker, declaration, image = _workload_images(
+            experiment, plan, deployment, staged, forwards)
         count = experiment.benchmark.config['pods']
-        capture_option = {100: metrics_producer.DENSE_OPTION, 400: R12_DENSE_400_OPTION}.get(
-            count, 'r12_selection_capture')
-        producer_image = metrics_producer.bind_image(
-            experiment, plan, staged, forwards, capture_option=capture_option)
+        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards,
+            capture_option={100: metrics_producer.DENSE_OPTION, 400: R12_DENSE_400_OPTION}.get(
+                count, 'r12_selection_capture'))
         (directory/'benchmark').mkdir(mode=0o700)
-        run = _Run(directory, deployment, guests[controller], guests[worker],
+        run = _Run(directory, deployment, controller, worker,
                    image.immutable_ref, image.identity.config_digest,
                    count=count,
                    memory=experiment.benchmark.config['pass'] == 'memory',
@@ -3419,44 +3477,16 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         if run.dense_memory and producer_image is not None:
             run.dense_producer = True
             dense_capture = metrics_producer.DenseCapture(run, *producer_image)
-        options = {key: experiment.benchmark.config[key] for key in OPTIONS}
-        run.save('protocol.json', canonical_json({'kind': {
-            'crun-wamr': 'R12WamrStartupControl', 'shim-wasmtime': 'R12WasmtimeStartupControl',
-            'crun-wasmtime': 'R12CrunWasmtimeStartupControl',
-            'crun-wasmer': 'R12CrunWasmerStartupControl',
-            'crun-wasmedge': 'R12CrunWasmEdgeStartupControl',
-            'crun-python': 'R12CrunPythonStartupControl',
-            'shim-wasmer': 'R12WasmerStartupControl',
-            'shim-wasmedge': 'R12WasmEdgeStartupControl',
-            'runc-python': 'R12PythonRuncStartupControl'}[run.arm]
-                if not run.memory else ('R12DenseWamrMemoryDevelopmentPilot'
-                    if run.arm == 'crun-wamr' and run.dense_memory
-                    else 'R12WamrMemoryDevelopmentPilot' if run.arm == 'crun-wamr'
-                    else 'R12CrunWasmEdgeMemoryDevelopmentPilot' if run.arm == 'crun-wasmedge'
-                    else 'R12CrunWasmtimeMemoryDevelopmentPilot' if run.arm == 'crun-wasmtime'
-                    else 'R12DensePythonRuncMemoryDevelopmentPilot' if run.dense_memory
-                    else 'R12PythonRuncMemoryDevelopmentPilot'),
-            'options': options, 'preparation': 'verified pre-pull only; no warmup workload',
-            'job_change': (f'explicit completions={run.count}/backoffLimit=0; '
-                           'no historical workqueue equivalence'),
-            'cohort': ('maintained corrected Kubernetes derivative; '
-                       'not historical runtime binaries')}))
-        run.save('qualification.json', canonical_json({'functional_control_only': True,
-            'clock_qualified': False, 'scientific_qualified': False, 'matrix_qualified': False,
-            'memory_window_qualified': False, 'historical_equivalence': False,
-            'continuous_coverage': False}))
+        run.record_protocol({key: experiment.benchmark.config[key] for key in OPTIONS})
         status = 'launch_failed'
         nodes = run.node_identities()
-        run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
-        inspected = analysis.decode(run.command(run.worker,
-            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
-        check_cri_image(inspected, run.reference, run.config_digest)
-        images = ({'role': 'worker', 'vm_id': worker,
-            'source_ref': declarations['worker'].source_ref,
+        inspected = run.pre_pull()
+        images = ({'role': 'worker', 'vm_id': worker.vm_id,
+            'source_ref': declaration.source_ref,
             'manifest_digest': image.identity.manifest_digest,
             'config_digest': image.identity.config_digest, 'staged_ref': image.immutable_ref,
             'observed_image_id': inspected['status']['id']},)
-        placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': run.worker.name,
+        placements = ({'role': 'worker', 'vm_id': worker.vm_id, 'guest_name': worker.name,
                        'runtime_node': shared._hostname(run.worker)},)
         if producer_image is not None and dense_capture is None:
             producer_before = metrics_producer.capture(run, *producer_image)
@@ -3473,8 +3503,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             run.execute()
         run.node_identities()
         if producer_image is not None and dense_capture is None:
-            producer_after = metrics_producer.capture(run, *producer_image)
-            producer = metrics_producer.reconcile(producer_before, producer_after)
+            producer = metrics_producer.reconcile(
+                producer_before, metrics_producer.capture(run, *producer_image))
             run.save('producer-selection.json', canonical_json(producer), producer=True)
         if dense_capture is not None:
             dense_capture.observe('after')
@@ -3519,7 +3549,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     if experiment.benchmark.config['pass'] == 'memory':
         roles = {100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}.get(count, MEMORY_ROLES)
     else:
-        roles = {100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}.get(count, STARTUP_ROLES)
+        roles = STARTUP_ROLES_BY_COUNT.get(count, STARTUP_ROLES)
     if dense_capture is not None:
         roles = (*roles, metrics_producer.DENSE_ROLE)
     elif producer_image is not None:

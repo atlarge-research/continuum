@@ -245,26 +245,35 @@ def load_lock(
     """Replay with installed descriptors and the original source context, entirely offline."""
     path = Path(path)
     document = read_json_object(path, f"schema v{_VERSION} lock")
+    return replay_lock(document, label=str(path), descriptors=descriptors)
+
+
+def replay_lock(
+    document: dict, *, label: str = "lock", descriptors: DescriptorRegistry | None = None
+) -> tuple[ResolvedExperiment, ExecutionPlan]:
+    """Recompute an already decoded lock without opening its original path."""
+    if not isinstance(document, dict):
+        raise ValueError(f"{label}: lock must be a mapping")
     if document.get("kind") != _KIND:
-        raise ValueError(f"{path}: expected kind {_KIND}")
+        raise ValueError(f"{label}: expected kind {_KIND}")
     version = document.get("schema_version")
     if type(version) is not int or version != _VERSION:
-        raise ValueError(f"{path}: unsupported lock schema_version; expected {_VERSION}")
+        raise ValueError(f"{label}: unsupported lock schema_version; expected {_VERSION}")
     payload = document.get("payload")
     if not isinstance(payload, dict):
-        raise ValueError(f"{path}: lock payload must be a mapping")
+        raise ValueError(f"{label}: lock payload must be a mapping")
     actual = hashlib.sha256(_canonical(payload)).hexdigest()
     if document.get("payload_sha256") != actual:
-        raise ValueError(f"{path}: lock payload checksum mismatch")
+        raise ValueError(f"{label}: lock payload checksum mismatch")
     sources = _read_sources(payload.get("sources"))
     try:
         experiment, environment, software = _intent(payload["settings"])
     except (KeyError, TypeError) as exc:
-        raise ValueError(f"{path}: invalid lock settings") from exc
+        raise ValueError(f"{label}: invalid lock settings") from exc
     resolved = resolve_documents(
         experiment, environment, software, sources, descriptors=descriptors
     )
     recomputed = prepare_lock(resolved)
     if _canonical(document) + b"\n" != recomputed.serialized:
-        raise ValueError(f"{path}: lock differs from recomputed settings or plan")
+        raise ValueError(f"{label}: lock differs from recomputed settings or plan")
     return resolved, recomputed.plan

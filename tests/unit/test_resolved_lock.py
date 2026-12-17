@@ -16,6 +16,7 @@ from input.configuration.resolved_lock import (
     LockDurabilityError,
     load_lock,
     prepare_lock,
+    replay_lock,
     write_lock,
 )
 from resource_manager.owned_plan import plan_snapshot
@@ -63,6 +64,23 @@ class ResolvedLockTests(unittest.TestCase):
         encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
         document["payload_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
         self.lock_path.write_text(json.dumps(document), encoding="utf-8")
+
+    def test_document_replay_recomputes_plan_without_rereading_paths(self):
+        """A rehashed plan must still match the one derived from the portable settings."""
+        prepared = prepare_lock(self.resolve())
+        document = json.loads(prepared.serialized)
+        with patch("input.configuration.resolved_lock.read_json_object",
+                   side_effect=AssertionError("unexpected path read")):
+            experiment, plan = replay_lock(document)
+        self.assertEqual(prepared.serialized, prepare_lock(experiment).serialized)
+        self.assertEqual(plan_snapshot(plan), plan_snapshot(prepared.plan))
+        with self.assertRaisesRegex(ValueError, "portable.*mapping"):
+            replay_lock([], label="portable")
+        document["payload"]["plan"]["targets"] = []
+        self.lock_path.parent.mkdir()
+        self.rewrite_with_checksum(document)
+        with self.assertRaisesRegex(ValueError, "portable.*recomputed"):
+            replay_lock(document, label="portable")
 
     def test_explicit_qemu_placement_survives_lock_replay_and_binds_resume_identity(self):
         """Changing an admitted owner cannot silently resume a different deployment."""
