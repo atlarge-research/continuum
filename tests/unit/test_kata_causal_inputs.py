@@ -6,6 +6,7 @@ from copy import deepcopy
 import contextlib
 import io
 import json
+import math
 import os
 from pathlib import Path
 import tempfile
@@ -165,12 +166,22 @@ class KataResourceInputTests(unittest.TestCase):  # pylint: disable=too-many-pub
         with (patch.object(timing_inputs.clock, 'Window') as create,
               patch.object(timing_inputs.threading, 'Timer')):
             resources.start_clock_window()
-            interval = create.call_args.kwargs['sample_interval']
-            self.assertEqual(interval, .1)
-            self.assertTrue(create.call_args.kwargs['resource'])
+            options = create.call_args.kwargs
+            self.assertEqual(options['sample_interval'], .1)
+            self.assertEqual(options.get('initial_sampling'), (.020, 90))
+            self.assertTrue(options['resource'])
+        self.assertEqual(timing_inputs.RESOURCE_SETTLE_SECONDS, 45)
         self.assertEqual(timing_inputs.RESOURCE_SAMPLE_SECONDS, 45)
+        self.assertEqual(timing_inputs.RESOURCE_CLOCK_SECONDS, 900)
         clock = timing_inputs.clock
-        count = int(clock.R04_RESOURCE_OBSERVER_SECONDS / interval) + 2
+        self.assertEqual(clock.R04_RESOURCE_OBSERVER_SECONDS, 960)
+        fast, duration = options['initial_sampling']
+        interval = options['sample_interval']
+        observer = clock._Observer([], {}, {}, **options)
+        self.assertEqual(observer._wait_interval(duration - .001), fast)
+        self.assertEqual(observer._wait_interval(duration), interval)
+        count = (math.ceil(duration / fast)
+                 + math.ceil((clock.R04_RESOURCE_OBSERVER_SECONDS - duration) / interval) + 2)
         self.assertLess(count, 20_000)
         # Upper-width IDs, canonical guest boot UUID and 19-digit clock operands.
         stamp = 2**63-1

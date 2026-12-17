@@ -4,6 +4,13 @@
   "updated": "2026-12-17",
   "entries": [
     {
+      "surface": "modules/benchmarks/empty_kata/timing_inputs.py",
+      "functions": ["Resources.start_clock_window"],
+      "test_paths": ["tests/unit/test_kata_causal_inputs.py", "tests/unit/test_empty_clock.py"],
+      "success": "R04 baseline and steady observer spacing fit the complete count and byte budgets",
+      "failure": "Clock startup failure, exceeded deadline or missing owner brackets hold timing"
+    },
+    {
       "surface": "modules/pilot_execution.py",
       "functions": ["prepare_invocation", "run_pilot", "_invocation"],
       "test_paths": ["tests/unit/test_canonical_invocation.py", "tests/unit/test_pilot_execution.py", "tests/unit/test_pilot_cli.py"],

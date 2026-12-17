@@ -331,7 +331,7 @@ class Resources:  # pylint: disable=too-many-instance-attributes
         return observations
 
     def start_clock_window(self):
-        """Observe both guest clocks every 100 ms plus request time during collection."""
+        """Sample faster around the baseline before causal clock coverage begins."""
         self.clock_deadline = time.monotonic()+RESOURCE_CLOCK_SECONDS
         try:
             guests = []
@@ -342,7 +342,7 @@ class Resources:  # pylint: disable=too-many-instance-attributes
             self.clock_window = clock.Window(self.driver.deployment, guests,
                 self.driver.directory.name,
                 lambda name, raw: self.driver.save('resource-'+name, raw),
-                sample_interval=.1, resource=True)
+                sample_interval=.1, initial_sampling=(.020, 90), resource=True)
             self.clock_window.start()
             delay = max(0, self.clock_deadline-time.monotonic())
             self.clock_timer = threading.Timer(delay, self.expire_clock_window,
