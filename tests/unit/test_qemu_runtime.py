@@ -35,6 +35,7 @@ from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
 from modules.software.kubernetes.runtime import base_recipe as kubernetes_base_recipe
 from modules.software.observability.descriptor import DESCRIPTOR as OBSERVABILITY
+from tests.unit.pilot_fixtures import pilot_case
 
 
 _COMMON = "playbooks/infrastructure/common_base_install.yml"
@@ -803,10 +804,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 metadata()
 
     def test_endpoint_only_request_has_no_cloud_base_or_orchestrator(self):
-        from tests.unit import test_pilot_execution as coordinator_fixture
-        fixture = coordinator_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         fixture.ordinary_endpoint("docker.io/library/busybox@sha256:" + "a" * 64)
         experiment = fixture.experiment
         recipes = fixture.recipes()

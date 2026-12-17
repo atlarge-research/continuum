@@ -17,19 +17,17 @@ from uuid import UUID, uuid4
 
 from scripts.test import check_results, static_audit
 from scripts.test.support import e2e_utils
+from tests.unit.pilot_fixtures import pilot_case
 
 
 class CanonicalReleaseEvidenceTests(unittest.TestCase):
     """Exercise saved normal-producer receipts at the release-reader boundary."""
 
     def phase(self, *, network=False, stderr=""):
-        from tests.unit.test_pilot_execution import PilotExecutionTests
         from input.configuration.resolve_experiment import resolve_experiment
         from input.configuration.resolved_lock import prepare_lock
 
-        fixture = PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         original = fixture.fresh_case(software=False, delete=True, network=network)
         private = original.with_name("operator.yaml")
         private.write_bytes(original.read_bytes())
@@ -314,13 +312,10 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
             check_results.read_summary(fixture.root, report)
 
     def test_actual_retained_chain_is_immutable_and_final_transaction_is_required(self):
-        from tests.unit.test_pilot_execution import PilotExecutionTests
         from input.configuration.resolved_lock import load_lock, prepare_lock
         from input.configuration.runtime_receipt import canonical_json
 
-        fixture = PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         result_path = fixture.benchmark_continuation(producer="retained", produce_entries=True)
         entries = []
         final = result_path.parent

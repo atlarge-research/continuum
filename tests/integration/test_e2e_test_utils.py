@@ -22,7 +22,7 @@ from modules.benchmarks.result_bundle import write_result_bundle
 from scripts.test.support import e2e_utils as test_utils
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from tests.unit import test_empty_runtime as empty_fixture
-from tests.unit import test_pilot_execution as pilot_fixture
+from tests.unit.pilot_fixtures import pilot_case
 from tests.unit.workload_fixtures import pilot_pin_fixture, pinned_classification
 
 
@@ -146,9 +146,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
     def test_standalone_network_and_monitoring_admit_only_equivalent_private_cases(self):
         """Check the real selections with controlled local tools and no live guests."""
         root = Path(__file__).resolve().parents[2]
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         self.enterContext(mock.patch.object(yaml_io.Path, 'home', return_value=fixture.root))
@@ -207,9 +205,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
     def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
         from modules.runtime_dispatch import load_benchmark_runtime
         root = Path(__file__).resolve().parents[2]
-        authority = pilot_fixture.PilotExecutionTests()
-        authority.setUp()
-        self.addCleanup(authority.doCleanups)
+        authority = pilot_case(self)
         self.enterContext(mock.patch('modules.pilot_execution.RegctlTransport'))
         self.enterContext(mock.patch('modules.pilot_execution._read_flannel', return_value=b'fixture'))
         with tempfile.TemporaryDirectory() as temporary:
@@ -329,9 +325,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 test_utils.load_test_manifest(str(path.parent / 'missing.json'))
 
     def test_retained_producer_snapshot_binds_current_receipt_and_detects_corruption(self):
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         # Use the actual three-leg coordinator fixture, including both retained producers.
         result = fixture.benchmark_continuation(producer='retained', produce_entries=True)
         _events, _root, _state, previous = fixture.continuation
@@ -348,9 +342,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             read_retained_phase_result(previous, prepared, run_id=previous.name)
 
     def _fresh_phase(self):
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=True)
         prepared = prepare_lock(resolve_experiment(source))
         completed = fixture.invoke(installed_runtime=True, source=source)
@@ -465,9 +457,7 @@ class RunnerUtilityTests(unittest.TestCase):
 
     def test_provider_filter_resolves_composed_inputs_and_their_private_mappings(self):
         """Keep valid private mappings and surface broken selections before any launch."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case()
         cases = fixture.root / "cases"
         cases.mkdir()

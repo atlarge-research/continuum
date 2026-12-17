@@ -10,6 +10,7 @@ from unittest.mock import patch
 import continuum
 from modules import pilot_execution
 from modules.infrastructure.qemu import runtime
+from tests.unit.pilot_fixtures import pilot_case
 from tests.unit.workload_fixtures import pinned_classification
 
 
@@ -41,11 +42,8 @@ class CanonicalInvocationTests(unittest.TestCase):
 
     def test_public_unspecified_attachment_accepts_explicit_mcs_values_but_constraints_reject(self):
         import yaml
-        from tests.unit import test_pilot_execution
         from scripts.test.support import e2e_utils
-        fixture = test_pilot_execution.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         actual = fixture.fresh_case()
         public = fixture.root/'public.yaml'
         document = yaml.safe_load(actual.read_bytes())

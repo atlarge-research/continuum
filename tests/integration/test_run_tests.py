@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from scripts.test import run_tests as run_tests_module
-from tests.unit import test_pilot_execution as pilot_fixture
+from tests.unit.pilot_fixtures import pilot_case
 
 
 def _wait_for_path(path, timeout=2.0):
@@ -589,9 +589,7 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_canonical_case_uses_same_popen_with_real_cli_nonce_receipt_and_no_overrides(self):
         """Exercise real admission/CLI/receipts with only infrastructure effects mocked."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=True)
         original = source.read_bytes()
 
@@ -614,9 +612,7 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertEqual(source.read_bytes(), original)
 
     def test_manifest_selects_private_copy_with_actual_admission_and_current_cli_receipt(self):
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         selection = fixture.fresh_case(software=False, delete=True)
         source = selection.with_name('operator-copy.yaml')
         source.write_bytes(selection.read_bytes())
@@ -669,9 +665,7 @@ class RunSingleTestTests(unittest.TestCase):
             root = Path(temporary)
             fixtures, admissions = {}, {}
             for _index in range(3):
-                fixture = pilot_fixture.PilotExecutionTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = pilot_case(self)
                 source = fixture.fresh_case(software=False, delete=True)
                 fixtures[str(source)] = fixture
                 admissions[str(source)] = {'experiment': str(source)}
@@ -710,9 +704,7 @@ class RunSingleTestTests(unittest.TestCase):
             with self.subTest(problem=problem):
                 selections, entries = [], {}
                 for _index in range(3):
-                    fixture = pilot_fixture.PilotExecutionTests()
-                    fixture.setUp()
-                    self.addCleanup(fixture.doCleanups)
+                    fixture = pilot_case(self)
                     source = fixture.fresh_case()
                     selections.append(str(source))
                     entries[str(source)] = {"experiment": str(source)}
@@ -770,9 +762,7 @@ class RunSingleTestTests(unittest.TestCase):
         """Disallow silent input rewriting and legacy evidence-policy substitution."""
         for kind in ('override', 'criteria', 'nested-network', 'nested-markers', 'malformed'):
             with self.subTest(kind=kind):
-                fixture = pilot_fixture.PilotExecutionTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = pilot_case(self)
                 source = fixture.fresh_case(software=False, delete=True)
                 config = {'success_detection': {'required_stdout_markers': ['legacy']}}
                 if kind.startswith('nested'):
@@ -791,9 +781,7 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_legacy_evidence_criteria_are_rejected_even_for_software(self):
         """A stale requirement must never turn into an unchecked success."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=True)
         config = {'success_detection': {'infra_only_override': {
             'require_network_validation_results': True}}}
@@ -805,9 +793,7 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_invalid_mapped_provider_input_is_an_actionable_cli_error(self):
         """Neither YAML syntax nor malformed fields should escape as a traceback."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case()
         private = fixture.root / "private.yaml"
         manifest = fixture.root / "manifest.json"
@@ -833,9 +819,7 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_single_config_cannot_ignore_a_mismatched_provider(self):
         """An explicit provider filter also applies to the single-input CLI."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case()
         with (
             mock.patch.object(sys, "argv", ["run_tests.py", "--config", str(source),
@@ -852,9 +836,7 @@ class RunSingleTestTests(unittest.TestCase):
 
     def test_delete_request_must_match_the_composed_experiment(self):
         """The runner must never rewrite the input to force teardown."""
-        fixture = pilot_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(delete=False)
         original = source.read_bytes()
         with mock.patch.object(subprocess, "Popen") as popen:

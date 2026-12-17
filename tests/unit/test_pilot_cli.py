@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 import continuum
 from input import input as legacy_input
-from tests.unit import test_pilot_execution as coordinator_fixture
+from tests.unit.pilot_fixtures import pilot_case
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
@@ -51,9 +51,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
     def test_canonical_cli_refuses_retired_run_flags_before_invocation(self):
         import yaml
 
-        fixture = coordinator_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=False)
         original = yaml.safe_load(source.read_text())
         for key in ("dry_run", "clean"):
@@ -87,9 +85,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
 
     def test_runner_cli_handoff_publishes_exact_nonce_and_real_fresh_phase_receipt(self):
         """The existing admitted CLI publishes the runner-selected invocation ID."""
-        fixture = coordinator_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=True)
         prepared = prepare_lock(resolve_experiment(source))
         nonce = 'a0000000000040008000000000000001'
@@ -106,9 +102,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
     def test_positional_retained_benchmark_reports_real_portable_acceptance(self):
         for delete in (False, True):
             with self.subTest(delete=delete):
-                fixture = coordinator_fixture.PilotExecutionTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = pilot_case(self)
                 with patch.object(legacy_input, "start") as legacy:
                     self.assertEqual(fixture.benchmark_continuation(
                         ordinary=True, delete=delete, cli=True), 0)
@@ -117,9 +111,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         for software in (False, True):
             for delete in (False, True):
                 with self.subTest(software=software, delete=delete):
-                    fixture = coordinator_fixture.PilotExecutionTests()
-                    fixture.setUp()
-                    self.addCleanup(fixture.doCleanups)
+                    fixture = pilot_case(self)
                     source = fixture.fresh_case(software=software, delete=delete)
                     with patch.object(legacy_input, 'start') as legacy:
                         self.assertEqual(fixture.invoke(installed_runtime=True, source=source,
@@ -142,9 +134,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
                     fixture.effects['RegctlTransport'].assert_not_called()
 
     def test_fresh_phase_report_requires_matching_saved_lock_state_and_policy(self):
-        fixture = coordinator_fixture.PilotExecutionTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = pilot_case(self)
         source = fixture.fresh_case(software=True, delete=False)
         result = fixture.invoke(installed_runtime=True, source=source)
         receipt = result.directory / 'phase_leg.json'
@@ -182,9 +172,7 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
     def test_positional_cli_runs_one_endpoint_selected_ordinary_runtime_offline(self):
         for repository in ("docker.io/redplanet00/ordinary-fixture", "docker.io/library/busybox"):
             with self.subTest(repository=repository):
-                fixture = coordinator_fixture.PilotExecutionTests()
-                fixture.setUp()
-                self.addCleanup(fixture.doCleanups)
+                fixture = pilot_case(self)
                 source = fixture.ordinary_endpoint(repository + "@sha256:" + "a" * 64)
                 with (
                     patch.object(continuum, "_report_pilot_result", return_value=0) as report,
