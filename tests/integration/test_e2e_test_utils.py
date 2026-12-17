@@ -170,7 +170,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 if not network:
                     names += ['regctl', 'flannel_manifest']
                 config.update(base_path=str(fixture.base), delete_on_exit=network,
-                              tools={name: fixture.raw[name] for name in names})
+                              tools=fixture.tools(*names))
                 private_env = fixture.root / 'local-environment.yaml'
                 private_env.write_text(yaml.safe_dump(environment))
                 document['use']['environment'] = './'+private_env.name
@@ -229,8 +229,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     tool_names = ('guest_python_bundle', 'guest_python_manifest')
                     if document['use']['software'] != 'operational-none':
                         tool_names += ('regctl', 'flannel_manifest')
-                    environment['provider']['config']['tools'] = {
-                        key: authority.raw[key] for key in tool_names}
+                    environment['provider']['config']['tools'] = authority.tools(*tool_names)
                     software_name = document['use']['software']
                     software = (yaml.safe_load(none.read_bytes()) if software_name == 'operational-none'
                                 else yaml.safe_load((root / 'configs/profiles/software' /
@@ -294,7 +293,7 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             self.assertEqual(policies, [False, False, True])
             self.assertEqual(len(set(fingerprints)), 1)
             test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
-            # A fully valid later admission for another empty base still cannot seed this chain.
+            # A later leg cannot change the workspace selected by this chain.
             final = next(reversed(chain))
             copy = Path(chain[final]['experiment'])
             document = yaml.safe_load(copy.read_bytes())
@@ -304,10 +303,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             other_base.mkdir(mode=0o711)
             environment['provider']['config']['base_path'] = str(other_base)
             environment_path.write_text(yaml.safe_dump(environment))
-            admission_path = authority.root / 'other-admission.json'
-            admission_path.write_text(json.dumps({**authority.raw, 'base_path': str(other_base)}))
-            admission_path.chmod(0o600)
-            # The changed composed environment alone must reject this chain.
             with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
                 test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
 

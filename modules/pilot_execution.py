@@ -7,7 +7,6 @@ from contextlib import contextmanager, ExitStack
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
-from ipaddress import IPv4Address
 import json
 import logging
 import os
@@ -62,7 +61,6 @@ from modules.runtime_dispatch import (
     load_software_runtimes, software_action_groups, RetainedSoftwareEvidence,
 )
 
-_ADMISSION_LIMIT = 64 * 1024
 _REGISTRY_PORT = 5000
 _MAX_DECLARED_BLOB_BYTES = 8 * 1024**3
 _PHASES = ("infrastructure", "software", "benchmark")
@@ -181,12 +179,6 @@ def _canonical_path(value, label) -> Path:
     return path
 
 
-def _ipv4(value) -> str:
-    if not isinstance(value, str) or str(IPv4Address(value)) != value:
-        raise ValueError("pilot network admission requires canonical IPv4 addresses")
-    return value
-
-
 def _validate_host(admission: PilotAdmission) -> None:
     current_machine_id = Path("/etc/machine-id").read_text(encoding="ascii").strip()
     if (
@@ -212,30 +204,6 @@ def _trusted_ancestors(path: Path) -> None:
             info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
         ):
             raise ValueError(f"pilot path has an untrusted ancestor: {ancestor}")
-
-
-def _physical_hosts(payload):
-    if payload['schema_version'] == 1:
-        if 'physical_hosts' in payload:
-            raise ValueError('physical_hosts requires admission schema version 2')
-        return ()
-    rows = payload.get('physical_hosts')
-    if not isinstance(rows, list) or not rows:
-        raise ValueError('admission v2 requires explicit physical_hosts')
-    hosts = []
-    for row in rows:
-        if not isinstance(row, dict) or set(row) != {
-            'owner_id', 'uid', 'machine_id', 'real_root', 'libvirt_uid',
-        }:
-            raise ValueError('unexpected physical host admission fields')
-        root = row['real_root']
-        if (not isinstance(root, str) or '\0' in root or not Path(root).is_absolute()
-            or str(Path(root)) != root or '..' in Path(root).parts):
-            raise ValueError('physical host real_root requires an absolute lexical path')
-        # This is a foreign path. Only the actual owning host may resolve it.
-        hosts.append(qemu_runtime.OwnerAdmission(**{**row, 'real_root': Path(root)}))
-    qemu_runtime.validate_owner_admissions(tuple(hosts), tuple(row.owner_id for row in hosts))
-    return tuple(hosts)
 
 
 def _owner_options(admission):
@@ -393,94 +361,6 @@ def _admitted_capacities(experiment, admission):
     qemu_runtime.validate_owner_admissions(admission.physical_hosts, expected)
     return qemu_runtime.admit_hosts({}, (
         Machine('local', True), *(Machine(name, False) for name in expected)))
-
-
-def load_admission(path: Path, *, retained=False) -> PilotAdmission:
-    """Read one owner-private JSON receipt without following its final symlink."""
-    path = Path(path)
-    if not path.is_absolute() or path.parent.resolve(strict=True) != path.parent:
-        raise ValueError("pilot admission requires a canonical absolute receipt path")
-    _trusted_ancestors(path.parent)
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
-            or stat.S_IMODE(info.st_mode) != 0o600
-        ):
-            raise ValueError("pilot admission must be an owner-private regular file")
-        raw = stream.read(_ADMISSION_LIMIT + 1)
-    if len(raw) > _ADMISSION_LIMIT:
-        raise ValueError("pilot admission exceeds the receipt size limit")
-    try:
-        payload = json.loads(raw.decode("utf-8"), object_pairs_hook=_strict_pairs)
-    except (ValueError, RecursionError) as exc:
-        raise ValueError(f"invalid pilot admission JSON: {exc}") from exc
-    path_keys = (
-        "python", "base_path", "evidence_root", "regctl",
-        "guest_python_bundle", "guest_python_manifest",
-    )
-    number_keys = ("uid", "libvirt_uid", "registry_port", "max_declared_blob_bytes")
-    required = set(path_keys + number_keys + ("machine_id", "bridge", "gateway", "reserved_ips"))
-    if (
-        not isinstance(payload, dict)
-        or not required | {"kind", "schema_version"} <= set(payload)
-        or not set(payload) <= required | {"kind", "schema_version", "flannel_manifest",
-                                           "physical_hosts"}
-        or payload["kind"] != "ContinuumPilotAdmission"
-        or not is_int(payload["schema_version"]) or payload["schema_version"] not in (1, 2)
-    ):
-        raise ValueError("unexpected pilot admission schema or fields")
-    physical_hosts = _physical_hosts(payload)
-    if (
-        any(not is_int(payload[key]) or payload[key] <= 0 for key in number_keys)
-        or not 1024 <= payload["registry_port"] <= 65535
-        or not isinstance(payload["machine_id"], str)
-        or not re.fullmatch(r"[0-9a-f]{32}", payload["machine_id"])
-        or not isinstance(payload["bridge"], str)
-        or not re.fullmatch(r"[A-Za-z0-9_.-]{1,15}", payload["bridge"])
-    ):
-        raise ValueError("invalid pilot machine, network or resource admission")
-    reserved = payload["reserved_ips"]
-    if not isinstance(reserved, list) or not reserved:
-        raise ValueError("pilot admission requires the exact reserved IPv4 set")
-    addresses = tuple(sorted(_ipv4(address) for address in reserved))
-    gateway = _ipv4(payload["gateway"])
-    if len(addresses) != len(set(addresses)) or gateway in addresses:
-        raise ValueError("pilot reserved IPv4 addresses must be distinct from the gateway")
-    paths = {key: _canonical_path(payload[key], key) for key in path_keys}
-    flannel = payload.get("flannel_manifest")
-    paths["flannel_manifest"] = (
-        None if flannel is None else _canonical_path(flannel, "flannel_manifest")
-    )
-    admission = PilotAdmission(
-        **paths, **{key: payload[key] for key in number_keys},
-        machine_id=payload["machine_id"], bridge=payload["bridge"], gateway=gateway,
-        reserved_ips=addresses, physical_hosts=physical_hosts,
-    )
-    _validate_host(admission)
-    base, evidence = admission.base_path, admission.evidence_root
-    if (
-        not base.is_dir() or base.stat().st_uid != admission.uid
-        or base.stat().st_mode & 0o022
-        or not evidence.is_dir() or evidence.stat().st_uid != admission.uid
-        or stat.S_IMODE(evidence.stat().st_mode) != 0o700
-        or evidence == base or evidence in base.parents or base in evidence.parents
-    ):
-        raise ValueError(
-            "pilot requires an admitted owned QEMU directory and separate private evidence"
-        )
-    _trusted_ancestors(base)
-    _trusted_ancestors(evidence)
-    if not retained:
-        host_workspace.fresh_layout(base)
-    if any(not paths[key].is_file() for key in (
-        "python", "regctl", "guest_python_bundle", "guest_python_manifest",
-    )):
-        raise ValueError("pilot launcher and artifact admissions must name regular files")
-    if flannel is not None and not paths["flannel_manifest"].is_file():
-        raise ValueError("pilot Flannel admission must name a regular file")
-    return admission
 
 
 def _read_flannel(path: Path) -> bytes:
@@ -903,12 +783,12 @@ def _save_phase_state(state_args, state, directory, progress, *, snapshot):
 
 
 def run_pilot(
-    source, admission_path=None, *, repo_root, attest_sshd, output_dir=None,
+    source, *, repo_root, attest_sshd, output_dir=None,
     run_benchmark=None, finalize_result=None,
     benchmark_success_type=None, run_id=None, expected_lock_sha256=None,
     expected_state_sha256=None,
 ):
-    """Run admitted fresh target phases or one supported retained preparation leg."""
+    """Resolve, prepare and run one fresh or retained invocation."""
     callbacks = (run_benchmark, finalize_result, benchmark_success_type)
     if any(callback is None for callback in callbacks) and not all(
         callback is None for callback in callbacks
@@ -929,7 +809,6 @@ def run_pilot(
             or not isinstance(expected_state_sha256, str)
             or not re.fullmatch('sha256:[0-9a-f]{64}', expected_state_sha256)):
             raise ValueError('expected predecessor state requires a retained runner handoff')
-    handoff = {}
     if run_id is not None or expected_lock_sha256 is not None:
         if (not isinstance(run_id, str) or not re.fullmatch('[0-9a-f]{32}', run_id)
             or UUID(hex=run_id).version != 4
@@ -939,21 +818,20 @@ def run_pilot(
         actual = 'sha256:'+hashlib.sha256(prepared.serialized).hexdigest()
         if actual != expected_lock_sha256:
             raise ValueError('runner expected lock differs from the actual prepared lock')
+    admission = prepare_invocation(
+        experiment, output_dir=output_dir, repo_root=repo_root, prepared=prepared,
+    )
+    handoff = {}
+    if run_id is not None:
         run_id = UUID(hex=run_id)
-        admission = admission_path or prepare_invocation(
-            experiment, output_dir=output_dir, repo_root=repo_root, prepared=prepared)
         if os.path.lexists(admission.evidence_root/run_id.hex):
             raise ValueError('runner invocation evidence already exists')
         handoff['run_id'] = run_id
-        admission_path = admission
     if expected_state_sha256 is not None:
         handoff['expected_state_sha256'] = expected_state_sha256
-    if admission_path is None:
-        admission_path = prepare_invocation(experiment, output_dir=output_dir,
-                                             repo_root=repo_root, prepared=prepared)
     if experiment.run.targets == ("benchmark",):
         return _run_retained_benchmark(
-            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
             run_benchmark=run_benchmark, finalize_result=finalize_result,
             benchmark_success_type=benchmark_success_type,
             benchmark_runtime=runtime,
@@ -962,12 +840,12 @@ def run_pilot(
     if (experiment.run.targets == ("software",)
         or (experiment.run.targets == ("infrastructure",) and experiment.run.prepare_for_resume)):
         return _run_retained_experiment(
-            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
             **handoff,
         )
     if experiment.run.targets in (("infrastructure",), ("infrastructure", "software")):
         return _run_fresh_phase_experiment(
-            experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
+            experiment, prepared, admission, repo_root=repo_root, attest_sshd=attest_sshd,
             **handoff,
         )
     if experiment.run.targets != _PHASES:
@@ -978,7 +856,7 @@ def run_pilot(
         run_benchmark = runtime.run_benchmark
         finalize_result = runtime.finalize_result
         benchmark_success_type = BenchmarkExecution
-    admission = _invocation(admission_path)
+    admission = _invocation(admission)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1195,10 +1073,10 @@ def _observability_access_hints(experiment, plan, deployment):
                              service, selection.id, port, command)
 
 
-def _run_fresh_phase_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+def _run_fresh_phase_experiment(experiment, prepared, admission, *, repo_root, attest_sshd,
                                 run_id=None):
     """Execute admitted fresh infrastructure and optional software without a benchmark."""
-    admission = _invocation(admission_path)
+    admission = _invocation(admission)
     _validate_pilot(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1428,24 +1306,11 @@ def _resume_software(
     _raise_retained_failure(progress)
 
 
-def run_retained_leg(source, admission_path, *, repo_root, attest_sshd):
-    """Execute only infra preparation or its single software continuation.
-
-    Same source revision is an operator precondition. Receipts cannot establish
-    code identity, live availability, retry authority, or benchmark reuse.
-    """
-    experiment = resolve_experiment(source)
-    prepared = prepare_lock(experiment)
-    return _run_retained_experiment(
-        experiment, prepared, admission_path, repo_root=repo_root, attest_sshd=attest_sshd,
-    )
-
-
-def _run_retained_experiment(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+def _run_retained_experiment(experiment, prepared, admission, *, repo_root, attest_sshd,
                              run_id=None, expected_state_sha256=None):
     """Consume the same resolved experiment and prepared lock used by admission routing."""
     software = experiment.run.targets == ("software",)
-    admission = _invocation(admission_path, retained=software)
+    admission = _invocation(admission, retained=software)
     producer, declarations = _retained_plan(experiment, prepared, admission)
     bundle = python_bootstrap.prepare_bundle(
         admission.guest_python_bundle, admission.guest_python_manifest,
@@ -1800,7 +1665,7 @@ def _retained_artifacts(directory, *, network_required=False):
                        and path.relative_to(directory).as_posix() not in required_paths))
 
 
-def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, attest_sshd,
+def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attest_sshd,
                             run_benchmark=None, finalize_result=None, benchmark_success_type=None,
                             run_id=None, expected_state_sha256=None, benchmark_runtime=None):
     """Execute one software-to-benchmark continuation with independent guarded cleanup."""
@@ -1815,7 +1680,7 @@ def _run_retained_benchmark(experiment, prepared, admission_path, *, repo_root, 
         benchmark_success_type = BenchmarkExecution
     if not isinstance(benchmark_success_type, type) or benchmark_success_type.__module__ == "builtins":
         raise ValueError("pilot requires a concrete benchmark success result type")
-    admission = _invocation(admission_path, retained=True)
+    admission = _invocation(admission, retained=True)
     qemu_runtime._validate_local_scope(experiment)
     if (experiment.run.prepare_for_resume or experiment.run.required_prior_phase != "software"
         or Path(experiment.provider.config["base_path"]) != admission.base_path

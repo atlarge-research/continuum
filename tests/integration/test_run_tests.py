@@ -587,6 +587,31 @@ class RunSingleTestTests(unittest.TestCase):
             return_value=(HostCapacity('local', tuple(range(64))),)))
         self.enterContext(mock.patch.object(pilot_execution, '_trusted_ancestors'))
 
+    def test_runner_rejects_inherited_admission_and_handoff_before_resolution(self):
+        """Do not let the parent environment impersonate the current child."""
+        nonce = "a0000000000040008000000000000001"
+        digest = "sha256:" + "a" * 64
+        for fields in (
+            {"CONTINUUM_PILOT_ADMISSION": ""},
+            {"CONTINUUM_PILOT_ADMISSION": "/foreign.json"},
+            {"CONTINUUM_PILOT_RUN_ID": nonce},
+            {"CONTINUUM_PILOT_EXPECTED_LOCK_SHA256": digest},
+            {"CONTINUUM_PILOT_EXPECTED_STATE_SHA256": digest},
+            {"CONTINUUM_PILOT_RUN_ID": nonce, "CONTINUUM_PILOT_EXPECTED_LOCK_SHA256": digest},
+        ):
+            with (
+                self.subTest(fields=fields),
+                mock.patch.dict(os.environ, fields, clear=True),
+                mock.patch.object(run_tests_module.test_utils, "canonical_case_mapping") as resolve,
+                mock.patch.object(run_tests_module.subprocess, "Popen") as popen,
+            ):
+                result = run_tests_module.run_single_test("case.yaml", {})
+                self.assertFalse(result["success"])
+                self.assertIsNone(result["exit_code"])
+                self.assertIn("remove inherited sidebands", result["error"])
+                resolve.assert_not_called()
+                popen.assert_not_called()
+
     def test_canonical_case_uses_same_popen_with_real_cli_nonce_receipt_and_no_overrides(self):
         """Exercise real admission/CLI/receipts with only infrastructure effects mocked."""
         fixture = pilot_case(self)

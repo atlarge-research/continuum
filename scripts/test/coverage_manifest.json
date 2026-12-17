@@ -1,8 +1,15 @@
 {
   "schema_version": 1,
   "kind": "ContinuumMajorFunctionCoverageAudit",
-  "updated": "2026-05-21",
+  "updated": "2026-12-17",
   "entries": [
+    {
+      "surface": "modules/pilot_execution.py",
+      "functions": ["prepare_invocation", "run_pilot", "_invocation"],
+      "test_paths": ["tests/unit/test_canonical_invocation.py", "tests/unit/test_pilot_execution.py", "tests/unit/test_pilot_cli.py"],
+      "success": "Ordinary CLI preparation, retained phase snapshots and exact guest reservations",
+      "failure": "Wrong host, unsafe output, invalid tools, reused invocation or mismatched lock"
+    },
     {
       "surface": "input/configuration/yaml_io.py",
       "functions": ["load_yaml", "resolve_profile_path", "sha256"],

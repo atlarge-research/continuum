@@ -10,8 +10,12 @@ from unittest.mock import patch
 import continuum
 from modules import pilot_execution
 from modules.infrastructure.qemu import runtime
+from modules.pilot_execution import _invocation
 from tests.unit.pilot_fixtures import pilot_case
 from tests.unit.workload_fixtures import pinned_classification
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class CanonicalInvocationTests(unittest.TestCase):
@@ -94,6 +98,10 @@ class CanonicalInvocationTests(unittest.TestCase):
         for tools in ({'foreign': '/file'}, {'regctl': '../tool'}, {'regctl': 1}):
             with self.subTest(tools=tools), self.assertRaises(ValueError):
                 _resolve_options({'tools': tools}, Path('/case.yaml'), 'provider.config')
+        for value in (None, False, 3, [], {}, "relative"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "flannel_manifest"):
+                _resolve_options({"tools": {"flannel_manifest": value}},
+                                 Path("/case.yaml"), "provider.config")
 
     def test_cli_is_canonical_without_environment_selector(self):
         with patch.dict('os.environ', {}, clear=True), patch.object(
@@ -112,6 +120,82 @@ class CanonicalInvocationTests(unittest.TestCase):
                                      Path(__file__).resolve().parents[2], 'runner')
         self.assertEqual(launch.workload_addresses, frozenset(g.ip for g in launch.guests))
         self.assertLess(launch.workload_addresses, launch.addresses)
+
+    def test_owner_observations_require_configured_order_and_exact_remote_authority(self):
+        """Reject wrong or reordered remote ownership before capacity checks."""
+        fixture = pilot_case(self)
+        fixture.fresh_case()
+        experiment = fixture.experiment
+        worker = runtime.OwnerAdmission("runner@worker", 1004, "b" * 32,
+                                        Path("/only-on-worker/run"), 64055)
+        peer = replace(worker, owner_id="runner@peer", machine_id="c" * 32)
+        local = runtime.OwnerAdmission("local", fixture.admission.uid,
+                                       fixture.admission.machine_id, fixture.base, 1001)
+        options = dict(experiment.provider.config,
+                       external_physical_machines=[worker.owner_id, peer.owner_id])
+        experiment = replace(experiment, provider=replace(experiment.provider, config=options))
+        with (
+            patch.object(runtime, "observe_owners") as observe,
+            patch.object(runtime, "admit_hosts") as probe,
+            patch.object(runtime, "plan", return_value=fixture.launch) as plan,
+            patch.object(runtime, "inspect_workspace_cache"),
+        ):
+            for observations in (
+                (peer, worker), (worker,), (worker, peer, peer),
+                (replace(worker, uid=True), peer),
+                (replace(worker, owner_id=[]), peer),
+                (replace(worker, real_root=Path("/tmp/../other")), peer),
+                (replace(worker, machine_id="wrong"), peer),
+                (replace(worker, libvirt_uid=worker.uid), peer),
+            ):
+                observe.return_value = (local, *observations)
+                with self.subTest(observations=observations), self.assertRaisesRegex(
+                    ValueError, "Observed physical owners|exact remote host admission",
+                ):
+                    pilot_execution.prepare_invocation(experiment, repo_root=ROOT)
+                probe.assert_not_called()
+                plan.assert_not_called()
+
+            observe.return_value = (local, worker, peer)
+            admission = pilot_execution.prepare_invocation(experiment, repo_root=ROOT)
+            self.assertEqual(admission.physical_hosts, (worker, peer))
+            self.assertEqual(plan.call_args.kwargs["owner_admissions"], (worker, peer))
+            probe.assert_called_once()
+
+    def test_invocation_rechecks_machine_python_and_private_output_before_effects(self):
+        """Detect drift between preparation and entry to an execution route."""
+        fixture = pilot_case(self)
+        fixture.fresh_case()
+        local = runtime.OwnerAdmission("local", fixture.admission.uid,
+                                       fixture.admission.machine_id, fixture.base, 1001)
+        with (
+            patch.object(runtime, "observe_owners", return_value=(local,)),
+            patch.object(runtime, "admit_hosts"),
+            patch.object(runtime, "plan", return_value=fixture.launch),
+            patch.object(runtime, "inspect_workspace_cache"),
+        ):
+            admission = pilot_execution.prepare_invocation(fixture.experiment, repo_root=ROOT)
+
+        for changed, reason in (
+            (replace(admission, machine_id="foreign"), "different machine"),
+            (replace(admission, uid=0), "numeric UID"),
+            (replace(admission, python_launcher=fixture.root / "other"), "invocation path"),
+            (replace(admission, python_sha256="0" * 64), "executable bytes"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                _invocation(changed)
+
+        fixture.evidence.chmod(0o755)
+        with self.assertRaisesRegex(ValueError, "owner-private"):
+            _invocation(admission)
+        fixture.evidence.rmdir()
+        fixture.evidence.symlink_to(fixture.root, target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "separate canonical"):
+            _invocation(admission)
+        for overlap in (fixture.base, fixture.base / "nested", fixture.root):
+            with self.subTest(overlap=overlap), self.assertRaisesRegex(ValueError, "separate"):
+                pilot_execution.output_root(fixture.experiment, overlap)
+        self.assertEqual(list(fixture.base.iterdir()), [])
 
     def test_preparation_consumes_only_selected_tools_and_derives_route_addresses(self):
         original = pinned_classification()
@@ -140,7 +224,7 @@ class CanonicalInvocationTests(unittest.TestCase):
                     patch.object(pilot_execution, '_base_recipes', return_value={}), \
                     patch.object(pilot_execution, 'RegctlTransport') as regctl:
                 admission = pilot_execution.prepare_invocation(
-                    experiment, output_dir=root/'results', repo_root=Path(__file__).resolve().parents[2])
+                    experiment, output_dir=root/'results', repo_root=ROOT)
             self.assertEqual(admission.base_path, base)
             self.assertEqual(admission.uid, 1002)
             self.assertIsNone(admission.regctl)

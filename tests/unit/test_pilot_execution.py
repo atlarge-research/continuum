@@ -26,6 +26,7 @@ from input.configuration.runtime_receipt import (
 )
 from modules import pilot_execution
 from modules.benchmarks.execution import BenchmarkExecution
+from modules.benchmarks.result_bundle import load_result_bundle
 from modules.infrastructure.qemu import python_bootstrap
 from modules.infrastructure.qemu import runtime as qemu_runtime
 from modules.infrastructure.qemu.deployment_state import write_state
@@ -34,28 +35,35 @@ from modules.pilot_execution import (
     _base_installer,
     _base_recipes,
     _trusted_ancestors,
-    load_admission,
-    run_pilot as _run_pilot,
+    run_pilot,
 )
-from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case, run_pilot
+from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case
 
 
 class PilotExecutionTests(PilotCase):
     def test_ordinary_three_legs_derive_reservations_without_receipt_or_config_rewrite(self):
-        result = self.benchmark_continuation(producer='retained',
-                                             produce_entries=True, normal_inputs=True)
-        self.assertTrue(result.is_file())
-        self.assertEqual(self.normal_reservations[0], self.normal_reservations[1] |
-                         frozenset(self.normal_base_ips))
-        self.assertEqual(self.normal_reservations[1], self.normal_reservations[2])
-        self.assertEqual(len(self.normal_reservations), 3)
+        self.assertEqual(self.benchmark_continuation(
+            producer="retained", produce_entries=True, cli=True,
+        ), 0)
+        self.assertEqual(list(self.cli_paths), ["infrastructure", "software", "benchmark"])
+        infrastructure = self.cli_paths["infrastructure"]
+        software = self.cli_paths["software"]
+        benchmark = self.cli_paths["benchmark"]
+        initial = (infrastructure / "deployment_state.json").read_bytes()
+        installed = (software / "deployment_state.json").read_bytes()
+        self.assertEqual((software / "predecessor_state.json").read_bytes(), initial)
+        self.assertEqual((benchmark / "predecessor_state.json").read_bytes(), installed)
+        self.assertEqual(json.loads(initial)["deployment_id"],
+                         json.loads(installed)["deployment_id"])
+        self.assertTrue(self.normal_base_ips)
+        self.assertEqual(len(self.workload_ips), 4)
 
     def test_ordinary_three_legs_support_the_single_endpoint_smoke_topology(self):
-        result = self.benchmark_continuation(producer='retained', produce_entries=True,
-                                             normal_inputs=True, endpoint_count=1)
-        self.assertTrue(result.is_file())
-        self.assertEqual(len(self.normal_reservations[1]), 3)
-        self.assertEqual(self.normal_reservations[1], self.normal_reservations[2])
+        self.assertEqual(self.benchmark_continuation(
+            producer="retained", produce_entries=True, cli=True, endpoint_count=1,
+        ), 0)
+        self.assertEqual(len(self.cli_paths), 3)
+        self.assertEqual(len(self.workload_ips), 3)
 
     def test_runner_handoff_binds_source_and_nonce_before_any_phase_dispatch(self):
         """Reject mismatched source or reused nonce before coordinator dispatch."""
@@ -67,25 +75,28 @@ class PilotExecutionTests(PilotCase):
                           return_value=SimpleNamespace(evidence_root=self.evidence)) as admission, \
                 patch.object(pilot_execution, '_run_fresh_phase_experiment',
                              return_value='bound') as dispatch:
-            self.assertEqual(run_pilot(source, None,
+            self.assertEqual(run_pilot(source,
                 repo_root=Path(__file__).resolve().parents[2],
                 attest_sshd=lambda **_kwargs: None, run_id=nonce,
                 expected_lock_sha256=expected), 'bound')
+            admission.assert_called_once()
             self.assertEqual(dispatch.call_args.kwargs['run_id'], UUID(hex=nonce))
             admission.reset_mock()
             dispatch.reset_mock()
             with self.assertRaisesRegex(ValueError, 'lock'):
-                run_pilot(source, None, repo_root=Path(__file__).resolve().parents[2],
+                run_pilot(source, repo_root=Path(__file__).resolve().parents[2],
                     attest_sshd=lambda **_kwargs: None, run_id=nonce,
                     expected_lock_sha256='sha256:'+'f'*64)
             admission.assert_not_called()
             dispatch.assert_not_called()
+            alias = 'b0000000000040008000000000000001'
             (self.evidence/nonce).mkdir()
-            with self.assertRaisesRegex(ValueError, 'already exists'):
-                run_pilot(source, None, repo_root=Path(__file__).resolve().parents[2],
-                    attest_sshd=lambda **_kwargs: None, run_id=nonce,
-                    expected_lock_sha256=expected)
-            dispatch.assert_not_called()
+            (self.evidence/alias).symlink_to(self.root/'does-not-exist')
+            for used in (nonce, alias):
+                with self.subTest(used=used), self.assertRaisesRegex(ValueError, 'already exists'):
+                    run_pilot(source, repo_root=Path(__file__).resolve().parents[2],
+                              attest_sshd=Mock(), run_id=used, expected_lock_sha256=expected)
+                dispatch.assert_not_called()
 
     def test_runner_predecessor_mismatch_fails_inside_guard_before_resumed_effects(self):
         with patch.object(pilot_execution, '_admit_prior_software') as prior, \
@@ -96,7 +107,6 @@ class PilotExecutionTests(PilotCase):
 
     def test_shaped_benchmark_authenticates_seed_then_verifies_network_before_guest_effects(self):
         """Real coordination retains current and prior network proofs in the portable bundle."""
-        from modules.benchmarks.result_bundle import load_result_bundle
         path = self.benchmark_continuation(network=True)
         result = load_result_bundle(path.parent)
         self.assertTrue(result["acceptance"]["passed"])
@@ -122,7 +132,6 @@ class PilotExecutionTests(PilotCase):
 
     def test_missing_retained_network_proof_cannot_complete_the_phase(self):
         """Successful workload counts cannot hide deletion of required current network evidence."""
-        from modules.benchmarks.result_bundle import load_result_bundle
         for failure, role in (("network result missing", "retained.network_validation"),
                               ("network predecessor missing",
                                "retained.retained.software_network_validation.json")):
@@ -139,7 +148,6 @@ class PilotExecutionTests(PilotCase):
             self.assertIn("artifact:" + role, document["acceptance"]["missing_evidence"])
 
     def test_retained_benchmark_normal_entry_both_procedures_producers_and_delete(self):
-        from modules.benchmarks.result_bundle import load_result_bundle
         for ordinary in (False, True):
             for producer in ("fresh", "retained"):
                 if ordinary and producer == "retained":
@@ -158,12 +166,46 @@ class PilotExecutionTests(PilotCase):
                         self.assertLess(events.index("close regctl"), events.index("identity", events.index("benchmark")))
 
     def test_retained_benchmark_consumes_actual_normal_producer_entries(self):
-        from modules.benchmarks.result_bundle import load_result_bundle
         for producer in ("fresh", "retained"):
             with self.subTest(producer=producer):
                 case = pilot_case(self)
-                result = case.benchmark_continuation(producer=producer, produce_entries=True)
-                self.assertTrue(load_result_bundle(result.parent)["acceptance"]["passed"])
+                self.assertEqual(case.benchmark_continuation(
+                    producer=producer, produce_entries=True, cli=True,
+                ), 0)
+                phases = ["software", "benchmark"]
+                if producer == "retained":
+                    phases.insert(0, "infrastructure")
+                self.assertEqual(list(case.cli_paths), phases)
+                receipt = load_result_bundle(case.cli_paths["benchmark"])
+                self.assertTrue(receipt["acceptance"]["passed"])
+                events, root, _, _ = case.continuation
+                self.assertEqual(events.count("destroy"), 1)
+                self.assertTrue((root / "benchmark_attempt_completed.json").is_file())
+
+    def test_retained_cli_teardown_failure_persists_failed_result_without_completion(self):
+        """Close the CLI with failure while preserving a failed benchmark attempt for inspection."""
+        with self.assertLogs(level="ERROR") as messages:
+            status = self.benchmark_continuation(
+                producer="retained", produce_entries=True, cli=True, fail="teardown",
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("owned teardown", "\n".join(messages.output))
+        self.assertEqual(list(self.cli_paths), ["infrastructure", "software"])
+        events, root, _, _ = self.continuation
+        self.assertEqual(events.count("destroy"), 1)
+        self.assertTrue((root / "benchmark_attempt.json").is_file())
+        self.assertFalse((root / "benchmark_attempt_completed.json").exists())
+        result, = self.evidence.glob("*/result.json")
+        receipt = load_result_bundle(result.parent)
+        self.assertFalse(receipt["acceptance"]["passed"])
+        teardown = receipt["deployment_teardown"]
+        self.assertIs(teardown["requested"], True)
+        self.assertEqual(teardown["status"], "failed")
+        self.assertIn("owned teardown", teardown["detail"])
+        transaction = json.loads((result.parent / "retained/transaction.json").read_bytes())
+        self.assertEqual(transaction["cleanup_failures"],
+                         [{"resource": "qemu", "failure_type": "RuntimeError"}])
+        self.assertIsNone(transaction["primary_failure_type"])
 
     def test_retained_benchmark_preserves_provider_image_bindings_in_real_forwarding_contract(self):
         """A benchmark can consume authenticated provider images as it can in a fresh full run."""
@@ -173,7 +215,6 @@ class PilotExecutionTests(PilotCase):
         self.assertEqual(case.continuation[0].count("stage"), 1)
 
     def test_retained_benchmark_bundle_survives_predecessor_and_source_removal(self):
-        from modules.benchmarks.result_bundle import load_result_bundle
         case = pilot_case(self)
         try:
             result = case.benchmark_continuation(ordinary=True, delete=False)
@@ -206,7 +247,6 @@ class PilotExecutionTests(PilotCase):
                     self.assertFalse((root / "benchmark_attempt.json").exists())
 
     def test_retained_benchmark_failures_cleanup_once_and_never_complete(self):
-        from modules.benchmarks.result_bundle import load_result_bundle
         for delete in (False, True):
             for failure in ("benchmark", "missing data", "returned failure", "registry cleanup", "regctl cleanup",
                             "identity", "teardown", "state sync"):
@@ -550,7 +590,7 @@ class PilotExecutionTests(PilotCase):
         self.assertFalse((self.record.directory / 'network_validation.json').exists())
 
     def test_fresh_network_capture_rejects_other_paths_and_failed_reports(self):
-        admission = load_admission(self.path)
+        admission = self.admission
         self.experiment = replace(self.experiment, provider=replace(
             self.experiment.provider, config={**self.experiment.provider.config, 'netperf': True},
         ))
@@ -766,10 +806,11 @@ class PilotExecutionTests(PilotCase):
                 patch.object(pilot_execution, 'resolve_experiment', return_value=experiment),
                 patch('modules.runtime_dispatch.load_benchmark_runtime') as benchmark,
                 patch.object(pilot_execution, 'RegctlTransport') as transport,
+                patch.object(pilot_execution, 'prepare_invocation', return_value=self.admission),
                 patch.object(qemu_runtime, 'prepare') as prepare,
             ):
                 with self.assertRaisesRegex(ValueError, 'requires retained preparation|retained benchmark'):
-                    run_pilot('case.yaml', self.path, repo_root=Path(__file__).resolve().parents[2],
+                    run_pilot('case.yaml', repo_root=Path(__file__).resolve().parents[2],
                               attest_sshd=Mock())
                 benchmark.assert_not_called()
                 transport.assert_not_called()
@@ -803,8 +844,9 @@ class PilotExecutionTests(PilotCase):
                 pilot_execution.datetime.now(pilot_execution.timezone.utc),
             )
             write_state(prior, prepared, self.owners, self.deployment.allocations, self.prior_state)
-            self.raw["reserved_ips"] = sorted(g.ip for g in self.deployment.bindings)
-            self.write_admission()
+            self.admission = replace(
+                self.admission, reserved_ips=tuple(sorted(g.ip for g in self.deployment.bindings)),
+            )
 
         @contextmanager
         def deploy(*_args, **_kwargs):
@@ -864,6 +906,7 @@ class PilotExecutionTests(PilotCase):
             prefix = "modules.pilot_execution."
             for name, effect in {
                 "resolve_experiment": Mock(return_value=experiment),
+                "prepare_invocation": Mock(return_value=self.admission),
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
                 "qemu_runtime.admit_retained": retained,
@@ -884,8 +927,8 @@ class PilotExecutionTests(PilotCase):
                 if name == "_read_flannel" and real_flannel:
                     continue
                 stack.enter_context(patch(prefix + name, effect))
-            return pilot_execution.run_retained_leg(
-                "fixture.yaml", load_admission(self.path, retained=software), repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest,
+            return run_pilot(
+                "fixture.yaml", repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest,
             )
 
     def test_retained_producer_has_only_infrastructure_and_no_synthetic_benchmark(self):
@@ -967,7 +1010,7 @@ class PilotExecutionTests(PilotCase):
                              return_value={owner: module}),
                 self.assertRaisesRegex(ValueError, "reserved guest Python"),
             ):
-                _base_recipes(self.experiment, prepared, load_admission(self.path),
+                _base_recipes(self.experiment, prepared, self.admission,
                               repo_root=self.root)
 
     def test_retained_partial_verification_retains_success_without_starting_attempt(self):
@@ -997,7 +1040,7 @@ class PilotExecutionTests(PilotCase):
         software, = (phase for phase in prepared.plan.phases if phase.phase == "software")
         with patch.object(pilot_execution, "prepare_lock") as prepare:
             producer, images = pilot_execution._retained_plan(
-                experiment, prepared, load_admission(self.path),
+                experiment, prepared, self.admission,
             )
         self.assertTrue(producer)
         self.assertIs(images, software.images)
@@ -1072,39 +1115,6 @@ class PilotExecutionTests(PilotCase):
         self.assertEqual(self.events, [])
         self.assertEqual(list(self.evidence.iterdir()), [])
 
-    def test_v2_admits_foreign_roots_lexically_and_v1_rejects_extra_authority(self):
-        row = {'owner_id': 'matthijs@worker', 'uid': 1004, 'machine_id': 'b' * 32,
-               'real_root': '/not-present-on-controller/worker-root', 'libvirt_uid': 64055}
-        self.raw.update(schema_version=2, physical_hosts=[row])
-        self.write_admission()
-        admission = load_admission(self.path)
-        self.assertEqual(admission.physical_hosts, (qemu_runtime.OwnerAdmission(
-            row['owner_id'], 1004, 'b' * 32, Path(row['real_root']), 64055),))
-        for changed in ({'uid': True}, {'owner_id': []}, {'real_root': '/tmp/../other'},
-                        {'machine_id': 'wrong'}, {'libvirt_uid': 1004}):
-            with self.subTest(changed=changed):
-                self.raw['physical_hosts'] = [{**row, **changed}]
-                self.write_admission()
-                with self.assertRaises(ValueError):
-                    load_admission(self.path)
-        self.raw.update(schema_version=1, physical_hosts=[row])
-        self.write_admission()
-        with self.assertRaisesRegex(ValueError, 'schema version 2'):
-            load_admission(self.path)
-
-    def test_admission_rejects_symlink_foreign_machine_and_public_mode(self):
-        alias = self.root / "alias"
-        alias.symlink_to(self.path)
-        with self.assertRaises((OSError, ValueError)):
-            load_admission(alias)
-        self.path.chmod(0o644)
-        with self.assertRaisesRegex(ValueError, "private"):
-            load_admission(self.path)
-        self.raw["machine_id"] = "0" * 32
-        self.write_admission()
-        with self.assertRaisesRegex(ValueError, "machine"):
-            load_admission(self.path)
-
     def test_pilot_routes_retained_legs_with_one_resolved_experiment(self):
         for targets in (("infrastructure",), ("software",)):
             with self.subTest(targets=targets):
@@ -1122,8 +1132,8 @@ class PilotExecutionTests(PilotCase):
                     patch.object(pilot_execution, "prepare_invocation") as admission,
                     patch("modules.runtime_dispatch.load_benchmark_runtime") as load,
                 ):
-                    result = _run_pilot(
-                        "case.yaml", None, repo_root=self.root,
+                    result = run_pilot(
+                        "case.yaml", repo_root=self.root,
                         attest_sshd=Mock(),
                     )
                 self.assertIs(result, retained.return_value)
@@ -1141,8 +1151,8 @@ class PilotExecutionTests(PilotCase):
                 patch.object(pilot_execution, "_run_retained_experiment") as retained,
                 self.assertRaisesRegex(ValueError, "callback"),
             ):
-                _run_pilot(
-                    "case.yaml", None, repo_root=self.root,
+                run_pilot(
+                    "case.yaml", repo_root=self.root,
                     attest_sshd=Mock(), **{callback: Mock()},
                 )
             resolve.assert_not_called()
@@ -1161,8 +1171,8 @@ class PilotExecutionTests(PilotCase):
                          side_effect=ValueError("stop before host effects")) as admission,
             self.assertRaisesRegex(ValueError, "stop before host effects"),
         ):
-            _run_pilot(
-                "case.yaml", None, repo_root=self.root, attest_sshd=Mock(),
+            run_pilot(
+                "case.yaml", repo_root=self.root, attest_sshd=Mock(),
             )
         resolve.assert_called_once_with("case.yaml")
         prepare.assert_called_once_with(self.experiment)
@@ -1179,8 +1189,8 @@ class PilotExecutionTests(PilotCase):
             patch.object(pilot_execution, "prepare_invocation") as admission,
             self.assertRaisesRegex(ValueError, "runtime preflight"),
         ):
-            _run_pilot(
-                "case.yaml", None, repo_root=self.root, attest_sshd=Mock(),
+            run_pilot(
+                "case.yaml", repo_root=self.root, attest_sshd=Mock(),
             )
         admission.assert_not_called()
         self.assertEqual(self.events, [])
@@ -1318,18 +1328,16 @@ class PilotExecutionTests(PilotCase):
         self.assertEqual([receipt['playbook_ordinal'] for receipt in receipts], [0, 1])
 
     def test_normal_fresh_entry_passes_exact_remote_admission_into_runtime(self):
-        row = {'owner_id': 'runner@worker', 'uid': 1004, 'machine_id': 'b' * 32,
-               'real_root': '/worker-only/run', 'libvirt_uid': 64055}
-        self.raw.update(schema_version=2, physical_hosts=[row])
-        self.write_admission()
+        remote = qemu_runtime.OwnerAdmission(
+            "runner@worker", 1004, "b" * 32, Path("/worker-only/run"), 64055,
+        )
+        self.admission = replace(self.admission, physical_hosts=(remote,))
         self.experiment = replace(self.experiment, provider=replace(self.experiment.provider,
             config={**self.experiment.provider.config,
                     'external_physical_machines': ['runner@worker']}))
         self.invoke()
         self.assertEqual(self.effects['qemu_runtime.prepare'].call_args.kwargs[
-            'owner_admissions'], (qemu_runtime.OwnerAdmission(
-                row['owner_id'], row['uid'], row['machine_id'], Path(row['real_root']),
-                row['libvirt_uid']),))
+            'owner_admissions'], (remote,))
         self.assertIn('deploy', self.events)
         self.assertIn('teardown', self.events)
 
@@ -1366,33 +1374,13 @@ class PilotExecutionTests(PilotCase):
                 # The next fixture gets a fresh, empty allocation as admission requires.
                 shutil.rmtree(self.base / ".continuum")
 
-    def test_optional_flannel_schema_is_strict_and_preserves_existing_receipts(self):
-        self.assertEqual(load_admission(self.path).flannel_manifest, self.manifest)
-        for value in (None,):
-            self.raw["flannel_manifest"] = value
-            self.write_admission()
-            self.assertIsNone(load_admission(self.path).flannel_manifest)
-        del self.raw["flannel_manifest"]
-        self.write_admission()
-        self.assertIsNone(load_admission(self.path).flannel_manifest)
-        for value in (False, 3, [], {}, "relative"):
-            with self.subTest(value=value):
-                self.raw["flannel_manifest"] = value
-                self.write_admission()
-                with self.assertRaisesRegex(ValueError, "flannel_manifest"):
-                    load_admission(self.path)
-        self.raw.pop("flannel_manifest")
-        self.raw["unexpected"] = None
-        self.write_admission()
-        with self.assertRaisesRegex(ValueError, "schema or fields"):
-            load_admission(self.path)
-
     def test_kubernetes_missing_or_wrong_flannel_stops_before_transport(self):
         for retained in (False, True):
             for missing in (False, True):
                 with self.subTest(retained=retained, missing=missing):
-                    self.raw["flannel_manifest"] = None if missing else str(self.manifest)
-                    self.write_admission()
+                    self.admission = replace(
+                        self.admission, flannel_manifest=None if missing else self.manifest,
+                    )
                     with self.assertRaisesRegex(ValueError, "flannel_manifest|Flannel"):
                         if retained:
                             self.invoke_retained(real_flannel=True)
@@ -1425,14 +1413,14 @@ class PilotExecutionTests(PilotCase):
     def test_kubecontrol_requires_an_admitted_flannel_manifest(self):
         """The delegated Kubernetes backend cannot receive an absent Flannel asset."""
         experiment = self.kubecontrol_case()
-        admission = replace(load_admission(self.path), flannel_manifest=None)
+        admission = replace(self.admission, flannel_manifest=None)
         with self.assertRaisesRegex(ValueError, 'admitted flannel_manifest'):
             pilot_execution._software_flannel(experiment, admission)
 
     def test_kubecontrol_forwards_only_pinned_admitted_flannel_bytes(self):
         """Read the admitted file and enforce its release pin before forwarding bytes."""
         experiment = self.kubecontrol_case()
-        admission = load_admission(self.path)
+        admission = self.admission
         contents = self.manifest.read_bytes()
         with patch.object(pilot_execution, 'FLANNEL_MANIFEST_SHA256',
                           hashlib.sha256(contents).hexdigest()):
@@ -1479,9 +1467,10 @@ class PilotExecutionTests(PilotCase):
             patch.object(pilot_execution, "resolve_experiment", return_value=experiment),
             patch("modules.runtime_dispatch.load_benchmark_runtime") as load,
             patch.object(pilot_execution, "RegctlTransport") as transport,
+            patch.object(pilot_execution, "prepare_invocation", return_value=self.admission),
             self.assertRaisesRegex(ValueError, "exact infrastructure preparation or software resume"),
         ):
-            run_pilot("case.yaml", self.path, repo_root=Path(__file__).resolve().parents[2],
+            run_pilot("case.yaml", repo_root=Path(__file__).resolve().parents[2],
                       attest_sshd=Mock())
         load.assert_not_called()
         transport.assert_not_called()
@@ -1551,8 +1540,7 @@ class PilotExecutionTests(PilotCase):
     def test_unsafe_invocation_mount_path_is_rejected_before_deployment(self):
         bad = self.root / "unsafe,evidence"
         bad.mkdir(mode=0o700)
-        self.raw["evidence_root"] = str(bad)
-        self.write_admission()
+        self.admission = replace(self.admission, evidence_root=bad)
         with self.assertRaisesRegex(ValueError, "Unsafe registry mount path"):
             self.invoke()
         self.assertEqual(self.events, ["preflight", "budget", "registry preflight"])
@@ -1561,8 +1549,7 @@ class PilotExecutionTests(PilotCase):
     def test_unsafe_known_hosts_option_path_is_rejected_before_transport(self):
         bad = self.root / "unsafe$base"
         bad.mkdir(mode=0o711)
-        self.raw["base_path"] = str(bad)
-        self.write_admission()
+        self.admission = replace(self.admission, base_path=bad)
         self.experiment = replace(
             self.experiment,
             provider=replace(self.experiment.provider, config={
@@ -1643,7 +1630,7 @@ class PilotExecutionTests(PilotCase):
                 experiment = replace(self.experiment, provider=replace(
                     self.experiment.provider, config=config))
                 local = SimpleNamespace(owner_id='local', uid=os.geteuid(),
-                    machine_id=self.raw['machine_id'], libvirt_uid=1001)
+                    machine_id=self.admission.machine_id, libvirt_uid=1001)
                 with (
                     patch.object(pilot_execution, 'validate_workspace', return_value=self.base),
                     patch.object(pilot_execution, 'output_root', return_value=self.evidence),
@@ -1667,7 +1654,7 @@ class PilotExecutionTests(PilotCase):
                                  f'127.0.0.1:{expected}')
 
     def test_base_recipe_rejects_registry_port_different_from_resolved_configuration(self):
-        admission = replace(load_admission(self.path), registry_port=51193)
+        admission = replace(self.admission, registry_port=51193)
         with self.assertRaisesRegex(ValueError, 'registry port.*configuration'):
             _base_recipes(self.experiment, prepare_lock(self.experiment), admission,
                           repo_root=Path(__file__).resolve().parents[2])
@@ -1678,7 +1665,7 @@ class PilotExecutionTests(PilotCase):
             self.experiment.provider, config={**self.experiment.provider.config,
                                               'registry_namespace': namespace}))
         prepared = prepare_lock(experiment)
-        admission = replace(load_admission(self.path), registry_namespace=namespace)
+        admission = replace(self.admission, registry_namespace=namespace)
         with (
             ExitStack() as stack,
             patch.object(pilot_execution, 'preflight_shared_registry') as preflight,
@@ -1742,7 +1729,7 @@ class PilotExecutionTests(PilotCase):
         owner = ModuleIdentity(ModuleKind.SOFTWARE, selection.id)
         runtime = Mock()
         runtime.base_recipe.return_value = object()
-        admission = load_admission(self.path)
+        admission = self.admission
         with (
             patch.object(pilot_execution, "load_software_runtimes", return_value={owner: runtime})
             as load,
@@ -1772,7 +1759,7 @@ class PilotExecutionTests(PilotCase):
             wraps=pilot_execution.load_software_runtimes,
         ) as load:
             recipes = _base_recipes(
-                self.experiment, prepared, load_admission(self.path), repo_root=root,
+                self.experiment, prepared, self.admission, repo_root=root,
             )
         load.assert_called_once_with(self.experiment, prepared.plan, repo_root=root)
         key = "continuum_k8s_package_version"

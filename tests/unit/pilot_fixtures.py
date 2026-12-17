@@ -1,8 +1,9 @@
 """Offline pilot inputs and inert effects shared by coordinator, CLI and runner tests."""
 
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, redirect_stdout
 from dataclasses import dataclass, replace
 import hashlib
+import io
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from uuid import UUID
 
 import yaml
 
+import continuum
 from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
 from infrastructure.pinned_image_registry import OwnedRegistry, PreparedImageBatch, StagedImage
 from infrastructure.qemu.qemu import BaseRecipe
@@ -36,7 +38,7 @@ from modules.infrastructure.qemu.deployment_state import (
 )
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.runtime import Deployment
-from modules.pilot_execution import load_admission, run_pilot as _run_pilot
+from modules.pilot_execution import PilotAdmission, run_pilot
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.test_scoped_software import flannel_fixture as _flannel_fixture, python_proof
 from tests.unit.workload_fixtures import OrdinaryWorkload, pinned_classification
@@ -47,13 +49,6 @@ class SuccessfulBenchmark:
     """Fixture result returned only after benchmark success."""
 
     metric: str
-
-
-def run_pilot(source, admission_path, **kwargs):
-    """Feed typed inputs from historical receipt fixtures to the ordinary coordinator."""
-    if isinstance(admission_path, (str, Path)):
-        admission_path = pilot_execution.load_admission(admission_path, retained=True)
-    return _run_pilot(source, admission_path, **kwargs)
 
 
 def pilot_case(owner):
@@ -71,6 +66,8 @@ class PilotCase(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+        self.cli_paths = {}
+        self.continuation = None
         self.base = self.root / "qemu"
         self.base.mkdir(mode=0o711)
         self.evidence = self.base.with_name(self.base.name + '-results')
@@ -111,24 +108,18 @@ class PilotCase(unittest.TestCase):
         self.python_manifest = self.root / "guest-python.json"
         self.python_bundle.write_bytes(b"fixture bundle")
         self.python_manifest.write_bytes(b"fixture manifest")
-        self.path = self.root / "admission.json"
-        self.raw = {
-            "schema_version": 1, "kind": "ContinuumPilotAdmission",
-            "uid": os.geteuid(),
-            "machine_id": Path("/etc/machine-id").read_text(encoding="utf-8").strip(),
-            "python": str(Path(sys.executable).resolve()), "base_path": str(self.base),
-            "evidence_root": str(self.evidence), "bridge": "virbr0", "gateway": "192.168.100.1",
-            "reserved_ips": sorted(self.reserved), "libvirt_uid": 1001, "registry_port": 5000,
-            "max_declared_blob_bytes": 1000, "regctl": str(self.regctl),
-            "flannel_manifest": str(self.manifest),
-            "guest_python_bundle": str(self.python_bundle),
-            "guest_python_manifest": str(self.python_manifest),
-        }
+        self.admission = PilotAdmission(
+            uid=os.geteuid(), machine_id=Path("/etc/machine-id").read_text(encoding="utf-8").strip(),
+            python=Path(sys.executable).resolve(), base_path=self.base,
+            evidence_root=self.evidence, bridge="virbr0", gateway="192.168.100.1",
+            reserved_ips=tuple(sorted(self.reserved)), libvirt_uid=1001, registry_port=5000,
+            max_declared_blob_bytes=1000, regctl=self.regctl, flannel_manifest=self.manifest,
+            guest_python_bundle=self.python_bundle, guest_python_manifest=self.python_manifest,
+        )
         # The managed sandbox maps root-owned ancestors to nobody.
         ancestor_check = patch("modules.pilot_execution._trusted_ancestors")
         ancestor_check.start()
         self.addCleanup(ancestor_check.stop)
-        self.write_admission()
         self.events = []
         self.registry = OwnedRegistry("127.0.0.1:5000", "127.0.0.1:5000", "a" * 64, True, "b" * 32)
         self.bundle = object()
@@ -151,10 +142,9 @@ class PilotCase(unittest.TestCase):
             python_bootstrap, "verify_guest", side_effect=installed,
         ))
 
-    def write_admission(self):
-        """Store the current private fixture inputs."""
-        self.path.write_text(json.dumps(self.raw), encoding="utf-8")
-        self.path.chmod(0o600)
+    def tools(self, *names):
+        """Return the requested file locations for a composed environment."""
+        return {name: str(getattr(self.admission, name)) for name in names}
 
     def fresh_case(self, *, software=False, delete=True, network=False, replay=False):
         """Resolve actual positional YAML without a benchmark or legacy configuration."""
@@ -165,7 +155,7 @@ class PilotCase(unittest.TestCase):
                                      .read_bytes())
         environment['provider']['config'].update(
             base_path=str(self.base), delete_on_exit=delete, netperf=network,
-            tools={key: self.raw[key] for key in ('guest_python_bundle', 'guest_python_manifest')},
+            tools=self.tools('guest_python_bundle', 'guest_python_manifest'),
         )
         environment_path = self.root / 'environment.yaml'
         environment_path.write_text(yaml.safe_dump(environment))
@@ -193,10 +183,10 @@ class PilotCase(unittest.TestCase):
         self.deployment = replace(self.deployment, bindings=guests, allocations=tuple(
             GuestAllocation(g.vm_id, g.owner_id, g.name, g.ip) for g in guests))
         self.reserved = set(self.launch.addresses)
-        self.raw.update(reserved_ips=sorted(self.reserved))
-        self.raw.pop('flannel_manifest', None)
+        self.admission = replace(
+            self.admission, reserved_ips=tuple(sorted(self.reserved)), flannel_manifest=None,
+        )
         self.manifest.unlink(missing_ok=True)
-        self.write_admission()
         self.fresh_native = True
         return source
 
@@ -232,10 +222,10 @@ class PilotCase(unittest.TestCase):
             GuestAllocation(guest.vm_id, guest.owner_id, guest.name, guest.ip),
         ))
         self.reserved = set(self.launch.addresses)
-        self.raw["reserved_ips"] = sorted(self.reserved)
-        self.raw.pop("flannel_manifest", None)
+        self.admission = replace(
+            self.admission, reserved_ips=tuple(sorted(self.reserved)), flannel_manifest=None,
+        )
         self.manifest.unlink(missing_ok=True)
-        self.write_admission()
         return fixture.directory / "experiment.yaml"
 
     def recipes(self):
@@ -397,6 +387,7 @@ class PilotCase(unittest.TestCase):
             prefix = "modules.pilot_execution."
             effects = {
                 "resolve_experiment": Mock(return_value=self.experiment),
+                "prepare_invocation": Mock(return_value=self.admission),
                 "qemu_runtime.prepare": Mock(return_value=self.launch),
                 "qemu_runtime.deploy": deploy,
                 "RegctlTransport": Mock(return_value=transport_scope()
@@ -441,23 +432,19 @@ class PilotCase(unittest.TestCase):
             if installed_runtime:
                 callbacks = {}
             if cli:
-                import continuum
                 stack.enter_context(patch(
                     "modules.infrastructure.qemu.sshd_admission.attest_sshd", side_effect=verify,
                 ))
-                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
-                    side_effect=lambda *_args, **_kwargs: load_admission(self.path)))
                 return continuum.cli([str(source)])
             return run_pilot(
-                source or Path("experiment.yaml"), self.path,
+                source or Path("experiment.yaml"),
                 repo_root=Path(__file__).resolve().parents[2],
                 attest_sshd=verify, **callbacks,
             )
 
     def benchmark_continuation(self, *, ordinary=False, delete=True, producer="fresh", fail=None,
                                cli=False, produce_entries=False, network=False,
-                               expected_state_sha256=None, normal_inputs=False,
-                               endpoint_count=None):
+                               expected_state_sha256=None, endpoint_count=None):
         """Actual normal entry, admission/dispatch/state/attempt/result; only transports are fake."""
         import base64
         import pwd
@@ -485,9 +472,11 @@ class PilotCase(unittest.TestCase):
         profile = inputs / "software.yaml"
         profile.write_text(yaml.safe_dump(software))
         environment.update(kind="ContinuumEnvironment", schema_version=1)
-        if normal_inputs:
-            environment['provider']['config']['tools'] = {key: self.raw[key] for key in (
-                'regctl', 'guest_python_bundle', 'guest_python_manifest', 'flannel_manifest')}
+        if cli:
+            tools = self.tools("regctl", "guest_python_bundle", "guest_python_manifest")
+            if not ordinary:
+                tools["flannel_manifest"] = str(self.manifest)
+            environment["provider"]["config"]["tools"] = tools
         environment["provider"]["config"]["delete_on_exit"] = False
         prior_env = inputs / "prior-environment.yaml"
         prior_env.write_text(yaml.safe_dump(environment))
@@ -512,7 +501,6 @@ class PilotCase(unittest.TestCase):
         owner = pwd.getpwuid(os.geteuid()).pw_name
         launch = qemu_runtime._plan_guests(current, capacities, Path(__file__).resolve().parents[2], owner)
         self.normal_base_ips = launch.owner.base_ips
-        self.normal_reservations = []
         domains = tuple(qemu_runtime.qemu._bound_domain(launch.config, launch.owner,
                         str(UUID(int=index)), guest.name)
                         for index, guest in enumerate(launch.guests, 1))
@@ -579,10 +567,8 @@ class PilotCase(unittest.TestCase):
             b"\0\0\0\x0bssh-ed25519\0\0\0 " + bytes([index]) * 32).decode() + "\n").encode()
             for index, guest in enumerate(deployment.bindings, 1))
         write_private_receipt(deployment.known_hosts, pins, "pins")
-        self.raw["reserved_ips"] = sorted(guest.ip for guest in deployment.bindings)
-        if ordinary:
-            self.raw.pop("flannel_manifest", None)
-        self.write_admission()
+        self.workload_ips = tuple(sorted(guest.ip for guest in deployment.bindings))
+        self.admission = replace(self.admission, reserved_ips=self.workload_ips)
         if fail == "missing evidence":
             (directory / filename).unlink()
         if fail == "existing attempt":
@@ -771,23 +757,57 @@ class PilotCase(unittest.TestCase):
                 "status": "complete", "synthetic_network_fixture": True}) + b"\n", "network")
             return output
         self.continuation = (events, root, original_state, directory)
+        def invoke_cli(path, phase):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                status = continuum.cli([str(path)])
+            if status:
+                self.assertEqual(output.getvalue(), "")
+                return status
+            printed, = output.getvalue().splitlines()
+            receipt = Path(printed)
+            self.assertTrue(receipt.is_file())
+            self.assertEqual(receipt.parent.parent, self.evidence)
+            self.assertNotIn(receipt.parent, self.cli_paths.values())
+            self.assertNotIn(phase, self.cli_paths)
+            self.cli_paths[phase] = receipt.parent
+            resolved = resolve_experiment(path)
+            observed = json.loads((receipt.parent / "invocation.json").read_bytes())
+            expected = set(self.workload_ips)
+            if resolved.run.required_prior_phase is None:
+                expected.update(self.normal_base_ips)
+            self.assertEqual(observed["reserved_ips"], sorted(expected))
+            self.assertEqual((receipt.parent / 'experiment_lock.json').read_bytes(),
+                             prepare_lock(resolved).serialized)
+            if phase == "benchmark":
+                self.assertEqual(receipt.name, "result.json")
+            else:
+                fresh = resolved.run.targets == ("infrastructure", "software")
+                self.assertEqual(receipt.name, "phase_leg.json" if fresh else "retained_leg.json")
+                self.assertEqual(json.loads(receipt.read_bytes())["phase_completed"], phase)
+            return status
+
+        def produce(path, phase):
+            if cli:
+                self.assertEqual(invoke_cli(path, phase), 0)
+                return self.cli_paths[phase]
+            completion = run_pilot(
+                path, output_dir=self.evidence, repo_root=Path(__file__).resolve().parents[2],
+                attest_sshd=attest,
+            )
+            self.assertEqual(completion.phase_completed, phase)
+            return completion.directory
+
         with ExitStack() as stack:
-            if normal_inputs:
+            if cli:
                 from modules.infrastructure.qemu import host_transport
                 stack.enter_context(patch.object(host_transport, 'observe', return_value={
-                    'uid': os.geteuid(), 'machine_id': self.raw['machine_id'], 'login': owner,
+                    'uid': os.geteuid(), 'machine_id': self.admission.machine_id, 'login': owner,
                     'root': str(self.base), 'real_root': str(self.base),
-                    'libvirt_uid': self.raw['libvirt_uid']}))
-                stack.enter_context(patch.object(pilot_execution, 'load_admission',
-                    side_effect=AssertionError('ordinary route must not load admission files')))
-                original_prepare = pilot_execution.prepare_invocation
-                def prepare(*args, **kwargs):
-                    result = original_prepare(*args, **kwargs)
-                    self.normal_reservations.append(frozenset(result.reserved_ips))
-                    return result
-                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation', prepare))
-            entry = pilot_execution.run_pilot if normal_inputs else run_pilot
-            entry_input = None if normal_inputs else self.path
+                    'libvirt_uid': self.admission.libvirt_uid}))
+            else:
+                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
+                    side_effect=lambda *_args, **_kwargs: self.admission))
             for target, effect in {
                 "modules.runtime_dispatch.load_benchmark_runtime": load,
                 "modules.pilot_execution.RegctlTransport": lambda _path: resource("regctl", object()),
@@ -822,7 +842,9 @@ class PilotCase(unittest.TestCase):
                 shutil.rmtree(root)
                 prior_document = yaml.safe_load(prior_source.read_bytes())
                 if producer == "retained":
-                    prior_document["run"].update(targets=["infrastructure"], prepare_for_resume=True)
+                    prior_document["run"].update(
+                        targets=["infrastructure"], prepare_for_resume=True,
+                    )
                 producer_source = inputs / "actual-producer.yaml"
                 producer_source.write_text(yaml.safe_dump(prior_document))
                 producer_experiment = resolve_experiment(producer_source)
@@ -830,7 +852,7 @@ class PilotCase(unittest.TestCase):
                     producer_experiment, capacities, repo_root=Path(__file__).resolve().parents[2],
                     username=owner,
                     base_recipes=pilot_execution._base_recipes(producer_experiment,
-                        prepare_lock(producer_experiment), load_admission(self.path),
+                        prepare_lock(producer_experiment), self.admission,
                         repo_root=Path(__file__).resolve().parents[2]),
                 )
 
@@ -842,32 +864,25 @@ class PilotCase(unittest.TestCase):
                     write_private_receipt(deployment.known_hosts, pins, "pins")
                     yield deployment
 
-                self.raw["reserved_ips"] = sorted(producer_launch.addresses)
-                self.write_admission()
+                self.admission = replace(
+                    self.admission, reserved_ips=tuple(sorted(producer_launch.addresses)),
+                )
                 with patch.object(qemu_runtime, "prepare", return_value=producer_launch), \
                         patch.object(qemu_runtime, "deploy", side_effect=inert_deploy), \
                         patch.object(pilot_execution, "execute_software", Mock()):
-                    predecessor = entry(producer_source, entry_input, output_dir=self.evidence,
-                        repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
-                    self.assertEqual(predecessor.phase_completed,
-                                     "infrastructure" if producer == "retained" else "software")
-                    self.raw["reserved_ips"] = sorted(g.ip for g in deployment.bindings)
-                    self.write_admission()
+                    directory = produce(
+                        producer_source, "infrastructure" if producer == "retained" else "software",
+                    )
+                    self.admission = replace(self.admission, reserved_ips=self.workload_ips)
                     if producer == "retained":
                         prior_document["run"].update(targets=["software"], prepare_for_resume=False)
                         consumer_source = inputs / "actual-software.yaml"
                         consumer_source.write_text(yaml.safe_dump(prior_document))
-                        predecessor = entry(consumer_source, entry_input, output_dir=self.evidence,
-                            repo_root=Path(__file__).resolve().parents[2], attest_sshd=attest)
-                        self.assertEqual(predecessor.phase_completed, "software")
-                directory = predecessor.directory
+                        directory = produce(consumer_source, "software")
                 original_state = (root / "state.json").read_bytes()
                 events.clear()
                 running_benchmark = True
             if cli:
-                import continuum
-                stack.enter_context(patch("modules.pilot_execution._run_retained_benchmark",
-                    wraps=pilot_execution._run_retained_benchmark))
                 # The real CLI uses the installed run callback; only its workload transport is replaced.
                 from modules.runtime_dispatch import BenchmarkRuntime
                 def installed(prepared, **kwargs):
@@ -875,13 +890,12 @@ class PilotCase(unittest.TestCase):
                     return BenchmarkRuntime(runtime.procedure_id, runtime.preflight, execute,
                                             runtime.finalize_result)
                 stack.enter_context(patch("modules.runtime_dispatch.load_benchmark_runtime", installed))
-                stack.enter_context(patch.object(pilot_execution, 'prepare_invocation',
-                    side_effect=lambda *_args, **_kwargs: load_admission(self.path, retained=True)))
-                result = continuum.cli([str(source)])
+                result = invoke_cli(source, "benchmark")
             else:
-                result = entry(source, entry_input, output_dir=self.evidence,
+                result = run_pilot(source, output_dir=self.evidence,
                     repo_root=Path(__file__).resolve().parents[2],
-                    attest_sshd=attest, run_benchmark=execute, finalize_result=module.finalize_result,
+                    attest_sshd=attest, run_benchmark=execute,
+                    finalize_result=module.finalize_result,
                     benchmark_success_type=BenchmarkExecution,
                     **({'expected_state_sha256': expected_state_sha256,
                         'run_id': 'a0000000000040008000000000000001',

@@ -14,9 +14,12 @@ import sys
 import unittest
 from unittest.mock import patch
 
+import yaml
+
 import continuum
 from input import input as legacy_input
 from tests.unit.pilot_fixtures import pilot_case
+from modules.infrastructure.qemu import runtime
 from modules.pilot_execution import RetainedLegCompletion, RetainedLegFailure
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
@@ -49,7 +52,6 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         self.assertIn("domains", completed.stderr)
 
     def test_canonical_cli_refuses_retired_run_flags_before_invocation(self):
-        import yaml
 
         fixture = pilot_case(self)
         source = fixture.fresh_case(software=False, delete=False)
@@ -208,6 +210,42 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
             self.assertEqual(continuum.cli(["experiment.yml", "-v"]), 0)
         run.assert_called_once_with("experiment.yml", output_dir=None, verbose=True, handoff={})
         legacy.assert_not_called()
+
+    def test_selected_tools_fail_at_the_cli_before_host_observation(self):
+        """Missing and unsafe tool paths must fail before contacting any owner."""
+        fixture = pilot_case(self)
+        source = fixture.fresh_case()
+        environment = fixture.root / "environment.yaml"
+        document = yaml.safe_load(environment.read_bytes())
+        tools = document["provider"]["config"]["tools"]
+        alias = fixture.root / "manifest-link"
+        alias.symlink_to(fixture.python_manifest)
+        for value, reason in (
+            (None, "required by selected phases"),
+            (str(fixture.root), "regular file"),
+            (str(alias), "canonical absolute path"),
+            ("relative", "absolute lexical local file path"),
+            (False, "absolute lexical local file path"),
+        ):
+            if value is None:
+                del tools["guest_python_manifest"]
+            else:
+                tools["guest_python_manifest"] = value
+            environment.write_text(yaml.safe_dump(document))
+            with (
+                self.subTest(value=value),
+                patch.dict(os.environ, {}, clear=True),
+                patch.object(runtime, "observe_owners") as observe,
+                patch.object(runtime, "deploy") as deploy,
+                self.assertLogs(level="ERROR") as logs,
+            ):
+                self.assertEqual(continuum.cli([str(source)]), 1)
+                self.assertIn("guest_python_manifest", logs.output[0])
+                self.assertIn(reason, logs.output[0])
+                observe.assert_not_called()
+                deploy.assert_not_called()
+        self.assertEqual(list(fixture.base.iterdir()), [])
+        self.assertEqual(list(fixture.evidence.iterdir()), [])
 
     def test_retired_admission_selector_rejects(self):
         for value in ("", "/old/receipt.json"):
