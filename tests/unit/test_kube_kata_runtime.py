@@ -186,40 +186,134 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertEqual(kubelet, {'apiVersion': 'kubelet.config.k8s.io/v1beta1',
                                   'kind': 'KubeletConfiguration', 'maxPods': 500})
 
-    def test_dense_readback_checks_node_capacity_and_each_flannel_assignment(self):
+    def _capacity_readback(self):
         _fixture, runtime, context = self.prepared_context('runc')
         kube = runtime.kubecontrol.kubernetes
         controller = context.targets[0][1]
         names = {guest.name.replace('_', ''): guest.ip for _vm, guest in context.targets}
-        nodes = {'items': []}
-        subnets = {}
+        nodes = []
+        native = {}
         for index, (name, address) in enumerate(names.items()):
             cidr = f'10.244.{4 * index}.0/22'
-            nodes['items'].append({'metadata': {'name': name},
+            nodes.append({'metadata': {'name': name},
                 'spec': {'podCIDR': cidr, 'podCIDRs': [cidr]}, 'status': {
                     'allocatable': {'pods': '500'},
                     'addresses': [{'type': 'InternalIP', 'address': address}],
-                    'conditions': [{'type': 'Ready', 'status': 'True'}]}})
-            subnets[name] = f'10.244.{4 * index}.1/22'
+                    'conditions': [{'type': 'Ready', 'status': 'True'},
+                                   {'type': 'NetworkUnavailable', 'status': 'False',
+                                    'reason': 'FlannelIsUp'}]}})
+            native[name] = ['FLANNEL_NETWORK=10.244.0.0/16',
+                            f'FLANNEL_SUBNET=10.244.{4 * index}.1/22']
 
         def query(guest, args):
             if args[0] == 'kubectl':
                 self.assertEqual(guest, controller)
-                return [json.dumps(nodes)]
+                self.assertEqual(args, ('kubectl', '--request-timeout=10s', 'get',
+                                        'nodes', '-o', 'json'))
+                return [json.dumps({'items': nodes})]
             self.assertEqual(args, ('sudo', '-n', 'cat', '/run/flannel/subnet.env'))
-            return ['FLANNEL_NETWORK=10.244.0.0/16',
-                    'FLANNEL_SUBNET='+subnets[guest.name.replace('_', '')]]
+            return native[guest.name.replace('_', '')]
 
+        probe = mock.Mock(side_effect=query)
         expected = {'max_pods': 500, 'node_cidr_prefix': 22}
-        kube._check_pod_capacity(query, controller, names, context.targets, expected)
-        capacity = nodes['items'][1]['status']['allocatable']
+
+        def check():
+            kube._check_pod_capacity(probe, controller, names, context.targets, expected)
+
+        worker = nodes[1]
+        return check, worker, native[worker['metadata']['name']], probe
+
+    def test_dense_readback_checks_node_capacity_and_each_flannel_assignment(self):
+        check, worker, native, probe = self._capacity_readback()
+        check()
+        self.assertEqual(probe.call_count, 3)
+        capacity = worker['status']['allocatable']
         capacity['pods'] = '110'
         with self.assertRaisesRegex(ValueError, 'unexpected pod capacity or CIDR'):
-            kube._check_pod_capacity(query, controller, names, context.targets, expected)
+            check()
         capacity['pods'] = '500'
-        subnets[nodes['items'][1]['metadata']['name']] = '10.244.0.1/22'
+        native.append('FLANNEL_NETWORK=10.245.0.0/16')
         with self.assertRaisesRegex(ValueError, 'Flannel subnet differs'):
-            kube._check_pod_capacity(query, controller, names, context.targets, expected)
+            check()
+        native.pop()
+        native[1] = 'FLANNEL_SUBNET=10.244.0.1/22'
+        with self.assertRaisesRegex(ValueError, 'Flannel subnet differs'):
+            check()
+
+    def test_ready_worker_can_lag_flannel_until_the_last_capacity_probe(self):
+        check, worker, _native, probe = self._capacity_readback()
+        conditions = worker['status']['conditions']
+        signal = conditions.pop()
+
+        def settle(seconds):
+            self.assertEqual(seconds, 5)
+            if probe.call_count == 4:
+                conditions.append(signal)
+
+        with mock.patch('modules.software.kubernetes.runtime.time.sleep', side_effect=settle):
+            check()
+        self.assertEqual([call.args[1][0] for call in probe.call_args_list],
+                         ['kubectl'] * 5 + ['sudo'] * 2)
+
+    def test_missing_flannel_condition_exhausts_before_native_reads(self):
+        check, worker, _native, probe = self._capacity_readback()
+        worker['status']['conditions'].pop()
+        with mock.patch('modules.software.kubernetes.runtime.time.sleep') as wait:
+            with self.assertRaisesRegex(ValueError, 'Flannel.*' + worker['metadata']['name']):
+                check()
+        self.assertEqual(wait.call_args_list, [mock.call(5)] * 4)
+        self.assertEqual(probe.call_count, 5)
+
+    def test_flannel_wait_rechecks_the_scoped_node_and_assignment(self):
+        for changed in ('pods', 'ip', 'cidr'):
+            with self.subTest(changed=changed):
+                self._assert_changed_assignment_rejected(changed)
+
+    def _assert_changed_assignment_rejected(self, changed):
+        check, worker, _native, probe = self._capacity_readback()
+        status = worker['status']
+        signal = status['conditions'].pop()
+
+        def replace_assignment(_seconds):
+            status['conditions'].append(signal)
+            if changed == 'pods':
+                status['allocatable']['pods'] = '110'
+            elif changed == 'ip':
+                status['addresses'][0]['address'] = '192.0.2.1'
+            else:
+                worker['spec'] = {'podCIDR': '10.244.8.0/22',
+                                  'podCIDRs': ['10.244.8.0/22']}
+
+        with mock.patch('modules.software.kubernetes.runtime.time.sleep',
+                        side_effect=replace_assignment), self.assertRaises(ValueError):
+            check()
+        self.assertEqual(probe.call_count, 2)
+
+    def test_invalid_flannel_condition_and_command_errors_are_not_retried(self):
+        check, worker, _native, probe = self._capacity_readback()
+        conditions = worker['status']['conditions']
+        signal = conditions.pop()
+        with mock.patch('modules.software.kubernetes.runtime.time.sleep') as wait:
+            for flags in ([signal, signal], [dict(signal, status='True')],
+                          [dict(signal, reason='Other')], [{'type': 'NetworkUnavailable'}]):
+                conditions[1:] = flags
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, 'Flannel'):
+                    check()
+            conditions[1:] = [signal]
+            query = probe.side_effect
+
+            def unreachable(guest, args):
+                if args[0] == 'kubectl':
+                    return query(guest, args)
+                raise TimeoutError('SSH timeout')
+
+            probe.side_effect = ValueError('bad node query')
+            with self.assertRaisesRegex(ValueError, 'bad node query'):
+                check()
+            probe.side_effect = unreachable
+            with self.assertRaisesRegex(TimeoutError, 'SSH timeout'):
+                check()
+            wait.assert_not_called()
 
     def test_optional_metrics_actual_frozen_dispatch_preserves_default_action_shapes(self):
         descriptor, _runtime = self.modules()

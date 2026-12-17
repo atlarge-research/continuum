@@ -256,11 +256,10 @@ def _json(query, guest, arguments):
     return json.loads("\n".join(query(guest, arguments)))
 
 
-def _check_pod_capacity(query, controller, names, targets, capacity):
-    """Bind the selected cluster capacity to Ready nodes and native Flannel assignments."""
-    nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes",
-                                      "-o", "json"))
+def _pod_networks(nodes, names, capacity):
+    """Check all assigned CIDRs and distinguish missing Flannel reports from invalid ones."""
     check_scoped_nodes(nodes, names)
+    pending = []
     cluster = IPv4Network(_POD_SUBNET)
     networks = {}
     for node in nodes["items"]:
@@ -273,12 +272,41 @@ def _check_pod_capacity(query, controller, names, targets, capacity):
                 or not network.subnet_of(cluster) or network in networks.values()):
             raise ValueError(f"assigned Kubernetes node {name} has unexpected pod capacity or CIDR")
         networks[name] = network
+        signals = [
+            (condition.get("status"), condition.get("reason"))
+            for condition in node["status"]["conditions"]
+            if condition["type"] == "NetworkUnavailable"
+        ]
+        if not signals:
+            pending.append(name)
+        elif signals != [("False", "FlannelIsUp")]:
+            raise ValueError(f"assigned Kubernetes node {name} has unexpected Flannel status")
+    return networks, pending
+
+
+def _check_pod_capacity(query, controller, names, targets, capacity):
+    """Wait for Flannel on Ready nodes, then verify every guest's native subnet."""
+    previous = None
+    for attempt in range(5):
+        nodes = _json(query, controller, ("kubectl", "--request-timeout=10s", "get", "nodes",
+                                          "-o", "json"))
+        networks, pending = _pod_networks(nodes, names, capacity)
+        if previous is not None and networks != previous:
+            raise ValueError("assigned Kubernetes PodCIDRs changed while waiting for Flannel")
+        if not pending:
+            break
+        if attempt == 4:
+            raise ValueError(f"Flannel status missing on assigned nodes: {', '.join(pending)}")
+        previous = networks
+        time.sleep(5)
+
     for _resource, guest in targets:
         output = query(guest, ("sudo", "-n", "cat", "/run/flannel/subnet.env"))
         subnets = [line.partition("=")[2] for line in output if line.startswith("FLANNEL_SUBNET=")]
+        clusters = [line for line in output if line.startswith("FLANNEL_NETWORK=")]
         network = networks[guest.name.replace("_", "")]
         if (len(subnets) != 1 or IPv4Interface(subnets[0]).network != network
-                or f"FLANNEL_NETWORK={_POD_SUBNET}" not in output):
+                or clusters != [f"FLANNEL_NETWORK={_POD_SUBNET}"]):
             raise ValueError(f"VM {guest.vm_id} Flannel subnet differs from its assigned PodCIDR")
 
 
