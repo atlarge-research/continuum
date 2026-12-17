@@ -852,20 +852,24 @@ def observe(program, request):
 class WasmerStartupLogTests(unittest.TestCase):
     """Read the real log file with a simulated task census and worker clock."""
 
-    def _wasmer_log_batch(self, width, initial, changes):
+    def _wasmer_log_batch(self, width, initial, changes, *, observer=None):
         """Use actual native log reads with a fake clock and inert task census."""
         arm = 'shim-wasmer'
-        observer = (_CACHED_BIND if width <= 8 else _STARTUP_GROUPS)[arm]
+        if observer is None:
+            observer = (_CACHED_BIND if width <= 8 else _STARTUP_GROUPS)[arm]
         tail = observer.index('\ntry:', observer.index('def observe('))
         stub = """
 def external_wave(calls):
     return [{'info': {'sandboxID': args[-1], 'pid': int(args[-1], 16)}} for args in calls]
 def external(args):
-    pass
+    if args[1] in ('inspect', 'inspectp'):
+        return external_wave([args])[0]
 native = observe
 def observe(program, request):
     if request['action'] == 'log':
         native(program, request)
+    if request['action'] == 'process':
+        return {'start_ticks': 1}
 """
         pods = [{'pod_uid': f'a0000000-0000-0000-0000-{i:012d}', 'pod_name': f'pod-{i}',
                  'container_id': f'{i:064x}'} for i in range(1, width+1)]
@@ -925,6 +929,27 @@ def observe(program, request):
                         log = json.loads(base64.b64decode(row['stdout'], validate=True))
                         self.assertEqual(base64.b64decode(log['data'], validate=True), expected)
                         self.assertEqual(log['wall_ns'], int(delay*1e9))
+
+    def test_wasmer_memory_batch_waits_for_late_frames_within_one_deadline(self):
+        """Use the exact initial memory observer selected for an eight-Pod batch."""
+        with tempfile.TemporaryDirectory() as directory:
+            run = run_fixture(Path(directory))
+            run.arm, run.count, run.memory = 'shim-wasmer', 100, True
+            with (patch.object(run, 'command', return_value=b'{"records":[]}') as command,
+                  self.assertRaisesRegex(ValueError, 'dense native batch incomplete')):
+                run.dense_capture([pod_reply(run, i) for i in range(8)], 'bind')
+            observer = command.call_args.args[1][-1]
+        first = b'2026-12-16T21:06:29Z stdout F Hello, World!\n'
+        start = first+b'2026-12-16T21:06:29Z stdout F Sleeping for 6000 seconds\n'
+        for changes, delay, expected in (([first]*8+[start]*8, .1, start), ([], 14, b'')):
+            with self.subTest(delay=delay):
+                elapsed, result = self._wasmer_log_batch(8, b'', changes, observer=observer)
+                self.assertNotIn('error_type', result)
+                self.assertEqual(elapsed, delay)
+                self.assertEqual(len(result['records']), 8)
+                for row in result['records']:
+                    log = json.loads(base64.b64decode(row['stdout'], validate=True))
+                    self.assertEqual(base64.b64decode(log['data'], validate=True), expected)
 
     def test_wasmer_rechecks_file_after_reading_both_frames(self):
         """Do not accept an obsolete prefix when the final stat already sees growth."""

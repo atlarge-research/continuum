@@ -159,9 +159,11 @@ def prepared(root, *, arm='runc-python'):
     return prepare_lock(resolve_experiment(root/'experiment.yaml'))
 
 
-def _expected_observer(arm, *, grouped, cached, startup_400):
+def _expected_observer(arm, *, grouped, cached, startup_400, memory_start):
     """Select the native binding program for the batch under test."""
     from modules.benchmarks.wasm_memory import runtime
+    if memory_start and arm == 'shim-wasmer':
+        return runtime.DENSE_SHIM_WASMER_MEMORY_BIND_NATIVE
     if grouped:
         return runtime._STARTUP_GROUPS[arm]
     if cached:
@@ -376,7 +378,10 @@ class WasmRuntimeCase(unittest.TestCase):
                                 arm, runtime.raw_trace.NATIVE) if pid < 2000
                             else runtime.raw_trace.NATIVE), {'action': 'process', 'pid': pid})
                     metadata = pods[i]['metadata']
-                    reader = (runtime._WASMER_START_LOG if startup_400 and arm == 'shim-wasmer'
+                    memory_start = memory and cohort == 100 and not (
+                        replay_owner.started if replay_owner else run.serial)
+                    reader = (runtime._WASMER_START_LOG
+                              if (startup_400 or memory_start) and arm == 'shim-wasmer'
                               else runtime.raw_trace.NATIVE)
                     observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
                         reader), {'action': 'log', 'path':
@@ -462,7 +467,8 @@ class WasmRuntimeCase(unittest.TestCase):
                 # Native-shaped replies cover the fixed command matrix, not an execution mock API.
                 # pylint: disable=too-many-return-statements
                 if dense and argv[-1] == _expected_observer(
-                        arm, grouped=grouped, cached=cached, startup_400=startup_400):
+                        arm, grouped=grouped, cached=cached, startup_400=startup_400,
+                        memory_start=memory and cohort == 100 and not run.serial):
                     self.assertEqual(json.loads(payload)['arm'], arm)
                     return dense_reply(_guest)
                 if arm == 'crun-python':

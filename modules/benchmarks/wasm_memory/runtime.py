@@ -957,6 +957,13 @@ DENSE_SHIM_WASMER_BIND_NATIVE = (
     .replace("except BaseException as error:out['error_type']",
              " for p in q['pods']:\n"+_DENSE_CRI_LOG+"except BaseException as error:out['error_type']")
 )
+# Only the first memory binding can wait for output. The post-window check
+# must find the original file and both frames immediately.
+DENSE_SHIM_WASMER_MEMORY_BIND_NATIVE = (
+    'START_LOG='+repr(_WASMER_START_LOG)+'\n'+DENSE_SHIM_WASMER_BIND_NATIVE
+    .replace(_DENSE_CRI_LOG, _DENSE_CRI_LOG.replace('READER', 'START_LOG'))
+    .replace('exec(program,{})', "exec(program,{'log_deadline':deadline-1})")
+)
 
 
 def require(condition, message):
@@ -1972,7 +1979,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Read the exact current UID/attempt-zero CRI log, preserving its framing."""
         path = '/var/log/pods/default_'+pod['metadata']['name']+'_'+pod['metadata']['uid']
         path += '/empty/0.log'
-        wasmer_start = self.dense_startup_400 and self.arm == 'shim-wasmer' and stage == 'started'
+        wasmer_start = (self.arm == 'shim-wasmer' and stage == 'started'
+                        and (self.dense_startup_400 or self.stock_memory_100))
         reader = _WASMER_START_LOG if wasmer_start else raw_trace.NATIVE
         row = analysis.decode(self.command(self.worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', reader),
@@ -2158,7 +2166,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                           if self.arm != 'runc-python' else {})
             dense_capacity.validate(analysis.decode(raw), self.count, **task_floor)
 
-    def dense_capture(self, rows, action):
+    def dense_capture(self, rows, action, *, after=False):
         """One bounded physical command; validators consume its retained replies exactly once."""
         require((self.scoped_startup_native or self.stock_memory_100
                  or self.arm in DENSE_ARMS and (self.count == 100 or self.dense_400))
@@ -2189,6 +2197,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             observer = _STARTUP_GROUPS[self.arm]
         elif cached:
             observer = _CACHED_BIND[self.arm]
+        elif self.stock_memory_100 and self.arm == 'shim-wasmer' and action == 'bind' and not after:
+            observer = DENSE_SHIM_WASMER_MEMORY_BIND_NATIVE
         elif self.dense_startup_400:
             if self.arm == 'crun-wamr':
                 observer = DENSE_STARTUP_400_WAMR_NATIVE
@@ -2286,7 +2296,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def dense_binding(self, rows, prefix, *, after=False):
         """Validate one exact batch without merging it into the invocation ledger."""
-        command, used, total, native = self.dense_capture(rows, 'bind')
+        command, used, total, native = self.dense_capture(rows, 'bind', after=after)
         child = _Run(self.directory, self.deployment, self.controller, self.worker,
                      self.reference, self.config_digest, arm=self.arm, count=self.count,
                      memory=self.memory,

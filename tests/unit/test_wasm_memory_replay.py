@@ -630,6 +630,29 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
                 self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
                 self.assertTrue(memory_clock.replay(path, 'loaded')['holds'])
 
+    def test_wasmer_memory_waits_for_starts_only_before_the_loaded_window(self):
+        path = self._fixture('shim-wasmer')
+        root = path/'benchmark'
+        index = json.loads((root/'dense-proofs.json').read_bytes())
+        for phase, reader, wrong in (
+                ('batches', runtime._WASMER_START_LOG, runtime.DENSE_READER),
+                ('repeated', runtime.DENSE_READER, runtime._WASMER_START_LOG)):
+            batch = index[phase][-1]['native']
+            name = Path(batch['file']).name
+            native = json.loads((root/name).read_bytes())
+            logs = [row for row in native['records'] if (row['input'] or {}).get('action') == 'log']
+            self.assertEqual(len(logs), 4)
+            self.assertTrue(all(row['argv'][-1] == reader for row in logs), phase)
+            logs[0]['argv'][-1] = wrong
+            raw = canonical_json(native)
+            with self.subTest(phase=phase), patch.dict(batch, sha256=analysis.sha(raw)):
+                changes = {name: raw, 'dense-proofs.json': canonical_json(index)}
+                with _repin(path, changes) as sealed:
+                    self.assertTrue(sealed['acceptance']['passed'])
+                    report = replay.memory(path)
+                    self.assertEqual(report['status'], 'held')
+                    self.assertIn('dense native command identity', report['holds'][0])
+
     def test_worker_metrics_retries_must_leave_time_for_the_successful_read(self):
         # Warmup waits three seconds per miss. The first idle sample waits one.
         for warmup, baseline, reason in ((14, 11, None), (15, 1, 'warmup'), (0, 12, 'Node retry')):

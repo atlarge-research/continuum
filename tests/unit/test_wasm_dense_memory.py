@@ -468,7 +468,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                         runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES)
 
     def test_dense_memory_rechecks_the_original_stdout_frames_and_file(self):
-        for arm in ('runc-python', 'crun-wamr'):
+        for arm in ('runc-python', 'crun-wamr', 'shim-wasmer'):
             self._bind_ten(arm, dense=True, memory=True, batch_size=2)
             for mutation, error in (
                 ('log-reused', 'duplicate startup log'),
