@@ -293,8 +293,22 @@ class MemoryReplayTests(unittest.TestCase):
         self.assertEqual(len(records), 40)
         for role, field, altered, reason in (
                 (records[-1], 'env', ['SLEEP_TIME=60'], 'OCI hold'),
-                (records[-2], 'cwd', '/tmp', 'pause working directory')):
+                (records[-2], 'cwd', '/tmp', 'pause arguments or working directory')):
             with self.subTest(role=role):
                 task = analysis.decode((root/role).read_bytes())
                 task['Spec']['process'][field] = altered
                 self._held({role: canonical_json(task)}, reason=reason)
+
+    def test_changed_cri_start_is_rejected_even_with_a_matching_second_proof(self):
+        root = self.directory/'benchmark'
+        rows = [analysis.decode(line) for line in (root/'commands.jsonl').read_bytes().splitlines()]
+        app = [row['receipt']+'.stdout' for row in rows
+               if row['argv'][2:4] == ['crictl', 'inspect']][-1]
+        inspect = analysis.decode((root/app).read_bytes())
+        stamp = '1970-01-01T00:00:02.2Z'
+        inspect['status']['startedAt'] = stamp
+        proof = analysis.decode((root/'after.runtime-proof.json').read_bytes())
+        uid = inspect['status']['labels']['io.kubernetes.pod.uid']
+        proof['pods'][uid]['started_ns'] = analysis.timestamp(stamp)
+        self._held({app: canonical_json(inspect),
+                    'after.runtime-proof.json': canonical_json(proof)}, reason='identity changed')

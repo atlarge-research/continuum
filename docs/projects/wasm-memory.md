@@ -50,6 +50,8 @@ Require guest ELF, loader, version and relocation checks without installing pack
 
 Use the [ten-Pod runc control](../../projects/wasm-memory/r12-runc-python-pods010.yaml) or the corresponding case for each arm. The descriptor fixes the public `wasi/wasm` leaf and config. Only the two Python arms can substitute an owner-private `oci-archive:` locator with matching leaf and config. Verify the actual payload. Python 3.9.19 runs `python3 app.py` in `/app` with Hello and Goodbye frames around the hold. The recovered WASI payload identifies Rust 1.77.2 while the paper describes C.
 
+For both ten-Pod passes, match the effective runtime handler in both CRI sandbox records. Check the sandbox creation, application creation and application start times in order. The application must still be running with no finish time. Verify the exact OCI arguments and working directories, configured hold and runtime options for each task. Keep the same process generations and CRI timestamps across the two memory bindings. Cleanup must account for 30 distinct process generations for runc and crun, or 20 for a Wasm shim that shares its PID with the sandbox task.
+
 | Arm | Additional selection and evidence |
 | --- | --- |
 | runc/Python | Verify native Python and pause OCI arguments, process and shim bindings. A configured runc hash and version cannot trace an earlier transient invocation. |

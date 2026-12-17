@@ -112,23 +112,32 @@ def _bindings(run, pods):
     runc = 'io.containerd.runc.v2'
     yield {'config': {'sandboxImage': 'pause',
                       'containerd': {'defaultRuntimeName': 'runc', 'snapshotter': 'overlayfs',
-                                      'runtimes': {'runc': {'runtimeType': runc}}}}}
+                                      'runtimes': {'runc': {
+                                          'runtimeType': runc, 'runtimeEngine': '',
+                                          'runtimePath': '', 'runtimeRoot': '',
+                                          'baseRuntimeSpec': '', 'options': {
+                                              'SystemdCgroup': True, 'BinaryName': ''}}}}}}
     tasks, shims = ['TASK PID STATUS'], {}
     for index, pod in enumerate(pods):
         meta = pod['metadata']
         cid, sid, pid = f'{10+index:064x}', f'{100+index:064x}', 1000+index
         yield {'status': {'id': cid, 'metadata': {'name': 'empty', 'attempt': 0},
                           'state': 'CONTAINER_RUNNING', 'imageRef': run.config_digest,
+                          'createdAt': '1970-01-01T00:00:02Z', 'exitCode': 0,
+                          'startedAt': '1970-01-01T00:00:02.1Z',
+                          'finishedAt': '0001-01-01T00:00:00Z',
                           'labels': {'io.kubernetes.pod.uid': meta['uid']},
                           'logPath': _log(pod)['path']},
                'info': {'sandboxID': sid, 'pid': pid}}
-        yield {'info': {'pid': pid+200},
-               'status': {'id': sid, 'state': 'SANDBOX_READY', 'metadata': {
+        yield {'info': {'pid': pid+200, 'runtimeHandler': ''},
+               'status': {'id': sid, 'runtimeHandler': '', 'createdAt': '1970-01-01T00:00:01Z',
+                          'state': 'SANDBOX_READY', 'metadata': {
             'uid': meta['uid'], 'name': meta['name'], 'namespace': 'default', 'attempt': 0}}}
         for identifier in (sid, cid):
             pause = identifier == sid
             ctype = 'sandbox' if pause else 'container'
-            yield {'ID': identifier, 'Runtime': {'Name': runc},
+            yield {'ID': identifier, 'Runtime': {'Name': runc, 'Options': {
+                       'type_url': 'containerd.runc.v1.Options', 'value': 'SAE='}},
                    'Image': 'pause' if pause else run.reference,
                    'Snapshotter': 'overlayfs', 'SnapshotKey': identifier,
                    'Spec': {'annotations': {'io.kubernetes.cri.container-type': ctype},
@@ -138,11 +147,10 @@ def _bindings(run, pods):
         yield {'boot_id': UID, 'host_pid': pid, 'namespace_pid': 1, 'start_ticks': pid,
                'executable': '/usr/local/bin/python3.9', 'executable_sha256': 'a'*64,
                'cmdline_sha256': 'b'*64, 'cgroup': '0::/kubepods/'+cid}
-        if run.memory:
-            yield {'boot_id': UID, 'host_pid': pid+200, 'namespace_pid': 1, 'start_ticks': pid,
-                   'executable': '/pause', 'executable_sha256': 'c'*64,
-                   'cmdline_sha256': 'd'*64, 'cgroup': '0::/kubepods/'+sid}
-            tasks.append(f'{sid} {pid+200} RUNNING')
+        yield {'boot_id': UID, 'host_pid': pid+200, 'namespace_pid': 1, 'start_ticks': pid,
+               'executable': '/pause', 'executable_sha256': 'c'*64,
+               'cmdline_sha256': 'd'*64, 'cgroup': '0::/kubepods/'+sid}
+        tasks.append(f'{sid} {pid+200} RUNNING')
         yield _log(pod, memory=run.memory)
         tasks.append(f'{cid} {pid} RUNNING')
         shims[sid] = {'pid': pid+100, 'start_ticks': pid+1, 'sha256': 'c'*64,
@@ -152,7 +160,8 @@ def _bindings(run, pods):
     yield {'boot_id': UID, 'shims': shims,
            'containerd': {'pid': 100, 'start_ticks': 10, 'executable': '/usr/bin/containerd',
                           'sha256': 'b'*64},
-           'runc': {'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'}}
+           'runc': {'path': '/usr/bin/runc', 'sha256': 'a'*64, 'configured_binary': '',
+                    'version': 'runc version 1.1.12'}}
 
 
 def _nodes(run):
@@ -198,7 +207,7 @@ def _responses(run):
     yield from ({'items': active}, completed, {'items': done})
     for pod in done:
         yield _log(pod, done=True)
-    yield from ({'items': done}, nodes, completed, job, b'', empty, empty,
+    yield from ({'items': done}, nodes, completed, job, b'', empty, empty, {'containers': []},
                 {'boot_id': UID, 'absent': True, 'alive': []})
 
 
@@ -403,6 +412,28 @@ class StartupProfileTests(unittest.TestCase):
                     self.assertEqual(result['status'], 'held')
                     self.assertIsNone(result['startup_interval_ns'])
 
+    def test_repinned_runtime_must_echo_the_configured_runc_binary(self):
+        path = _native_bundle(self.root)
+        root = path/'benchmark'
+        rows = (analysis.decode(line) for line in (root/'commands.jsonl').read_bytes().splitlines())
+        native = (row['receipt'] for row in rows if row['argv'][-1] == runtime.NATIVE)
+        reply, = (key+'.stdout' for key in native
+                  if analysis.decode((root/(key+'.stdin')).read_bytes())['action'] == 'runtime')
+        proof = analysis.decode((root/'runtime-proof.json').read_bytes())
+        observed = proof['runtime']
+        self.assertEqual(observed, analysis.decode((root/reply).read_bytes()))
+        for value in (None, 'runc'):
+            with self.subTest(value=value):
+                if value is None:
+                    del observed['runc']['configured_binary']
+                else:
+                    observed['runc']['configured_binary'] = value
+                with _repin(path, {reply: canonical_json(observed),
+                                   'runtime-proof.json': canonical_json(proof)}):
+                    result = replay.startup(path)
+                    self.assertEqual(result['status'], 'held')
+                    self.assertIn('configured runc binary', result['holds'][0])
+
     def test_repinned_commands_receipts_and_cleanup_cannot_substitute_for_owner_replay(self):
         path = _native_bundle(self.root)
         ledger = (path/'benchmark'/'commands.jsonl').read_bytes()
@@ -411,6 +442,13 @@ class StartupProfileTests(unittest.TestCase):
         delete, = (c['receipt'] for c in commands if 'delete' in c['argv'])
         first = commands[0]['receipt']
         nodes = (path/'benchmark'/(first+'.stdout')).read_bytes()
+        last = commands[-1]['receipt']+'.stdin'
+        gone = analysis.decode((path/'benchmark'/last).read_bytes())
+        self.assertEqual(len(gone['processes']), 30)
+        gone['processes'].pop()
+        self.assertEqual(commands[-2]['argv'][2:4], ['crictl', 'ps'])
+        late = {'id': 'e'*64, 'labels': {'io.kubernetes.pod.namespace': 'default',
+                'io.kubernetes.pod.name': 'r12-'+path.name+'-other'}}
         capture = analysis.decode((path/'benchmark'/'startup-clock.json').read_bytes())
         samples = capture['observer']['samples']
         samples[2]['response'] = samples[1]['response']
@@ -425,6 +463,8 @@ class StartupProfileTests(unittest.TestCase):
                 (create+'.stdin', b'{}'), (delete+'.stdin', b'{}'),
                 (delete+'.stdout', b'{"kind":"Status","status":"Failure"}'),
                 ('runtime-proof.json', b'{}'), ('completed.json', b'{}'),
+                (last, canonical_json(gone)),
+                (commands[-2]['receipt']+'.stdout', canonical_json({'containers': [late]})),
                 ('submission.json', b'{}'), ('cleanup.json', b'{"absent":true}'),
                 ('startup-clock.json', canonical_json(capture))):
             with self.subTest(role=role, change=analysis.sha(changed)):
