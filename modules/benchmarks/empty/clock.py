@@ -1,4 +1,4 @@
-"""Finite foreground R03 clock handshakes through the already pinned guest transport."""
+"""Finite foreground clock handshakes through the already pinned guest transport."""
 
 import base64
 import hashlib
@@ -78,8 +78,8 @@ if primary is not None:
  print(type(primary).__name__,file=sys.stderr);raise SystemExit(1)
 '''
 
-# Preserve the exact causal source and its archived pin. Only R04 resource reads use
-# the longer foreground step watch, with the same request and terminal framing.
+# Preserve the original causal source and its archived pin. R04 resource reads and
+# the R12 startup worker use the longer watch with the same handshake framing.
 R04_RESOURCE_OBSERVER = (OBSERVER
     .replace('remaining=180-', f'remaining={R04_RESOURCE_OBSERVER_SECONDS}-')
     .replace('<=180,', f'<={R04_RESOURCE_OBSERVER_SECONDS},')
@@ -315,8 +315,16 @@ class _Observer:
                 else 'unverified_until_owned_guest_teardown')}
 
 
+def observer_argv(deployment, guest, *, resource=False):
+    """Build the exact foreground observer command for either clock protocol."""
+    return ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
+            str(deployment.ssh_key), '--', guest_login_name(guest.name)+'@'+guest.ip,
+            shlex.join(('/usr/bin/python3', '-I', '-B', '-c',
+                        R04_RESOURCE_OBSERVER if resource else OBSERVER))]
+
+
 class Window:
-    """The two admitted R03 guests share exactly one controller RAW reference."""
+    """Each admitted set of guests shares one owner RAW clock reference."""
 
     def __init__(self, deployment, guests, run_id, save, *, sample_interval=.001,
                  initial_sampling=None, resource=False):
@@ -326,10 +334,7 @@ class Window:
         reference = {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': owner_boot()}
         try:
             for guest, node in guests:
-                argv = ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
-                    str(deployment.ssh_key), '--', guest_login_name(guest.name)+'@'+guest.ip,
-                    shlex.join(('/usr/bin/python3', '-I', '-B', '-c',
-                                R04_RESOURCE_OBSERVER if resource else OBSERVER))]
+                argv = observer_argv(deployment, guest, resource=resource)
                 identity = {'run_id': run_id, 'clock_id': 'node-'+str(guest.vm_id),
                             'node_uid': node['metadata']['uid'],
                             'boot_id': node['status']['nodeInfo']['bootID']}

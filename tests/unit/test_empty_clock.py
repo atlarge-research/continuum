@@ -79,6 +79,25 @@ def causal_fixture(root):
 
 
 class EmptyClockTests(unittest.TestCase):
+    def test_exact_foreground_observer_command_for_both_protocols(self):
+        import shlex
+        from infrastructure.ansible import scoped_ssh_options
+        from modules.benchmarks.empty import clock
+
+        guest = SimpleNamespace(vm_id=2, name='cloud2_operator_with_a_very_long_login_name',
+                                ip='192.0.2.2')
+        node = {'metadata': {'uid': 'node'}, 'status': {'nodeInfo': {'bootID': 'boot'}}}
+        deployment = SimpleNamespace(known_hosts=Path('/my run/known'), ssh_key=Path('/my run/key'))
+        for resource, source in ((False, clock.OBSERVER), (True, clock.R04_RESOURCE_OBSERVER)):
+            expected = ['/usr/bin/ssh', *scoped_ssh_options(deployment.known_hosts), '-T', '-i',
+                        '/my run/key', '--', 'cloud2_operator_with_a_2e52d126@192.0.2.2',
+                        shlex.join(('/usr/bin/python3', '-I', '-B', '-c', source))]
+            with self.subTest(resource=resource), patch.object(clock, '_Observer') as make:
+                clock.Window(deployment, [(guest, node)], 'run', Mock(), resource=resource)
+                self.assertEqual(make.call_args.args[0], expected)
+                actual = clock.observer_argv(deployment, guest, resource=resource)
+                self.assertEqual(actual, expected)
+
     def test_r04_resource_observer_has_a_separate_source_and_protocol(self):
         from modules.benchmarks.empty import clock
         import hashlib

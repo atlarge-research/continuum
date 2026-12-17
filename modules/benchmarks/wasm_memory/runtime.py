@@ -28,7 +28,7 @@ from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.image_classification.resources import _quantity
 
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
-from modules.benchmarks.wasm_memory import metrics_producer
+from modules.benchmarks.wasm_memory import metrics_producer, startup_clock
 from modules.benchmarks.wasm_memory.descriptor import (
     CRUN_MEMORY_ARMS, CRUN_STOCK_MEMORY_ARMS, DENSE_ARMS, DENSE_STARTUP_100_ARMS,
     MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS, STARTUP_ARMS,
@@ -51,7 +51,8 @@ ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json
 DENSE_ROLES = ('protocol.json', 'qualification.json', 'commands.jsonl', 'baseline.json',
                'dense-capacity.json', 'dense-concurrency.json', 'dense-proofs.json',
                'submission.json', 'completed.json', 'cleanup.json')
-DENSE_400_STARTUP_ROLES = (*DENSE_ROLES, 'dense-worker-headroom.json')
+STARTUP_ROLES = (*ROLES, 'submission.json', startup_clock.ROLE)
+DENSE_400_STARTUP_ROLES = (*DENSE_ROLES, 'dense-worker-headroom.json', startup_clock.ROLE)
 MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
                       'dense-memory-checkpoints.json')
@@ -1548,6 +1549,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 'Metrics producer receipt bound exceeded')
         self.producer_bytes += size
 
+    def _capture(self, guest, arguments, payload, timeout, **transport):
+        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
+                str(self.deployment.ssh_key), '--',
+                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
+        return execution.capture(argv, payload, timeout, **transport)
+
     def command(self, guest, arguments, *, payload=None, timeout=30, producer=False):
         """Use existing capture and preserve raw streams/status before strict validation."""
         if producer:
@@ -1585,9 +1592,6 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(remaining > 0, 'native work deadline expired')
         if payload is not None:
             self.save(name+'.stdin', payload, producer=producer)
-        argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
-                str(self.deployment.ssh_key), '--',
-                guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
         transport = {}
         stdout = {'producer': producer}
         if producer and self.dense_producer:
@@ -1625,7 +1629,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             timing.update(receipt=name, capture_failure=False, capture_begin_ns=time.monotonic_ns())
         try:
             try:
-                code, output, error = execution.capture(argv, payload, limit_seconds, **transport)
+                code, output, error = self._capture(
+                    guest, arguments, payload, limit_seconds, **transport)
             finally:
                 if timing is not None:
                     timing['capture_end_ns'] = time.monotonic_ns()
@@ -1927,6 +1932,27 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         else:
             require(self.startup_logs.get(uid) == identity, 'startup log file or prefix changed')
 
+    def create_job(self):
+        """Keep a confirmed UID for cleanup even when the closing clock read fails."""
+        payload = canonical_json(self.request)
+        if not self.memory:
+            boot = owner_boot()
+            before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        self.attempted = True
+        raw = self.owned_job_command('create', 'create', '-f', '-', '-o', 'json', payload=payload)
+        created = self.check_job(analysis.decode(raw))
+        self.uid = created['metadata']['uid']
+        self.job_completions(created)
+        if not self.memory:
+            after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            require(owner_boot() == boot, 'submission owner boot changed')
+            receipt = {'job_uid': self.uid, 'owner_before_ns': before, 'owner_after_ns': after,
+                       'clock': 'CLOCK_MONOTONIC_RAW', 'owner_boot_id': boot,
+                       'clock_qualified': False, 'request_sha256': analysis.sha(payload)}
+            if self.count in startup_clock.DENSITIES:
+                receipt['command'] = f'command-{self.serial:04d}'
+            self.save('submission.json', canonical_json(receipt))
+
     def execute(self):
         """Require all ten current containers concurrently Running before native binding."""
         if self.dense_memory:
@@ -1939,12 +1965,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         selector = ','.join(key+'='+value for key, value in sorted(self.labels.items()))
         prior = analysis.decode(self.kube('get', 'pods', '-l', selector, '-o', 'json'))
         require(prior['items'] == [], 'preexisting labelled Pods')
-        self.attempted = True
-        created = self.check_job(analysis.decode(self.owned_job_command('create', 'create',
-                                                     '-f', '-', '-o', 'json',
-                                                     payload=canonical_json(self.request))))
-        self.uid = created['metadata']['uid']
-        self.job_completions(created)
+        self.create_job()
         self.deadline = min(self.deadline, time.monotonic()+300)
         deadline = self.deadline
         while time.monotonic() < deadline:
@@ -2504,22 +2525,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(self.get_job() is None and analysis.decode(self.kube(
             'get', 'pods', '-l', selector, '-o', 'json'))['items'] == [],
             'dense workload already exists')
-        self.attempted = True
-        reference_boot = owner_boot()
-        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         if self.dense_startup_400:
             self.deadline = min(self.deadline, time.monotonic()+300)
-        created = self.check_job(analysis.decode(self.kube('create', '-f', '-', '-o', 'json',
-                                                     payload=canonical_json(self.request))))
-        after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-        self.uid = created['metadata']['uid']
-        self.job_completions(created)
-        require(owner_boot() == reference_boot, 'submission owner boot changed')
-        self.save('submission.json', canonical_json({'job_uid': self.uid,
-            'owner_before_ns': before, 'owner_after_ns': after, 'clock': 'CLOCK_MONOTONIC_RAW',
-            'owner_boot_id': reference_boot,
-            'clock_qualified': False, 'request_sha256': hashlib.sha256(
-                canonical_json(self.request)).hexdigest()}))
+        self.create_job()
         if not self.dense_startup_400:
             self.deadline = min(self.deadline, time.monotonic()+300)
         completed, snapshots, primary = set(), [], None
@@ -3375,6 +3383,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     run, cause, detail = None, None, None
     producer_image = None
     dense_capture = None
+    timing = None
     status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
     images, placements = (), ()
     try:
@@ -3437,7 +3446,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             'memory_window_qualified': False, 'historical_equivalence': False,
             'continuous_coverage': False}))
         status = 'launch_failed'
-        run.node_identities()
+        nodes = run.node_identities()
         run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
         inspected = analysis.decode(run.command(run.worker,
             ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
@@ -3457,7 +3466,11 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             run.dense_idle_empty = run.dense_memory_empty()
         run.snapshot('baseline')
         status = 'execution_failed'
-        run.execute()
+        if not run.memory and run.count in startup_clock.DENSITIES:
+            timing = startup_clock.Capture()
+            timing.execute(run, nodes)
+        else:
+            run.execute()
         run.node_identities()
         if producer_image is not None and dense_capture is None:
             producer_after = metrics_producer.capture(run, *producer_image)
@@ -3480,6 +3493,18 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                 cleanup = 'succeeded'
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error)
+        if timing is not None:
+            try:
+                timing.save(run, NATIVE_STREAM_LIMIT)
+            except BaseException as error:
+                if cause is not None:
+                    cause.add_note('R12 startup clock could not be retained: '
+                                   f'{type(error).__name__}: {error}')
+                elif isinstance(error, (OSError, ValueError)):
+                    cause, detail = error, str(error)
+                    status = 'missing_required_data'
+                else:
+                    raise
         if dense_capture is not None:
             try:
                 run.save(metrics_producer.DENSE_ROLE, canonical_json(dense_capture.receipt()),
@@ -3494,7 +3519,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     if experiment.benchmark.config['pass'] == 'memory':
         roles = {100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}.get(count, MEMORY_ROLES)
     else:
-        roles = {100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}.get(count, ROLES)
+        roles = {100: DENSE_ROLES, 400: DENSE_400_STARTUP_ROLES}.get(count, STARTUP_ROLES)
     if dense_capture is not None:
         roles = (*roles, metrics_producer.DENSE_ROLE)
     elif producer_image is not None:

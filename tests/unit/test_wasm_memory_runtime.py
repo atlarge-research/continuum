@@ -3041,6 +3041,13 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             with self.subTest(primary=primary):
                 self._unconfirmed_create(primary, detail)
 
+    def test_interrupted_clock_write_preserves_failed_creation_and_cleanup(self):
+        from modules.benchmarks.wasm_memory import runtime
+        primary = RuntimeError('lost create reply')
+        with patch.object(runtime.startup_clock.Capture, 'save', side_effect=KeyboardInterrupt):
+            self._unconfirmed_create(primary, 'lost create reply')
+        self.assertIn('KeyboardInterrupt', str(getattr(primary, '__notes__', ())))
+
     def _unconfirmed_create(self, primary, detail):
         from modules.benchmarks.wasm_memory import runtime
         with tempfile.TemporaryDirectory() as temporary:
@@ -3096,7 +3103,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 snapshot('loaded')
                 run.completed = 10
                 run.cri = {str(index): {} for index in range(10)}
-                for role in ('running.json', 'runtime-proof.json', 'completed.json'):
+                for role in ('running.json', 'runtime-proof.json', 'completed.json',
+                             'submission.json'):
                     run.save(role, b'{"synthetic":true}\n')
             def cleanup(*, require_delete=False):
                 self.assertTrue(require_delete)
@@ -3127,6 +3135,10 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
             self.assertEqual(result['metrics'], {'runtime.bound_sandboxes': 10.0})
             self.assertFalse(any('seconds' in key for key in result['metrics']))
             self.assertTrue(bundle)
+            self.assertIn('startup-clock.json', result['expected_artifact_roles'])
+            clock = json.loads((run.directory/'benchmark/startup-clock.json').read_bytes())
+            self.assertTrue(clock['errors'])
+            self.assertIsNone(clock['observer'])
             qualification = json.loads((run.directory/'benchmark/qualification.json').read_bytes())
             self.assertFalse(qualification['scientific_qualified'])
             self.assertFalse(qualification['memory_window_qualified'])
@@ -3423,6 +3435,51 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                     .read_bytes())
             self.assertIn('elapsed', diagnostic['inspect']['error'])
             self.assertIn('deadline expired', diagnostic['log']['error'])
+
+    def test_create_clock_errors_preserve_ownership_for_cleanup(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for count in (10, 100, 400):
+            with self.subTest(count=count), tempfile.TemporaryDirectory() as temporary:
+                run = run_fixture(Path(temporary))
+                run.count = count
+                reply = json.dumps(job_reply(run)).encode()
+                with (
+                    patch.object(run, 'kube', return_value=reply) as create,
+                    patch.object(runtime.time, 'clock_gettime_ns',
+                                 side_effect=[OSError('before'), 1, OSError('after')]),
+                ):
+                    with self.assertRaisesRegex(OSError, 'before'):
+                        run.create_job()
+                    create.assert_not_called()
+                    self.assertFalse(run.attempted)
+                    with self.assertRaisesRegex(OSError, 'after'):
+                        run.create_job()
+                    self.assertTrue(run.attempted)
+                    self.assertEqual(run.uid, UID)
+                    create.assert_called_once()
+
+    def test_create_submission_binds_exact_command_only_for_published_densities(self):
+        from modules.benchmarks.wasm_memory import runtime
+        for count, memory in ((10, False), (100, False), (400, False), (10, True)):
+            with self.subTest(count=count, memory=memory), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.count, run.memory, run.serial = count, memory, 7
+                reply = json.dumps(job_reply(run)).encode()
+                with (
+                    patch.object(runtime.execution, 'capture', return_value=(0, reply, b'')),
+                    patch.object(runtime.time, 'clock_gettime_ns', side_effect=[3, 5]) as stamp,
+                ):
+                    run.create_job()
+                if memory:
+                    self.assertNotIn('submission.json', run.artifacts)
+                    stamp.assert_not_called()
+                    continue
+                receipt = json.loads((run.directory/run.artifacts['submission.json']).read_bytes())
+                original = (run.directory/run.artifacts['command-0008.stdin']).read_bytes()
+                self.assertEqual(receipt['request_sha256'], hashlib.sha256(original).hexdigest())
+                self.assertEqual(receipt['job_uid'], UID)
+                self.assertEqual((receipt['owner_before_ns'], receipt['owner_after_ns']), (3, 5))
+                self.assertEqual(receipt.get('command'), None if count == 100 else 'command-0008')
 
     def test_create_uid_is_bound_before_any_reread_and_unbound_cleanup_refuses_adoption(self):
         from modules.benchmarks.wasm_memory import runtime
