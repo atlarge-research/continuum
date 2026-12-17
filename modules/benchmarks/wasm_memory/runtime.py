@@ -87,6 +87,7 @@ ADDON_400_TASKS_PER_POD = 16
 DENSE_400_READY_POLLS = 96
 # A loaded attempt has two Job/Pod pairs and four resource reads. The d79bf0a
 # pilot used 231 more commands after its last attempt to verify and clean up.
+NODE_METRICS_RETRY_SECONDS = 1
 LOADED_ATTEMPT_COMMANDS = 8
 LOADED_COMMAND_RESERVE = 240
 
@@ -959,7 +960,8 @@ def require(condition, message):
         raise ValueError('R12 control: '+message)
 
 
-def worker_metrics(kube, exact_worker, deadline, *, baseline, poll_seconds=1, pause=None):
+def worker_metrics(kube, exact_worker, deadline, *, baseline,
+                   poll_seconds=NODE_METRICS_RETRY_SECONDS, pause=None):
     """Select one unique worker metric, waiting only for an absent baseline scrape."""
     while True:
         remaining = deadline-time.monotonic()
@@ -2833,6 +2835,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                             and (identifier != sid or info['Image'] ==
                                  config['config']['sandboxImage']),
                             'native crun OCI image/entrypoint/working directory differs')
+                    if self.memory and self.count == 10 and self.arm == 'runc-python':
+                        if identifier == sid:
+                            require(process_spec['cwd'] == '/',
+                                    'runc pause working directory differs')
+                        else:
+                            check_oci_hold(process_spec['env'], 6000, self.arm)
                 if self.arm in MAPPED_CRUN_ARMS:
                     annotations = info['Spec']['annotations']
                     arguments = info['Spec'].get('process', {}).get('args', [])
@@ -3034,11 +3042,62 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         else:
             self.memory_running()
 
+    def memory_attempt(self, names, worker, measure):
+        """Read all four raw sources even when the first PodMetrics lag startup."""
+        def node_request(*args, **kwargs):
+            return measure('node', self.kube, *args, **kwargs)
+
+        node = worker_metrics(node_request, worker, self.deadline,
+                              baseline=not names, pause=self._pause)
+        pods = analysis.decode(measure(
+            'pods', self.kube, 'get', '--raw', memory_clock.METRICS_PODS))
+        free = measure('free', self.command, self.worker, memory_clock.FREE)
+        meminfo = measure('meminfo', self.command, self.worker, memory_clock.MEMINFO)
+        for key in ('MemTotal', 'MemFree', 'MemAvailable'):
+            require(len(re.findall(rb'^'+key.encode()+rb':\s+[0-9]+ kB$',
+                                   meminfo, re.MULTILINE)) == 1,
+                    'incomplete or duplicate meminfo read')
+        require(isinstance(pods['items'], list), 'invalid Pod metrics list')
+        if not names <= {row['metadata']['name'] for row in pods['items']}:
+            return None
+        observation = resource_observation(node, pods, free, worker, names)
+        observation.update(free_raw=free.decode('ascii'), meminfo_raw=meminfo.decode('ascii'))
+        return observation
+
+    def check_samples(self, observations, names, stop):
+        """Require advancing readings after excluding conflicts on the stock ten-Pod path."""
+        eligible = observations
+        if names and self.arm in STOCK_MEMORY_ARMS and self.count == 10:
+            conflicts = memory_clock.conflicting_metric_attempts(observations, names)
+            if conflicts:
+                stop['metrics_quarantine'] = conflicts
+                excluded = {attempt for group in conflicts for attempt in group['attempts']}
+                eligible = [row for row in observations if row['attempt'] not in excluded]
+        advancing_metrics(eligible, names)
+
+    def save_samples(self, phase, bounds, clock_capture, observations, *, stop):
+        """Save the discrete capture contract, including all retained raw command ordinals."""
+        duration, max_attempts = self.memory_sample_contract(phase)
+        scope = ('dense Job active-count checks and separately bound Pod phase fences; '
+                 if self.dense_memory else
+                 'discrete running-state readbacks; gaps between queries are unobserved; ')
+        self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
+            'clock_capture': clock_capture,
+            'requested_duration_seconds': duration,
+            'max_attempts': max_attempts,
+            'observations': observations,
+            'pod_uids': dict(self.pod_uids) if phase == 'loaded' else {},
+            **stop,
+            'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
+            'clock_qualified': False, 'producer_window_enclosed': False,
+            'limit': scope+'producer timestamps/windows are unqualified '
+                           'and may precede capture'}))
+
     def memory_samples(self, phase):
         """Pace idle and loaded readbacks within their separate finite intervals."""
         loaded = phase == 'loaded'
         duration, max_attempts = self.memory_sample_contract(phase)
-        pause = 7 if loaded else 5
+        pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]
         nodes = self.node_identities()
         names = set(self.pod_uids) if loaded else set()
         worker = shared._hostname(self.worker)
@@ -3048,9 +3107,6 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         phase_start, bounds = None, {}
         observations = []
         stop = {}
-
-        def node_request(*args, **kwargs):
-            return worker_clock.measure('node', self.kube, *args, **kwargs)
 
         try:
             if self.dense_memory:
@@ -3086,25 +3142,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     self.memory_sample_checkpoint()
                 before = {'wall_ns': time.time_ns(), 'monotonic_ns': time.monotonic_ns()}
                 worker_clock.commands.clear()
-                node = worker_metrics(node_request, worker, self.deadline,
-                                      baseline=phase == 'baseline')
-                pods = analysis.decode(worker_clock.measure('pods', self.kube, 'get', '--raw',
-                                                       memory_clock.METRICS_PODS))
-                free = worker_clock.measure('free', self.command, self.worker, memory_clock.FREE)
-                meminfo = worker_clock.measure('meminfo', self.command, self.worker,
-                                               memory_clock.MEMINFO)
-                for key in ('MemTotal', 'MemFree', 'MemAvailable'):
-                    require(len(re.findall(rb'^'+key.encode()+rb':\s+[0-9]+ kB$',
-                                           meminfo, re.MULTILINE)) == 1,
-                            'incomplete or duplicate meminfo read')
-                # Initial PodMetrics can lag startup; keep every raw acquisition receipt.
-                available = {row['metadata']['name'] for row in pods['items']}
-                if names <= available:
-                    observation = resource_observation(node, pods, free, worker, names)
+                observation = self.memory_attempt(names, worker, worker_clock.measure)
+                if observation is not None:
                     observation.update(capture_before=before,
                         capture_after={'wall_ns': time.time_ns(),
                                        'monotonic_ns': time.monotonic_ns()},
-                        free_raw=free.decode('ascii'), meminfo_raw=meminfo.decode('ascii'),
                         raw_commands=dict(worker_clock.commands), attempt=attempt+1)
                     observations.append(observation)
                 if names:
@@ -3114,14 +3156,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     break
                 time.sleep(min(pause, remaining))
             time.sleep(max(0, end-time.monotonic()))
-            eligible = observations
-            if loaded and self.arm in STOCK_MEMORY_ARMS and self.count == 10:
-                conflicts = memory_clock.conflicting_metric_attempts(observations, names)
-                if conflicts:
-                    stop['metrics_quarantine'] = conflicts
-                    excluded = {attempt for group in conflicts for attempt in group['attempts']}
-                    eligible = [row for row in observations if row['attempt'] not in excluded]
-            advancing_metrics(eligible, names)
+            self.check_samples(observations, names, stop)
         finally:
             self.deadline = previous_deadline
             try:
@@ -3131,19 +3166,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 finally:
                     worker_clock.retire()
                 clock_capture = worker_clock.receipt(phase_start, phase_end)
-                scope = ('dense Job active-count checks and separately bound Pod phase fences; '
-                         if self.dense_memory else
-                         'discrete running-state readbacks; gaps between queries are unobserved; ')
-                self.save(phase+'.json', canonical_json({'phase': phase, 'capture_bounds': bounds,
-                    'clock_capture': clock_capture,
-                    'requested_duration_seconds': duration,
-                    'max_attempts': max_attempts,
-                    'observations': observations, 'pod_uids': dict(self.pod_uids) if names else {},
-                    **stop,
-                    'node': self.nodes[self.worker.vm_id], 'continuous_coverage': False,
-                    'clock_qualified': False, 'producer_window_enclosed': False,
-                    'limit': scope+'producer timestamps/windows are unqualified '
-                                   'and may precede capture'}))
+                self.save_samples(phase, bounds, clock_capture, observations, stop=stop)
             finally:
                 self.native_byte_limit = previous_byte_limit
         self.node_identities()

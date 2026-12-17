@@ -4222,6 +4222,12 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                 self.assertEqual(json.loads((run.directory/'benchmark/commands.jsonl')
                     .read_bytes().splitlines()[-1])['returncode'], code)
 
+    def test_ten_pod_runc_memory_checks_the_pause_directory_and_application_hold(self):
+        self._bind_ten('runc-python', memory=True)
+        for mutation in ('missing-hold', 'duplicate-hold', 'short-hold', 'pause-cwd'):
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, 'hold|pause'):
+                self._bind_ten('runc-python', mutation, memory=True)
+
     def test_bind_joins_ten_current_cri_ctr_process_and_runc_records(self):
         self._bind_ten('runc-python')
 
@@ -4670,6 +4676,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                         environment.append('WASMEDGE_PLUGIN_PATH=/foreign')
                     if mutation == 'duplicate-hold':
                         environment.append('SLEEP_TIME=6000')
+                    if mutation == 'missing-hold':
+                        environment = []
                     if mutation == 'short-hold':
                         environment = ['SLEEP_TIME=60']
                     if mutation == 'wrong-hold':
@@ -4690,6 +4698,8 @@ class WasmMemoryRuntimeTests(unittest.TestCase):
                                        cwd='/' if sandbox else '/app')
                     if realistic:
                         result['Spec']['annotations']['fixture.padding'] = 'x'*16384
+                    if mutation == 'pause-cwd' and sandbox:
+                        result['Spec']['process']['cwd'] = '/tmp'
                     if mutation == 'wrong-cwd' and not sandbox:
                         result['Spec']['process']['cwd'] = '/tmp'
                     if mutation == ('pause-arg' if sandbox else 'extra-arg'):

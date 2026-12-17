@@ -1,6 +1,6 @@
-"""Replay one moved R12 startup result without contacting the owner or guests."""
+"""Replay a moved R12 startup or stock memory result without contacting owner or guests."""
 
-# Invoke the same bounded input checks and workload validators as memory replay.
+# Reuse the bounded reader and original workload validators.
 # pylint: disable=protected-access
 from ipaddress import IPv4Address
 from pathlib import Path
@@ -14,23 +14,26 @@ from input.configuration.resolved_lock import replay_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis
 from modules.benchmarks.analysis import integer, require
-from modules.benchmarks.wasm_memory import dense_memory_replay, runtime, startup_clock
+from modules.benchmarks.empty import clock
+from modules.benchmarks.wasm_memory import (
+    dense_memory_replay, memory_clock, memory_membership, runtime, startup_clock,
+)
 
 
-def _resolve(inputs):
+def _resolve(inputs, memory_pass=False):
     """Bound expansion and restrict descriptor selection before rechecking a portable lock."""
     raw = inputs.read('experiment.lock')
     document = analysis.decode(raw)
     require(raw == canonical_json(document)+b'\n'
             and inputs.result['lock_sha256'] == 'sha256:'+analysis.sha(raw),
-            'R12 startup portable lock identity differs')
+            'R12 portable lock identity differs')
     settings = document['payload']['settings']
     infra = settings['infrastructure']
     provider = settings['provider']
     kinds = sorted(module['type'] for module in settings['software']['modules'])
     network = infra['network']
     clusters = infra['clusters']
-    require(1 <= len(clusters) <= 2, 'R12 startup cluster count differs')
+    require(1 <= len(clusters) <= 2, 'R12 cluster count differs')
     counts = [integer(row['resources']['vms']['count']) for row in clusters]
     require(provider['name'] == 'qemu' and Path(provider['config']['base_path']).is_absolute()
             and not provider['config']['external_physical_machines']
@@ -39,20 +42,21 @@ def _resolve(inputs):
             and settings['benchmark']['type'] == 'wasm_memory'
             and settings['run']['targets'] == ['infrastructure', 'software', 'benchmark']
             and all(0 < count <= 2 for count in counts) and sum(counts) == 2,
-            'R12 startup lock scope differs')
-    experiment, plan = replay_lock(document, label='R12 startup lock')
+            'R12 lock scope differs')
+    experiment, plan = replay_lock(document, label='R12 lock')
     owner, controller, worker, declarations = runtime.planned_scope(experiment, plan)
-    require((controller, worker) == (1, 2), 'R12 startup controller/worker differs')
+    require((controller, worker) == (1, 2), 'R12 controller/worker differs')
     provider = experiment.provider.config
     software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
     require(software.config['resource_metrics'] == {'kubelet_insecure_tls': True}
             and (inputs.count == 10 or software.config['pod_capacity'] ==
-                 {'max_pods': 500, 'node_cidr_prefix': 22}), 'R12 startup capacity/metrics differ')
+                 {'max_pods': 500, 'node_cidr_prefix': 22}), 'R12 capacity/metrics differ')
     options = experiment.benchmark.config
     selected = {name: options[name] for name in runtime.OPTIONS}
-    require(integer(selected['pods']) == inputs.count and selected['pass'] == 'startup'
+    require(integer(selected['pods']) == inputs.count
+            and selected['pass'] == ('memory' if memory_pass else 'startup')
             and canonical_json(selected) == canonical_json(inputs.result['resolved_inputs']),
-            'R12 startup options differ')
+            'R12 options differ')
     addon = next(('software.module:'+row.id for row in experiment.software
                   if row.descriptor.name == 'wasm_runtime'), None)
     phase, = (row for row in plan.phases if row.phase == 'software')
@@ -60,11 +64,18 @@ def _resolve(inputs):
     return provider, phase.images, owner, image, addon
 
 
-def _result(inputs):
+def _result(inputs, memory_pass):
     """Require the original control counts, full role set and both successful cleanups."""
     result = inputs.result
     count = inputs.count
-    roles = runtime.STARTUP_ROLES_BY_COUNT[count]
+    counts = {'applications.requested': count, 'applications.completed': count,
+              'runtime.bound_sandboxes': count}
+    if memory_pass:
+        require(count == 10, 'R12 stock memory replay requires ten Pods')
+        roles = runtime.MEMORY_ROLES
+        counts.update({'applications.started': count, 'applications.completed': 0})
+    else:
+        roles = runtime.STARTUP_ROLES_BY_COUNT[count]
     expected = sorted([*roles, 'experiment.lock', 'infrastructure.invocation',
                        'infrastructure.guest_known_hosts'])
     succeeded = {'status': 'succeeded', 'detail': None}
@@ -73,20 +84,18 @@ def _result(inputs):
             and result['acceptance']['passed'] is True
             and result['outcome'] == result['workload_cleanup'] == succeeded
             and result['deployment_teardown'] == {**succeeded, 'requested': True}
-            and result['counts'] == {'applications.requested': count,
-                                     'applications.completed': count,
-                                     'runtime.bound_sandboxes': count}
+            and canonical_json(result['counts']) == canonical_json(counts)
             and result['metrics'] == {'runtime.bound_sandboxes': float(count)},
-            'R12 startup results or cleanup differ')
+            'R12 results or cleanup differ')
     identifier = UUID(result['run_id'])
     require(str(identifier) == result['run_id'], 'R12 invocation ID differs')
     return identifier.hex
 
 
-def _workload(inputs):
+def _workload(inputs, memory_pass=False):
     """Reconstruct the owner request, guest names and pinned image from authenticated inputs."""
-    token = _result(inputs)
-    provider, software, owner, image, addon = _resolve(inputs)
+    token = _result(inputs, memory_pass)
+    provider, software, owner, image, addon = _resolve(inputs, memory_pass)
     invocation = inputs.document('infrastructure.invocation', 16*1024)
     port = provider.get('registry_port', 5000)
     namespace = provider.get('registry_namespace')
@@ -106,7 +115,7 @@ def _workload(inputs):
             and integer(invocation['registry_port']) == port
             and invocation.get('registry_namespace') == namespace
             and invocation['reserved_ips'] == sorted([controller_ip, worker_ip, base]),
-            'R12 startup invocation scope differs')
+            'R12 invocation scope differs')
     trust = inputs.read('infrastructure.guest_known_hosts', 16*1024).decode('ascii').splitlines()
     require(len(trust) == 2 and all(re.fullmatch(
         r'\S+ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}', row) for row in trust)
@@ -118,7 +127,7 @@ def _workload(inputs):
     require(placement['role'] == 'worker' and integer(placement['vm_id']) == 2
             and placement['runtime_node'] == worker_name.replace('_', '')
             and stem == 'cloud2' and re.fullmatch('[a-z_][a-z0-9_-]*', user),
-            'R12 startup placement differs')
+            'R12 placement differs')
     authority = f'127.0.0.1:{port}'
     mapped = (SharedRegistry(authority, namespace, software).destination(image)
               if namespace else None)
@@ -129,7 +138,7 @@ def _workload(inputs):
             and observed['source_ref'] == image.source_ref
             and observed['manifest_digest'] == image.source_manifest_digest
             and observed['observed_image_id'] == observed['config_digest']
-            == image.expected_config_digest, 'R12 startup worker image differs')
+            == image.expected_config_digest, 'R12 worker image differs')
     ssh = Path(invocation['workspace'])/'.continuum'/'ssh'
     return {'directory': Path(token), 'reference': reference,
             'deployment': SimpleNamespace(known_hosts=ssh/'known_hosts',
@@ -175,15 +184,74 @@ def _worker_stamps(inputs, attempts):
             previous = stamp
 
 
+def _memory_bounds(data, duration):
+    """Check elapsed time on both owner clocks without comparing their absolute readings."""
+    bounds, capture = data['capture_bounds'], data['clock_capture']
+    start, end = (integer(bounds['monotonic_'+key+'_ns']) for key in ('start', 'end'))
+    before, after = (integer(capture[key]) for key in ('before_ns', 'after_ns'))
+    require(start > 0 and before > 0 and integer(bounds['wall_start_ns']) > 0
+            and integer(bounds['wall_end_ns']) > 0,
+            'R12 capture bounds differ')
+    # Match the one-second allowance for phase setup and MONOTONIC vs RAW clock rate.
+    require(min(end-start, after-before) >= (duration-1)*10**9, 'R12 memory duration differs')
+    return start, end
+
+
+class _Membership:
+    """Consume each list and watch in order and tie its owner stamps to that exact command."""
+
+    def __init__(self, run):
+        self.run = run
+        self.receipt = run.inputs.document(memory_membership.ROLE)
+        require(self.receipt['kind'] == memory_membership.CURRENT_KIND
+                and self.receipt['errors'] == [], 'R12 current API membership required')
+        self.commands = self.receipt['commands']
+        self.end = 0
+
+    def command(self, rows, key, *args, **kwargs):
+        """Match a membership command to its ordinal and ordered owner timestamps."""
+        raw = self.run.kube(*args, **kwargs)
+        pin = rows[key]
+        require(pin['receipt'] == f'command-{self.run.serial:04d}'
+                and self.end <= integer(pin['before_ns']) < integer(pin['after_ns']),
+                'R12 API membership sequence differs')
+        self.end = pin['after_ns']
+        return raw
+
+    def snapshot(self, phase):
+        """Check both list routes before consuming their resource versions."""
+        rows = self.receipt['lists'][phase]
+        for resource in memory_membership.RESOURCES:
+            self.command(rows, resource, 'get', '--raw',
+                         memory_membership.route(self.run.directory.name, resource))
+
+    def watch(self, phase, *, reserve=0):
+        """Read the exact historical watch from each preceding list version."""
+        del reserve  # Only the live collector needs to reserve execution time.
+        rows = self.receipt['watches'][phase]
+        for resource in memory_membership.RESOURCES:
+            version = self.receipt['lists'][phase][resource]['version']
+            self.command(rows, resource, 'get', '--raw',
+                         memory_membership.route(self.run.directory.name, resource, version))
+
+    def finish(self):
+        """Verify membership through deletion, including both loaded watches."""
+        self.watch('loaded')
+        self.run.save(memory_membership.ROLE, canonical_json(self.receipt))
+        memory_membership._verify(self.run.inputs.read, self.run.inputs.result, self.receipt)
+
 class _StoredRun(runtime._Run):
     """Drive the same validator with bounded saved responses and compare every emitted byte."""
 
-    def __init__(self, inputs):
-        super().__init__(**_workload(inputs))
+    def __init__(self, inputs, *, memory_pass=False):
+        super().__init__(**_workload(inputs, memory_pass), memory=memory_pass)
         self.inputs = inputs
         self.writes = []
         self.running_peak = 0
-        self.submission = inputs.document('submission.json')
+        self.submission = None if self.memory else inputs.document('submission.json')
+        if self.memory:
+            self.membership = _Membership(self)
+            self.last_phase_end = 0
         self.stamps = _owner_stamps(inputs, self.arm)
         self.ledger = inputs.read('commands.jsonl', runtime.DENSE_400_LEDGER_LIMIT
                                   if self.dense_400 else runtime.NATIVE_STREAM_LIMIT)
@@ -239,8 +307,78 @@ class _StoredRun(runtime._Run):
             self.running_peak = max(self.running_peak, sum(map(runtime.running_container, rows)))
         return rows
 
+    def memory_samples(self, phase):
+        """Decode every attempt, including early reads without a complete PodMetrics list."""
+        self.node_identities()
+        self.membership.snapshot(phase)
+        data = self.inputs.document(phase+'.json')
+        worker = self.inputs.result['placements'][0]['runtime_node']
+        names = set(self.pod_uids) if phase == 'loaded' else set()
+        bounds = data['capture_bounds']
+        duration, max_attempts = self.memory_sample_contract(phase)
+        last, phase_end = _memory_bounds(data, duration)
+        require(last > self.last_phase_end, 'R12 memory phase order differs')
+        self.last_phase_end = phase_end
+        pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]*10**9
+        observations, labels = [], {}
+
+        def measure(key, command, *args, **kwargs):
+            nonlocal retries
+            if key == 'node' and key in labels:
+                retries += 1
+            raw = command(*args, **kwargs)
+            labels[key] = f'command-{self.serial:04d}'
+            return raw
+
+        for attempt in range(1, max_attempts+1):
+            end = self.ledger.index(b'\n', self.offset)
+            if analysis.decode(self.ledger[self.offset:end])['argv'] == (
+                    memory_clock.KUBE+['get', 'nodes', '-o', 'json']):
+                break
+            if names:
+                require(self.serial+runtime.LOADED_ATTEMPT_COMMANDS <=
+                        self.native_command_limit-runtime.LOADED_COMMAND_RESERVE,
+                        'R12 memory cleanup reserve exceeded')
+                self.memory_sample_checkpoint()
+            labels.clear()
+            retries = 0
+            row = self.memory_attempt(names, worker, measure)
+            # Even an attempt without complete PodMetrics consumes the wait before the next.
+            prior = observations[-1]['attempt'] if observations else 1
+            earliest = last+(attempt-prior)*pause
+            require(earliest < phase_end, 'R12 memory attempt spacing exceeds phase')
+            if row is not None:
+                saved = data['observations'][len(observations)]
+                before = integer(saved['capture_before']['monotonic_ns'])
+                require(before >= earliest, 'R12 memory attempt spacing differs')
+                pins = saved['raw_commands']
+                require({k: v['receipt'] for k, v in pins.items()} == labels,
+                        'R12 sample source ordinal differs')
+                for fence in ('capture_before', 'capture_after'):
+                    stamp = saved[fence]
+                    require(integer(stamp['wall_ns']) > 0 and integer(stamp['monotonic_ns']) > last,
+                            'R12 sample diagnostics differ')
+                    last = stamp['monotonic_ns']
+                    row[fence] = stamp
+                require(last-before >= retries*runtime.NODE_METRICS_RETRY_SECONDS*10**9,
+                        'R12 memory Node retry exceeds capture')
+                row.update(raw_commands=pins, attempt=attempt)
+                observations.append(row)
+            if names:
+                self.memory_sample_checkpoint()
+        require(last < phase_end, 'R12 phase diagnostics differ')
+        stop = {}
+        self.check_samples(observations, names, stop)
+        role = f'{phase}-clock-node-{self.worker.vm_id}.json'
+        observer = self.inputs.document(role)
+        require(observer['argv'] == clock.observer_argv(self.deployment, self.worker)
+                and observer['stderr_encoding'] == 'base64', 'R12 memory observer command differs')
+        self.save(role, self.inputs.read(role))
+        self.save_samples(phase, bounds, data['clock_capture'], observations, stop=stop)
+        self.node_identities()
+
     def verify(self):
-        """Require initial ownership, successful completion and the entire cleanup ledger."""
+        """Check startup completion or paired memory bindings and the entire cleanup ledger."""
         if self.dense_400:
             self.native_byte_limit = runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES
         self.record_protocol(self.inputs.result['resolved_inputs'])
@@ -249,14 +387,23 @@ class _StoredRun(runtime._Run):
         self.snapshot('baseline')
         self.execute()
         self.node_identities()
+        if self.memory:
+            self.membership.snapshot('final')
         self.cleanup(require_delete=True)
-        if self.count in startup_clock.DENSITIES:
+        if self.memory:
+            self.membership.finish()
+        elif self.count in startup_clock.DENSITIES:
             self.save(startup_clock.ROLE, canonical_json(self.inputs.document(startup_clock.ROLE)))
         require(self.writes == ['create', 'delete'] and not self.stamps
                 and self.offset == len(self.ledger), 'R12 incomplete ledger or clock replay')
-        require(self.completed == self.count == len(self.pod_uids) == len(self.cri)
-                and set(self.cri) == set(self.startup_logs) == set(self.pod_uids.values()),
-                'R12 completed membership differs')
+        require(self.count == len(self.pod_uids) == len(self.cri)
+                and set(self.cri) == set(self.pod_uids.values()), 'R12 membership differs')
+        if self.memory:
+            require(self.started == self.count and not self.completed,
+                    'R12 application hold differs')
+        else:
+            require(self.completed == self.count and set(self.cri) == set(self.startup_logs),
+                    'R12 completed membership differs')
         require(set(self.inputs.result['artifacts']) == set(self.artifacts) | {
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'},
             'R12 unexpected or missing evidence')
@@ -288,6 +435,29 @@ def startup(directory):
                       native_commands=run.serial)
         if run.count in startup_clock.DENSITIES:
             result['startup_interval_ns'] = run.bounds()
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
+            OverflowError) as error:
+        result['holds'].append((str(error) or type(error).__name__)[:512])
+    return result
+
+
+def memory(directory):
+    """Verify one stock ten-Pod result. Clock reports remain separate and provisional."""
+    result = {'kind': 'R12MemoryReplayV1', 'status': 'held', 'holds': [], 'phases': {},
+              'continuous_coverage': False, 'scientific_qualified': False}
+    try:
+        inputs = dense_memory_replay.Inputs(directory)
+        run = _StoredRun(inputs, memory_pass=True)
+        run.verify()
+        for phase in memory_clock.PHASES:
+            report = memory_clock.phase_report(phase)
+            result['phases'][phase] = report
+            memory_clock._replay_phase(inputs.read, inputs.result, phase, report)
+            result['holds'].extend(report['holds'])
+        result.update(run_id=inputs.result['run_id'], arm=run.arm, started=run.started,
+                      native_commands=run.serial)
+        if not result['holds']:
+            result['status'] = 'discrete_samples_verified'
     except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
             OverflowError) as error:
         result['holds'].append((str(error) or type(error).__name__)[:512])

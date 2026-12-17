@@ -1,0 +1,300 @@
+"""Exercise the entire ten-Pod memory reader with an independently sealed response sequence."""
+
+# pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
+from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks import analysis
+from modules.benchmarks.empty import clock
+from modules.benchmarks.wasm_memory import memory_clock, memory_membership, replay, runtime
+from tests.unit.test_empty_clock import observation
+from tests.unit.test_wasm_memory_membership import frames
+from tests.unit.test_wasm_memory_runtime import UID, job_reply, pod_reply
+from tests.unit.test_wasm_startup_replay import _bindings, _nodes, _profile, _repin, _seal
+
+SECOND = 10**9
+EPOCH = analysis.timestamp('2026-11-26T00:00:00Z')
+
+
+def _observer(run, phase, base):
+    peer = observation('node-2', run.nodes[2]['node_uid'], UID)
+    peer.update(run_id=run.directory.name, argv=clock.observer_argv(run.deployment, run.worker),
+                stderr_encoding='base64')
+    for index, row in enumerate(peer['samples']):
+        elapsed = (140 if index == 9 else 10*index)*SECOND
+        row.update(before_ns=base+elapsed+100, after_ns=base+elapsed+200)
+        reply = json.loads(row['response'])
+        row['response'] = json.dumps({**reply, 'wall_ns': EPOCH+base+elapsed})+'\n'
+    peer['final']['wall_ns'] = EPOCH+base+150*SECOND
+    peer['final_raw'] = json.dumps(peer['final'])+'\n'
+    role = phase+'-clock-node-2.json'
+    raw = run.save(role, canonical_json(peer))
+    return {'path': 'benchmark/'+role, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
+
+
+def _sample_inputs(run, pods, second):
+    minutes = 4 if pods else 0
+    metric = {'timestamp': f'2026-11-26T00:{minutes:02d}:{second:02d}Z', 'window': '5s'}
+    usage = {'memory': '200Ki', 'cpu': '1m'}
+    worker = runtime.shared._hostname(run.worker)
+    yield {'items': [{**metric, 'metadata': {'name': worker}, 'usage': usage}]}
+    yield {'items': [{**metric, 'metadata': {'name': pod['metadata']['name'],
+                                             'namespace': 'default'},
+                      'containers': [{'name': 'empty', 'usage': usage}]} for pod in pods]}
+    yield b'Mem: 1000 200 500 0 300 700\n'
+    yield b'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
+
+
+def _phase(run, phase):
+    """Retain the first lagging loaded read and two complete readings in both phases."""
+    loaded = phase == 'loaded'
+    base = 240*SECOND if loaded else 0
+    run.node_identities()
+    run.membership.snapshot(phase)
+    names = set(run.pod_uids) if loaded else set()
+    observations = []
+    worker = runtime.shared._hostname(run.worker)
+    timer = memory_clock.PhaseClock(run, phase)
+    for index, owner in enumerate((30, 42, 54) if loaded else (42, 54)):
+        if loaded:
+            run.memory_sample_checkpoint()
+        start = base+owner*SECOND
+        stamps = range(start, start+10)
+        with patch.object(timer, 'stamp', side_effect=stamps):
+            row = run.memory_attempt(names, worker, timer.measure)
+        if row:
+            before = start-SECOND if not loaded and index == 0 else start
+            row.update(raw_commands=deepcopy(timer.commands), attempt=index+1,
+                       capture_before={'wall_ns': EPOCH+before, 'monotonic_ns': before},
+                       capture_after={'wall_ns': EPOCH+start+10, 'monotonic_ns': start+10})
+            observations.append(row)
+        if loaded:
+            run.memory_sample_checkpoint()
+    start = base+5*SECOND
+    end = start+run.memory_sample_contract(phase)[0]*SECOND
+    bounds = {'owner_boot_id': 'owner-boot', 'monotonic_start_ns': start,
+              'wall_start_ns': EPOCH+start, 'monotonic_end_ns': end, 'wall_end_ns': EPOCH+end}
+    capture = {'before_ns': start, 'after_ns': end, 'reference': memory_clock.RAW_CLOCK,
+               'clock': _observer(run, phase, base), 'errors': []}
+    run.save_samples(phase, bounds, capture, observations, stop={})
+    run.node_identities()
+
+
+def _responses(run):
+    job = job_reply(run)
+    job['metadata'].update(namespace='default', resourceVersion='created')
+    pods = [pod_reply(run, i) for i in range(10)]
+    for index, pod in enumerate(pods):
+        pod.update(kind='Pod', apiVersion='v1')
+        pod['metadata']['resourceVersion'] = f'initial-{index}'
+        pod['spec']['nodeName'] = runtime.shared._hostname(run.worker)
+    empty, ready = {'items': []}, {'items': pods}
+    nodes = _nodes(run)
+
+    def listings(phase):
+        for resource, (_, api, kind) in memory_membership.RESOURCES.items():
+            items = [job] if resource == 'jobs' else pods
+            yield {'kind': kind+'List', 'apiVersion': api,
+                   'metadata': {'resourceVersion': phase+'-list'},
+                   'items': [] if phase == 'baseline' else items}
+
+    yield nodes
+    yield b'Pulled'
+    yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
+    yield nodes
+    yield from listings('baseline')
+    yield empty  # The first baseline Node metrics poll needs a retry.
+    for second in (35, 46):
+        yield from _sample_inputs(run, [], second)
+    yield from (nodes, b'', empty, job, job, ready)
+    yield from _bindings(run, pods)
+    yield from (job, ready, frames(('ADDED', job)), frames(('ADDED', pods[0])), nodes)
+    yield from listings('loaded')
+    for second in (20, 35, 46):
+        yield from (job, ready)
+        yield from _sample_inputs(run, pods[:-1] if second == 20 else pods, second)
+        yield from (job, ready)
+    yield from (nodes, job, ready, nodes)
+    yield from _bindings(run, pods)
+    yield from (job, ready, nodes)
+    yield from listings('final')
+    yield from (job, job, b'', empty, empty, {'containers': []},
+                {'boot_id': UID, 'absent': True, 'alive': []})
+    yield frames(('DELETED', job))
+    yield frames(*[('DELETED', pod) for pod in pods])
+
+
+def _bundle(root):
+    source = _profile(root/'profile', memory=True)
+    run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
+    run.directory = root/run.directory
+    run.directory.mkdir(mode=0o700)
+    (run.directory/'benchmark').mkdir(mode=0o700)
+    run.membership = memory_membership.Capture(run)
+    stamps = (sec*SECOND+offset for sec in (1, 2, 90, 100, 101, 238, 239, 360, 361, 370, 380, 381)
+              for offset in range(2))
+    responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
+                 for row in _responses(run))
+    with (patch.object(run, '_capture', side_effect=responses),
+          patch.object(run, '_pause'),
+          patch.object(run, 'memory_samples', side_effect=lambda phase: _phase(run, phase)),
+          patch.object(memory_membership, 'owner_boot', return_value='owner-boot'),
+          patch.object(run.membership, '_stamp', side_effect=stamps)):
+        run.record_protocol(source.result['resolved_inputs'])
+        run.node_identities()
+        run.pre_pull()
+        run.snapshot('baseline')
+        run.execute()
+        run.node_identities()
+        run.membership.snapshot('final')
+        run.cleanup(require_delete=True)
+        run.membership.finish()
+    return _seal(run, source)
+
+
+class MemoryReplayTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.directory = _bundle(root).rename(root/'relocated')
+
+    def test_reconstruct_both_phases_and_every_command_without_owner_or_guests(self):
+        with (patch.object(runtime.execution, 'capture', side_effect=AssertionError),
+              patch.object(runtime.time, 'sleep', side_effect=AssertionError),
+              patch.object(runtime, 'owner_boot', side_effect=AssertionError),
+              patch.object(memory_clock, 'PhaseClock', side_effect=AssertionError),
+              patch.object(memory_membership, 'Capture', side_effect=AssertionError),
+              patch.object(runtime._Run, '_write', side_effect=AssertionError)):
+            result = replay.memory(self.directory)
+        self.assertEqual(result['holds'], [])
+        self.assertEqual(result['status'], 'discrete_samples_verified')
+        self.assertEqual(result['started'], 10)
+        self.assertEqual(result['phases']['baseline']['joint_attempts'], [1, 2])
+        self.assertEqual(result['phases']['loaded']['joint_attempts'], [2, 3])
+        self.assertFalse(result['scientific_qualified'] or result['continuous_coverage'])
+        self.assertEqual(replay.startup(self.directory)['status'], 'held')
+
+    def _held(self, changes, *, reason=None):
+        with _repin(self.directory, changes) as accepted:
+            self.assertTrue(accepted['acceptance']['passed'])
+            result = replay.memory(self.directory)
+            self.assertEqual(result['status'], 'held')
+            self.assertTrue(result['holds'])
+            if reason:
+                self.assertIn(reason, result['holds'][0])
+
+    def test_both_owner_clocks_must_cover_each_current_memory_window(self):
+        clocks = (('clock_capture', 'before_ns', 'after_ns'),
+                  ('capture_bounds', 'monotonic_start_ns', 'monotonic_end_ns'))
+        for phase, seconds in (('baseline', 80), ('loaded', 110)):
+            role = phase+'.json'
+            data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+            for key, start, end in clocks:
+                with self.subTest(phase=phase, clock=key):
+                    changed = deepcopy(data)
+                    stamp = changed[key]
+                    stamp[end] = stamp[start]+(seconds-1)*SECOND
+                    with _repin(self.directory, {role: canonical_json(changed)}):
+                        report = replay.memory(self.directory)
+                        self.assertEqual(report['status'], 'discrete_samples_verified', report)
+                    stamp[end] -= 1
+                    self._held({role: canonical_json(changed)}, reason='memory duration')
+            with self.subTest(phase=phase, clock='both'):
+                for key, start, end in clocks:
+                    data[key][end] = data[key][start]+60*SECOND
+                self._held({role: canonical_json(data)}, reason='memory duration')
+
+    def test_initial_node_retry_needs_one_second_inside_the_capture(self):
+        data = analysis.decode((self.directory/'benchmark/baseline.json').read_bytes())
+        row = data['observations'][0]
+        before = row['capture_before']
+        before['monotonic_ns'] = row['capture_after']['monotonic_ns']-SECOND
+        with _repin(self.directory, {'baseline.json': canonical_json(data)}):
+            result = replay.memory(self.directory)
+            self.assertEqual(result['status'], 'discrete_samples_verified', result)
+        before['monotonic_ns'] += 1
+        self._held({'baseline.json': canonical_json(data)}, reason='Node retry')
+
+    def test_loaded_monotonic_window_cannot_overlap_baseline(self):
+        data = analysis.decode((self.directory/'benchmark/loaded.json').read_bytes())
+        bounds = data['capture_bounds']
+        for field in ('monotonic_start_ns', 'monotonic_end_ns'):
+            bounds[field] -= 240*SECOND
+        for row in data['observations']:
+            for fence in ('capture_before', 'capture_after'):
+                row[fence]['monotonic_ns'] -= 240*SECOND
+        self._held({'loaded.json': canonical_json(data)}, reason='phase order')
+
+    def test_attempt_spacing_counts_lagging_metrics_reads(self):
+        for phase, pause in (('baseline', 5), ('loaded', 7)):
+            role = phase+'.json'
+            data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
+            first, second = data['observations']
+            for row, previous in (
+                    (second, first['capture_after']['monotonic_ns']),
+                    (first, data['capture_bounds']['monotonic_start_ns'])):
+                if row['attempt'] == 1:
+                    continue
+                with self.subTest(phase=phase, attempt=row['attempt']):
+                    stamp = row['capture_before']
+                    stamp['monotonic_ns'] = previous+pause*SECOND
+                    with _repin(self.directory, {role: canonical_json(data)}):
+                        report = replay.memory(self.directory)
+                        self.assertEqual(report['status'], 'discrete_samples_verified', report)
+                    stamp['monotonic_ns'] -= 1
+                    self._held({role: canonical_json(data)}, reason='attempt spacing')
+                    stamp['monotonic_ns'] += 1
+
+    def test_independently_resealed_native_operands_are_held(self):
+        root = self.directory/'benchmark'
+        data = analysis.decode((root/'loaded.json').read_bytes())
+        first, second = data['observations']
+        for field, altered in (
+                ('attempt', 1),
+                ('raw_commands', second['raw_commands']),
+                ('capture_after', first['capture_before']),
+                ('free_memory_bytes', first['free_memory_bytes']+1)):
+            with self.subTest(field=field):
+                changed = deepcopy(data)
+                changed['observations'][0][field] = altered
+                self._held({'loaded.json': canonical_json(changed)})
+        self._held({'loaded.json': canonical_json({**data, 'observations': [second]})})
+        receipt = analysis.decode((root/memory_membership.ROLE).read_bytes())
+        receipt['lists']['loaded']['pods']['receipt'] = 'command-0001'
+        self._held({memory_membership.ROLE: canonical_json(receipt)}, reason='membership sequence')
+        proof = analysis.decode((root/'after.runtime-proof.json').read_bytes())
+        next(iter(proof['pods'].values()))['sandbox_id'] = 'f'*64
+        self._held({'after.runtime-proof.json': canonical_json(proof)})
+        self._held({'completed.json': b'{"applications_naturally_completed":10}'})
+        self._held({'cleanup.json': b'{"absent":true}'})
+
+    def test_each_clock_rechecks_the_exact_worker_even_with_matching_hashes(self):
+        root = self.directory/'benchmark'
+        for phase in memory_clock.PHASES:
+            with self.subTest(phase=phase):
+                role = phase+'-clock-node-2.json'
+                peer = analysis.decode((root/role).read_bytes())
+                peer['argv'][-2] = 'other@192.0.2.1'
+                raw = canonical_json(peer)
+                data = analysis.decode((root/(phase+'.json')).read_bytes())
+                data['clock_capture']['clock'].update(bytes=len(raw), sha256=analysis.sha(raw))
+                self._held({role: raw, phase+'.json': canonical_json(data)},
+                           reason='observer command')
+
+    def test_second_binding_still_checks_the_actual_runc_hold_and_pause_directory(self):
+        root = self.directory/'benchmark'
+        rows = [analysis.decode(line) for line in (root/'commands.jsonl').read_bytes().splitlines()]
+        records = [row['receipt']+'.stdout' for row in rows
+                   if row['argv'][-3:-1] == ['containers', 'info']]
+        self.assertEqual(len(records), 40)
+        for role, field, altered, reason in (
+                (records[-1], 'env', ['SLEEP_TIME=60'], 'OCI hold'),
+                (records[-2], 'cwd', '/tmp', 'pause working directory')):
+            with self.subTest(role=role):
+                task = analysis.decode((root/role).read_bytes())
+                task['Spec']['process'][field] = altered
+                self._held({role: canonical_json(task)}, reason=reason)

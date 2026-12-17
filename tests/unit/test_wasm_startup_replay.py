@@ -23,7 +23,7 @@ from tests.unit.test_empty_clock import observation
 from tests.unit.test_wasm_memory_runtime import UID, job_reply, pod_reply, prepared
 
 
-def _profile(root, arm='runc-python', count=10, *, shared=False):
+def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
     """Build just the authenticated profile. Native records are a separate replay gate."""
     root.mkdir(mode=0o700)
     prepared(root, arm=arm)
@@ -32,6 +32,8 @@ def _profile(root, arm='runc-python', count=10, *, shared=False):
         document = yaml.safe_load(path.read_bytes())
         if name == 'experiment':
             document['benchmark']['config']['pods'] = count
+            if memory:
+                document['benchmark']['config'].update({'pass': 'memory', 'sleep_time': 6000})
         elif name == 'software' and count > 10:
             document['software']['modules'][0]['config']['pod_capacity'] = {
                 'max_pods': 500, 'node_cidr_prefix': 22}
@@ -46,7 +48,7 @@ def _profile(root, arm='runc-python', count=10, *, shared=False):
     result = {
         'run_id': UID, 'procedure_id': 'wasm_memory',
         'lock_sha256': 'sha256:'+analysis.sha(lock.serialized),
-        'resolved_inputs': dict(runtime.OPTIONS, arm=arm, pods=count),
+        'resolved_inputs': {k: lock.experiment.benchmark.config[k] for k in runtime.OPTIONS},
         'observed_images': [{'role': 'worker', 'vm_id': 2, 'source_ref': image.source_ref,
             'staged_ref': '127.0.0.1:5000/'+repository+'@'+image.source_manifest_digest,
             'manifest_digest': image.source_manifest_digest,
@@ -78,6 +80,9 @@ def _profile(root, arm='runc-python', count=10, *, shared=False):
              'infrastructure.guest_known_hosts': 'guest_known_hosts'}
     roles = {10: runtime.STARTUP_ROLES, 100: runtime.DENSE_ROLES,
              400: runtime.DENSE_400_STARTUP_ROLES}[count]
+    if memory:
+        roles = runtime.MEMORY_ROLES
+        result['counts'].update({'applications.started': count, 'applications.completed': 0})
     (root/'benchmark').mkdir()
     for role in roles:
         files[role] = 'benchmark/'+role
@@ -89,10 +94,12 @@ def _profile(root, arm='runc-python', count=10, *, shared=False):
     return dense_memory_replay.Inputs(root)
 
 
-def _log(pod, *, done=False):
+def _log(pod, *, done=False, memory=False):
     meta = pod['metadata']
     raw = (b'1970-01-01T00:00:03.000000000Z stdout F Hello, World!\n'
            b'1970-01-01T00:00:03.000000001Z stdout F Sleeping for 60 seconds\n')
+    if memory:
+        raw = raw.replace(b'for 60 seconds', b'for 6000 seconds')
     if done:
         raw += b'1970-01-01T00:01:03.000000001Z stdout F Goodbye, World!\n'
     path = f"/var/log/pods/default_{meta['name']}_{meta['uid']}/empty/0.log"
@@ -103,7 +110,8 @@ def _log(pod, *, done=False):
 
 def _bindings(run, pods):
     runc = 'io.containerd.runc.v2'
-    yield {'config': {'containerd': {'defaultRuntimeName': 'runc', 'snapshotter': 'overlayfs',
+    yield {'config': {'sandboxImage': 'pause',
+                      'containerd': {'defaultRuntimeName': 'runc', 'snapshotter': 'overlayfs',
                                       'runtimes': {'runc': {'runtimeType': runc}}}}}
     tasks, shims = ['TASK PID STATUS'], {}
     for index, pod in enumerate(pods):
@@ -114,15 +122,28 @@ def _bindings(run, pods):
                           'labels': {'io.kubernetes.pod.uid': meta['uid']},
                           'logPath': _log(pod)['path']},
                'info': {'sandboxID': sid, 'pid': pid}}
-        yield {'status': {'id': sid, 'state': 'SANDBOX_READY', 'metadata': {
+        yield {'info': {'pid': pid+200},
+               'status': {'id': sid, 'state': 'SANDBOX_READY', 'metadata': {
             'uid': meta['uid'], 'name': meta['name'], 'namespace': 'default', 'attempt': 0}}}
         for identifier in (sid, cid):
-            yield {'ID': identifier, 'Runtime': {'Name': runc}, 'Image': run.reference,
-                   'Snapshotter': 'overlayfs', 'SnapshotKey': identifier}
+            pause = identifier == sid
+            ctype = 'sandbox' if pause else 'container'
+            yield {'ID': identifier, 'Runtime': {'Name': runc},
+                   'Image': 'pause' if pause else run.reference,
+                   'Snapshotter': 'overlayfs', 'SnapshotKey': identifier,
+                   'Spec': {'annotations': {'io.kubernetes.cri.container-type': ctype},
+                            'process': {'args': ['/pause'] if pause else ['python3', 'app.py'],
+                                        'cwd': '/' if pause else '/app',
+                                        'env': ['SLEEP_TIME='+('6000' if run.memory else '60')]}}}
         yield {'boot_id': UID, 'host_pid': pid, 'namespace_pid': 1, 'start_ticks': pid,
                'executable': '/usr/local/bin/python3.9', 'executable_sha256': 'a'*64,
                'cmdline_sha256': 'b'*64, 'cgroup': '0::/kubepods/'+cid}
-        yield _log(pod)
+        if run.memory:
+            yield {'boot_id': UID, 'host_pid': pid+200, 'namespace_pid': 1, 'start_ticks': pid,
+                   'executable': '/pause', 'executable_sha256': 'c'*64,
+                   'cmdline_sha256': 'd'*64, 'cgroup': '0::/kubepods/'+sid}
+            tasks.append(f'{sid} {pid+200} RUNNING')
+        yield _log(pod, memory=run.memory)
         tasks.append(f'{cid} {pid} RUNNING')
         shims[sid] = {'pid': pid+100, 'start_ticks': pid+1, 'sha256': 'c'*64,
                       'executable': '/usr/bin/containerd-shim-runc-v2', 'host_pid_namespace': True,
@@ -134,14 +155,18 @@ def _bindings(run, pods):
            'runc': {'path': '/usr/bin/runc', 'sha256': 'a'*64, 'version': 'runc version 1.1.12'}}
 
 
-def _responses(run):
-    worker = runtime.shared._hostname(run.worker)
-    nodes = {'items': [{'metadata': {'name': runtime.shared._hostname(guest),
+def _nodes(run):
+    return {'items': [{'metadata': {'name': runtime.shared._hostname(guest),
                                      'uid': UID[:-1]+str(guest.vm_id)},
                         'status': {'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
                                    'conditions': [{'type': 'Ready', 'status': 'True'}],
                                    'nodeInfo': {'bootID': UID}, 'allocatable': {'pods': '110'}}}
                        for guest in (run.controller, run.worker)]}
+
+
+def _responses(run):
+    worker = runtime.shared._hostname(run.worker)
+    nodes = _nodes(run)
     empty = {'items': []}
     active = [pod_reply(run, i) for i in range(10)]
     done = [pod_reply(run, i, phase='Succeeded') for i in range(10)]
@@ -215,6 +240,10 @@ def _native_bundle(root):
     data['final_raw'] = json.dumps(data['final'])+'\n'
     run.save('startup-clock.json', canonical_json({'errors': [], 'observer': data,
                                                   'observation_end_ns': 68000000000}))
+    return _seal(run, source)
+
+
+def _seal(run, source):
     fields = {'kind', 'schema_version', 'artifacts', 'acceptance', 'expected_artifact_roles'}
     result = {k: v for k, v in source.result.items() if k not in fields}
     for role in ('experiment.lock', 'infrastructure.invocation',

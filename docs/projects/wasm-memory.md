@@ -103,6 +103,7 @@ Run the following Python APIs offline under [`modules.benchmarks.wasm_memory`](.
 
 | Reader | What to verify |
 | --- | --- |
+| [`replay.memory(directory)`](../../modules/benchmarks/wasm_memory/replay.py) | For a complete ten-Pod stock result, check the exact native commands in order, both bindings, membership watches, both sampling phases and final process absence. Require the 80-second baseline and 110-second load on both owner clocks with a one-second allowance. Check the phase order and the wait between attempts, including those with missing Pod metrics. Keep every raw receipt, including baseline Node metrics retries. `discrete_samples_verified` leaves continuous coverage and scientific qualification open. |
 | `memory_clock.replay(directory, phase)` | For ten Pods use `baseline` and `loaded`. Check worker clock observer, boot, owner RAW brackets, encoded uncertainty, both Linux reads and provisional exclusions. The 110-second loaded interval requires an owner span of at least 109 seconds. |
 | `memory_membership.replay(directory)` | For ten Pods verify idle creation fence, loaded Job and Pod watches from exact list versions, zero restarts, live tails followed by UID-matched deletions and separate cleanup. Reject expired history, missing tails and substitutions. |
 | `dense_memory_replay.replay(directory)` | At 100/400 check native batches, unchanged CRI creation times, API scope and sampled Job/Linux boundaries. Use `allow_private_400=True` for the private 400 archive. |

@@ -12,6 +12,7 @@ from modules.benchmarks import analysis
 
 RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 PHASES = ('baseline', 'loaded')
+SAMPLE_PAUSE_SECONDS = {'baseline': 5, 'loaded': 7}
 KUBE = ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s']
 METRICS_NODE = '/apis/metrics.k8s.io/v1beta1/nodes'
 METRICS_PODS = '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'
@@ -378,12 +379,17 @@ def _replay_observations(read, log, observations, routes, context, *, report, su
         report['status'] = 'provisional_enclosures_observed'
 
 
+def phase_report(phase):
+    """Keep the original standalone and combined memory verdicts consistent."""
+    return {'phase': phase, 'status': 'held', 'holds': [], 'samples': [],
+            'distinct_enclosed_metrics': {}, 'joint_attempts': [], 'distinct_joint_metrics': {},
+            'continuous_coverage': False, 'scientific_qualified': False,
+            'producer_clock_qualified': False}
+
+
 def replay(directory, phase):
     """Authenticate a portable result and report only provisional, discrete enclosures."""
-    report = {'phase': phase, 'status': 'held', 'holds': [], 'samples': [],
-              'distinct_enclosed_metrics': {}, 'joint_attempts': [], 'distinct_joint_metrics': {},
-              'continuous_coverage': False,
-              'scientific_qualified': False, 'producer_clock_qualified': False}
+    report = phase_report(phase)
     try:
         directory = Path(directory).absolute()
         result = result_bundle.load_result_bundle(directory)
