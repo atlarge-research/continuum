@@ -4,13 +4,15 @@
 
 import copy
 import hashlib
+import tempfile
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 import unittest
 from unittest import mock
 import zlib
 
-from tests.unit import test_columbo_artifacts
+from projects.columbo import artifacts
+from tests.unit.test_columbo_artifacts import create_candidate
 
 
 class KubecontrolInputTests(unittest.TestCase):
@@ -99,18 +101,16 @@ class KubecontrolInputTests(unittest.TestCase):
                 resolve_option(value)
 
     def fixture(self):
-        helper = test_columbo_artifacts.ColumboArtifactTests()
-        helper.setUp()
-        self.addCleanup(helper.doCleanups)
-        module, candidate, _rows = helper.fixture()
-        directory = helper.root / "node"
-        result = module.prepare_node_archive(candidate, helper.source, directory)
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        source, candidate = create_candidate(root)
+        directory = root / "node"
+        result = artifacts.prepare_node_archive(candidate, source, directory)
         option = {"archive": str(directory / "node.tar.gz"),
                   "sha256": result["node_archive"]["sha256"],
                   "manifest": str(directory / "expected.json"),
                   "manifest_sha256": hashlib.sha256(
                       (directory / "expected.json").read_bytes()).hexdigest()}
-        return module, result, option
+        return artifacts, result, option
 
     def save_manifest(self, module, result, option):
         raw = module.canonical(result)
@@ -126,6 +126,19 @@ class KubecontrolInputTests(unittest.TestCase):
         self.assertEqual(set(artifact.member_hashes), set(module.NODE_ROLES))
         self.assertEqual(artifact.source, result["source"])
         self.assertEqual(artifact.native_requirements, result["native_requirements"])
+
+    def test_manifest_and_archive_share_the_callers_read_budget(self):
+        from modules.software.kubecontrol.archive import Budget
+        from modules.software.kubecontrol.node_artifact import verify_node_artifact
+        _, _, option = self.fixture()
+        total = sum(Path(option[key]).stat().st_size + 1 for key in ("manifest", "archive"))
+        budget = Budget(read_cap=total - 1)
+        with self.assertRaisesRegex(ValueError, "read byte cap"):
+            verify_node_artifact(option, budget=budget)
+        self.assertEqual(budget.read_bytes, total)
+        exact = Budget(read_cap=total)
+        verify_node_artifact(option, budget=exact)
+        self.assertEqual(exact.read_bytes, total)
 
     def test_missing_corrupt_hash_and_symlink_inputs_fail(self):
         from modules.software.kubecontrol.node_artifact import verify_node_artifact
@@ -169,16 +182,27 @@ class KubecontrolInputTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 verify_node_artifact(option)
 
-    def test_pinned_invalid_json_and_rehashed_corrupt_archive_are_rejected(self):
+    def test_pinned_manifest_rejects_ambiguous_json_in_an_unused_field(self):
         from modules.software.kubecontrol.node_artifact import verify_node_artifact
-        module, result, option = self.fixture()
+        _, _, option = self.fixture()
         manifest = Path(option["manifest"])
         manifest.chmod(0o600)
-        for raw in (b"not json", b'{"kind":1,"kind":2}', b'{"epoch":NaN}'):
+        original = manifest.read_bytes()
+        for value in (b'1e-7', b'1e999', b'-1e999', b'NaN', b'Infinity', b'-Infinity',
+                      b'{"a":1,"a":2}', b'broken'):
+            raw = b'{"extra":[' + value + b'],' + original[1:]
             manifest.write_bytes(raw)
             option["manifest_sha256"] = hashlib.sha256(raw).hexdigest()
-            with self.subTest(raw=raw), self.assertRaises(ValueError):
-                verify_node_artifact(option)
+            with self.subTest(value=value):
+                if value == b'1e-7':
+                    verify_node_artifact(option)
+                else:
+                    with self.assertRaises(ValueError):
+                        verify_node_artifact(option)
+
+    def test_rehashed_corrupt_archive_is_rejected(self):
+        from modules.software.kubecontrol.node_artifact import verify_node_artifact
+        module, result, option = self.fixture()
         archive = Path(option["archive"])
         raw = archive.read_bytes()
         damaged = raw[:-8] + bytes(8)

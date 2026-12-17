@@ -8,7 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 import re
 
-from projects.columbo import artifacts
+from input.configuration.runtime_receipt import decode_json
+from modules.software.kubecontrol import archive
 
 # Exact integers exclude booleans from the JSON numeric fields.
 # pylint: disable=unidiomatic-typecheck
@@ -64,7 +65,7 @@ def _source(value, epoch):
 
 
 def _native(value):
-    _require(isinstance(value, dict) and set(value) == set(artifacts.BINARY_ROLES),
+    _require(isinstance(value, dict) and set(value) == set(archive.BINARY_ROLES),
              "Exactly nine native requirement entries required")
     for row in value.values():
         _require(isinstance(row, dict) and set(row) == {"CGO_ENABLED", "ELF_needed_lines"}
@@ -82,16 +83,15 @@ def _native(value):
 def verify_node_artifact(option, budget=None):
     """Read bounded pinned metadata and verify the exact canonical node archive."""
     option = resolve_option(option)
-    budget = budget or artifacts.Budget()
-    archive, manifest = Path(option["archive"]), Path(option["manifest"])
-    for path in (archive, manifest):
+    budget = budget or archive.Budget()
+    archive_path, manifest = Path(option["archive"]), Path(option["manifest"])
+    for path in (archive_path, manifest):
         _require(path.resolve(strict=True) == path, "Canonical artifact path required")
-    # Reuse the packaging reader for no-follow, bounded, hash and change checks.
-    raw = artifacts._bytes(  # pylint: disable=protected-access
+    raw = archive.read_bytes(
         manifest, {"bytes": manifest.stat().st_size, "sha256": option["manifest_sha256"]},
-        budget, cap=16 * artifacts.MIB,
+        budget, cap=16 * archive.MIB,
     )
-    value = artifacts._json(raw)  # pylint: disable=protected-access
+    value = decode_json(raw)
     _require(isinstance(value, dict) and value.get("kind") == "ColumboPortableArtifactInputs"
              and type(value.get("schema_version")) is int and value["schema_version"] == 1
              and value.get("platform") == "linux/amd64", "Invalid portable artifact manifest")
@@ -101,14 +101,14 @@ def verify_node_artifact(option, budget=None):
     _native(value.get("native_requirements"))
     node = value.get("node_archive")
     _require(isinstance(node, dict) and set(node) == {"bytes", "sha256"}
-             and type(node["bytes"]) is int and 0 < node["bytes"] <= 640 * artifacts.MIB
+             and type(node["bytes"]) is int and 0 < node["bytes"] <= 640 * archive.MIB
              and node["sha256"] == option["sha256"]
-             and archive.stat().st_size == node["bytes"], "Node archive pin/size mismatch")
+             and archive_path.stat().st_size == node["bytes"], "Node archive pin/size mismatch")
     members = value.get("node_members")
     _require(isinstance(members, dict) and all(isinstance(name, str) for name in members),
              "Invalid node member projection")
     prefix = "kubernetes/node/bin/"
-    binaries = {prefix + role for role in artifacts.NODE_ROLES}
+    binaries = {prefix + role for role in archive.NODE_ROLES}
     _require({name for name in members if name.startswith(prefix)} == binaries,
              "Exactly six node binary members required")
     for name in binaries:
@@ -117,8 +117,8 @@ def verify_node_artifact(option, budget=None):
                  and type(row.get("mode")) is int and row["mode"] == 0o755
                  and type(row.get("bytes")) is int and row["bytes"] > 0
                  and _sha(row.get("sha256")), "Invalid executable node binary member")
-    artifacts.verify_archive(archive, members, epoch, budget, option["sha256"])
+    archive.verify_archive(archive_path, members, epoch, budget, option["sha256"])
     budget.check(terminal=True)
-    return NodeArtifact(archive, option["sha256"], value["source"],
-                        {role: members[prefix + role]["sha256"] for role in artifacts.NODE_ROLES},
+    return NodeArtifact(archive_path, option["sha256"], value["source"],
+                        {role: members[prefix + role]["sha256"] for role in archive.NODE_ROLES},
                         value["native_requirements"])

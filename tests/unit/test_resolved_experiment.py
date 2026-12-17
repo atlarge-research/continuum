@@ -2,6 +2,8 @@
 
 import dataclasses
 import hashlib
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -301,6 +303,37 @@ class ModuleDiscoveryTests(unittest.TestCase):
             encoding="utf-8",
         )
         return descriptor_path
+
+    def test_framework_without_studies_or_development_imports(self):
+        """Exercise installed descriptors and planning from a fresh home."""
+        source = """
+import sys
+from pathlib import Path
+
+class FrameworkOnly:
+    @staticmethod
+    def find_spec(fullname, *args):
+        if fullname.partition(".")[0] in {"projects", "scripts", "tests"}:
+            raise AssertionError(f"Framework imports {fullname}")
+
+sys.meta_path.insert(0, FrameworkOnly)
+root = Path(sys.argv[1])
+sys.path.insert(0, str(root))
+
+from input.configuration.descriptor_discovery import discover_modules, ModuleKind
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import prepare_lock
+
+registry = discover_modules()
+assert (ModuleKind.SOFTWARE, "kubecontrol") in registry
+case = root / "configs/experiments/template.yaml"
+prepared = prepare_lock(resolve_experiment(case, descriptors=registry))
+assert len(prepared.experiment.infrastructure.resources) == 2
+"""
+        subprocess.run(
+            [sys.executable, "-I", "-B", "-c", source, str(ROOT)],
+            cwd=self.root, env={"HOME": str(self.root)}, check=True, timeout=30,
+        )
 
     def test_add_and_remove_each_kind_without_core_registration(self):
         paths = [self.add(kind, "z_module", "z") for kind in descriptor_discovery.ModuleKind]

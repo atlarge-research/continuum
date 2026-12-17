@@ -32,13 +32,13 @@ def _unique_keys(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"duplicate JSON key {key!r}")
+            raise ValueError("duplicate JSON key")
         result[key] = value
     return result
 
 
-def _reject_nonfinite(value):
-    raise ValueError(f"non-finite JSON number {value!r}")
+def _reject_nonfinite(_value):
+    raise ValueError("non-finite JSON number")
 
 
 def _finite_float(value: str) -> float:
@@ -48,16 +48,22 @@ def _finite_float(value: str) -> float:
     return number
 
 
+def decode_json(raw: str | bytes):
+    """Decode a JSON value, rejecting duplicate keys and non-finite numbers."""
+    try:
+        return json.loads(
+            raw, object_pairs_hook=_unique_keys, parse_constant=_reject_nonfinite,
+            parse_float=_finite_float,
+        )
+    except RecursionError as exc:
+        raise ValueError("JSON nesting exceeds parser limit") from exc
+
+
 def read_json_object(path: Path, label: str) -> dict:
     """Read one strict JSON object, with errors attributed to the receipt."""
     try:
-        document = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=_unique_keys,
-            parse_constant=_reject_nonfinite,
-            parse_float=_finite_float,
-        )
-    except (ValueError, RecursionError) as exc:
+        document = decode_json(path.read_text(encoding="utf-8"))
+    except ValueError as exc:
         raise ValueError(f"{path}: invalid {label} JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise ValueError(f"{path}: {label} document must be a JSON object")

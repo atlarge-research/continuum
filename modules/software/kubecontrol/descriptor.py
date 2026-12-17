@@ -5,10 +5,10 @@ from input.configuration.descriptor_discovery import (
     ModuleDescriptor, ModuleKind, resolve_image_pins,
 )
 from input.configuration.image_requirements import local_oci_archive_path
+from modules.software.kubecontrol.archive import IMAGE_ROLES
 from modules.software.kubecontrol.node_artifact import resolve_option
 from modules.software.kubernetes.descriptor import _placement_tags, _plan_actions, _plan_images
 from modules.software.kubernetes.runtime_assets import FLANNEL_MANIFEST_SHA256, KUBE_IMAGE_SLOTS
-from projects.columbo.artifacts import IMAGE_ROLES
 from resource_manager import orchestrator_options
 
 

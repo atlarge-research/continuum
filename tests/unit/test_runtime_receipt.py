@@ -1,16 +1,39 @@
-"""Canonical runtime receipt serialization for mutable and read-only JSON mappings."""
+"""Strict parsing and canonical serialization of runtime receipts."""
 
 from collections import UserDict
 import json
 from pathlib import Path
 from types import MappingProxyType
 import unittest
+from unittest.mock import patch
 
-from input.configuration.runtime_receipt import canonical_json
+from input.configuration.runtime_receipt import canonical_json, decode_json
 
 
 class RuntimeReceiptTests(unittest.TestCase):
     """Keep mapping support narrow and preserve standard JSON validation."""
+
+    def test_decode_json_preserves_text_and_bytes_for_any_json_value(self):
+        """Raw protocol messages include scalars and arrays as well as objects."""
+        self.assertEqual(decode_json(b'1e-7'), 1e-7)
+        self.assertEqual(decode_json('[null, true]'), [None, True])
+        self.assertEqual(decode_json('{"key":1}'.encode("utf-16")), {"key": 1})
+
+    def test_decode_json_rejects_ambiguous_values_with_bounded_diagnostics(self):
+        """Malformed input cannot copy an arbitrarily large field into an error."""
+        key = 'x' * 4096
+        for raw, error in (
+            (f'{{"{key}":1,"{key}":2}}', 'duplicate JSON key'),
+            ('1e' + '9' * 4096, 'non-finite JSON number'),
+            ('{"values":[-1e999]}', 'non-finite JSON number'),
+        ):
+            with self.subTest(error=error):
+                with self.assertRaisesRegex(ValueError, error) as held:
+                    decode_json(raw)
+                self.assertLess(len(str(held.exception)), 100)
+        with patch.object(json, "loads", side_effect=RecursionError):
+            with self.assertRaisesRegex(ValueError, "JSON nesting"):
+                decode_json("[]")
 
     def test_readonly_root_and_nested_mappings_match_existing_canonical_bytes(self):
         """Mapping implementations produce the same ordered bytes as ordinary dictionaries."""
