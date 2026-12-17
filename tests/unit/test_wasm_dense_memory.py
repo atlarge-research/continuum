@@ -22,7 +22,7 @@ from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit.wasm_memory_fixtures import (
     ADDON_ARMS, PIN, REF, ROOT, UID, WasmRuntimeCase, binding_fixture, job_reply,
-    pod_reply, prepared, run_fixture,
+    prepared, run_fixture,
 )
 
 
@@ -48,76 +48,6 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertLessEqual(observed['records'], 64)
         self.assertLess(observed['decoded_bytes'], 1024**2)
 
-    def test_dense_checkpoint_cannot_trigger_live_diagnostics(self):
-        from modules.benchmarks.wasm_memory import dense_memory_replay as dense, runtime
-
-        with tempfile.TemporaryDirectory() as temporary:
-            run = binding_fixture(Path(temporary), 'runc-python', 100, True)
-            pods = [pod_reply(run, index) for index in range(run.count)]
-            job = runtime.canonical_json(job_reply(run))
-            check = {'job_receipt': 'command-0001', 'pods_receipt': 'command-0002'}
-            def native(_ledger, label, _guest, _argv, **_kwargs):
-                return job if label == 'command-0001' else runtime.canonical_json({'items': pods})
-            inputs = SimpleNamespace(native=native, dense_400=False)
-            with (patch.object(runtime._Run, '_capture') as capture,
-                  patch.object(runtime._Run, '_write') as write):
-                self.assertEqual(dense._checkpoint(inputs, {}, run, check), pods)
-                pods[-1] = pod_reply(run, run.count-1, phase='Failed')
-                with self.assertRaises(ValueError):
-                    dense._checkpoint(inputs, {}, run, check)
-                with self.subTest(phase='Failed'):
-                    self.assertEqual((capture.call_count, write.call_count), (0, 0))
-            job = b''
-            for pods in (None, False, 0, {}, ''):
-                with self.subTest(items=pods), self.assertRaises(ValueError):
-                    dense._checkpoint(inputs, {}, run, check['pods_receipt'], absent=True)
-            pods = []
-            self.assertEqual(dense._checkpoint(inputs, {}, run, check['pods_receipt'],
-                                               absent=True), [])
-
-    def test_dense_wamr_replay_requires_the_adjacent_exact_controller_read(self):
-        from input.configuration.runtime_receipt import canonical_json
-        from modules.benchmarks.wasm_memory import dense_memory_replay
-
-        with tempfile.TemporaryDirectory() as temporary:
-            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=100, memory=True)
-            raw, proof, request = b'{"records":[]}', b'{}', b'{"action":"bind"}'
-            class_args = ('get', 'runtimeclass', 'crun-wamr', '-o', 'json')
-            prefix = 'dense-001.'
-            proof_role = prefix+'runtime-proof.json'
-            batch = {'native': {'file': 'benchmark/command-0001.stdout',
-                         'sha256': hashlib.sha256(raw).hexdigest()},
-                     'proof': {'file': 'benchmark/'+proof_role,
-                         'sha256': hashlib.sha256(proof).hexdigest()}}
-            files = {'command-0001.stdin': request, 'command-0001.stdout': raw,
-                     'command-0001.stderr': b'', 'command-0002.stdout': proof,
-                     'command-0002.stderr': b'', proof_role: proof}
-            inputs = SimpleNamespace(read=lambda role, _cap=None: files[role])
-            inputs.native = lambda *args, **kwargs: dense_memory_replay.Inputs.native(
-                inputs, *args, **kwargs)
-            command = dense_memory_replay._DENSE_COMMAND
-            controller = [*dense_memory_replay.memory_clock.KUBE, *class_args]
-            initial = {'command-0001': {'argv': list(command), 'vm_id': 2, 'returncode': 0}}
-            lookup = {'argv': controller, 'vm_id': 1, 'returncode': 0}
-
-            def binding(rows, name, *, after):
-                self.assertEqual((rows, name, after), ([], prefix, False))
-                self.assertEqual(run.command(run.worker, command, payload=request), raw)
-                self.assertEqual(run.kube(*class_args), proof)
-                self.assertEqual(run.save(proof_role, canonical_json({})), proof)
-                return SimpleNamespace(cri={}, proof={}, startup_logs={}), batch['native']
-
-            with patch.object(run, 'dense_binding', side_effect=binding):
-                answer = dense_memory_replay._binding(inputs,
-                    {**initial, 'command-0002': lookup}, run, batch, [], prefix=prefix, after=False)
-                self.assertEqual(answer[:2], ('command-0001', 'command-0002'))
-                for bad in ({'command-0003': lookup},
-                            {'command-0002': {**lookup, 'vm_id': 2}},
-                            {'command-0002': {**lookup, 'argv': controller[:-1]}}):
-                    with self.subTest(bad=bad), self.assertRaises((KeyError, ValueError)):
-                        dense_memory_replay._binding(inputs, {**initial, **bad}, run, batch,
-                                                     [], prefix=prefix, after=False)
-
     def test_private_dense_loaded_phase_uses_its_bounded_extended_contract(self):
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
@@ -127,6 +57,35 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 self.assertEqual(ordinary.memory_sample_contract('loaded'), (110, 16))
             self.assertEqual(private.memory_sample_contract('baseline'), (80, 16))
             self.assertEqual(private.memory_sample_contract('loaded'), (160, 19))
+
+    def test_held_dense_producer_can_stop_before_writing_either_prefix(self):
+        from modules.benchmarks.wasm_memory import metrics_producer, replay
+
+        capture = metrics_producer.DenseCapture(SimpleNamespace(producer_serial=0), None, {})
+        capture.errors.append(capture._hold('before', ValueError('capture unavailable')))
+        summary = capture.receipt()
+        roles = {metrics_producer.DENSE_ROLE: {'path': 'benchmark/'+metrics_producer.DENSE_ROLE,
+                                                'size': len(json.dumps(summary))}}
+        inputs = SimpleNamespace(result={'artifacts': roles}, dense_400=False,
+                                 document=lambda *_: summary)
+        self.assertEqual(replay._producer_roles(inputs, 2), set(roles))
+        for key in ('producer-commands.jsonl', 'producer-command-0001.stderr'):
+            roles[key] = {'path': 'benchmark/'+key, 'size': 1}
+        self.assertEqual(replay._producer_roles(inputs, 2), set(roles))
+        for key in ('producer-command-0000.stdin', 'producer-command-0017.stdout',
+                    'command-0001.stdin', 'producer-command-0002.other'):
+            with self.subTest(role=key), patch.dict(roles, {key: {'path': 'benchmark/'+key,
+                                                                 'size': 1}}):
+                self.assertNotIn(key, replay._producer_roles(inputs, 2))
+        for invalid in ({'errors': []}, {'scientific_qualified': True},
+                        {'prefix_limit': metrics_producer.DENSE_400_PREFIX_LIMIT}):
+            with patch.dict(summary, invalid), self.assertRaises(ValueError):
+                replay._producer_roles(inputs, 2)
+        for invalid in ({'size': metrics_producer.DENSE_BYTE_LIMIT},
+                        {'path': 'benchmark/command-0001.stderr'}):
+            with patch.dict(roles['producer-command-0001.stderr'], invalid), self.assertRaises(
+                    ValueError):
+                replay._producer_roles(inputs, 2)
 
     def test_dense_native_memory_uses_exact_capacity_hold_and_extended_job(self):
         from modules.benchmarks.wasm_memory import descriptor, runtime
@@ -258,36 +217,6 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertFalse(runtime.dense_owned_containers(
             [unrelated, {**scoped, 'labels': {**scoped['labels'],
               'io.kubernetes.pod.namespace': 'foreign'}}], name, set(), set(), set()))
-
-    def test_wamr_four_hundred_replay_requires_contiguous_container_absence_receipt(self):
-        from modules.benchmarks.wasm_memory import dense_memory_replay
-
-        with tempfile.TemporaryDirectory() as temporary:
-            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, memory=True)
-            labels = {role: f'command-{idx:04d}' for idx, role in
-                      enumerate(('job', 'pods', 'sandboxes', 'containers'), 2)}
-            labels['processes'] = []
-            profile = {'pods': {'poduid': {'sandbox_id': 'known-sid', 'container_id': 'known-cid'}}}
-            replies = {labels['job']: b'', labels['pods']: b'{"items":[]}',
-                       labels['sandboxes']: b'{"items":[]}',
-                       labels['containers']: b'{"containers":[]}'}
-            reads = []
-
-            def native(_ledger, label, guest, argv, **_kwargs):
-                reads.append((label, guest, argv))
-                return replies[label]
-
-            archive = SimpleNamespace(document=lambda _role: {'batches': []}, native=native)
-            replay = dense_memory_replay._400_absence
-            replay(archive, {}, run, 'command-0001', labels, profile)
-            self.assertEqual(reads[-1], (labels['containers'], run.worker,
-                                        ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))
-            replies[labels['containers']] = b'{"containers":[{"id":"known-cid","labels":{}}]}'
-            with self.assertRaisesRegex(ValueError, 'scoped container'):
-                replay(archive, {}, run, 'command-0001', labels, profile)
-            with self.assertRaisesRegex(ValueError, 'scope differs'):
-                replay(archive, {}, run, 'command-0001',
-                       {key: val for key, val in labels.items() if key != 'containers'}, profile)
 
     def test_wamr_four_hundred_does_not_reset_cleanup_deadline_on_retry(self):
         from modules.benchmarks.wasm_memory import runtime
@@ -428,18 +357,6 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                     run.command(run.worker, ('read',))
                 run.dense_cleanup_started = True
                 run.command(run.worker, ('read',))
-
-    @staticmethod
-    def _worker_headroom():
-        from modules.benchmarks.wasm_memory import dense_capacity
-
-        paths = ['/kubepods.slice', '/system.slice/kubelet.service',
-                 '/system.slice/containerd.service']
-        return {'filesystems': {path: {'bytes': 800 * 1024**2, 'inodes': 12000,
-                    'device': 1} for path in dense_capacity.FILESYSTEMS},
-            'paths': paths, 'groups': {path: {'current': 60, 'max': '2000'}
-                                      for path in [*paths, '/system.slice']},
-            'task_current': 555, 'task_limit': 99999}
 
     def test_stock_400_headroom_refuses_shortages_and_missing_cgroup_ancestors(self):
         from modules.benchmarks.wasm_memory import dense_capacity
@@ -714,7 +631,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             self.assertIn(metrics_producer.DENSE_ROLE, run.artifacts)
 
     def test_private_400_prefix_bounds_preserve_the_ordinary_native_budget(self):
-        from modules.benchmarks.wasm_memory import dense_memory_replay, metrics_producer, runtime
+        from modules.benchmarks.wasm_memory import metrics_producer, replay, runtime
         with tempfile.TemporaryDirectory() as temporary:
             run = replace(run_fixture(Path(temporary)), count=400, memory=True, dense_producer=True)
             named = metrics_producer.PREFIX_COMMAND
@@ -735,11 +652,16 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             result = {'artifacts': {role: {'size': wide, 'path': 'benchmark/'+role}}}
             inputs = SimpleNamespace(result=result,
                 read=lambda _: b'\n'.join(json.dumps(row).encode() for row in ledger))
-            binding = dense_memory_replay._private_400_wide_roles
+            binding = replay._private_400_wide_roles
             self.assertEqual(binding(inputs, {role: wide}, run.worker.vm_id), {role})
             for altered in ({'argv': ['other']}, {'vm_id': run.controller.vm_id}):
                 with patch.dict(ledger[0], altered), self.assertRaisesRegex(
                         ValueError, 'outside the scoped prefix roles'):
+                    binding(inputs, {role: wide}, run.worker.vm_id)
+            for altered in ({'vm_id': 2.0}, {'receipt': 'producer-command-0002'},
+                            {'argv': dict.fromkeys(named)}):
+                with self.subTest(altered=altered), patch.dict(ledger[0], altered), \
+                        self.assertRaises(ValueError):
                     binding(inputs, {role: wide}, run.worker.vm_id)
             result['artifacts'][role]['path'] = 'benchmark/foreign.stdout'
             with self.assertRaisesRegex(ValueError, 'producer artifact path differs'):
@@ -780,39 +702,6 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertIn(('node_memory_working_set_bytes', '', '', ''), large['series'])
         with self.assertRaisesRegex(ValueError, 'decoder input bytes differ'):
             dense_producer_replay._scrape(row, identity, endpoint, 1)
-
-    def test_dense_portable_samples_replay_both_exact_active_guards(self):
-        from modules.benchmarks.wasm_memory import dense_memory_replay as replay
-        from input.configuration.runtime_receipt import canonical_json
-        with tempfile.TemporaryDirectory() as temporary:
-            run = run_fixture(Path(temporary))
-            run.count, run.memory, run.uid = 100, True, UID
-            data = run.request
-            data['metadata']['uid'] = UID
-            data['status'] = {'active': 100}
-            roles = ('node', 'pods', 'free', 'meminfo')
-            sample = {'raw_commands': {role: {'receipt': f'command-{number:04d}'}
-                                       for number,role in enumerate(roles, 12)}}
-            checks = {'before_loaded': {'pods_receipt': 'command-0010'},
-                      'after_loaded': {'job_receipt': 'command-0017'}}
-            calls = []
-            current = {'command-0011': 100, 'command-0016': 100}
-
-            def native(_ledger, label, guest, argv):
-                self.assertEqual(guest, run.controller)
-                self.assertEqual(tuple(argv), tuple(replay._job_args(run)))
-                calls.append(label)
-                return canonical_json({**data, 'status': {'active': current[label]}})
-
-            inputs = SimpleNamespace(native=native)
-            replay._sample_guards(inputs, {}, run, [sample], checks)
-            self.assertEqual(calls, ['command-0011', 'command-0016'])
-            current['command-0016'] = 99
-            with self.assertRaisesRegex(ValueError, 'active count differs'):
-                replay._sample_guards(inputs, {}, run, [sample], checks)
-            sample['raw_commands']['pods']['receipt'] = 'command-0014'
-            with self.assertRaisesRegex(ValueError, 'guard order differs'):
-                replay._sample_guards(inputs, {}, run, [sample], checks)
 
     def test_dense_capacity_checks_remaining_slots_requests_available_memory_and_cni(self):
         cases = [('runc-python', 100, fault) for fault in (

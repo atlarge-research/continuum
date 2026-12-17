@@ -1,6 +1,7 @@
-"""Exercise the entire ten-Pod memory reader with an independently sealed response sequence."""
+"""Exercise stock memory replay with independently sealed response sequences."""
 
 # pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
+from base64 import b64decode, b64encode
 from copy import deepcopy
 import json
 from pathlib import Path
@@ -11,14 +12,23 @@ from unittest.mock import patch
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis
 from modules.benchmarks.empty import clock
-from modules.benchmarks.wasm_memory import memory_clock, memory_membership, replay, runtime
+from modules.benchmarks.wasm_memory import (
+    dense_memory_replay, memory_clock, memory_membership, replay, runtime,
+)
 from tests.unit.test_empty_clock import observation
 from tests.unit.test_wasm_memory_membership import frames
-from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply
+from tests.unit.wasm_memory_fixtures import (
+    UID, WasmRuntimeCase, job_reply, pod_reply,
+)
 from tests.unit.test_wasm_startup_replay import _bindings, _nodes, _profile, _repin, _seal
 
 SECOND = 10**9
 EPOCH = analysis.timestamp('2026-11-26T00:00:00Z')
+
+
+def _replay_root(test):
+    """Keep both the original and the relocated bundle until test cleanup."""
+    return Path(test.enterContext(tempfile.TemporaryDirectory()))
 
 
 def _observer(run, phase, base):
@@ -55,7 +65,8 @@ def _phase(run, phase):
     loaded = phase == 'loaded'
     base = 240*SECOND if loaded else 0
     run.node_identities()
-    run.membership.snapshot(phase)
+    if run.membership is not None:
+        run.membership.snapshot(phase)
     names = set(run.pod_uids) if loaded else set()
     observations = []
     worker = runtime.shared._hostname(run.worker)
@@ -159,7 +170,7 @@ def _bundle(root):
 
 class MemoryReplayTests(unittest.TestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = _replay_root(self)
         self.directory = _bundle(root).rename(root/'relocated')
 
     def test_reconstruct_both_phases_and_every_command_without_owner_or_guests(self):
@@ -207,6 +218,12 @@ class MemoryReplayTests(unittest.TestCase):
                 for key, start, end in clocks:
                     data[key][end] = data[key][start]+60*SECOND
                 self._held({role: canonical_json(data)}, reason='memory duration')
+
+    def test_clock_byte_count_must_be_an_integer(self):
+        data = analysis.decode((self.directory/'benchmark/baseline.json').read_bytes())
+        pin = data['clock_capture']['clock']
+        pin['bytes'] = float(pin['bytes'])
+        self._held({'baseline.json': canonical_json(data)})
 
     def test_initial_node_retry_needs_one_second_inside_the_capture(self):
         data = analysis.decode((self.directory/'benchmark/baseline.json').read_bytes())
@@ -312,3 +329,260 @@ class MemoryReplayTests(unittest.TestCase):
         proof['pods'][uid]['started_ns'] = analysis.timestamp(stamp)
         self._held({app: canonical_json(inspect),
                     'after.runtime-proof.json': canonical_json(proof)}, reason='identity changed')
+
+
+class DenseMemoryReplayTests(WasmRuntimeCase):
+    def _responses(self, run):
+        """Recreate delayed readiness, paired native batches and a cleanup retry."""
+        worker = runtime.shared._hostname(run.worker)
+        nodes = _nodes(run)
+        current = nodes['items'][1]
+        current['spec'] = {'podCIDR': '10.244.0.0/22', 'podCIDRs': ['10.244.0.0/22']}
+        if run.dense_400:
+            current['status']['conditions'].extend({'type': name, 'status': 'False'}
+                for name in ('DiskPressure', 'PIDPressure'))
+        current['status']['allocatable'] = {'pods': '500', 'cpu': '8', 'memory': '90Gi'}
+        flannel = {'metadata': {'labels': {'app': 'flannel'}},
+                   'spec': {'nodeName': worker, 'hostNetwork': True, 'containers': [{}]},
+                   'status': {'phase': 'Running',
+                              'conditions': [{'type': 'Ready', 'status': 'True'}]}}
+        job = job_reply(run)
+        job['metadata'].update(namespace='default', resourceVersion='created')
+        active = {**job, 'status': {'active': run.count}}
+        pods = [pod_reply(run, index, prefix=run.name) for index in range(run.count)]
+        for pod in pods:
+            pod['spec']['nodeName'] = worker
+        empty, ready = {'items': []}, {'items': pods}
+        pending = {'items': [pod_reply(run, phase='Pending', prefix=run.name)]}
+
+        def bindings():
+            for offset in range(0, run.count, 8):
+                yield from self._bind_ten(run.arm, dense=True, memory=True, offset=offset,
+                                          cohort=run.count,
+                                          batch_size=min(8, run.count-offset), replay_owner=run)
+
+        yield nodes
+        yield b'Pulled'
+        yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
+        yield from (b'', empty, nodes, empty)
+        for second in (35, 46):
+            yield from _sample_inputs(run, [], second)
+        yield from (nodes, nodes, {'items': [flannel]}, b'MemAvailable: 90000000 kB\n')
+        if run.dense_400:
+            headroom = self._worker_headroom()
+            for group in headroom['groups'].values():
+                group['max'] = '10000'
+            job['spec']['selector'] = {'matchLabels': {'batch.kubernetes.io/controller-uid': UID}}
+            names = ('\n'.join('pod/'+row['metadata']['name'] for row in pods)+'\n').encode()
+            yield from (headroom, b'', empty, job)
+            for _ in range(2):
+                yield from (job, b'')
+            yield from (active, names)
+        else:
+            yield from (b'', empty, job, job, pending, active, ready)
+        yield from (active, ready)
+        yield from bindings()
+        yield from (active, ready, nodes)
+        for second in (20, 35, 46):
+            yield active
+            yield from _sample_inputs(run, pods[:-1] if second == 20 else pods, second)
+            yield active
+        yield from (nodes, active, ready, nodes)
+        yield from bindings()
+        yield from (active, ready, nodes, active, job, active, b'', empty, empty)
+        if run.dense_400 and run.arm == 'crun-wamr':
+            yield {'containers': []}
+        for _ in range(0, run.count, 8):
+            yield {'boot_id': UID, 'absent': True, 'alive': []}
+
+    def _fixture(self, arm, count=100):
+        root = _replay_root(self)
+        source = _profile(root/'profile', arm=arm, count=count, memory=True)
+        run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
+        run.directory = root/run.directory
+        run.directory.mkdir(mode=0o700)
+        (run.directory/'benchmark').mkdir(mode=0o700)
+        if run.dense_400:
+            run.native_byte_limit = runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES
+        else:
+            run.native_byte_limit = (runtime.DENSE_MEMORY_BYTE_LIMIT
+                                     - runtime.DENSE_MEMORY_CLEANUP_RESERVE)
+        responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
+                     for row in self._responses(run))
+        with (patch.object(run, '_capture', side_effect=responses),
+              patch.object(run, '_pause'),
+              patch.object(run, 'memory_samples', side_effect=lambda phase: _phase(run, phase))):
+            run.record_protocol(source.result['resolved_inputs'])
+            run.node_identities()
+            run.pre_pull()
+            run.dense_idle_empty = run.dense_memory_empty()
+            run.snapshot('baseline')
+            run.execute()
+            run.node_identities()
+            run.cleanup(require_delete=True)
+            self.assertIsNone(next(responses, None))
+        return _seal(run, source).rename(root/'relocated')
+
+    @staticmethod
+    def _checked(path):
+        with (patch.object(runtime.execution, 'capture', side_effect=AssertionError) as capture,
+              patch.object(runtime.time, 'sleep', side_effect=AssertionError) as pause,
+              patch.object(runtime, 'owner_boot', side_effect=AssertionError) as boot,
+              patch.object(clock, 'Window', side_effect=AssertionError) as window,
+              patch.object(runtime._Run, '_read', side_effect=AssertionError) as read,
+              patch.object(runtime._Run, '_write', side_effect=AssertionError) as write):
+            result = dense_memory_replay.replay(path)
+        # Failed Pod diagnostics catch exceptions while preserving the original failure.
+        for operation in (capture, pause, boot, window, read, write):
+            operation.assert_not_called()
+        return result
+
+    def _held(self, path, changes, *, reason=None):
+        with _repin(path, changes) as accepted:
+            self.assertTrue(accepted['acceptance']['passed'])
+            report = self._checked(path)
+            self.assertEqual(report['status'], 'held')
+            if reason:
+                self.assertIn(reason, report['holds'][0])
+
+    def test_dense_clock_pin_and_error_list_have_exact_types(self):
+        path = self._fixture('runc-python')
+        data = analysis.decode((path/'benchmark/baseline.json').read_bytes())
+        capture = data['clock_capture']
+        for errors in (None, {}, False, 0):
+            with self.subTest(errors=errors), patch.dict(capture, errors=errors):
+                self._held(path, {'baseline.json': canonical_json(data)})
+        pin = capture['clock']
+        pin['bytes'] = float(pin['bytes'])
+        self._held(path, {'baseline.json': canonical_json(data)})
+
+    def test_dense_replay_binds_current_pods_and_both_active_guards(self):
+        path = self._fixture('crun-wamr')
+        root = path/'benchmark'
+        report = self._checked(path)
+        self.assertEqual(report['status'], 'discrete_native_scope_verified', report['holds'])
+        self.assertEqual(len(report['created_at']), 100)
+        self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
+        checks = report['checkpoints']
+        absent = checks['idle_absent_pods_receipt']+'.stdout'
+        for items in (None, False, 0, {}, ''):
+            with self.subTest(items=items):
+                self._held(path, {absent: canonical_json({'items': items})})
+        initial = checks['initial']['pods_receipt']+'.stdout'
+        pods = json.loads((root/initial).read_bytes())
+        failed = pods['items'][0]['status']
+        failed['phase'] = 'Failed'
+        state, = failed['containerStatuses']
+        state['state'] = {'terminated': {'exitCode': 1, 'containerID': state['containerID']}}
+        self._held(path, {initial: canonical_json(pods)}, reason='Pod failed')
+
+        loaded = json.loads((root/'loaded.json').read_bytes())
+        sample = loaded['observations'][0]
+        self.assertEqual(sample['attempt'], 2)
+        commands = sample['raw_commands']
+        first = int(commands['node']['receipt'][8:])
+        # Each read of four sources is bracketed by Job checks, even the lagging attempt.
+        for begin in (first-6, first):
+            for number in (begin-1, begin+4):
+                role = f'command-{number:04d}.stdout'
+                job = json.loads((root/role).read_bytes())
+                self.assertEqual(job['status'].pop('active'), 100)
+                with self.subTest(role=role):
+                    self._held(path, {role: canonical_json(job)}, reason='active count')
+        commands['pods']['receipt'] = commands['free']['receipt']
+        self._held(path, {'loaded.json': canonical_json(loaded)}, reason='source ordinal')
+
+    def test_dense_replay_requires_adjacent_controller_reads_and_exact_process_absence(self):
+        path = self._fixture('crun-wamr')
+        root = path/'benchmark'
+        lines = (root/'commands.jsonl').read_bytes().splitlines(keepends=True)
+        index = json.loads((root/'dense-proofs.json').read_bytes())
+        label = Path(index['batches'][0]['native']['file']).stem
+        offset = int(label[8:])
+        lookup = json.loads(lines[offset])
+        self.assertEqual(lookup['argv'], [
+            *memory_clock.KUBE, 'get', 'runtimeclass', 'crun-wamr', '-o', 'json'])
+        for changed in ({'receipt': f'command-{offset+2:04d}'}, {'vm_id': 2},
+                        {'argv': lookup['argv'][:-1]}, {'returncode': False}):
+            altered = lines.copy()
+            altered[offset] = canonical_json({**lookup, **changed})+b'\n'
+            with self.subTest(changed=changed):
+                self._held(path, {'commands.jsonl': b''.join(altered)}, reason='command')
+        queries = [row['receipt'] for row in map(json.loads, lines)
+                   if (root/(row['receipt']+'.stdin')).is_file()
+                   and json.loads((root/(row['receipt']+'.stdin')).read_bytes()).get('action')
+                   == 'gone']
+        self.assertEqual(len(queries), 13)
+        for label in (queries[0], queries[-1]):
+            role = label+'.stdout'
+            gone = json.loads((root/role).read_bytes())
+            with self.subTest(label=label):
+                self._held(path, {role: canonical_json({**gone, 'absent': 1})},
+                           reason='process absence')
+        self._held(path, {'commands.jsonl': b''.join(lines[:-1])}, reason='command')
+
+    def test_dense_replay_checks_repeated_cri_creation_and_worker_capacity(self):
+        path = self._fixture('runc-python')
+        root = path/'benchmark'
+        report = self._checked(path)
+        self.assertEqual(report['status'], 'discrete_native_scope_verified', report['holds'])
+        self.assertEqual(len(report['created_at']), 100)
+        index = json.loads((root/'dense-proofs.json').read_bytes())
+        batch = index['repeated'][0]['native']
+        role = Path(batch['file']).name
+        native = json.loads((root/role).read_bytes())
+        inspect = next(row for row in native['records']
+                       if row['argv'][2:4] == ['crictl', 'inspect'])
+        inspection = json.loads(b64decode(inspect['stdout']))
+        inspection['status']['createdAt'] = '2026-11-23T11:00:00.4Z'
+        inspect['stdout'] = b64encode(canonical_json(inspection)).decode()
+        raw = canonical_json(native)
+        batch['sha256'] = analysis.sha(raw)
+        self._held(path, {role: raw, 'dense-proofs.json': canonical_json(index)},
+                   reason='CRI creation changed')
+        lines = (root/'commands.jsonl').read_bytes().splitlines()
+        nodes = [row['receipt']+'.stdout' for row in map(json.loads, lines)
+                 if row['argv'] == [*memory_clock.KUBE, 'get', 'nodes', '-o', 'json']]
+        self.assertEqual(len(nodes), 8)
+        row = json.loads((root/nodes[-1]).read_bytes())
+        del row['items'][1]['spec']['podCIDRs']
+        self._held(path, {nodes[-1]: canonical_json(row)})
+        capacity = json.loads((root/nodes[3]).read_bytes())
+        capacity['items'][0]['metadata']['uid'] = '11111111-1111-4111-8111-111111111111'
+        self._held(path, {nodes[3]: canonical_json(capacity)})
+
+    def test_dense_400_rechecks_the_cleanup_container_inventory(self):
+        path = self._fixture('crun-wamr', 400)
+        root = path/'benchmark'
+        report = self._checked(path)
+        self.assertEqual(report['status'], 'discrete_native_scope_verified', report['holds'])
+        self.assertEqual(len(report['created_at']), 400)
+        cleanup = json.loads((root/'cleanup.json').read_bytes())
+        absence = cleanup['native_absence']
+        self.assertEqual(len(absence['processes']), 50)
+        role = absence.pop('containers')+'.stdout'
+        self._held(path, {'cleanup.json': canonical_json(cleanup)}, reason='cleanup.json')
+        cid = next(iter(report['created_at'].values()))['container_id']
+        active = {'containers': [{'id': cid, 'labels': {}}]}
+        self._held(path, {role: canonical_json(active)})
+
+    def test_dense_replay_rejects_success_aliases_and_unexpected_pinned_stdin(self):
+        path = self._fixture('runc-python')
+        source = replay.Inputs(path)
+        result = source.result
+        for key, changed in (
+                ('acceptance', {'passed': False}),
+                ('workload_cleanup', {'status': 'succeeded', 'detail': 'failed'}),
+                ('deployment_teardown', {**result['deployment_teardown'], 'requested': 1}),
+                ('counts', {**result['counts'], 'applications.completed': False})):
+            with (self.subTest(fault=key), patch.dict(result, {key: changed}),
+                  self.assertRaises(ValueError)):
+                replay._result(source, True, False)
+        role = 'command-0001.stdin'
+        self.assertNotIn(role, result['artifacts'])
+        (path/'benchmark'/role).write_bytes(b'')
+        result['artifacts'][role] = {'path': 'benchmark/'+role, 'size': 0,
+                                     'sha256': 'sha256:'+analysis.sha(b'')}
+        (path/'result.json').write_bytes(canonical_json(result)+b'\n')
+        self.assertTrue(replay.Inputs(path).result['acceptance']['passed'])
+        self.assertIn('unexpected or missing evidence', self._checked(path)['holds'][0])

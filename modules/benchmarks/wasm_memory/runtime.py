@@ -58,6 +58,7 @@ MEMORY_ROLES = (*ROLES, 'memory-window.json', 'after.runtime-proof.json')
 DENSE_MEMORY_ROLES = (*MEMORY_ROLES, 'dense-capacity.json', 'dense-proofs.json',
                       'dense-memory-checkpoints.json')
 DENSE_400_ROLES = (*DENSE_MEMORY_ROLES, 'dense-worker-headroom.json')
+MEMORY_ROLES_BY_COUNT = {10: MEMORY_ROLES, 100: DENSE_MEMORY_ROLES, 400: DENSE_400_ROLES}
 NATIVE_COMMAND_LIMIT = 512
 NATIVE_BYTE_LIMIT = 32 * 1024 * 1024
 NATIVE_STREAM_LIMIT = 2 * 1024 * 1024
@@ -2016,6 +2017,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if self.count in startup_clock.DENSITIES:
                 receipt['command'] = f'command-{self.serial:04d}'
             self.save('submission.json', canonical_json(receipt))
+        return created
 
     def execute(self):
         """Require all ten current containers concurrently Running before native binding."""
@@ -2383,9 +2385,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if self.dense_400:
                 self.cleanup_rebind_artifact = current.artifacts['after.runtime-proof.json']
             self.cleanup_rebind_incomplete = False
-            before = (self.directory/initial['proof']['file']).read_bytes()
+            before = self._read(initial['proof']['file'])
             file = current.artifacts['after.runtime-proof.json']
-            after = (self.directory/file).read_bytes()
+            after = self._read(file)
             require(hashlib.sha256(before).hexdigest() == initial['proof']['sha256']
                     and after == canonical_json(current.proof),
                     'dense memory native container or process binding changed')
@@ -2452,9 +2454,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             if time.monotonic()+minimum >= self.deadline:
                 break
             self.memory_job()
-            if len(self.dense_400_running_names(self.kube(*args))) == self.count:
-                return
-            time.sleep(3)
+            names = self.dense_400_running_names(self.kube(*args))
+            if len(names) == self.count:
+                return names
+            self._pause(3)
         raise TimeoutError('400-Pod memory Running set could not fit the Job deadline')
 
     def execute_dense_memory(self):
@@ -2462,17 +2465,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         require(self.dense_idle_empty is not None, 'dense memory idle checkpoint unavailable')
         self.dense_capacity()
         empty = self.dense_memory_empty()
-        self.attempted = True
         started = time.monotonic()
-        created = self.check_job(analysis.decode(self.kube('create', '-f', '-', '-o', 'json',
-                                                     payload=canonical_json(self.request))))
-        self.uid = created['metadata']['uid']
-        self.job_completions(created)
+        created = self.create_job()
         self.deadline = min(self.deadline, started + self.request['spec']['activeDeadlineSeconds'])
         duration, _attempts = self.memory_sample_contract('loaded')
         minimum = duration + self.dense_recheck_seconds + self.dense_close_reserve()
         if self.dense_400:
-            self.wait_dense_400(created, minimum)
+            names = self.wait_dense_400(created, minimum)
         else:
             while time.monotonic()+minimum < self.deadline:
                 self.memory_job()
@@ -2482,10 +2481,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 if len(rows) == self.count and all(row['status']['phase'] == 'Running'
                                                     for row in rows):
                     break
-                time.sleep(1)
+                self._pause(1)
             else:
                 raise TimeoutError('Dense memory Running set could not fit the Job deadline')
         rows, initial = self.dense_memory_checkpoint()
+        if self.dense_400:
+            require(names == set(self.pod_uids), '400-Pod Running hint differs from live Pod set')
         self.save('running.json', canonical_json(rows))
         rows.sort(key=lambda row: row['metadata']['uid'])
         for offset in range(0, len(rows), 8):
@@ -3103,6 +3104,22 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             'limit': scope+'producer timestamps/windows are unqualified '
                            'and may precede capture'}))
 
+    def limit_memory_samples(self):
+        """Keep dense phase receipts within their share of the native byte budget."""
+        if self.dense_memory:
+            cap = DENSE_400_SAMPLE_LIMIT if self.dense_400 else DENSE_MEMORY_SAMPLE_LIMIT
+            self.native_byte_limit = min(self.native_byte_limit, cap)
+
+    def loaded_reserve(self):
+        """Keep enough commands and bytes for phase close, rebind and cleanup."""
+        reserve = 64 if self.dense_400 else LOADED_COMMAND_RESERVE
+        if self.serial + LOADED_ATTEMPT_COMMANDS > self.native_command_limit-reserve:
+            return memory_clock.LOADED_RESERVE_STOP
+        # Six dense reads plus the two phase-finalization artifacts.
+        if self.dense_memory and self.native_bytes+8*NATIVE_STREAM_LIMIT > self.native_byte_limit:
+            return 'dense_memory_sample_byte_reserve'
+        return None
+
     def memory_samples(self, phase):
         """Pace idle and loaded readbacks within their separate finite intervals."""
         loaded = phase == 'loaded'
@@ -3119,9 +3136,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         stop = {}
 
         try:
-            if self.dense_memory:
-                self.native_byte_limit = min(self.native_byte_limit, DENSE_400_SAMPLE_LIMIT
-                                             if self.dense_400 else DENSE_MEMORY_SAMPLE_LIMIT)
+            self.limit_memory_samples()
             worker_clock.start(nodes, worker)
             if self.membership is not None:
                 self.membership.snapshot(phase, reserve=duration+20)
@@ -3137,15 +3152,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 tick = time.monotonic()
                 if end-tick < 5:
                     break
-                if loaded and self.serial + LOADED_ATTEMPT_COMMANDS > (
-                        self.native_command_limit
-                        - (64 if self.dense_400 else LOADED_COMMAND_RESERVE)):
-                    stop['sample_stop_reason'] = memory_clock.LOADED_RESERVE_STOP
-                    break
-                # Allow six ordinary reads and both bounded phase-finalization artifacts.
-                if loaded and self.dense_memory and self.native_bytes+8*NATIVE_STREAM_LIMIT > (
-                        self.native_byte_limit):
-                    stop['sample_stop_reason'] = 'dense_memory_sample_byte_reserve'
+                if loaded and (reason := self.loaded_reserve()):
+                    stop['sample_stop_reason'] = reason
                     break
                 self.deadline = min(end, tick+12)
                 if names:

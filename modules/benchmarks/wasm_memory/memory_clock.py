@@ -232,7 +232,8 @@ def _phase_observer(read, data, run_id, worker, identity):
     role = data['phase']+'-clock-'+clock_id+'.json'
     raw = read(role)
     pin = {'path': 'benchmark/'+role, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
-    analysis.require(capture['clock'] == pin, 'R12 phase clock pin differs')
+    analysis.require(analysis.encode(capture['clock']) == analysis.encode(pin),
+                     'R12 phase clock pin differs')
     observer = analysis.validate_causal_clock(analysis.decode(raw),
         run_id.replace('-', ''), clock_id)
     start, end = (analysis.integer(capture[key]) for key in ('before_ns', 'after_ns'))

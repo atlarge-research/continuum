@@ -81,7 +81,7 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
     roles = {10: runtime.STARTUP_ROLES, 100: runtime.DENSE_ROLES,
              400: runtime.DENSE_400_STARTUP_ROLES}[count]
     if memory:
-        roles = runtime.MEMORY_ROLES
+        roles = runtime.MEMORY_ROLES_BY_COUNT[count]
         result['counts'].update({'applications.started': count, 'applications.completed': 0})
     (root/'benchmark').mkdir()
     for role in roles:

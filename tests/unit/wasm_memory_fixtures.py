@@ -68,7 +68,7 @@ def job_reply(run):
     return record
 
 
-def pod_reply(run, index=0, *, phase='Running'):
+def pod_reply(run, index=0, *, phase='Running', prefix='r12-pod'):
     identifier = f'{index+10:064x}'
     uid = f'a0000000-0000-0000-0000-{index+10:012d}'
     spec = deepcopy(run.request['spec']['template']['spec'])
@@ -84,13 +84,26 @@ def pod_reply(run, index=0, *, phase='Running'):
             'state': {'terminated': {'exitCode': 0 if phase == 'Succeeded' else 1,
                                      'containerID': 'containerd://'+identifier,
                                      'reason': 'Completed' if phase == 'Succeeded' else 'Error'}}}]
-    return {'metadata': {'uid': uid, 'name': 'r12-pod-'+str(index), 'labels': run.labels,
+    return {'metadata': {'uid': uid, 'name': prefix+'-'+str(index), 'labels': run.labels,
                         'namespace': 'default',
                         'annotations': run.request['spec']['template']['metadata'].get(
                             'annotations', {}),
                         'ownerReferences': [{'kind': 'Job', 'name': run.name,
                                              'controller': True, 'uid': UID}]},
             'spec': spec, 'status': status}
+
+
+def _binding_pods(run, offset, width, owner):
+    """Use unique IDs across all batches of a sealed replay, or the standalone test IDs."""
+    prefix, sandbox_base = 'r12-pod', 100
+    if owner is not None:
+        run.runtime_owner = owner.runtime_owner
+        run.reference = owner.reference
+        run.serial = owner.serial
+        prefix, sandbox_base = owner.name, 1000
+    indexes = range(offset, offset+width)
+    pods = run.check_pods([pod_reply(run, i, prefix=prefix) for i in indexes])
+    return pods, [f'{i+10:064x}' for i in indexes], [f'{i+sandbox_base:064x}' for i in indexes]
 
 
 def prepared(root, *, arm='runc-python'):
@@ -193,8 +206,8 @@ class WasmRuntimeCase(unittest.TestCase):
         )])
 
     @staticmethod
-    def _task_list(cids, sids, mutation, capacity):
-        tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+i)+' RUNNING\n'
+    def _task_list(cids, sids, mutation, capacity, offset):
+        tasks = 'TASK PID STATUS\n'+''.join(cid+' '+str(1000+offset+i)+' RUNNING\n'
             for i, cid in enumerate(cids) if i or mutation != 'missing-task')
         if mutation == 'extra-task':
             tasks += cids[0]+' 1000 RUNNING\n'
@@ -204,7 +217,7 @@ class WasmRuntimeCase(unittest.TestCase):
             tasks = tasks.replace('1000 RUNNING', '3200 RUNNING', 1)
         elif mutation == 'stopped-task':
             tasks = tasks.replace('1000 RUNNING', '1000 STOPPED', 1)
-        tasks += ''.join(sid+' '+str(2000+i)+
+        tasks += ''.join(sid+' '+str(2000+offset+i)+
             (' STOPPED\n' if mutation == 'pause-task' else ' RUNNING\n')
             for i, sid in enumerate(sids))
         if capacity:
@@ -249,7 +262,7 @@ class WasmRuntimeCase(unittest.TestCase):
         return runtime.canonical_json(report)
 
     def _bind_ten(self, arm, mutation=None, *, dense=False, batch_size=8, realistic=False,
-                  cohort=100, memory=False):
+                  cohort=100, memory=False, replay_owner=None, offset=0):
         # pylint: disable=too-many-statements
         from modules.benchmarks.wasm_memory import runtime
         spec = (runtime.wamr.check_runtime.shim_spec(arm)
@@ -268,9 +281,8 @@ class WasmRuntimeCase(unittest.TestCase):
             strict_shim = spec is not None and (cached or memory or not dense)
             handler = spec['handler'] if spec else '' if arm == 'runc-python' else arm
             hold = 6000 if run.memory else 60
-            pods = run.check_pods([pod_reply(run, i) for i in range(width)])
-            cids = [f'{i+10:064x}' for i in range(width)]
-            sids = [f'{i+100:064x}' for i in range(width)]
+            pods, cids, sids = _binding_pods(run, offset, width, replay_owner)
+            apps, pauses = 1000+offset, 2000+offset
             if mutation == 'id-overlap':
                 sids[0] = cids[0]
             measurements = {}
@@ -302,7 +314,7 @@ class WasmRuntimeCase(unittest.TestCase):
                     for identifier in (sids[i], cid):
                         observe(('sudo', '-n', 'ctr', '--address', runtime.CONTAINERD,
                                  '-n', 'k8s.io', 'containers', 'info', identifier))
-                    for pid in (1000+i, 2000+i):
+                    for pid in (apps+i, pauses+i):
                         observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
                             {'crun-wamr': runtime.WAMR_EXECUTABLE,
                              'crun-wasmedge': runtime.WASMEDGE_EXECUTABLE,
@@ -321,7 +333,7 @@ class WasmRuntimeCase(unittest.TestCase):
                          '-n', 'k8s.io', 'tasks', 'list'))
                 observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', runtime.NATIVE),
                     {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': '',
-                     'arm': arm, 'task_pids': list(range(1000, 1000+width)),
+                     'arm': arm, 'task_pids': list(range(apps, apps+width)),
                      'shim_path': spec['path'] if spec else ''})
                 if spec:
                     records[-1]['argv'][-1] = runtime._SHIM_RUNTIMES[arm]
@@ -345,7 +357,7 @@ class WasmRuntimeCase(unittest.TestCase):
                     for first in range(0, width, step):
                         observe(('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c',
                                  normal_program), {'processes': {
-                            cids[i]: {'pid': 1000+i, 'start_ticks': 10+i}
+                            cids[i]: {'pid': apps+i, 'start_ticks': 10+i}
                             for i in range(first, min(first+step, width))}})
                         records[-1]['argv'][-1] = batch_program
                 if arm == 'shim-wasmer' or cached and spec:
@@ -386,6 +398,8 @@ class WasmRuntimeCase(unittest.TestCase):
                 measurements.update(records=len(records), receipt_bytes=len(raw),
                     decoded_bytes=sum(len(base64.b64decode(row['stdout']))
                                       for row in records))
+                if replay_owner is not None:
+                    return raw
                 run.serial += 1
                 limit = runtime.DENSE_400_LIST_LIMIT if grouped else runtime.NATIVE_STREAM_LIMIT
                 runtime._Run.save(run, f'command-{run.serial:04d}.stdout', raw, stream_limit=limit)
@@ -487,7 +501,7 @@ class WasmRuntimeCase(unittest.TestCase):
                         'labels': {'io.kubernetes.pod.uid': pod['metadata']['uid']},
                         'logPath': '/var/log/pods/default_'+pod['metadata']['name']+'_'+
                             pod['metadata']['uid']+'/empty/0.log'},
-                        'info': {'sandboxID': sids[index], 'pid': 1000+index}}).encode()
+                        'info': {'sandboxID': sids[index], 'pid': apps+index}}).encode()
                 if argv[2:4] == ('crictl', 'inspectp'):
                     index = sids.index(argv[-1])
                     pod = pods[index]
@@ -500,11 +514,11 @@ class WasmRuntimeCase(unittest.TestCase):
                                      'attempt': 0.0 if mutation == 'sandbox-attempt' else 0}},
                         'info': {'runtimeHandler': (
                                     'other' if mutation == 'info-handler' else handler),
-                                 'pid': (1000+index if mutation == 'task-overlap'
-                                         else 2000+index)}}).encode()
+                                 'pid': (apps+index if mutation == 'task-overlap'
+                                         else pauses+index)}}).encode()
                 if argv[-2:] == ('tasks', 'list'):
                     return self._task_list(cids, sids,
-                        mutation, cohort if dense and (run.memory or startup_400) else 0)
+                        mutation, cohort if dense and (run.memory or startup_400) else 0, offset)
                 if 'containers' in argv:
                     sandbox = argv[-1] in sids
                     annotations = {'io.kubernetes.cri.container-type':
@@ -581,7 +595,7 @@ class WasmRuntimeCase(unittest.TestCase):
                 request = json.loads(payload)
                 if request.get('action') == 'process':
                     pause = request['pid'] >= 2000
-                    index = request['pid']-(2000 if pause else 1000)
+                    index = request['pid']-(pauses if pause else apps)
                     path = crun['prefix']+'/bin/crun' if crun and arm != 'crun-python' \
                         else '/usr/local/bin/python3.9'
                     digest = crun['sha256'] if crun and arm != 'crun-python' else 'a'*64
@@ -662,13 +676,13 @@ class WasmRuntimeCase(unittest.TestCase):
                         'maps': maps}
                         for cid, row in request['processes'].items()}}).encode()
                 if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
-                    self.assertEqual(request['task_pids'], list(range(1000, 1000+width)))
+                    self.assertEqual(request['task_pids'], list(range(apps, apps+width)))
                 native = {'boot_id': UID, 'containerd': {'pid': 100, 'start_ticks': 10,
                     'executable': '/usr/bin/containerd', 'sha256': 'b'*64}, 'runc': {
                     'path': '/usr/bin/runc', 'sha256': 'a'*64, 'configured_binary': '',
                     'version': 'runc version 1.1.12'},
                     'shims': {sid: {'pid': (2000+i if mutation != 'unrelated-shim' else 3000+i)
-                        if arm in ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge') else 200+i,
+                        if spec else 200+offset+i,
                         'start_ticks': (21 if mutation == 'shim-start-ticks' else 20)+i,
                         'sha256': spec['sha256'] if spec and mutation != 'shim-hash' else 'c'*64,
                         'executable': spec['path'] if spec else '/usr/bin/containerd-shim-runc-v2',
@@ -726,6 +740,9 @@ class WasmRuntimeCase(unittest.TestCase):
                     api['metadata']['annotations'][key] = 'f'*64
                 if mutation == 'runtime-env-patch':
                     api['metadata']['annotations']['io.continuum.environment-patch'] = 'f'*64
+            if replay_owner is not None:
+                native = dense_reply(run.worker)
+                return (native,) if arm == 'runc-python' else (native, api)
             with patch.object(runtime._Run, 'command', side_effect=command) as worker_call, \
                     patch.object(runtime._Run, 'kube',
                                  return_value=json.dumps(api).encode()) as api_call:
@@ -762,6 +779,18 @@ class WasmRuntimeCase(unittest.TestCase):
             compile(runtime.WAMR_EXECUTABLE, '<wamr-executable-native>', 'exec')
             compile(runtime.WAMR_PROCESS, '<wamr-native>', 'exec')
             return run.proof, run.runtime_owner
+
+    @staticmethod
+    def _worker_headroom():
+        from modules.benchmarks.wasm_memory import dense_capacity
+
+        paths = ['/kubepods.slice', '/system.slice/kubelet.service',
+                 '/system.slice/containerd.service']
+        return {'filesystems': {path: {'bytes': 800 * 1024**2, 'inodes': 12000,
+                    'device': 1} for path in dense_capacity.FILESYSTEMS},
+            'paths': paths, 'groups': {path: {'current': 60, 'max': '2000'}
+                                      for path in [*paths, '/system.slice']},
+            'task_current': 555, 'task_limit': 99999}
 
     @staticmethod
     def _cleanup_bindings(run, bound, *, corrupt=False):

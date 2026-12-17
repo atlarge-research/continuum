@@ -430,9 +430,8 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
 
     def test_shipped_wamr_cases_use_existing_private_software_and_wasi(self):
         from modules.benchmarks.wasm_memory import (
-            dense_memory_replay, memory_clock, memory_membership, runtime,
+            memory_clock, memory_membership, replay, runtime,
         )
-        from modules.benchmarks.wasm_memory.descriptor import WAMR_PIN
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -459,46 +458,24 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     self.assertEqual(load_benchmark_runtime(lock, repo_root=ROOT).procedure_id,
                                      'wasm_memory')
                     if case in ('memory-pods100', 'memory-pods400'):
-                        dense_result = {'procedure_id': 'wasm_memory',
+                        raw_lock = lock.serialized
+                        dense_result = {
                             'resolved_inputs': {'arm': 'crun-wamr', 'pods': count,
                                                 'pass': 'memory', 'sleep_time': 6000},
-                            'counts': {'applications.requested': count,
-                                       'applications.started': count,
-                                       'applications.completed': 0,
-                                       'runtime.bound_sandboxes': count},
-                            'placements': [{'role': 'worker', 'vm_id': 2,
-                                            'guest_name': 'cloud2_user', 'runtime_node': 'cloud2user'}],
-                            'observed_images': [{'role': 'worker', 'vm_id': 2, **WAMR_PIN,
-                                'manifest_digest': WAMR_PIN['source_ref'].partition('@')[2],
-                                'staged_ref': WAMR_PIN['source_ref']}]}
-                        passed = {'status': 'succeeded', 'detail': None}
-                        dense_result.update(outcome=passed, workload_cleanup=passed,
-                            deployment_teardown={**passed, 'requested': True},
-                            acceptance={'passed': True})
-                        raw_lock = lock.serialized
-                        dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
+                            'lock_sha256': 'sha256:'+hashlib.sha256(raw_lock).hexdigest()}
                         dense_inputs = SimpleNamespace(count=count, result=dense_result,
                             private_400=False, read=lambda _role: raw_lock)
-                        self.assertEqual(dense_memory_replay._scope(dense_inputs)[-1],
-                                         'software.module:wamr')
-                        for invalid in (
-                                {'acceptance': {'passed': False}},
-                                {'workload_cleanup': {**passed, 'detail': 'failed'}},
-                                {'deployment_teardown': {**passed, 'requested': 1}},
-                                {'counts': {**dense_result['counts'],
-                                            'applications.completed': False}}):
-                            with (self.subTest(fault=invalid), patch.dict(dense_result, invalid),
-                                  self.assertRaises(ValueError)):
-                                dense_memory_replay._scope(dense_inputs)
+                        self.assertEqual(replay._resolve(dense_inputs, True)[-2:],
+                                         ('software.module:wamr', False))
                         changed = json.loads(raw_lock)
-                        changed['payload']['settings']['software']['modules'][1]['config'][
-                            'libiwasm']['sha256'] = '0'*64
+                        addons = changed['payload']['settings']['software']['modules']
+                        addons[1]['config']['libiwasm']['sha256'] = '0'*64
                         changed['payload_sha256'] = hashlib.sha256(runtime.canonical_json(
                             changed['payload'])).hexdigest()
                         raw_lock = runtime.canonical_json(changed)+b'\n'
                         dense_result['lock_sha256'] = 'sha256:'+hashlib.sha256(raw_lock).hexdigest()
                         with self.assertRaises(ValueError):
-                            dense_memory_replay._scope(dense_inputs)
+                            replay._resolve(dense_inputs, True)
             module, addon = lock.experiment.software
             private = replace(module, config={**module.config, 'resource_metrics': {
                 'kubelet_insecure_tls': True, 'r12_dense_400_selection_capture': True}})

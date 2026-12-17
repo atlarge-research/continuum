@@ -1,10 +1,12 @@
-"""Replay a moved R12 startup or stock memory result without contacting owner or guests."""
+"""Authenticate R12 inputs and replay captured commands without contacting owners or guests."""
 
 # Reuse the bounded reader and original workload validators.
 # pylint: disable=protected-access
 from ipaddress import IPv4Address
+import os
 from pathlib import Path
 import re
+import time
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -12,12 +14,165 @@ from infrastructure.pinned_image_registry import SharedRegistry
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.resolved_lock import replay_lock
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import analysis
+from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.analysis import integer, require
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import (
-    dense_memory_replay, memory_clock, memory_membership, runtime, startup_clock,
+    memory_clock, memory_membership, metrics_producer, runtime, startup_clock,
 )
+from modules.software.kube_kata import metrics
+from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
+
+_PRODUCER_FILE = re.compile(r'producer-command-([0-9]{4})\.(?:stdin|stdout|stderr)\Z')
+_PRODUCER_METADATA = frozenset((*metrics_producer.ROLES, metrics_producer.DENSE_ROLE))
+_MAX_ARTIFACTS = 2048
+_MAX_400_ARTIFACTS = 6144
+_TOTAL_CAP = runtime.DENSE_MEMORY_BYTE_LIMIT+metrics_producer.DENSE_BYTE_LIMIT+8*1024*1024
+_PORTABLE_PATHS = {'experiment.lock': 'experiment_lock.json',
+                   'infrastructure.invocation': 'invocation.json',
+                   'infrastructure.guest_known_hosts': 'guest_known_hosts'}
+
+
+class Inputs:
+    """Verify an exact portable manifest, then rehash each consumed bounded input."""
+
+    def __init__(self, directory, *, allow_400=True, allow_private_400=False):
+        self.directory = Path(directory).absolute()
+        fd = result_bundle._open_root(self.directory)
+        try:
+            declared = result_bundle._read_manifest(fd, self.directory, max_bytes=2*1024*1024
+                                                     if allow_400 else 1024*1024)
+            self.count = analysis.integer(declared['resolved_inputs'].get('pods'))
+            self.dense_400 = self.count == 400
+            self.private_400 = self.dense_400 and allow_private_400
+            analysis.require(allow_400 or not self.dense_400,
+                             'R12 private replay is limited to 100 Pods')
+            if not self.dense_400 and allow_400:
+                declared = result_bundle._read_manifest(fd, self.directory, max_bytes=1024*1024)
+            artifacts = declared['artifacts']
+            sizes = {role: analysis.integer(row['size']) for role, row in artifacts.items()}
+            role_limit = _MAX_400_ARTIFACTS if self.dense_400 else _MAX_ARTIFACTS
+            stream_limit = (runtime.DENSE_400_LIST_LIMIT if self.dense_400 else
+                            metrics_producer.DENSE_PREFIX_LIMIT+4097)
+            total_cap = runtime.DENSE_400_PORTABLE_LIMIT if self.dense_400 else _TOTAL_CAP
+            producer = {role: size for role, size in sizes.items() if self.private_400
+                        and (role in _PRODUCER_METADATA or _PRODUCER_FILE.fullmatch(role))}
+            analysis.require(0 < len(sizes) <= role_limit
+                             and all(0 <= size <= stream_limit for role, size in sizes.items()
+                                     if role not in producer)
+                             and sum(sizes.values())-sum(producer.values()) <= total_cap,
+                             'R12 dense portable artifact bound differs')
+            if producer:
+                private_cap = metrics_producer.DENSE_400_BYTE_LIMIT
+                analysis.require(sum(producer.values()) <= private_cap and all(
+                    0 <= size <= (metrics_producer.DENSE_400_PREFIX_LIMIT+4097
+                                   if role.endswith('.stdout') else runtime.NATIVE_STREAM_LIMIT)
+                    for role, size in producer.items()),
+                    'R12 400-Pod producer artifact bound differs')
+                total_cap += private_cap
+            self.result = declared
+            self.remaining = total_cap
+            self.cache = {}
+            self.private_scope = _resolve(self, memory_pass=True) if self.private_400 else None
+            self.wide_producer_roles = (_private_400_wide_roles(
+                self, producer, 2) if self.private_400 else set())
+            result_bundle._validate_receipt(fd, declared)
+        finally:
+            os.close(fd)
+
+    def read(self, role, cap=runtime.NATIVE_STREAM_LIMIT):
+        """Read only an explicitly bound portable role under the selected local cap."""
+        pin = self.result['artifacts'][role]
+        path = _PORTABLE_PATHS.get(role, 'benchmark/'+role)
+        analysis.require(pin['path'] == path and pin['size'] <= cap,
+                         'R12 dense artifact path or bound differs')
+        if role not in self.cache:
+            self.cache[role] = analysis.read_input(self.directory, {'path': path,
+                'bytes': pin['size'], 'sha256': pin['sha256'][7:]}, self.remaining, cap)
+            self.remaining -= len(self.cache[role])
+        return self.cache[role]
+
+    def document(self, role, cap=runtime.NATIVE_STREAM_LIMIT):
+        """Decode one authenticated structured artifact."""
+        return analysis.decode(self.read(role, cap))
+
+    def native(self, ledger, label, guest, argv, *, payload=None, cap=runtime.NATIVE_STREAM_LIMIT):
+        """Verify the exact command route, status, and original request/response."""
+        row = ledger[label]
+        analysis.require(row['argv'] == list(argv) and analysis.integer(row['vm_id']) == guest.vm_id
+                         and analysis.integer(row['returncode']) == 0,
+                         'R12 dense native command differs')
+        error = self.read(label+'.stderr')
+        analysis.require(not error or (argv[0] == memory_clock.KUBE[0] and
+                         accept_kubectl_trace_stderr(error)), 'R12 dense native stderr differs')
+        if payload is not None:
+            analysis.require(self.read(label+'.stdin') == payload, 'R12 dense native input differs')
+        return self.read(label+'.stdout', cap)
+
+
+def producer_ledger(inputs):
+    """Read the bounded, sequential command records for a private capture."""
+    lines = inputs.read('producer-commands.jsonl').splitlines()
+    require(0 < len(lines) <= metrics_producer.COMMAND_LIMIT,
+            'R12 dense producer command count differs')
+    ledger = {}
+    for number, line in enumerate(lines, 1):
+        key = f'producer-command-{number:04d}'
+        row = analysis.decode(line)
+        require(row['receipt'] == key, 'R12 dense producer command ledger differs')
+        ledger[key] = row
+    return ledger
+
+
+def _producer_roles(inputs, worker_id):
+    """Separate producer artifacts without requiring a held capture to have both reads."""
+    artifacts = inputs.result['artifacts']
+    summary = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
+    if summary['capture_status'] == 'held':
+        # The producer may fail before its first ledger entry or between stream writes.
+        prefix = (metrics_producer.DENSE_400_PREFIX_LIMIT if inputs.dense_400
+                  else metrics_producer.DENSE_PREFIX_LIMIT)
+        require(summary['kind'] == 'R12DenseMetricsProducerSelectionV1'
+                and summary['prefix_limit'] == prefix
+                and isinstance(summary['errors'], list) and summary['errors']
+                and all(summary[field] is False for field in ('http_attribution_qualified',
+                        'producer_clock_qualified', 'scientific_qualified')),
+                'R12 invalid dense producer hold')
+        roles = {role for role in artifacts if role in _PRODUCER_METADATA
+                 or ((match := _PRODUCER_FILE.fullmatch(role))
+                     and 1 <= int(match[1]) <= metrics_producer.COMMAND_LIMIT)}
+    else:
+        require(summary['capture_status'] == 'captured', 'R12 producer capture status differs')
+        roles = set(metrics_producer.ROLES)
+        mounted = 0
+        for label, row in producer_ledger(inputs).items():
+            roles.update((label+'.stdout', label+'.stderr'))
+            if row['argv'] == list(metrics_producer.PREFIX_COMMAND):
+                require(integer(row['vm_id']) == worker_id, 'R12 private prefix outside worker')
+                roles.add(label+'.stdin')
+                mounted += 1
+        require(mounted == 2, 'R12 dense producer prefix count differs')
+    limit = (metrics_producer.DENSE_400_BYTE_LIMIT if inputs.dense_400
+             else metrics_producer.DENSE_BYTE_LIMIT)
+    require(all(artifacts[k]['path'] == 'benchmark/'+k for k in roles)
+            and sum(artifacts[k]['size'] for k in roles) <= limit,
+            'R12 dense producer role differs')
+    return roles
+
+
+def _private_400_wide_roles(inputs, producer, worker_id):
+    """Bind the wider streams to the sealed lock and mounted worker command before hashing."""
+    paths = inputs.result['artifacts']
+    analysis.require(all(paths[role]['path'] == 'benchmark/'+role for role in producer),
+                     '400-Pod producer artifact path differs')
+    wide = {role for role, size in producer.items() if size > runtime.NATIVE_STREAM_LIMIT}
+    if wide:
+        mounted = {key+'.stdout' for key, row in producer_ledger(inputs).items()
+                   if row['argv'] == list(metrics_producer.PREFIX_COMMAND)
+                   and integer(row['vm_id']) == worker_id}
+        require(len(wide) <= 2 and wide <= mounted,
+                '400-Pod large producer artifact is outside the scoped prefix roles')
+    return wide
 
 
 def _resolve(inputs, memory_pass=False):
@@ -48,31 +203,41 @@ def _resolve(inputs, memory_pass=False):
     require((controller, worker) == (1, 2), 'R12 controller/worker differs')
     provider = experiment.provider.config
     software, = (row for row in experiment.software if row.descriptor.name == 'kube_kata')
-    require(software.config['resource_metrics'] == {'kubelet_insecure_tls': True}
-            and (inputs.count == 10 or software.config['pod_capacity'] ==
-                 {'max_pods': 500, 'node_cidr_prefix': 22}), 'R12 capacity/metrics differ')
     options = experiment.benchmark.config
     selected = {name: options[name] for name in runtime.OPTIONS}
     require(integer(selected['pods']) == inputs.count
             and selected['pass'] == ('memory' if memory_pass else 'startup')
             and canonical_json(selected) == canonical_json(inputs.result['resolved_inputs']),
             'R12 options differ')
+    option = software.config['resource_metrics']
+    producer = metrics.capture_path(option) is not None
+    if producer:
+        require(memory_pass and inputs.count in (100, 400)
+                and metrics.r12_capture_pods(option) == inputs.count
+                and metrics.r12_capture_supported(selected['arm'], inputs.count),
+                'R12 dense producer mode differs')
+    else:
+        require(option == {'kubelet_insecure_tls': True}, 'R12 stock metrics differ')
+    require(inputs.private_400 == (producer and inputs.count == 400)
+            and (inputs.count == 10 or software.config['pod_capacity'] ==
+                 {'max_pods': 500, 'node_cidr_prefix': 22}), 'R12 capacity/metrics differ')
     addon = next(('software.module:'+row.id for row in experiment.software
                   if row.descriptor.name == 'wasm_runtime'), None)
     phase, = (row for row in plan.phases if row.phase == 'software')
     image = declarations['worker']
-    return provider, phase.images, owner, image, addon
+    return provider, phase.images, owner, image, addon, producer
 
 
-def _result(inputs, memory_pass):
+def _result(inputs, memory_pass, producer):
     """Require the original control counts, full role set and both successful cleanups."""
     result = inputs.result
     count = inputs.count
     counts = {'applications.requested': count, 'applications.completed': count,
               'runtime.bound_sandboxes': count}
     if memory_pass:
-        require(count == 10, 'R12 stock memory replay requires ten Pods')
-        roles = runtime.MEMORY_ROLES
+        roles = runtime.MEMORY_ROLES_BY_COUNT[count]
+        if producer:
+            roles = (*roles, metrics_producer.DENSE_ROLE)
         counts.update({'applications.started': count, 'applications.completed': 0})
     else:
         roles = runtime.STARTUP_ROLES_BY_COUNT[count]
@@ -83,7 +248,8 @@ def _result(inputs, memory_pass):
     require(result['procedure_id'] == 'wasm_memory'
             and result['acceptance']['passed'] is True
             and result['outcome'] == result['workload_cleanup'] == succeeded
-            and result['deployment_teardown'] == {**succeeded, 'requested': True}
+            and canonical_json(result['deployment_teardown']) == canonical_json(
+                {**succeeded, 'requested': True})
             and canonical_json(result['counts']) == canonical_json(counts)
             and result['metrics'] == {'runtime.bound_sandboxes': float(count)},
             'R12 results or cleanup differ')
@@ -94,8 +260,9 @@ def _result(inputs, memory_pass):
 
 def _workload(inputs, memory_pass=False):
     """Reconstruct the owner request, guest names and pinned image from authenticated inputs."""
-    token = _result(inputs, memory_pass)
-    provider, software, owner, image, addon = _resolve(inputs, memory_pass)
+    provider, software, owner, image, addon, producer = (
+        inputs.private_scope or _resolve(inputs, memory_pass))
+    token = _result(inputs, memory_pass, producer)
     invocation = inputs.document('infrastructure.invocation', 16*1024)
     port = provider.get('registry_port', 5000)
     namespace = provider.get('registry_namespace')
@@ -146,6 +313,7 @@ def _workload(inputs, memory_pass=False):
             'controller': SimpleNamespace(vm_id=1, name='cloud_controller_'+user, ip=controller_ip),
             'worker': SimpleNamespace(vm_id=2, name=worker_name, ip=worker_ip),
             'config_digest': image.expected_config_digest, 'runtime_owner': addon,
+            'dense_producer': producer,
             'arm': inputs.result['resolved_inputs']['arm'], 'count': inputs.count}
 
 
@@ -240,19 +408,22 @@ class _Membership:
         self.run.save(memory_membership.ROLE, canonical_json(self.receipt))
         memory_membership._verify(self.run.inputs.read, self.run.inputs.result, self.receipt)
 
+
 class _StoredRun(runtime._Run):
     """Drive the same validator with bounded saved responses and compare every emitted byte."""
 
     def __init__(self, inputs, *, memory_pass=False):
         super().__init__(**_workload(inputs, memory_pass), memory=memory_pass)
+        if self.dense_400:
+            self.deadline = time.monotonic()+runtime.DENSE_400_EXECUTION_SECONDS
         self.inputs = inputs
         self.writes = []
         self.running_peak = 0
         self.submission = None if self.memory else inputs.document('submission.json')
-        if self.memory:
+        if self.memory and not self.dense_memory:
             self.membership = _Membership(self)
-            self.last_phase_end = 0
-        self.stamps = _owner_stamps(inputs, self.arm)
+        self.last_phase_end = 0
+        self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
         self.ledger = inputs.read('commands.jsonl', runtime.DENSE_400_LEDGER_LIMIT
                                   if self.dense_400 else runtime.NATIVE_STREAM_LIMIT)
         self.offset = 0
@@ -307,18 +478,41 @@ class _StoredRun(runtime._Run):
             self.running_peak = max(self.running_peak, sum(map(runtime.running_container, rows)))
         return rows
 
+    def memory_sample_contract(self, phase):
+        """Keep the original private 100-Pod loaded interval replayable."""
+        if (phase == 'loaded' and self.dense_producer and self.count == 100
+                and self.memory_phase('loaded')['requested_duration_seconds']
+                == memory_clock.LOADED_WINDOW_SECONDS):
+            return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
+        return super().memory_sample_contract(phase)
+
+    def memory_phase(self, phase):
+        """Only the 400-Pod loaded phase may use the wider list limit."""
+        cap = (runtime.DENSE_400_LIST_LIMIT if self.dense_400 and phase == 'loaded'
+               else runtime.NATIVE_STREAM_LIMIT)
+        return self.inputs.document(phase+'.json', cap)
+
     def memory_samples(self, phase):
         """Decode every attempt, including early reads without a complete PodMetrics list."""
         self.node_identities()
-        self.membership.snapshot(phase)
-        data = self.inputs.document(phase+'.json')
+        previous_limit = self.native_byte_limit
+        self.limit_memory_samples()
+        if self.membership is not None:
+            self.membership.snapshot(phase)
+        data = self.memory_phase(phase)
+        stop = {}
         worker = self.inputs.result['placements'][0]['runtime_node']
         names = set(self.pod_uids) if phase == 'loaded' else set()
         bounds = data['capture_bounds']
-        duration, max_attempts = self.memory_sample_contract(phase)
-        last, phase_end = _memory_bounds(data, duration)
+        contract = self.memory_sample_contract(phase)
+        last, phase_end = _memory_bounds(data, contract[0])
         require(last > self.last_phase_end, 'R12 memory phase order differs')
         self.last_phase_end = phase_end
+        if names:
+            baseline = self.inputs.document('baseline.json')
+            require(baseline['capture_bounds']['owner_boot_id'] == bounds['owner_boot_id']
+                    and integer(baseline['clock_capture']['after_ns'])
+                    < integer(data['clock_capture']['before_ns']), 'R12 memory owner clock changed')
         pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]*10**9
         observations, labels = [], {}
 
@@ -330,15 +524,19 @@ class _StoredRun(runtime._Run):
             labels[key] = f'command-{self.serial:04d}'
             return raw
 
-        for attempt in range(1, max_attempts+1):
+        for attempt in range(1, contract[1]+1):
             end = self.ledger.index(b'\n', self.offset)
             if analysis.decode(self.ledger[self.offset:end])['argv'] == (
                     memory_clock.KUBE+['get', 'nodes', '-o', 'json']):
+                if 'sample_stop_reason' in data:
+                    reason = self.loaded_reserve()
+                    require(names and self.dense_memory and self.arm in runtime.DENSE_ARMS
+                            and reason and data['sample_stop_reason'] == reason,
+                            'R12 unexpected memory reserve stop')
+                    stop['sample_stop_reason'] = reason
                 break
             if names:
-                require(self.serial+runtime.LOADED_ATTEMPT_COMMANDS <=
-                        self.native_command_limit-runtime.LOADED_COMMAND_RESERVE,
-                        'R12 memory cleanup reserve exceeded')
+                require(self.loaded_reserve() is None, 'R12 memory cleanup reserve exceeded')
                 self.memory_sample_checkpoint()
             labels.clear()
             retries = 0
@@ -367,7 +565,6 @@ class _StoredRun(runtime._Run):
             if names:
                 self.memory_sample_checkpoint()
         require(last < phase_end, 'R12 phase diagnostics differ')
-        stop = {}
         self.check_samples(observations, names, stop)
         role = f'{phase}-clock-node-{self.worker.vm_id}.json'
         observer = self.inputs.document(role)
@@ -375,24 +572,30 @@ class _StoredRun(runtime._Run):
                 and observer['stderr_encoding'] == 'base64', 'R12 memory observer command differs')
         self.save(role, self.inputs.read(role))
         self.save_samples(phase, bounds, data['clock_capture'], observations, stop=stop)
+        self.native_byte_limit = previous_limit
         self.node_identities()
 
     def verify(self):
         """Check startup completion or paired memory bindings and the entire cleanup ledger."""
         if self.dense_400:
             self.native_byte_limit = runtime.DENSE_400_NATIVE_LIMIT-runtime.DENSE_400_CLEANUP_BYTES
+        elif self.dense_memory:
+            self.native_byte_limit = (runtime.DENSE_MEMORY_BYTE_LIMIT
+                                      - runtime.DENSE_MEMORY_CLEANUP_RESERVE)
         self.record_protocol(self.inputs.result['resolved_inputs'])
         self.node_identities()
         self.pre_pull()
+        if self.dense_memory:
+            self.dense_idle_empty = self.dense_memory_empty()
         self.snapshot('baseline')
         self.execute()
         self.node_identities()
-        if self.memory:
+        if self.membership is not None:
             self.membership.snapshot('final')
         self.cleanup(require_delete=True)
-        if self.memory:
+        if self.membership is not None:
             self.membership.finish()
-        elif self.count in startup_clock.DENSITIES:
+        elif not self.memory and self.count in startup_clock.DENSITIES:
             self.save(startup_clock.ROLE, canonical_json(self.inputs.document(startup_clock.ROLE)))
         require(self.writes == ['create', 'delete'] and not self.stamps
                 and self.offset == len(self.ledger), 'R12 incomplete ledger or clock replay')
@@ -404,7 +607,8 @@ class _StoredRun(runtime._Run):
         else:
             require(self.completed == self.count and set(self.cri) == set(self.startup_logs),
                     'R12 completed membership differs')
-        require(set(self.inputs.result['artifacts']) == set(self.artifacts) | {
+        producer = _producer_roles(self.inputs, self.worker.vm_id) if self.dense_producer else set()
+        require(set(self.inputs.result['artifacts']) == set(self.artifacts) | producer | {
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'},
             'R12 unexpected or missing evidence')
         _worker_stamps(self.inputs, self.startup_400_timings)
@@ -424,7 +628,7 @@ def startup(directory):
               'continuous_coverage': False, 'scientific_qualified': False,
               'startup_interval_ns': None}
     try:
-        inputs = dense_memory_replay.Inputs(directory)
+        inputs = Inputs(directory)
         run = _StoredRun(inputs)
         run.verify()
         peak = (run.count if run.count == 10 else
@@ -446,7 +650,8 @@ def memory(directory):
     result = {'kind': 'R12MemoryReplayV1', 'status': 'held', 'holds': [], 'phases': {},
               'continuous_coverage': False, 'scientific_qualified': False}
     try:
-        inputs = dense_memory_replay.Inputs(directory)
+        inputs = Inputs(directory)
+        require(inputs.count == 10, 'R12 stock memory replay requires ten Pods')
         run = _StoredRun(inputs, memory_pass=True)
         run.verify()
         for phase in memory_clock.PHASES:

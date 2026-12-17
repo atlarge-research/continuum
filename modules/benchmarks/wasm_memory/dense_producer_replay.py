@@ -11,6 +11,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.wasm_memory import (
     dense_memory_replay, memory_clock, memory_operands, metrics_producer, producer_replay,
 )
+from modules.benchmarks.wasm_memory.replay import producer_ledger
 from modules.software.kube_kata import metrics
 from modules.benchmarks import analysis
 
@@ -26,7 +27,7 @@ _SELECTION_STATES = {
     'recorded_pair', 'synthetic_previous', 'previous_unbound', 'point_scope_differs',
     'query_uid_differs',
 }
-_FAILURES = (*dense_memory_replay._FAILURES, EOFError, OverflowError, StopIteration)
+_FAILURES = (*dense_memory_replay._FAILURES, EOFError, StopIteration)
 
 
 def _scope(inputs, run):
@@ -120,14 +121,8 @@ class _ProducerCommands:
     def __init__(self, inputs, prefix_limit):
         self.inputs = inputs
         self.prefix_limit = prefix_limit
-        records = [analysis.decode(line) for line in inputs.read('producer-commands.jsonl')
-                   .splitlines()]
-        labels = [f'producer-command-{number:04d}' for number in range(1, len(records)+1)]
-        analysis.require(0 < len(records) <= metrics_producer.COMMAND_LIMIT
-                         and [row['receipt'] for row in records] == labels,
-                         'R12 dense producer command ledger differs')
-        self.ledger = dict(zip(labels, records, strict=True))
-        self.remaining = iter(labels)
+        self.ledger = producer_ledger(inputs)
+        self.remaining = iter(self.ledger)
         self.last = None
 
     def __call__(self, guest, args, *, payload=None):
