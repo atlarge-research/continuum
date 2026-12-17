@@ -122,6 +122,17 @@ def metrics_interval(observation):
     return stamp-duration, stamp+precision-1
 
 
+def _clock_frame(text, limit, expected=None):
+    """Check one wire line and compare JSON types independently of whitespace."""
+    require(isinstance(text, str) and len(text) <= limit and text.endswith('\n')
+            and text.count('\n') == 1, 'causal clock line framing differs')
+    require(len(text.encode()) <= limit, 'causal clock line byte cap')
+    value = decode(text)
+    if expected is not None:
+        require(encode(value) == encode(expected), 'causal clock frame differs')
+    return value
+
+
 def validate_causal_clock(record, run_id, clock_id, *, resource=False):
     """Replay explicit clock handshakes without interpolation or a guessed clock rate."""
     # JSON scalar types are exact so booleans cannot impersonate integer operands.
@@ -146,12 +157,12 @@ def validate_causal_clock(record, run_id, clock_id, *, resource=False):
             and record['remote_exit'] == 'normal_foreground_stop',
             'causal observer did not complete cleanly')
     ready, final, rows = record['ready'], record['final'], record['samples']
-    require(type(ready) is dict and type(final) is dict and all(
-        type(record[key]) is str and len(record[key]) <= 1024
-        for key in ('ready_raw', 'final_raw', 'stop_request')), 'causal terminal framing type')
-    require(decode(record['ready_raw'].encode()) == ready
-            and decode(record['final_raw'].encode()) == final,
-            'causal observer framing differs')
+    require(type(ready) is dict and set(ready) == {'type', 'boot_id', 'armed', 'wall_ns'}
+            and type(final) is dict and set(final) == {
+                'type', 'id', 'boot_id', 'step_free', 'samples', 'wall_ns'},
+            'causal terminal framing differs')
+    _clock_frame(record['ready_raw'], 1024, ready)
+    _clock_frame(record['final_raw'], 1024, final)
     require(ready['type'] == 'ready' and ready['armed'] is True
             and ready['boot_id'] == record['boot_id'], 'causal step watch was not armed')
     require(type(rows) is list and 2 <= len(rows) <= 20000,
@@ -159,20 +170,16 @@ def validate_causal_clock(record, run_id, clock_id, *, resource=False):
     require(final['type'] == 'stopped' and final['step_free'] is True
             and final['boot_id'] == record['boot_id']
             and type(final['id']) is int and final['id'] == len(rows)
-            and type(final['samples']) is int and final['samples'] == len(rows)
-            and decode(record['stop_request'].encode()) == {'action': 'stop', 'id': len(rows)},
+            and type(final['samples']) is int and final['samples'] == len(rows),
             'causal terminal step/window proof missing')
+    _clock_frame(record['stop_request'], 128, {'action': 'stop', 'id': len(rows)})
     previous_wall, previous_after, samples = -1, -1, []
     for index, row in enumerate(rows):
-        require(type(row) is dict and type(row['request']) is str
-                and type(row['response']) is str
-                and len(row['request']) <= 128 and len(row['response']) <= 1024,
-                'causal sample line cap')
-        require(row['request'].endswith('\n') and row['response'].endswith('\n')
-                and decode(row['request'].encode()) == {'action': 'sample', 'id': index},
-                'causal sample request ID differs')
-        reply = decode(row['response'].encode())
-        require(set(reply) == {'type', 'id', 'wall_ns', 'boot_id'}
+        require(type(row) is dict and set(row) == {'request', 'before_ns', 'after_ns', 'response'},
+                'causal sample framing differs')
+        _clock_frame(row['request'], 128, {'action': 'sample', 'id': index})
+        reply = _clock_frame(row['response'], 1024)
+        require(type(reply) is dict and set(reply) == {'type', 'id', 'wall_ns', 'boot_id'}
                 and reply['type'] == 'sample' and type(reply['id']) is int
                 and reply['id'] == index and reply['boot_id'] == record['boot_id'],
                 'causal sample response ID/boot differs')
@@ -183,7 +190,7 @@ def validate_causal_clock(record, run_id, clock_id, *, resource=False):
         samples.append({'wall_ns': wall, 'before_ns': before, 'after_ns': after})
         previous_wall, previous_after = wall, after
     require(integer(ready['wall_ns']) <= samples[0]['wall_ns']
-            and integer(final['wall_ns']) >= samples[-1]['wall_ns'],
+            and integer(final['wall_ns']) > samples[-1]['wall_ns'],
             'causal armed/terminal window differs')
     return {**record, 'samples': samples}
 

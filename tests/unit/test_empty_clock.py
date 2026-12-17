@@ -405,3 +405,67 @@ for raw in sys.stdin:
         self.assertTrue(analysis.causal_order(before, after, same_clock=True))
         self.assertFalse(analysis.causal_order(before, before, same_clock=True))
         self.assertFalse(analysis.causal_order(before, after, same_clock=False))
+
+
+class ClockFrameTests(unittest.TestCase):
+    """Replay the bounded wire protocol against the original clock records."""
+
+    def test_clock_frames_preserve_exact_scalar_types(self):
+        for key, index, field, value in (
+                ('ready_raw', None, 'armed', 1),
+                ('final_raw', None, 'step_free', 1),
+                ('final_raw', None, 'samples', 10.0),
+                ('request', 0, 'id', False),
+                ('request', 1, 'id', True),
+                ('request', 0, 'id', 0.0),
+                ('stop_request', None, 'id', 10.0)):
+            with self.subTest(key=key, field=field, value=value), self.assertRaises(ValueError):
+                record = observation()
+                row = record if index is None else record['samples'][index]
+                row[key] = json.dumps({**json.loads(row[key]), field: value})+'\n'
+                analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+
+    def test_clock_replay_checks_each_request_and_reply_line(self):
+        for key, limit in (('ready_raw', 1024), ('final_raw', 1024), ('stop_request', 128),
+                           ('request', 128), ('response', 1024)):
+            record = observation()
+            row = record if key in record else record['samples'][0]
+            line = row[key]
+            row[key] = line.rjust(limit)
+            analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+            for invalid in (line.rstrip(), '\n'+line, line.rjust(limit+1)):
+                with self.subTest(key=key, size=len(invalid)), self.assertRaises(ValueError):
+                    row[key] = invalid
+                    analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+
+        record = observation(boot='böot')
+        record['ready_raw'] = (json.dumps(record['ready'], ensure_ascii=False)+'\n').rjust(1024)
+        with self.assertRaisesRegex(ValueError, 'byte cap'):
+            analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+
+    def test_clock_replay_requires_the_observers_record_shapes(self):
+        for key in ('ready', 'final', 'sample'):
+            record = observation()
+            if key == 'sample':
+                record['samples'][0]['extra'] = 1
+            else:
+                record[key]['extra'] = 1
+                record[key+'_raw'] = json.dumps(record[key])+'\n'
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+
+    def test_clock_lines_use_the_same_text_decoder_as_the_observer(self):
+        record = observation()
+        row = record['samples'][0]
+        line = row['response']
+        for invalid in ('\ufeff'+line, line.encode('utf-16be').decode('ascii')):
+            with self.subTest(line=invalid), self.assertRaises(ValueError):
+                row['response'] = invalid
+                analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
+
+    def test_stop_clock_must_advance_past_last_sample(self):
+        record = observation()
+        record['final']['wall_ns'] = json.loads(record['samples'][-1]['response'])['wall_ns']
+        record['final_raw'] = json.dumps(record['final'])+'\n'
+        with self.assertRaisesRegex(ValueError, 'terminal window'):
+            analysis.validate_causal_clock(record, 'synthetic-only', 'clock')
