@@ -2,11 +2,11 @@
 
 ## Current position
 
-BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `47267e0`. Check the current diff, source and worktree before using it.
+BR23 replaces the old framework on `main` with one modular execution path and a bounded set of working research and teaching workflows. The ordinary CLI runs real cases. Integration, scientific qualification and release acceptance remain open. No candidate is frozen. Development checks cover work through `f541ea9`. Check the current diff, source and worktree before using it.
 
-**Next task · WASM-STUDY · run crun/Wasmtime memory at 400 Pods**
+**Next task · WASM-STUDY · check exact producer timestamps**
 
-Start with [crun/Wasmtime](../projects/wasm-memory/r12-crun-wasmtime-memory-pods400.yaml), then check crun/Wasmer, crun/WasmEdge, crun/Python, shim/Wasmtime and shim/WasmEdge. Use [fresh admission](guides/smoke_runner_isolation.md#canonical-multi-host-admission) for each run. Check headroom, command and byte budgets, all 50 paired native batches, both measurement windows and cleanup. Inspect the first replay and actual receipt sizes before proceeding.
+Check [private memory replay](../modules/benchmarks/wasm_memory/producer_replay.py) in acquisition order. Each source must advance or repeat an identical measurement. Test regressions within one API second, conflicting repeats and references to later decoder inputs. Replay the saved ten-Pod and dense cases, then resume SCOPE.
 
 Keep functional startup and [R12](#r12-coverage) timing and memory claims separate. The [shim/Wasmer 400 case](../projects/wasm-memory/r12-shim-wasmer-pods400.yaml) remains on hold for a [release decision](development/reproduction_inventory.md#r12-webassembly-paper). Preserve the published matrix, deadlines and original start checks.
 
@@ -67,7 +67,7 @@ Resume the active problem first. Work serially in the order below and revisit pr
 | **COL-RUN** | COL-ART, BENCH, SOFT | ✓ [R03 call_1](projects/columbo.md) replayed six bounded events on `ca46e11`. | Repeat clean-cache case with all six finite current-Pod times and bounds, annotated output, readiness and cleanup. |
 | **KATA** | SOFT, COL-ART, BENCH | Partial · [R04](projects/kube_kata_on_continuum.md) exercised devmapper reboot and 100-Pod QEMU/overlayfs. Repeat bounded 47/48 producer values. | Resolve clock and producer gaps. Verify runc, both hypervisors, nested KVM, guest-owned storage, retry, independent R04 traces, four CSV families and teardown. |
 | **WASM-RT** | SOFT, BENCH, IMAGE | ✓ [All nine R12 arms](development/reproduction_inventory.md#r12-webassembly-paper) passed ten-Pod startup on the runc/overlayfs cohort. | Verify each engine, shim and Python control independently with pinned native identities. Check worker memory, slots, CNI and cache isolation at density. |
-| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 26/27 functional startup passes, worker clock bounds for crun/WAMR at 10 and 400 Pods and discrete samples for 20/27 memory cases. [Offline tests](../tests/unit/test_wasm_memory_replay.py) exercise 400-Pod stock memory with 50 paired batches, two owner clocks and bounded cleanup. Six new cases await physical checks. Seven shim/Wasmer startup runs at 400 held. | Verify the six [stock cases](projects/wasm-memory.md#memory-windows-and-replay) on node2. Qualify concurrency and both memory sources, resolve the blocked density and regenerate Figures 3–10. |
+| **WASM-STUDY** (active) | WASM-RT, BENCH | Partial · [R12](#r12-coverage) has 26/27 functional startup passes, worker clock bounds for crun/WAMR at 10 and 400 Pods and discrete samples for 26/27 memory cases. All six new [stock cases](projects/wasm-memory.md#memory-windows-and-replay) passed at 400 Pods on node2, including one repeat. Seven shim/Wasmer startup attempts at 400 held. | Check private producer readings in acquisition order. Qualify concurrency and both memory sources, resolve the blocked density and regenerate Figures 3–10. |
 | **STRESS** | KATA, BENCH, IMAGE | ✓ [Timed Jobs](development/reproduction_inventory.md#cpu-stress-benchmark) measured eight runc Pods after separate warmup. | Extend to Kata. Verify explicit completions, runtime, placement, submission through completion, baseline and CPU coverage through last completion, scoped cleanup. |
 | **KATA-STUDY** | KATA, STRESS, capacity | Hold · [R07](projects/kube_kata_on_continuum.md#br23-thesis-reproduction) catalogs 42 cases. CPU pilot ran. Both 1,000-Pod attempts failed. | Complete startup and CPU strong/weak scaling, matched devmapper and two-worker breakdowns, memory at 100, capacity attribution and cleanup, analysis, figures and tables. |
 | **REPLAY** | LINK, HOST | ✓ [Guest replay](development/reproduction_inventory.md#cellular-trace-replay) exercised five presets and supplied traces on selected routes. | Close directional cloud and edge coverage, independent core delays, management bypass, failure cleanup, build and trace identities. |
@@ -107,19 +107,29 @@ On the same revision, ten-Pod shim/Wasmer stopped before submission. Both nodes 
 
 On node2 at `f26c022`, ten-Pod shim/Wasmer and shim/WasmEdge replay verified 348 and 337 commands respectively. Each verified ten starts, zero natural completions, 20 process absences, discrete baseline and loaded samples, workload cleanup and VM teardown. Both four-host rechecks cleared. In each run only the controller reported `FlannelIsUp` on the first readiness query. Both nodes reported it by the first Pod capacity check. The native subnet reads are not retained. See `readback/readback-terminal.json` in `r12-shim-wasmer-memory010-20261217.pr26pXaN` and `r12-shim-wasmedge-memory010-20261217.iwKg54Qq`.
 
-Each successful stock 100-Pod pilot on node2 verified 100 original starts, zero natural completions, workload cleanup and VM teardown. Replay verified 300 process absences per crun run and 200 per shim run. All four-host rechecks cleared after stale neighbor entries expired. Each phase had 13 samples. The idle and loaded columns count samples that met the joint provisional bounds. The native byte count excludes the ledger at 100 Pods. At 400 the ledger counts against the native limit. See `readback/readback-terminal.json` in each private run.
+Each listed stock memory run on node2 verified all original starts, zero natural completions, workload cleanup, VM teardown and four-host rechecks. Replay checked three process absences per crun Pod and two per shim Pod. Idle and loaded count attempts meeting the joint provisional bounds out of 13 per phase. Repeated readings may share a timestamp. Native bytes exclude the ledger at 100 Pods and include it at 400. See `readback/readback-terminal.json` in each private run.
 
-| Arm | Revision | Commands | Idle | Loaded | Native bytes | Ledger bytes | Private run |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| crun/Wasmtime | `c7360e8` | 267 | 9 | 5 | 56,483,655 | 619,202 | `r12-crun-wasmtime-memory100-20261217.Kti6zYj4` |
-| crun/Wasmer | `b2889e3` | 262 | 8 | 5 | 56,180,712 | 617,649 | `r12-crun-wasmer-memory100-20261217.4ozeI7Ny` |
-| crun/WasmEdge | `a5df25c` | 253 | 8 | 5 | 55,161,001 | 761,431 | `r12-crun-wasmedge-memory100-20261217.FaftY5Uu` |
-| crun/Python | `a5df25c` | 281 | 6 | 5 | 48,165,159 | 801,972 | `r12-crun-python-memory100-20261217.fWG5pyX5` |
-| shim/Wasmtime | `a5df25c` | 262 | 8 | 7 | 47,506,088 | 608,107 | `r12-shim-wasmtime-memory100-20261217.xxrFEA3y` |
-| shim/Wasmer | `bae7865` | 269 | 8 | 9 | 49,260,710 | 633,459 | `r12-shim-wasmer-memory100-20261217.BPVqGUUE` |
-| shim/WasmEdge | `bae7865` | 262 | 8 | 9 | 47,498,897 | 731,791 | `r12-shim-wasmedge-memory100-20261217.HrALMmvb` |
+| Pods | Arm | Revision | Commands | Idle | Loaded | Native bytes | Ledger bytes | Private run |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 100 | crun/Wasmtime | `c7360e8` | 267 | 9 | 5 | 56,483,655 | 619,202 | `r12-crun-wasmtime-memory100-20261217.Kti6zYj4` |
+| 100 | crun/Wasmer | `b2889e3` | 262 | 8 | 5 | 56,180,712 | 617,649 | `r12-crun-wasmer-memory100-20261217.4ozeI7Ny` |
+| 100 | crun/WasmEdge | `a5df25c` | 253 | 8 | 5 | 55,161,001 | 761,431 | `r12-crun-wasmedge-memory100-20261217.FaftY5Uu` |
+| 100 | crun/Python | `a5df25c` | 281 | 6 | 5 | 48,165,159 | 801,972 | `r12-crun-python-memory100-20261217.fWG5pyX5` |
+| 100 | shim/Wasmtime | `a5df25c` | 262 | 8 | 7 | 47,506,088 | 608,107 | `r12-shim-wasmtime-memory100-20261217.xxrFEA3y` |
+| 100 | shim/Wasmer | `bae7865` | 269 | 8 | 9 | 49,260,710 | 633,459 | `r12-shim-wasmer-memory100-20261217.BPVqGUUE` |
+| 100 | shim/WasmEdge | `bae7865` | 262 | 8 | 9 | 47,498,897 | 731,791 | `r12-shim-wasmedge-memory100-20261217.HrALMmvb` |
+| 400 | crun/Wasmtime | `f541ea9` | 465 | 7 | 5 | 192,100,602 | 2,289,453 | `r12-crun-wasmtime-memory400-20261217.MPtm6KS1` |
+| 400 | crun/Wasmer | `f541ea9` | 466 | 9 | 4 | 193,104,070 | 2,287,238 | `r12-crun-wasmer-memory400-20261217.yY1aqd6S` |
+| 400 | crun/WasmEdge | `f541ea9` | 459 | 8 | 5 | 191,823,129 | 2,845,058 | `r12-crun-wasmedge-memory400-20261217.6btgf7qv` |
+| 400 | crun/Python | `f541ea9` | 564 | 9 | 4 | 161,466,413 | 3,000,373 | `r12-crun-python-memory400-20261217.ad44ujrl` |
+| 400 | shim/Wasmtime | `f541ea9` | 461 | 7 | 10 | 160,153,709 | 2,249,523 | `r12-shim-wasmtime-memory400-20261217.WskRQVN6` |
+| 400 | shim/WasmEdge | `f541ea9` | 458 | 8 | 7 | 160,394,638 | 2,724,748 | `r12-shim-wasmedge-memory400-20261217.6lrgb7MU` |
 
-The worker appeared on the eighth Metrics API query before the crun/Wasmer baseline. None of the measured phases needed a Node metrics retry. All seven 100-Pod receipts and the five ten-Pod passes above from `1a21850` through `f26c022` replayed unchanged.
+All six 400-Pod passes verified 50 native batches before the loaded window and 50 matching batches afterward. Each worker had 500 slots and a /22 Pod subnet. The samples establish neither continuous coverage nor comparable startup times.
+
+The first shim/Wasmtime memory attempt at 400 Pods on `f541ea9` reported 400 Running Pods. One container had restarted after a shim task creation error (`StartError` 128, context canceled). Replay reproduced the rejection before any binding and the failed workload cleanup across 163 commands. UID-guarded deletion cleared the owned API and CRI entries. Process absence remains unverified. VM teardown and four-host rechecks passed. See `r12-shim-wasmtime-memory400-20261217.ERGq2YUB/readback/held-terminal.json`. The table includes the unchanged repeat. The cause remains open.
+
+At 100 Pods the worker appeared on the eighth Metrics API query before the crun/Wasmer baseline. None of the measured phases needed a Node metrics retry. All seven 100-Pod receipts and the five ten-Pod passes above from `1a21850` through `f26c022` replayed unchanged.
 
 The first 100-Pod shim/Wasmer memory attempt at `a5df25c` stopped on an empty worker log despite 100 Running Pods and zero restarts. Replay reproduced the failure across 112 commands. The final API and CRI lists were clear after UID-guarded deletion. No binding batch completed, so process cleanup remains unverified. VM teardown and four-host rechecks passed. See `r12-shim-wasmer-memory100-20261217.9FZ40bFI/readback/held-terminal.json`. With the [bounded first read](../tests/unit/test_wasm_startup_native.py) at `bae7865`, all 100 original logs matched on recheck. The earlier failure’s cause remains open.
 
