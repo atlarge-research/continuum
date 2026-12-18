@@ -198,7 +198,7 @@ def worker_cpu(step=1):
 class WorkerMetricsTests(unittest.TestCase):
     """NodeMetrics list reads must establish one complete worker set."""
 
-    def test_baseline_requires_one_response_covering_every_worker(self):
+    def test_retry_requires_one_response_covering_every_worker(self):
         from modules.benchmarks import kubernetes_metrics as metrics
         first = metric('left')
         right = metric('right')
@@ -209,7 +209,7 @@ class WorkerMetricsTests(unittest.TestCase):
               patch.object(metrics.time, 'sleep') as sleep):
             query = Mock(side_effect=responses)
             pause = Mock()
-            rows = metrics.read_worker_metrics(query, ('left', 'right'), 11, baseline=True,
+            rows = metrics.read_worker_metrics(query, ('left', 'right'), 11, retry_missing=True,
                                                poll_seconds=3, pause=pause)
         self.assertEqual(list(rows), ['left', 'right'])
         self.assertEqual(rows, {'left': fresh, 'right': right})
@@ -222,16 +222,16 @@ class WorkerMetricsTests(unittest.TestCase):
         query = Mock()
         for workers in ((), 'left', [''], ['left', 'left'], ['left', None]):
             with self.subTest(workers=workers), self.assertRaises(ValueError):
-                metrics.read_worker_metrics(query, workers, 100, baseline=True)
+                metrics.read_worker_metrics(query, workers, 100, retry_missing=True)
         query.assert_not_called()
         one, two, controller = map(metric, ('left', 'right', 'controller'))
-        for rows, baseline in (([one], False), ([one, one, two], True), ({}, True),
-                               ([one, two, controller, controller], True),
-                               ([one, two, None], True), ([one, {'metadata': {}}], True)):
+        for rows, retry in (([one], False), ([one, one, two], True), ({}, True),
+                            ([one, two, controller, controller], True),
+                            ([one, two, None], True), ([one, {'metadata': {}}], True)):
             query = Mock(side_effect=[json.dumps({'items': rows})])
             with (self.subTest(rows=rows), patch.object(metrics.time, 'monotonic', return_value=1),
                   patch.object(metrics.time, 'sleep') as sleep, self.assertRaises(ValueError)):
-                metrics.read_worker_metrics(query, ('left', 'right'), 100, baseline=baseline)
+                metrics.read_worker_metrics(query, ('left', 'right'), 100, retry_missing=retry)
             query.assert_called_once()
             sleep.assert_not_called()
 
@@ -240,9 +240,87 @@ class WorkerMetricsTests(unittest.TestCase):
         query = Mock(return_value=json.dumps({'items': [metric('left')]}))
         with (patch.object(metrics.time, 'monotonic', side_effect=[1, 2]),
               self.assertRaisesRegex(ValueError, 'acquisition deadline')):
-            metrics.read_worker_metrics(query, ('left',), 2, baseline=True)
+            metrics.read_worker_metrics(query, ('left',), 2, retry_missing=True)
         query.assert_called_once_with('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
                                       timeout=1)
+
+    def test_missing_worker_retries_with_native_receipts_during_and_after_job(self):
+        from modules.benchmarks.stress import runtime
+        partial = json.dumps({'items': [metric('controller')]}).encode()
+        complete = json.dumps({'items': [metric('worker')]}).encode()
+        raw = json.dumps(worker_cpu()).encode()
+        for phase in ('running', 'terminal'):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.nodes[2] = {'boot_id': UID}
+                run.uid = UID
+                replies = [partial, complete, b'{"items":[]}']
+                replies.insert(0 if phase == 'terminal' else len(replies), raw)
+                with (patch.object(runtime.execution, 'capture',
+                                   side_effect=[(0, body, b'') for body in replies]),
+                      patch.object(run, 'pods', return_value=[]) as census,
+                      patch.object(runtime.time, 'sleep') as sleep):
+                    counters = run._worker_cpu() if phase == 'terminal' else None
+                    run.sample(phase, terminal_cpu=counters)
+                sleep.assert_called_once_with(1)
+                self.assertEqual(census.call_count, 2)
+                self.assertEqual(len(run.samples), 1)
+                sample = run.samples[0]
+                self.assertEqual(sample['phase'], phase)
+                self.assertEqual(sample['records']['worker']['raw'], metric('worker'))
+                saved = run.directory/'benchmark'
+                calls = list(map(json.loads, (saved/'commands.jsonl').read_bytes().splitlines()))
+                self.assertEqual([row['argv'][-1].split('/')[-1] for row in calls
+                                  if row['vm_id'] == 1], ['nodes', 'nodes', 'pods'])
+                self.assertEqual([(saved/(r['receipt']+'.stdout')).read_bytes() for r in calls],
+                                 replies)
+
+    def test_running_metrics_deadline_caps_retries_without_saving_partial_sample(self):
+        from modules.benchmarks.stress import runtime
+        for budget, limit in ((60, 20), (0.5, 0.5)):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.deadline = 10+budget
+                with (patch.object(runtime.time, 'monotonic', return_value=10) as clock,
+                      patch.object(runtime.time, 'sleep') as sleep,
+                      patch.object(runtime.execution, 'capture',
+                                   return_value=(0, b'{"items":[]}', b'')) as query):
+                    def expire(_seconds, monotonic=clock, deadline=10+limit):
+                        monotonic.return_value = deadline
+
+                    sleep.side_effect = expire
+                    with self.assertRaisesRegex(ValueError, 'acquisition deadline'):
+                        run.sample('running')
+                sleep.assert_called_once_with(min(1, limit))
+                query.assert_called_once()
+                self.assertEqual(query.call_args.args[-1], limit)
+                self.assertEqual((run.directory/'benchmark/command-0001.stdout').read_bytes(),
+                                 b'{"items":[]}')
+                self.assertFalse(run.samples)
+
+    def test_invalid_worker_metrics_never_retry_and_preserve_native_responses(self):
+        from modules.benchmarks.stress import runtime
+        node = metric('worker')
+        for phase, rows, code in (
+            ('running', [node, node], 0), ('baseline', [node, node], 0),
+            ('running', {}, 0), ('running', [], 1), ('baseline', {}, 0), ('baseline', [], 1),
+        ):
+            with self.subTest(phase=phase, rows=rows, code=code), \
+                    tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                output = json.dumps({'items': rows}).encode()
+                error = b'actual native failure' if code else b''
+                with patch.object(runtime.execution, 'capture',
+                                  return_value=(code, output, error)) as native_capture, \
+                        patch.object(runtime.time, 'sleep') as sleep, \
+                        self.assertRaises(ValueError):
+                    run.sample(phase)
+                native_capture.assert_called_once()
+                sleep.assert_not_called()
+                saved = run.directory/'benchmark'
+                self.assertEqual((saved/'command-0001.stdout').read_bytes(), output)
+                self.assertEqual((saved/'command-0001.stderr').read_bytes(), error)
+                self.assertEqual(run.samples, [])
 
 
 class WorkerCpuTests(unittest.TestCase):
@@ -602,30 +680,6 @@ class StressRuntimeTests(unittest.TestCase):
                 (run.directory/'result.json').unlink()
         runtime.finalize_result(completion)
         self.assertTrue(load_result_bundle(run.directory)['acceptance']['passed'])
-
-    def test_worker_metrics_failures_never_retry_and_preserve_native_responses(self):
-        from modules.benchmarks.stress import runtime
-        node = metric('worker')
-        for phase, rows, code in (
-            ('running', [], 0), ('baseline', [node, node], 0),
-            ('baseline', {}, 0), ('baseline', [], 1),
-        ):
-            with self.subTest(phase=phase, rows=rows, code=code), \
-                    tempfile.TemporaryDirectory() as tmp:
-                run = run_fixture(Path(tmp))
-                output = json.dumps({'items': rows}).encode()
-                error = b'actual native failure' if code else b''
-                with patch.object(runtime.execution, 'capture',
-                                  return_value=(code, output, error)) as native_capture, \
-                        patch.object(runtime.time, 'sleep') as sleep, \
-                        self.assertRaises(ValueError):
-                    run.sample(phase)
-                native_capture.assert_called_once()
-                sleep.assert_not_called()
-                saved = run.directory/'benchmark'
-                self.assertEqual((saved/'command-0001.stdout').read_bytes(), output)
-                self.assertEqual((saved/'command-0001.stderr').read_bytes(), error)
-                self.assertEqual(run.samples, [])
 
     def test_warmup_requires_verified_cleanup_before_settling_or_measurement(self):
         from modules.benchmarks.stress import runtime

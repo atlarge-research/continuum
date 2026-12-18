@@ -468,7 +468,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         names = {row['metadata']['name']: row['metadata']['uid'] for row in rows}
         nodes = read_worker_metrics(self.kube, tuple(self.hosts),
                                     min(self.deadline, time.monotonic()+20),
-                                    baseline=phase == 'baseline')
+                                    retry_missing=True)
         pods = decode(self.kube('get', '--raw',
                              '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
         if self.uid:

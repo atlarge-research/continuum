@@ -977,7 +977,7 @@ def require(condition, message):
 def worker_metrics(kube, exact_worker, deadline, *, baseline,
                    poll_seconds=NODE_METRICS_RETRY_SECONDS, pause=None):
     """Keep the one-worker R12 cadence and return its raw NodeMetrics row."""
-    return read_worker_metrics(kube, (exact_worker,), deadline, baseline=baseline,
+    return read_worker_metrics(kube, (exact_worker,), deadline, retry_missing=baseline,
                                poll_seconds=poll_seconds, pause=pause)[exact_worker]
 
 

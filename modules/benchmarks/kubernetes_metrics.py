@@ -13,8 +13,8 @@ def _remaining(deadline):
     return remaining
 
 
-def read_worker_metrics(kube, workers, deadline, *, baseline, poll_seconds=1, pause=None):
-    """Retry incomplete baselines without carrying worker readings across requests."""
+def read_worker_metrics(kube, workers, deadline, *, retry_missing, poll_seconds=1, pause=None):
+    """Require one complete worker set within the caller's acquisition deadline."""
     if (not isinstance(workers, (tuple, list)) or not workers
             or not all(isinstance(name, str) and name for name in workers)
             or len(set(workers)) != len(workers)):
@@ -34,6 +34,6 @@ def read_worker_metrics(kube, workers, deadline, *, baseline, poll_seconds=1, pa
         remaining = _remaining(deadline)
         if all(name in samples for name in workers):
             return {name: samples[name] for name in workers}
-        if not baseline:
+        if not retry_missing:
             raise ValueError('Current worker metrics missing')
         (pause or time.sleep)(min(poll_seconds, remaining))
