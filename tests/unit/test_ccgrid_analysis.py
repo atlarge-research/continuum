@@ -12,7 +12,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
-from tests.unit.test_fastcontinuum_analysis import ROOT, load_project, selection_fixture
+from tests.unit.fast_fixtures import ROOT, load_project, selection_fixture
 
 
 def _vm_shape(cluster):

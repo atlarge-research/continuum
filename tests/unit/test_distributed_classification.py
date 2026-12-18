@@ -208,7 +208,7 @@ class DistributedClassificationTests(unittest.TestCase):
                 artifact_paths={**completed.artifacts, 'experiment.lock': 'experiment_lock.json'})
             moved = root / 'moved'
             shutil.move(bundle, moved)
-            from tests.unit.test_fastcontinuum_analysis import load_project
+            from tests.unit.fast_fixtures import load_project
             analysis = load_project('fastcontinuum-2023')
             observed_result, metadata, rows = analysis.read_measurements(moved)
             self.assertEqual(set(metadata['components']), {

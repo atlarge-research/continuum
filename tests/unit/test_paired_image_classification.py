@@ -25,7 +25,7 @@ from modules.runtime_dispatch import load_benchmark_runtime
 from resource_manager.owned_plan import build_plan
 from tests.unit.workload_fixtures import pilot_pin_fixture
 from tests.unit.test_distributed_classification import prepared_case
-from tests.unit.test_fastcontinuum_analysis import load_project
+from tests.unit.fast_fixtures import load_project
 from tests.unit.test_scoped_image_classification import _worker_logs, _publisher_logs
 
 

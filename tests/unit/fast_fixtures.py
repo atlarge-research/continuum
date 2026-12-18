@@ -1,0 +1,362 @@
+"""Load research analysis code and prepare synthetic FAST and CCGRID run evidence."""
+
+import copy
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+from uuid import UUID
+
+import yaml
+
+from input.configuration.resolve_experiment import resolve_experiment
+from input.configuration.resolved_lock import _intent, prepare_lock
+from modules.benchmarks import result_bundle
+from modules.benchmarks.image_classification import measurements
+from tests.unit.test_benchmark_result_bundle import _result
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_project(name):
+    """Load the file without requiring a Python package or executing its CLI."""
+    path = ROOT / "projects" / name / "analysis.py"
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def fixture(directory, *, run_id="pilot-01", subscriber_first=False):
+    """Use the real bundle writer and native extractor, with fake log bytes only."""
+    directory.mkdir(mode=0o700)
+    run = _result()
+    run["run_id"] = run_id
+    publisher = run["observed_images"][0]
+    subscriber = dict(publisher, role="subscriber", vm_id=1)
+    run["observed_images"].append(subscriber)
+    run["resolved_inputs"] = {"frequency": 5, "duration": 2}
+    run["counts"] = {"publisher.3.sent": 10, "publisher.3.received": 10,
+                     "subscriber.processed": 10}
+    run["placements"].append(dict(run["placements"][0], role="subscriber", vm_id=1))
+    raw = {
+        "publisher": b"".join(
+            f"2026-01-01T00:00:{i:02d}Z Sending data (bytes): 100\n"
+            f"2026-01-01T00:00:{i:02d}Z Preparation and preprocessing (ns): 5000000\n"
+            f"2026-01-01T00:00:{i:02d}Z Latency (ns): 200000000\n".encode()
+            for i in range(10)),
+        "subscriber": b"".join(
+            f"2026-01-01T00:00:{i:02d}Z [ForkPoolWorker-1] Latency (ns): 40000000\n"
+            f"2026-01-01T00:00:{i:02d}Z [ForkPoolWorker-1] Processing (ns): 100000000\n"
+            f"2026-01-01T00:00:{i:02d}Z [ForkPoolWorker-1] Queue wait (ns): 10000000\n".encode()
+            for i in range(10)),
+    }
+    components = []
+    artifacts = {}
+    images = run['observed_images']
+    if subscriber_first:
+        images = sorted(images, key=lambda image: image['role'] != 'subscriber')
+    for image in images:
+        role = image["role"]
+        path = role + ".stdout"
+        (directory / path).write_bytes(raw[role])
+        artifacts[path] = path
+        components.append({"role": role, "vm_id": image["vm_id"], "image": image,
+                           "container_id": "d" * 64, "artifact": path,
+                           "raw": raw[role], "format": "docker"})
+    samples, metadata, _ = measurements.extract(
+        components, {"subscriber": 10, "publisher.3": 10}, configured_demand={
+            "frequency_hz_per_publisher": 5, "duration_seconds": 2,
+            "publisher_count": 1, "kind": "configured_nominal_demand_not_observed_offer_rate"})
+    (directory / "samples.csv").write_bytes(samples)
+    (directory / "measurement.json").write_text(json.dumps(metadata, sort_keys=subscriber_first),
+                                               encoding="utf-8")
+    artifacts.update({"samples.csv": "samples.csv", "measurement.json": "measurement.json"})
+    result_bundle.write_result_bundle(directory, result=run,
+                                      expected_artifact_roles=tuple(artifacts),
+                                      artifact_paths=artifacts)
+    return run, metadata
+
+
+def http_fixture(directory, change=None):
+    """Use lightweight protocol records and the real portable writer, with no image assets."""
+    from modules.benchmarks.knative_image_classification import contract, measurements as http
+    from tests.unit.test_knative_classification_measurements import records
+    from tests.unit.test_knative_protocol import fixture as input_fixture
+    token, publisher, cid = '1' * 32, 'endpoint1', 'd' * 64
+    directory.mkdir(mode=0o700)
+    rows = records()
+    for row in rows:
+        row['run_id'] = token
+    source = input_fixture()
+    route, host = rows[0]['route'], rows[0]['host_header']
+    raw = '\n'.join(json.dumps(row) for row in rows).encode()
+    measured = http.extract(raw, fixture=source, run_id=token, publisher_id=publisher,
+                            count=2, frequency_hz=5, route=route, host_header=host)
+    counts, metrics = http.combine({3: measured}, endpoint_ids=(3,), count=2,
+                                   controller_elapsed_ns=1000000000)
+    run = _result()
+    run.update(run_id=token, procedure_id=contract.PROCEDURE, counts=counts, metrics=metrics,
+               resolved_inputs={'backend': 'knative', 'asset_manifest_sha256': source.manifest_sha256,
+                                'count': 2, 'frequency_hz': 5, 'application_worker_cpu': 1,
+                                'application_worker_memory': 1, 'application_endpoint_cpu': 0.5,
+                                'application_endpoint_memory': 0.5})
+    run['placements'][0].update(guest_name=publisher, runtime_node=publisher)
+    image = run['observed_images'][0]
+    command = ['--route', route, '--host-header', host, '--run-id', token,
+               '--publisher-id', publisher, '--count', '2', '--frequency-hz', '5']
+    container = {'Id': cid, 'Name': f'/knative-publisher-{token}-3',
+                 'Image': image['observed_image_id'],
+                 'Config': {'Image': image['staged_ref'], 'Cmd': command,
+                            'Labels': contract.labels(token)},
+                 'HostConfig': {'NetworkMode': 'host', 'NanoCpus': 500000000,
+                                'CpuQuota': 0, 'CpuPeriod': 0, 'Memory': 536870912},
+                 'State': {'Running': False, 'Status': 'exited', 'ExitCode': 0, 'OOMKilled': False}}
+    documents = {'measurements.json': {'publishers': {'3': measured},
+                                      'controller_elapsed_ns': 1000000000},
+                 'publishers.json': {'controller_elapsed_ns': 1000000000,
+                    'controller_window': 'before first start through last observed completion; includes RPCs',
+                    'start_policy': 'all prepared, then sequential controller-issued starts',
+                    'participants': [{'vm_id': 3, 'publisher_id': publisher, 'container_id': cid}]},
+                 'service.final.json': {'metadata': {'name': 'image-classification',
+                    'namespace': 'continuum-' + token, 'labels': contract.labels(token)},
+                    'status': {'url': 'http://' + host}},
+                 'publisher-3.created.json': copy.deepcopy(container),
+                 'publisher-3.final.json': copy.deepcopy(container)}
+    streams = {'publisher-3.stdout': raw, 'publisher-3.stderr': b''}
+    if change is not None:
+        change(run, documents, streams)
+    artifacts = {}
+    for role, value in {**{key: json.dumps(value).encode() for key, value in documents.items()},
+                        **streams}.items():
+        (directory / role).write_bytes(value)
+        artifacts[role] = role
+    result_bundle.write_result_bundle(directory, result=run, expected_artifact_roles=tuple(artifacts),
+                                      artifact_paths=artifacts)
+    return source
+
+
+def selection_fixture(root, analysis, *, flower=False, run_id="pilot-01",
+                      case_id="r01-f05-cloud-ep1"):
+    """Synthetic pinned inputs exercise admission; no actual producer/backend claim."""
+    run, metadata = fixture(root / "bundle", run_id=run_id)
+    case = next(c for c in analysis.catalog()["cases"] if c["case"] == case_id)
+    protocol = {"case": case["case"], "source_sha256": case["current_source_SHA256"],
+                "decisions": case["required_decisions"], "worker_processes": 4,
+                "configured_demand": metadata["configured_demand"],
+                "expected_component_counts": metadata["expected_component_counts"],
+                **{key: run[key] for key in ("resolved_inputs", "placements", "observed_images")}}
+
+    def receipt(name, value):
+        raw = json.dumps(value).encode()
+        (root / name).write_bytes(raw)
+        return {"path": name, "sha256": hashlib.sha256(raw).hexdigest()}
+
+    producers = {}
+    assets = ROOT / "application/image_classification/src/assets"
+    manifest_raw = (assets / "inputs.json").read_bytes() if flower else None
+    manifest = json.loads(manifest_raw) if flower else {}
+    if flower:
+        (root / "asset-manifest.json").write_bytes(manifest_raw)
+    for role in ("publisher", "subscriber"):
+        names = ([f"src/images/ILSVRC2012_val_{i:08d}.JPEG" for i in range(1, 61)]
+                 if role == "publisher" else ["src/model.tflite", "src/labels.txt"])
+        names.append(f"src/{role}.py")
+        files = {name: {"sha256": "e" * 64, "size": 1, "mode": "0644"} for name in names}
+        expected = {"kind": "ContinuumClassificationBuildInputs", "schema_version": 1,
+                    "role": role, "platform": "linux/amd64", "files": files,
+                    "producer_git": {"revision": "f" * 40}}
+        if flower:
+            files.clear()
+            files[f"src/{role}.py"] = {"sha256": "e" * 64, "size": 1, "mode": "0644"}
+            files["src/classification-inputs.json"] = {
+                "sha256": hashlib.sha256(manifest_raw).hexdigest(), "size": len(manifest_raw),
+                "mode": "0644"}
+            if role == "publisher":
+                files.update({image["context_path"]: {"sha256": image["sha256"],
+                    "size": image["bytes"], "mode": "0644"} for image in manifest["photos"]["images"]})
+                notice = (assets / "flower60.NOTICE.txt").read_bytes()
+                files["src/flower60.NOTICE.txt"] = {"sha256": hashlib.sha256(notice).hexdigest(),
+                                                  "size": len(notice), "mode": "0644"}
+            else:
+                for source in manifest["model_labels"]["sources"]:
+                    name = "model.tflite" if source["kind"] == "model" else "labels.txt"
+                    files["src/" + name] = {"sha256": source["member_sha256"],
+                                           "size": source["bytes"], "mode": "0644"}
+            expected.update(input_set=manifest["input_set"],
+                            asset_manifest_sha256=hashlib.sha256(manifest_raw).hexdigest())
+        expected_ref = receipt(role + "-expected.json", expected)
+        observed = {"kind": "ContinuumClassificationBuildObservation", "schema_version": 1,
+                    "role": role, "expected_sha256": expected_ref["sha256"], "status": "observed",
+                    "image": {key: run["observed_images"][0][key]
+                              for key in ("manifest_digest", "config_digest")}}
+        if flower:
+            observed.update(input_set=expected["input_set"],
+                            asset_manifest_sha256=expected["asset_manifest_sha256"])
+        producers[role] = {"expected": expected_ref,
+                           "observed": receipt(role + "-observed.json", observed),
+                           "producer_revision": "f" * 40, "files": files}
+        if flower:
+            producers[role]["asset_manifest"] = {"path": "asset-manifest.json",
+                                                  "sha256": expected["asset_manifest_sha256"]}
+    result_sha = hashlib.sha256((root / "bundle/result.json").read_bytes()).hexdigest()
+    evidence = {"run_id": run["run_id"], "result_sha256": result_sha,
+                "lock_sha256": run["lock_sha256"], "protocol": protocol}
+    chosen = {"protocol": protocol,
+              "protocol_sha256": hashlib.sha256(json.dumps(
+                  protocol, sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
+              "repetitions": 1, "metrics": ["service_ms", "rtt_ms", "load_percent"],
+              "runs": [{"directory": "bundle", "run_id": run["run_id"],
+                        "result_sha256": result_sha, "evidence": receipt("evidence.json", evidence),
+                        "producers": producers}]}
+    return {"schema_version": 1, "cases": {case["case"]: chosen}}, chosen
+
+
+def repin_producer(root, run, role, change, observed_change=None):
+    """Rewrite synthetic raw receipts consistently so admission negatives reach their target."""
+    reference = run["producers"][role]
+    expected_path = root / reference["expected"]["path"]
+    expected = json.loads(expected_path.read_bytes())
+    change(expected)
+    expected_path.write_text(json.dumps(expected))
+    reference["expected"]["sha256"] = hashlib.sha256(expected_path.read_bytes()).hexdigest()
+    reference["files"] = expected["files"]
+    observed_path = root / reference["observed"]["path"]
+    observed = json.loads(observed_path.read_bytes())
+    observed["expected_sha256"] = reference["expected"]["sha256"]
+    if observed_change:
+        observed_change(observed)
+    observed_path.write_text(json.dumps(observed))
+    reference["observed"]["sha256"] = hashlib.sha256(observed_path.read_bytes()).hexdigest()
+
+
+def http_producer_fixture(root, analysis):
+    """Reuse lightweight licensed-input metadata, changing only the fixed HTTP recipe roles."""
+    _selection, chosen = selection_fixture(root, analysis, flower=True)
+    run = chosen['runs'][0]
+    prefix = 'src/application/image_classification/src/'
+    for role, build_role, component in (
+        ('publisher', 'http_publisher', 'knative_publisher.py'),
+        ('subscriber', 'function', 'knative_function.py'),
+    ):
+        def change(expected, original=role, selected=build_role, program=component):
+            expected['role'] = selected
+            files = expected['files']
+            files[prefix + program] = files.pop('src/' + original + '.py')
+            files[prefix + 'knative_protocol.py'] = {'sha256': 'd' * 64, 'size': 1, 'mode': '0644'}
+        repin_producer(root, run, role, change,
+                       lambda observed, selected=build_role: observed.update(role=selected))
+    run['producers']['function'] = run['producers'].pop('subscriber')
+    images = copy.deepcopy(chosen['protocol']['observed_images'])
+    for image in images:
+        if image['role'] == 'subscriber':
+            image['role'] = 'function'
+    function = next(image for image in images if image['role'] == 'function')
+    images.extend(dict(function, role=role) for role in ('queue-proxy', 'pause'))
+    return run, images
+
+
+def combined_producer_fixture(root, analysis):
+    """Use only licensed-input fingerprints; no JPEGs or model bytes enter tests."""
+    _selection, chosen = selection_fixture(root, analysis, flower=True)
+    run = chosen['runs'][0]
+    subscriber = json.loads((root / run['producers']['subscriber']['expected']['path']).read_bytes())
+    policy = json.loads((root / 'asset-manifest.json').read_bytes())
+    def combine(expected):
+        expected['role'] = 'combined'
+        files = expected['files']
+        program = files.pop('src/publisher.py')
+        files.update(subscriber['files'])
+        del files['src/subscriber.py']
+        files['src/combined.py'] = program
+        for notice in policy['model_labels']['notice_binding']['files']:
+            files['src/notices/' + notice['path']] = {
+                'sha256': notice['sha256'], 'size': notice['bytes'], 'mode': '0644'}
+    repin_producer(root, run, 'publisher', combine,
+                  lambda observed: observed.update(role='combined'))
+    run['producers'] = {'combined': run['producers']['publisher']}
+    image = dict(chosen['protocol']['observed_images'][0], role='combined')
+    return run, [image]
+
+
+def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
+                            pin=True, emulation=True, memory=1.0, quota=0.5, token='b' * 32):
+    """Create a real owned lifecycle bundle over fake transport, without host or binary inputs."""
+    # Reuse the existing transport fixtures without coupling collection-time module imports.
+    # pylint: disable=too-many-locals,import-outside-toplevel
+    from modules.benchmarks.image_classification import paired_runtime, runtime, local_measurements
+    from tests.unit import test_paired_image_classification as paired_fixture
+    from tests.unit.test_local_image_classification import LocalDockerTranscript
+    run, _images = combined_producer_fixture(root, load_project('fastcontinuum-2023'))
+    prepared = paired_fixture.prepared_pair(local=True)
+    documents = _intent(json.loads(prepared.serialized)['payload']['settings'])
+    experiment, environment, _software = documents
+    for value, kind in zip(documents, ('Experiment', 'Environment', 'Software')):
+        value.update(schema_version=1, kind='Continuum' + kind)
+    experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
+    environment['provider']['config'].update(cpu_pin=pin, guest_release='22.04', netperf=False)
+    experiment['infrastructure']['network']['emulation'] = emulation
+    experiment['infrastructure']['clusters'][0]['resources']['vms']['spec'].update(
+        memory_gb=memory, cpu_quota=quota)
+    config = experiment['benchmark']['config']
+    config.update(application_endpoint_cpu=quota, application_endpoint_memory=quota)
+    for name, value in zip(('experiment', 'environment', 'software'), documents):
+        (root / (name + '.yaml')).write_text(yaml.safe_dump(value), encoding='utf-8')
+    prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+    deployment, staged, forwards = paired_fixture.deployment_inputs(prepared)
+    deployment.guest_release = '22.04'
+    directory = root / token
+    directory.mkdir(mode=0o700)
+    transcript = LocalDockerTranscript(staged)
+    with mock.patch.object(paired_runtime, 'capture', side_effect=transcript.capture):
+        evidence = runtime.run_benchmark(prepared.experiment, prepared.plan, deployment,
+                                         None, staged, forwards, directory)
+    (directory / 'experiment_lock.json').write_bytes(prepared.serialized)
+    completion = SimpleNamespace(run_id=str(UUID(token)), directory=directory,
+        lock_sha256=hashlib.sha256(prepared.serialized).hexdigest(), phase_completed='benchmark',
+        benchmark=evidence, cleanup='verified', primary_failure=None, teardown_failure=None)
+    runtime.finalize_result(completion)
+    result, _metadata, _rows = local_measurements.read_measurements(directory)
+    image, = result['observed_images']
+    repin_producer(root, run, 'combined', lambda _expected: None,
+        lambda observed: observed.update(image={key:image[key] for key in
+                                                ('manifest_digest', 'config_digest')}))
+    case = next(value for value in analysis.catalog()['cases'] if value['case'] == case_id)
+    policy = {'vm_cores':1, 'vm_memory_gib':memory, 'vm_cpu_quota':quota,
+              'application_cpu_millicores':int(quota * 1000),
+              'application_memory_bytes':int(quota * 2**30), 'cpu_pin':pin,
+              'guest_release':'22.04', 'network_emulation':emulation, 'wireless_preset':'4g',
+              'netperf':False, 'frequency_hz':5, 'duration_seconds':12}
+    protocol = {'case':case_id, 'source_sha256':case['current_source_SHA256'],
+                'decisions':case['required_decisions'], 'local_policy':policy,
+                **{key:result[key] for key in ('resolved_inputs', 'placements', 'observed_images')}}
+    raw = (directory / 'result.json').read_bytes()
+    pinned_result = hashlib.sha256(raw).hexdigest()
+    bound = {'run_id':result['run_id'], 'result_sha256':pinned_result,
+             'lock_sha256':result['lock_sha256'], 'protocol':protocol}
+    evidence_raw = json.dumps(bound).encode()
+    (root / 'evidence.json').write_bytes(evidence_raw)
+    selected = {'run_id':result['run_id'], 'directory':token, 'result_sha256':pinned_result,
+                'producers':run['producers'],
+                'evidence':{'path':'evidence.json',
+                            'sha256':hashlib.sha256(evidence_raw).hexdigest()}}
+    chosen = {'protocol':protocol, 'protocol_sha256':hashlib.sha256(json.dumps(
+                  protocol,sort_keys=True,separators=(',',':')).encode()).hexdigest(),
+              'repetitions':1, 'metrics':['local_processing_ms','local_latency_ms'],
+              'runs':[selected]}
+    return {'schema_version':1, 'cases':{case_id:chosen}}, chosen, directory
+
+
+def prefix_run(run, prefix):
+    """Keep independent synthetic runs in distinct contained subdirectories."""
+    result = copy.deepcopy(run)
+    result["directory"] = prefix + "/" + result["directory"]
+    result["evidence"]["path"] = prefix + "/" + result["evidence"]["path"]
+    for reference in result["producers"].values():
+        for key in ("expected", "observed", "asset_manifest"):
+            if key in reference:
+                reference[key]["path"] = prefix + "/" + reference[key]["path"]
+    return result

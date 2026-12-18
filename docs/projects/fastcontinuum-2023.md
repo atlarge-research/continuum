@@ -10,12 +10,12 @@ From the repository root, use a fresh report path. An empty selection `{"schema_
 
 ```sh
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json
-PYTHONPATH=. python3 -B -m unittest tests.unit.test_fastcontinuum_analysis tests.unit.test_ccgrid_analysis
+PYTHONPATH=. python3 -B -m unittest tests.unit.test_fastcontinuum_analysis tests.unit.test_fastcontinuum_scaling tests.unit.test_ccgrid_analysis
 ```
 
 ### Selection and receipts
 
-Choose the study protocol, metrics and repetitions **before** collection. Keep that decision and the observations that fill the following fields. See the [reader](../../projects/fastcontinuum-2023/analysis.py) and [fixture builders](../../tests/unit/test_fastcontinuum_analysis.py) for exact shapes.
+Choose the study protocol, metrics and repetitions **before** collection. Keep that decision and the observations that fill the following fields. See the [reader](../../projects/fastcontinuum-2023/analysis.py) and [fixture builders](../../tests/unit/fast_fixtures.py) for exact shapes.
 
 1. Map each catalog ID under `cases` to `protocol`, `protocol_sha256`, `repetitions`, `metrics` and `runs`. Hash the UTF-8 bytes of `json.dumps(protocol, sort_keys=True, separators=(",", ":"))` as raw SHA-256 hex. Use a nonempty metric list without duplicates.
 2. In `protocol` use the exact `case`, `source_sha256` from `current_source_SHA256` and `decisions` from `required_decisions`. Match `resolved_inputs`, `placements` and `observed_images` to every result. For MQTT add `expected_component_counts`, `configured_demand` and total positive integer `worker_processes` across all workers. Verify duration, frequency, concurrency, group and marginal counts. For HTTP substitute the catalog’s `selected_protocol` for those three MQTT fields. Local uses `local_policy` instead.
