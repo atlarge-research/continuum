@@ -140,7 +140,7 @@ write_files:
             addresses: [1.1.1.1, 8.8.8.8]
             search: []
 runcmd:
- - rm /etc/netplan/50-cloud-init.yaml
+ - rm -f -- /etc/netplan/50-cloud-init.yaml
  - netplan generate
  - netplan apply
 # written to /var/log/cloud-init-output.log

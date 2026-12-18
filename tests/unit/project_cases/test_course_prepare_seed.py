@@ -26,7 +26,7 @@ _ROOT = Path(__file__).resolve().parents[3]
 def _metadata():
     return {'schema_version': 1, 'status': 'ready', 'guest_user': 'new_login',
             'base_install_playbooks': ['stock'], 'base_install_fingerprints': [],
-            'base_recipe_inputs': {'registry': '127.0.0.1:5000', 'pinned_guest_seed_policy': 1,
+            'base_recipe_inputs': {'registry': '127.0.0.1:5000', 'pinned_guest_seed_policy': 2,
                                   'canonical_variables': {
                 'username': 'new_login', 'continuum_username': 'student',
                 'continuum_repo_root': '.', 'package': '1.27.0-2.1'}}}
@@ -340,8 +340,9 @@ class CoursePrepareSeedTests(unittest.TestCase):
         self.assertEqual(marker['guest_user'],
                          seed.qemu.orchestration_schema.guest_login_name(name))
         self.assertEqual(seed._source_digest(marker), seed.STOCK_SOURCE_SHA256)
-        # Native sealed stock donors already carry the canonical deployment seed policy.
+        self.assertEqual(marker['base_recipe_inputs']['pinned_guest_seed_policy'], 2)
         donor = deepcopy(marker)
-        donor['base_recipe_inputs']['pinned_guest_seed_policy'] = 1
         seed.compatible_metadata(donor, marker)
-        self.assertEqual(marker['base_recipe_inputs']['pinned_guest_seed_policy'], 1)
+        donor['base_recipe_inputs']['pinned_guest_seed_policy'] = 1
+        with self.assertRaisesRegex(ValueError, 'different baked course inputs'):
+            seed.compatible_metadata(donor, marker)

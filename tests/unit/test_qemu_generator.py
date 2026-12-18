@@ -88,7 +88,7 @@ class QemuGeneratorTests(unittest.TestCase):
             self.assertNotIn("private-", repr(keys))
 
     def test_pinned_seed_disables_password_and_embeds_only_its_own_host_key(self):
-        """The workload has a new first-boot identity and no password login."""
+        """First boot applies the workload address and pinned keys with no password login."""
         key = generate.HostKey("synthetic private key\n", "ssh-ed25519 TEST")
         self.assertNotIn("synthetic private key", repr(key))
         data = yaml.safe_load(generate._render_user_data(
@@ -103,6 +103,11 @@ class QemuGeneratorTests(unittest.TestCase):
         self.assertFalse(data["ssh_pwauth"])
         self.assertTrue(data["disable_root"])
         self.assertNotIn("chpasswd", data)
+        files = {row["path"]: row["content"] for row in data["write_files"]}
+        self.assertIn("192.0.2.2/16", files["/etc/netplan/new-config.yaml"])
+        self.assertIn("config: disabled", files["/etc/cloud/cloud.cfg.d/99-custom-networking.cfg"])
+        self.assertIn("rm -f -- /etc/netplan/50-cloud-init.yaml", data["runcmd"])
+        self.assertIn("netplan apply", data["runcmd"])
 
     def test_placement_preflight_rejects_unrenderable_limits_and_pins(self):
         """Invalid canonical settings fail with the affected VM and limit."""

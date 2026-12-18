@@ -1097,7 +1097,7 @@ def _expected_base_image_metadata(config, machines, raw_base_name, timezone=None
     if image.release != "20.04":
         recipe_inputs["guest_image"] = image.identity()
     if config.get("ssh_pinned_host_keys"):
-        recipe_inputs["pinned_guest_seed_policy"] = 1
+        recipe_inputs["pinned_guest_seed_policy"] = 2
     source_files = []
     if recipe_inputs["mahimahi_enabled"]:
         source = os.path.join(
@@ -2093,6 +2093,8 @@ rm -rf -- "$home/.ssh"
 rm -f -- /root/.ssh/authorized_keys /root/.ssh/authorized_keys2
 rm -f -- /etc/sudoers.d/90-cloud-init-users /etc/ssh/ssh_host_*
 cloud-init clean --logs
+# Drop the base address for next boot without changing the active SSH connection.
+rm -f -- /etc/netplan/new-config.yaml
 rm -rf -- /var/lib/cloud/seed /var/lib/cloud/instances /var/lib/cloud/instance /run/cloud-init
 printf 'uninitialized\n' > /etc/machine-id
 if [ ! -L /var/lib/dbus/machine-id ]; then rm -f -- /var/lib/dbus/machine-id; fi
@@ -2100,7 +2102,7 @@ if [ ! -L /var/lib/dbus/machine-id ]; then rm -f -- /var/lib/dbus/machine-id; fi
 
 
 def _seal_pinned_base(config, owner, name, ip):
-    """Retire the one-use base credentials through the pinned guest connection."""
+    """Retire the base credentials and static address through the pinned guest connection."""
     if not config.get("ssh_pinned_host_keys"):
         raise ValueError("Base sealing requires pinned SSH trust")
     login = orchestration_schema.guest_login_name(name)
@@ -2110,7 +2112,7 @@ def _seal_pinned_base(config, owner, name, ip):
         ssh=f"{login}@{ip}", timeout_seconds=60,
     )
     if output or errors:
-        raise RuntimeError(f"Cannot seal credentials of QEMU base {name}")
+        raise RuntimeError(f"Cannot seal QEMU base {name}")
 
 
 def _unlink_seed(path):

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shlex
 import shutil
 import tempfile
 from types import SimpleNamespace
@@ -302,6 +303,7 @@ class QemuRuntimeTests(unittest.TestCase):
             launch.config, (launch.owner,), 'base0_operator', timezone='Etc/UTC',
         )
         self.assertIn(_COMMON, {x['path'] for x in metadata['base_install_fingerprints']})
+        self.assertNotIn("pinned_guest_seed_policy", metadata["base_recipe_inputs"])
 
     def test_core_default_sources_reject_before_host_admission(self):
         with _installed_base_fixture() as (root, _experiment_value, _prepared, _recipes):
@@ -1419,19 +1421,24 @@ class QemuRuntimeTests(unittest.TestCase):
         ])
 
     def test_reviewed_base_cache_identity_ignores_only_the_controller_checkout(self):
+        """Old checkout paths cannot excuse a missing or obsolete seal policy."""
         source = Path(__file__).resolve().parents[2]
         qemu = runtime.qemu
         name = 'base0_operator'
         owner = runtime.Machine('local', True)
-        for version in ('none', 'v1.27.0', 'v1.35.0'):
-            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+        for version, release in (('none', '20.04'), ('none', '22.04'),
+                                 ('v1.27.0', '22.04'), ('v1.35.0', '22.04')):
+            with (
+                self.subTest(version=version, release=release),
+                tempfile.TemporaryDirectory() as directory,
+            ):
                 orchestrator = 'none' if version == 'none' else 'kubernetes'
-                config = {'base': str(source), 'username': 'operator',
-                          'infrastructure': {'guest_release': '22.04', 'base_path': '/allocation'},
+                config = {'base': str(source), 'username': 'operator', 'ssh_pinned_host_keys': True,
+                          'infrastructure': {'guest_release': release, 'base_path': '/allocation'},
                           'domains': {'software': {'modules': [
                               {'id': orchestrator, 'type': orchestrator, 'config': {}}]}}}
                 if version == 'none':
-                    recipe = runtime._common_recipe('22.04')
+                    recipe = runtime._common_recipe(release)
                 else:
                     selection = SimpleNamespace(config={'kube_version': version, 'image_pins': {
                         'pause': {'source_ref': 'registry.k8s.io/pause@sha256:'+'1'*64}}})
@@ -1461,14 +1468,25 @@ class QemuRuntimeTests(unittest.TestCase):
 
                 old = {**ready, 'base_recipe_inputs': {**inputs, 'canonical_variables': {
                     **variables, 'continuum_repo_root': str(source)}}}
-                response = {'status': 'ok', 'metadata_b64': base64.b64encode(
-                    json.dumps(old).encode()).decode()}
-                with patch.object(qemu, '_host_cache_operation', return_value=response):
-                    self.assertIsNone(qemu._base_image_cache_invalid_reason(
-                        original, (owner,), name, owner, expected=ready))
-                    self.assertEqual(qemu._base_image_cache_invalid_reason(
-                        relocated, (owner,), name, owner, expected=equivalent),
-                        'metadata base_recipe_inputs mismatch')
+                def reason(current, marker, expected):
+                    response = {'status': 'ok', 'metadata_b64': base64.b64encode(
+                        json.dumps(marker).encode()).decode()}
+                    with patch.object(qemu, '_host_cache_operation', return_value=response):
+                        return qemu._base_image_cache_invalid_reason(
+                            current, (owner,), name, owner, expected=expected)
+
+                self.assertEqual(inputs['pinned_guest_seed_policy'], 2)
+                self.assertEqual(reason(relocated, old, equivalent),
+                                 'metadata base_recipe_inputs mismatch')
+                for marker in (old, ready):
+                    self.assertIsNone(reason(original, marker, ready))
+                    stale = {**marker, 'base_recipe_inputs': dict(marker['base_recipe_inputs'])}
+                    stale['base_recipe_inputs']['pinned_guest_seed_policy'] = 1
+                    self.assertEqual(reason(original, stale, ready),
+                                     'metadata base_recipe_inputs mismatch')
+                    del stale['base_recipe_inputs']['pinned_guest_seed_policy']
+                    self.assertEqual(reason(original, stale, ready),
+                                     'metadata base_recipe_inputs mismatch')
 
                 dynamic = qemu.BaseRecipe(recipe.playbooks, {
                     **recipe.variables, 'marker': '{{ continuum_repo_root }}'})
@@ -1532,6 +1550,42 @@ class QemuRuntimeTests(unittest.TestCase):
             repo_root=Path(__file__).resolve().parents[2], username="operator_kubecontrol",
             base_recipes={"k8s": _recipe(recipe.playbooks, {})},
         )
+
+    def test_failed_base_seal_cannot_publish_a_ready_marker(self):
+        """The pinned base must drop its static address before any clone can start."""
+        qemu = runtime.qemu
+        with tempfile.TemporaryDirectory() as directory:
+            launch = runtime.plan(
+                _experiment(Path(directory)), (HostCapacity("local", (3, 11)),),
+                repo_root=Path(__file__).resolve().parents[2], username="operator",
+            )
+            owner, config = launch.owner, launch.config
+            config["ssh_pinned_host_keys"] = True
+            name = owner.base_names[0]
+            binding = qemu.BoundDomain("local", "base-uuid", name, ("disk", "seed"))
+            slot = qemu.orchestration_schema.normalized_base_name(name)
+            errors = ["rm: cannot remove /etc/netplan/new-config.yaml: Permission denied"]
+            with (
+                patch.object(qemu, "_select_base_image_rebuilds",
+                             return_value=([slot], [(owner, name, slot, "missing")])),
+                patch.object(qemu, "_domain_uuids", return_value=[]),
+                patch.object(qemu, "_owner_process",
+                             return_value=[(["Domain base created from /domain.xml"], [])]),
+                patch.object(qemu, "bind_new_domains", return_value=([binding], [])),
+                patch.object(qemu, "_inspect_local_domain", return_value=binding),
+                patch.object(qemu, "verify_pinned_guest"),
+                patch.object(owner, "process", side_effect=[[([], [])], [([], errors)]]) as process,
+                patch.object(qemu, "_write_base_image_metadata") as write,
+            ):
+                with self.assertRaisesRegex(RuntimeError, "Cannot seal"):
+                    qemu.base_image(config, (owner,), runner=Mock(), base_installer=Mock())
+            write.assert_not_called()
+            command = process.call_args.args[1]
+            self.assertEqual(command[:4], ["sudo", "-n", "sh", "-c"])
+            seal, = shlex.split(command[4])
+            netplan = [shlex.split(line) for line in seal.splitlines() if "netplan" in line]
+            self.assertEqual(netplan, [["rm", "-f", "--", "/etc/netplan/new-config.yaml"]])
+            self.assertNotIn("/etc/cloud/cloud.cfg.d", seal)
 
     def test_changed_installer_inputs_prevent_canonical_ready_publication(self):
         """An installer change cannot produce a ready marker for different bytes."""
