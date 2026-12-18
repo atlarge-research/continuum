@@ -1,5 +1,4 @@
 """Portable packaging tests use tiny generated source and binary fixtures only."""
-import hashlib
 import gzip
 import json
 import os
@@ -12,73 +11,7 @@ import zlib
 
 from modules.software.kubecontrol import archive
 from projects.columbo import artifacts
-
-
-def sha(raw):
-    return hashlib.sha256(raw).hexdigest()
-
-
-def create_candidate(root):
-    """Build the same pinned fixture for the packager and node admission."""
-    source = root / "work"
-    source.mkdir(mode=0o700)
-    fork = source / "source/fork"
-    fork.mkdir(parents=True)
-    rows = {}
-    for name, raw in (("LICENSE", b"source license\n"), (".hidden", b"hidden\n"),
-                      ("long/" + "x" * 110, b"long path\n")):
-        path = fork / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(raw)
-        path.chmod(0o644)
-        rows[name] = {"kind": "file", "mode": 0o644, "bytes": len(raw), "sha256": sha(raw)}
-    rows["long"] = {"kind": "directory", "mode": 0o755}
-    (fork / "long").chmod(0o755)
-    (fork / "link").symlink_to(".hidden")
-    rows["link"] = {"kind": "link", "link": ".hidden"}
-    (fork / "docs/LICENSES").mkdir(parents=True)
-    for name in ("docs", "docs/LICENSES"):
-        (fork / name).chmod(0o755)
-        rows[name] = {"kind": "directory", "mode": 0o755}
-    go_license = source / "go/LICENSE"
-    go_license.parent.mkdir()
-    go_license.write_bytes(b"Go license\n")
-    go_license.chmod(0o644)
-    go_row = {"kind": "file", "mode": 0o644, "bytes": 11, "sha256": sha(b"Go license\n")}
-    licenses = {"source": {"LICENSE": rows["LICENSE"], "docs/LICENSES": rows["docs/LICENSES"]},
-                "go": {"go/LICENSE": go_row}}
-    metadata = {}
-    for name, value in (("source-patched.json", rows), ("source-after.json", rows),
-                        ("licenses.json", licenses),
-                        ("toolchain-manifest.json", {"go/LICENSE": go_row})):
-        raw = (json.dumps(value, sort_keys=True) + "\n").encode()
-        (source / name).write_bytes(raw)
-        metadata[str(source / name)] = {"bytes": len(raw), "sha256": sha(raw)}
-    binaries = []
-    for role in artifacts.BINARY_ROLES:
-        path = fork / "_output/dockerized/bin/linux/amd64" / role
-        path.parent.mkdir(parents=True, exist_ok=True)
-        raw = (role + " fixture\n").encode()
-        path.write_bytes(raw)
-        path.chmod(0o755)
-        binaries.append({"path": str(path), "bytes": len(raw), "sha256": sha(raw),
-            "identity": list(artifacts.identity(path.stat())),
-            "CGO_ENABLED": "1" if role == "kubelet" else "0",
-            "ELF_needed_lines": ["fixture dynamic requirement"] if role == "kubelet" else []})
-    audit = {"verdict": "CLEAR_SOURCE_BUILD_FUNCTIONAL_CANDIDATE_ONLY", "root": str(source),
-        "source": {"commit": "1" * 40, "patch_sha256": "2" * 64,
-                   "epoch": "1794147200", "version": "fixture dirty derivative",
-                   "patched_equal_after": True, "source_notices": 2, "Go_notices": 1},
-        "metadata_descriptors": metadata,
-        "remaining_packaging_handoff": {"binary_receipt_projection": binaries}}
-    acceptance = {"source_functional_candidate_accepted": True,
-                  "actual_audit_sha256": sha(artifacts.canonical(audit)),
-                  "source_patch_sha256": "2" * 64}
-    (root / "audit.json").write_bytes(artifacts.canonical(audit))
-    (root / "acceptance.json").write_bytes(artifacts.canonical(acceptance))
-    candidate = artifacts.load_candidate(root / "audit.json", sha(artifacts.canonical(audit)),
-        root / "acceptance.json", sha(artifacts.canonical(acceptance)))
-    return source, candidate
+from tests.unit.node_artifact_fixtures import create_candidate, sha
 
 
 class ColumboArtifactTests(unittest.TestCase):

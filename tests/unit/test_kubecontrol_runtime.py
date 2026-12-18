@@ -5,7 +5,6 @@
 import copy
 from dataclasses import replace
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -27,30 +26,15 @@ from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from modules.software.kubecontrol import descriptor, runtime
 from modules.software.kubecontrol.node_artifact import NodeArtifact
-from tests.unit import test_kubecontrol_inputs, test_scoped_software
+from projects.columbo import artifacts
+from tests.unit import test_scoped_software
+from tests.unit.kubernetes_fixtures import (
+    APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_config, control_options,
+)
+from tests.unit.node_artifact_fixtures import ROLE, node_archive, node_checker, save_manifest
 
 ROOT = Path(__file__).resolve().parents[2]
-ROLE = ROOT / "roles/resource_manager/kubecontrol_node"
-KUBECTL_TRACE = (
-    b'I1116 23:50:34.594472    8318 kubectl.go:32] '
-    b'%!s(int64=1794869434594450218) [CONTINUUM] 0400\n'
-    b'I1116 23:50:34.643012    8318 kubectl.go:38] '
-    b'%!s(int64=1794869434642997569) [CONTINUUM] 0402\n'
-)
-APPLY_JOB = 'kata-73c2507165794d8e81e6ceedd760c0f0-warmup'
-KUBECTL_APPLY_TRACE = (
-    b'I1117 06:20:51.719112   15846 kubectl.go:32] '
-    b'%!s(int64=1794892851719092642) [CONTINUUM] 0400\n'
-    b'I1117 06:20:52.389466   15846 apply.go:678] '
-    b'%!s(int64=1794892852389445687) [CONTINUUM] 0401 job='
-    + APPLY_JOB.encode() + b'\n'
-    b'I1117 06:20:52.408003   15846 kubectl.go:38] '
-    b'%!s(int64=1794892852407988645) [CONTINUUM] 0402\n'
-)
-SPEC = importlib.util.spec_from_file_location("kubecontrol_check_node",
-                                            ROLE / "files/check_node.py")
-CHECKER = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(CHECKER)
+CHECKER = node_checker()
 
 
 class KubecontrolRuntimeTests(unittest.TestCase):
@@ -81,14 +65,12 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                             {role: "b" * 64 for role in CHECKER.ROLES}, {})
 
     def test_actual_resolved_artifact_reaches_dispatch_base_recipe_and_thin_prepare(self):
-        inputs = test_kubecontrol_inputs.KubecontrolInputTests()
-        self.addCleanup(inputs.doCleanups)
-        module, record, option = inputs.fixture()
+        record, option = node_archive(self)
         version = 'v1.27.0-16+abc.r03corr1'
         record['source']['version'] = "KUBE_GIT_VERSION='" + version + "'\n"
-        inputs.save_manifest(module, record, option)
+        save_manifest(record, option)
         directory = Path(option['archive']).parent
-        options = {**inputs.options(), 'node_artifact': option}
+        options = {**control_options(), 'node_artifact': option}
         documents = {
             'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
                             'provider': {'name': 'qemu', 'config': {
@@ -129,7 +111,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         self.assertEqual(recipe.variables['rm_kubecontrol_node_archive_sha256'], option['sha256'])
         self.assertEqual(recipe.variables['rm_kubecontrol_node_expected_version'], version)
         self.assertEqual(set(json.loads(recipe.variables['rm_kubecontrol_node_members_json'])),
-                         set(module.NODE_ROLES))
+                         set(artifacts.NODE_ROLES))
         context = SimpleNamespace(selection=selection)
         prepared = object()
         with mock.patch.object(runtime.kubernetes, 'prepare', return_value=prepared) as backend:
@@ -182,8 +164,7 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                 self.assertIn(str(source), closure)
 
     def test_runtime_keeps_identity_and_custom_selection_during_prepare_and_preflight(self):
-        helper = test_kubecontrol_inputs.KubecontrolInputTests()
-        selection = SimpleNamespace(config=helper.resolve(helper.options()))
+        selection = SimpleNamespace(config=control_config(control_options()))
         context = SimpleNamespace(selection=selection)
         with mock.patch.object(runtime.kubernetes, "preflight") as preflight:
             runtime.preflight("experiment", "plan", selection, "actions")
@@ -240,9 +221,8 @@ class KubecontrolRuntimeTests(unittest.TestCase):
         fixture = test_scoped_software.ScopedSoftwareTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        inputs = test_kubecontrol_inputs.KubecontrolInputTests()
         selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
-                            config=inputs.resolve(inputs.options()))
+                            config=control_config(control_options()))
         resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
                           if vm.vm_id in selection.assigned_vm_ids)
         actions = tuple(SimpleNamespace(action=action) for action in
@@ -395,9 +375,7 @@ class NodeCheckerTests(unittest.TestCase):
 
 class NodeRoleTests(unittest.TestCase):
     def test_real_local_ansible_elf_failure_precedes_stop_and_cleans_private_stage(self):
-        helper = test_kubecontrol_inputs.KubecontrolInputTests()
-        self.addCleanup(helper.doCleanups)
-        _module, manifest, option = helper.fixture()
+        manifest, option = node_archive(self)
         executable = Path(os.sys.executable).with_name("ansible-playbook")
         self.assertTrue(executable.is_file(), "Qualified environment must provide Ansible")
         with tempfile.TemporaryDirectory() as directory:

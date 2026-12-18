@@ -33,7 +33,9 @@ from modules.benchmarks.empty_kata import runtime as kata_runtime, trace as kata
 from modules.benchmarks.empty_kata import descriptor as kata_descriptor
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit import test_kubecontrol_inputs, test_kubecontrol_runtime
+from tests.unit.kubernetes_fixtures import (
+    APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_options,
+)
 
 TOKEN = 'a'*32
 UID = 'a0000000-0000-0000-0000-000000000001'
@@ -53,7 +55,7 @@ CTR_WARNINGS = b''.join(
 
 
 def prepared(root):
-    options = test_kubecontrol_inputs.KubecontrolInputTests().options()
+    options = control_options()
     options.update(kube_deployment='call', cache_worker=True)
     docs = {
         'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
@@ -87,7 +89,7 @@ def operator_profiles(root, *, kata=False):
         profiles/'environment/local-qemu-cpupin-delete-on-exit.yaml')
     environment['provider']['config'].update(base_path=str(root/'runtime'), guest_release='22.04')
     software, _ = yaml_io.load_yaml_source(profiles/f'software/{template}.yaml')
-    options = test_kubecontrol_inputs.KubecontrolInputTests().options()
+    options = control_options()
     if kata:
         options['kata_artifact'] = {
             'archive': '/operator/kata.tar.xz',
@@ -887,14 +889,14 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             (kata_root/'benchmark').mkdir(parents=True)
             kata = kata_runtime._Run(kata_root, transport, r03.controller, r03.worker,
                 REF, PIN['config_digest'], {}, REF, 'software.module:kata')
-            kata.current = {'name': test_kubecontrol_runtime.APPLY_JOB}
+            kata.current = {'name': APPLY_JOB}
             apply_argv = ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
                           'apply', '-f', '-', '-o', 'json')
             for run, arguments, expected in (
                     (r03, ('python3', '-c', runtime._APPLY), r03.name),
-                    (kata, apply_argv, test_kubecontrol_runtime.APPLY_JOB)):
-                raw = test_kubecontrol_runtime.KUBECTL_APPLY_TRACE.replace(
-                    test_kubecontrol_runtime.APPLY_JOB.encode(), expected.encode())
+                    (kata, apply_argv, APPLY_JOB)):
+                raw = KUBECTL_APPLY_TRACE.replace(
+                    APPLY_JOB.encode(), expected.encode())
                 capture = runtime.execution.capture
                 def child(_argv, payload, timeout, error=raw, status=0, native_capture=capture):
                     return native_capture([sys.executable, '-I', '-B', '-c',
@@ -910,7 +912,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 for status, args, error in (
                         (7, arguments, raw), (0, arguments, raw+b'Error: mixed\n'),
                         (0, arguments, raw.replace(expected.encode(), b'foreign')),
-                        (0, arguments, test_kubecontrol_runtime.KUBECTL_TRACE),
+                        (0, arguments, KUBECTL_TRACE),
                         (0, ('/usr/bin/kubectl', 'get', 'pods'), raw)):
                     with patch.object(runtime.execution, 'capture',
                                       side_effect=lambda a, p, t, e=error, s=status, c=child:

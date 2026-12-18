@@ -1391,14 +1391,14 @@ class PilotExecutionTests(PilotCase):
     def kubecontrol_case(self):
         """Resolve an actual kubecontrol selection with explicit inert artifact pins."""
         from input.configuration.resolve_experiment import resolve_experiment
-        from tests.unit.test_kubecontrol_inputs import KubecontrolInputTests
+        from tests.unit.kubernetes_fixtures import control_options
         documents = {
             'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
                             'provider': {'name': 'qemu', 'config': {'base_path': str(self.base)}}},
             'software': {'kind': 'ContinuumSoftware', 'schema_version': 1, 'software': {
                 'modules': [{'id': 'columbo', 'type': 'kubecontrol',
                              'assign_to': {'match': {'tier': 'cloud'}},
-                             'config': KubecontrolInputTests().options()}]}},
+                             'config': control_options()}]}},
             'case': {'kind': 'ContinuumExperiment', 'schema_version': 1,
                      'use': {'environment': './environment.yaml', 'software': './software.yaml'},
                      'run': {'targets': ['infrastructure', 'software']},

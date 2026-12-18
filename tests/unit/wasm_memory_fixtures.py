@@ -16,7 +16,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
-from tests.unit import test_kube_kata_runtime
+from tests.unit.kubernetes_fixtures import kata_options
 
 ROOT = Path(__file__).resolve().parents[2]
 PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
@@ -107,7 +107,7 @@ def _binding_pods(run, offset, width, owner):
 
 
 def prepared(root, *, arm='runc-python'):
-    options = test_kube_kata_runtime.KubeKataRuntimeTests().options('runc', metrics=True)
+    options = kata_options('runc', metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
     documents = {
         'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,

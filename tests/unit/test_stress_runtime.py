@@ -21,7 +21,7 @@ from modules.benchmarks.execution import (
     BenchmarkExecution, BenchmarkFailure, CaptureFailure, capture,
 )
 from modules.benchmarks.result_bundle import load_result_bundle
-from tests.unit import test_kube_kata_runtime
+from tests.unit.kubernetes_fixtures import kata_options
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,7 +35,7 @@ PIN = {'source_ref': 'docker.io/ansk/empty@sha256:'
 
 def prepared(root):
     """Resolve real composed documents and the maintained runc/metrics provider."""
-    options = test_kube_kata_runtime.KubeKataRuntimeTests().options('runc', metrics=True)
+    options = kata_options('runc', metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
     documents = {
         'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,

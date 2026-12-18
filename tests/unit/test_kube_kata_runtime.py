@@ -24,7 +24,9 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import SoftwareContext, load_software_runtimes, software_action_groups
 from modules.software.kubecontrol.node_artifact import NodeArtifact
-from tests.unit import test_kubecontrol_inputs, test_scoped_software
+from tests.unit import test_scoped_software
+from tests.unit.kubernetes_fixtures import kata_options
+from tests.unit.node_artifact_fixtures import node_archive, save_manifest
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -34,31 +36,9 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         from modules.software.kube_kata import descriptor, runtime
         return descriptor, runtime
 
-    def options(self, runtime="kata-qemu", metrics=False):
-        options = {**test_kubecontrol_inputs.KubecontrolInputTests().options(), "runtime": runtime,
-                   "runtime_filesystem": "overlayfs"}
-        if runtime in ("kata-qemu", "kata-fc"):
-            options["kata_artifact"] = {"archive": "/private/kata.tar.xz", "sha256":
-                "266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26"}
-            options["image_pins"]["jaeger"] = {
-                "source_ref": "jaegertracing/all-in-one@sha256:"
-                              "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
-                "config_digest": "sha256:"
-                                 "fff73fa2c692ad543c12e1a356e6f6783d60858430e08841eb3cccb04d8bf1f6"}
-        if runtime == 'kata-fc':
-            options['runtime_filesystem'] = 'devmapper'
-        if metrics:
-            options["resource_metrics"] = {"kubelet_insecure_tls": True}
-            options["image_pins"]["metrics-server"] = {
-                "source_ref": "registry.k8s.io/metrics-server/metrics-server@sha256:"
-                              "78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a",
-                "config_digest": "sha256:"
-                                 "48d9cfaaf3904a3821b1e71e50d7cbcf52fb19d5286c59e0f86b1389d189b19c"}
-        return options
-
     def selection(self, runtime="kata-qemu"):
         descriptor, _runtime = self.modules()
-        config = descriptor.DESCRIPTOR.resolve_options(self.options(runtime), "fixture", "config")
+        config = descriptor.DESCRIPTOR.resolve_options(kata_options(runtime), "fixture", "config")
         return SimpleNamespace(id="maintained-kata", config=config, assigned_vm_ids=(1, 2))
 
     def test_first_runtime_has_exact_kubernetes_subset_and_worker_only_jaeger(self):
@@ -83,13 +63,13 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         for update in ({"runtime": "kata-fc"}, {"runtime_filesystem": "foreign"},
                        {"kata_artifact": {"archive": "relative", "sha256": "a" * 64}}):
             with self.subTest(update=update), self.assertRaises(ValueError):
-                descriptor.DESCRIPTOR.resolve_options({**self.options(), **update}, "x", "config")
-        options = self.options()
+                descriptor.DESCRIPTOR.resolve_options({**kata_options(), **update}, "x", "config")
+        options = kata_options()
         options["image_pins"]["jaeger"]["source_ref"] = "jaegertracing/all-in-one:1.47"
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
-        options = self.options("runc")
-        options["kata_artifact"] = self.options()["kata_artifact"]
+        options = kata_options("runc")
+        options["kata_artifact"] = kata_options()["kata_artifact"]
         with self.assertRaises(ValueError):
             descriptor.DESCRIPTOR.resolve_options(options, "x", "config")
 
@@ -106,7 +86,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertEqual(fc.software[0].config['runtime_filesystem'], 'devmapper')
         descriptor, _runtime = self.modules()
         with self.assertRaises(ValueError):
-            descriptor.DESCRIPTOR.resolve_options({**self.options('runc'),
+            descriptor.DESCRIPTOR.resolve_options({**kata_options('runc'),
                 'runtime_filesystem': 'devmapper'}, 'x', 'config')
 
     def test_normal_software_dispatch_rejects_firecracker_benchmark_before_effects(self):
@@ -125,13 +105,11 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 prepare.assert_not_called()
 
     def resolved(self, arm="kata-qemu", metrics=False, *, extra_options=None):
-        helper = test_kubecontrol_inputs.KubecontrolInputTests()
-        self.addCleanup(helper.doCleanups)
-        module, record, option = helper.fixture()
+        record, option = node_archive(self)
         record["source"]["version"] = "KUBE_GIT_VERSION='v1.27.0'\n"
-        helper.save_manifest(module, record, option)
+        save_manifest(record, option)
         directory = Path(option["archive"]).parent
-        options = {**self.options(arm, metrics), "node_artifact": option, **(extra_options or {})}
+        options = {**kata_options(arm, metrics), "node_artifact": option, **(extra_options or {})}
         documents = {
             "environment": {"kind": "ContinuumEnvironment", "schema_version": 1,
                             "provider": {"name": "qemu", "config": {
@@ -163,7 +141,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                         {**capacity, 'controller_args': {}}, None):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'pod_capacity'):
                 descriptor.DESCRIPTOR.resolve_options(
-                    {**self.options('runc'), 'pod_capacity': invalid}, 'fixture', 'config')
+                    {**kata_options('runc'), 'pod_capacity': invalid}, 'fixture', 'config')
         fixture, _runtime, context = self.prepared_context('runc')
         kube = runtime.kubecontrol.kubernetes
         assets = SimpleNamespace(authority=fixture.authority, flannel_manifest='',
@@ -331,7 +309,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             self.assertEqual(phase.actions[-1].action.vm_ids, (1,))
             image, = (image for image in phase.images if image.role == "metrics-server")
             self.assertEqual(image.target_vm_ids, (1, 2))
-            bad = self.options(arm, metrics=True)
+            bad = kata_options(arm, metrics=True)
             for change in ({"kubelet_insecure_tls": 1}, {"unknown": True}, {}):
                 with self.subTest(arm=arm, option=change), self.assertRaises(ValueError):
                     descriptor.DESCRIPTOR.resolve_options(
@@ -513,7 +491,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                          "rm_kata_containers_use_overlayfs": True,
                          "rm_kata_containers_archive": str(archive),
                          "rm_kata_containers_archive_sha256":
-                             self.options()["kata_artifact"]["sha256"],
+                             kata_options()["kata_artifact"]["sha256"],
                          "rm_kata_containers_jaeger_image_ref": "127.0.0.1:5000/jaeger@sha256:"
                              "232e9d012ed3d9cffd304b74539e4c8792cee70042283de9975d9195578541bf",
                          "rm_kata_containers_owner": "software.module:owned",
@@ -576,7 +554,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                          'rm_kata_containers_use_overlayfs': True,
                          'rm_kata_containers_archive': '/inert/not-used.tar.xz',
                          'rm_kata_containers_archive_sha256':
-                             self.options()['kata_artifact']['sha256'],
+                             kata_options()['kata_artifact']['sha256'],
                          'rm_kata_containers_owner': 'software.module:owned',
                          'rm_kata_containers_guest_uuid': '00000000-0000-0000-0000-000000000002',
                          'rm_kata_containers_jaeger_container_name':
@@ -654,7 +632,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         fixture = test_scoped_software.ScopedSoftwareTests()
         fixture.setUp()
         self.addCleanup(fixture.doCleanups)
-        options = descriptor.DESCRIPTOR.resolve_options(self.options(arm, metrics),
+        options = descriptor.DESCRIPTOR.resolve_options(kata_options(arm, metrics),
                                                          "fixture", "config")
         selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
                             config=options)
