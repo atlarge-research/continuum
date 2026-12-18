@@ -448,11 +448,61 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
         "",
     ]
 
+    def test_scoped_success_logs_only_the_complete_recap_in_native_order(self):
+        """Keep both final rows in the success log without task values or warning contents."""
+        header = self.RESCUED_PLAY[-3]
+        first = self.RESCUED_PLAY[-2].replace("rescued=1", "rescued=0").rstrip()
+        second = first.replace("vm_1", "vm_2")
+        stdout = ["TASK [private] ===========", "secret value", "", header, second, first, ""]
+        stderr = ["[WARNING]: Could not match supplied host pattern, ignoring: edges"]
+        with self.assertLogs(level="DEBUG") as logged:
+            infrastructure_ansible.check_output((stdout, stderr), expected_hosts=("vm_1", "vm_2"))
+        self.assertEqual(logged.output, [f"INFO:root:{header}\n{second}\n{first}"])
+
+    def test_scoped_zero_status_still_requires_exact_host_outcomes(self):
+        """A missing, ambiguous or incomplete final recap cannot prove success."""
+        header = self.RESCUED_PLAY[-3]
+        row = self.RESCUED_PLAY[-2].replace("rescued=1", "rescued=0")
+        other = row.replace("vm_1", "vm_2")
+        for stdout in (
+            [], ["skipping: no hosts matched"], [header], [row], [header, other],
+            [header, row, other], [header, row, row], [header, header, row],
+            ["PLAY RECAP", header, row], [header, row, "footer"],
+            [header, "vm_1 : ok=1 failed=0"], [header, row.replace("ignored=0", "ignored=1")],
+            [header, self.RESCUED_PLAY[-2]], ["...ignoring", header, row],
+            ["fatal: [vm_1]: F\x1b[31mAILED! =>", header, row],
+        ):
+            with (self.subTest(stdout=stdout), self.assertLogs(level="ERROR"),
+                  self.assertRaises(SystemExit)):
+                infrastructure_ansible.check_output((stdout, []), expected_hosts=("vm_1",))
+        with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit):
+            infrastructure_ansible.check_output(
+                ([header, row], []), expected_hosts=("vm_1", "vm_2"),
+            )
+
+    def test_scoped_software_rejects_an_incomplete_zero_status_play(self):
+        """The normal execution path supplies the admitted aliases even without rescue."""
+        executor = mock.Mock()
+        row = self.RESCUED_PLAY[-2].replace("rescued=1", "rescued=0")
+        executor.process.return_value = [([self.RESCUED_PLAY[-3], row], [])]
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "play.yml").write_text("---\n[]\n", encoding="utf-8")
+            runner = infrastructure_ansible.AnsibleRunner(
+                {"base": directory, "infrastructure": {"base_path": directory}}, (executor,),
+            )
+            with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit):
+                runner.run_scoped_playbook("play.yml", "/private/inventory", ("vm_1", "vm_2"),
+                                           "/private/known_hosts")
+
     def test_scoped_recap_accepts_a_rescued_failure_for_the_exact_host(self):
         output = self.RESCUED_PLAY
-        infrastructure_ansible.check_output((output, []), expected_hosts=("vm_1",))
-        with self.assertLogs(level="ERROR"), self.assertRaises(SystemExit):
-            infrastructure_ansible.check_output((output, []))
+        infrastructure_ansible.check_output(
+            (output, []), expected_hosts=("vm_1",), allow_rescued=True,
+        )
+        for hosts in ((), ("vm_1",)):
+            with (self.subTest(hosts=hosts), self.assertLogs(level="ERROR"),
+                  self.assertRaises(SystemExit)):
+                infrastructure_ansible.check_output((output, []), expected_hosts=hosts)
 
     def test_failed_or_unreachable_hosts_are_never_warning_continuations(self):
         """A warning or successful rescue must not mask another host's failure."""
@@ -468,7 +518,9 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
             ):
                 with (self.subTest(failure=failure, error=error), self.assertLogs(level="ERROR"),
                       self.assertRaises(SystemExit)):
-                    infrastructure_ansible.check_output((output, error), expected_hosts=("vm_1",))
+                    infrastructure_ansible.check_output(
+                        (output, error), expected_hosts=("vm_1",), allow_rescued=True,
+                    )
 
     def test_scoped_playbook_checks_native_status_even_after_rescue(self):
         stdout = "\n".join(self.RESCUED_PLAY).encode()
@@ -522,7 +574,9 @@ class AnsibleCheckOutputDiagnosticsTests(unittest.TestCase):
             with self.subTest(candidate=candidate, hosts=hosts), self.assertLogs(
                 level="ERROR"
             ), self.assertRaises(SystemExit):
-                infrastructure_ansible.check_output((candidate, []), expected_hosts=hosts)
+                infrastructure_ansible.check_output(
+                    (candidate, []), expected_hosts=hosts, allow_rescued=True,
+                )
 
     def test_long_failure_keeps_fatal_diagnostic_and_recap_in_both_error_branches(self):
         output = ([f'completed task {index}' for index in range(100)]

@@ -37,7 +37,7 @@ from modules.pilot_execution import (
     _trusted_ancestors,
     run_pilot,
 )
-from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case
+from tests.unit.pilot_fixtures import PilotCase, SuccessfulBenchmark, pilot_case, successful_play
 
 
 class PilotExecutionTests(PilotCase):
@@ -332,7 +332,7 @@ class PilotExecutionTests(PilotCase):
             self.assertIn('/ansible-python', host['ansible_python_interpreter'])
             self.assertFalse(check)
             self.assertTrue(allow_rescued)
-            return [], []
+            return successful_play()
         with patch.object(pilot_execution, 'AnsibleRunner') as runner:
             runner.return_value.run_scoped_playbook.side_effect = common
             installer = _base_installer(self.launch, self.evidence, self.bundle,
@@ -1302,7 +1302,7 @@ class PilotExecutionTests(PilotCase):
             self.assertEqual(known_hosts, "/private/known_hosts")
             self.assertFalse(check)
             self.assertTrue(allow_rescued)
-            return [], []
+            return successful_play()
 
         with patch("modules.pilot_execution.AnsibleRunner") as runner:
             runner.return_value.run_scoped_playbook.side_effect = capture

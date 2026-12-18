@@ -18,6 +18,7 @@ from modules.infrastructure.qemu.descriptor import DESCRIPTOR
 from modules.infrastructure.qemu import runtime
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules import pilot_execution
+from tests.unit.pilot_fixtures import successful_play
 from tests.unit.test_qemu_runtime import _experiment
 
 
@@ -84,7 +85,7 @@ class QemuGuestImagesTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(
             pilot_execution, "_python_installation", side_effect=install,
         ), patch.object(pilot_execution, "AnsibleRunner") as runner:
-            runner.return_value.run_scoped_playbook.return_value = ([], [])
+            runner.return_value.run_scoped_playbook.return_value = successful_play()
             name, = launch.owner.base_names
             base = pilot_execution._base_installer(launch, Path(temporary), None, Mock())
             base(launch.owner, name, launch.owner.base_ips[0],

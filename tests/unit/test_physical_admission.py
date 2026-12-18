@@ -17,6 +17,7 @@ from infrastructure import ansible as infrastructure_ansible
 from infrastructure import infrastructure as infrastructure_module
 from infrastructure import machine as machine_module
 from infrastructure.machine import Machine
+from tests.unit.pilot_fixtures import successful_play
 
 
 class PhysicalPythonAdmissionTests(unittest.TestCase):
@@ -154,10 +155,11 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
     def test_scoped_playbook_pins_builtin_without_ambient_collection_paths(self):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
             "ANSIBLE_STDOUT_CALLBACK": "hostile", "ANSIBLE_COLLECTIONS_PATH": "/ambient",
+            "ANSIBLE_FORCE_COLOR": "1", "ANSIBLE_NOCOWS": "0", "ANSIBLE_LOG_PATH": "/ambient",
         }):
             pathlib.Path(directory, "play.yml").write_text("---\n[]\n")
             executor = mock.Mock()
-            executor.process.return_value = [(["PLAY RECAP"], [])]
+            executor.process.return_value = [successful_play()]
             runner = infrastructure_ansible.AnsibleRunner(
                 {"base": directory, "infrastructure": {"base_path": directory}}, (executor,),
             )
@@ -166,6 +168,11 @@ class PhysicalPythonAdmissionTests(unittest.TestCase):
             environment = executor.process.call_args.kwargs["env"]
         self.assertEqual(environment["ANSIBLE_STDOUT_CALLBACK"], "ansible.builtin.default")
         self.assertNotIn("ANSIBLE_COLLECTIONS_PATH", environment)
+        self.assertNotIn("ANSIBLE_LOG_PATH", environment)
+        self.assertEqual(environment["ANSIBLE_NOCOWS"], "1")
+        self.assertEqual(environment["ANSIBLE_NOCOLOR"], "1")
+        self.assertEqual(environment["ANSIBLE_FORCE_COLOR"], "0")
+        self.assertIs(executor.process.call_args.kwargs["report_nonzero"], True)
 
     def test_probe_redirects_keep_head_and_record_each_hop(self):
         import ast

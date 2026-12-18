@@ -613,13 +613,12 @@ class AnsibleRunner:
         environment["ANSIBLE_HOST_KEY_CHECKING"] = "True"
         environment["ANSIBLE_SSH_ARGS"] = shlex.join(scoped_ssh_options(known_hosts))
         self._scoped_callback(environment)
-        options = {}
-        if allow_rescued:
-            environment.update(ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0")
-            options["report_nonzero"] = True
-        result = self._executor.process(self.config, command, env=environment, **options)[0]
+        environment.update(ANSIBLE_NOCOLOR="1", ANSIBLE_FORCE_COLOR="0", ANSIBLE_NOCOWS="1")
+        result = self._executor.process(
+            self.config, command, env=environment, report_nonzero=True,
+        )[0]
         if check:
-            check_output(result, expected_hosts=host_aliases if allow_rescued else ())
+            check_output(result, expected_hosts=host_aliases, allow_rescued=allow_rescued)
         return result
 
     def run_command(self, command, check=True, shell=False, env=None, *, timeout_seconds=None):
@@ -751,8 +750,8 @@ class AnsibleRunner:
 
 _PLAY_RECAP = re.compile(r"PLAY RECAP \*+")
 _RECAP_HOST = re.compile(
-    r"(vm_[1-9][0-9]*)\s+:\s+ok=[0-9]+\s+changed=[0-9]+\s+unreachable=0\s+failed=0"
-    r"\s+skipped=[0-9]+\s+rescued=([0-9]+)\s+ignored=0"
+    r"(vm_[1-9][0-9]*) +: +ok=[0-9]+ +changed=[0-9]+ +unreachable=0 +failed=0"
+    r" +skipped=[0-9]+ +rescued=([0-9]+) +ignored=0"
 )
 _FAILED_HOST = re.compile(r"fatal: \[(vm_[1-9][0-9]*)\]: FAILED! =>(?:\s|$)")
 _RECAP_FAILURE = re.compile(
@@ -769,49 +768,45 @@ def has_failed_hosts(lines, *, expected_hosts=()):
             return True
         if "FAILED!" in plain:
             failed = True
-    return failed and not (expected_hosts and _rescued_play(lines, expected_hosts))
+    return failed and not (expected_hosts and _scoped_recap(lines, expected_hosts))
 
 
-def _rescued_play(output, expected_hosts):
-    """Reconcile native failure events with the final recap for the admitted aliases."""
+def _scoped_recap(output, expected_hosts):
+    """Return only the native recap after reconciling all admitted hosts and failures."""
     seen_failures = dict.fromkeys(expected_hosts, 0)
     recap = {}
-    in_recap = False
+    header = None
     for line in output:
+        if "\x1b" in line or "UNREACHABLE!" in line or line.lstrip().startswith("...ignoring"):
+            return ()
         line = line.rstrip()
         if not line:
             continue
-        if _PLAY_RECAP.fullmatch(line):
-            if in_recap:
-                return False
-            in_recap = True
-            continue
-        if in_recap:
+        if line.lstrip().startswith("PLAY RECAP"):
+            if header or not _PLAY_RECAP.fullmatch(line):
+                return ()
+            header = line
+        elif header:
             row = _RECAP_HOST.fullmatch(line)
             if row is None:
-                return False
+                return ()
             host, rescued = row.groups()
             if host in recap or rescued != str(seen_failures.get(host)):
-                return False
-            recap[host] = rescued
-        elif "UNREACHABLE!" in line or line.lstrip().startswith("...ignoring"):
-            return False
+                return ()
+            recap[host] = line
         elif "FAILED!" in line:
             failure = _FAILED_HOST.match(line)
             if failure is None or line.count("FAILED!") != 1 or failure[1] not in seen_failures:
-                return False
+                return ()
             seen_failures[failure[1]] += 1
-    return recap.keys() == seen_failures.keys()
+    return (header, *recap.values()) if header and recap.keys() == seen_failures.keys() else ()
 
 
-def check_output(out, *, expected_hosts=()):
-    """Check if an Ansible Playbook succeeded or failed
-    Shared by all files launching Ansible playbooks
+def check_output(out, *, expected_hosts=(), allow_rescued=False):
+    """Check Ansible output and require an exact final recap for scoped guest plays.
 
-    Args:
-        output (list(str), list(str)): List of process stdout and stderr
-        expected_hosts: Enable native rescue validation only for an exact scoped inventory
-            with nonzero process status reported in stderr.
+    Scoped calls must report nonzero status in stderr. Only base installation may
+    accept task failures reconciled with native rescue counts for each host.
     """
     output, error = out
 
@@ -851,18 +846,12 @@ def check_output(out, *, expected_hosts=()):
         excerpt.extend(lines[-20:])
         return excerpt
 
-    # Print summary of executioo times
-    summary = False
-    lines = [""]
-    for line in output:
-        if summary:
-            lines.append(line.rstrip())
-
-        if "==========" in line:
-            summary = True
-
-    if lines != [""]:
-        logging.debug("\n".join(lines))
+    if not expected_hosts:
+        # Legacy timing callbacks append their summary after a separator.
+        for index, line in enumerate(output):
+            if "==========" in line:
+                logging.debug("\n%s", "\n".join(item.rstrip() for item in output[index + 1:]))
+                break
 
     if error and (not _warnings_only(error) or has_failed_hosts(error)):
         failure_lines = ["Ansible command failed."]
@@ -874,7 +863,7 @@ def check_output(out, *, expected_hosts=()):
             failure_lines.extend(_tail(error))
         logging.error("\n".join(failure_lines))
         sys.exit(1)
-    if has_failed_hosts(output, expected_hosts=expected_hosts):
+    if has_failed_hosts(output, expected_hosts=expected_hosts if allow_rescued else ()):
         failure_lines = ["Ansible playbook reported FAILED!"]
         failure_lines.extend(_failed_stdout(output))
         if error:
@@ -882,6 +871,12 @@ def check_output(out, *, expected_hosts=()):
             failure_lines.extend(_tail(error))
         logging.error("\n".join(failure_lines))
         sys.exit(1)
+    if expected_hosts:
+        recap = _scoped_recap(output, expected_hosts)
+        if not recap:
+            logging.error("Invalid or missing Ansible recap for %s", ", ".join(expected_hosts))
+            sys.exit(1)
+        logging.info("%s", "\n".join(recap))
 
 
 def create_inventory_machine(config, machines, *, placement_backed=False):

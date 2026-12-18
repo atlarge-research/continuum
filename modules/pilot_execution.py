@@ -626,13 +626,13 @@ def _base_installer(launch, invocation_dir, bundle, progress):
                                           canonical_json(receipt) + b"\n", "base play output")
                 except BaseException as retention_error:
                     try:
-                        check_output(result, expected_hosts=(alias,))
+                        check_output(result, expected_hosts=(alias,), allow_rescued=True)
                     except BaseException as primary:
                         primary.add_note(
                             f"Base play output retention also failed: {retention_error}")
                         raise
                     raise
-                check_output(result, expected_hosts=(alias,))
+                check_output(result, expected_hosts=(alias,), allow_rescued=True)
 
     return install
 

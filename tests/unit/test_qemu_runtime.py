@@ -36,7 +36,7 @@ from modules.software.endpoint_runtime.descriptor import DESCRIPTOR as ENDPOINT
 from modules.software.kubernetes.descriptor import DESCRIPTOR as KUBERNETES
 from modules.software.kubernetes.runtime import base_recipe as kubernetes_base_recipe
 from modules.software.observability.descriptor import DESCRIPTOR as OBSERVABILITY
-from tests.unit.pilot_fixtures import pilot_case
+from tests.unit.pilot_fixtures import pilot_case, successful_play
 
 
 _COMMON = "playbooks/infrastructure/common_base_install.yml"
@@ -636,7 +636,7 @@ class QemuRuntimeTests(unittest.TestCase):
                 self.assertEqual(known, launch.config["ssh_known_hosts_file"])
                 self.assertFalse(check)
                 self.assertTrue(allow_rescued)
-                return [], []
+                return successful_play()
             installer = pilot_execution._base_installer(
                 launch, root, Mock(), pilot_execution._Progress(),
             )

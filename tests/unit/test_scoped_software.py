@@ -32,6 +32,7 @@ from modules.software.kubernetes.runtime_assets import (
     prepare_kubernetes_assets,
 )
 from resource_manager.kubernetes.kubernetes import check_scoped_nodes
+from tests.unit.pilot_fixtures import successful_play
 from tests.unit.scoped_software_fixtures import (
     ScopedSoftwareCase, flannel_fixture, node, software_case,
 )
@@ -581,7 +582,7 @@ class ScopedAnsibleCommandTests(unittest.TestCase):
         runner.config = {}
         runner.default_env = {"ANSIBLE_CONFIG": str(Path(runner.repo_root) / "ansible.cfg")}
         runner._executor = Mock()
-        runner._executor.process.return_value = [(["PLAY RECAP", "vm_1 : ok=1 failed=0"], [])]
+        runner._executor.process.return_value = [successful_play()]
         inventory = Path("/tmp/private/inventory.json")
         with patch.dict("os.environ", {"ANSIBLE_SSH_ARGS": "unsafe", "ANSIBLE_INVENTORY": "bad"}):
             runner.run_scoped_playbook(

@@ -23,6 +23,7 @@ from modules.infrastructure.qemu import runtime
 from modules import pilot_execution
 from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.deployment_state import GuestAllocation, GuestBinding
+from tests.unit.pilot_fixtures import successful_play
 from tests.unit.test_replay_lifecycle import spec
 from tests.unit import test_replay_evidence
 from tests.unit.test_qemu_runtime import (
@@ -137,7 +138,7 @@ class QemuReplayTests(unittest.TestCase):
 
         def inspect_inventory(_playbook, path, *_args, **_kwargs):
             inventories.append(json.loads(path.read_bytes()))
-            return [], []
+            return successful_play()
 
         with (
             tempfile.TemporaryDirectory() as directory,

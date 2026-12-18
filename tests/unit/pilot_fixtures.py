@@ -46,6 +46,12 @@ from tests.unit.scoped_software_fixtures import (
 from tests.unit.workload_fixtures import OrdinaryWorkload, pinned_classification
 
 
+def successful_play():
+    """Return fresh native play output for one admitted guest."""
+    return (["PLAY RECAP ****",
+             "vm_1 : ok=1 changed=0 unreachable=0 failed=0 skipped=0 rescued=0 ignored=0"], [])
+
+
 @dataclass(frozen=True)
 class SuccessfulBenchmark:
     """Fixture result returned only after benchmark success."""
