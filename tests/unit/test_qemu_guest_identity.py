@@ -4,18 +4,21 @@ from dataclasses import replace
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from infrastructure import ansible
+from infrastructure import ansible, orchestration_schema
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
-from input.configuration.resolved_experiment import Resource, VmSpec, freeze
+from input.configuration.resolved_experiment import (
+    ModuleSelection, Resource, Selector, VmSpec, freeze,
+)
 from modules.infrastructure.qemu.placement import Placement
+from modules.software.kubeedge.descriptor import DESCRIPTOR as KUBEEDGE
 
 
-def _placement(vm_id, owner, *, controller=False):
+def _placement(vm_id, owner, *, controller=False, tier="cloud"):
     tags = freeze({"role": "controller"} if controller else {})
-    resource = Resource(vm_id, "cluster", "cloud", 0, VmSpec(1, 1.0, 1.0, 0.0, 0.0), tags)
+    resource = Resource(vm_id, "cluster", tier, 0, VmSpec(1, 1.0, 1.0, 0.0, 0.0), tags)
     return Placement(resource, owner, ())
 
 
@@ -91,6 +94,11 @@ class QemuGuestIdentityTests(unittest.TestCase):
         self.assertEqual(local.cloud_controller_names, ["cloud_controller_operator"])
         self.assertEqual(local.cloud_names, ["cloud5_operator"])
         self.assertEqual(worker.cloud_ips_internal, ["192.168.100.3"])
+        self.assertEqual(
+            orchestration_schema.tier_vm_nodes_by_host((local, worker), "cloud"),
+            {"localhost": ["cloud_controller_operator", "cloud5_operator"],
+             "userworker": ["cloud4_operator"]},
+        )
         self.assertEqual(worker.base_names, ["base1_operator"])
 
     def test_detects_base_guest_address_collision_before_applying_rows(self):
@@ -122,3 +130,94 @@ class QemuGuestIdentityTests(unittest.TestCase):
                 qemu.set_placement_ip_names(_config(guest_middle=255, postfix_upper=3),
                                             [host], rows)
         self.assertEqual(host.cloud_names, [])
+
+
+class QemuTierTests(unittest.TestCase):
+    """Use a valid login that contains all three tier tokens on two hosts."""
+
+    login = "op_edge_endpoint_base_cloud"
+    alias = f"{login}workera"
+    cloud = f"base_cloud_kubeedge_np1_mm0_0_{login}"
+    edge = f"base_edge_kubeedge_np1_mm0_0_{login}"
+    endpoint = f"base_endpoint_np1_mm0_0_{login}"
+    remote_edge = f"base_edge_kubeedge_np1_mm0_1_{login}"
+
+    def setUp(self):
+        local = Machine("local", True)
+        peer = Machine(f"{self.login}@worker-a", False)
+        self.owners = (local, peer)
+        rows = (
+            _placement(1, local.name, controller=True),
+            _placement(2, local.name, tier="edge"),
+            _placement(3, local.name, tier="endpoint"),
+            _placement(4, peer.name, tier="edge"),
+        )
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = _config()
+        self.config.update(
+            username=self.login, mode="edge", tmp_dir=str(self.root), ssh_key="/fixture/id_rsa",
+            canonical_orchestrator=ModuleSelection(
+                "cluster", KUBEEDGE, Selector("hosts", ()), (1, 2, 4), freeze({}), freeze({}),
+            ),
+            domains={
+                "run": {"targets": ["infrastructure", "software"]},
+                "software": {"modules": [{"id": "cluster", "type": "kubeedge", "config": {}}]},
+            },
+        )
+        self.config["infrastructure"]["base_path"] = str(self.root)
+        qemu.set_placement_ip_names(self.config, self.owners, rows)
+
+    def test_owner_and_guest_inventories_bind_the_same_tier(self):
+        """Neither an account name nor the KubeEdge label can override the base tier."""
+        ansible.create_inventory_machine(self.config, self.owners, placement_backed=True)
+        ansible.create_inventory_vm(self.config, self.owners, placement_backed=True)
+        physical = (self.root / "inventory").read_text(encoding="utf-8")
+        self.assertCountEqual(
+            [(line.split()[0], field) for line in physical.splitlines()
+             for field in line.split()[1:] if field.startswith("base_")],
+            [("localhost", f"base_cloud={self.cloud}"), ("localhost", f"base_edge={self.edge}"),
+             (self.alias, f"base_edge={self.remote_edge}"),
+             ("localhost", f"base_endpoint={self.endpoint}")],
+        )
+        guests = (self.root / "inventory_vms").read_text(encoding="utf-8")
+        for tier, names in (("cloud", [self.cloud]), ("edge", [self.edge, self.remote_edge]),
+                            ("endpoint", [self.endpoint])):
+            section = guests.split(f"[base_{tier}]\n")[1].split("\n\n")[0]
+            self.assertEqual([line.split()[0] for line in section.splitlines()], names)
+
+    def test_missing_endpoint_base_cannot_borrow_a_cloud_slot(self):
+        """Fail before launch even when both remaining base names contain endpoint."""
+        local, _peer = self.owners
+        self.assertEqual(local.base_names.pop(), self.endpoint)
+        local.base_ips.pop()
+        with self.assertRaisesRegex(ValueError, "endpoint.*local"):
+            ansible.create_inventory_machine(self.config, self.owners, placement_backed=True)
+
+    def test_fresh_overlay_playbook_receives_each_owners_guests_and_bases(self):
+        """Create only the assigned overlays, including a controller without cloud workers."""
+        runner = Mock()
+        runner.run_playbook.return_value = ([], [])
+        with (
+            patch.object(qemu, "os_image"),
+            patch.object(qemu, "base_image"),
+            patch.object(qemu, "launch_vms"),
+        ):
+            qemu.start_vms(
+                self.config, self.owners, runner, placement_backed=True, fresh_workspace=True,
+            )
+        login, alias = self.login, self.alias
+        runner.run_playbook.assert_called_once_with(
+            "playbooks/infrastructure/qemu_create_vms.yml", inventory="machine",
+            env={"ANSIBLE_BECOME": "False"},
+            extra_vars={
+                "cloud_vm_nodes_by_host": {
+                    "localhost": [f"cloud_controller_{login}"], alias: [],
+                },
+                "cloud_base_image_by_host": {"localhost": self.cloud, alias: ""},
+                "edge_vm_nodes_by_host": {"localhost": [f"edge2_{login}"],
+                                          alias: [f"edge4_{login}"]},
+                "edge_base_image_by_host": {"localhost": self.edge, alias: self.remote_edge},
+                "endpoint_vm_nodes_by_host": {"localhost": [f"endpoint3_{login}"], alias: []},
+                "endpoint_base_image_by_host": {"localhost": self.endpoint, alias: ""},
+            },
+        )

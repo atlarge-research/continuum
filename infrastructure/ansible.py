@@ -896,6 +896,15 @@ def create_inventory_machine(config, machines, *, placement_backed=False):
     """
     logging.info("Generate Ansible inventory file for physical machines")
     infra_only = config_access.infra_only(config)
+
+    def base_for(machine, tier):
+        if infra_only:
+            return machine.base_names[0]
+        for name in machine.base_names:
+            if orchestration_schema.tier_from_base_name(name) == tier:
+                return name
+        raise ValueError(f"Missing {tier} base image for {machine.name}")
+
     if placement_backed:
         has_cloud = any(machine.cloud_controller or machine.clouds for machine in machines)
         has_edge = any(machine.edges for machine in machines)
@@ -949,9 +958,7 @@ def create_inventory_machine(config, machines, *, placement_backed=False):
                 if machine.cloud_controller + machine.clouds == 0:
                     continue
 
-                base = machine.base_names[0]
-                if not infra_only:
-                    base = [name for name in machine.base_names if "_cloud_" in name][0]
+                base = base_for(machine, "cloud")
 
                 if machine.is_local:
                     f.write(
@@ -985,9 +992,7 @@ cloud_controller=%i cloud_start=%i cloud_end=%i base_cloud=%s\n"
                 if machine.edges == 0:
                     continue
 
-                base = machine.base_names[0]
-                if not infra_only:
-                    base = [name for name in machine.base_names if "_edge_" in name][0]
+                base = base_for(machine, "edge")
 
                 if machine.is_local:
                     f.write(
@@ -1019,9 +1024,7 @@ edge_start=%i edge_end=%i base_edge=%s\n"
                 if machine.endpoints == 0:
                     continue
 
-                base = machine.base_names[0]
-                if not infra_only:
-                    base = [name for name in machine.base_names if "_endpoint" in name][0]
+                base = base_for(machine, "endpoint")
 
                 if machine.is_local:
                     f.write(

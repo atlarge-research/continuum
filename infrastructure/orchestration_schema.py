@@ -7,6 +7,9 @@ import string
 from typing import Dict, List
 
 
+_BASE_TIERS = ("cloud", "edge", "endpoint")
+
+
 def inventory_host_name(machine) -> str:
     """Return inventory host key for one physical machine.
 
@@ -120,51 +123,34 @@ def tier_base_image_by_host(machines, tier: str) -> Dict[str, str]:
     Returns:
         dict[str, str]: Mapping of inventory host to selected base image name.
     """
-    suffix_map = {
-        "cloud": "_cloud_",
-        "edge": "_edge_",
-        "endpoint": "_endpoint",
-    }
-    if tier not in suffix_map:
+    if tier not in _BASE_TIERS:
         raise ValueError("Unknown VM tier for base image mapping: %s" % (tier))
 
     base_by_host: Dict[str, str] = {}
-    suffix = suffix_map[tier]
     for machine in machines:
         host = inventory_host_name(machine)
-        matches = [name for name in machine.base_names if suffix in name]
+        matches = [name for name in machine.base_names if tier_from_base_name(name) == tier]
         if matches:
             base_by_host[host] = matches[0]
             continue
 
-        # Infra-only runs can still use legacy single-base naming like
-        # ``base0_<user>`` for a single-tier machine. In that case the tier is
-        # implied by the machine's scheduled VM counts rather than the base name.
+        # An infrastructure-only owner shares its one untyped base across occupied tiers.
+        base_by_host[host] = ""
+        if len(machine.base_names) != 1 or tier_from_base_name(machine.base_names[0]) is not None:
+            continue
         tier_count = {
             "cloud": getattr(machine, "cloud_controller", 0) + getattr(machine, "clouds", 0),
             "edge": getattr(machine, "edges", 0),
             "endpoint": getattr(machine, "endpoints", 0),
         }
-        if len(machine.base_names) == 1 and tier_count[tier] > 0:
+        if tier_count[tier] > 0:
             base_by_host[host] = machine.base_names[0]
-        else:
-            base_by_host[host] = ""
     return base_by_host
 
 
 def tier_from_base_name(base_name: str) -> str | None:
-    """Resolve VM tier from a normalized base image name.
-
-    Args:
-        base_name (str): Normalized base image name.
-
-    Returns:
-        str | None: Tier name (``cloud``, ``edge``, ``endpoint``) or None when unmatched.
-    """
-    if "base_cloud" in base_name:
-        return "cloud"
-    if "base_edge" in base_name:
-        return "edge"
-    if "base_endpoint" in base_name:
-        return "endpoint"
+    """Read only the leading base and tier tokens of a raw or normalized QEMU name."""
+    parts = base_name.split("_", 2)
+    if len(parts) >= 2 and parts[0] == "base" and parts[1] in _BASE_TIERS:
+        return parts[1]
     return None

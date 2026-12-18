@@ -186,11 +186,17 @@
         "inventory_host_name",
         "guest_login_name",
         "base_images_by_host",
-        "tier_vm_nodes_by_host"
+        "tier_vm_nodes_by_host",
+        "tier_base_image_by_host",
+        "tier_from_base_name"
       ],
-      "test_paths": ["tests/unit/test_orchestration_schema.py"],
-      "success": "deterministic inventory names, bounded guest users, and host groupings",
-      "failure": "invalid base names and missing tier mappings"
+      "test_paths": [
+        "tests/unit/test_orchestration_schema.py",
+        "tests/unit/test_qemu_guest_identity.py",
+        "tests/unit/test_qemu_runtime.py"
+      ],
+      "success": "bounded logins, exact base recipes and overlay maps per host and tier",
+      "failure": "unknown tiers fail and account suffixes cannot supply a missing base"
     },
     {
       "surface": "infrastructure/network.py",
@@ -249,11 +255,12 @@
     },
     {
       "surface": "infrastructure/ansible.py",
-      "functions": ["check_output", "has_failed_hosts", "create_inventory_vm", "generate_group_vars"],
+      "functions": ["check_output", "has_failed_hosts", "create_inventory_machine", "create_inventory_vm", "generate_group_vars"],
       "test_paths": [
         "tests/unit/test_continuum_runtime.py",
         "tests/unit/test_machine_diagnostics.py",
         "tests/unit/test_physical_admission.py",
+        "tests/unit/test_qemu_guest_identity.py",
         "tests/unit/test_role_contracts.py"
       ],
       "success": "inventory/group-vars generation uses canonical runtime data",

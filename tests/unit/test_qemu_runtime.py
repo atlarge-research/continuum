@@ -1499,17 +1499,21 @@ class QemuRuntimeTests(unittest.TestCase):
             "k8s": _recipe((cloud,), {}),
             "endpoint": _recipe((edge_client,), {}),
         }
-        launch = runtime.plan(
-            experiment, (HostCapacity("local", (3, 11)),), repo_root=Path(__file__).resolve().parents[2],
-            username="operator", base_recipes=recipes,
-        )
-        self.assertEqual(
-            {name: recipe.playbooks for name, recipe in launch.config["qemu_base_recipes"].items()},
-            {
-                "base_cloud_kubernetes_np1_mm0_0_operator": (cloud, _COMMON),
-                "base_endpoint_np1_mm0_0_operator": (edge_client, _COMMON),
-            },
-        )
+        for username in ("operator", "op_base_cloud", "op_base_edge"):
+            with self.subTest(username=username):
+                launch = runtime.plan(
+                    experiment, (HostCapacity("local", (3, 11)),),
+                    repo_root=Path(__file__).resolve().parents[2], username=username,
+                    base_recipes=recipes,
+                )
+                actual = launch.config["qemu_base_recipes"]
+                self.assertEqual(
+                    {name: recipe.playbooks for name, recipe in actual.items()},
+                    {
+                        f"base_cloud_kubernetes_np1_mm0_0_{username}": (cloud, _COMMON),
+                        f"base_endpoint_np1_mm0_0_{username}": (edge_client, _COMMON),
+                    },
+                )
 
     def test_explicit_binary_override_requires_its_source_before_admission(self):
         """An explicit override is module intent; a username cannot activate it."""
