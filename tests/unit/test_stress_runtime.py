@@ -95,6 +95,80 @@ def metric(name, *, pod=False, timestamp='2026-11-23T12:00:00Z', window='15s'):
     return result
 
 
+def worker_cpu(step=1):
+    """Model the worker kernel's three CPU rows in one boot."""
+    return {'boot_id': UID, 'boot_id_after': UID, 'ticks_per_second': 100,
+            'before_ns': step*100, 'after_ns': step*100+10,
+            'rows': [f'{name} {step*scale} 0 1 4 3 2 0 0 0 0'
+                     for name, scale in (('cpu', 2), ('cpu0', 1), ('cpu1', 1))]}
+
+
+class WorkerCpuTests(unittest.TestCase):
+    """Exercise guest accounting and the owner-side sampling interval."""
+
+    def test_worker_cpu_rejects_reboots_bad_rows_and_stale_accounting(self):
+        from modules.benchmarks.stress.runtime import worker_counters
+        previous = worker_counters(json.dumps(worker_cpu()), UID, None)
+        current = worker_cpu(2)
+        with self.assertRaisesRegex(ValueError, 'boot changed'):
+            restarted = {**current, 'boot_id': TOKEN, 'boot_id_after': TOKEN}
+            worker_counters(json.dumps(restarted), TOKEN, previous)
+        rows = current['rows']
+        for fields in (
+            {'boot_id': TOKEN}, {'boot_id_after': TOKEN}, {'ticks_per_second': True},
+            {'ticks_per_second': 0}, {'ticks_per_second': 250}, {'before_ns': 110},
+            {'after_ns': 190}, {'rows': rows[:-1]}, {'rows': rows+[rows[1]]},
+            {'rows': [*rows[:2], rows[2].replace('cpu1', 'cpu2')]},
+            {'rows': ['cpu 1 2 3', *rows[1:]]}, {'rows': dict.fromkeys(rows)},
+            {'rows': [0, *rows[1:]]},
+            {'rows': [rows[0].replace(' 4 ', ' -4 '), *rows[1:]]},
+            {'rows': [rows[0].replace(' 4 ', ' 0 ', 1), *rows[1:]]},
+            {'rows': [*rows[:2], worker_cpu()['rows'][2]]},
+        ):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                worker_counters(json.dumps({**current, **fields}), UID, previous)
+        # Native iowait can decrease independently of advancing non-overlapping counters.
+        rows[0] = rows[0].replace(' 3 ', ' 0 ')
+        self.assertEqual(worker_counters(json.dumps(current), UID, previous)['ticks']['cpu'][4], 0)
+
+    def test_worker_cpu_keeps_native_receipt_even_when_terminal_counters_stall(self):
+        from modules.benchmarks.stress import runtime
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            run.nodes[run.worker.vm_id] = {'boot_id': UID}
+            raw = json.dumps(worker_cpu()).encode()
+            stale = json.dumps({**worker_cpu(2), 'rows': worker_cpu()['rows']}).encode()
+            api = [json.dumps({'items': [metric('worker')]}).encode(), b'{"items":[]}']
+            with (patch.object(run, 'kube', side_effect=api*2),
+                  patch.object(runtime.execution, 'capture',
+                               side_effect=[(0, raw, b''), (0, stale, b'')])):
+                run.sample('baseline')
+                with self.assertRaisesRegex(ValueError, 'stalled'):
+                    run._worker_cpu()
+            directory = run.directory/'benchmark'
+            first, last = map(json.loads, (directory/'commands.jsonl').read_bytes().splitlines())
+            self.assertEqual(first['argv'], ['/usr/bin/python3', '-I', '-B', '-c',
+                                             runtime.WORKER_CPU])
+            self.assertEqual(first['vm_id'], run.worker.vm_id)
+            self.assertEqual(len(run.samples), 1)
+            self.assertEqual(first['receipt'], run.samples[0]['worker_cpu']['receipt'])
+            for command, output in ((first, raw), (last, stale)):
+                self.assertEqual((directory/(command['receipt']+'.stdout')).read_bytes(), output)
+            self.assertFalse((directory/'cpu-2.json').exists())
+
+    def test_worker_cpu_window_requires_baseline_and_terminal_outside_job(self):
+        from modules.benchmarks.stress.runtime import cpu_window
+        phases = ('baseline', 'running', 'terminal')
+        samples = [{'phase': phase, 'worker_cpu': {'owner_before_ns': index*10,
+                    'owner_after_ns': index*10+2}} for index, phase in enumerate(phases)]
+        self.assertEqual(cpu_window(samples, 3, 19),
+                         {'baseline_lead_ns_max': 3, 'terminal_lag_ns_max': 3})
+        for series, start, end in ((samples[:-1], 3, 19), (samples[1:], 3, 19),
+                                   (samples, 1, 19), (samples, 3, 21), (samples, 4, 3)):
+            with self.subTest(series=series, start=start, end=end), self.assertRaises(ValueError):
+                cpu_window(series, start, end)
+
+
 class StressRuntimeTests(unittest.TestCase):
     """Native effects stay inert while normal resolution and lifecycle code run."""
 
@@ -182,6 +256,8 @@ class StressRuntimeTests(unittest.TestCase):
                 if args[-1] == '/apis/metrics.k8s.io/v1beta1/nodes':
                     self.assertGreater(timeout, 0)
                     self.assertLessEqual(timeout, 20)
+                    if state['polls'] == 2 and not state['deleted']:
+                        self.assertEqual(logs.call_count, 9)
                     state['node_queries'] += 1
                     return json.dumps({'items': [] if state['node_queries'] == 1
                                        else [metric('controller'), metric('worker')]}).encode()
@@ -198,6 +274,13 @@ class StressRuntimeTests(unittest.TestCase):
                 self.assertEqual(len(run.cri), run.count)
                 run.runc = {'shims': {}}
             def command(_guest, arguments, **_kwargs):
+                if arguments[:4] == ('/usr/bin/python3', '-I', '-B', '-c'):
+                    self.assertIs(_guest, run.worker)
+                    self.assertFalse(run.warming)
+                    if state['polls'] == 2 and not state['deleted']:
+                        self.assertEqual(logs.call_count, 1)
+                        self.assertEqual(state['node_queries'], 3)
+                    return json.dumps(worker_cpu(len(run.samples)+1)).encode()
                 if arguments[:4] == ('sudo', '-n', 'crictl', 'pods'):
                     return b'{"items":[]}'
                 return json.dumps({'boot_id': UID, 'absent': True}).encode()
@@ -237,6 +320,21 @@ class StressRuntimeTests(unittest.TestCase):
             completed = json.loads((run.directory/'benchmark/completed.json').read_bytes())
             self.assertGreater(completed['timing']['observed_elapsed_ns'], 0)
             self.assertFalse(completed['timing']['cpu_clock_equivalence'])
+            timing = completed['timing']
+            for row in run.samples:
+                self.assertIn('worker_cpu', row)
+            first, _, last = [row['worker_cpu'] for row in run.samples]
+            for sample in run.samples[:-1]:
+                self.assertLessEqual(sample['owner_after_ns'],
+                                     sample['worker_cpu']['owner_before_ns'])
+            self.assertLessEqual(last['owner_after_ns'], run.samples[-1]['owner_before_ns'])
+            self.assertLessEqual(first['owner_after_ns'], timing['submission_before_ns'])
+            self.assertGreaterEqual(last['owner_before_ns'], timing['terminal_after_ns'])
+            self.assertEqual(last['ticks']['cpu'][0]-first['ticks']['cpu'][0], 4)
+            self.assertEqual(timing['terminal_lag_ns_max'],
+                             last['owner_after_ns']-timing['terminal_after_ns'])
+            self.assertEqual(timing['baseline_lead_ns_max'],
+                             timing['submission_before_ns']-first['owner_before_ns'])
             creates = [json.loads(payload) for args, payload in calls if args[0] == 'create']
             self.assertEqual(len(creates), 2)
             self.assertNotEqual(creates[0]['metadata']['name'], creates[1]['metadata']['name'])

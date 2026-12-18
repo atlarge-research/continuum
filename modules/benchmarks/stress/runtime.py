@@ -160,6 +160,65 @@ def cpu_observation(node, pods, worker, current, previous):
             'continuous_coverage': False, 'clock_qualified': False}
 
 
+# Whole-worker cumulative counters span periods without a fresh Metrics API response.
+WORKER_CPU = """import json, os, time
+from pathlib import Path
+boot = Path('/proc/sys/kernel/random/boot_id')
+identity = boot.read_text().strip()
+start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+rows = [line for line in Path('/proc/stat').read_text().splitlines() if line.startswith('cpu')]
+end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+print(json.dumps(dict(boot_id=identity, boot_id_after=boot.read_text().strip(), rows=rows,
+                      before_ns=start, after_ns=end, ticks_per_second=os.sysconf('SC_CLK_TCK'))))
+"""
+
+
+def worker_counters(raw, boot, previous):
+    """Validate consecutive guest reads without comparing guest and owner clock values."""
+    read = json.loads(raw)
+    require(read['boot_id'] == read['boot_id_after'] == boot
+            and (not previous or previous['boot_id'] == boot), 'worker CPU boot changed')
+    require(all(isinstance(read[key], int) and not isinstance(read[key], bool)
+                and read[key] > 0
+                for key in ('ticks_per_second', 'before_ns', 'after_ns'))
+            and read['before_ns'] < read['after_ns'], 'worker CPU clock or tick unit invalid')
+    if previous:
+        require(previous['after_ns'] < read['before_ns']
+                and previous['ticks_per_second'] == read['ticks_per_second'],
+                'worker CPU clock or tick unit changed')
+    require(isinstance(read['rows'], list) and all(isinstance(s, str) for s in read['rows']),
+            'worker CPU rows invalid')
+    ticks = {}
+    for line in read['rows']:
+        fields = line.split()
+        require(len(fields) == 11 and fields[0] not in ticks
+                and all(re.fullmatch(r'[0-9]{1,20}', item) for item in fields[1:]),
+                'worker CPU counters malformed')
+        ticks[fields[0]] = [int(item) for item in fields[1:]]
+    require(set(ticks) == {'cpu', 'cpu0', 'cpu1'}, 'worker CPU topology differs')
+    if previous:
+        # iowait can decrease. guest and guest_nice are already included in user and nice.
+        for name, row in ticks.items():
+            deltas = [row[i]-previous['ticks'][name][i] for i in (0, 1, 2, 3, 5, 6, 7)]
+            require(min(deltas) >= 0 and max(deltas) > 0, 'worker CPU counters stalled or reset')
+    return {'boot_id': boot, 'ticks_per_second': read['ticks_per_second'], 'ticks': ticks,
+            'before_ns': read['before_ns'], 'after_ns': read['after_ns']}
+
+
+def cpu_window(samples, submitted, completed):
+    """Bound the extra whole-worker activity included around the observed Job interval."""
+    require(len(samples) >= 3 and samples[0]['phase'] == 'baseline'
+            and samples[-1]['phase'] == 'terminal'
+            and all(row['phase'] == 'running' for row in samples[1:-1]),
+            'incomplete worker CPU series')
+    first = samples[0]['worker_cpu']
+    last = samples[-1]['worker_cpu']
+    require(first['owner_after_ns'] <= submitted < completed <= last['owner_before_ns'],
+            'worker CPU reads do not bracket Job execution')
+    return {'baseline_lead_ns_max': submitted-first['owner_before_ns'],
+            'terminal_lag_ns_max': last['owner_after_ns']-completed}
+
+
 @dataclass
 class _Run:  # pylint: disable=too-many-instance-attributes
     """One exact Job and its finite API/CRI/CPU observation window."""
@@ -350,9 +409,23 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 require(int(row['status']['allocatable']['pods']) >= 8,
                         'worker Pod slots too small')
 
-    def sample(self, phase):
-        """Bracket each raw scrape query on the owner; never conflate API and owner clocks."""
+    def _worker_cpu(self):
+        """Keep the receipt and owner bracket of this exact worker command."""
+        start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        raw = self.command(self.worker, ('/usr/bin/python3', '-I', '-B', '-c', WORKER_CPU))
+        end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        previous = self.samples[-1]['worker_cpu'] if self.samples else {}
+        require(start < end and (not previous or previous['owner_after_ns'] <= start),
+                'worker CPU owner clock changed')
+        counters = worker_counters(raw, self.nodes[self.worker.vm_id]['boot_id'], previous)
+        return dict(counters, receipt=f'command-{self.serial:04d}',
+                    owner_before_ns=start, owner_after_ns=end)
+
+    def sample(self, phase, *, terminal_cpu=None):
+        """Read baseline counters after the API and terminal counters before logs and API."""
         before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        require((terminal_cpu is not None) == (phase == 'terminal'),
+                'terminal worker CPU sample differs')
         rows = self.pods() if self.uid else []
         names = {row['metadata']['name']: row['metadata']['uid'] for row in rows}
         node = control.worker_metrics(self.kube, shared._hostname(self.worker),
@@ -367,8 +440,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         observation = cpu_observation(node, pods, shared._hostname(self.worker), names,
                                       self.cpu_previous)
         self.cpu_seen.update(names.keys()-set(observation['missing_pods']))
-        observation.update(phase=phase, owner_before_ns=before,
-            owner_after_ns=time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW), pod_uids=names)
+        after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+        if terminal_cpu is None:
+            counters = self._worker_cpu()
+            require(before <= after <= counters['owner_before_ns'], 'worker CPU precedes metrics')
+        else:
+            counters = terminal_cpu
+            require(counters['owner_after_ns'] <= before <= after, 'terminal CPU follows metrics')
+        observation.update(phase=phase, owner_before_ns=before, owner_after_ns=after,
+                           pod_uids=names, worker_cpu=counters)
         self.samples.append(observation)
         self.save('cpu-'+str(len(self.samples))+'.json', canonical_json(observation))
 
@@ -506,9 +586,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     status, = pod['status']['containerStatuses']
                     require(status['state']['terminated']['exitCode'] == 0
                         and pod['metadata']['uid'] in self.cri, 'completion differs')
+                terminal_cpu = None if self.warming else self._worker_cpu()
+                for pod in final_rows:
                     self.collect_log(pod)
+                bounds = {}
                 if not self.warming:
-                    self.sample('terminal')
+                    self.sample('terminal', terminal_cpu=terminal_cpu)
+                    bounds = cpu_window(self.samples, before, poll_after)
                 require(len(self.cri) == self.count
                         and (self.warming or set(self.pod_uids) <= self.cpu_seen),
                         'incomplete current runtime or CPU Pod coverage')
@@ -518,7 +602,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 self.runc_identity('after')
                 self.save('completed.json', canonical_json({'job': final, 'pods': final_rows,
                     'timing': None if self.warming else {
-                        'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
+                        **bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
                         'scope': 'submission until observed current Job+Pod completion',
                         'submission_before_ns': before, 'terminal_before_ns': poll_before,
                         'terminal_after_ns': poll_after,
@@ -637,7 +721,9 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         if run is not None:
             try:
                 run.save('cpu-samples.json', canonical_json({'samples': run.samples,
-                    'scope': 'discrete Metrics API scrapes; no CPU/owner clock equivalence'}))
+                    'scope': 'discrete Metrics API scrapes; no CPU/owner clock equivalence',
+                    'worker_cpu': 'whole guest /proc/stat ticks including background and sampling; '
+                                  'worker and owner CLOCK_MONOTONIC_RAW brackets'}))
             except BaseException as error:
                 if cause is None:
                     cause, detail = error, str(error)
