@@ -20,6 +20,12 @@ For a quick check across configuration, planning, the CLI and results, run the f
 python3 -m unittest tests.unit.test_resolved_experiment tests.unit.test_owned_plan tests.unit.test_resolved_lock tests.unit.test_pilot_cli tests.unit.test_benchmark_result_bundle
 ```
 
+Run the local role, Mahimahi and Knative checks with Git, GNU make, GNU tar, GNU patch, the [development dependencies](../../requirements-dev.txt) and [Ansible collections](../../collections/requirements.yml) installed. These integration tests use temporary directories and local commands.
+
+```bash
+python3 -m unittest tests.integration.test_role_execution tests.integration.test_mahimahi_cache tests.integration.test_knative_install
+```
+
 ### Agreed testing changes
 
 Keep offline `unittest` coverage under `tests/unit/` and `tests/integration/`, with live command helpers under `scripts/test/support/`. Compare collected tests before and after a move, explain deliberate removals and update discovery, tests, audit policy and report consumers together.
