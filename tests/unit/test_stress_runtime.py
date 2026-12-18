@@ -835,7 +835,8 @@ class StressRuntimeTests(unittest.TestCase):
         measured = '93844e67d4521eede8cc28ebf763c8834ffcd7a01001411240ee613a4a4e617b'
         warmup = 'bcbd98ac05fa47a5835cba2bbd3d5d9a4064c4395fe7d4e2afbf886b710fee5d'
         for fault in (None, 'warmup', 'image', 'boot', 'attempt', 'runtime', 'path', 'digest',
-                      'namespace', 'measured_timeout', 'warmup_timeout'):
+                      'namespace', 'measured_timeout', 'warmup_timeout', 'no_creation',
+                      'duplicate_creation'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.nodes = {2: {'boot_id': UID}}
@@ -850,6 +851,9 @@ class StressRuntimeTests(unittest.TestCase):
                     'labels': {'io.kubernetes.pod.uid': uid}, 'imageRef': run.reference,
                     'logPath': '/var/log/pods/default_stress-pod-0_'+uid+'/empty/0.log'},
                     'info': {'sandboxID': sid, 'pid': 500}}
+                record['status']['createdAt'] = '2026-12-18T07:48:43.305067072Z'
+                if fault == 'no_creation':
+                    del record['status']['createdAt']
                 sandbox = {'status': {'id': sid, 'state': 'SANDBOX_READY',
                     'metadata': {'uid': uid, 'name': 'stress-pod-0', 'namespace': 'default',
                                  'attempt': 0}}}
@@ -886,11 +890,17 @@ class StressRuntimeTests(unittest.TestCase):
                                 'runtime' else 'io.containerd.runc.v2'}}
                     else:
                         result = process
-                    return json.dumps(result).encode()
+                    wire = json.dumps(result).encode()
+                    if selected == 'duplicate_creation' and result is current:
+                        wire = wire.replace(b'"createdAt":', b'"createdAt":"other","createdAt":')
+                    return wire
                 with patch.object(run, 'command', side_effect=command):
-                    if fault in (None, 'warmup'):
+                    if fault in (None, 'warmup', 'no_creation'):
                         run.bind(pod)
                         self.assertEqual(run.cri[uid]['container_id'], cid)
+                        self.assertEqual(run.cri[uid]['sandbox_id'], sid)
+                        self.assertEqual(run.cri[uid]['created_at'],
+                                         record['status'].get('createdAt'))
                         self.assertEqual(run.processes[uid]['host_pid'], 500)
                     else:
                         with self.assertRaises(ValueError):

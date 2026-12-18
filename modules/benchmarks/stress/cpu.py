@@ -1,9 +1,10 @@
 """Discrete Metrics API samples and whole-worker counter windows for CPU stress."""
 
+from copy import deepcopy
 from datetime import datetime
 import re
 
-from modules.benchmarks.analysis import decode, require
+from modules.benchmarks.analysis import decode, metrics_interval, require, timestamp as timestamp_ns
 
 
 def _timestamp(value):
@@ -13,7 +14,55 @@ def _timestamp(value):
     return result.timestamp()
 
 
-def cpu_observation(nodes, pods, current, previous, *, labels):
+def _producer(row):
+    # The API sets creationTimestamp per response, independently of the scrape.
+    return {**row, 'metadata': {k: v for k, v in row['metadata'].items()
+                               if k != 'creationTimestamp'}}
+
+
+def _fresh_window(row, origin):
+    """Match the pinned Metrics Server's first window to a millisecond in this API second."""
+    stamp = timestamp_ns(row['timestamp'])
+    width = stamp-metrics_interval(row)[0]
+    end = origin+width
+    require(len(row['timestamp']) == 20 and row['timestamp'].endswith('Z')
+            and 10*10**9 <= width < 15*10**9 and end % 10**6 == 0
+            and stamp <= end < stamp+10**9, 'unresolved fresh Pod CPU window')
+    usage = row['containers'][0]['usage']
+    rate = re.fullmatch(r'([0-9]{1,20})([num]?)', usage['cpu'])
+    require(rate and set(usage) == {'cpu', 'memory'}
+            and re.fullmatch(r'[0-9]+(?:Ki|Mi|Gi|Ti)?', usage['memory']),
+            'unexpected fresh Pod usage')
+    nanocores = int(rate[1])*{'n': 1, 'u': 1000, 'm': 10**6, '': 10**9}[rate[2]]
+    require(nanocores <= 2*10**9, 'fresh Pod CPU rate exceeds two vCPUs')
+    return width, nanocores
+
+
+def _window_change(old, current, binding):
+    """Allow only an advancing fresh-container window for the same bound Pod."""
+    require(binding and binding[2] and old['binding'] == binding,
+            'changed CPU scrape with duplicate timestamp')
+    previous = _producer(old['raw'])
+    current = _producer(current)
+    container = {**previous['containers'][0], 'usage': current['containers'][0]['usage']}
+    require(current == {**previous, 'window': current['window'], 'containers': [container]},
+            'fresh Pod metric identity changed')
+    # Kubelet exports float64 Unix seconds. Metrics Server converts them back to ns.
+    _, _, created_at = binding
+    created = timestamp_ns(created_at)
+    origin = int(float(created)/1e9*1e9)
+    first, first_rate = _fresh_window(previous, origin)
+    last, last_rate = _fresh_window(current, origin)
+    require(last > first, 'fresh Pod CPU window did not advance')
+    # Metrics Server truncates the average rate to whole nanocores.
+    require((last_rate+1)*last > first_rate*first, 'fresh Pod cumulative CPU decreased')
+    # Kubelet sample times are truncated to milliseconds on this two-vCPU worker.
+    require(last_rate*last-(first_rate+1)*first < 2*10**9*(last-first+10**6),
+            'fresh Pod CPU increase exceeds two vCPUs')
+    return last-first
+
+
+def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None):
     """Retain scrape windows, missing sets, duplicate scrapes and observed gaps explicitly."""
     require(nodes and not nodes.keys() & current.keys()
             and all(row['metadata']['name'] == name for name, row in nodes.items()),
@@ -41,24 +90,28 @@ def cpu_observation(nodes, pods, current, previous, *, labels):
                     'CPU container differs')
         require(re.fullmatch(r'[0-9]+(?:\.[0-9]+)?(?:n|u|m)?', usage['cpu']) is not None,
                 'CPU quantity malformed')
+        uid = current.get(name)
+        identity = (bindings or {}).get(uid)
+        binding = (uid, identity['container_id'], identity.get('created_at')) if identity else None
         old = previous.get(name)
         duplicate = old is not None and timestamp == old['timestamp']
+        record = {'raw': deepcopy(row), 'pod_uid': uid, 'window_seconds': float(window[:-1])}
         if old is not None:
+            require(old['pod_uid'] == uid and (old['binding'] is None or old['binding'] == binding),
+                    'CPU metric binding changed')
             require(timestamp >= old['timestamp'], 'CPU scrape moved backwards')
             if duplicate:
-                # Metrics response creation time may advance for the same scrape.
-                comparable = [{**sample, 'metadata': {
-                    key: value for key, value in sample['metadata'].items()
-                    if key != 'creationTimestamp'}} for sample in (row, old['raw'])]
-                require(comparable[0] == comparable[1],
-                        'changed CPU scrape with duplicate timestamp')
+                if _producer(row) == _producer(old['raw']):
+                    binding = old['binding']
+                else:
+                    record['same_second_window_delta_ns'] = _window_change(old, row, binding)
+                    duplicate = False
             elif timestamp-float(window[:-1]) > old['timestamp']:
                 gaps.append({'name': name, 'after': old['timestamp'],
                              'before': timestamp-float(window[:-1])})
-        rows[name] = {'timestamp': timestamp, 'raw': row}
-        previous[name] = rows[name]
-        rows[name] = {'raw': row, 'duplicate': duplicate,
-                      'pod_uid': current.get(name), 'window_seconds': float(window[:-1])}
+        previous[name] = {'timestamp': timestamp, 'raw': deepcopy(row),
+                          'binding': binding, 'pod_uid': uid}
+        rows[name] = {**record, 'duplicate': duplicate}
     return {'records': rows, 'missing_pods': sorted(set(current)-set(selected)), 'gaps': gaps,
             'continuous_coverage': False, 'clock_qualified': False}
 

@@ -7,7 +7,6 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
-import json
 from pathlib import Path
 import re
 import shlex
@@ -324,7 +323,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         raw = self.kube('get', 'job', self.name, '--ignore-not-found', '-o', 'json')
         if not raw.strip():
             return None
-        record = json.loads(raw)
+        record = decode(raw)
         self.check_job(record)
         require(self.uid is not None, 'unbound Job readback')
         return record
@@ -358,9 +357,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def pods(self, *, deleting=False):
         """Bind the phase's exact Pod set and refuse replacement or foreign ancestry."""
-        raw = json.loads(self.kube('get', 'pods', '-l',
-                                   'continuum.io/run='+self.labels['continuum.io/run'],
-                                   '-o', 'json'))
+        raw = decode(self.kube('get', 'pods', '-l',
+                              'continuum.io/run='+self.labels['continuum.io/run'],
+                              '-o', 'json'))
         rows, names, uids = raw['items'], set(), set()
         require(isinstance(rows, list) and len(rows) <= self.count, 'invalid Pod inventory')
         for row in rows:
@@ -443,14 +442,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         nodes = read_worker_metrics(self.kube, tuple(self.hosts),
                                     min(self.deadline, time.monotonic()+20),
                                     baseline=phase == 'baseline')
-        pods = json.loads(self.kube('get', '--raw',
-                                  '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
+        pods = decode(self.kube('get', '--raw',
+                             '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
         if self.uid:
             self.pods()  # Reconfirm every pre-query UID before accepting the scrape.
         labels = {**self.labels, 'controller-uid': self.uid, 'job-name': self.name,
                   'batch.kubernetes.io/controller-uid': self.uid,
                   'batch.kubernetes.io/job-name': self.name}
-        observation = cpu_observation(nodes, pods, names, self.cpu_previous, labels=labels)
+        observation = cpu_observation(nodes, pods, names, self.cpu_previous,
+                                      labels=labels, bindings=self.cri)
         self.cpu_seen.update(names.keys()-set(observation['missing_pods']))
         after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         if terminal_cpu is None:
@@ -473,11 +473,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         state, = pod['status']['containerStatuses']
         cid = state['containerID'].removeprefix('containerd://')
         require(re.fullmatch('[0-9a-f]{64}', cid), 'invalid CID')
-        record = json.loads(self.command(worker,
+        record = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))
         sid = record['info']['sandboxID']
         require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid SID')
-        sandbox = json.loads(self.command(worker,
+        sandbox = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
         identity = kata.cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
         with self.lock:
@@ -487,10 +487,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 and cid not in {value['container_id'] for value in self.cri.values()}
                 and sid not in {value['sandbox_id'] for value in self.cri.values()},
                 'CRI reuse/state')
-            self.cri[uid] = identity
+            self.cri[uid] = {**identity, 'created_at': record['status'].get('createdAt')}
         containers = {}
         for identifier in (sid, cid):
-            info = json.loads(self.command(worker, ('sudo', '-n', 'ctr', '--address', SOCKET,
+            info = decode(self.command(worker, ('sudo', '-n', 'ctr', '--address', SOCKET,
                 '-n', 'k8s.io', 'containers', 'info', identifier)))
             require(info['ID'] == identifier and info['Runtime']['Name'] == 'io.containerd.runc.v2'
                 and info['Snapshotter'] == 'overlayfs' and info['SnapshotKey']
@@ -500,7 +500,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         pid = record['info']['pid']
         require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
                 'invalid native application PID')
-        raw = json.loads(self.command(worker,
+        raw = decode(self.command(worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.NATIVE),
             payload=canonical_json({'action': 'process', 'pid': pid})))
         process = trace.process_identity(raw, boot=self.nodes[worker.vm_id]['boot_id'],
@@ -535,12 +535,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         sandboxes = {self.cri[uid]['sandbox_id'] for uid in uids}
         pids = {self.processes[uid]['host_pid'] for uid in uids}
         require(len(sandboxes) == len(pids) == self.per_worker, 'runc membership changed')
-        config = json.loads(self.command(worker, ('sudo', '-n', 'crictl', 'info')))
+        config = decode(self.command(worker, ('sudo', '-n', 'crictl', 'info')))
         loaded = config['config']['containerd']
         route = loaded['runtimes']['runc']
         require(loaded['defaultRuntimeName'] == 'runc' and loaded['snapshotter'] == 'overlayfs'
                 and route['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
-        native = json.loads(self.command(worker,
+        native = decode(self.command(worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
             payload=canonical_json({'action': 'stress-runtime-terminal' if terminal else 'runtime',
                                     'sandboxes': sorted(sandboxes),
@@ -602,7 +602,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.NATIVE),
             payload=canonical_json({'action': 'log', 'path': path}))
         self.save('log-'+uid+'.json', raw)
-        record = json.loads(raw)
+        record = decode(raw)
         body = base64.b64decode(record['data'], validate=True)
         require(record['boot_id'] == self.nodes[worker.vm_id]['boot_id']
             and record['path'] == path and record['bytes'] == len(body)
@@ -621,7 +621,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.attempted = True
         raw = self.kube('create', '-f', '-', '-o', 'json', payload=canonical_json(self.request))
         self.save('created.json', raw)
-        created = json.loads(raw)
+        created = decode(raw)
         self.check_job(created)
         self.uid = created['metadata']['uid']
         last_incomplete = before
@@ -730,7 +730,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def _cri_absent(self, worker):
         """Track late sandboxes across polls and include exited containers."""
-        rows = json.loads(self.command(worker,
+        rows = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
         require(isinstance(rows, list), 'invalid sandbox inventory')
         uids = set(self.pod_uids.values())
@@ -747,7 +747,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 found = True
         if found:
             return False
-        containers = json.loads(self.command(worker,
+        containers = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
         return not control.dense_owned_containers(containers, self.name, uids, self.sandboxes,
             {row['container_id'] for row in self.cri.values()})
@@ -760,7 +760,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         processes.extend(self.shim_generations.get(node, ()))
         if not processes:
             return True
-        gone = json.loads(self.command(worker,
+        gone = decode(self.command(worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
             payload=canonical_json({'action': 'gone', 'processes': processes})))
         alive = gone['alive']
@@ -806,7 +806,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         status = 'launch_failed'
         for worker in run.workers:
             run.command(worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
-            inspected = json.loads(run.command(worker,
+            inspected = decode(run.command(worker,
                 ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
             check_cri_image(inspected, run.reference, run.config_digest)
             images.append({'role': 'worker', 'vm_id': worker.vm_id, 'staged_ref': run.reference,
