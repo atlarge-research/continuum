@@ -552,7 +552,9 @@ def _run_tests(
         print_colored(f"[{i}/{len(config_files)}] Testing: {config_path}", Colors.BLUE)
 
         if pass_id:
+            audit = static_audit.latest_extended(PROJECT_ROOT)
             launch = {
+                "audit_sha256": result_files.digest(audit[1]) if audit else None,
                 "pass_id": pass_id,
                 "checkout": str(PROJECT_ROOT),
                 "revision": static_audit.clean_revision(PROJECT_ROOT),

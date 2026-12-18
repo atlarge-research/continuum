@@ -1,6 +1,7 @@
 """Regression tests for the end-to-end test runner CLI."""
 
 from contextlib import redirect_stdout
+import hashlib
 import io
 import json
 import os
@@ -717,6 +718,34 @@ class RunSingleTestTests(unittest.TestCase):
         self.assertEqual(launch["revision"], "a"*40)
         self.assertIsNone(launch["final_revision"])
         self.assertLessEqual(launch["started_ns"], launch["finished_ns"])
+
+    def test_operational_child_binds_the_extended_report_before_each_start(self):
+        """Each command records the extended report present before that command starts."""
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            directory = root / run_tests_module.static_audit.REPORTS
+            directory.mkdir(parents=True)
+            report = directory / "cloud_static_audit_extended_100.json"
+            report.write_bytes(b"original")
+            (directory / "cloud_static_audit_200.json").write_bytes(b"routine")
+
+            def child(*_args, **_kwargs):
+                report.write_bytes(b"changed")
+                return {"success": True, "execution_time": 1.0, "success_reason": "ok"}
+
+            with (
+                mock.patch.dict(os.environ, {"CONTINUUM_OPERATIONAL_PASS": "pass-id"}),
+                mock.patch.object(run_tests_module, "PROJECT_ROOT", root),
+                mock.patch.object(run_tests_module.test_utils, "validate_canonical_admissions"),
+                mock.patch.object(run_tests_module, "_run_single_test", side_effect=child),
+                mock.patch.object(
+                    run_tests_module.static_audit, "clean_revision", return_value=None
+                ),
+            ):
+                rows = run_tests_module.run_tests(["case", "another"], {})
+            self.assertEqual([row["operational"]["audit_sha256"] for row in rows], [
+                "sha256:" + hashlib.sha256(raw).hexdigest() for raw in (b"original", b"changed")
+            ])
 
     def test_manifest_sequence_carries_immutable_snapshot_and_stops_on_any_failure(self):
         manifest = {'experiments': {'one': {}, 'two': {}, 'three': {}}}

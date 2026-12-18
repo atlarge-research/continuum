@@ -73,6 +73,8 @@ class CloudStaticAuditTests(unittest.TestCase):
             reports = Path(folder) / audit.REPORTS
             (path,) = reports.iterdir()
             result = json.loads(path.read_bytes())
+            self.assertEqual(path.name, f"cloud_static_audit_{result['started_ns']}.json")
+            self.assertIsNone(audit.latest_extended(Path(folder)))
             self.assertEqual(result["required"]["docs"]["exit"], 1)
             self.assertEqual(result["python"], audit.sys.executable)
             self.assertEqual(result["revision"], "a" * 40)
@@ -82,10 +84,32 @@ class CloudStaticAuditTests(unittest.TestCase):
                 audit, "run_check", side_effect=lambda *a, required: {"exit": int(not required)}
             ), mock.patch.object(audit.sys, "argv", ["audit", "--extended"]):
                 self.assertEqual(audit.main(), 0)
-            latest = json.loads(max(reports.iterdir()).read_bytes())
+            extended, raw = audit.latest_extended(Path(folder))
+            latest = json.loads(raw)
+            self.assertEqual(extended.name,
+                             f"cloud_static_audit_extended_{latest['started_ns']}.json")
             self.assertEqual(set(latest["informational"]), set(audit.LINT))
             self.assertEqual(len(list(reports.iterdir())), 2)
             self.assertEqual(result, json.loads(path.read_bytes()))
+
+    def test_latest_extended_attempt_includes_interruption_before_first_check(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(
+            audit, "ROOT", Path(folder)
+        ), mock.patch.object(audit, "clean_revision", return_value="b" * 40), mock.patch.object(
+            audit.sys, "argv", ["audit", "--extended"]
+        ), mock.patch.object(audit.time, "time_ns", return_value=1000):
+            directory = Path(folder) / audit.REPORTS
+            directory.mkdir(parents=True)
+            older = directory / "cloud_static_audit_extended_999.json"
+            older.write_bytes(b"earlier")
+            with mock.patch.object(audit, "run_check", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    audit.main()
+            self.assertEqual(audit.latest_extended(Path(folder)),
+                             (directory / "cloud_static_audit_extended_1000.json", b""))
+            newer = directory / "cloud_static_audit_extended_1001.json"
+            newer.symlink_to(older)
+            self.assertIsNone(audit.latest_extended(Path(folder)))
 
     def test_clean_revision_requires_repository_root_and_no_local_changes(self):
         with tempfile.TemporaryDirectory() as temporary:

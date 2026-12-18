@@ -291,11 +291,12 @@
         "validate_suite_prerequisites",
         "merge_success_detection_config",
         "run_single_test",
+        "_run_tests",
         "main"
       ],
-      "test_paths": ["tests/integration/test_run_tests.py"],
-      "success": "configured suite selection and success detection handoff",
-      "failure": "unknown suites, bad prereq declarations, and runner failure classes"
+      "test_paths": ["tests/integration/test_run_tests.py", "tests/unit/test_check_results.py"],
+      "success": "Suite selection, success detection and extended audit identity before launch",
+      "failure": "Unknown suites, invalid prerequisites, runner failures and missing or mismatched candidate audit digests"
     },
     {
       "surface": "scripts/test/support/result_files.py",

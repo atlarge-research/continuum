@@ -549,21 +549,16 @@ def _check_canonical_retained_chain(entries):
 
 def _check_audit(root, report, revision):
     """Only the latest completed, source-matched extended audit can precede both passes."""
-    directory = root / static_audit.REPORTS
-    if (
-        report.parent != directory
-        or not report.is_file()
-        or report.resolve() != report
-        or report != max(directory.glob("cloud_static_audit_*.json"))
-    ):
-        raise ValueError("use the latest static audit in this checkout")
-    data = _load_json(report)
+    latest = static_audit.latest_extended(root)
+    if not latest or report != latest[0]:
+        raise ValueError("use the latest static audit with --extended in this checkout")
+    data = result_files.decode_json(latest[1], report)
     start, finish = data["started_ns"], data["finished_ns"]
     if (
         not is_int(start)
         or not is_int(finish)
         or not 0 < start < finish <= time.time_ns()
-        or report.name != f"cloud_static_audit_{start}.json"
+        or report.name != f"{static_audit.EXTENDED_PREFIX}{start}.json"
     ):
         raise ValueError("audit time or report name mismatch")
     if (
@@ -591,10 +586,10 @@ def _check_audit(root, report, revision):
             if group == "required" and check["exit"] != 0:
                 raise ValueError(f"failed static check: {key}")
 
-    return finish
+    return finish, latest
 
 
-def _check_pass(root, base, revision, previous, run_ids):
+def _check_pass(root, base, revision, previous, run_ids, *, audit_sha256):
     """Each fresh pass contains exactly one successful summary per child, in runner order."""
     if base.resolve(strict=True) != base:
         raise ValueError("pass root must be canonical and absolute")
@@ -621,6 +616,8 @@ def _check_pass(root, base, revision, previous, run_ids):
                 or result["execution_contract"] != "canonical-v3"
             ):
                 raise ValueError(f"{run_id} lacks matching current source or runner")
+            if launch.get("audit_sha256") != audit_sha256:
+                raise ValueError(f"{run_id} lacks the matching extended audit digest")
             start, finish = launch["started_ns"], launch["finished_ns"]
             if (
                 not is_int(start)
@@ -652,12 +649,15 @@ def check_candidate(root, report, passes):
         raise ValueError("candidate verification requires a clean live checkout")
     if len(passes) != 2 or passes[0] == passes[1]:
         raise ValueError("supply two distinct pass roots in execution order")
-    previous = _check_audit(root, report, revision)
+    previous, audit = _check_audit(root, report, revision)
+    pin = result_files.digest(audit[1])
     run_ids = set()
-    first, previous = _check_pass(root, passes[0], revision, previous, run_ids)
-    second, _ = _check_pass(root, passes[1], revision, previous, run_ids)
+    first, previous = _check_pass(root, passes[0], revision, previous, run_ids, audit_sha256=pin)
+    second, _ = _check_pass(root, passes[1], revision, previous, run_ids, audit_sha256=pin)
     if first == second or len(run_ids) != 12 or static_audit.clean_revision(root) != revision:
         raise ValueError("require two passes and twelve invocations on one unchanged revision")
+    if static_audit.latest_extended(root) != audit:
+        raise ValueError("Extended audit changed during candidate verification")
 
 
 def main():

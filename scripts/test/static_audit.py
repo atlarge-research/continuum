@@ -11,6 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 REPORTS = Path("logs/cloud_static_audit")
+EXTENDED_PREFIX = "cloud_static_audit_extended_"
 PYTHON = [sys.executable, "-B"]
 REQUIRED = {
     "compile": PYTHON
@@ -62,6 +63,20 @@ def clean_revision(root):
         ):
             return git("rev-parse", "--verify", "HEAD")
     except (OSError, subprocess.CalledProcessError):
+        pass
+    return None
+
+
+def latest_extended(root):
+    """Read the newest extended reservation. Never substitute an earlier completed report."""
+    try:
+        paths = (root / REPORTS).glob(EXTENDED_PREFIX + "*.json")
+        attempts = ((int(stamp), path) for path in paths
+                    if (stamp := path.stem[len(EXTENDED_PREFIX):]).isdecimal())
+        _, latest = max(attempts, default=(0, None))
+        if latest and latest.is_file() and latest.resolve(strict=True) == latest:
+            return latest, latest.read_bytes()
+    except (OSError, RuntimeError, ValueError):
         pass
     return None
 
@@ -125,9 +140,10 @@ def main():
     )
     args = parser.parse_args()
     started = time.time_ns()
-    report = ROOT / REPORTS / f"cloud_static_audit_{started}.json"
+    prefix = EXTENDED_PREFIX if args.extended else "cloud_static_audit_"
+    report = ROOT / REPORTS / f"{prefix}{started}.json"
     report.parent.mkdir(parents=True, exist_ok=True)
-    # Reserve the name now. Even an interrupted audit supersedes earlier reports.
+    # An interrupted extended run still supersedes the previous candidate report.
     with report.open("x", encoding="utf-8") as stream:
         revision = clean_revision(ROOT)
         checks = {k: run_check(k, cmd, required=True) for k, cmd in REQUIRED.items()}

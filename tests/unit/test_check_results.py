@@ -852,7 +852,7 @@ class OperationalPassTests(unittest.TestCase):
         self.revision = "a" * 40
         self.bases = [self.root / "pass one", self.root / "pass two"]
         self.reports = []
-        self.report = self.root / static_audit.REPORTS / "cloud_static_audit_100.json"
+        self.report = self.root / static_audit.REPORTS / "cloud_static_audit_extended_100.json"
         self.report.parent.mkdir(parents=True)
         self.audit = {
             "python": static_audit.PYTHON[0],
@@ -894,6 +894,7 @@ class OperationalPassTests(unittest.TestCase):
                             "invocation_directory": str(base / (scenario + "-results") / run_id),
                             "operational": {
                                 "checkout": str(self.root),
+                                "audit_sha256": self.audit_digest(),
                                 "revision": self.revision,
                                 "final_revision": self.revision,
                                 "pass_id": pass_id,
@@ -932,6 +933,17 @@ class OperationalPassTests(unittest.TestCase):
             directory=Path(row["invocation_directory"]),
             prepared=SimpleNamespace(experiment=experiment),
         )
+
+    def audit_digest(self):
+        return "sha256:" + hashlib.sha256(self.report.read_bytes()).hexdigest()
+
+    def bind_summaries(self):
+        for report in self.reports:
+            data = json.loads(report.read_bytes())
+            for row in data["results"]:
+                row["operational"]["audit_sha256"] = self.audit_digest()
+                _metadata(row, report)
+            report.write_text(json.dumps(data), encoding="utf-8")
 
     def verify(self):
         check_results.check_candidate(self.root, self.report, self.bases)
@@ -972,6 +984,7 @@ class OperationalPassTests(unittest.TestCase):
                 if command[0] == static_audit.PYTHON[0]:
                     check["command"] = [self.audit["python"], *command[1:]]
         self.report.write_bytes(json.dumps(self.audit).encode())
+        self.bind_summaries()
         self.verify()
         for group, name in (("required", "tests"), ("informational", "ansible")):
             command = self.audit[group][name]["command"]
@@ -999,12 +1012,59 @@ class OperationalPassTests(unittest.TestCase):
             ("informational", {}),
         ):
             self.report.write_text(json.dumps({**self.audit, field: value}))
+            self.bind_summaries()
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.verify()
         self.report.write_text(json.dumps(self.audit))
-        self.report.with_name("cloud_static_audit_101.json").write_text("{")
+        self.bind_summaries()
+        self.report.with_name("cloud_static_audit_extended_101.json").write_text("{")
         with self.assertRaisesRegex(ValueError, "latest"):
             self.verify()
+
+    def test_later_routine_audit_does_not_replace_an_extended_report(self):
+        routine = self.report.with_name("cloud_static_audit_400.json")
+        routine.write_text("{", encoding="utf-8")
+        self.verify()
+        routine.write_text(json.dumps({**self.audit, "informational": {}}), encoding="utf-8")
+        self.verify()
+        with self.assertRaisesRegex(ValueError, "latest"):
+            check_results.check_candidate(self.root, routine, self.bases)
+
+    def test_audit_bytes_are_bound_at_execution_and_rechecked_after_verification(self):
+        raw = self.report.read_bytes()
+        self.report.write_bytes(raw + b"\n")
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.verify()
+        self.report.write_bytes(raw)
+        self.chain.side_effect = lambda _entries: self.report.write_bytes(raw + b" ")
+        with self.assertRaisesRegex(ValueError, "changed during"):
+            self.verify()
+
+    def test_new_audit_reserved_during_the_closing_source_check_blocks_acceptance(self):
+        def revision(_root):
+            if self.revision_check.call_count == 2:
+                self.report.with_name("cloud_static_audit_extended_400.json").touch()
+            return self.revision
+
+        self.revision_check.side_effect = revision
+        with self.assertRaisesRegex(ValueError, "changed during"):
+            self.verify()
+
+    def test_each_of_twelve_executions_requires_the_same_audit_digest(self):
+        for report in self.reports:
+            original = report.read_bytes()
+            data = json.loads(original)
+            for index, row in enumerate(data["results"]):
+                with self.subTest(report=report.name, index=index), self.assertRaisesRegex(
+                    ValueError, "digest"
+                ):
+                    del row["operational"]["audit_sha256"]
+                    _metadata(row, report)
+                    report.write_text(json.dumps(data), encoding="utf-8")
+                    self.verify()
+                row["operational"]["audit_sha256"] = self.audit_digest()
+                _metadata(row, report)
+                report.write_bytes(original)
 
     def test_candidate_rejects_unversioned_summaries_even_with_current_contract(self):
         _legacy(self.reports[0])
