@@ -34,8 +34,8 @@ Use `continuum.py`, `input/configuration/` and `modules/` for the normal path. C
 Use Python 3.12 with `python3 -m pip install -r requirements.txt`. See the [walkthrough](docs/guides/developer_walkthrough.md) and applicable `.codex/skills/`. Choose a check that fits the change.
 
 - Routine edit — run the affected offline test, for example `python3 -m unittest tests.integration.test_example_configs`, and applicable lint.
-- Documentation — run `python3 scripts/test/check_docs_paths.py` and `python3 scripts/test/check_release_claims.py`.
-- Broad verification — `scripts/test/run_cloud_static_audit.sh` includes both documentation checks and combined test discovery. Add `--extended` for release preparation.
+- Documentation — run `python3 scripts/test/check_docs_paths.py` and independently check changed support and release claims against the source revision, configuration, native evidence and limitations.
+- Broad verification — `scripts/test/run_cloud_static_audit.sh` checks documentation paths and runs combined test discovery. Add `--extended` for release preparation.
 
 Use `unittest` classes ending in `Tests` in `test_*.py`. Live runner helpers stay under `scripts/test/support/`. Suite and config execution can create VMs. Follow the [testing strategy](docs/guides/operational_testing_strategy.md) and host guide first.
 

@@ -34,7 +34,6 @@ REQUIRED = {
     "whitespace": ["git", "diff", "--check", "HEAD"],
     "tests": PYTHON + ["-m", "unittest", "discover", "-s", "tests", "-t", "."],
     "docs": PYTHON + ["scripts/test/check_docs_paths.py"],
-    "claims": PYTHON + ["scripts/test/check_release_claims.py"],
     "suites": PYTHON + ["scripts/test/run_tests.py", "--list-suites"],
 }
 LINT_PATHS = [

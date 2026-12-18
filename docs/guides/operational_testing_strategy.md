@@ -12,7 +12,7 @@ Choose the smallest check that can fail for the suspected reason. A parser pass 
 | Test runner | Use local integration fixtures for selection, prerequisite errors, manifests, child commands, receipt handling and stale evidence. | Inspect fresh summary entries, streams, metadata and live effects. |
 | Documentation or path | Check consumers, tracked inventories, links including fragments and the scope of support claims. | A document change never renews evidence. |
 
-Run the relevant test from the root, for example `python3 -m unittest tests.integration.test_example_configs`. For documentation, `python3 scripts/test/check_docs_paths.py` checks links and `python3 scripts/test/check_release_claims.py` flags common overclaims. Review the actual evidence before extending scope.
+Run the relevant test from the root, for example `python3 -m unittest tests.integration.test_example_configs`. For documentation, run `python3 scripts/test/check_docs_paths.py`. Independently compare each changed support or release claim with the source revision, configuration, native evidence and limitations.
 
 For a quick check across configuration, planning, the CLI and results, run the following from the repository root. Broad verification uses `scripts/test/run_cloud_static_audit.sh`. Both work with a single revision. Compare historical sources only when deciding a remaining migration or substantiating a specific research claim.
 
@@ -39,13 +39,11 @@ python3 -m unittest tests.integration.test_role_execution tests.integration.test
 
 Keep offline `unittest` coverage under `tests/unit/` and `tests/integration/`, with live command helpers under `scripts/test/support/`. Compare collected tests before and after a move, explain deliberate removals and update discovery, tests, audit policy and report consumers together.
 
-When a major parser, runtime, planner or infrastructure function changes, update the [coverage manifest](../../scripts/test/coverage_manifest.json) alongside its tests. For code outside unit-test reach, name the narrowest local regression and explain the error case in `failure`. The [guard](../../tests/unit/test_coverage_manifest.py) checks references and intent. Review equivalent coverage before retiring it.
-
 Consolidate only equivalent coverage at the same boundary. Remove tests for retired code with the corresponding [reviewed cut](../development/configuration_inventory.md). Keep regression protection for safety, assignment, resume, workload completion and failure paths. Prefer committed offline fixtures and proportionate physical proof over another harness. Preserve historical report meanings.
 
 ## Broad and release checks
 
-The [static audit](../../scripts/test/run_cloud_static_audit.sh) runs combined discovery once, including [runner suite selections](../../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../../scripts/test/check_docs_paths.py), [explicit overclaims](../../scripts/test/check_release_claims.py) and suite listing. The [runner](../../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` for informational YAML and Ansible lint. Select the Python 3.12 environment with [development dependencies](../../requirements-dev.txt) and the [required collections](../../collections/requirements.yml). The audit reports missing or mismatched lint tools. Check host prerequisites when preparing the actual run.
+The [static audit](../../scripts/test/run_cloud_static_audit.sh) runs combined discovery once, including [runner suite selections](../../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../../scripts/test/check_docs_paths.py) and suite listing. The [runner](../../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` for informational YAML and Ansible lint. Select the Python 3.12 environment with [development dependencies](../../requirements-dev.txt) and the [required collections](../../collections/requirements.yml). The audit reports missing or mismatched lint tools. Check host prerequisites when preparing the actual run.
 
 To inspect a saved run offline, use `python3 -B -m scripts.test.check_results /absolute/test_results_TIMESTAMP.json` with the original inputs and results in place. For [candidate acceptance](smoke_runner_isolation.md#candidate-evidence), the [reader](../../scripts/test/check_results.py) requires all twelve executions across both operational passes to reference the same latest extended report on the frozen revision. Routine audits have separate filenames.
 

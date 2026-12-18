@@ -21,10 +21,13 @@ class CloudStaticAuditTests(unittest.TestCase):
         self.assertEqual(len([cmd for cmd in required.values() if "discover" in cmd]), 1)
         self.assertEqual(required["tests"][-6:], ["unittest", "discover", "-s", "tests", "-t", "."])
         self.assertEqual(required["suites"][-1], "--list-suites")
-        for key in ("audit_syntax", "runner_syntax", "setup_syntax"):
+        syntax = ("audit_syntax", "runner_syntax", "setup_syntax")
+        expected = {"compile", "whitespace", "tests", "docs", "suites", *syntax}
+        self.assertEqual(set(required), expected)
+        for key in syntax:
             self.assertEqual(required[key][1], "-n")
-        for key in ("docs", "claims"):
-            self.assertTrue((audit.ROOT / required[key][-1]).is_file())
+        self.assertEqual(required["docs"], [*audit.PYTHON, "scripts/test/check_docs_paths.py"])
+        self.assertTrue((audit.ROOT / required["docs"][-1]).is_file())
         self.assertEqual(required["whitespace"], ["git", "diff", "--check", "HEAD"])
 
     def test_extended_audit_only_adds_offline_lint_from_selected_python(self):

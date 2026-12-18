@@ -1092,23 +1092,30 @@ class OperationalPassTests(unittest.TestCase):
             self.audit[group][name]["command"] = command
 
     def test_stale_failed_or_incomplete_audit(self):
-        failed = {
-            **self.audit["required"],
-            "tests": {"exit": 1, "command": static_audit.REQUIRED["tests"]},
-        }
-        for field, value in (
-            ("revision", None),
-            ("final_revision", "b" * 40),
-            ("checkout", "/other"),
-            ("started_ns", 99),
-            ("finished_ns", 203),
-            ("required", {}),
-            ("required", failed),
-            ("informational", {}),
+        required = self.audit["required"]
+        missing = {key: check for key, check in required.items() if key != "docs"}
+        extra = {**required, "extra": required["docs"]}
+        failed_tests = {**required, "tests": {**required["tests"], "exit": 1}}
+        failed_docs = {**required, "docs": {**required["docs"], "exit": 1}}
+        incomplete = "complete --extended audit"
+        for field, value, reason in (
+            ("revision", None, "revision mismatch"),
+            ("final_revision", "b" * 40, "revision mismatch"),
+            ("checkout", "/other", "checkout or revision mismatch"),
+            ("started_ns", 99, "report name mismatch"),
+            ("finished_ns", 203, "overlaps or predates"),
+            ("required", {}, incomplete),
+            ("required", missing, incomplete),
+            ("required", extra, incomplete),
+            ("required", failed_tests, "failed static check: tests"),
+            ("required", failed_docs, "failed static check: docs"),
+            ("informational", {}, incomplete),
         ):
             self.report.write_text(json.dumps({**self.audit, field: value}))
             self.bind_summaries()
-            with self.subTest(field=field), self.assertRaises(ValueError):
+            with self.subTest(field=field, reason=reason), self.assertRaisesRegex(
+                ValueError, reason
+            ):
                 self.verify()
         self.report.write_text(json.dumps(self.audit))
         self.bind_summaries()
