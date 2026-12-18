@@ -33,6 +33,55 @@ PIN = {'source_ref': 'docker.io/ansk/empty@sha256:'
        '22248140fcc5a027cb8c041179b401f1ccf635a1c8e6744e47dfc3ebadcf8c87'}
 
 
+def inspected_image(reference):
+    """Match the pinned leaf, image config and inherited shell CMD."""
+    config = {'Cmd': ['sh', '-c', 'stress-ng --cpu 1 --timeout $TIMEOUT'],
+              'Env': ['PATH=/usr/bin', 'TIMEOUT=30s']}
+    return {'status': {'id': PIN['config_digest'], 'repoDigests': [reference]},
+            'info': {'imageSpec': {'config': config}}}
+
+
+def resource_status():
+    """Represent the default limits in CRI's serialized Linux resources."""
+    return {'oomScoreAdj': '1000', 'cpuQuota': '0', 'memoryLimitInBytes': '0',
+            'cpuPeriod': '100000', 'cpuShares': '2', 'cpusetCpus': '', 'cpusetMems': '',
+            'memorySwapLimitInBytes': '0'}
+
+
+def sandbox_info(sid, metadata):
+    """Match the default runc handler and BestEffort sandbox annotations."""
+    uid = metadata['uid']
+    annotations = {'io.kubernetes.cri.sandbox-id': sid, 'io.kubernetes.cri.sandbox-uid': uid,
+                   'io.kubernetes.cri.sandbox-cpu-period': '100000',
+                   'io.kubernetes.cri.sandbox-cpu-shares': '2',
+                   'io.kubernetes.cri.sandbox-cpu-quota': '0',
+                   'io.kubernetes.cri.sandbox-memory': '0'}
+    return {'runtimeType': 'io.containerd.runc.v2', 'snapshotKey': sid, 'snapshotter': 'overlayfs',
+            'runtimeHandler': '', 'image': 'pause-image',
+            'runtimeSpec': {'annotations': annotations, 'linux': {
+                'cgroupsPath': 'kubepods-besteffort-pod'+uid.replace('-', '_')+
+                '.slice:cri-containerd:'+sid, 'resources': {'cpu': {'shares': 2}}}},
+            'config': {'metadata': {k: v for k, v in metadata.items() if k != 'attempt'},
+                       'linux': {'resources': {'cpu_period': 100000, 'cpu_shares': 2}}}}
+
+
+def stress_info(cid, timeout, sid, reference, uid):
+    """Supply the containerd CRI views of the effective workload."""
+    process = {'oomScoreAdj': 1000, 'args': ['sh', '-c', 'stress-ng --cpu 1 --timeout $TIMEOUT'],
+               'env': ['TIMEOUT=30s', 'TIMEOUT='+timeout]}
+    resources = {'cpu': {'period': 100000, 'shares': 2}, 'memory': {}}
+    annotations = {'io.kubernetes.cri.sandbox-id': sid, 'io.kubernetes.cri.sandbox-uid': uid,
+                   'io.kubernetes.cri.image-name': reference}
+    group = 'kubepods-besteffort-pod'+uid.replace('-', '_')+'.slice:cri-containerd:'+cid
+    config = {'metadata': {'name': 'empty'}, 'envs': [{'key': 'TIMEOUT', 'value': timeout}],
+              'image': {'image': PIN['config_digest']},
+              'linux': {'resources': {'cpu_period': 100000, 'cpu_shares': 2,
+                                      'oom_score_adj': 1000}}}
+    return {'runtimeType': 'io.containerd.runc.v2', 'snapshotter': 'overlayfs',
+            'snapshotKey': cid, 'config': config, 'runtimeSpec': {'annotations': annotations,
+                'process': process, 'linux': {'resources': resources, 'cgroupsPath': group}}}
+
+
 def prepared(root, workers=1, pods=8):
     """Resolve real composed documents and the maintained runc/metrics provider."""
     options = kata_options('runc', metrics=True)
@@ -361,8 +410,7 @@ class StressRuntimeTests(unittest.TestCase):
                     pulls.append(guest.vm_id)
                     return b''
                 if arguments[3] == 'inspecti':
-                    return json.dumps({'status': {'id': PIN['config_digest'],
-                                       'repoDigests': [run.reference]}}).encode()
+                    return json.dumps(inspected_image(run.reference)).encode()
                 if arguments[:4] == ('/usr/bin/python3', '-I', '-B', '-c'):
                     self.assertFalse(run.warming)
                     if state['polls'] == 3 and not state['deleted']:
@@ -836,7 +884,7 @@ class StressRuntimeTests(unittest.TestCase):
         warmup = 'bcbd98ac05fa47a5835cba2bbd3d5d9a4064c4395fe7d4e2afbf886b710fee5d'
         for fault in (None, 'warmup', 'image', 'boot', 'attempt', 'runtime', 'path', 'digest',
                       'namespace', 'measured_timeout', 'warmup_timeout', 'no_creation',
-                      'duplicate_creation'):
+                      'duplicate_creation', 'quota', 'snapshot'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.nodes = {2: {'boot_id': UID}}
@@ -857,13 +905,23 @@ class StressRuntimeTests(unittest.TestCase):
                 sandbox = {'status': {'id': sid, 'state': 'SANDBOX_READY',
                     'metadata': {'uid': uid, 'name': 'stress-pod-0', 'namespace': 'default',
                                  'attempt': 0}}}
+                timeout = '10' if run.warming else '60s'
+                record['info'].update(stress_info(cid, timeout, sid, run.reference, uid))
+                record['status']['image'] = {'image': PIN['config_digest']}
+                record['status']['resources'] = {'linux': resource_status()}
+                sandbox['info'] = sandbox_info(sid, sandbox['status']['metadata'])
+                sandbox['status']['runtimeHandler'] = ''
                 native = {'boot_id': UID, 'host_pid': 500, 'namespace_pid': 1, 'start_ticks': 55,
                     'executable': '/usr/bin/stress-ng',
                     'executable_sha256':
                         '08059ca8b0a9530e7ffe2e69ae9b46409b5e7490416050b54f970a6393c37cfd',
                     'cmdline_sha256': warmup if run.warming else measured,
                     'cgroup': '0::/kubepods/'+cid}
-                if fault == 'image':
+                if fault == 'quota':
+                    record['status']['resources']['linux']['cpuQuota'] = '1000'
+                elif fault == 'snapshot':
+                    sandbox['info']['snapshotter'] = 'devmapper'
+                elif fault == 'image':
                     record['status']['imageRef'] = 'foreign'
                 elif fault == 'boot':
                     native['boot_id'] = 'foreign'
@@ -884,8 +942,10 @@ class StressRuntimeTests(unittest.TestCase):
                     elif argv[2:4] == ('crictl', 'inspectp'):
                         result = pause
                     elif 'containers' in argv:
-                        result = {'ID': argv[-1], 'Image': binding.reference,
-                            'Snapshotter': 'overlayfs',
+                        source = current if argv[-1] == current['status']['id'] else pause
+                        image = 'pause-image' if source is pause else binding.reference
+                        result = {'ID': argv[-1], 'Image': image,
+                            'Spec': source['info']['runtimeSpec'], 'Snapshotter': 'overlayfs',
                             'SnapshotKey': argv[-1], 'Runtime': {'Name': 'foreign' if selected ==
                                 'runtime' else 'io.containerd.runc.v2'}}
                     else:
@@ -905,7 +965,8 @@ class StressRuntimeTests(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             run.bind(pod)
-                if fault in ('namespace', 'path', 'digest', 'measured_timeout', 'warmup_timeout'):
+                if fault in ('namespace', 'path', 'digest', 'measured_timeout', 'warmup_timeout',
+                             'quota', 'snapshot'):
                     self._check_failed_binding_cleanup(run, uid)
 
     def _check_failed_binding_cleanup(self, run, uid):
@@ -979,8 +1040,9 @@ class StressRuntimeTests(unittest.TestCase):
                     raise primary
                 return b'{"items":[]}' if args[:2] == ('get', 'pods') else b''
             def command(_guest, argv, **_kwargs):
-                return b'' if argv[3] == 'pull' else json.dumps({'status': {
-                    'id': PIN['config_digest'], 'repoDigests': [run.reference]}}).encode()
+                if argv[3] == 'pull':
+                    return b''
+                return json.dumps(inspected_image(run.reference)).encode()
             declaration = locked.plan.phases[-1].images[0]
             image = SimpleNamespace(immutable_ref=run.reference, identity=SimpleNamespace(
                 manifest_digest=PIN['source_ref'].partition('@')[2],

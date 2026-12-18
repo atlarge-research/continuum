@@ -24,6 +24,7 @@ from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.wasm_memory import runtime as control
+from modules.benchmarks.stress import workload
 from modules.benchmarks.stress.cpu import WORKER_CPU, cpu_observation, cpu_window, worker_counters
 from modules.benchmarks.stress.descriptor import resolve_options, worker_ids
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -101,6 +102,10 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
+def _timeout(warmup):
+    return '10' if warmup else '60s'
+
+
 def job(name, labels, workers, reference, *, count, warmup=False):
     """Keep the baked command and distribute one parallel Job over only these nodes."""
     terms = [{'matchFields': [{'key': 'metadata.name', 'operator': 'In', 'values': [worker]}]}
@@ -110,7 +115,7 @@ def job(name, labels, workers, reference, *, count, warmup=False):
         'affinity': {'nodeAffinity': {
             'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': terms}}},
         'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
-                        'env': [{'name': 'TIMEOUT', 'value': '10' if warmup else '60s'}]}],
+                        'env': [{'name': 'TIMEOUT', 'value': _timeout(warmup)}]}],
     }
     if len(workers) > 1:
         spec['topologySpreadConstraints'] = [{
@@ -119,7 +124,8 @@ def job(name, labels, workers, reference, *, count, warmup=False):
     return {'apiVersion': 'batch/v1', 'kind': 'Job',
         'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
         'spec': {'parallelism': count, 'completions': count, 'backoffLimit': 0,
-            'activeDeadlineSeconds': 300, 'template': {'metadata': {'labels': labels},
+            'activeDeadlineSeconds': workload.JOB_DEADLINE_SECONDS,
+            'template': {'metadata': {'labels': labels},
                                                         'spec': spec}}}
 
 
@@ -518,6 +524,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 and process['executable_sha256'] == STRESS_SHA256
                 and process['cmdline_sha256'] == hashlib.sha256(cmdline).hexdigest(),
                 'stress-ng process or arguments differ')
+        workload.check_binding(record, sandbox, containers, timeout['value'], self.config_digest)
         self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
             'sandbox': sandbox, 'containerd': containers, 'process': process}))
 
@@ -609,6 +616,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             and record['sha256'] == hashlib.sha256(body).hexdigest()
             and record['inode'] > 0 and record['device'] > 0, 'current CRI log differs')
         self.save('application-'+uid+'.cri', body)
+        workload.check_log(body, _timeout(self.warming))
 
     def execute(self):
         """Create once, sample baseline through owned completion and preserve partial progress."""
@@ -809,6 +817,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             inspected = decode(run.command(worker,
                 ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
             check_cri_image(inspected, run.reference, run.config_digest)
+            workload.check_image(inspected)
             images.append({'role': 'worker', 'vm_id': worker.vm_id, 'staged_ref': run.reference,
                 'source_ref': declarations['worker'].source_ref,
                 'manifest_digest': image.identity.manifest_digest,
