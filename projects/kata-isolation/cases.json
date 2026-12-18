@@ -10,6 +10,13 @@
     "memory": "Whole-worker baseline and loaded free memory with exactly 100 owned Pods observed Ready.",
     "capacity": "Bounded admitted attempt with configured slots, background Pods, peak Running/Pending counts and native reasons."
   },
+  "cpu_comparison": {
+    "vcpus_per_vm": 2,
+    "memory_gib_per_vm": 16,
+    "cpu_quota": 1.0,
+    "cpu_pin": true,
+    "archive_exception": "r07-cpu-strong-kata-qemu-overlayfs-w2"
+  },
   "cases": [
     {
       "id": "r07-start-strong-runc-w1",

@@ -6,9 +6,15 @@ The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pin
 
 For each admitted case use one local QEMU owner, fresh exclusive addresses and workspace, pinned full-quota Jammy VMs, no emulation or netperf and deletion on exit. Complete the private [environment and software profiles](kube_kata_on_continuum.md#canonical-maintained-software-inputs) named by `use`. Follow [host admission](../guides/smoke_runner_isolation.md). The commands below illustrate individual cases with separate private results.
 
+## CPU comparison
+
+For Figures 5.8, 5.9 and 7.2 use the [catalog’s CPU allocation](../../projects/kata-isolation/cases.json) on the controller and every worker. Give each VM two vCPUs pinned to distinct physical cores, full quota and 16 GiB. One, two and four workers therefore have two, four and eight worker cores. Keep the controller separate from these totals.
+
+The [thesis](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=37) specifies the workload and [physical pinning](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=40). Its figures do not identify per-VM allocations. Seventeen of the 18 selected CPU inputs request two cores per VM. Only [two-worker strong Kata-QEMU](../../configuration/experiment_kata/3_resource_usage/b_cpu_micro/strong_scalability/strong_node_2_kata_qemu_overlayfs_workers_4.cfg) requests four, doubling the worker cores relative to runc and Firecracker at that point. The matched comparison uses two cores per VM for this case too. Keep any four-core sensitivity run separate and leave the archive port open until its execution and consumers are verified.
+
 ## CPU pilot
 
-[`r07-cpu-runc-w1-p8`](../../projects/kata-isolation/r07-cpu-runc-w1-p8.yaml) selects `kata-study-local` and `kata-study-runc-local`. Use a controller and worker of two vCPUs and 16 GiB each, `runc` on `overlayfs`, Kubernetes v1.27.0, Pod deployment, worker caching and stock resource metrics. The [stress procedure](../../modules/benchmarks/stress/runtime.py) currently covers this one-worker shape.
+[`r07-cpu-runc-w1-p8`](../../projects/kata-isolation/r07-cpu-runc-w1-p8.yaml) selects `kata-study-local` and `kata-study-runc-local`. Use `runc` on `overlayfs`, Kubernetes v1.27.0, Pod deployment, worker caching and stock resource metrics. The [stress procedure](../../modules/benchmarks/stress/runtime.py) currently covers this one-worker shape.
 
 ```sh
 python3 continuum.py projects/kata-isolation/r07-cpu-runc-w1-p8.yaml --output-dir /absolute/private/cpu-results
@@ -19,7 +25,7 @@ The YAML pins the Linux/AMD64 leaf and config recovered from `ansk/empty:stress`
 - Keep the baked `sh -c 'stress-ng --cpu 1 --timeout $TIMEOUT'` with no requests or limits. Pre-pull, then run one separately owned warmup Pod with `TIMEOUT=10`. Verify native image, Pod, CRI, containerd, runc and process bindings and deletion before a ten-second settle and measured baseline. Count warmup against overall budgets but exclude it from measurements.
 - Create one measured Job with `TIMEOUT=60s`, worker affinity, explicit parallelism and completions eight, zero retries and UID-guarded cleanup. The historical workqueue omitted completions. Preserve per-Pod identity, controller-monotonic submission through observed completion, raw CPU scrapes with timestamps/windows, gaps and polling uncertainty. The `adc0b52` pilot completed all eight. Its 16 samples included duplicates and missing metrics. Require coverage through completion across all [selected stress cases](../development/reproduction_inventory.md#cpu-stress-benchmark).
 
-For Figure 7.2 pair Kata and runc weak-scaling durations at the same worker count, eight Pods per worker, and express Job duration as a percentage of runc. All six labels match this inference from the [published bars](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=48). The bars supply no raw Job observations. Resolve the two-worker CPU sizing difference before comparisons.
+For Figure 7.2 pair Kata and runc weak-scaling durations at the same worker count, eight Pods per worker, and express Job duration as a percentage of runc. All six labels match this inference from the [published bars](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=48). The bars supply no raw Job observations.
 
 ## Devmapper pilots
 
