@@ -615,17 +615,19 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         commands = [command(['crictl', 'inspect', '-o', 'json', CID], inspection),
                     command(['crictl', 'inspectp', '-o', 'json', SID], sandbox)]
         for identifier in (SID, CID):
+            # R04 follows the key returned by containerd, even when it differs from the ID.
+            key = 'layer-'+identifier
             commands.extend([command(prefix+['containers', 'info', identifier],
                 {'ID': identifier, 'Image': REF, 'Runtime': {'Name': 'io.containerd.kata-qemu.v2'},
-                 'Snapshotter': 'overlayfs', 'SnapshotKey': identifier}),
-                command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info', identifier],
-                        {'Name': identifier})])
+                 'Snapshotter': 'overlayfs', 'SnapshotKey': key}),
+                command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info', key],
+                        {'Name': key})])
         document = {'boot_id': UID,
             'configuration': base64.b64encode(('[hypervisor.qemu]\npath="'+kata_runtime.QEMU+
                 '"\n[runtime]\nenable_tracing=true\n').encode()).decode(),
             'containers': [{'cid': CID, 'sid': SID, 'commands': commands}]}
         for fault in (None, 'snapshot', 'boot', 'extra', 'stderr', 'argv',
-                      'different-pid', 'stopped-sandbox'):
+                      'different-pid', 'stopped-sandbox', 'duplicate-key', 'collision'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 (root/'benchmark').mkdir()
@@ -645,6 +647,12 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     changed['containers'][0]['commands'][0]['stderr'] = 'Zm9yZWlnbg=='
                 elif fault == 'argv':
                     changed['containers'][0]['commands'][0]['argv'][-1] = SID
+                elif fault == 'collision':
+                    changed = json.loads(json.dumps(document).replace(SID, CID))
+                elif fault == 'duplicate-key':
+                    raw = b'{"Name":"other","Name":"layer-'+CID.encode()+b'"}'
+                    snapshot = changed['containers'][0]['commands'][-1]
+                    snapshot['stdout'] = base64.b64encode(raw).decode()
                 elif fault == 'different-pid':
                     updated = {**sandbox, 'info': {'pid': 201}}
                     changed['containers'][0]['commands'][1] = command(
@@ -656,7 +664,8 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                 with patch.object(run, 'command', return_value=json.dumps(changed).encode()), \
                         patch.object(run, 'native', return_value=[deepcopy(native)]):
                     if fault:
-                        with self.assertRaises(ValueError):
+                        message = 'reused a sandbox or container' if fault == 'collision' else '.'
+                        with self.assertRaisesRegex(ValueError, message):
                             run.bind_batch([(pod_fixture(), CID)])
                     else:
                         run.bind_batch([(pod_fixture(), CID)])

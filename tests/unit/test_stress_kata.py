@@ -1,6 +1,7 @@
 """Exercise the Kata CPU path with inert Kubernetes, containerd and worker replies."""
 
 # pylint: disable=missing-function-docstring,protected-access
+import base64
 from copy import deepcopy
 from dataclasses import replace
 import json
@@ -109,7 +110,7 @@ class StressKataInputTests(unittest.TestCase):
 
 
 def replies(run, pod, pid):
-    """Build the real command sequence through both snapshot lookups."""
+    """Build one Pod's raw CRI, containerd, task, process and snapshot observations."""
     record, sandbox = binding_records(run, pod)
     cid, sid = record['status']['id'], sandbox['status']['id']
     boot = run.hosts[pod['spec']['nodeName']].uuid
@@ -138,11 +139,39 @@ def collector(run, guest):
                 'io.continuum.owner': run.kata.owner, 'io.continuum.guest_uuid': guest.uuid}}}
 
 
+def encoded(value):
+    return base64.b64encode(value if isinstance(value, bytes) else wire(value)).decode()
+
+
+def batch(worker, replies_by_pod):
+    """Match the native worker's six bounded subcommands and two independent reads."""
+    def command(argv, value):
+        return {'argv': argv, 'returncode': 0, 'stdout': encoded(value), 'stderr': ''}
+
+    rows, native = [], []
+    tasks = b'TASK PID STATUS\n'
+    prefix = ['ctr', '--address', kata.CONTAINERD, '-n', 'k8s.io']
+    for record, sandbox, pause, app, pair, processes, first, second in replies_by_pod:
+        cid, sid = record['status']['id'], sandbox['status']['id']
+        commands = [command(['crictl', 'inspect', '-o', 'json', cid], record),
+                    command(['crictl', 'inspectp', '-o', 'json', sid], sandbox)]
+        for container, snapshot in ((pause, first), (app, second)):
+            commands.append(command(prefix+['containers', 'info', container['ID']], container))
+            commands.append(command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info',
+                                            container['SnapshotKey']], snapshot))
+        rows.append({'cid': cid, 'sid': sid, 'commands': commands})
+        tasks += pair.partition(b'\n')[2]
+        native.append(processes)
+    return ({'boot_id': worker.uuid, 'containers': rows,
+             'configuration': encoded(CONFIG)}, tasks, native)
+
+
 def bind(run, pod, records):
     run.assigned[pod['metadata']['uid']] = pod['spec']['nodeName']
-    outputs = [r if isinstance(r, bytes) else wire(r) for r in records]
-    with patch.object(run, 'command', side_effect=outputs) as command:
-        run.bind(pod)
+    worker = run.hosts[pod['spec']['nodeName']]
+    document, tasks, native = batch(worker, [records])
+    with patch.object(run, 'command', side_effect=[wire(document), tasks, wire(native)]) as command:
+        run._bind_kata(worker, [pod])
     return command.call_args_list
 
 
@@ -158,6 +187,178 @@ CONFIG = f'[hypervisor.qemu]\npath="{kata.QEMU}"\n[runtime]\nenable_tracing=true
 class StressKataBindingTests(unittest.TestCase):
     """Reject mixed bindings, replaced software, duplicates and residual processes."""
 
+    def test_one_worker_reads_only_new_running_pods_in_one_batch_per_poll(self):
+        for sizes in ((1, 7), (8,)):
+            with self.subTest(sizes=sizes), tempfile.TemporaryDirectory() as tmp:
+                run = setup_run(Path(tmp))
+                worker, = run.workers
+                pods = [pod_reply(run, i) for i in range(8)]
+                run.assigned = {pod['metadata']['uid']: 'worker' for pod in pods}
+                end = 0
+                for size in sizes:
+                    group = pods[end:end+size]
+                    data = [replies(run, pod, 500+2*i) for i, pod in enumerate(group, end)]
+                    doc, tasks, native = batch(worker, data)
+                    answers = [wire(doc), tasks, wire(native)]
+                    end += size
+                    if end == len(pods):
+                        answers.extend([route_info(), CONFIG, wire([collector(run, worker)])])
+                    with patch.object(run, 'command', side_effect=answers) as command:
+                        run._bind_running(pods[:end])
+                    self.assertEqual(command.call_count, len(answers))
+                    first, tasks_call, processes = command.call_args_list[:3]
+                    self.assertEqual(first.args[1][-1], kata.trace.BINDINGS)
+                    self.assertEqual(json.loads(first.kwargs['payload']),
+                                     {'cids': [v[0]['status']['id'] for v in data]})
+                    self.assertEqual(tasks_call.args[1][-2:], ('tasks', 'list'))
+                    self.assertEqual(processes.args[1][-1], kata.trace.NATIVE)
+                    self.assertEqual(json.loads(processes.kwargs['payload']),
+                                     {'pids': [v['vmm']['pid'] for v in native]})
+                    self.assertEqual(len(run.processes), end)
+                    self.assertEqual(len(run.routes), int(end == len(pods)))
+                self.assertEqual(len(run.cri), 8)
+                for pod in pods:
+                    uid = pod['metadata']['uid']
+                    self.assertEqual(run.cri[uid]['created_at'], '2026-12-18T07:48:43.305067072Z')
+                    path = run.directory/'benchmark'/('binding-'+uid+'.json')
+                    self.assertEqual(json.loads(path.read_bytes())['process'], run.processes[uid])
+
+    def test_worker_batch_rejects_reordering_overlaps_and_invalid_native_replies(self):
+        for fault in ('order', 'missing', 'duplicate', 'stderr', 'cleanup', 'rc', 'nested',
+                      'config', 'tasks', 'foreign-key', 'bad-native', 'truncated', 'swapped'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                run = setup_run(Path(tmp))
+                pods = [pod_reply(run, i) for i in range(2)]
+                run.assigned = {pod['metadata']['uid']: 'worker' for pod in pods}
+                rows = [replies(run, pod, 500+2*i) for i, pod in enumerate(pods)]
+                if fault == 'foreign-key':
+                    rows[0][2]['SnapshotKey'] = rows[0][-2]['Name'] = 'another'
+                doc, tasks, native = batch(run.workers[0], rows)
+                first, second = doc['containers'][0], doc['containers'][1]
+                if fault == 'order':
+                    doc['containers'].reverse()
+                elif fault == 'missing':
+                    doc['containers'].pop()
+                elif fault == 'duplicate':
+                    second['cid'] = first['cid']
+                elif fault == 'stderr':
+                    second['commands'][2]['stderr'] = encoded(b'foreign')
+                elif fault == 'cleanup':
+                    second['commands'][3]['cleanup_errors'] = ['reap']
+                elif fault == 'rc':
+                    first['commands'][0]['returncode'] = False
+                elif fault == 'nested':
+                    body = wire(rows[0][0])
+                    first['commands'][0]['stdout'] = encoded(b'{"info":{},'+body[1:])
+                elif fault == 'config':
+                    run.kata.configurations[2] = 'a'*64
+                elif fault == 'tasks':
+                    tasks = tasks.replace(b'502', b'500')
+                elif fault == 'bad-native':
+                    native[0]['kvm_fds'] = []
+                elif fault == 'truncated':
+                    native.pop()
+                elif fault == 'swapped':
+                    native.reverse()
+                with patch.object(run, 'command', side_effect=[wire(doc), tasks, wire(native)]), \
+                        self.assertRaises(ValueError):
+                    run._bind_running(pods)
+                self.assertFalse(run.routes)
+                if fault == 'truncated':
+                    with self.assertRaises(ValueError):
+                        run._processes_absent('worker')
+                if fault in ('bad-native', 'swapped', 'foreign-key', 'config'):
+                    self.assertEqual(len(run.processes), 2)
+                    gone = wire({'boot_id': run.workers[0].uuid, 'absent': True, 'alive': []})
+                    with patch.object(run, 'command', return_value=gone) as probe:
+                        self.assertTrue(run._processes_absent('worker'))
+                    checked = json.loads(probe.call_args.kwargs['payload'])['processes']
+                    self.assertEqual({p['pid'] for p in checked}, {499, 500, 501, 502})
+
+    def test_bad_second_container_read_keeps_both_attempted_ids_in_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = setup_run(Path(tmp))
+            run.attempted, run.uid = True, UID
+            worker, = run.workers
+            pods = [pod_reply(run, i) for i in range(2)]
+            run.assigned = {pod['metadata']['uid']: 'worker' for pod in pods}
+            doc, _, _ = batch(worker, [replies(run, pod, 500+2*i) for i, pod in enumerate(pods)])
+            doc['containers'][1]['commands'][2]['returncode'] = 1
+            with patch.object(run, 'command', return_value=wire(doc)), \
+                    self.assertRaisesRegex(ValueError, 'batch command'):
+                run._bind_running(pods)
+            for row in doc['containers']:
+                residual = wire({'containers': [{'id': row['cid']}]})
+                with patch.object(run, 'command', side_effect=[b'{"items":[]}', residual]):
+                    self.assertFalse(run._cri_absent(worker))
+            with (patch.object(run, 'get_job', return_value=None),
+                  patch.object(run, 'pods', return_value=[]),
+                  patch.object(run, 'command', side_effect=[b'{"items":[]}', b'{"containers":[]}']),
+                  self.assertRaisesRegex(ValueError, 'generation differs')):
+                run.cleanup()
+            self.assertNotIn('cleanup.json', run.artifacts)
+
+    def test_new_container_cannot_reuse_an_earlier_sandbox_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = setup_run(Path(tmp))
+            first, second = pod_reply(run, 0), pod_reply(run, 1)
+            bind(run, first, replies(run, first, 500))
+            cid = run.cri[first['metadata']['uid']]['sandbox_id']
+            state, = second['status']['containerStatuses']
+            state['containerID'] = 'containerd://'+cid
+            record, sandbox = binding_records(run, second)
+            record['info']['sandboxID'] = sandbox['status']['id'] = 'd'*64
+            with self.assertRaisesRegex(ValueError, 'CRI reuse'):
+                run._record_cri(second, cid, record, sandbox)
+
+    def test_incomplete_second_read_still_probes_the_first_pair_and_refuses_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = setup_run(Path(tmp))
+            run.attempted, run.uid = True, UID
+            first, second = pod_reply(run, 0), pod_reply(run, 1)
+            bind(run, first, replies(run, first, 500))
+            run.assigned[second['metadata']['uid']] = 'worker'
+            worker, = run.workers
+            doc, tasks, _ = batch(worker, [replies(run, second, 502)])
+            with patch.object(run, 'command', side_effect=[wire(doc), tasks, b'[]']), \
+                    self.assertRaisesRegex(ValueError, 'process batch'):
+                run._bind_running([first, second])
+            gone = wire({'boot_id': worker.uuid, 'alive': [], 'absent': True})
+            with (patch.object(run, 'get_job', return_value=None),
+                  patch.object(run, 'pods', return_value=[]),
+                  patch.object(run, '_cri_absent', return_value=True),
+                  patch.object(run, 'command', return_value=gone) as probe,
+                  self.assertRaisesRegex(ValueError, 'generation differs')):
+                run.cleanup()
+            probe.assert_called_once()
+            checked = json.loads(probe.call_args.kwargs['payload'])['processes']
+            self.assertEqual({p['pid'] for p in checked}, {499, 500})
+            self.assertNotIn('cleanup.json', run.artifacts)
+
+    def test_parallel_workers_keep_batches_and_processes_on_their_own_boot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = setup_run(Path(tmp), workers=2)
+            pods = [pod_reply(run, i) for i in range(8)]
+            run.assigned = {pod['metadata']['uid']: pod['spec']['nodeName'] for pod in pods}
+            responses = {}
+            for worker in run.workers:
+                local = [pod for pod in pods if pod['spec']['nodeName'] == worker.name]
+                rows = [replies(run, pod, 500+2*i) for i, pod in enumerate(local)]
+                doc, tasks, native = batch(worker, rows)
+                responses[worker.vm_id] = [wire(doc), tasks, wire(native), route_info(),
+                                          CONFIG, wire([collector(run, worker)])]
+
+            def read(worker, *_args, **_kwargs):
+                return responses[worker.vm_id].pop(0)
+
+            with patch.object(run, 'command', side_effect=read):
+                run._bind_running(pods)
+            self.assertEqual(run.routes.keys(), run.hosts.keys())
+            self.assertEqual(run.processes.keys(), run.assigned.keys())
+            for uid, native in run.processes.items():
+                self.assertEqual(native['boot_id'], run.hosts[run.assigned[uid]].uuid)
+            self.assertFalse(any(responses.values()))
+
     def test_both_jobs_bind_worker_local_generations_and_keep_exact_cleanup(self):
         for warmup in (True, False):
             with self.subTest(warmup=warmup), tempfile.TemporaryDirectory() as tmp:
@@ -169,10 +370,10 @@ class StressKataBindingTests(unittest.TestCase):
                     pid = 500+2*(index//2)
                     data = replies(run, pod, pid)
                     calls = bind(run, pod, data)
-                    self.assertEqual(calls[4].args[1][-2:], ('tasks', 'list'))
-                    self.assertEqual(json.loads(calls[5].kwargs['payload']), {'pid': pid})
-                    self.assertEqual([call.args[1][-1] for call in calls[-2:]],
-                                     [r['status']['id'] for r in (data[1], data[0])])
+                    self.assertEqual(json.loads(calls[0].kwargs['payload']),
+                                     {'cids': [data[0]['status']['id']]})
+                    self.assertEqual(calls[1].args[1][-2:], ('tasks', 'list'))
+                    self.assertEqual(json.loads(calls[2].kwargs['payload']), {'pids': [pid]})
                 for node, worker in run.hosts.items():
                     responses = [route_info(), CONFIG, wire([collector(run, worker)])]
                     with patch.object(run, 'command', side_effect=responses):

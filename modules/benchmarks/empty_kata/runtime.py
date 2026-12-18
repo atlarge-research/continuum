@@ -305,6 +305,67 @@ def devmapper_mount(raw, pool):
     return pool+'-snap-'+match[1], match[1]
 
 
+def qemu_configuration(raw):
+    """Check the observed QEMU configuration before comparing its digest across reads."""
+    trace.require(len(raw) <= 65536, 'Kata configuration exceeds its bound')
+    config = tomllib.loads(raw.decode())
+    trace.require(config['hypervisor']['qemu']['path'] == QEMU
+                  and config['runtime']['enable_tracing'] is True, 'QEMU config differs')
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _binding_output(record, expected):
+    trace.require(record['argv'] == expected and isinstance(record['returncode'], int)
+                  and not isinstance(record['returncode'], bool)
+                  and record['returncode'] == 0 and not record.get('cleanup_errors'),
+                  'Native batch command identity or completion differs')
+    error = base64.b64decode(record['stderr'], validate=True)
+    trace.require(not error or _ctr_registry_warnings(('sudo', '-n', *expected), error),
+                  'Unexpected Kata native batch stderr')
+    return decode_json(base64.b64decode(record['stdout'], validate=True))
+
+
+def _qemu_binding(row, reference):
+    commands, cid, sid = row['commands'], row['cid'], row['sid']
+    trace.require(len(commands) == 6 and trace.CID.fullmatch(sid),
+                  'Native Kata command count or sandbox differs')
+    record = _binding_output(commands[0], ['crictl', 'inspect', '-o', 'json', cid])
+    sandbox = _binding_output(commands[1], ['crictl', 'inspectp', '-o', 'json', sid])
+    trace.require(record['info']['sandboxID'] == sid, 'Native sandbox differs from inspect')
+    prefix = ['ctr', '--address', CONTAINERD, '-n', 'k8s.io']
+    containers = {}
+    for index, identifier in ((2, sid), (4, cid)):
+        info = _binding_output(commands[index], prefix+['containers', 'info', identifier])
+        trace.require(info['ID'] == identifier
+                      and info['Runtime']['Name'] == 'io.containerd.kata-qemu.v2'
+                      and info['Snapshotter'] == 'overlayfs'
+                      and isinstance(info['SnapshotKey'], str) and info['SnapshotKey'],
+                      'Container runtime/snapshot binding differs')
+        if identifier == cid:
+            trace.require(info['Image'] == reference, 'Current image differs')
+        snapshot = _binding_output(commands[index+1], prefix+[
+            'snapshots', '--snapshotter', 'overlayfs', 'info', info['SnapshotKey']])
+        containers[identifier] = {'container': info, 'snapshot': snapshot}
+    return record, sandbox, containers
+
+
+def qemu_bindings(command, worker, cids, boot, reference):
+    """Read the exact CRI, container and snapshot commands for one worker in order."""
+    trace.require(1 <= len(cids) <= 16 and len(set(cids)) == len(cids)
+                  and all(trace.CID.fullmatch(cid) for cid in cids), 'Kata batch IDs differ')
+    document = decode_json(command(worker,
+        ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.BINDINGS),
+        payload=canonical_json({'cids': cids}), timeout=45))
+    trace.require(document.get('boot_id') == boot, 'Native Kata worker boot changed')
+    trace.require('error_type' not in document, 'Native Kata identity batch failed')
+    rows = document['containers']
+    trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
+    trace.require(len(set(cids+[row['sid'] for row in rows])) == 2*len(cids),
+                  'Kata batch reused a sandbox or container')
+    digest = qemu_configuration(base64.b64decode(document['configuration'], validate=True))
+    return digest, [_qemu_binding(row, reference) for row in rows]
+
+
 @dataclass
 class _Run:
     directory: Path
@@ -716,65 +777,23 @@ class _Run:
                 'device_number': fields[1]+':'+fields[2],
                 'pool_device': info[1]+':'+info[2], 'pool': observed}
 
-    def bind_batch(self, pending):  # pylint: disable=too-many-locals
+    def bind_batch(self, pending):
         """Bind at most sixteen current Pods using the fixed native read batch."""
-        trace.require(1 <= len(pending) <= 16, 'Kata identity batch count differs')
         cids = [cid for _pod, cid in pending]
-        trace.require(len(set(cids)) == len(cids), 'Duplicate current container ID')
-        document = json.loads(self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.BINDINGS),
-            payload=canonical_json({'cids': cids}), timeout=45))
-        trace.require(document.get('boot_id') == self.boot, 'Native Kata worker boot changed')
-        trace.require('error_type' not in document, 'Native Kata identity batch failed: '
-                      + str(document.get('error_detail', 'unknown failure'))[:256])
-        rows = document['containers']
-        trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
-
-        def raw(record, expected):
-            trace.require(record['argv'] == expected and isinstance(record['returncode'], int)
-                          and not isinstance(record['returncode'], bool)
-                          and record['returncode'] == 0 and not record.get('cleanup_errors'),
-                          'Native batch command identity or completion differs')
-            output = base64.b64decode(record['stdout'], validate=True)
-            error = base64.b64decode(record['stderr'], validate=True)
-            trace.require(not error or _ctr_registry_warnings(('sudo', '-n', *expected), error),
-                          'Unexpected Kata native batch stderr')
-            return output
-
-        prefix = ['ctr', '--address', CONTAINERD, '-n', 'k8s.io']
-        config_raw = base64.b64decode(document['configuration'], validate=True)
-        trace.require(len(config_raw) <= 65536, 'Kata configuration exceeds its bound')
-        config = tomllib.loads(config_raw.decode())
-        trace.require(config['hypervisor']['qemu']['path'] == QEMU
-                      and config['runtime']['enable_tracing'] is True, 'QEMU config differs')
+        config_digest, rows = qemu_bindings(self.command, self.worker, cids, self.boot,
+                                           self.reference)
         parsed, pids = [], []
         existing = tuple(self.proofs.values())
         known_cids = {proof['current']['container_id'] for proof in existing}
         known_sids = {proof['current']['sandbox_id'] for proof in existing}
-        for (pod, cid), row in zip(pending, rows):
-            commands, sid = row['commands'], row['sid']
-            trace.require(len(commands) == 6 and trace.CID.fullmatch(sid)
-                          and cid not in known_cids and sid not in known_sids
+        for (pod, cid), (record, sandbox, containers) in zip(pending, rows, strict=True):
+            identity = cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
+            sid = identity['sandbox_id']
+            trace.require(cid not in known_cids and sid not in known_sids
                           and pod['metadata']['uid'] not in self.proofs,
                           'Kata identity batch reused a Pod, container or sandbox')
-            record = json.loads(raw(commands[0], ['crictl', 'inspect', '-o', 'json', cid]))
-            sandbox = json.loads(raw(commands[1], ['crictl', 'inspectp', '-o', 'json', sid]))
-            identity = cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
-            trace.require(identity['sandbox_id'] == sid, 'Native sandbox differs from inspect')
-            containers = {}
-            for index, identifier in ((2, sid), (4, cid)):
-                info = json.loads(raw(commands[index], prefix+['containers', 'info', identifier]))
-                trace.require(info['ID'] == identifier
-                              and info['Runtime']['Name'] == 'io.containerd.kata-qemu.v2'
-                              and info['Snapshotter'] == 'overlayfs'
-                              and isinstance(info['SnapshotKey'], str) and info['SnapshotKey'],
-                              'Container runtime/snapshot binding differs')
-                if identifier == cid:
-                    trace.require(info['Image'] == self.reference, 'Current image differs')
-                snapshot = json.loads(raw(commands[index+1], prefix+[
-                    'snapshots', '--snapshotter', 'overlayfs', 'info', info['SnapshotKey']]))
-                trace.require(snapshot['Name'] == info['SnapshotKey'], 'Snapshot key differs')
-                containers[identifier] = {'container': info, 'snapshot': snapshot}
+            trace.require(all(v['snapshot']['Name'] == v['container']['SnapshotKey']
+                              for v in containers.values()), 'Snapshot key differs')
             pids.append(trace.cri_vmm_pid(record, sandbox))
             parsed.append((pod, identity, containers))
             known_cids.add(cid)
@@ -791,7 +810,7 @@ class _Run:
                                          self.boot, self.hashes, shim_path=self.shim_path)
             proof = {'current': identity, 'job_uid': self.current['uid'],
                 'nodes': self.node_identities, 'containerd': containers, 'processes': processes,
-                'configuration_sha256': hashlib.sha256(config_raw).hexdigest()}
+                'configuration_sha256': config_digest}
             uid = pod['metadata']['uid']
             self.proofs[uid] = proof
             self.current.setdefault('records', {})[uid] = {

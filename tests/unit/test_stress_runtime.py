@@ -515,6 +515,12 @@ class StressRuntimeTests(unittest.TestCase):
                 else:
                     run.processes[uid] = {'host_pid': pid, 'start_ticks': 50}
 
+            def kata_batch(worker, pods):
+                self.assertEqual(len(pods), 1 if run.warming else total//workers)
+                for pod in pods:
+                    self.assertEqual(pod['spec']['nodeName'], worker.name)
+                    bind(pod)
+
             def identity(node, _phase):
                 local = {uid for uid, name in run.assigned.items() if name == node}
                 self.assertEqual(len(local), 1 if run.warming else total//workers)
@@ -569,6 +575,7 @@ class StressRuntimeTests(unittest.TestCase):
                   patch.object(runtime, '_Run', return_value=run),
                   patch.object(run, 'kube', side_effect=kube),
                   patch.object(run, 'bind', side_effect=bind),
+                  patch.object(run, '_bind_kata', side_effect=kata_batch) as batch,
                   patch.object(runtime.kata_cpu.KataQemu, 'from_software',
                                return_value=SimpleNamespace(class_uid=None)) as software,
                   patch.object(run, '_runtime_identity', side_effect=identity),
@@ -579,8 +586,10 @@ class StressRuntimeTests(unittest.TestCase):
                                                  (), None, run.directory)
             if arm == 'kata-qemu':
                 software.assert_called_once_with(locked.experiment, locked.plan, (), None)
+                self.assertEqual(batch.call_count, workers*2)
             else:
                 software.assert_not_called()
+                batch.assert_not_called()
             sleep.assert_any_call(10)
             self.assertEqual(run.deadline, deadline)
             self.assertTrue(state['deleted'])

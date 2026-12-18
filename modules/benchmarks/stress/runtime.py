@@ -181,6 +181,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     pod_uids: dict = field(default_factory=dict)
     exit_phases: dict = field(default_factory=dict)
     cri: dict = field(default_factory=dict)
+    pending_cids: dict = field(default_factory=dict)
     processes: dict = field(default_factory=dict)
     kata: kata_cpu.KataQemu | None = None
     routes: dict = field(default_factory=dict)
@@ -493,28 +494,49 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.samples.append(observation)
         self.save('cpu-'+str(len(self.samples))+'.json', canonical_json(observation))
 
-    def bind(self, pod):
-        """Join a current Running Pod to exact initial CRI and containerd records."""
-        uid = pod['metadata']['uid']
-        worker = self.hosts[self.assigned[uid]]
+    @staticmethod
+    def _container_id(pod):
+        """Return the sole current containerd identifier from the observed Pod."""
         state, = pod['status']['containerStatuses']
         cid = state['containerID'].removeprefix('containerd://')
         require(re.fullmatch('[0-9a-f]{64}', cid), 'invalid CID')
+        return cid
+
+    def _record_cri(self, pod, cid, record, sandbox):
+        """Keep initial CRI identities for cleanup even when later checks reject the Pod."""
+        uid = pod['metadata']['uid']
+        sid = record['info']['sandboxID']
+        identity = kata.cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
+        with self.lock:
+            known = {value[key] for value in self.cri.values()
+                     for key in ('container_id', 'sandbox_id')}
+            require(record['status']['state'] == 'CONTAINER_RUNNING'
+                    and sandbox['status']['state'] == 'SANDBOX_READY'
+                    and uid not in self.cri and cid != sid and not known.intersection((cid, sid)),
+                    'CRI reuse/state')
+            self.cri[uid] = {**identity, 'created_at': record['status'].get('createdAt')}
+
+    def _save_binding(self, pod, record, sandbox, containers):
+        """Keep both runtimes on the same initial workload checks and evidence shape."""
+        uid = pod['metadata']['uid']
+        workload.check_binding(record, sandbox, containers, _timeout(self.warming),
+                               self.config_digest, runtime=self.runtime)
+        self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
+            'sandbox': sandbox, 'containerd': containers, 'process': self.processes[uid]}))
+
+    def bind(self, pod):
+        """Read one runc Pod's CRI, containerd and application process records."""
+        require(self.kata is None, 'expected runc binding')
+        uid = pod['metadata']['uid']
+        worker = self.hosts[self.assigned[uid]]
+        cid = self._container_id(pod)
         record = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'inspect', '-o', 'json', cid)))
         sid = record['info']['sandboxID']
         require(re.fullmatch('[0-9a-f]{64}', sid), 'invalid SID')
         sandbox = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'inspectp', '-o', 'json', sid)))
-        identity = kata.cri_identity(record, sandbox, pod, cid, self.reference, self.config_digest)
-        with self.lock:
-            require(record['status']['state'] == 'CONTAINER_RUNNING'
-                and sandbox['status']['state'] == 'SANDBOX_READY'
-                and uid not in self.cri
-                and cid not in {value['container_id'] for value in self.cri.values()}
-                and sid not in {value['sandbox_id'] for value in self.cri.values()},
-                'CRI reuse/state')
-            self.cri[uid] = {**identity, 'created_at': record['status'].get('createdAt')}
+        self._record_cri(pod, cid, record, sandbox)
         containers = {}
         for identifier in (sid, cid):
             info = decode(self.command(worker, ('sudo', '-n', 'ctr', '--address', SOCKET,
@@ -525,15 +547,29 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 and (identifier == sid or info['Image'] == self.reference),
                 'containerd runtime/image/snapshot differs')
             containers[identifier] = info
-        timeout = _timeout(self.warming)
-        if self.kata is not None:
-            process = self.kata.bind(self, worker, record, sandbox)
-        else:
-            process = self._runc_process(worker, uid, cid, record, timeout=timeout)
-        workload.check_binding(record, sandbox, containers, timeout, self.config_digest,
-                               runtime=self.runtime)
-        self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
-            'sandbox': sandbox, 'containerd': containers, 'process': process}))
+        self._runc_process(worker, uid, cid, record, timeout=_timeout(self.warming))
+        self._save_binding(pod, record, sandbox, containers)
+
+    def _bind_kata(self, worker, pods):
+        """Keep the per-Pod joins while reading a worker's new Running Pods together."""
+        node = shared._hostname(worker)
+        uids = {pod['metadata']['uid'] for pod in pods}
+        require(1 <= len(pods) <= self.per_worker <= 8 and len(uids) == len(pods)
+                and all(self.assigned[uid] == node for uid in uids), 'Kata worker batch differs')
+        cids = [self._container_id(pod) for pod in pods]
+        # A failed batch may have only the container IDs already seen by the API.
+        with self.lock:
+            self.pending_cids[worker.vm_id] = set(cids)
+        digest, rows = kata.qemu_bindings(self.command, worker, cids,
+                                          self.nodes[worker.vm_id]['boot_id'], self.reference)
+        for pod, cid, (record, sandbox, _) in zip(pods, cids, rows, strict=True):
+            self._record_cri(pod, cid, record, sandbox)
+        with self.lock:
+            del self.pending_cids[worker.vm_id]
+        self.kata.bind(self, worker, rows, digest)
+        for pod, (record, sandbox, bindings) in zip(pods, rows, strict=True):
+            containers = {key: row['container'] for key, row in bindings.items()}
+            self._save_binding(pod, record, sandbox, containers)
 
     def _runc_process(self, worker, uid, cid, record, *, timeout):
         """For runc the CPU stressor itself must be PID 1 with the exact baked command."""
@@ -632,8 +668,11 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             return
 
         def observe(node, pods):
-            for pod in pods:
-                self.bind(pod)
+            if self.kata is not None:
+                self._bind_kata(self.hosts[node], pods)
+            else:
+                for pod in pods:
+                    self.bind(pod)
             uids = [uid for uid, name in self.assigned.items() if name == node]
             if len(uids) == self.per_worker and all(uid in self.cri for uid in uids):
                 self._runtime_identity(node, 'before')
@@ -803,19 +842,33 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             return False
         containers = decode(self.command(worker,
             ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
-        return not control.dense_owned_containers(containers, self.name, uids, self.sandboxes,
-            {row['container_id'] for row in self.cri.values()})
+        cids = {row['container_id'] for row in self.cri.values()}
+        cids.update(self.pending_cids.get(worker.vm_id, ()))
+        return not control.dense_owned_containers(containers, self.name, uids, self.sandboxes, cids)
 
     def _processes_absent(self, node):
         """Check the observed application and shim generations on the original boot."""
         worker = self.hosts[node]
-        uids = [uid for uid in self.processes if self.assigned[uid] == node]
         if self.kata is not None:
-            processes = self._kata_generations(node, uids)
-        else:
-            processes = [{'pid': self.processes[uid]['host_pid'],
-                          'start_ticks': self.processes[uid]['start_ticks']} for uid in uids]
-            processes.extend(self.shim_generations.get(node, ()))
+            processes = []
+            complete = worker.vm_id not in self.pending_cids
+            for uid in self.cri:
+                if self.assigned[uid] == node:
+                    try:
+                        processes.extend(self._kata_generations(node, [uid]))
+                    except (KeyError, TypeError, ValueError):
+                        complete = False
+            absent = self._probe_absent(worker, processes)
+            require(complete, 'Kata generation differs')
+            return absent
+        uids = [uid for uid in self.processes if self.assigned[uid] == node]
+        processes = [{'pid': self.processes[uid]['host_pid'],
+                      'start_ticks': self.processes[uid]['start_ticks']} for uid in uids]
+        processes.extend(self.shim_generations.get(node, ()))
+        return self._probe_absent(worker, processes)
+
+    def _probe_absent(self, worker, processes):
+        """Check all valid generations even if another binding lacked usable operands."""
         if not processes:
             return True
         gone = decode(self.command(worker,
