@@ -288,5 +288,111 @@ class QemuGeneratorTests(unittest.TestCase):
                     self.assertIn("<memory>%s</memory>" % memory_kib, xml)
 
 
+class QemuGatewayDetectionTests(unittest.TestCase):
+    def test_extract_gateway_from_proc_net_route_decodes_default_gateway(self):
+        lines = [
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+            "br0\t00000000\t6301A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+        ]
+
+        gateway = qemu.generate._extract_gateway_from_proc_net_route(lines, "br0")
+
+        self.assertEqual(gateway, "192.168.1.99")
+
+    def test_find_bridge_gateway_falls_back_to_proc_net_route_for_br0(self):
+        machine = mock.Mock()
+        machine.process.side_effect = [
+            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
+            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
+            [([], ["Cannot open netlink socket: Operation not permitted\n"])],
+            [(
+                [
+                    "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n",
+                    "br0\t00000000\t6301A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+                ],
+                [],
+            )],
+        ]
+
+        gateway = qemu.generate._find_bridge_gateway({}, machine, "br0")
+
+        self.assertEqual(gateway, "192.168.1.99")
+
+    def test_bridge_runtime_overrides_reads_environment(self):
+        with mock.patch.dict(
+            "os.environ",
+            {
+                "CONTINUUM_QEMU_BRIDGE_NAME": "br0",
+                "CONTINUUM_QEMU_BRIDGE_GATEWAY": "192.168.1.99",
+            },
+            clear=False,
+        ):
+            bridge_name, gateway = qemu.generate._bridge_runtime_overrides()
+
+        self.assertEqual(bridge_name, "br0")
+        self.assertEqual(gateway, "192.168.1.99")
+
+
+class QemuGatewayRenderingTests(unittest.TestCase):
+    """Check gateway discovery when a caller has not supplied a bridge and gateway pair."""
+
+    def render(self, root, bridge, probes):
+        """Generate one explicit guest using only the supplied bridge and route outputs."""
+        (root / "id.pub").write_text("ssh-rsa test-key\n", encoding="utf-8")
+        config = {
+            "tmp_dir": str(root),
+            "ssh_key": str(root / "id"),
+            "domains": {
+                "software": {"modules": [{"id": "none", "type": "none", "config": {}}]}
+            },
+            "infrastructure": {"base_path": str(root)},
+        }
+        resource = Resource(1, "cloud", "cloud", 0, VmSpec(1, 1.0, 1.0, 0.0, 0.0), freeze({}))
+        guest = qemu.Guest(Placement(resource, "local", ()), "cloud1_test", "192.0.2.2")
+        machine = Machine("local", True)
+        with (
+            mock.patch.dict("os.environ", {"CONTINUUM_QEMU_BRIDGE_NAME": bridge}, clear=True),
+            mock.patch.object(machine, "process", side_effect=[[(["1\n"], [])], *probes]),
+        ):
+            generate.start(config, [machine], guests=(guest,))
+
+    def test_default_and_connected_routes_select_the_gateway_in_guest_data(self):
+        """Select the default gateway or connected source, never the network address."""
+        for bridge, route in (
+            ("br0", "default via 192.0.2.1 dev br0 src 192.0.2.99"),
+            ("virbr0", "192.0.2.0/24 dev virbr0 proto kernel scope link src 192.0.2.1"),
+        ):
+            with self.subTest(bridge=bridge), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.render(root, bridge, [[([route], [])]])
+                data = (root / "user_data_cloud1_test.yml").read_text(encoding="utf-8")
+                self.assertIn("gateway4: 192.0.2.1\n", data)
+
+    def test_missing_gateway_stops_before_rendering_any_guest_files(self):
+        """A usable bridge alone cannot justify writing domain or cloud-init files."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertLogs(level="ERROR") as logs, self.assertRaises(SystemExit) as stopped:
+                self.render(root, "br0", [[([], [])] for _ in range(4)])
+            self.assertEqual(stopped.exception.code, 1)
+            self.assertIn("Could not find gateway address", "\n".join(logs.output))
+            self.assertEqual(list(root.iterdir()), [root / "id.pub"])
+
+
+class QemuUserDataTests(unittest.TestCase):
+    def test_render_user_data_matches_primary_ethernet_by_pattern(self):
+        rendered = qemu.generate._render_user_data(
+            "base0continuum-smoke",
+            "base0_continuum-smoke",
+            "ssh-rsa TESTKEY continuum-smoke@test",
+            "192.168.90.2",
+            "192.168.1.99",
+        )
+
+        self.assertIn('name: "e*"', rendered)
+        self.assertIn("primary:", rendered)
+        self.assertNotIn("ens2:", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()

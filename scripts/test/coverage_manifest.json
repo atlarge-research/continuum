@@ -146,7 +146,7 @@
     {
       "surface": "input/configuration/image_requirements.py",
       "functions": ["discover_required_images"],
-      "test_paths": ["tests/unit/test_continuum_runtime.py"],
+      "test_paths": ["tests/unit/test_image_requirements.py"],
       "success": "image prefetch requirements resolve from software/stage placement",
       "failure": "unknown modules/stages, malformed resources, and unsupported versions"
     },
@@ -169,14 +169,14 @@
         "validate_state_compatibility",
         "load_resume_state"
       ],
-      "test_paths": ["tests/unit/test_continuum_runtime.py"],
+      "test_paths": ["tests/unit/test_resume_state.py"],
       "success": "schema-v2 state persists as a last-known snapshot, loads, and reconstructs managed machines",
       "failure": "legacy/malformed state, invalid phases, and stale contracts"
     },
     {
       "surface": "infrastructure/machine.py",
       "functions": ["validate_resume_ssh_reachability"],
-      "test_paths": ["tests/unit/test_continuum_runtime.py"],
+      "test_paths": ["tests/unit/test_resume_state.py"],
       "success": "every state-recorded guest returns its ordered authenticated SSH marker",
       "failure": "duplicate or count-inconsistent topology and missing, malformed, unexpected, failed, or partial per-target marker results"
     },
@@ -214,9 +214,9 @@
         "_extract_gateway_from_lines",
         "_extract_gateway_from_proc_net_route"
       ],
-      "test_paths": ["tests/unit/test_continuum_runtime.py"],
+      "test_paths": ["tests/unit/test_qemu_generator.py"],
       "success": "bridge/gateway discovery honors host overrides and proc route fallback",
-      "failure": "missing bridge gateway fails before provisioning"
+      "failure": "Generator fallback refuses a missing gateway before writing guest files"
     },
     {
       "surface": "infrastructure/qemu/qemu.py",
@@ -231,8 +231,11 @@
         "base_image"
       ],
       "test_paths": [
-        "tests/unit/test_continuum_runtime.py",
-        "tests/unit/test_qemu_host_cache_helper.py"
+        "tests/unit/test_machine_diagnostics.py",
+        "tests/unit/test_physical_admission.py",
+        "tests/unit/test_qemu_base_metadata.py",
+        "tests/unit/test_qemu_host_cache_helper.py",
+        "tests/unit/test_qemu_recipe_fingerprint.py"
       ],
       "success": "each physical owner proves readable image/metadata integrity and publishes canonical ready metadata atomically after bounded shutdown confirmation",
       "failure": "invalid owner caches are cleaned exactly while transport, lifecycle, cleanup, protocol, shutdown, and durability failures abort before ready publication"
@@ -249,6 +252,8 @@
       "functions": ["check_output", "has_failed_hosts", "create_inventory_vm", "generate_group_vars"],
       "test_paths": [
         "tests/unit/test_continuum_runtime.py",
+        "tests/unit/test_machine_diagnostics.py",
+        "tests/unit/test_physical_admission.py",
         "tests/unit/test_role_contracts.py"
       ],
       "success": "inventory/group-vars generation uses canonical runtime data",

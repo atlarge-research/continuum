@@ -431,3 +431,50 @@ class MahimahiSourceCacheTests(unittest.TestCase):
         self.assertIn('struct packet packet_storage;', target.read_text())
         self.assertNotIn('malloc(', target.read_text())
         self.assertNotIn('free(pkt)', target.read_text())
+
+
+class MahimahiRoleTests(unittest.TestCase):
+    repo_root = Path(__file__).resolve().parents[2]
+
+    def test_role_defaults_use_runtime_cache(self):
+        defaults = (
+            self.repo_root / "roles" / "infrastructure" / "mahimahi" / "defaults" / "main.yml"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn(
+            'mahimahi_repo_url: "https://github.com/atlarge-research/continuum-modded-mahimahi.git"',
+            defaults,
+        )
+        self.assertIn(
+            'mahimahi_repo_version: "42c0e016778e1ad61617b33a7c6758e575599b5d"', defaults,
+        )
+        self.assertIn("mahimahi_repo_update: true", defaults)
+        self.assertIn(
+            'mahimahi_cache_dir: "{{ continuum_base_path }}/.continuum/mahimahi"',
+            defaults,
+        )
+        self.assertIn('mahimahi_repo_dir: "{{ mahimahi_cache_dir }}/repo"', defaults)
+        self.assertIn('mahimahi_source_dir: "{{ mahimahi_cache_dir }}/source"', defaults)
+        self.assertNotIn("continuum_repo_root", defaults)
+
+    def test_role_fetches_and_exports_clean_source_on_control_host(self):
+        main = (
+            self.repo_root / "roles" / "infrastructure" / "mahimahi" / "tasks" / "main.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ansible.builtin.import_tasks: source.yml", main)
+        tasks = (
+            self.repo_root / "roles" / "infrastructure" / "mahimahi" / "tasks" / "source.yml"
+        ).read_text(encoding="utf-8")
+
+        self.assertIn("ansible.builtin.git:", tasks)
+        self.assertIn("repo: \"{{ mahimahi_repo_url }}\"", tasks)
+        self.assertIn("dest: \"{{ mahimahi_repo_dir }}\"", tasks)
+        self.assertIn("update: \"{{ mahimahi_repo_update }}\"", tasks)
+        self.assertIn("delegate_to: localhost", tasks)
+        self.assertIn("run_once: true", tasks)
+        self.assertIn("become: false", tasks)
+        self.assertIn("path: \"{{ mahimahi_source_dir }}/.git\"", tasks)
+        self.assertIn("state: absent", tasks)
+        self.assertIn("ansible.builtin.unarchive:", main)
+        self.assertIn("dest: \"{{ mahimahi_build_dir }}/\"", main)
+        self.assertIn("remote_src: true", main)
