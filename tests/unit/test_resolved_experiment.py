@@ -73,6 +73,39 @@ class ResolvedExperimentTests(unittest.TestCase):
         with self.assertRaises(dataclasses.FrozenInstanceError):
             result.infrastructure.resources[0].spec.cores = 99
 
+    def test_inline_sections_cannot_override_referenced_profiles(self):
+        """Valid references must not hide an unexpected section in the experiment."""
+        for key, value in (
+            ("provider", {"name": "qemu", "config": {}}),
+            ("software", {"modules": []}),
+        ):
+            with self.subTest(key=key), mock.patch.dict(self.experiment, {key: value}):
+                with self.assertRaises(ValueError) as raised:
+                    self.resolve()
+                self.assertIn(f"{self.path.name}: {key}: unexpected key", str(raised.exception))
+
+    def test_each_document_requires_its_own_kind_and_integer_version(self):
+        """Change only the header, including YAML values that compare equal to integer 1."""
+        environment = yaml.safe_load(self.resolve().sources[1].path.read_bytes())
+        env_path = self.path.with_name("environment.yaml")
+        self.experiment["use"]["environment"] = str(env_path)
+        for path, document, wrong_kind in (
+            (self.path, self.experiment, "ContinuumEnvironment"),
+            (env_path, environment, "ContinuumSoftware"),
+            (self.profile, self.software, "ContinuumExperiment"),
+        ):
+            for key, value, expected in (
+                ("kind", wrong_kind, document["kind"]),
+                ("schema_version", 2, "integer 1"),
+                ("schema_version", True, "integer 1"),
+                ("schema_version", 1.0, "integer 1"),
+            ):
+                with self.subTest(path=path, value=value), mock.patch.dict(document, {key: value}):
+                    env_path.write_text(yaml.safe_dump(environment), encoding="utf-8")
+                    with self.assertRaises(ValueError) as raised:
+                        self.resolve()
+                    self.assertIn(f"{path.name}: {key}: must be {expected}", str(raised.exception))
+
     def test_distinct_specs_in_same_tier(self):
         self.experiment["infrastructure"]["clusters"].append(
             {"id": "cloud-0", "tier": "cloud", "resources": {"vms": {"count": 1}}}

@@ -19,22 +19,29 @@
     },
     {
       "surface": "input/configuration/yaml_io.py",
-      "functions": ["load_yaml", "resolve_profile_path", "sha256"],
-      "test_paths": ["tests/unit/test_yaml_io.py"],
+      "functions": ["load_yaml", "load_yaml_source", "resolve_profile_path", "sha256"],
+      "test_paths": ["tests/unit/test_yaml_io.py", "tests/unit/test_resolved_experiment.py"],
       "success": "valid YAML/profile path loading and deterministic hashing",
       "failure": "missing profile references and invalid YAML payloads"
     },
     {
+      "surface": "input/configuration/resolve_experiment.py",
+      "functions": ["resolve_experiment", "resolve_documents"],
+      "test_paths": ["tests/unit/test_resolved_experiment.py"],
+      "success": "three YAML documents resolve to immutable settings and source identities",
+      "failure": "inline provider or software, wrong document kind, noninteger or unknown schema version"
+    },
+    {
       "surface": "input/configuration/profile_composition.py",
       "functions": ["compose_from_experiment"],
-      "test_paths": ["tests/unit/test_profile_composition.py"],
-      "success": "experiment/profile composition merges expected domains",
-      "failure": "conflicting inline/profile sections fail fast"
+      "test_paths": ["tests/unit/test_profile_composition.py", "tests/unit/test_yaml_io.py"],
+      "success": "legacy helper resolves both files, invokes both validators and records source paths",
+      "failure": "missing references fail in resolve_profile_path, tested separately in test_yaml_io.py"
     },
     {
       "surface": "input/configuration/experiment_lock_writer.py",
       "functions": ["write_experiment_lock"],
-      "test_paths": ["tests/unit/test_experiment_lock_writer.py"],
+      "test_paths": ["tests/unit/test_experiment_lock_writer.py", "tests/unit/test_yaml_parser.py"],
       "success": "lock writer persists canonical lock and planner metadata",
       "failure": "missing canonical normalized/base-path state is rejected"
     },
@@ -81,9 +88,9 @@
         "build_scope_identities",
         "first_overlap_scope_identity"
       ],
-      "test_paths": ["tests/unit/test_selector_scope.py"],
+      "test_paths": ["tests/unit/test_selector_scope.py", "tests/unit/test_selector_resolution.py"],
       "success": "canonical selector ids, VM resolution, and overlap detection",
-      "failure": "selectors with no resolved VM overlap"
+      "failure": "disjoint scopes and missing selector tags"
     },
     {
       "surface": "input/configuration/selector_resolution.py",
@@ -99,14 +106,14 @@
         "validate_module_registry_contract",
         "validate_software"
       ],
-      "test_paths": ["tests/unit/test_domain_validation.py"],
+      "test_paths": ["tests/unit/test_domain_validation.py", "tests/unit/test_yaml_parser.py"],
       "success": "software modules validate against registry and runtime projection",
       "failure": "unknown modules, malformed configs, and contract violations"
     },
     {
       "surface": "input/configuration/benchmark_domain_validation.py",
       "functions": ["validate_phase_domains"],
-      "test_paths": ["tests/unit/test_domain_validation.py"],
+      "test_paths": ["tests/unit/test_domain_validation.py", "tests/unit/test_yaml_parser.py"],
       "success": "benchmark domain presence matches application target intent",
       "failure": "benchmark/application target mismatches and malformed stage tags/config"
     },
@@ -157,9 +164,9 @@
         "build_persisted_resume_contract",
         "validate_current_resume_contract"
       ],
-      "test_paths": ["tests/unit/test_resume_contract.py"],
-      "success": "compatible retained phases share the same resume-contract hash",
-      "failure": "real topology/software drift changes contract identity"
+      "test_paths": ["tests/unit/test_resume_contract.py", "tests/unit/test_resume_state.py"],
+      "success": "legacy resume hashes ignore base path and deletion intent",
+      "failure": "topology drift changes the legacy hash and provider subnet changes block resume"
     },
     {
       "surface": "infrastructure/state.py",
@@ -281,9 +288,9 @@
     {
       "surface": "resource_manager/resource_manager.py",
       "functions": ["start", "add_options", "verify_options"],
-      "test_paths": ["tests/unit/test_resource_manager_plans.py"],
-      "success": "centralized resource-manager entrypoint executes planner entries",
-      "failure": "direct module hooks without planning support fail loudly"
+      "test_paths": ["tests/unit/test_resource_manager_plans.py", "tests/unit/test_resume_contract.py"],
+      "success": "legacy parser checks options and five compatibility hooks delegate to a mocked start",
+      "failure": "planner rejects a missing phase plan hook before execution"
     },
     {
       "surface": "application/runtime_helpers.py",
@@ -291,11 +298,12 @@
         "write_benchmark_metric_artifacts",
         "kubernetes_worker_global_vars",
         "resolve_benchmark_launch_playbook",
+        "wait_kubernetes_workers_ready",
         "wait_kubernetes_worker_completion"
       ],
       "test_paths": ["tests/unit/test_application_runtime_helpers.py"],
       "success": "application-owned K8s launch metadata and metric artifacts",
-      "failure": "missing runner metadata and failed worker completion diagnostics"
+      "failure": "empty worker status output stops the readiness check"
     },
     {
       "surface": "scripts/test/run_tests.py",
