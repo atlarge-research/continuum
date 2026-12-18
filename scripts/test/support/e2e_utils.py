@@ -151,6 +151,8 @@ def detect_canonical_success(stdout, stderr, exit_code, context):
             )
             if not all(valid):
                 raise ValueError('portable outcome, identity, artifacts or cleanup failed')
+            if benchmark.descriptor.name == 'image_classification':
+                _check_classification_images(prepared, receipt['observed_images'])
             criteria = context.get('success_detection', {})
             if 'canonical_classification_latency_max_ms' in criteria:
                 _canonical_classification_metrics(expected.parent, prepared, receipt,
@@ -217,6 +219,37 @@ def validate_latency_limit(maximum):
     """Check the millisecond limit before launch and during saved evidence verification."""
     if not validation_utils.is_float_representable_number(maximum) or maximum <= 0:
         raise ValueError('classification latency limit must be a positive finite number')
+
+
+def _check_classification_images(prepared, observed):
+    """Match each image observation to its locked guest and registry reference."""
+    # pylint: disable=import-outside-toplevel
+    from infrastructure.pinned_image_registry import SharedRegistry
+    from input.configuration.image_requirements import verified_image_ref
+
+    options = prepared.experiment.provider.config
+    authority = f"127.0.0.1:{options.get('registry_port', 5000)}"
+    namespace = options.get('registry_namespace')
+    phases = prepared.plan.phases
+    registry = None
+    if namespace is not None:
+        software = tuple(image for phase in phases if phase.phase == 'software'
+                         for image in phase.images)
+        registry = SharedRegistry(authority, namespace, software)
+    benchmark, = (phase for phase in phases if phase.phase == 'benchmark')
+    expected = {(image.role, vm): image for image in benchmark.images for vm in image.target_vm_ids}
+    if {(row['role'], row['vm_id']) for row in observed} != expected.keys():
+        raise ValueError('classification image targets differ from the lock')
+    for row in observed:
+        image = expected[row['role'], row['vm_id']]
+        if (row['source_ref'] != image.source_ref
+            or row['manifest_digest'] != image.source_manifest_digest
+            or row['config_digest'] != image.expected_config_digest):
+            raise ValueError('classification image pins differ from the lock')
+        verified_image_ref(
+            (image,), {image.local_name: row['staged_ref']}, authority, image.owner, image.role,
+            mapped_repository=registry.destination(image) if registry else None,
+        )
 
 
 def _canonical_classification_metrics(directory, prepared, receipt, maximum):

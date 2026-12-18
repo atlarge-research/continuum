@@ -638,12 +638,32 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
     def test_genuine_v2_classification_remains_readable_with_exact_historical_binding(self):
         self._classification_records(historical=True)
 
-    def _classification_records(self, *, historical):  # pylint: disable=too-many-locals
+    def test_classification_requires_the_images_in_the_lock(self):
+        changes = {
+            "port": ("staged_ref", lambda ref: ref.replace(":15300/", ":15301/")),
+            "repository": ("staged_ref", lambda ref: ref.replace("/image-classification-", "/")),
+            "source": ("source_ref", lambda ref: ref.replace("/private/", "/other/")),
+            "config": ("config_digest", lambda _: "sha256:" + "f" * 64),
+            "subscriber": ("vm_id", lambda _: 1),
+        }
+        for name, substitute in changes.items():
+            with self.subTest(mismatch=name):
+                self._classification_records(historical=False, substitute=substitute)
+
+    def test_classification_uses_the_locked_shared_registry_repository(self):
+        self._classification_records(historical=False, shared=True)
+        self._classification_records(
+            historical=False, shared=True,
+            substitute=("staged_ref", lambda ref: ref.replace("/continuum/test/workloads/", "/")),
+        )
+
+    def _classification_records(self, *, historical, shared=False, substitute=None):
+        # pylint: disable=too-many-locals
         import yaml
         from input.configuration.resolve_experiment import resolve_experiment
         from input.configuration.resolved_lock import prepare_lock
         from input.configuration.runtime_receipt import write_private_receipt
-        from modules.benchmarks.result_bundle import write_result_bundle
+        from modules.benchmarks.result_bundle import load_result_bundle, write_result_bundle
         from modules.benchmarks.image_classification.measurements import extract
         from modules.benchmarks.image_classification.runtime import _publisher_metrics
         from tests.unit.workload_fixtures import pilot_pin_fixture
@@ -653,7 +673,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
 
         reader = check_results
         source_root = Path(__file__).resolve().parents[2]
-        for raw_count in (30, 2):
+        for raw_count in ((30,) if shared or substitute else (30, 2)):
             with self.subTest(raw_count=raw_count), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 selection = root / e2e_utils.OPERATIONAL_CASES["benchmark_k8s_resume"][-1]
@@ -699,6 +719,9 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     operator_env = root / "operator-environment.yaml"
                     environment = yaml.safe_load((root / "environment.yaml").read_bytes())
                     environment["provider"]["config"]["registry_port"] = port
+                    if shared:
+                        environment["provider"]["config"]["registry_namespace"] = "continuum/test"
+                        (root / "environment.yaml").write_text(yaml.safe_dump(environment))
                     operator_env.write_text(yaml.safe_dump(environment))
                     document["use"]["environment"] = str(operator_env)
                 document["benchmark"]["config"]["image_pins"] = {
@@ -741,6 +764,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     component("subscriber", worker((100,) * raw_count), cri=True),
                     component("publisher", ("\n".join(lines) + "\n").encode(), vm_id=3),
                 ]
+                prefix = "continuum/test/workloads/" if shared else ""
                 for item in components:
                     pin = document["benchmark"]["config"]["image_pins"][item["role"]]
                     leaf = pin["source_ref"].partition("@")[2]
@@ -749,8 +773,16 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                         manifest_digest=leaf,
                         config_digest=pin["config_digest"],
                         observed_image_id=pin["config_digest"],
-                        staged_ref=f"127.0.0.1:{port}/{item['role']}@{leaf}",
+                        staged_ref=(f"127.0.0.1:{port}/{prefix}"
+                                    f"image-classification-{item['role']}@{leaf}"),
                     )
+                if substitute:
+                    # Recompute the native samples, placements, receipt and all hashes together.
+                    field, change = substitute
+                    image = components[0]["image"]
+                    image[field] = change(image[field])
+                    image["observed_image_id"] = image["config_digest"]
+                    components[0]["vm_id"] = image["vm_id"]
                 samples, measurement, _ = extract(
                     components,
                     {"subscriber": 30, "publisher.3": 30},
@@ -825,7 +857,21 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     "stdout": str(receipt) + "\n",
                     "stderr": "",
                 }
-                if raw_count == 30:
+                if substitute:
+                    self.assertTrue(load_result_bundle(directory)["acceptance"]["passed"])
+                    context = {
+                        "prepared": prepared, "invocation": SimpleNamespace(evidence_root=root),
+                        "run_id": directory.name, "lock_sha256": result["lock_sha256"],
+                    }
+                    success, reason, _ = e2e_utils.detect_canonical_success(
+                        row["stdout"], "", 0, context
+                    )
+                    with self.subTest(check="launch"):
+                        self.assertFalse(success, reason)
+                        self.assertIn("image", reason)
+                    with self.subTest(check="replay"), self.assertRaisesRegex(ValueError, "image"):
+                        reader._read_canonical_result(root, row)
+                elif raw_count == 30:
                     row.update(
                         execution_time=0.1, start_time="offline",
                         parameter_overrides={}, base_images_rebuilt=[],
@@ -846,7 +892,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                             with self.subTest(key=key), self.assertRaises(ValueError):
                                 reader._read_canonical_result(root, row)
                             row[key] = original
-                    else:
+                    elif not shared:
                         environment["provider"]["config"]["registry_port"] = 15301
                         operator_env.write_text(yaml.safe_dump(environment))
                         with self.assertRaisesRegex(ValueError, "complete composed prepared lock"):
