@@ -18,9 +18,10 @@ import yaml
 from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
-from modules.runtime_dispatch import SoftwareContext, load_software_runtimes, software_action_groups
+from modules.runtime_dispatch import load_software_runtimes, software_action_groups
 from modules.software.kubecontrol.node_artifact import NodeArtifact
-from tests.unit import test_scoped_software
+from resource_manager.owned_plan import build_plan
+from tests.unit.kata_fixtures import kata_context, kata_query
 from tests.unit.kubernetes_fixtures import kata_options
 from tests.unit.node_artifact_fixtures import node_archive, save_manifest
 
@@ -138,7 +139,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'pod_capacity'):
                 descriptor.DESCRIPTOR.resolve_options(
                     {**kata_options('runc'), 'pod_capacity': invalid}, 'fixture', 'config')
-        fixture, _runtime, context = self.prepared_context('runc')
+        fixture, _runtime, context = kata_context(self, 'runc')
         kube = runtime.kubecontrol.kubernetes
         assets = SimpleNamespace(authority=fixture.authority, flannel_manifest='',
                                  software_repository=fixture.authority,
@@ -161,7 +162,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                                   'kind': 'KubeletConfiguration', 'maxPods': 500})
 
     def _capacity_readback(self):
-        _fixture, runtime, context = self.prepared_context('runc')
+        _fixture, runtime, context = kata_context(self, 'runc')
         kube = runtime.kubecontrol.kubernetes
         controller = context.targets[0][1]
         names = {guest.name.replace('_', ''): guest.ip for _vm, guest in context.targets}
@@ -458,96 +459,14 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             pilot_execution._software_flannel(
                 experiment, SimpleNamespace(flannel_manifest=None))
 
-    def prepared_context(self, arm="kata-qemu", metrics=False):
-        descriptor, runtime = self.modules()
-        fixture = test_scoped_software.ScopedSoftwareTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        options = descriptor.DESCRIPTOR.resolve_options(kata_options(arm, metrics),
-                                                         "fixture", "config")
-        selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
-                            config=options)
-        resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
-                          if vm.vm_id in selection.assigned_vm_ids)
-        actions = tuple(SimpleNamespace(action=action) for action in
-                        descriptor.DESCRIPTOR.plan_actions(selection, resources))
-        images = descriptor.DESCRIPTOR.plan_images(selection, "software.module:" + selection.id,
-                                                   resources, actions)
-        staged = tuple(test_scoped_software.StagedImage(
-            image.local_name,
-            f"{fixture.authority}/{image.local_name.split(':')[0]}@{image.source_manifest_digest}",
-            test_scoped_software.ImageIdentity(test_scoped_software.LeafManifest(
-                image.source_manifest_digest,
-                test_scoped_software.BlobDescriptor(image.expected_config_digest, 1, "config"), ()),
-                "linux/amd64"), ((image.owner, image.role),)) for image in images)
-        fixture.images = {image.role: (f"{fixture.authority}/{record.local_name}",
-                                      record.immutable_ref, record.identity.config_digest)
-                          for image, record in zip(images, staged)}
-        context = SoftwareContext(
-            selection, actions, tuple((vm, guest) for vm in resources for guest in fixture.guests
-                                      if guest.vm_id == vm.vm_id),
-            fixture.runner, fixture.key, fixture.known_hosts, fixture.root, images, staged,
-            fixture.forwards, fixture.flannel_source, fixture.root,
-        )
-        return fixture, runtime, context
-
-    def native_query(self, fixture, context, _context, guest, arguments, **options):
-        # pylint: disable=too-many-return-statements
-        descriptor, _runtime = self.modules()
-        self.assertEqual(_context.selection.id, context.selection.id)
-        self.assertIn(guest, [binding for _resource, binding in context.targets])
-        if arguments[0] == '/usr/bin/dpkg-query':
-            return ['containerd.io=1.7.27-1', 'docker-ce=5:26.1.3-1~ubuntu.22.04~jammy',
-                    'docker-ce-cli=5:26.1.3-1~ubuntu.22.04~jammy']
-        if arguments[0] == "/usr/bin/kubectl":
-            self.assertIsNotNone(options["stderr_policy"])
-            return [json.dumps({"items": [{"metadata": {"name": name}, "handler": name}
-                                         for name in ("kata-qemu", "kata-fc", "runc")]})]
-        if arguments[0] == "/opt/kata/bin/kata-runtime":
-            return ["kata-runtime  : 3.1.3", "   OCI specs: 1.0.2-dev"]
-        if arguments[:4] == ["sudo", "-n", "/bin/sh", "-c"]:
-            return []
-        if arguments[0] == "cat":
-            hypervisor = "qemu" if "qemu" in arguments[1] else "fc"
-            return ["#!/bin/bash", "KATA_CONF_FILE=/opt/kata/share/defaults/kata-containers/"
-                    f"configuration-{hypervisor}.toml /opt/kata/bin/containerd-shim-kata-v2 \"$@\""]
-        if arguments[:3] == ["sudo", "-n", "cat"]:
-            if arguments[-1] == "/etc/containerd/config.toml":
-                return ['[plugins."io.containerd.grpc.v1.cri".containerd]',
-                        'snapshotter="overlayfs"', 'default_runtime_name="runc"',
-                        *[f'[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.kata-{name}]\n'
-                          f'runtime_type="io.containerd.kata-{name}.v2"'
-                          for name in ("qemu", "fc")]]
-            return ['[runtime]', 'enable_tracing=true']
-        if arguments[:4] == ["sudo", "-n", "docker", "inspect"]:
-            return [json.dumps([{"State": {"Running": True}, "Image": descriptor.JAEGER_CONFIG,
-                "Config": {"Image": fixture.images["jaeger"][1], "Labels": {
-                    "io.continuum.owner": "software.module:" + context.selection.id,
-                    "io.continuum.guest_uuid": guest.uuid}}}])]
-        if arguments[:4] == ["sudo", "-n", "docker", "image"]:
-            return [json.dumps([{"Id": descriptor.JAEGER_CONFIG,
-                                 "RepoDigests": [fixture.images["jaeger"][1]]}])]
-        if arguments[0] == "curl":
-            return ['{"data": [], "errors": null}']
-        output, errors = fixture.command(["ssh", "--", guest.name + "@" + guest.ip, *arguments])
-        self.assertFalse(errors)
-        if arguments[-1] == "info":
-            result = json.loads(output[0])
-            result["config"]["containerd"] = {
-                "snapshotter": "overlayfs", "defaultRuntimeName": "runc",
-                "runtimes": {"kata-" + name: {"runtimeType": f"io.containerd.kata-{name}.v2"}
-                             for name in ("qemu", "fc")}}
-            return [json.dumps(result)]
-        return output
-
     def test_real_kubernetes_prepare_and_three_inventories_keep_owner_and_worker_scope(self):
-        fixture, runtime, context = self.prepared_context()
+        fixture, runtime, context = kata_context(self)
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
         calls = []
 
         def query(*args, **kwargs):
             calls.append(args[2])
-            return self.native_query(fixture, context, *args, **kwargs)
+            return kata_query(fixture, context, *args, **kwargs)
 
         with mock.patch.object(runtime.artifact, "verify_archive",
                                return_value=Path("/kata.tar.xz")), \
@@ -577,7 +496,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         self.assertIsNone(runtime.RUNTIME.verify_retained)
 
     def test_devmapper_native_readback_requires_owned_pool_service_and_loaded_plugin(self):
-        _fixture, runtime, context = self.prepared_context()
+        _fixture, runtime, context = kata_context(self)
         guest = context.targets[1][1]
         root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
         owner = 'software.module:'+context.selection.id
@@ -626,7 +545,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 runtime._pool_readback(context, guest)
 
     def test_plugin_warning_policy_is_exact_worker_query_only(self):
-        _fixture, runtime, context = self.prepared_context()
+        _fixture, runtime, context = kata_context(self)
         warnings = b''.join((
             b'time="2026-11-23T12:01:02Z" level=warning msg='+json.dumps(
                 'DEPRECATION: The `'+name+'` property of '
@@ -665,7 +584,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 self._devmapper_case('kata-fc', fault)
 
     def _devmapper_case(self, arm, fault=None):
-        fixture, runtime, context = self.prepared_context(arm)
+        fixture, runtime, context = kata_context(self, arm)
         context = replace(context, selection=replace(context.selection,
             config={**context.selection.config, 'runtime_filesystem': 'devmapper'}))
         node = NodeArtifact(Path('/private/node.tar.gz'), 'a'*64, {'version': 'v1.27.0'}, {}, {})
@@ -680,7 +599,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             if fault == 'not-executable' and arguments[-1].startswith(
                     'test -x /opt/kata/bin/firecracker'):
                 raise ValueError('native executable check failed')
-            output = self.native_query(fixture, context, *args, **kwargs)
+            output = kata_query(fixture, context, *args, **kwargs)
             if arm == 'kata-qemu' and arguments[-1].endswith('/configuration-qemu.toml'):
                 setting = fault[1] if isinstance(fault, tuple) else 'true'
                 if setting is not None:
@@ -744,7 +663,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             readback.assert_called_once_with(context, context.targets[1][1])
 
     def test_foreign_jaeger_binding_is_refused_before_kubernetes_native_preparation(self):
-        _fixture, runtime, context = self.prepared_context()
+        _fixture, runtime, context = kata_context(self)
         staged = tuple(replace(image, bindings=(("software.module:foreign", "jaeger"),))
                        if image.local_name == "jaeger:1.47" else image
                        for image in context.staged_images)
@@ -758,13 +677,13 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             backend.assert_not_called()
 
     def test_runc_real_prepare_has_only_kubernetes_and_no_kata_or_jaeger(self):
-        fixture, runtime, context = self.prepared_context("runc")
+        fixture, runtime, context = kata_context(self, "runc")
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
         calls = []
 
         def query(*args, **kwargs):
             calls.append(args[2])
-            return self.native_query(fixture, context, *args, **kwargs)
+            return kata_query(fixture, context, *args, **kwargs)
 
         with mock.patch.object(runtime.artifact, "verify_archive") as archive, \
                 mock.patch.object(runtime.kubecontrol, "verify_node_artifact", return_value=node), \
@@ -781,12 +700,12 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                              or "curl" in arguments for arguments in calls))
 
     def test_native_readback_rejects_unloaded_kata_handler_and_foreign_jaeger(self):
-        fixture, runtime, context = self.prepared_context()
+        fixture, runtime, context = kata_context(self)
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
         fault = [None]
 
         def query(*args, **kwargs):
-            rows = self.native_query(fixture, context, *args, **kwargs)
+            rows = kata_query(fixture, context, *args, **kwargs)
             if fault[0] == "runtime" and args[2][-1] == "info":
                 payload = json.loads(rows[0])
                 payload["config"]["containerd"]["runtimes"]["kata-qemu"]["runtimeType"] = "foreign"
@@ -820,7 +739,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 self.execute_owned_case(arm, metrics=True)
 
     def execute_owned_case(self, arm='kata-qemu', metrics=False):
-        fixture, runtime, context = self.prepared_context(arm, metrics)
+        fixture, runtime, context = kata_context(self, arm, metrics)
         resolved, _lock = self.resolved(arm, metrics)
         selection, = resolved.software
         owner = "software.module:" + selection.id
@@ -829,14 +748,14 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         context = replace(context, selection=selection, staged_images=staged)
         fixture.experiment = replace(fixture.experiment, software=(
             context.selection, *fixture.experiment.software[1:]))
-        fixture.plan = test_scoped_software.build_plan(fixture.experiment)
+        fixture.plan = build_plan(fixture.experiment)
         fixture.staged = staged
         node = NodeArtifact(Path("/private/node.tar.gz"), "a" * 64, {"version": "v1.27.0"}, {}, {})
         calls = []
 
         def query(*args, **kwargs):
             calls.append(args[2])
-            return self.native_query(fixture, context, *args, **kwargs)
+            return kata_query(fixture, context, *args, **kwargs)
 
         with mock.patch.object(runtime.artifact, "verify_archive",
                                return_value=Path("/kata.tar.xz")), \
@@ -873,7 +792,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                          context.targets[1][1].uuid)
 
     def test_changed_metrics_manifest_fails_before_kubernetes_preparation_queries(self):
-        _fixture, runtime, context = self.prepared_context(metrics=True)
+        _fixture, runtime, context = kata_context(self, metrics=True)
         with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata')), \
                 mock.patch.object(runtime.metrics, 'render_manifest',
                                   side_effect=ValueError('manifest checksum')), \

@@ -17,8 +17,7 @@ import yaml
 from jinja2 import Environment, StrictUndefined
 
 from infrastructure.ansible import AnsibleRunner
-from infrastructure.oci_image_identity import BlobDescriptor, ImageIdentity, LeafManifest
-from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry, StagedImage
+from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry
 from infrastructure.registry_forwarding import RegistryForwards
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
@@ -27,7 +26,7 @@ from modules.runtime_dispatch import SoftwareContext, load_software_runtimes
 from modules.software.kubeedge import runtime as kubeedge_runtime
 from modules.software.kubernetes.runtime_assets import KubernetesAssets, RuntimeImage
 from tests.unit.workload_fixtures import pilot_pin_fixture
-from tests.unit.test_scoped_software import flannel_fixture
+from tests.unit.scoped_software_fixtures import flannel_fixture, staged_images
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -137,11 +136,7 @@ class KubeEdgeRuntimeTests(unittest.TestCase):
         guests = tuple(GuestBinding(vm.vm_id, 'local', 'runner', vm.tier+str(vm.vm_id)+'_runner',
                        str(UUID(int=vm.vm_id)), '192.0.2.'+str(vm.vm_id),
                        self.root/'overlay', self.root/'seed') for vm in resources)
-        staged = tuple(StagedImage(image.local_name,
-            '127.0.0.1:5000/'+image.local_name.split(':')[0]+'@'+image.source_manifest_digest,
-            ImageIdentity(LeafManifest(image.source_manifest_digest,
-                BlobDescriptor(image.expected_config_digest,1,'config'),()),'linux/amd64'),
-            ((image.owner,image.role),)) for image in phase.images)
+        staged = staged_images(phase.images, "127.0.0.1:5000")
         forwards = RegistryForwards(
             OwnedRegistry('127.0.0.1:5000','127.0.0.1:5000','1'*64,True,'2'*32), guests,
             tuple(Mock(spec=['assert_live']) for _guest in guests))

@@ -40,7 +40,9 @@ from modules.infrastructure.qemu.placement import HostCapacity
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.pilot_execution import PilotAdmission, run_pilot
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit.test_scoped_software import flannel_fixture as _flannel_fixture, python_proof
+from tests.unit.scoped_software_fixtures import (
+    flannel_fixture as _flannel_fixture, kubernetes_pods, node, python_proof,
+)
 from tests.unit.workload_fixtures import OrdinaryWorkload, pinned_classification
 
 
@@ -451,7 +453,6 @@ class PilotCase(unittest.TestCase):
         from input.configuration.resolved_lock import _intent
         from input.configuration.resolve_experiment import resolve_experiment
         from modules.infrastructure.qemu import phase_attempt
-        from tests.unit.test_scoped_software import pod, node
         if ordinary:
             self.ordinary_endpoint("example.org/finite@sha256:" + "4" * 64)
         if network:
@@ -622,17 +623,10 @@ class PilotCase(unittest.TestCase):
                   f"127.0.0.1:5000/{i.local_name.partition(':')[0]}@{i.source_manifest_digest}",
                   i.expected_config_digest) for i in software_phase.images}
         clouds = [g for g in deployment.bindings if g.name.startswith("cloud")]
+
         def pods():
-            result = []
-            from modules.software.kubernetes.runtime_assets import KUBE_IMAGE_SLOTS, FLANNEL_CONTAINERS
-            for index, guest in enumerate(clouds):
-                name = guest.name.replace("_", "")
-                for role in ("kube-proxy", "coredns", *(slot[0] for slot in KUBE_IMAGE_SLOTS if slot[3] and index == 0)):
-                    result.append(pod(name, "kube-system", role + "-" + name,
-                                      {"containers": {role: role}}, images))
-                result.append(pod(name, "kube-flannel", "kube-flannel-ds-" + name,
-                                  FLANNEL_CONTAINERS, images, immutable=True))
-            return result
+            return kubernetes_pods(clouds, images)
+
         def query(context, guest, args, **_kwargs):
             events.append("query")
             self.assertFalse((root / "benchmark_attempt.json").exists())

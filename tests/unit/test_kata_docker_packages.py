@@ -5,8 +5,8 @@ from pathlib import Path
 import unittest
 from unittest import mock
 
-from tests.unit import test_kube_kata_runtime
-from tests.unit.kata_fixtures import PACKAGES
+from modules.software.kubecontrol.node_artifact import NodeArtifact
+from tests.unit.kata_fixtures import PACKAGES, kata_context, kata_query
 
 
 class KataDockerPackageTests(unittest.TestCase):
@@ -14,10 +14,8 @@ class KataDockerPackageTests(unittest.TestCase):
 
     def test_worker_package_readback_precedes_delegated_config_check_and_rejects_drift(self):
         """The existing capture boundary sees actual versions even when config validation fails."""
-        helper = test_kube_kata_runtime.KubeKataRuntimeTests()
-        self.addCleanup(helper.doCleanups)
-        fixture, runtime, context = helper.prepared_context()
-        node = test_kube_kata_runtime.NodeArtifact(
+        fixture, runtime, context = kata_context(self)
+        node = NodeArtifact(
             Path('/private/node'), 'a' * 64, {'version': 'v1.27.0'}, {}, {})
         calls, drift = [], [False]
         expected = PACKAGES
@@ -28,7 +26,7 @@ class KataDockerPackageTests(unittest.TestCase):
             calls.append((guest.vm_id, args))
             if args[0] == '/usr/bin/dpkg-query':
                 return ['containerd.io=2.3.0', *expected[:-1]] if drift[0] else sorted(expected)
-            return helper.native_query(fixture, context, _context, guest, args, **kwargs)
+            return kata_query(fixture, context, _context, guest, args, **kwargs)
 
         with mock.patch.object(runtime.artifact, 'verify_archive', return_value=Path('/kata')), \
                 mock.patch.object(runtime.kubecontrol, 'verify_node_artifact', return_value=node), \

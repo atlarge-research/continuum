@@ -26,11 +26,11 @@ from modules.runtime_dispatch import load_software_runtimes, software_action_gro
 from modules.software.kubecontrol import descriptor, runtime
 from modules.software.kubecontrol.node_artifact import NodeArtifact
 from projects.columbo import artifacts
-from tests.unit import test_scoped_software
 from tests.unit.kubernetes_fixtures import (
     APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_config, control_options,
 )
 from tests.unit.node_artifact_fixtures import ROLE, node_archive, node_checker, save_manifest
+from tests.unit.scoped_software_fixtures import software_context
 
 ROOT = Path(__file__).resolve().parents[2]
 CHECKER = node_checker()
@@ -217,27 +217,10 @@ class KubecontrolRuntimeTests(unittest.TestCase):
                 runtime.source_version({"version": value})
 
     def test_real_prepare_keeps_four_local_pins_through_assets_inventory_and_registry_checks(self):
-        fixture = test_scoped_software.ScopedSoftwareTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        selection = replace(fixture.experiment.software[0], descriptor=descriptor.DESCRIPTOR,
-                            config=control_config(control_options()))
-        resources = tuple(vm for vm in fixture.experiment.infrastructure.resources
-                          if vm.vm_id in selection.assigned_vm_ids)
-        actions = tuple(SimpleNamespace(action=action) for action in
-                        selection.descriptor.plan_actions(selection, resources))
-        images = selection.descriptor.plan_images(selection, "software.module:" + selection.id,
-                                                  resources, actions)
-        staged = tuple(test_scoped_software.StagedImage(
-            image.local_name,
-            f"{fixture.authority}/{image.local_name.split(':')[0]}@{image.source_manifest_digest}",
-            test_scoped_software.ImageIdentity(test_scoped_software.LeafManifest(
-                image.source_manifest_digest,
-                test_scoped_software.BlobDescriptor(image.expected_config_digest, 1, "config"), ()),
-                "linux/amd64"), ((image.owner, image.role),)) for image in images)
-        fixture.images = {image.role: (f"{fixture.authority}/{record.local_name}",
-                                      record.immutable_ref, record.identity.config_digest)
-                          for image, record in zip(images, staged)}
+        fixture, context = software_context(
+            self, descriptor.DESCRIPTOR, control_config(control_options()),
+        )
+        images = context.images
         version = "v1.27.0-16+abc.r03corr1"
 
         def command(arguments, **kwargs):
@@ -246,14 +229,6 @@ class KubecontrolRuntimeTests(unittest.TestCase):
             return fixture.command(arguments, **kwargs)
 
         fixture.runner.run_command.side_effect = command
-        context = SimpleNamespace(
-            selection=selection, actions=actions,
-            targets=tuple((vm, guest) for vm in resources for guest in fixture.guests
-                          if guest.vm_id == vm.vm_id),
-            runner=fixture.runner, ssh_key=fixture.key, known_hosts=fixture.known_hosts,
-            scratch=fixture.root, images=images, staged_images=staged, forwards=fixture.forwards,
-            flannel_source=fixture.flannel_source, evidence_root=fixture.root,
-        )
         popen, node_queries = subprocess.Popen, []
 
         def local_query(argv, **kwargs):

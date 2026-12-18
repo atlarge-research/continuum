@@ -22,6 +22,7 @@ from input.configuration.descriptor_discovery import ModuleKind, discover_module
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from modules.software.kube_kata import metrics
+from tests.unit.kata_fixtures import kata_context
 from tests.unit.wasm_memory_fixtures import prepared
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -842,14 +843,10 @@ class WasmRuntimeTests(unittest.TestCase):
                 self._shim_after_actions(arm)
 
     def _shim_after_actions(self, arm):
-        from tests.unit.test_kube_kata_runtime import KubeKataRuntimeTests
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime
         spec = check_runtime.shim_spec(arm)
         key = 'shim_'+spec['handler']
-        fixture = KubeKataRuntimeTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        source, _backend, context = fixture.prepared_context('runc', metrics=True)
+        source, _backend, context = kata_context(self, 'runc', metrics=True)
         selection = replace(context.selection, id=spec['handler'], descriptor=descriptor.DESCRIPTOR,
                             config={key: {'path': '/private/shim',
                                                      'sha256': spec['sha256']}})
@@ -1055,13 +1052,9 @@ class WasmRuntimeTests(unittest.TestCase):
             self.assertFalse(config.with_name('.continuum-wamr-config.tmp').exists())
 
     def test_addon_inventories_preserve_shared_transport_admission(self):
-        from tests.unit.test_kube_kata_runtime import KubeKataRuntimeTests
         from modules.software.wasm_runtime import descriptor, runtime
         from modules.software.phase_execution import _admit_inventory
-        fixture = KubeKataRuntimeTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        original, _backend, context = fixture.prepared_context('runc', metrics=True)
+        original, _backend, context = kata_context(self, 'runc', metrics=True)
         selection = replace(context.selection, id='wamr', descriptor=descriptor.DESCRIPTOR,
                             config={})
         context = replace(context, selection=selection)
@@ -1088,12 +1081,8 @@ class WasmRuntimeTests(unittest.TestCase):
                          checker.YAJL_NOTICE_SHA256)
 
     def test_actual_after_action_requires_current_private_yajl_hash_and_relocation(self):
-        from tests.unit.test_kube_kata_runtime import KubeKataRuntimeTests
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime
-        fixture = KubeKataRuntimeTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
-        source, _backend, context = fixture.prepared_context('runc', metrics=True)
+        source, _backend, context = kata_context(self, 'runc', metrics=True)
         selection = replace(context.selection, id='wamr', descriptor=descriptor.DESCRIPTOR,
                             config={})
         context = replace(context, selection=selection)

@@ -24,7 +24,7 @@ from modules.runtime_dispatch import (
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.resolved_experiment import freeze
 from input.configuration.runtime_receipt import write_private_receipt
-from tests.unit import test_scoped_software as scoped_fixture
+from tests.unit.scoped_software_fixtures import software_case
 from tests.unit.workload_fixtures import OrdinaryWorkload
 from tests.unit import test_qemu_runtime as qemu_fixture
 from resource_manager.owned_plan import build_plan
@@ -37,9 +37,7 @@ class SoftwareRuntimeDispatchTests(unittest.TestCase):
     """Use module fixtures through the existing software execution entry point."""
 
     def setUp(self):
-        self.fixture = scoped_fixture.ScopedSoftwareTests()
-        self.fixture.setUp()
-        self.addCleanup(self.fixture.doCleanups)
+        self.fixture = software_case(self)
         self.experiment, self.plan = self.fixture.experiment, self.fixture.plan
 
     def test_retained_verification_is_optional_for_old_callers_and_required_for_resume(self):

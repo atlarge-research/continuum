@@ -16,6 +16,7 @@ from modules.benchmarks import execution as shared_execution
 from modules.benchmarks.image_classification import runtime
 from input.configuration.resolved_lock import _intent, prepare_lock
 from input.configuration.resolve_experiment import resolve_experiment
+from tests.unit.scoped_software_fixtures import software_case
 from tests.unit.workload_fixtures import pinned_classification
 from tests.unit.test_classification_resources import options as resource_options, cri_record
 from tests.unit.test_benchmark_result_bundle import _result as bundle_result
@@ -197,10 +198,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
                             runtime.preflight(replace(prepared, plan=changed_plan))
 
     def test_retained_forwarding_covers_consumers_and_full_software_superset(self):
-        from tests.unit.test_scoped_software import ScopedSoftwareTests
-        fixture = ScopedSoftwareTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = software_case(self)
         experiment = replace(fixture.experiment, run=replace(
             fixture.experiment.run, targets=("benchmark",), required_prior_phase="software",
         ))
@@ -220,10 +218,7 @@ class WorkloadEvidenceTests(unittest.TestCase):
                            fixture.staged, forwards)
 
     def test_forwarding_rejects_missing_wrong_duplicate_or_foreign_guests(self):
-        from tests.unit.test_scoped_software import ScopedSoftwareTests
-        fixture = ScopedSoftwareTests()
-        fixture.setUp()
-        self.addCleanup(fixture.doCleanups)
+        fixture = software_case(self)
         deployment = SimpleNamespace(bindings=fixture.guests)
         variants = (fixture.guests[:-1],
                     (*fixture.guests[:-1], replace(fixture.guests[-1], ip="192.0.2.99")),
