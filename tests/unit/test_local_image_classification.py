@@ -21,10 +21,12 @@ from tests.unit import test_paired_image_classification as paired_fixture
 from tests.unit import test_kernel_resources
 
 
-def local_logs():
+def local_logs(count=60):
     fixture = knative_protocol.load_fixture(local_measurements.fixture_path())
     lines = []
-    for sequence, sample in enumerate(reversed(fixture.samples)):
+    samples = list(reversed(fixture.samples))
+    for sequence in range(count):
+        sample = samples[sequence % len(samples)]
         row = {'sequence': sequence, 'sample': Path(sample.context_path).name,
                'predictions': [{'index': index, 'score': 0.9 - index / 10, 'label': str(index)}
                                for index in range(5)],
@@ -32,23 +34,24 @@ def local_logs():
                'completed_ns': sequence * 1000 + 100, 'clock': 'time.time_ns',
                'scope': 'same_guest_processes'}
         lines.append('2026-11-15T00:00:00Z LOCAL_RESULT ' + json.dumps(row))
-    return ('\n'.join([*lines, 'Finished, processed 60 images']) + '\n').encode()
+    return ('\n'.join([*lines, f'Finished, processed {count} images']) + '\n').encode()
 
 
 class LocalDockerTranscript(paired_fixture.DockerTranscript):
     """Reuse native transport responses while exercising the separate local policy."""
 
-    def __init__(self, staged, failure=None):
+    def __init__(self, staged, failure=None, *, count=60):
         super().__init__(staged)
         self.images['publisher'] = self.images['combined']
         self.local_failure = failure
+        self.count = count
 
     def capture(self, argv, payload, timeout):
         args = shlex.split(argv[-1])
         operation = args[1:3]
         if operation == ['container', 'logs']:
             self.commands.append((1, args))
-            return 0, local_logs(), b''
+            return 0, local_logs(self.count), b''
         if operation == ['container', 'inspect'] and self.started:
             self.records[1]['State'].update(Status='exited', Running=False, Pid=0)
             if self.local_failure == 'exit':

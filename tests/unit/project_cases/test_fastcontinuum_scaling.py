@@ -13,7 +13,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
-from tests.unit.fast_fixtures import ROOT, load_project
+from tests.unit.fast_fixtures import ROOT, load_project, prepare_documents, scaling_documents
 
 
 class EndpointScalingRenderTests(unittest.TestCase):
@@ -109,6 +109,9 @@ class EndpointScalingRenderTests(unittest.TestCase):
         missing = copy.deepcopy(report)
         missing['cases'][index]['observations_complete'] = False
         variants.append(missing)
+        unverified = copy.deepcopy(report)
+        unverified['cases'][index].pop('configured_case_lock_replayed', None)
+        variants.append(unverified)
         for key, value in (('frequency_hz', 6), ('application_cpu_millicores', 2000)):
             bad = copy.deepcopy(report)
             record = bad['cases'][index]
@@ -134,8 +137,8 @@ class EndpointScalingRenderTests(unittest.TestCase):
         first['selected_runs'][0]['run_id'] = local['selected_runs'][0]['run_id']
         variants.append(bad)
         with tempfile.TemporaryDirectory() as temporary:
-            output = Path(temporary) / 'invalid'
             for index, variant in enumerate(variants):
+                output = Path(temporary) / f'invalid-{index}'
                 with self.subTest(variant=index):
                     with self.assertRaises((ValueError, KeyError)):
                         reader.render_endpoint_scaling(variant, output,
@@ -436,6 +439,22 @@ class Figure7RenderTests(unittest.TestCase):
 class ScalingInputTests(unittest.TestCase):
     """Resolve maintained study inputs through the real lock and benchmark admission."""
 
+    @staticmethod
+    def locked_result(root, prepared, config, images):
+        """Use the closed lock and its declared participants to isolate policy checks."""
+        lock = root / 'experiment.lock'
+        lock.write_bytes(prepared.serialized)
+        result = {'procedure_id': 'image_classification',
+            'artifacts': {'experiment.lock': {'path': lock.name}},
+            'lock_sha256': 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest(),
+            'resolved_inputs': {key: value for key, value in config.items()
+                                if key != 'image_pins'},
+            'observed_images': [{'role': role, 'vm_id': vm_id,
+                'source_ref': image.source_ref, 'manifest_digest': image.source_digest,
+                'config_digest': image.expected_config_digest}
+                for role, image in images.items() for vm_id in image.target_vm_ids]}
+        return lock, result
+
     def test_figure6_grid_resources_and_owned_plans(self):
         """Check all 55 CPU and delay combinations through the benchmark plan."""
         # Synthetic pins and guest addresses only; this performs no deployment or probes.
@@ -503,25 +522,16 @@ class ScalingInputTests(unittest.TestCase):
                 self.assertEqual(images['publisher'].target_vm_ids, (3, 4, 5, 6))
                 self.assertFalse(runtime._distributed_intent(prepared.experiment))
                 analysis = load_project('fastcontinuum-2023')
-                lock = root / 'experiment.lock'
-                lock.write_bytes(prepared.serialized)
-                result = {'artifacts': {'experiment.lock': {'path': lock.name}},
-                    'lock_sha256': 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest(),
-                    'resolved_inputs': {key: value for key, value in config.items()
-                                        if key != 'image_pins'},
-                    'observed_images': [{'role': role, 'vm_id': vm_id,
-                        'source_ref': image.source_ref, 'manifest_digest': image.source_digest,
-                        'config_digest': image.expected_config_digest}
-                        for role, image in images.items() for vm_id in image.target_vm_ids]}
+                lock, result = self.locked_result(root, prepared, config, images)
                 protocol = {'worker_processes': max(1, int(config['application_worker_cpu']))}
-                analysis._figure6_case_settings(root, result, case, protocol)
+                analysis._configured_case_lock(root, result, case, protocol)
                 if case['case'] in ('r01-f06-lat000-cpu050', 'r01-f06-lat010-cpu050'):
                     with self.assertRaisesRegex(ValueError, 'interpreter count'):
-                        analysis._figure6_case_settings(root, result, case, {'worker_processes': 2})
+                        analysis._configured_case_lock(root, result, case, {'worker_processes': 2})
                     bad = copy.deepcopy(result)
                     bad['observed_images'][0]['manifest_digest'] = 'sha256:' + 'f' * 64
                     with self.assertRaisesRegex(ValueError, 'image declaration'):
-                        analysis._figure6_case_settings(root, bad, case, protocol)
+                        analysis._configured_case_lock(root, bad, case, protocol)
                     for change in ('pin', 'netperf', 'memory', 'application', 'network'):
                         altered_experiment, altered_environment = copy.deepcopy(
                             (experiment, environment))
@@ -547,7 +557,7 @@ class ScalingInputTests(unittest.TestCase):
                             lock.read_bytes()).hexdigest()
                         with self.subTest(change=change), self.assertRaisesRegex(
                                 ValueError, 'Figure 6'):
-                            analysis._figure6_case_settings(root, bad, case, protocol)
+                            analysis._configured_case_lock(root, bad, case, protocol)
                 resources = prepared.experiment.infrastructure.resources
                 guests = tuple(GuestAllocation(vm.vm_id, 'local', f'guest{vm.vm_id}',
                                                f'192.168.100.{vm.vm_id}') for vm in resources)
@@ -569,7 +579,7 @@ class ScalingInputTests(unittest.TestCase):
         # Existing synthetic pins are only parser/planner fixtures, never native evidence.
         # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
         from modules.benchmarks.image_classification import local_runtime, runtime
-        from tests.unit.test_distributed_classification import prepared_case as stock_case
+        analysis = load_project('fastcontinuum-2023')
         fast = json.loads((ROOT / 'projects/fastcontinuum-2023/cases.json').read_bytes())
         ccgrid = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
         cases = [row for row in fast['cases'] if row['figure'] == 5]
@@ -577,7 +587,6 @@ class ScalingInputTests(unittest.TestCase):
                 for tier in ('cloud', 'edge') for count in (1, 2, 4, 8)}
         grid['r01-f05-endpoint-local'] = 1
         self.assertEqual({case['case'] for case in cases}, grid.keys())
-        baseline = _intent(json.loads(stock_case(1, 1).serialized)['payload']['settings'])
         for case in cases:
             with self.subTest(case=case['case']), tempfile.TemporaryDirectory() as temporary:
                 counterpart = next(row for row in ccgrid['cases']
@@ -586,30 +595,12 @@ class ScalingInputTests(unittest.TestCase):
                     self.assertEqual(case[key], counterpart[key])
                 publishers = grid[case['case']]
                 self.assertEqual(case['target']['publishers'], publishers)
-                experiment = yaml.safe_load((ROOT / 'projects/fastcontinuum-2023' /
-                                             (case['case'] + '.yaml')).read_bytes())
-                environment, software = copy.deepcopy(baseline[1:])
-                for document, kind in ((environment, 'Environment'), (software, 'Software')):
-                    document.update(schema_version=1, kind='Continuum' + kind)
+                documents = scaling_documents(case['case'])
+                experiment = documents[0]
                 local = case['case'].endswith('-local')
                 self.assertEqual(case.get('backend') == 'local_combined', local)
                 edge = '-edge-' in case['case']
-                environment['provider']['config'].update(
-                    cpu_pin=True, guest_release='22.04', delete_on_exit=True, netperf=not local)
-                modules = software['software']['modules']
-                modules[-1]['assign_to'] = {'match': {'cluster': 'endpoint-1'}}
-                if local:
-                    software['software']['modules'] = [modules[-1]]
-                else:
-                    modules[0]['type'] = 'kubeedge' if edge else 'kubernetes'
-                    modules[0]['assign_to'] = (
-                        {'any_of': [{'tier': 'cloud'}, {'tier': 'edge'}]} if edge
-                        else {'match': {'tier': 'cloud'}})
-                experiment['use'] = {'environment': './environment.yaml',
-                                     'software': './software.yaml'}
                 config = experiment['benchmark']['config']
-                pins = copy.deepcopy(baseline[0]['benchmark']['config']['image_pins'])
-                config['image_pins'] = {'combined': pins['subscriber']} if local else pins
                 self.assertEqual({key: config[key] for key in (
                     'frequency', 'duration', 'applications_per_worker',
                     'application_endpoint_cpu', 'application_endpoint_memory')}, {
@@ -625,10 +616,7 @@ class ScalingInputTests(unittest.TestCase):
                 self.assertEqual(experiment['infrastructure']['network'], {
                     'emulation': True, 'wireless_preset': '4g', 'overrides': {}})
                 root = Path(temporary)
-                for name, document in (('experiment', experiment), ('environment', environment),
-                                       ('software', software)):
-                    (root / (name + '.yaml')).write_text(yaml.safe_dump(document))
-                prepared = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
+                prepared = prepare_documents(root, documents)
                 runtime.preflight(prepared)
                 expected = [('endpoint', 1, 1, 0.5)] * publishers
                 if not local:
@@ -651,3 +639,24 @@ class ScalingInputTests(unittest.TestCase):
                     self.assertEqual(images['subscriber'].target_vm_ids, (2,))
                     self.assertEqual(images['publisher'].target_vm_ids, endpoints)
                     self.assertFalse(runtime._distributed_intent(prepared.experiment))
+                lock, result = self.locked_result(root, prepared, config, images)
+                for source in (case, counterpart):
+                    replayed, _plan = analysis._configured_case_lock(root, result, source, {})
+                    self.assertEqual(replayed.benchmark.id, case['case'])
+                if local or case['case'] == 'r01-f05-cloud-ep1':
+                    if local:
+                        experiment['benchmark']['id'] = counterpart['case']
+                    else:
+                        experiment['benchmark']['assign_to']['match']['role'] = 'worker'
+                    lock.write_bytes(prepare_documents(root, documents).serialized)
+                    result['lock_sha256'] = 'sha256:' + analysis.digest(lock.read_bytes())
+                    with self.assertRaisesRegex(ValueError, 'Endpoint scaling'):
+                        analysis._configured_case_lock(root, result, counterpart, {})
+                else:
+                    for key, wrong in (('vm_id', 99), ('source_ref', 'different'),
+                                       ('config_digest', 'sha256:' + 'f' * 64)):
+                        bad = copy.deepcopy(result)
+                        bad['observed_images'][0][key] = wrong
+                        with self.subTest(field=key), self.assertRaisesRegex(
+                                ValueError, 'native image'):
+                            analysis._configured_case_lock(root, bad, counterpart, {})

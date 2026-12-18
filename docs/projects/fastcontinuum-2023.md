@@ -107,6 +107,8 @@ Share this mapping with [CCGRID Figure 7](ccgrid-2023.md#figure-7-endpoint-scali
 | [r01-f05-edge-ep8](../../projects/fastcontinuum-2023/r01-f05-edge-ep8.yaml) | `r02-f07-edge-ep8` | `configuration/experiment_endpoint_scaling/edge_endpoint8.cfg` |
 | [r01-f05-endpoint-local](../../projects/fastcontinuum-2023/r01-f05-endpoint-local.yaml) | `r02-f07-endpoint-local` | `configuration/experiment_endpoint_scaling/endpoint1.cfg` |
 
+For every repetition include the portable `experiment.lock` artifact. Both studies use the FAST benchmark ID in the lock. Keep the selected study ID in the protocol and its evidence. The reader checks the configured VM sizes, placement, network, application, image references and digests before marking the lock replayed. A wrong interpreter count withholds load and the plot. Independent RTT and service measurements can remain available. Verify effective resources and links separately.
+
 For local, match `protocol.local_policy` exactly to the closed lock and literal archive settings. Record selected values for omissions. Figure 5 uses the following policy. The earlier unpinned pilot with emulation disabled cannot stand in for it.
 
 ```json

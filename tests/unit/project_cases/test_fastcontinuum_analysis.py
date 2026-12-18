@@ -17,7 +17,8 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
 from tests.unit.fast_fixtures import (
     ROOT, combined_producer_fixture, fixture, http_fixture, http_producer_fixture, load_project,
-    local_selection_fixture, prefix_run, repin_producer, selection_fixture,
+    local_selection_fixture, prefix_run, prepare_documents, repin_producer, scaling_documents,
+    selection_fixture,
 )
 from tests.unit.test_knative_classification_contract import prepared_case
 
@@ -43,7 +44,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         """One combined producer must carry sixty photos, two model inputs and seven notices."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            run, images = combined_producer_fixture(root, self.analysis)
+            run, images = combined_producer_fixture(root)
             result = self.analysis.producer_binding(root, run['producers'], images)
             combined = result['producers']['combined']
             self.assertEqual(len(combined['data']), 62)
@@ -78,7 +79,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                 with self.subTest(index=index):
                     root = Path(temporary) / str(index)
                     root.mkdir()
-                    run, images = combined_producer_fixture(root, self.analysis)
+                    run, images = combined_producer_fixture(root)
                     repin_producer(root, run, 'combined', change)
                     with self.assertRaises(ValueError):
                         self.analysis.producer_binding(root, run['producers'], images)
@@ -87,7 +88,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         """The separate local producer family contains exactly one matching native image."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            run, images = combined_producer_fixture(root, self.analysis)
+            run, images = combined_producer_fixture(root)
             for extra in ('publisher', 'subscriber', 'function', 'queue-proxy', 'combined'):
                 with self.subTest(extra=extra), self.assertRaises(ValueError):
                     self.analysis.producer_binding(root, run['producers'],
@@ -108,6 +109,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             report = self.analysis.analyze(selection, root)
             record = next(row for row in report['cases'] if row['case'] in selection['cases'])
             self.assertTrue(record.get('observations_complete'), record['reasons'])
+            self.assertTrue(record.get('configured_case_lock_replayed'))
             self.assertEqual(record['status'], 'incomplete')
             self.assertEqual(record['measurement_family'], 'local_combined')
             self.assertEqual(set(record['metrics']), {'local_processing_ms','local_latency_ms'})
@@ -194,13 +196,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                     target.write_bytes(raw)
                     binding.update(size=len(raw),sha256='sha256:'+hashlib.sha256(raw).hexdigest())
                     result_path.write_text(json.dumps(result),encoding='utf-8')
-                    selected = chosen['runs'][0]
-                    selected['result_sha256'] = hashlib.sha256(result_path.read_bytes()).hexdigest()
-                    evidence = json.loads((root/'evidence.json').read_bytes())
-                    evidence['result_sha256'] = selected['result_sha256']
-                    (root/'evidence.json').write_text(json.dumps(evidence),encoding='utf-8')
-                    selected['evidence']['sha256'] = hashlib.sha256((root/'evidence.json')
-                                                                  .read_bytes()).hexdigest()
+                    self.rebind_selection(root, chosen)
                     report = self.analysis.analyze(selection,root)
                     record = next(row for row in report['cases'] if row['case'] in selection['cases'])
                     self.assertFalse(record.get('observations_complete',False),record)
@@ -275,7 +271,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
     def test_http_producers_bind_fixed_recipes_and_exclude_backend_images(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            run, images = http_producer_fixture(root, self.analysis)
+            run, images = http_producer_fixture(root)
             result = self.analysis.producer_binding(root, run['producers'], images)
             self.assertEqual(set(result['producers']), {'function', 'publisher'})
             self.assertEqual(result['input_set'],
@@ -297,14 +293,14 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                 with self.subTest(index=index):
                     root = Path(temporary) / str(index)
                     root.mkdir()
-                    run, images = http_producer_fixture(root, self.analysis)
+                    run, images = http_producer_fixture(root)
                     repin_producer(root, run, 'function', change)
                     with self.assertRaises(ValueError):
                         self.analysis.producer_binding(root, run['producers'], images)
             for extra in ('subscriber', 'unknown-provider'):
                 root = Path(temporary) / extra
                 root.mkdir()
-                run, images = http_producer_fixture(root, self.analysis)
+                run, images = http_producer_fixture(root)
                 images.append(dict(images[0], role=extra))
                 with self.assertRaises(ValueError):
                     self.analysis.producer_binding(root, run['producers'], images)
@@ -626,27 +622,99 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         self.assertEqual(self.analysis.aggregate_runs([("a", 25), ("b", 25)], 2),
                          {"runs": 2, "mean": 25, "std_ddof0": 0})
 
-    def test_rehashed_fractional_process_selection_preserves_valid_local_metrics(self):
-        """Actual source-bound selection marks invalid capacity unavailable only."""
-        for invalid in (0.5, 2.0, True):
-            with self.subTest(invalid=invalid), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
-                selection, chosen = selection_fixture(root, self.analysis)
-                chosen["protocol"]["worker_processes"] = invalid
-                chosen["protocol_sha256"] = hashlib.sha256(json.dumps(
-                    chosen["protocol"], sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-                run = chosen["runs"][0]
-                evidence_path = root / run["evidence"]["path"]
-                evidence = json.loads(evidence_path.read_bytes())
-                evidence["protocol"] = chosen["protocol"]
-                evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
-                run["evidence"]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
-                report = self.analysis.analyze(selection, root)
-                case = next(c for c in report["cases"] if c["case"] in selection["cases"])
-                self.assertFalse(case["observations_complete"])
-                self.assertEqual(case["metrics"]["rtt_ms"]["mean"], 200)
-                self.assertEqual(case["metrics"]["service_ms"]["mean"], 100)
-                self.assertEqual(case["unavailable_metrics"], {"load_percent": ["pilot-01"]})
+    def test_scaling_load_requires_the_configured_interpreter_count(self):
+        """Keep valid timings when the claimed capacity is invalid or belongs to another VM."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, chosen = selection_fixture(root, self.analysis)
+            for invalid in (0.5, 2.0, True, 4):
+                with self.subTest(invalid=invalid):
+                    chosen["protocol"]["worker_processes"] = invalid
+                    self.rebind_selection(root, chosen)
+                    report = self.analysis.analyze(selection, root)
+                    case = next(c for c in report["cases"] if c["case"] in selection["cases"])
+                    self.assertFalse(case["observations_complete"])
+                    self.assertFalse(case.get("configured_case_lock_replayed"))
+                    self.assertEqual(case["metrics"]["rtt_ms"]["mean"], 200)
+                    self.assertEqual(case["metrics"]["service_ms"]["mean"], 100)
+                    self.assertEqual(case["unavailable_metrics"], {"load_percent": ["pilot-01"]})
+
+    @staticmethod
+    def rebind_selection(root, chosen):
+        """Keep all outer digests consistent so admission must verify the selected case."""
+        protocol = chosen["protocol"]
+        chosen["protocol_sha256"] = hashlib.sha256(json.dumps(
+            protocol, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        run, = chosen["runs"]
+        result = (root / run["directory"] / "result.json").read_bytes()
+        run["result_sha256"] = hashlib.sha256(result).hexdigest()
+        evidence = root / run["evidence"]["path"]
+        bound = {"run_id": run["run_id"], "lock_sha256": json.loads(result)["lock_sha256"],
+                 "result_sha256": run["result_sha256"], "protocol": protocol}
+        evidence.write_bytes(json.dumps(bound).encode())
+        run["evidence"]["sha256"] = hashlib.sha256(evidence.read_bytes()).hexdigest()
+
+    def test_scaling_admission_checks_rehashed_locks_and_results(self):
+        """Neither a matching sample count nor a new lock digest proves the selected input."""
+        ccgrid = load_project("ccgrid-2023")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, chosen = selection_fixture(root, ccgrid, case_id="r02-f07-edge-ep1")
+            manifest = root / "bundle/result.json"
+            original = json.loads(manifest.read_bytes())
+            original_protocol = copy.deepcopy(chosen["protocol"])
+            for field in ("control", "missing", "swap", "link", "refresh", "procedure", "typed",
+                          "storage_read_mbps", "storage_write_mbps", "collision", "node_swap"):
+                chosen["protocol"] = copy.deepcopy(original_protocol)
+                with self.subTest(field=field):
+                    result = copy.deepcopy(original)
+                    documents = scaling_documents("r01-f05-edge-ep1")
+                    experiment = documents[0]
+                    if field == "swap":
+                        experiment["benchmark"]["id"] = "r01-f05-cloud-ep1"
+                    if field == "link":
+                        experiment["infrastructure"]["network"]["overrides"] = {
+                            "edge_endpoint_throughput": 8}
+                    if field.startswith("storage_"):
+                        endpoint = experiment["infrastructure"]["clusters"][-1]
+                        endpoint["resources"]["vms"]["spec"][field] = 1
+                    if field in ("collision", "node_swap"):
+                        first, second = result["placements"]
+                        if field == "collision":
+                            second.update(guest_name=first["guest_name"],
+                                          runtime_node=first["runtime_node"])
+                        else:
+                            first["runtime_node"], second["runtime_node"] = (
+                                second["runtime_node"], first["runtime_node"])
+                        chosen["protocol"]["placements"] = result["placements"]
+                    if field == "refresh":
+                        experiment["run"]["registry_refresh"] = "all"
+                    if field == "procedure":
+                        result["procedure_id"] = "other"
+                    if field == "typed":
+                        chosen["protocol"]["resolved_inputs"]["applications_per_worker"] = True
+                    locked = prepare_documents(root, documents).serialized
+                    artifact = result["artifacts"]["experiment.lock"]
+                    (manifest.parent / artifact["path"]).write_bytes(locked)
+                    result["lock_sha256"] = "sha256:" + hashlib.sha256(locked).hexdigest()
+                    artifact.update(sha256=result["lock_sha256"], size=len(locked))
+                    if field == "missing":
+                        del result["artifacts"]["experiment.lock"]
+                        result["expected_artifact_roles"].remove("experiment.lock")
+                    manifest.write_bytes(json.dumps(result).encode())
+                    self.rebind_selection(root, chosen)
+                    report = ccgrid.analyze(selection, root)
+                    row = next(c for c in report["cases"] if c["case"] in selection["cases"])
+                    if field == "control":
+                        self.assertTrue(row.get("observations_complete"), row["reasons"])
+                        self.assertTrue(row.get("configured_case_lock_replayed"))
+                        self.assertEqual(row["protocol"]["case"], "r02-f07-edge-ep1")
+                    else:
+                        self.assertFalse(row.get("observations_complete"), row["reasons"])
+                        self.assertFalse(row["metrics"])
+                        if field == "missing":
+                            self.assertIn("Selected case requires its experiment lock",
+                                          row["reasons"])
 
     def test_runs_equal_weight_std_and_duplicates(self):
         """Run IDs establish repetitions, never the number of endpoint samples."""
@@ -718,6 +786,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             report = self.analysis.analyze(selection, Path(temporary))
             selected = next(c for c in report["cases"] if c["case"] in selection["cases"])
             self.assertTrue(selected["observations_complete"])
+            self.assertTrue(selected.get("configured_case_lock_replayed"))
             self.assertEqual(selected["metrics"]["rtt_ms"]["mean"], 200)
             self.assertEqual(selected["status"], "incomplete")
             self.assertIn("qualification_held", selected["reasons"][0])
@@ -759,35 +828,41 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         """Native series expectations are recomputed from the configured demand."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            selection, chosen = selection_fixture(root, self.analysis)
-            # Rewrite both parsed/native-derived expectation metadata and its result hash.
-            # All actual rows still have ten samples, but nominal demand now claims twenty.
-            metadata_path = root / "bundle/measurement.json"
-            metadata = json.loads(metadata_path.read_bytes())
-            metadata["configured_demand"]["duration_seconds"] = 4
-            metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
-            manifest_path = root / "bundle/result.json"
-            manifest = json.loads(manifest_path.read_bytes())
-            manifest["artifacts"]["measurement.json"].update(
-                size=metadata_path.stat().st_size,
-                sha256="sha256:" + hashlib.sha256(metadata_path.read_bytes()).hexdigest())
-            manifest["resolved_inputs"]["duration"] = 4
-            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
-            protocol = chosen["protocol"]
-            protocol["configured_demand"]["duration_seconds"] = 4
-            protocol["resolved_inputs"]["duration"] = 4
-            chosen["protocol_sha256"] = hashlib.sha256(json.dumps(
-                protocol, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            run = chosen["runs"][0]
-            run["result_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
-            evidence_path = root / run["evidence"]["path"]
-            evidence = json.loads(evidence_path.read_bytes())
-            evidence.update(protocol=protocol, result_sha256=run["result_sha256"])
-            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
-            run["evidence"]["sha256"] = hashlib.sha256(evidence_path.read_bytes()).hexdigest()
+            # Keep the real 300-second lock, measurements and 1,500 observations per component.
+            selection, _chosen = selection_fixture(
+                root, self.analysis, expected_counts={"subscriber": 20, "publisher.3": 20})
             report = self.analysis.analyze(selection, root)
             case = next(c for c in report["cases"] if c["case"] in selection["cases"])
             self.assertFalse(case.get("observations_complete", False))
+            self.assertIn("Native count expectations differ from nominal demand/duration",
+                          case["reasons"])
+
+    def test_rehashed_nominal_demand_cannot_become_a_measured_rate(self):
+        """Keep nominal demand distinct even if metadata and protocol agree exactly."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection, chosen = selection_fixture(root, self.analysis)
+            chosen["metrics"] = ["rtt_ms"]
+            metadata_path = root / "bundle/measurement.json"
+            metadata = json.loads(metadata_path.read_bytes())
+            demand = metadata["configured_demand"]
+            result_path = root / "bundle/result.json"
+            result = json.loads(result_path.read_bytes())
+            for key, value in (("kind", "observed_offer_rate"), ("publisher_count", True),
+                               ("publisher_count", 1.0)):
+                with self.subTest(key=key, value=value):
+                    changed = {**demand, key: value}
+                    chosen["protocol"]["configured_demand"] = changed
+                    raw = json.dumps({**metadata, "configured_demand": changed}).encode()
+                    metadata_path.write_bytes(raw)
+                    result["artifacts"]["measurement.json"].update(
+                        size=len(raw), sha256="sha256:" + self.analysis.digest(raw))
+                    result_path.write_bytes(json.dumps(result).encode())
+                    self.rebind_selection(root, chosen)
+                    report = self.analysis.analyze(selection, root)
+                    case = next(c for c in report["cases"] if c["case"] in selection["cases"])
+                    self.assertIn("Invalid nominal publisher demand", case["reasons"])
+                    self.assertFalse(case["metrics"])
 
     def test_receipt_links_and_changed_bytes_rejected(self):
         """Every supplemental receipt must have safe paths and exact selected bytes."""
@@ -961,6 +1036,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         for index, case in enumerate(cases):
             protocol = {'case': case['case'], 'source_sha256': case['current_source_SHA256'],
                         'decisions': case['required_decisions']}
+            if case['figure'] == 5:
+                protocol.update(worker_processes=3, resolved_inputs={'application_worker_cpu': 3.5})
             selection['cases'][case['case']] = {'protocol': protocol, 'protocol_sha256':
                 self.analysis.digest(json.dumps(protocol, sort_keys=True,
                                                 separators=(',', ':')).encode()),

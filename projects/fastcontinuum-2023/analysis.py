@@ -4,6 +4,7 @@
 
 import argparse
 import csv
+from dataclasses import asdict
 import hashlib
 import io
 import json
@@ -18,8 +19,8 @@ from uuid import UUID
 import yaml
 
 from application.image_classification.src import knative_protocol as http_protocol
-from input.configuration.resolved_lock import load_lock
-from input.configuration.runtime_receipt import canonical_json
+from input.configuration.resolved_lock import load_lock, replay_lock
+from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
 from modules.benchmarks.image_classification import (
@@ -516,14 +517,25 @@ def workload_data(identity):
             'asset_manifest_sha256': identity['asset_manifest_sha256'], 'data': data}
 
 
+def _case_lock(directory, result):
+    """Replay the same bytes whose digest is bound to the selected run."""
+    if 'experiment.lock' not in result['artifacts']:
+        raise ValueError('Selected case requires its experiment lock')
+    path = _contained(directory, result['artifacts']['experiment.lock']['path'])
+    raw = path.read_bytes()
+    if 'sha256:' + digest(raw) != result['lock_sha256']:
+        raise ValueError('Case lock SHA-256 differs')
+    return replay_lock(decode_json(raw.decode('utf-8')), label=str(path))
+
+
 def _local_case_settings(directory, result, case, selected):
     """Replay declared local policy and each literal source setting without physical promotion."""
     # Keep the complete fixed ownership/policy predicates visible, as in the native executor.
     # pylint: disable=too-many-locals,too-many-boolean-expressions
-    lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
-    if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
-        raise ValueError('Local case lock SHA-256 differs')
-    experiment, plan = load_lock(lock)
+    if _endpoint_scaling(case):
+        experiment, plan = _configured_case_lock(directory, result, case, None)
+    else:
+        experiment, plan = _case_lock(directory, result)
     run, provider = experiment.run, experiment.provider
     if (run.targets != ('infrastructure', 'software', 'benchmark')
         or run.prepare_for_resume or run.required_prior_phase is not None
@@ -714,56 +726,71 @@ def _http_observations(metadata, metrics, inputs):
                 'Numerical completeness does not qualify effective resources, links or backend.']}
 
 
-def _figure6_case_settings(directory, result, case, protocol):
-    """Replay only the shipped FAST delay/CPU cells; effective policy remains held."""
+def _endpoint_scaling(case):
+    return (case.get('study'), case.get('figure')) in {('FAST', 5), ('CCGRID', 7)}
+
+
+def _processes_match(protocol, options):
+    processes = protocol.get('worker_processes')
+    return type(processes) is int and processes == max(1, int(options['application_worker_cpu']))
+
+
+def _configured_case_lock(directory, result, case, protocol):
+    """Check the selected YAML policy, independently of physical qualification."""
     # pylint: disable=too-many-locals,too-many-boolean-expressions,protected-access
-    path = _contained(directory, result['artifacts']['experiment.lock']['path'])
-    if 'sha256:' + digest(path.read_bytes()) != result['lock_sha256']:
-        raise ValueError('Figure 6 lock SHA-256 differs')
-    experiment, plan = load_lock(path)
-    selected = yaml.safe_load(Path(__file__).with_name(case['case'] + '.yaml').read_bytes())
+    scaling = _endpoint_scaling(case)
+    local = case.get('backend') == 'local_combined'
+    label = 'Endpoint scaling' if scaling else 'Figure 6'
+    identity = case['case'].replace('r02-f07-', 'r01-f05-')
+    experiment, plan = _case_lock(directory, result)
+    selected = yaml.safe_load(Path(__file__).with_name(identity + '.yaml').read_bytes())
     run, provider = experiment.run, experiment.provider
     wanted = selected['infrastructure']['network']
     if (provider.descriptor.name != 'qemu'
         or any(provider.config.get(key) != value for key, value in {
             'guest_release': '22.04', 'cpu_pin': True, 'delete_on_exit': True,
-            'netperf': wanted['emulation']}.items())
+            'netperf': wanted['emulation'] and not local}.items())
         or run.targets != ('infrastructure', 'software', 'benchmark')
         or run.prepare_for_resume or run.required_prior_phase is not None
-        or experiment.benchmark.id != case['case']):
-        raise ValueError('Figure 6 requires its pinned fresh deleted Jammy QEMU case')
-    expected = [(cluster['tier'], spec['cores'], spec['memory_gb'], spec['cpu_quota'])
+        or run.registry_refresh != selected['run']['registry_refresh']
+        or experiment.benchmark is None or experiment.benchmark.id != identity
+        or result['procedure_id'] != 'image_classification'):
+        raise ValueError(f'{label} source requires its pinned fresh Jammy QEMU case')
+    target = selected['benchmark']['assign_to']['match']['cluster']
+    storage = {'storage_read_mbps': 0, 'storage_write_mbps': 0}
+    expected = [(cluster['id'] == target, cluster['tier'], {**storage, **vms['spec']})
                 for cluster in selected['infrastructure']['clusters']
-                for spec in [cluster['resources']['vms']['spec']]
-                for _ in range(cluster['resources']['vms']['count'])]
-    actual = [(vm.tier, vm.spec.cores, vm.spec.memory_gb, vm.spec.cpu_quota)
+                for vms in [cluster['resources']['vms']]
+                for _ in range(vms['count'])]
+    actual = [(vm.vm_id in experiment.benchmark.assigned_vm_ids, vm.tier, asdict(vm.spec))
               for vm in experiment.infrastructure.resources]
     network = experiment.infrastructure.network
     options = {key: value for key, value in experiment.benchmark.config.items()
                if key != 'image_pins'}
     if (actual != expected or options != selected['benchmark']['config']
-        or result['resolved_inputs'] != options
+        or canonical_json(result['resolved_inputs']) != canonical_json(options)
         or network.emulation != wanted['emulation']
         or network.wireless_preset != wanted['wireless_preset']
         or dict(network.overrides) != wanted['overrides'] or network.endpoint_pairs):
-        raise ValueError('Figure 6 configured VM, application or network policy differs')
-    _, _, groups, declarations, _ = runtime._planned_groups(experiment, plan)
-    if (len(groups) != 1 or type(protocol.get('worker_processes')) is not int
-        or protocol['worker_processes'] != max(1, int(options['application_worker_cpu']))):
+        raise ValueError(f'{label} source VM, application or network policy differs')
+    if local:
+        return experiment, plan
+    _, _, _, _, declarations, _ = runtime._planned_scope(experiment, plan)
+    if not scaling and not _processes_match(protocol, options):
         raise ValueError('Figure 6 configured interpreter count differs')
     images = result['observed_images']
     if (len(images) != sum(len(image.target_vm_ids) for image in declarations.values())
         or {image['role'] for image in images} != set(declarations)):
-        raise ValueError('Figure 6 native image roles/counts differ')
+        raise ValueError(f'{label} native image roles/counts differ')
     for role, declared in declarations.items():
         observed = [image for image in images if image['role'] == role]
         if (len(observed) != len(declared.target_vm_ids)
             or {image['vm_id'] for image in observed} != set(declared.target_vm_ids)):
-            raise ValueError('Figure 6 native image participants differ')
+            raise ValueError(f'{label} native image participants differ')
         if any(image['source_ref'] != declared.source_ref
                or image['manifest_digest'] != declared.source_digest
                or image['config_digest'] != declared.expected_config_digest for image in observed):
-            raise ValueError('Figure 6 native image declaration differs')
+            raise ValueError(f'{label} native image declaration differs')
     return experiment, plan
 
 
@@ -792,13 +819,21 @@ def _run(root, selection, protocol, metrics, case):
     if (evidence["run_id"] != result["run_id"]
         or evidence["result_sha256"] != selection["result_sha256"]
         or evidence["lock_sha256"] != result["lock_sha256"]
-        or evidence["protocol"] != protocol):
+        or canonical_json(evidence["protocol"]) != canonical_json(protocol)):
         raise ValueError("Case/protocol/run/lock evidence differs")
     for key in ("resolved_inputs", "placements", "observed_images"):
-        if result[key] != protocol[key]:
+        if canonical_json(result[key]) != canonical_json(protocol[key]):
             raise ValueError(f"Selected protocol differs: {key}")
+    configured = _endpoint_scaling(case) or (
+        case.get('study') == 'FAST' and case.get('figure') == 6)
+    if configured:
+        placements = result["placements"]
+        if (len({row["runtime_node"] for row in placements}) != len(placements)
+            or any(row["runtime_node"] != row["guest_name"].replace("_", "")
+                   for row in placements)):
+            raise ValueError("Guest names must map to distinct matching runtime nodes")
     if local:
-        _local_case_settings(directory,result,case,protocol['local_policy'])
+        _local_case_settings(directory, result, case, protocol['local_policy'])
         inputs = producer_binding(root,selection['producers'],result['observed_images'])
         return _local_observations(metadata,rows,metrics,inputs)
     if http:
@@ -808,11 +843,15 @@ def _run(root, selection, protocol, metrics, case):
         inputs = producer_binding(root, selection['producers'], result['observed_images'])
         return _http_observations(metadata, metrics, inputs)
     expected = metadata["expected_component_counts"]
-    if expected != protocol["expected_component_counts"]:
+    if canonical_json(expected) != canonical_json(protocol["expected_component_counts"]):
         raise ValueError("Count protocol differs")
     demand = metadata["configured_demand"]
-    if demand != protocol["configured_demand"] or demand is None:
+    if not isinstance(demand, dict) or canonical_json(demand) != canonical_json(
+            protocol["configured_demand"]):
         raise ValueError("Nominal demand protocol unavailable or differs")
+    if (demand.get("kind") != "configured_nominal_demand_not_observed_offer_rate"
+        or type(demand.get("publisher_count")) is not int):
+        raise ValueError("Invalid nominal publisher demand")
     frequency = demand["frequency_hz_per_publisher"]
     duration = demand["duration_seconds"]
     publishers = [image for image in result["observed_images"] if image["role"] == "publisher"]
@@ -826,14 +865,12 @@ def _run(root, selection, protocol, metrics, case):
         or result["resolved_inputs"].get("frequency") != frequency
         or result["resolved_inputs"].get("duration") != duration):
         raise ValueError("Source case topology/frequency/duration differs")
-    authenticated = (_figure6_case_settings(directory, result, case, protocol)
-                     if case.get('study') == 'FAST' and case.get('figure') == 6 else None)
-    if 'experiment.lock' in result['artifacts']:
-        lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
-        if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
-            raise ValueError('Case lock SHA-256 differs')
-        if authenticated is None:
-            authenticated = load_lock(lock)
+    authenticated = None
+    if configured:
+        authenticated = _configured_case_lock(directory, result, case, protocol)
+    elif 'experiment.lock' in result['artifacts']:
+        authenticated = _case_lock(directory, result)
+    if authenticated is not None:
         experiment, plan = authenticated
         options = experiment.benchmark.config
         field = 'application_worker_processes'
@@ -860,10 +897,7 @@ def _run(root, selection, protocol, metrics, case):
                          'publisher_vm_ids': publisher_ids[index * per_worker:(index + 1) * per_worker]}
                         for index, vm_id in enumerate(worker_ids)]
         if authenticated is None:
-            lock = _contained(directory, result['artifacts']['experiment.lock']['path'])
-            if 'sha256:' + digest(lock.read_bytes()) != result['lock_sha256']:
-                raise ValueError('Grouped case lock SHA-256 differs')
-            authenticated = load_lock(lock)
+            raise ValueError('Grouped case requires its experiment lock')
         experiment, plan = authenticated
         paired = any(vm.tier == 'endpoint' and vm.vm_id in experiment.benchmark.assigned_vm_ids
                      for vm in experiment.infrastructure.resources)
@@ -908,6 +942,9 @@ def _run(root, selection, protocol, metrics, case):
             # No current procedure receipt establishes appropriate cross-host clocks.
             # A new physical admission contract is required before accepting one-way data.
             if metric == "load_percent":
+                if _endpoint_scaling(case) and not _processes_match(
+                        protocol, result['resolved_inputs']):
+                    raise ValueError('Endpoint scaling interpreter count differs from the lock')
                 service = statistics.mean(metric_values(metadata, rows, "service_ms"))
                 values[metric] = load_percent(
                     service, protocol["worker_processes"], demand["frequency_hz_per_publisher"],
@@ -973,7 +1010,13 @@ def analyze(selection, root, *, case_catalog=None):
             if (not metrics or len(set(metrics)) != len(metrics) or set(metrics) - allowed):
                 raise ValueError("Unknown, missing or duplicate selected metrics")
             values = [(run["run_id"], _run(root, run, protocol, metrics, case)) for run in runs]
-            if case['study'] == 'FAST' and case['figure'] == 6:
+            if _endpoint_scaling(case):
+                matched = family == 'local_combined' or _processes_match(
+                    protocol, protocol['resolved_inputs'])
+                record['configured_case_lock_replayed'] = matched
+                if not matched:
+                    record['reasons'].append('scaling_interpreter_count_differs')
+            elif case['study'] == 'FAST' and case['figure'] == 6:
                 record['configured_case_lock_replayed'] = True
             record["selected_runs"] = [{key: run[key] for key in
                                         ("run_id", "directory", "result_sha256", "evidence")}
@@ -1013,7 +1056,8 @@ def analyze(selection, root, *, case_catalog=None):
                 if repetitions == 1:
                     for value in record['metrics'].values():
                         value['std_ddof0'] = None
-            record["observations_complete"] = not record["unavailable_metrics"]
+            record["observations_complete"] = (not record["unavailable_metrics"]
+                and record.get('configured_case_lock_replayed', True))
             if record["unavailable_metrics"]:
                 record["reasons"].append("selected_metrics_incomplete")
             # The current procedure does not qualify these entire paper cases.
@@ -1089,7 +1133,8 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
         local = source.get('backend') == 'local_combined'
         expected_family = 'local_combined' if local else 'mqtt'
         canonical = json.dumps(protocol, sort_keys=True, separators=(',', ':')).encode()
-        if (record.get('observations_complete') is not True or family != expected_family
+        if (record.get('configured_case_lock_replayed') is not True
+            or record.get('observations_complete') is not True or family != expected_family
             or record['input_identity'] != cohorts[family]
             or digest(canonical) != record['protocol_sha256']
             or protocol['case'] != identity
