@@ -59,7 +59,9 @@ CONTINUUM_SMOKE_BASE_ROOT="$runtime" CONTINUUM_SMOKE_PYTHON="$VIRTUAL_ENV/bin/py
 virsh -r -c qemu:///system list --all --uuid
 ```
 
-Record the inventory and complete [host admission](smoke_runner_isolation.md#canonical-multi-host-admission), including account exclusivity and separate addresses for the temporary base and the workload VM. Keep both reserved until the post-run address checks pass. A clone can briefly use the base address during boot. Check both addresses against the observed guest MACs even after successful teardown.
+Record the inventory and complete [host admission](smoke_runner_isolation.md#canonical-multi-host-admission), including account exclusivity and separate addresses for the temporary base and the workload VM. The [pinned base recipe](../architecture/qemu_cache_contract.md#baked-inputs) removes the static Netplan file before shutdown while keeping the current SSH connection active. Reuse requires a ready marker with seed policy 2.
+
+Monitor both addresses during boot and check them again after teardown. Record each live guest’s MAC with `virsh -r -c qemu:///system domiflist <domain>` and compare it with the neighbor entries for its address. Keep both addresses reserved until the checks pass. If either address appears with an unexpected MAC, preserve the observations and resolve the conflict before reuse, even if the entry later disappears.
 
 Run from the checkout. Keep `--output-dir` outside `base_path`. Choose a new path under a trusted existing parent or a directory you own with mode `0700`.
 
