@@ -22,7 +22,7 @@ from urllib.parse import urlencode
 from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from infrastructure.pinned_image_registry import SharedRegistry
-from input.configuration.runtime_receipt import canonical_json
+from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution
@@ -535,19 +535,9 @@ class _Run:
     def collector(self):
         """Bind the existing software-owned collector before and after workload cleanup."""
         name = 'continuum-kata-'+self.worker.uuid
-        rows = json.loads(self.command(self.worker, ('sudo', '-n', 'docker', 'inspect', name)))
-        trace.require(len(rows) == 1, 'Missing exact Jaeger collector')
-        record, = rows
-        labels = record['Config']['Labels']
-        trace.require(trace.CID.fullmatch(record['Id'])
-                      and record['Name'] == '/'+name and record['State']['Running'] is True
-                      and labels.get('io.continuum.owner') == self.software_owner
-                      and labels.get('io.continuum.guest_uuid') == self.worker.uuid
-                      and record['Config']['Image'] == self.jaeger_reference
-                      and record['Image'] == JAEGER_CONFIG
-                      and self.collector_id in (None, record['Id']),
-                      'Software-owned Jaeger collector changed')
-        self.collector_id = record['Id']
+        raw = self.command(self.worker, ('sudo', '-n', 'docker', 'inspect', name))
+        self.collector_id = collector_identity(raw, self.worker, self.software_owner,
+                                               self.jaeger_reference, self.collector_id)
 
     def get_job(self):
         """Read only the current unique name, retaining UID/spec checks even during cleanup."""
@@ -1238,6 +1228,34 @@ class _Run:
             self.phase_deadline = None
 
 
+def collector_identity(raw, worker, software_owner, reference, previous):
+    """Check that the same software-owned Jaeger collector still runs on this guest."""
+    name = 'continuum-kata-'+worker.uuid
+    rows = decode_json(raw)
+    trace.require(isinstance(rows, list) and len(rows) == 1, 'Missing exact Jaeger collector')
+    record, = rows
+    labels = record['Config']['Labels']
+    trace.require(trace.CID.fullmatch(record['Id'])
+                  and record['Name'] == '/'+name and record['State']['Running'] is True
+                  and labels.get('io.continuum.owner') == software_owner
+                  and labels.get('io.continuum.guest_uuid') == worker.uuid
+                  and record['Config']['Image'] == reference
+                  and record['Image'] == JAEGER_CONFIG
+                  and previous in (None, record['Id']),
+                  'Software-owned Jaeger collector changed')
+    return record['Id']
+
+
+def jaeger_reference(images, staged, forwards, software_owner):
+    """Resolve the software owner's Jaeger pin through the staged registry mapping."""
+    return verified_image_ref(images, {item.local_name: item.immutable_ref
+        for item in staged}, forwards.registry.guest_authority, software_owner, 'jaeger',
+        mapped_repository=forwards.registry.destination(next(declaration
+            for declaration in images if declaration.owner == software_owner
+            and declaration.role == 'jaeger'))
+            if isinstance(forwards.registry, SharedRegistry) else None)
+
+
 def archive_hashes(path):
     """Hash the two actual executables from the already verified pinned release archive."""
     hashes = {}
@@ -1286,12 +1304,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         image = bound['worker'][1]
         phase, = (phase for phase in plan.phases if phase.phase == 'software')
         software_owner = 'software.module:'+software.id
-        jaeger = verified_image_ref(phase.images, {item.local_name: item.immutable_ref
-            for item in staged}, forwards.registry.guest_authority, software_owner, 'jaeger',
-            mapped_repository=forwards.registry.destination(next(declaration
-                for declaration in phase.images if declaration.owner == software_owner
-                and declaration.role == 'jaeger'))
-                if isinstance(forwards.registry, SharedRegistry) else None)
+        jaeger = jaeger_reference(phase.images, staged, forwards, software_owner)
         run = _Run(directory, deployment, guests[controller], guests[worker],
                    image.immutable_ref, image.identity.config_digest, hashes,
                    jaeger, software_owner)

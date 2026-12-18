@@ -20,11 +20,11 @@ def resolve_options(options, path, key):
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     if set(values) != {'runtime', 'pods', 'stress_app_timeout'}:
         raise ValueError('stress requires runtime, pods and stress_app_timeout')
-    if (values['runtime'] != 'runc' or not isinstance(values['pods'], int)
+    if (values['runtime'] not in ('runc', 'kata-qemu') or not isinstance(values['pods'], int)
             or values['pods'] not in (8, 16, 32)
             or not isinstance(values['stress_app_timeout'], int)
             or values['stress_app_timeout'] != 60):
-        raise ValueError('stress requires 8, 16 or 32 runc Pods and a 60-second timeout')
+        raise ValueError('stress requires 8, 16 or 32 runc or kata-qemu Pods and a 60s timeout')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin

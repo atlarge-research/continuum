@@ -88,6 +88,17 @@ class StressWorkloadTests(unittest.TestCase):
                       'Image': 'pinned' if row is record else 'pause-image',
                       'Spec': deepcopy(row['info']['runtimeSpec'])} for row in (record, sandbox)}
         check_binding(record, sandbox, containers, '60s', PIN['config_digest'])
+        # Matching CRI and ctr claims must also agree with the selected handler.
+        for key in ('app', 'pause'):
+            selected = record if key == 'app' else sandbox
+            with patch.dict(selected['info'], runtimeType='io.containerd.kata-qemu.v2'), \
+                    patch.dict(containers[key]['Runtime'], Name='io.containerd.kata-qemu.v2'), \
+                    self.assertRaises(ValueError):
+                check_binding(record, sandbox, containers, '60s', PIN['config_digest'])
+            with patch.dict(selected['info'], snapshotter='devmapper'), \
+                    patch.dict(containers[key], Snapshotter='devmapper'), \
+                    self.assertRaises(ValueError):
+                check_binding(record, sandbox, containers, '60s', PIN['config_digest'])
         for view, change in (
                 (info['config'], {'envs': [{'key': 'TIMEOUT', 'value': '10'}]}),
                 (info['config'], {'args': ['sleep']}),

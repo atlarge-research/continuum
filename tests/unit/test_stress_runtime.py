@@ -82,9 +82,9 @@ def stress_info(cid, timeout, sid, reference, uid):
                 'process': process, 'linux': {'resources': resources, 'cgroupsPath': group}}}
 
 
-def prepared(root, workers=1, pods=8):
-    """Resolve real composed documents and the maintained runc/metrics provider."""
-    options = kata_options('runc', metrics=True)
+def prepared(root, workers=1, pods=8, *, runtime='runc'):
+    """Resolve real composed documents and the maintained runtime and metrics provider."""
+    options = kata_options(runtime, metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
     documents = {
         'environment': {'kind': 'ContinuumEnvironment', 'schema_version': 1,
@@ -101,7 +101,7 @@ def prepared(root, workers=1, pods=8):
                     'cores': 2, 'memory_gb': 16, 'cpu_quota': 1.0}}}}]},
             'benchmark': {'id': 'cpu', 'type': 'stress',
                 'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
-                    'runtime': 'runc', 'pods': pods, 'stress_app_timeout': 60,
+                    'runtime': runtime, 'pods': pods, 'stress_app_timeout': 60,
                     'image_pins': {'worker': PIN}}}},
     }
     for name, document in documents.items():
@@ -136,6 +136,41 @@ def pod_reply(run, index, phase='Running'):
             'containerID': 'containerd://'+f'{index+10:064x}', 'state': {
                 'running': {'startedAt': 'now'}} if phase == 'Running' else {
                 'terminated': {'exitCode': 0}}}]}}
+
+
+def node_list(guests, boots):
+    """Match the Ready controller and workers against their known boot IDs."""
+    return json.dumps({'items': [{
+        'metadata': {'name': guest.name, 'uid': 'b'+boots[guest.vm_id][1:],
+                     'labels': {'kubernetes.io/hostname': guest.name}},
+        'status': {'nodeInfo': {'bootID': boots[guest.vm_id]},
+            'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
+            'conditions': [{'type': 'Ready', 'status': 'True'}],
+            'allocatable': {'pods': '110'}}}
+        for guest in guests.values()]}).encode()
+
+
+def binding_records(run, pod):
+    """Provide one attempt-zero CRI pair, before any engine-specific substitutions."""
+    uid = pod['metadata']['uid']
+    cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
+    sid = 'c'+cid[1:]
+    record = {'status': {'id': cid, 'state': 'CONTAINER_RUNNING',
+        'metadata': {'name': 'empty', 'attempt': 0},
+        'labels': {'io.kubernetes.pod.uid': uid}, 'imageRef': run.reference,
+        'logPath': '/var/log/pods/default_'+pod['metadata']['name']+'_'+uid+'/empty/0.log'},
+        'info': {'sandboxID': sid, 'pid': 500}}
+    record['status']['createdAt'] = '2026-12-18T07:48:43.305067072Z'
+    sandbox = {'status': {'id': sid, 'state': 'SANDBOX_READY',
+        'metadata': {'uid': uid, 'name': pod['metadata']['name'], 'namespace': 'default',
+                     'attempt': 0}}}
+    timeout = '10' if run.warming else '60s'
+    record['info'].update(stress_info(cid, timeout, sid, run.reference, uid))
+    record['status']['image'] = {'image': PIN['config_digest']}
+    record['status']['resources'] = {'linux': resource_status()}
+    sandbox['info'] = sandbox_info(sid, sandbox['status']['metadata'])
+    sandbox['status']['runtimeHandler'] = ''
+    return record, sandbox
 
 
 def metric(name, *, pod=False, timestamp='2026-11-23T12:00:00Z', window='15s'):
@@ -290,7 +325,7 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertEqual(declaration.target_vm_ids, (2,))
             from modules.benchmarks.stress.descriptor import resolve_options
             for mutation in ({'pods': 4}, {'stress_app_timeout': True},
-                             {'runtime': 'kata-qemu'}, {'limits': {'cpu': 1}}):
+                             {'runtime': 'kata-fc'}, {'limits': {'cpu': 1}}):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     resolve_options({**locked.experiment.benchmark.config, **mutation}, 'x', 'y')
 
@@ -328,12 +363,15 @@ class StressRuntimeTests(unittest.TestCase):
             with self.subTest(workers=workers, total=total):
                 self._exercise_jobs(workers, total)
 
-    def _exercise_jobs(self, workers, total):
+    def test_kata_selection_reaches_both_jobs_and_portable_result(self):
+        self._exercise_jobs(1, 8, arm='kata-qemu')
+
+    def _exercise_jobs(self, workers, total, *, arm='runc'):
         from modules.benchmarks.stress import runtime
         with tempfile.TemporaryDirectory() as tmp:
             run = run_fixture(Path(tmp), workers, total)
             (run.directory/'benchmark').rmdir()
-            locked = prepared(Path(tmp), workers, total)
+            locked = prepared(Path(tmp), workers, total, runtime=arm)
             guests = {g.vm_id: g for g in (run.controller, *run.workers)}
             boots = {key: UID[:-1]+str(key) for key in guests}
             pulls, checked = [], []
@@ -353,14 +391,10 @@ class StressRuntimeTests(unittest.TestCase):
                     state['deleted'] = True
                     return b'{}'
                 if args[:2] == ('get', 'nodes'):
-                    return json.dumps({'items': [{
-                        'metadata': {'name': guest.name, 'uid': 'b'+boots[guest.vm_id][1:],
-                                     'labels': {'kubernetes.io/hostname': guest.name}},
-                        'status': {'nodeInfo': {'bootID': boots[guest.vm_id]},
-                            'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
-                            'conditions': [{'type': 'Ready', 'status': 'True'}],
-                            'allocatable': {'pods': '110'}}}
-                        for guest in guests.values()]}).encode()
+                    return node_list(guests, boots)
+                if args[:2] == ('get', 'runtimeclass'):
+                    return json.dumps({'metadata': {'uid': UID, 'name': arm},
+                                       'handler': arm}).encode()
                 if args[:2] == ('get', 'job'):
                     if not state['created'] or state['deleted']:
                         return b''
@@ -394,13 +428,20 @@ class StressRuntimeTests(unittest.TestCase):
                 cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
                 index = int(cid, 16)-10
                 run.cri[uid] = {'container_id': cid, 'sandbox_id': f'{100+index:064x}'}
-                run.processes[uid] = {'host_pid': 500+index//workers, 'start_ticks': 50}
+                pid = 500+index//workers
+                if arm == 'kata-qemu':
+                    guest = run.hosts[run.assigned[uid]]
+                    run.processes[uid] = {'boot_id': boots[guest.vm_id],
+                                          'vmm': {'pid': pid, 'start_ticks': 50},
+                                          'shim': {'pid': pid+100, 'start_ticks': 40}}
+                else:
+                    run.processes[uid] = {'host_pid': pid, 'start_ticks': 50}
 
-            def runc(node, _phase):
+            def identity(node, _phase):
                 local = {uid for uid, name in run.assigned.items() if name == node}
                 self.assertEqual(len(local), 1 if run.warming else total//workers)
                 self.assertTrue(all(uid in run.cri for uid in local))
-                run.runc[node] = {'shims': {}}
+                run.routes[node] = {'shims': {}}
 
             def command(guest, arguments, **kwargs):
                 self.assertIn(guest, run.workers)
@@ -424,8 +465,10 @@ class StressRuntimeTests(unittest.TestCase):
                     return b'{"containers":[]}'
                 gone = json.loads(kwargs['payload'])
                 count = 1 if run.warming else total//workers
-                self.assertEqual(sorted(row['pid'] for row in gone['processes']),
-                                 list(range(500, 500+count)))
+                expected = list(range(500, 500+count))
+                if arm == 'kata-qemu':
+                    expected.extend(range(600, 600+count))
+                self.assertEqual(sorted(row['pid'] for row in gone['processes']), expected)
                 checked.append((guest.vm_id, count))
                 return json.dumps({'boot_id': boots[guest.vm_id],
                                    'absent': True, 'alive': []}).encode()
@@ -448,12 +491,18 @@ class StressRuntimeTests(unittest.TestCase):
                   patch.object(runtime, '_Run', return_value=run),
                   patch.object(run, 'kube', side_effect=kube),
                   patch.object(run, 'bind', side_effect=bind),
-                  patch.object(run, 'runc_identity', side_effect=runc),
+                  patch.object(runtime.kata_cpu.KataQemu, 'from_software',
+                               return_value=SimpleNamespace(class_uid=None)) as software,
+                  patch.object(run, '_runtime_identity', side_effect=identity),
                   patch.object(run, '_collect_log') as logs,
                   patch.object(run, 'command', side_effect=command),
                   patch.object(runtime.time, 'sleep', side_effect=wait) as sleep):
                 evidence = runtime.run_benchmark(locked.experiment, locked.plan, None, None,
                                                  (), None, run.directory)
+            if arm == 'kata-qemu':
+                software.assert_called_once_with(locked.experiment, locked.plan, (), None)
+            else:
+                software.assert_not_called()
             sleep.assert_any_call(10)
             self.assertEqual(run.deadline, deadline)
             self.assertTrue(state['deleted'])
@@ -466,14 +515,23 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertEqual([r['vm_id'] for r in evidence.images], ids)
             self.assertEqual([r['vm_id'] for r in evidence.placements], ids)
             self.assertEqual(evidence.resolved_inputs['pods'], total)
+            self.assertEqual(evidence.resolved_inputs['runtime'], arm)
             self._check_measurements(run, boots)
-            creates = [json.loads(payload) for args, payload in calls if args[0] == 'create']
-            self.assertEqual(len(creates), 2)
-            self.assertNotEqual(creates[0]['metadata']['name'], creates[1]['metadata']['name'])
-            self.assertNotEqual(creates[0]['metadata']['labels'], creates[1]['metadata']['labels'])
+            self._check_requests(run, calls, arm)
             self.assertEqual(state['node_queries'], 5)
             self.assertIn('cleanup.json', run.artifacts)
             self._check_result(run, locked, evidence)
+
+    def _check_requests(self, run, calls, arm):
+        creates = [json.loads(payload) for args, payload in calls if args[0] == 'create']
+        self.assertEqual(len(creates), 2)
+        for request, prefix in zip(creates, ('warmup-', ''), strict=True):
+            spec = request['spec']['template']['spec']
+            self.assertEqual(spec.get('runtimeClassName'), arm if arm == 'kata-qemu' else None)
+            path = run.directory/'benchmark'/(prefix+'runtime-proof.json')
+            self.assertEqual(json.loads(path.read_bytes())[arm].keys(), run.hosts.keys())
+        self.assertNotEqual(creates[0]['metadata']['name'], creates[1]['metadata']['name'])
+        self.assertNotEqual(creates[0]['metadata']['labels'], creates[1]['metadata']['labels'])
 
     def _check_measurements(self, run, boots):
         proof = json.loads((run.directory/'benchmark/warmup-runtime-proof.json').read_bytes())
@@ -730,7 +788,7 @@ class StressRuntimeTests(unittest.TestCase):
                 run.processes = {str(i): {'host_pid': i+500} for i in range(count)}
                 run.assigned = dict.fromkeys(run.cri, 'worker')
                 with patch.object(run, 'command') as native, self.assertRaises(ValueError):
-                    run.runc_identity('worker', 'before')
+                    run._runtime_identity('worker', 'before')
                 native.assert_not_called()
         reached = RuntimeError('native process enumeration reached')
         for count in (0, 8, 10, 11):
@@ -760,9 +818,9 @@ class StressRuntimeTests(unittest.TestCase):
             with self.subTest(completed=completed, prior=prior), \
                     tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
-                run.completed, run.runc = completed, {'worker': prior}
+                run.completed, run.routes = completed, {'worker': prior}
                 with patch.object(run, 'command') as command, self.assertRaises(ValueError):
-                    run.runc_identity('worker', 'after')
+                    run._runtime_identity('worker', 'after')
                 command.assert_not_called()
 
     def test_native_terminal_observer_keeps_one_daemon_and_strict_live_membership(self):
@@ -840,16 +898,16 @@ class StressRuntimeTests(unittest.TestCase):
                 requests.append(json.loads(payload))
                 return json.dumps(native).encode()
             with patch.object(run, 'command', side_effect=command):
-                run.runc_identity('worker', 'before')
-                before = deepcopy(run.runc)
+                run._runtime_identity('worker', 'before')
+                before = deepcopy(run.routes)
                 if survivors is not None:
                     native['shims'] = dict(list(native['shims'].items())[:survivors])
                     if survivors != run.count:
                         with self.assertRaises(ValueError):
-                            run.runc_identity('worker', 'before')
+                            run._runtime_identity('worker', 'before')
                 run.completed = run.count
-                run.runc_identity('worker', 'after')
-                self.assertEqual(run.runc, before)
+                run._runtime_identity('worker', 'after')
+                self.assertEqual(run.routes, before)
                 self.assertEqual(requests[0]['sandboxes'], sorted(sids))
                 self.assertEqual(requests[-1]['action'], 'stress-runtime-terminal')
                 for fault in ('foreign', 'daemon', 'runc', 'boot', 'replaced'):
@@ -866,10 +924,10 @@ class StressRuntimeTests(unittest.TestCase):
                         native['shims'][sids[0]] = deepcopy(before['worker']['shims'][sids[0]])
                         native['shims'][sids[0]]['pid'] = 999
                     with self.subTest(fault=fault), self.assertRaises(ValueError):
-                        run.runc_identity('worker', 'after')
+                        run._runtime_identity('worker', 'after')
                     native.clear()
                     native.update(changed)
-                self.assertEqual(run.runc, before)
+                self.assertEqual(run.routes, before)
             # Even a rejected terminal observation must not leave the replacement unchecked.
             gone = {'boot_id': UID, 'absent': False, 'alive': [999]}
             with patch.object(run, 'command', return_value=json.dumps(gone)) as probe:
@@ -892,25 +950,10 @@ class StressRuntimeTests(unittest.TestCase):
                 pod = pod_reply(run, 0)
                 uid = pod['metadata']['uid']
                 run.assigned[uid] = 'worker'
-                cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
-                sid = 'c'*64
-                record = {'status': {'id': cid, 'state': 'CONTAINER_RUNNING',
-                    'metadata': {'name': 'empty', 'attempt': 0},
-                    'labels': {'io.kubernetes.pod.uid': uid}, 'imageRef': run.reference,
-                    'logPath': '/var/log/pods/default_stress-pod-0_'+uid+'/empty/0.log'},
-                    'info': {'sandboxID': sid, 'pid': 500}}
-                record['status']['createdAt'] = '2026-12-18T07:48:43.305067072Z'
+                record, sandbox = binding_records(run, pod)
+                cid, sid = record['status']['id'], sandbox['status']['id']
                 if fault == 'no_creation':
                     del record['status']['createdAt']
-                sandbox = {'status': {'id': sid, 'state': 'SANDBOX_READY',
-                    'metadata': {'uid': uid, 'name': 'stress-pod-0', 'namespace': 'default',
-                                 'attempt': 0}}}
-                timeout = '10' if run.warming else '60s'
-                record['info'].update(stress_info(cid, timeout, sid, run.reference, uid))
-                record['status']['image'] = {'image': PIN['config_digest']}
-                record['status']['resources'] = {'linux': resource_status()}
-                sandbox['info'] = sandbox_info(sid, sandbox['status']['metadata'])
-                sandbox['status']['runtimeHandler'] = ''
                 native = {'boot_id': UID, 'host_pid': 500, 'namespace_pid': 1, 'start_ticks': 55,
                     'executable': '/usr/bin/stress-ng',
                     'executable_sha256':
@@ -1092,14 +1135,15 @@ class StressCompletionTests(unittest.TestCase):
                 def bind(pod, target=run):
                     target.cri[pod['metadata']['uid']] = {
                         'container_id': f'{10:064x}', 'sandbox_id': 'a'*64}
-                    target.runc = {'shims': {}}
+                    target.routes = {'shims': {}}
 
                 empty = b'{"items":[]}'
                 replies = [b'', empty, created, created, json.dumps({'items': [running]}),
                            rejected, json.dumps({'items': [final]})]
                 with (patch.object(run, 'ready'), patch.object(run, 'bind', side_effect=bind),
                       patch.object(run, 'kube', side_effect=replies),
-                      patch.object(run, 'runc_identity'), patch.object(run, '_collect_log') as logs,
+                      patch.object(run, '_runtime_identity'),
+                      patch.object(run, '_collect_log') as logs,
                       patch.object(runtime.time, 'sleep')):
                     with self.assertRaisesRegex(ValueError, 'Job'):
                         run.execute()

@@ -1,4 +1,4 @@
-"""Resolve the six R07 runc CPU labels, including the shared one-worker shape."""
+"""Resolve the twelve R07 overlayfs CPU labels, including both shared one-worker shapes."""
 
 from copy import deepcopy
 import importlib.util
@@ -26,16 +26,24 @@ class KataCpuTests(unittest.TestCase):
     """Check study labels and totals independently of the benchmark's allowed shapes."""
 
     def test_all_cases_resolve_with_sibling_profiles_and_preserve_image_and_resources(self):
-        """Only the number of VMs and total Pods can vary from the one-worker input."""
+        """Check both runtime profiles and the exact matched shapes independently."""
+        for arm, runtime in [('runc', 'runc'), ('kata-qemu-overlayfs', 'kata-qemu')]:
+            with self.subTest(runtime=runtime):
+                self._check_shapes(arm, runtime)
+
+    def _check_shapes(self, arm, runtime):
         baseline = yaml.safe_load((PROJECT/'r07-cpu-runc-w1-p8.yaml').read_bytes())
+        baseline['use']['software'] = f'kata-study-{runtime}-local'
+        baseline['benchmark']['id'] = 'cpu-'+runtime
+        baseline['benchmark']['config']['runtime'] = runtime
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            prepared(root)
+            prepared(root, runtime=runtime)
             for key, name in baseline['use'].items():
                 (root/(key+'.yaml')).rename(root/(name+'.yaml'))
             for scale, totals in [('strong', (8, 8, 8)), ('weak', (8, 16, 32))]:
                 for workers, total in zip((1, 2, 4), totals, strict=True):
-                    case = f'r07-cpu-{scale}-runc-w{workers}'
+                    case = f'r07-cpu-{scale}-{arm}-w{workers}'
                     with self.subTest(case=case):
                         path = cpu.generate(case, root)
                         self.assertEqual(path, root/(case+'.yaml'))
@@ -44,14 +52,18 @@ class KataCpuTests(unittest.TestCase):
                         cluster, = expected['infrastructure']['clusters']
                         cluster['resources']['vms']['count'] = workers+1
                         expected['benchmark']['config']['pods'] = total
-                        self.assertEqual(yaml.safe_load(path.read_bytes()), expected)
+                        raw = path.read_bytes()
+                        self.assertTrue(raw.startswith(b'---\n'))
+                        self.assertIn(b'  targets:\n    - infrastructure\n', raw)
+                        self.assertIn(b'  clusters:\n    - id: cloud\n', raw)
+                        self.assertEqual(yaml.safe_load(raw), expected)
                         locked = prepare_lock(resolve_experiment(path))
                         procedure = load_benchmark_runtime(locked, repo_root=ROOT)
                         self.assertEqual(procedure.procedure_id, 'stress')
                         image, = locked.plan.phases[-1].images
                         self.assertEqual(len(image.target_vm_ids), workers)
-            self.assertEqual((root/'r07-cpu-strong-runc-w1.yaml').read_bytes(),
-                             (root/'r07-cpu-weak-runc-w1.yaml').read_bytes())
+            self.assertEqual((root/f'r07-cpu-strong-{arm}-w1.yaml').read_bytes(),
+                             (root/f'r07-cpu-weak-{arm}-w1.yaml').read_bytes())
 
     def test_ambiguous_mislabeled_or_unsupported_selections_never_generate_a_case(self):
         """Both scaling totals are valid framework inputs at two and four workers."""
@@ -60,12 +72,13 @@ class KataCpuTests(unittest.TestCase):
         row, = (case for case in rows if case['id'] == case_id)
         for selection in ([], [row, row], [dict(row, pods_per_worker=8)],
                           [dict(row, workers=4)], [dict(row, scale='weak')],
+                          [dict(row, runtime='kata-qemu')],
                           [dict(row, runtime_filesystem='devmapper')]):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 cpu.experiment(case_id, selection)
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)/'inputs'
-            for name in ('../'+case_id, case_id+'0', 'r07-cpu-strong-kata-qemu-overlayfs-w2',
+            for name in ('../'+case_id, case_id+'0', 'r07-cpu-strong-kata-fc-devmapper-w2',
                          'r07-start-weak-runc-w2'):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     cpu.generate(name, target)

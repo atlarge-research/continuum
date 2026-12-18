@@ -24,6 +24,7 @@ from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.wasm_memory import runtime as control
+from modules.benchmarks.stress import kata as kata_cpu
 from modules.benchmarks.stress import workload
 from modules.benchmarks.stress.cpu import WORKER_CPU, cpu_observation, cpu_window, worker_counters
 from modules.benchmarks.stress.descriptor import resolve_options, worker_ids
@@ -49,7 +50,7 @@ def require(condition, message):
 
 
 def planned_scope(experiment, plan):
-    """Check the selected runc stress group against its planned software and images."""
+    """Check the selected stress group against its planned software and images."""
     selection = experiment.benchmark
     require(selection is not None and selection.descriptor.name == 'stress', 'wrong benchmark')
     resolve_options(selection.config, 'stress', 'config')
@@ -69,16 +70,17 @@ def planned_scope(experiment, plan):
             'requires a controller and workers with two cores and 16 GiB each')
     controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
     software, = experiment.software
-    require(software.descriptor.name == 'kube_kata' and software.config['runtime'] == 'runc'
+    require(software.descriptor.name == 'kube_kata'
+            and software.config['runtime'] == selection.config['runtime']
             and software.config['runtime_filesystem'] == 'overlayfs'
             and software.config['kube_version'] == 'v1.27.0'
             and software.config['kube_deployment'] == 'pod'
             and software.config['cache_worker'] is True
             and set(software.config.get('resource_metrics', {})) == {'kubelet_insecure_tls'}
-            and 'pod_capacity' not in software.config
+            and 'pod_capacity' not in software.config and 'clock_witness' not in software.config
             and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids)
             == {controller, *workers},
-            'requires maintained runc/overlayfs with stock metrics')
+            'requires matching overlayfs runtime with stock metrics')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     entry, = phase.actions
     require(plan.targets == experiment.run.targets and entry.owner.kind == ModuleKind.BENCHMARK
@@ -106,7 +108,7 @@ def _timeout(warmup):
     return '10' if warmup else '60s'
 
 
-def job(name, labels, workers, reference, *, count, warmup=False):
+def job(name, labels, workers, reference, *, count, warmup=False, runtime='runc'):
     """Keep the baked command and distribute one parallel Job over only these nodes."""
     terms = [{'matchFields': [{'key': 'metadata.name', 'operator': 'In', 'values': [worker]}]}
              for worker in workers]
@@ -117,6 +119,9 @@ def job(name, labels, workers, reference, *, count, warmup=False):
         'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
                         'env': [{'name': 'TIMEOUT', 'value': _timeout(warmup)}]}],
     }
+    if runtime != 'runc':
+        require(runtime == kata_cpu.RUNTIME, 'unsupported runtime')
+        spec['runtimeClassName'] = runtime
     if len(workers) > 1:
         spec['topologySpreadConstraints'] = [{
             'maxSkew': 1, 'topologyKey': 'kubernetes.io/hostname',
@@ -177,7 +182,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     exit_phases: dict = field(default_factory=dict)
     cri: dict = field(default_factory=dict)
     processes: dict = field(default_factory=dict)
-    runc: dict = field(default_factory=dict)
+    kata: kata_cpu.KataQemu | None = None
+    routes: dict = field(default_factory=dict)
     shim_generations: dict = field(default_factory=dict)
     sandboxes: set = field(default_factory=set)
     nodes: dict = field(default_factory=dict)
@@ -218,10 +224,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         return {shared._hostname(guest): guest for guest in self.workers}
 
     @property
+    def runtime(self):
+        """Keep the default runc route free of RuntimeClass injection."""
+        return kata_cpu.RUNTIME if self.kata is not None else 'runc'
+
+    @property
     def request(self):
         """Return the single immutable admitted request."""
         return job(self.name, self.labels, self.hosts, self.reference,
-                   count=self.count, warmup=self.warming)
+                   count=self.count, warmup=self.warming, runtime=self.runtime)
 
     def save(self, name, raw):
         """Bound and retain original bytes before interpreting them."""
@@ -314,7 +325,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             and spec.get('affinity') == wanted['affinity']
             and spec.get('topologySpreadConstraints') == wanted.get('topologySpreadConstraints')
             and not spec.get('nodeSelector')
-            and not any(spec.get(key) for key in ('runtimeClassName', 'initContainers',
+            and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
+            and not any(spec.get(key) for key in ('overhead', 'initContainers',
                 'hostNetwork', 'hostPID', 'hostIPC', 'securityContext'))
             and (spec.get('nodeName') in self.hosts if pod
                  else not spec.get('nodeName')), 'placement/runtime differs')
@@ -421,6 +433,15 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         for key in ('node_uid', 'boot_id'):
             require(len({v[key] for v in self.nodes.values()}) == len(guests),
                     'duplicate node UID or boot')
+        if self.kata is not None:
+            current = decode(self.kube('get', 'runtimeclass', self.runtime, '-o', 'json'))
+            uid = current['metadata']['uid']
+            require(current['metadata']['name'] == current['handler'] == self.runtime
+                    and shared._uid(uid) and self.kata.class_uid in (None, uid)
+                    and not current['metadata'].get('deletionTimestamp')
+                    and not current.get('overhead') and not current.get('scheduling'),
+                    'Kata RuntimeClass differs')
+            self.kata.class_uid = uid
 
     def _worker_cpu(self):
         """Read each worker serially outside binding and keep its own transport bounds."""
@@ -473,7 +494,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.save('cpu-'+str(len(self.samples))+'.json', canonical_json(observation))
 
     def bind(self, pod):
-        """Join a current Running Pod to exact initial CRI and containerd runc records."""
+        """Join a current Running Pod to exact initial CRI and containerd records."""
         uid = pod['metadata']['uid']
         worker = self.hosts[self.assigned[uid]]
         state, = pod['status']['containerStatuses']
@@ -498,11 +519,24 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         for identifier in (sid, cid):
             info = decode(self.command(worker, ('sudo', '-n', 'ctr', '--address', SOCKET,
                 '-n', 'k8s.io', 'containers', 'info', identifier)))
-            require(info['ID'] == identifier and info['Runtime']['Name'] == 'io.containerd.runc.v2'
-                and info['Snapshotter'] == 'overlayfs' and info['SnapshotKey']
+            require(info['ID'] == identifier and info['Runtime']['Name']
+                == f'io.containerd.{self.runtime}.v2'
+                and info['Snapshotter'] == 'overlayfs' and info['SnapshotKey'] == identifier
                 and (identifier == sid or info['Image'] == self.reference),
                 'containerd runtime/image/snapshot differs')
             containers[identifier] = info
+        timeout = _timeout(self.warming)
+        if self.kata is not None:
+            process = self.kata.bind(self, worker, record, sandbox)
+        else:
+            process = self._runc_process(worker, uid, cid, record, timeout=timeout)
+        workload.check_binding(record, sandbox, containers, timeout, self.config_digest,
+                               runtime=self.runtime)
+        self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
+            'sandbox': sandbox, 'containerd': containers, 'process': process}))
+
+    def _runc_process(self, worker, uid, cid, record, *, timeout):
+        """For runc the CPU stressor itself must be PID 1 with the exact baked command."""
         pid = record['info']['pid']
         require(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0,
                 'invalid native application PID')
@@ -516,37 +550,59 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         with self.lock:
             self.processes[uid] = process
         require(process['namespace_pid'] == 1, 'stress-ng must be PID 1')
-        container, = self.request['spec']['template']['spec']['containers']
-        timeout, = container['env']
         cmdline = b'\0'.join((b'stress-ng', b'--cpu', b'1', b'--timeout',
-                              timeout['value'].encode('ascii'), b''))
+                              timeout.encode('ascii'), b''))
         require(process['executable'] == '/usr/bin/stress-ng'
                 and process['executable_sha256'] == STRESS_SHA256
                 and process['cmdline_sha256'] == hashlib.sha256(cmdline).hexdigest(),
                 'stress-ng process or arguments differ')
-        workload.check_binding(record, sandbox, containers, timeout['value'], self.config_digest)
-        self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
-            'sandbox': sandbox, 'containerd': containers, 'process': process}))
+        return process
 
-    def runc_identity(self, node, phase):
+    def _runtime_identity(self, node, phase):
         """Keep the live proof; after exact completion verify any surviving known shims."""
         terminal = phase == 'after'
         worker = self.hosts[node]
-        live = self.runc.get(node)
+        live = self.routes.get(node)
         require(not terminal or (self.completed == self.count and live),
-                'terminal runc observation requires successful completion and live proof')
+                'terminal runtime observation requires successful completion and live proof')
         uids = {uid for uid, name in self.assigned.items() if name == node}
         require(len(uids) == self.per_worker
                 and all(uid in self.cri and uid in self.processes for uid in uids),
-                'runc observation requires all current bindings')
+                'runtime observation requires all current bindings')
         sandboxes = {self.cri[uid]['sandbox_id'] for uid in uids}
-        pids = {self.processes[uid]['host_pid'] for uid in uids}
-        require(len(sandboxes) == len(pids) == self.per_worker, 'runc membership changed')
+        require(len(sandboxes) == self.per_worker, 'sandbox membership changed')
         config = decode(self.command(worker, ('sudo', '-n', 'crictl', 'info')))
         loaded = config['config']['containerd']
-        route = loaded['runtimes']['runc']
+        route = loaded['runtimes'][self.runtime]
         require(loaded['defaultRuntimeName'] == 'runc' and loaded['snapshotter'] == 'overlayfs'
-                and route['runtimeType'] == 'io.containerd.runc.v2', 'loaded runc route differs')
+                and route.get('snapshotter', '') in ('', 'overlayfs')
+                and route['runtimeType'] == f'io.containerd.{self.runtime}.v2',
+                'loaded runtime route differs')
+        if self.kata is not None:
+            rows = self._kata_generations(node, uids)
+            require(len({row['pid'] for row in rows}) == 2*self.per_worker,
+                    'reused Kata VMM or shim')
+            native = self.kata.observe(self, worker, route)
+            expected = live
+        else:
+            pids = {self.processes[uid]['host_pid'] for uid in uids}
+            require(len(pids) == self.per_worker, 'runc membership changed')
+            native = self._runc_identity(node, route, sandboxes, pids, terminal=terminal)
+            expected = ({**live, 'shims': {sid: live['shims'][sid] for sid in native['shims']}}
+                        if terminal else live)
+        require(not live or native == expected, 'runtime/daemon/shim identities changed')
+        if not terminal:
+            with self.lock:
+                self.routes[node] = native
+        self.save(f'{self.runtime}-{worker.vm_id}-{phase}.json',
+                  canonical_json({'native': native, 'loaded': config}))
+
+    def _kata_generations(self, node, uids):
+        boot = self.nodes[self.hosts[node].vm_id]['boot_id']
+        return [row for uid in uids for row in kata_cpu.generations(self.processes[uid], boot)]
+
+    def _runc_identity(self, node, route, sandboxes, pids, *, terminal):
+        worker = self.hosts[node]
         native = decode(self.command(worker,
             ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
             payload=canonical_json({'action': 'stress-runtime-terminal' if terminal else 'runtime',
@@ -563,15 +619,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 generation = {'pid': shim['pid'], 'start_ticks': shim['start_ticks']}
                 if generation not in observed_shims:
                     observed_shims.append(generation)
-        if terminal:
-            expected = {**live, 'shims': {sid: live['shims'][sid] for sid in observed}}
-            require(native == expected, 'runc/daemon/shim identities changed')
-        else:
-            require(not live or native == live, 'runc/daemon/shim identities changed')
-            with self.lock:
-                self.runc[node] = native
-        self.save(f'runc-{worker.vm_id}-{phase}.json',
-                  canonical_json({'native': native, 'loaded': config}))
+        return native
 
     def _bind_running(self, rows):
         """Read distinct workers concurrently while their short warmup Pods are alive."""
@@ -588,7 +636,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 self.bind(pod)
             uids = [uid for uid, name in self.assigned.items() if name == node]
             if len(uids) == self.per_worker and all(uid in self.cri for uid in uids):
-                self.runc_identity(node, 'before')
+                self._runtime_identity(node, 'before')
 
         if len(pending) == 1:
             node, pods = pending.popitem()
@@ -659,14 +707,14 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         if not self.warming:
             self.sample('terminal', terminal_cpu=terminal_cpu)
             bounds = cpu_window(self.samples, before, poll_after)
-        require(len(self.cri) == self.count and self.runc.keys() == self.hosts.keys()
+        require(len(self.cri) == self.count and self.routes.keys() == self.hosts.keys()
                 and (self.warming or set(self.pod_uids) <= self.cpu_seen),
                 'incomplete current runtime or CPU Pod coverage')
         self.completed = self.count
         self.observed_elapsed_ns = poll_after-before if not self.warming else None
         self.ready()
         for node in self.hosts:
-            self.runc_identity(node, 'after')
+            self._runtime_identity(node, 'after')
         self.save('completed.json', canonical_json({'job': final, 'pods': rows,
             'timing': None if self.warming else {
                 'worker_bounds': bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
@@ -681,7 +729,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         """Retain the per-Pod assignments beside the corresponding guest observations."""
         self.save('runtime-proof.json', canonical_json({'job_uid': self.uid, 'nodes': self.nodes,
             'assignments': self.assigned, 'pods': self.cri, 'processes': self.processes,
-            'runc': self.runc}))
+            self.runtime: self.routes}))
 
     def warmup(self):
         """Run and remove the separate historical cache Job before the measured baseline."""
@@ -693,7 +741,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         time.sleep(10)
         self.save('settled.json', canonical_json({'deleted': True, 'settle_seconds': 10}))
         self.warming, self.uid, self.attempted = False, None, False
-        self.pod_uids, self.cri, self.processes, self.runc = {}, {}, {}, {}
+        self.pod_uids, self.cri, self.processes, self.routes = {}, {}, {}, {}
         self.assigned.clear()
         self.shim_generations.clear()
         self.sandboxes.clear()
@@ -725,10 +773,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         while time.monotonic() < self.deadline:
             if self.get_job() is None and not self.pods(deleting=True):
                 # Include workers with no observed binding, even after a partial launch.
-                absent = [self._cri_absent(worker) for worker in self.workers]
-                if all(absent):
-                    absent = [self._processes_absent(node) for node in self.hosts]
-                if all(absent):
+                if (_all_absent(self._cri_absent, self.workers)
+                        and _all_absent(self._processes_absent, self.hosts)):
                     self.save('cleanup.json', canonical_json({'job_uid': self.uid,
                         'pod_uids': self.pod_uids, 'sandboxes': sorted(self.sandboxes),
                         'workers': list(self.hosts), 'absent': True}))
@@ -763,9 +809,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     def _processes_absent(self, node):
         """Check the observed application and shim generations on the original boot."""
         worker = self.hosts[node]
-        processes = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
-                     for uid, row in self.processes.items() if self.assigned[uid] == node]
-        processes.extend(self.shim_generations.get(node, ()))
+        uids = [uid for uid in self.processes if self.assigned[uid] == node]
+        if self.kata is not None:
+            processes = self._kata_generations(node, uids)
+        else:
+            processes = [{'pid': self.processes[uid]['host_pid'],
+                          'start_ticks': self.processes[uid]['start_ticks']} for uid in uids]
+            processes.extend(self.shim_generations.get(node, ()))
         if not processes:
             return True
         gone = decode(self.command(worker,
@@ -776,6 +826,20 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 and isinstance(alive, list) and gone['absent'] is (not alive),
                 'cleanup process absence differs')
         return gone['absent']
+
+
+def _all_absent(probe, workers):
+    """Check every worker within the cleanup budget and retain the first probe error."""
+    absent, errors = True, []
+    for worker in workers:
+        try:
+            if not probe(worker):
+                absent = False
+        except Exception as error:  # pylint: disable=broad-exception-caught
+            errors.append(error)
+    if errors:
+        raise errors[0]
+    return absent
 
 
 def _failure_detail(error):
@@ -805,12 +869,15 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], tuple(guests[w] for w in workers),
                    image.immutable_ref, image.identity.config_digest, options['pods'])
+        if options['runtime'] == kata_cpu.RUNTIME:
+            run.kata = kata_cpu.KataQemu.from_software(experiment, plan, staged, forwards)
         run.save('protocol.json', canonical_json({'options': options,
             'resources': 'absent requests/limits; baked CMD unchanged; TIMEOUT=60s',
             'preparation': 'pre-pull and one TIMEOUT=10 cache Pod per worker; delete; settle 10s',
             'producer_change': 'one Job, completions=parallelism=pods, backoffLimit=0',
             'pods_per_worker': run.per_worker,
-            'scope': 'maintained runc development control; no full R07/scientific claim'}))
+            'scope': f'maintained {run.runtime} development control; '
+                     'no full R07/scientific claim'}))
         status = 'launch_failed'
         for worker in run.workers:
             run.command(worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)

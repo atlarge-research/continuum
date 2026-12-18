@@ -53,13 +53,14 @@ def _resources(record, sandbox):
             'stress Pod limits differ')
 
 
-def check_binding(record, sandbox, containers, timeout, config_digest):
+def check_binding(record, sandbox, containers, timeout, config_digest, *, runtime='runc'):
     """Compare CRI to containerd and check the command and limits in the stored OCI spec."""
     sid = sandbox['status']['id']
     uid = sandbox['status']['metadata']['uid']
     group = 'kubepods-besteffort-pod'+uid.replace('-', '_')+'.slice:cri-containerd:'
     require(record['status']['id'] != sid
             and sandbox['info']['image'] == containers[sid]['Image'], 'stress sandbox differs')
+    require(runtime in ('runc', 'kata-qemu'), 'stress runtime differs')
     for current in (record, sandbox):
         info, status = current['info'], current['status']
         container = containers[status['id']]
@@ -69,10 +70,12 @@ def check_binding(record, sandbox, containers, timeout, config_digest):
                 and annotations['io.kubernetes.cri.sandbox-uid'] == uid
                 and info['runtimeSpec']['linux']['cgroupsPath'] == group+status['id']
                 and info['runtimeType'] == container['Runtime']['Name']
-                and info['snapshotter'] == container['Snapshotter']
+                == f'io.containerd.{runtime}.v2'
+                and info['snapshotter'] == container['Snapshotter'] == 'overlayfs'
                 and info['snapshotKey'] == container['SnapshotKey'] == status['id']
                 and info['runtimeSpec'] == container['Spec'], 'stress containerd binding differs')
-    require(sandbox['info']['runtimeHandler'] == sandbox['status']['runtimeHandler'] == '',
+    handler = '' if runtime == 'runc' else runtime
+    require(sandbox['info']['runtimeHandler'] == sandbox['status']['runtimeHandler'] == handler,
             'stress runtime handler differs')
     config = record['info']['config']
     spec = record['info']['runtimeSpec']
