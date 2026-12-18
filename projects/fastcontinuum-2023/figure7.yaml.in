@@ -18,8 +18,8 @@ infrastructure:
         vms:
           count: 1
           spec:
-            cores: 8
-            memory_gb: 10
+            cores: $cpu
+            memory_gb: $controller_memory
             cpu_quota: 1.0
     - id: cloud-worker
       tier: cloud
@@ -27,14 +27,14 @@ infrastructure:
         vms:
           count: 1
           spec:
-            cores: 8
-            memory_gb: 8
+            cores: $cpu
+            memory_gb: $cpu
             cpu_quota: 1.0
     - id: endpoint-1
       tier: endpoint
       resources:
         vms:
-          count: 4
+          count: $publishers
           spec:
             cores: 1
             memory_gb: 1
@@ -44,14 +44,14 @@ infrastructure:
     wireless_preset: 4g
     overrides: {}
 benchmark:
-  id: r01-f07-knative-ep4-cpu8
+  id: $identity
   type: knative_image_classification
   assign_to:
     match:
       tier: cloud
   tags:
     benchmark.role: classify
-    legacy.config: openfaas_endpoint4_cpu8
+    legacy.config: openfaas_endpoint${publishers}_cpu$cpu
   config:
     count: 150
     frequency_hz: 5

@@ -11,7 +11,7 @@ From the repository root, use a fresh report path. An empty selection `{"schema_
 ```sh
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json
 PYTHONPATH=. python3 -B -m unittest tests.unit.project_cases.test_fastcontinuum_analysis tests.unit.project_cases.test_fastcontinuum_scaling \
-    tests.unit.project_cases.test_ccgrid_analysis
+    tests.unit.project_cases.test_fastcontinuum_inputs tests.unit.project_cases.test_ccgrid_analysis
 ```
 
 ### Selection and receipts
@@ -35,6 +35,12 @@ Re-extract native Docker/CRI data and require exact agreement with stored CSV an
 - Local `local_processing_ms` covers preparation, preprocessing and inference. `local_latency_ms` covers generation through completion including queueing on the same guest. Round each ns interval to four-decimal ms before trimming. Keep local, MQTT and HTTP timing families separate. For one local or HTTP run `std_ddof0` is null.
 
 ## Prepare a private deployment
+
+Use the 13 checked-in YAML files for Figures 4 and 5. For Figures 6 and 7, run the [generator](../../projects/fastcontinuum-2023/inputs.py) from the repository root. It expands the [Figure 6](../../projects/fastcontinuum-2023/figure6.yaml.in) and [Figure 7](../../projects/fastcontinuum-2023/figure7.yaml.in) templates into 67 YAML files in a new private directory. Choose an existing parent outside the checkout. The command refuses an existing output directory and starts no guests.
+
+```sh
+python3 projects/fastcontinuum-2023/inputs.py /path/to/private/fast-inputs
+```
 
 Follow [host admission](../guides/smoke_runner_isolation.md) and [configuration](../guides/configuration_reference.md#image-classification). Copy the chosen YAML, replace `use` with private profiles, use a fresh exclusive QEMU allocation with `guest_release: "22.04"`, `delete_on_exit: true` and `registry_refresh: missing`. Archived `docker_pull = True` remains source provenance. Select pinning and netperf per figure. Keep allocations, profiles, credentials and OCI archives outside Git. Save the lock, resources, links by direction, actual rates and counts, producer evidence and teardown.
 
@@ -134,7 +140,7 @@ Use `--endpoint-scaling-dir /path/to/fresh/scaling` for `EndpointScaling_load_de
 
 The 55 `r01-f06-lat{000,010,…,100}-cpu{050,100,200,400,800}.yaml` cases use a full-quota 9-vCPU/9-GiB controller and worker plus four half-quota 1-vCPU/1-GiB publishers, 22 vCPUs and 22 GiB in total. Pin CPUs by study choice. Pair worker CPU and GiB at 0.5, 1, 2, 4 or 8. The archive used `int(value * 1000)` MiB. Publishers have 1 CPU/1 GiB each. Expect 6,000 images per worker at 5 Hz per endpoint over 300 seconds.
 
-Use [zero delay](../../projects/fastcontinuum-2023/r01-f06-lat000-cpu050.yaml) without emulation or netperf. At positive delay, enable netperf and 4g with cloud–endpoint one-way delay in both directions, jitter one tenth of delay and 7.21 Mbit/s. Verify routing even without shaping. Check the [inventory](../development/rework_release_handoff.md#fast-and-ccgrid) before selecting more cells.
+Select a [generated input](#prepare-a-private-deployment) with zero delay for the unshaped case. Disable both emulation and netperf for that case. At positive delay, enable netperf and 4g with cloud–endpoint one-way delay in both directions, jitter one tenth of delay and 7.21 Mbit/s. Verify routing even without shaping. Check the [inventory](../development/rework_release_handoff.md#fast-and-ccgrid) before selecting more cells.
 
 Use `--figure6-dir /path/to/fresh/figure6` for `LatencyCPUVariation_development.pdf` and JSON provenance. Require all 55, one MQTT cohort, authenticated lock replay including topology, process count and assignments, and complete positive finite `rtt_ms`. Keep load and selected queue measurements. Missing queue data leaves RTT renderable. Plot delay against log RTT for the paired budgets. CPU and memory vary together.
 

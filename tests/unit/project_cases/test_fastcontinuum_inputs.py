@@ -1,7 +1,9 @@
 """Resolve canonical FAST study inputs without guest or image operations."""
 
-import json
+import hashlib
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -14,6 +16,7 @@ from modules.benchmarks.knative_image_classification import contract, runtime
 from modules.infrastructure.qemu.deployment_state import GuestAllocation
 from modules.software.knative import runtime as knative_runtime
 from modules.software.kubernetes import runtime as kubernetes_runtime
+from tests.unit.fast_fixtures import load_project
 from tests.unit.test_knative_classification_contract import options
 
 
@@ -23,12 +26,39 @@ ROOT = Path(__file__).resolve().parents[3]
 class FastContinuumInputTests(unittest.TestCase):
     """Check current study inputs and their owned plans without native qualification."""
 
+    def test_reproduce_all_generated_inputs_without_overwriting(self):
+        """Hash the original sorted filename, NUL, YAML, NUL sequence for Figures 6 and 7."""
+        project = ROOT / 'projects/fastcontinuum-2023'
+        analysis = load_project('fastcontinuum-2023')
+        cases = analysis.catalog()['cases']
+        expected = {case['case'] + '.yaml' for case in cases if case['figure'] in (6, 7)}
+        self.assertEqual(len(expected), 67)
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / 'inputs'
+            command = [sys.executable, '-I', '-B', str(project / 'inputs.py'), str(output)]
+            subprocess.run(command, cwd=temporary, check=True)
+            self.assertEqual({path.name for path in output.iterdir()}, expected)
+            digest = hashlib.sha256()
+            for name in sorted(expected):
+                data = (output / name).read_bytes()
+                self.assertEqual(data, analysis.experiment_bytes(Path(name).stem), name)
+                digest.update(name.encode('utf-8') + b'\0' + data + b'\0')
+            self.assertEqual(
+                digest.hexdigest(),
+                '26fa818d160abc9c77dce044e23eff5399cad198b8406acf30fcc49a5dc1955c',
+            )
+            first = output / min(expected)
+            first.write_bytes(b'local profile selection')
+            again = subprocess.run(command, cwd=temporary, check=False, capture_output=True)
+            self.assertNotEqual(again.returncode, 0)
+            self.assertEqual(first.read_bytes(), b'local profile selection')
+
     def test_figure7_grid_resources_and_owned_plans(self):
         """All twelve cells retain selected VM policy and bind complete Knative providers."""
         # Synthetic workload pins are parser fixtures, never image provenance or live evidence.
         # pylint: disable=too-many-locals
-        project = ROOT / 'projects/fastcontinuum-2023'
-        catalog = json.loads((project / 'cases.json').read_bytes())
+        analysis = load_project('fastcontinuum-2023')
+        catalog = analysis.catalog()
         cases = [case for case in catalog['cases'] if case['figure'] == 7]
         grid = {f'r01-f07-knative-ep{endpoints}-cpu{cpu}': (endpoints, cpu)
                 for endpoints in (1, 2, 4, 8) for cpu in (2, 4, 8)}
@@ -39,7 +69,7 @@ class FastContinuumInputTests(unittest.TestCase):
                 self.assertFalse(case['runtime_ready'])
                 self.assertTrue(case['held_gates'])
                 target = case['target']
-                experiment = yaml.safe_load((project / (case['case'] + '.yaml')).read_bytes())
+                experiment = yaml.safe_load(analysis.experiment_bytes(case['case']))
                 benchmark = experiment['benchmark']
                 self.assertEqual(benchmark['id'], case['case'])
                 self.assertEqual(benchmark['type'], 'knative_image_classification')

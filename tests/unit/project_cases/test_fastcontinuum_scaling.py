@@ -463,8 +463,8 @@ class ScalingInputTests(unittest.TestCase):
         from modules.benchmarks.image_classification import runtime
         from modules.infrastructure.qemu.deployment_state import GuestAllocation
         from tests.unit.test_distributed_classification import prepared_case as stock_case
-        project = ROOT / 'projects/fastcontinuum-2023'
-        catalog = json.loads((project / 'cases.json').read_bytes())
+        analysis = load_project('fastcontinuum-2023')
+        catalog = analysis.catalog()
         cases = [row for row in catalog['cases'] if row['figure'] == 6]
         grid = {f'r01-f06-lat{latency:03d}-cpu{cpu:03d}': (latency, cpu / 100)
                 for latency in range(0, 101, 10) for cpu in (50, 100, 200, 400, 800)}
@@ -475,7 +475,7 @@ class ScalingInputTests(unittest.TestCase):
                 latency, cpu = grid[case['case']]
                 self.assertFalse(case['runtime_ready'])
                 self.assertTrue(case['held_gates'])
-                experiment = yaml.safe_load((project / (case['case'] + '.yaml')).read_bytes())
+                experiment = yaml.safe_load(analysis.experiment_bytes(case['case']))
                 self.assertEqual(experiment['benchmark']['id'], case['case'])
                 self.assertEqual(experiment['benchmark']['assign_to'],
                                  {'match': {'cluster': 'cloud-1'}})
@@ -521,7 +521,6 @@ class ScalingInputTests(unittest.TestCase):
                 self.assertEqual(images['subscriber'].target_vm_ids, (2,))
                 self.assertEqual(images['publisher'].target_vm_ids, (3, 4, 5, 6))
                 self.assertFalse(runtime._distributed_intent(prepared.experiment))
-                analysis = load_project('fastcontinuum-2023')
                 lock, result = self.locked_result(root, prepared, config, images)
                 protocol = {'worker_processes': max(1, int(config['application_worker_cpu']))}
                 analysis._configured_case_lock(root, result, case, protocol)

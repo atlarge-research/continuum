@@ -31,26 +31,24 @@ infrastructure:
             memory_gb: 1
             cpu_quota: 0.5
   network:
-    emulation: true
+    emulation: $emulation
     wireless_preset: 4g
-    overrides:
-      cloud_endpoint_latency_avg: 60
-      cloud_endpoint_latency_var: 6
+    overrides:$overrides
 benchmark:
-  id: r01-f06-lat060-cpu200
+  id: $identity
   type: image_classification
   assign_to:
     match:
       cluster: cloud-1
   tags:
     benchmark.role: classify
-    legacy.config: cloud_60ms_cpu200
+    legacy.config: cloud_${delay}ms_cpu$cpu
   config:
     frequency: 5
     duration: 300
     applications_per_worker: 1
-    application_worker_cpu: 2
-    application_worker_memory: 2
+    application_worker_cpu: $budget
+    application_worker_memory: $budget
     application_endpoint_cpu: 1
     application_endpoint_memory: 1
     # Supply exact private publisher/subscriber image pins.

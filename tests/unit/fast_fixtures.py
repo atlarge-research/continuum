@@ -36,8 +36,7 @@ def scaling_documents(case_id):
     settings = json.loads(prepare_lock(pinned_classification()).serialized)['payload']['settings']
     baseline, environment, software = _intent(settings)
     name = case_id.replace('r02-f07-', 'r01-f05-')
-    path = ROOT / 'projects/fastcontinuum-2023' / (name + '.yaml')
-    experiment = yaml.safe_load(path.read_bytes())
+    experiment = yaml.safe_load(load_project('fastcontinuum-2023').experiment_bytes(name))
     experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
     local = name.endswith('-local')
     edge = '-edge-' in name

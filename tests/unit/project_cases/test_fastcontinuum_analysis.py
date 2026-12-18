@@ -545,8 +545,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         self.assertEqual({f: sum(c["figure"] == f for c in catalog["cases"])
                           for f in (4, 5, 6, 7)}, {4: 4, 5: 9, 6: 55, 7: 12})
         project = ROOT / 'projects/fastcontinuum-2023'
-        self.assertEqual({path.stem for path in project.glob('r01-*.yaml')},
-                         {case['case'] for case in catalog['cases']})
+        installed = {case['case'] for case in catalog['cases'] if case['figure'] in (4, 5)}
+        self.assertEqual({path.stem for path in project.glob('r01-*.yaml')}, installed)
         for case in catalog["cases"]:
             self.assertFalse(case["runtime_ready"])
 

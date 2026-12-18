@@ -6,6 +6,7 @@ import argparse
 import csv
 from dataclasses import asdict
 import hashlib
+import importlib.util
 import io
 import json
 import math
@@ -38,6 +39,19 @@ METRICS = {"service_ms": "service", "queue_ms": "queue_wait",
 HTTP_METRICS = {'http_round_trip_ms', 'service_ms', 'endpoint_achieved_hz_mean',
                 'controller_group_achieved_hz'}
 LOCAL_METRICS = {'local_processing_ms':'processing_ns', 'local_latency_ms':'latency_ns'}
+
+
+_INPUT_SPEC = importlib.util.spec_from_file_location(
+    'fast_inputs', Path(__file__).with_name('inputs.py'))
+_INPUTS = importlib.util.module_from_spec(_INPUT_SPEC)
+_INPUT_SPEC.loader.exec_module(_INPUTS)
+
+
+def experiment_bytes(identity):
+    """Use the same canonical input for operator exports and lock verification."""
+    if identity.startswith(('r01-f06-', 'r01-f07-')):
+        return _INPUTS.render(identity)
+    return Path(__file__).with_name(identity + '.yaml').read_bytes()
 
 
 def _unique(pairs):
@@ -743,7 +757,7 @@ def _configured_case_lock(directory, result, case, protocol):
     label = 'Endpoint scaling' if scaling else 'Figure 6'
     identity = case['case'].replace('r02-f07-', 'r01-f05-')
     experiment, plan = _case_lock(directory, result)
-    selected = yaml.safe_load(Path(__file__).with_name(identity + '.yaml').read_bytes())
+    selected = yaml.safe_load(experiment_bytes(identity))
     run, provider = experiment.run, experiment.provider
     wanted = selected['infrastructure']['network']
     if (provider.descriptor.name != 'qemu'
