@@ -6,7 +6,6 @@ import copy
 from dataclasses import replace
 import hashlib
 import json
-import os
 from pathlib import Path
 import shlex
 import shutil
@@ -371,57 +370,6 @@ class NodeCheckerTests(unittest.TestCase):
                 native.assert_not_called()
             self.assertIsNotNone(interpreter)
             self.assertTrue(needed)
-
-
-class NodeRoleTests(unittest.TestCase):
-    def test_real_local_ansible_elf_failure_precedes_stop_and_cleans_private_stage(self):
-        manifest, option = node_archive(self)
-        executable = Path(os.sys.executable).with_name("ansible-playbook")
-        self.assertTrue(executable.is_file(), "Qualified environment must provide Ansible")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            role_root = root / "roles/kubecontrol_node"
-            shutil.copytree(ROLE, role_root)
-            task_path = role_root / "tasks/main.yml"
-            tasks = yaml.safe_load(task_path.read_text())
-            marker = root / "STOP-WAS-REACHED"
-            for task in tasks[2]["block"]:
-                if "ansible.builtin.systemd" in task:
-                    # Fail closed at either sentinel, even if a checker regression reaches it.
-                    del task["ansible.builtin.systemd"]
-                    task["ansible.builtin.command"] = {"argv": [str(os.sys.executable), "-c",
-                        "from pathlib import Path; Path(" + repr(str(marker))
-                        + ").touch(); raise SystemExit(1)"]}
-            task_path.write_text(yaml.safe_dump(tasks, sort_keys=False))
-            play = [{"hosts": "localhost", "connection": "local", "gather_facts": False,
-                     "become": False, "vars": {
-                         "ansible_python_interpreter": os.sys.executable,
-                         "ansible_remote_tmp": str(root / "remote"),
-                         "rm_k8s_binary_override_tarball_path": option["archive"],
-                         "rm_kubecontrol_node_archive_sha256": option["sha256"],
-                         "rm_kubecontrol_node_manifest_sha256": option["manifest_sha256"],
-                         "rm_kubecontrol_node_source_sha256": "a" * 64,
-                         "rm_kubecontrol_node_expected_version": "v1.27.0",
-                         "rm_kubecontrol_node_members_json": json.dumps({role:
-                             manifest["node_members"]["kubernetes/node/bin/" + role]["sha256"]
-                             for role in CHECKER.ROLES}),
-                         "rm_kubecontrol_node_native_json": json.dumps(
-                             manifest["native_requirements"]),
-                     }, "roles": ["kubecontrol_node"]}]
-            play_path = root / "play.yml"
-            play_path.write_text(yaml.safe_dump(play))
-            environment = {**os.environ, "ANSIBLE_ROLES_PATH": str(root / "roles"),
-                           "ANSIBLE_LOCAL_TEMP": str(root / "local"),
-                           "ANSIBLE_STDOUT_CALLBACK": "default",
-                           "ANSIBLE_NOCOLOR": "1"}
-            result = subprocess.run([str(executable), "-i", "localhost,", str(play_path)],
-                                    env=environment, capture_output=True, text=True,
-                                    check=False, timeout=60)
-            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("Invalid ELF section bounds", result.stdout + result.stderr)
-            self.assertNotIn("TASK [kubecontrol_node : Stop kubelet", result.stdout)
-            self.assertFalse(marker.exists())
-            self.assertIn("Remove only this invocation", result.stdout)
 
 
 if __name__ == "__main__":

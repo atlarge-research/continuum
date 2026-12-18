@@ -2,34 +2,20 @@
 
 # pylint: disable=missing-function-docstring
 
-import importlib.util
-import copy
 import json
 import os
 from pathlib import Path
 import stat
-import subprocess
-import sys
 import tempfile
-import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 import yaml
 
+from tests.unit.kata_fixtures import GUEST, OWNER, helper
+
 ROOT = Path(__file__).resolve().parents[2]
-HELPER = ROOT/'roles/resource_manager/kata_containers/files/devmapper.py'
-GUEST = 'a0000000-0000-0000-0000-000000000001'
-OWNER = 'software.module:kata'
-
-
-def helper():
-    """Load the exact file copied to the guest, without executing its entry point."""
-    spec = importlib.util.spec_from_file_location('guest_devmapper', HELPER)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
 
 
 class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-methods
@@ -288,74 +274,6 @@ class KataDevmapperTests(unittest.TestCase):  # pylint: disable=too-many-public-
                 patch('builtins.print'):
             self.assertEqual(self.module.main(), 1)
         self.assertFalse(self.calls)
-
-    def test_actual_role_changes_only_selected_tables_and_is_idempotent(self):
-        """Execute only real fact/slurp/assert/replace/blockinfile tasks on a local fixture."""
-        for arm in ('kata-qemu', 'kata-fc'):
-            with self.subTest(arm=arm):
-                self._role_tables(arm)
-
-    def _role_tables(self, arm):
-        role = ROOT/'roles/resource_manager/kata_containers'
-        tasks = yaml.safe_load((role/'tasks/devmapper.yml').read_bytes())
-        facts = copy.deepcopy(tasks[:2])
-        selected = copy.deepcopy([task for task in tasks
-            if 'ansible.builtin.slurp' in task
-            or task['name'] in (
-                'Refuse an unknown devmapper configuration instead of overwriting it',
-                'Change only the exact unused devmapper plugin table')])
-        canonical = yaml.safe_load((role/'tasks/canonical.yml').read_bytes())
-        handler = copy.deepcopy(next(task for task in canonical[2]['block']
-                                     if 'ansible.builtin.blockinfile' in task))
-        baseline = (ROOT/'resource_manager/kubernetes/cloud/config.toml').read_text()
-        path = self.root/'containerd.toml'
-        for task in selected:
-            if 'ansible.builtin.slurp' in task:
-                task['ansible.builtin.slurp']['src'] = str(path)
-            if 'ansible.builtin.replace' in task:
-                task['ansible.builtin.replace']['path'] = str(path)
-        handler['ansible.builtin.blockinfile']['path'] = str(path)
-        play = [{'hosts': 'localhost', 'connection': 'local',
-            'gather_facts': False, 'become': False,
-            'vars': {'ansible_python_interpreter': sys.executable,
-                'ansible_remote_tmp': str(self.root/'remote'), 'role_path': str(role),
-                'rm_kata_containers_owner': OWNER, 'rm_kata_containers_guest_uuid': GUEST,
-                'rm_kata_containers_runtime': arm,
-                'rm_kata_containers_runtime_filesystem': 'devmapper'},
-            'tasks': facts+selected+[handler]}]
-        play_path = self.root/'play.yml'
-        play_path.write_text(yaml.safe_dump(play, sort_keys=False))
-        environment = {**os.environ, 'ANSIBLE_LOCAL_TEMP': str(self.root/'local'),
-            'ANSIBLE_STDOUT_CALLBACK': 'default', 'ANSIBLE_NOCOLOR': '1'}
-        executable = Path(sys.executable).with_name('ansible-playbook')
-        path.write_text(baseline)
-        for attempt in range(2):
-            result = subprocess.run([str(executable), '-i', 'localhost,', str(play_path)],
-                capture_output=True, text=True, timeout=60, env=environment, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
-            if attempt:
-                self.assertIn('changed=0', result.stdout)
-        before, after = tomllib.loads(baseline), tomllib.loads(path.read_text())
-        pool = after['plugins'].pop('io.containerd.snapshotter.v1.devmapper')
-        old_pool = before['plugins'].pop('io.containerd.snapshotter.v1.devmapper')
-        self.assertEqual(old_pool['pool_name'], '')
-        self.assertEqual(pool, {'async_remove': False, 'base_image_size': '10GB',
-            'pool_name': self.pool, 'root_path': '/var/lib/continuum-kata-devmapper/'+GUEST,
-            'discard_blocks': True})
-        runtimes = after['plugins']['io.containerd.grpc.v1.cri']['containerd']['runtimes']
-        for name in ('kata-qemu', 'kata-fc'):
-            expected = {'runtime_type': 'io.containerd.'+name+'.v2'}
-            if name == arm:
-                expected['snapshotter'] = 'devmapper'
-            self.assertEqual(runtimes.pop(name), expected)
-        self.assertEqual(after, before)
-        unknown = baseline.replace('base_image_size = ""',
-                                   'base_image_size = ""\n    fs_type = "xfs"')
-        path.write_text(unknown)
-        result = subprocess.run([str(executable), '-i', 'localhost,', str(play_path)],
-            capture_output=True, text=True, timeout=60, env=environment, check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(path.read_text(), unknown)
 
     def test_boot_unit_requires_ordering_and_revalidates_each_containerd_start(self):
         tasks = yaml.safe_load((ROOT/'roles/resource_manager/kata_containers/tasks/devmapper.yml')

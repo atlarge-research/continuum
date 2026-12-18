@@ -20,10 +20,11 @@ For a quick check across configuration, planning, the CLI and results, run the f
 python3 -m unittest tests.unit.test_resolved_experiment tests.unit.test_owned_plan tests.unit.test_resolved_lock tests.unit.test_pilot_cli tests.unit.test_benchmark_result_bundle
 ```
 
-Run the local role, Mahimahi and Knative checks with Git, GNU make, GNU tar, GNU patch, the [development dependencies](../../requirements-dev.txt) and [Ansible collections](../../collections/requirements.yml) installed. These integration tests use temporary directories and local commands.
+Activate the [Python 3.12 environment](developer_walkthrough.md) with the [development dependencies](../../requirements-dev.txt) and [Ansible collections](../../collections/requirements.yml). The local role tests use `ansible-playbook` both beside the interpreter and on `PATH`. The Mahimahi checks also use Git, GNU make, GNU tar and GNU patch.
 
 ```bash
-python3 -m unittest tests.integration.test_role_execution tests.integration.test_mahimahi_cache tests.integration.test_knative_install
+python3 -m unittest tests.integration.test_role_execution tests.integration.test_mahimahi_cache tests.integration.test_knative_install \
+    tests.integration.test_kubernetes_roles tests.integration.test_kata_roles
 ```
 
 ### Agreed testing changes
