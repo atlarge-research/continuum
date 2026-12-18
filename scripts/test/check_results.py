@@ -35,7 +35,7 @@ CONTROL_PLANE_TRACE_COLUMNS = {column for _, column, _ in analysis.FIELDS}
 
 
 def read_summary(root, path, *, candidate=False):
-    """Match each row to the runner's indexed files, then recheck its native result."""
+    """Recheck each native result and the handoffs in a complete benchmark summary."""
     if not path.is_file() or path.resolve(strict=True) != path:
         raise ValueError(f"expected a canonical absolute summary file: {path}")
     summary = _load_json(path)
@@ -77,6 +77,13 @@ def read_summary(root, path, *, candidate=False):
             raise ValueError(f"{path} missing or invalid execution details")
         entries.append(_read_canonical_result(root, verified))
 
+    cases = scenarios.OPERATIONAL_CASES[scenarios.BENCHMARK]
+    benchmark = tuple(root.resolve() / case for case in cases)
+    selected = tuple(entry.selection for entry in entries)
+    if len(selected) == len(benchmark) and all(case in benchmark for case in selected):
+        if selected != benchmark:
+            raise ValueError("benchmark summary has repeated or reordered legs")
+        _check_canonical_retained_chain(entries)
     return entries
 
 
@@ -635,8 +642,6 @@ def _check_pass(root, base, revision, previous, run_ids, *, audit_sha256):
             ):
                 raise ValueError(f"{run_id} reused or wrong workspace, invocation or teardown")
             run_ids.add(run_id)
-        if scenario == scenarios.BENCHMARK:
-            _check_canonical_retained_chain(entries)
     if len(pass_ids) != 1:
         raise ValueError("mixed operational runs within one pass")
     return pass_ids.pop(), previous

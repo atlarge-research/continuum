@@ -423,6 +423,11 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 SimpleNamespace(directory=path, prepared=prepare_lock(experiment), result=result)
             )
         check_results._check_canonical_retained_chain(entries)
+        predecessor = software / "predecessor_lock.json"
+        predecessor.write_bytes(software_lock)
+        with self.assertRaisesRegex(ValueError, "preceding immutable leg"):
+            check_results._check_canonical_retained_chain(entries)
+        predecessor.write_bytes(initial_lock)
         transaction = final / "retained/transaction.json"
         raw = transaction.read_bytes()
         record = json.loads(raw)
@@ -1007,6 +1012,36 @@ class OperationalPassTests(unittest.TestCase):
 
     def verify(self):
         check_results.check_candidate(self.root, self.report, self.bases)
+
+    def _standalone(self, order):
+        rows = json.loads(self.reports[-1].read_bytes())["results"]
+        for row in rows:
+            del row["operational"], row["metadata_artifact"]
+        selected = [rows[i] for i in order]
+        return Path(e2e_utils.save_test_results(selected, str(self.root / str(order))))
+
+    def test_standalone_benchmark_replays_the_same_complete_chain(self):
+        report = self._standalone((0, 1, 2))
+        entries = check_results.read_summary(self.root, report)
+        self.chain.assert_called_once_with(entries)
+        self.chain.side_effect = ValueError("unrelated predecessor")
+        with self.assertRaisesRegex(ValueError, "unrelated predecessor"):
+            check_results.read_summary(self.root, report)
+        _legacy(report)
+        with self.assertRaisesRegex(ValueError, "unrelated predecessor"):
+            check_results.read_summary(self.root, report)
+
+    def test_standalone_benchmark_triples_require_order_and_unique_legs(self):
+        for order in ((1, 0, 2), (0, 2, 2)):
+            with self.subTest(order=order), self.assertRaisesRegex(ValueError, "benchmark"):
+                check_results.read_summary(self.root, self._standalone(order))
+        self.chain.assert_not_called()
+
+    def test_single_and_partial_summaries_only_replay_the_included_results(self):
+        for order in ((0,), (2,), (0, 1)):
+            entries = check_results.read_summary(self.root, self._standalone(order))
+            self.assertEqual(len(entries), len(order))
+        self.chain.assert_not_called()
 
     def test_requires_two_complete_passes_and_current_clean_source(self):
         self.verify()
