@@ -555,6 +555,51 @@ class RunTestsCliTests(unittest.TestCase):
         self.assertTrue(any("Suite 'smoke': Requires local QEMU/libvirt access" in message for message in colored_messages))
         self.assertTrue(any("Required commands found" in message for message in colored_messages))
 
+    def test_redirected_results_are_refused_before_any_launch(self):
+        """Refuse redirects and invalid parents before touching a retained guest."""
+        config = "configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml"
+        for kind in ("redirect", "dangling", "loop", "file", "link-parent", "missing-parent"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp) / ".continuum"
+                workspace.mkdir()
+                results = workspace / "test_results"
+                if kind == "file":
+                    results.write_text("not a directory")
+                    results /= "nested"
+                elif kind != "missing-parent":
+                    target = Path(tmp) / "outside"
+                    if kind in ("redirect", "link-parent"):
+                        target.mkdir()
+                    results.symlink_to(results if kind == "loop" else target)
+                if kind.endswith("-parent"):
+                    results = results / ".." / "reports"
+                with (
+                    mock.patch.dict(os.environ, {"CONTINUUM_TEST_RESULTS_DIR": str(results)}),
+                    mock.patch.object(sys, "argv", ["run_tests.py", "--config", config]),
+                    mock.patch.object(sys, "stderr", new_callable=io.StringIO) as errors,
+                    mock.patch.object(run_tests_module, "run_tests",
+                                      side_effect=AssertionError("unexpected launch")),
+                    self.assertRaises(SystemExit) as stopped,
+                ):
+                    run_tests_module.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIn("result directory", errors.getvalue())
+
+    def test_result_preflight_leaves_the_fresh_workspace_alone(self):
+        """Fresh workspace admission requires an untouched results path."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "fresh"
+            args = ["run_tests.py", "--config", "configs/experiments/smoke/infra_one_vm.yaml",
+                    "--base-path", str(workspace)]
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(sys, "argv", args),
+                mock.patch.object(run_tests_module, "run_tests", side_effect=KeyboardInterrupt),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                run_tests_module.main()
+            self.assertFalse(workspace.exists())
+
     def test_resolve_results_dir_prefers_env_override(self):
         with mock.patch.dict(
             run_tests_module.os.environ,
@@ -928,6 +973,40 @@ class RunnerProcessTests(unittest.TestCase):
         self.assertEqual(result["stderr"], "normal error\n")
         self.assertFalse(result["success"])
         self.assertFalse(result["timed_out"])
+
+    def test_failed_stream_bytes_survive_strict_preview_and_save(self):
+        """Keep failed and timed-out streams exact under a strict console encoding."""
+        output = b"stdout should stay private\r\n\xff"
+        error = b"oops\xff\r\nsecond\nthird\nfourth"
+        for timeout in (False, True):
+            with self.subTest(timeout=timeout), tempfile.TemporaryDirectory() as tmp:
+                process = _mock_process(23, output, error)
+                if timeout:
+                    process.communicate.side_effect = [
+                        subprocess.TimeoutExpired(["continuum"], 0), (output, error),
+                    ]
+                buffer = io.BytesIO()
+                with (
+                    mock.patch.object(subprocess, "Popen", return_value=process),
+                    mock.patch.object(os, "killpg", side_effect=ProcessLookupError),
+                    io.TextIOWrapper(buffer, encoding="utf-8", errors="strict") as console,
+                    redirect_stdout(console),
+                ):
+                    results = run_tests_module.run_tests(
+                        ["config.yaml"], {"test_timeout_minutes": 0} if timeout else {},
+                    )
+                    console.flush()
+                    preview = buffer.getvalue()
+                self.assertNotIn(b"stdout should stay private", preview)
+                self.assertNotIn(b"fourth", preview)
+                self.assertIn(b"oops", preview)
+                report = Path(run_tests_module.test_utils.save_test_results(results, tmp))
+                row, = json.loads(report.read_bytes())["results"]
+                self.assertFalse(row["success"])
+                self.assertEqual(row["timed_out"], timeout)
+                self.assertEqual(row["failure_class"], "timeout" if timeout else "nonzero_exit")
+                for name, raw in (("stdout", output), ("stderr", error)):
+                    self.assertEqual((report.parent / row[name + "_artifact"]).read_bytes(), raw)
 
     def test_child_inherits_unblocked_sigint_and_sigterm(self):
         child_code = """

@@ -6,6 +6,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from contextlib import chdir
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,7 +20,7 @@ from input.configuration import yaml_io
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.benchmarks.result_bundle import write_result_bundle
-from scripts.test.support import e2e_utils as test_utils
+from scripts.test.support import e2e_utils as test_utils, result_files
 from tests.unit import test_benchmark_result_bundle as bundle_fixture
 from tests.unit import test_empty_runtime as empty_fixture
 from tests.unit.pilot_fixtures import pilot_case
@@ -571,6 +572,28 @@ exec /bin/sh -c "$*"
                 result = {"success": False, "success_reason": reason}
                 self.assertEqual(test_utils.classify_test_failure(result), expected)
 
+    def test_relative_output_through_a_real_parent_stays_in_the_selected_directory(self):
+        """Keep relative result overrides usable from a nested working directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp) / "child"
+            child.mkdir()
+            with chdir(child):
+                report = Path(test_utils.save_test_results([], "../reports"))
+            self.assertEqual(report.parent, Path(tmp) / "reports")
+            self.assertTrue(report.is_file())
+
+    def test_save_rechecks_result_parents_before_writing(self):
+        """A missing workspace replaced by a symlink after preflight must remain unwritten."""
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp) / "retained"
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            selected = result_files.output_directory(workspace / "test_results")
+            workspace.symlink_to(outside, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "result directory"):
+                test_utils.save_test_results([], str(selected))
+            self.assertEqual(list(outside.iterdir()), [])
+
     def test_save_test_results_writes_per_test_artifacts(self):
         with tempfile.TemporaryDirectory() as tempdir:
             result_path = Path(
@@ -592,17 +615,25 @@ exec /bin/sh -c "$*"
 
             summary = json.loads(result_path.read_text(encoding="utf-8"))
             self.assertEqual(summary["failed"], 1)
-            self.assertTrue(Path(summary["artifacts_dir"]).is_dir())
-
-            stored_result = summary["results"][0]
-            self.assertEqual(stored_result["failure_class"], "parse_failure")
-            self.assertTrue(Path(stored_result["stdout_artifact"]).is_file())
-            self.assertTrue(Path(stored_result["stderr_artifact"]).is_file())
-            self.assertTrue(Path(stored_result["metadata_artifact"]).is_file())
-            self.assertEqual(
-                Path(stored_result["stdout_artifact"]).read_text(encoding="utf-8"),
-                "stdout payload\n",
-            )
+            self.assertEqual(summary["schema_version"], 2)
+            self.assertEqual(summary["artifacts_dir"], result_path.stem)
+            self.assertTrue((result_path.parent / summary["artifacts_dir"]).is_dir())
+            stored = summary["results"][0]
+            self.assertEqual(stored["failure_class"], "parse_failure")
+            metadata_path = result_path.parent / stored["metadata_artifact"]
+            metadata = json.loads(metadata_path.read_bytes())
+            expected = {k: v for k, v in stored.items() if k != "metadata_artifact"}
+            self.assertEqual(metadata, expected)
+            for name in ("stdout", "stderr"):
+                self.assertNotIn(name, stored)
+                payload = f"{name} payload\n".encode()
+                relative = Path(stored[name + "_artifact"])
+                self.assertEqual(relative.parts, (
+                    result_path.stem, "01_infra_one_vm", name + ".txt",
+                ))
+                self.assertEqual((result_path.parent / relative).read_bytes(), payload)
+                self.assertEqual(stored[name + "_sha256"],
+                                 "sha256:" + hashlib.sha256(payload).hexdigest())
 
 
 if __name__ == "__main__":

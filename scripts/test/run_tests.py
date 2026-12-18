@@ -23,6 +23,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.test import static_audit  # pylint: disable=wrong-import-position
 from scripts.test.support import e2e_utils as test_utils  # pylint: disable=wrong-import-position
+from scripts.test.support import result_files  # pylint: disable=wrong-import-position
 from scripts.test.support.scenarios import FIXED_SUITES  # pylint: disable=wrong-import-position
 
 
@@ -467,16 +468,12 @@ def _run_single_test(
         coordinator.raise_if_cancelled()
 
         stdout, stderr = output
+        result["stdout"] = (stdout or b"").decode("utf-8", errors="surrogateescape")
+        result["stderr"] = (stderr or b"").decode("utf-8", errors="surrogateescape")
+        result["exit_code"] = -1 if timed_out else process.returncode
         if timed_out:
-            result["exit_code"] = -1
-            result["stdout"] = stdout.decode("utf-8", errors="replace") if stdout else ""
-            result["stderr"] = stderr.decode("utf-8", errors="replace") if stderr else ""
             result["timed_out"] = True
             result["error"] = f"Test timed out after {timeout_minutes} minutes"
-        else:
-            result["exit_code"] = process.returncode
-            result["stdout"] = stdout.decode("utf-8", errors="replace")
-            result["stderr"] = stderr.decode("utf-8", errors="replace")
 
     except (_RunnerInfrastructureError, KeyboardInterrupt, SystemExit):
         raise
@@ -595,7 +592,6 @@ def _run_tests(
                 Colors.GREEN,
             )
         else:
-            print(result)
             error_msg = result.get("error") or result.get("success_reason", "Unknown error")
             failure_class = result.get("failure_class", "runtime_failure")
             print_colored(
@@ -604,7 +600,8 @@ def _run_tests(
             )
             if result.get("stderr"):
                 # Print first few lines of stderr
-                stderr_lines = result["stderr"].split("\n")[:3]
+                preview = result["stderr"][:3000].encode("utf-8", errors="backslashreplace")
+                stderr_lines = preview.decode("utf-8").split("\n")[:3]
                 for line in stderr_lines:
                     if line.strip():
                         print_colored(f"    {line}", Colors.RED)
@@ -826,6 +823,7 @@ def main():
         ):
             parser.error(f"Selected experiment does not use provider {args.provider}")
         run_test_config = merge_success_detection_config(test_config, suite_name, config_files)
+        results_dir = result_files.output_directory(resolve_results_dir(args.base_path))
         results = run_tests(
             config_files,
             run_test_config,
@@ -843,8 +841,10 @@ def main():
     print_summary(results)
 
     # Save results
-    results_dir = resolve_results_dir(base_path_override=args.base_path)
-    results_file = test_utils.save_test_results(results, results_dir)
+    try:
+        results_file = test_utils.save_test_results(results, str(results_dir))
+    except (OSError, ValueError) as exc:
+        sys.exit(f"Could not save test results: {exc}")
     print_colored(f"Results saved to: {results_file}", Colors.BLUE)
 
     # Exit with appropriate code

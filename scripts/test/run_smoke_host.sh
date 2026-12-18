@@ -234,165 +234,30 @@ if [ "$SCENARIO" = "storage-report" ]; then
   exit 0
 fi
 
-if [ "$SCENARIO" = "latest-result-summary" ]; then
-  target_scenario="${2:-}"
-  if [ -z "$target_scenario" ]; then
-    echo "Usage: $0 latest-result-summary <scenario>" >&2
-    echo "Known retained scenarios:" >&2
-    print_retained_scenarios >&2
-    exit 2
-  fi
-  validate_scenario_name "$target_scenario" || exit $?
-  if ! scenario_path=$(retained_scenario_path "$target_scenario"); then
-    echo "Unsupported retained scenario for result summary: $target_scenario" >&2
-    echo "Known retained scenarios:" >&2
-    print_retained_scenarios >&2
-    exit 2
-  fi
-  if ! results_dir=$(inspection_results_directory "$scenario_path"); then
-    exit 1
-  fi
-  latest_result=$(
-    find "$results_dir" -maxdepth 1 -type f -name 'test_results_*.json' \
-      -printf '%T@ %p\n' | sort -n | tail -n 1 | sed 's/^[^ ]* //'
-  )
-  if [ -z "$latest_result" ]; then
-    echo "No retained test result found for scenario: $target_scenario" >&2
-    echo "Path: $results_dir" >&2
-    exit 1
-  fi
-  export LATEST_RESULT_PATH="$latest_result"
-  "$PYTHON_BIN" - <<'PY'
-import json
-import os
-
-path = os.environ["LATEST_RESULT_PATH"]
-with open(path, "r", encoding="utf-8") as filep:
-    payload = json.load(filep)
-
-print("LATEST_RESULT=%s" % path)
-for key in ("timestamp", "total_tests", "passed", "failed", "artifacts_dir"):
-    if key in payload:
-        print("%s=%s" % (key.upper(), payload[key]))
-
-for index, result in enumerate(payload.get("results", []), 1):
-    prefix = "RESULT_%02d" % index
-    for key in (
-        "config_path",
-        "success",
-        "exit_code",
-        "success_reason",
-        "failure_class",
-        "execution_time",
-        "timed_out",
-        "stdout_artifact",
-        "stderr_artifact",
-        "metadata_artifact",
-    ):
-        if key in result:
-            value = str(result[key]).replace("\n", "\\n")
-            if len(value) > 1000:
-                value = value[:1000] + "...<truncated>"
-            print("%s_%s=%s" % (prefix, key.upper(), value))
-PY
-  exit $?
-fi
-
-if [ "$SCENARIO" = "latest-result-tail" ]; then
-  if [ "$#" -lt 2 ] || [ "$#" -gt 5 ]; then
-    echo "Usage: $0 latest-result-tail <scenario> [stdout|stderr|metadata] [result-index] [--full]" >&2
-    exit 2
-  fi
-  target_scenario=$2
-  validate_scenario_name "$target_scenario" || exit $?
-  if ! scenario_path=$(retained_scenario_path "$target_scenario"); then
-    echo "Unsupported retained scenario for result tail: $target_scenario" >&2
-    echo "Known retained scenarios:" >&2
-    print_retained_scenarios >&2
-    exit 2
-  fi
-  if [ ! -x "$PYTHON_BIN" ]; then
-    echo "Could not find Continuum smoke Python interpreter: $PYTHON_BIN" >&2
-    exit 2
-  fi
-  if ! results_dir=$(inspection_results_directory "$scenario_path"); then
-    exit 1
-  fi
-  shift 2
-  exec "$PYTHON_BIN" - "$results_dir" "$@" <<'PY'
-from collections import deque
-import json
-from pathlib import Path
-import re
-import shutil
-import sys
-
-args = sys.argv[2:]
-kind = "stdout"
-index_text = "1"
-if args and args[0] in ("stdout", "stderr", "metadata"):
-    kind = args.pop(0)
-if args and args[0] != "--full":
-    index_text = args.pop(0)
-if not re.fullmatch(r"[1-9][0-9]*", index_text) or args not in ([], ["--full"]):
-    print("Usage: latest-result-tail <scenario> [stdout|stderr|metadata] "
-          "[positive result-index] [--full]", file=sys.stderr)
-    sys.exit(2)
-full = bool(args)
-
-try:
-    result_index = int(index_text)
-    expected_results_dir = Path(sys.argv[1])
-    results_dir = expected_results_dir.resolve(strict=True)
-    if results_dir != expected_results_dir:
-        raise ValueError("Result directory escapes the selected retained scenario")
-    if not results_dir.is_dir():
-        raise ValueError("Not a test-results directory: %s" % results_dir)
-    candidates = [
-        path for path in results_dir.glob("test_results_*.json")
-        if path.is_file() and not path.is_symlink()
-    ]
-    if not candidates:
-        raise ValueError("No retained test result found in %s" % results_dir)
-    latest_result = max(candidates, key=lambda path: (path.stat().st_mtime_ns, str(path)))
-    latest_result = latest_result.resolve(strict=True)
-    if latest_result.parent != results_dir:
-        raise ValueError("Result JSON escapes retained results directory: %s" % latest_result)
-    with latest_result.open("r", encoding="utf-8") as summary:
-        payload = json.load(summary)
-    if not isinstance(payload, dict) or not isinstance(payload.get("results"), list):
-        raise ValueError("Result JSON must contain a results list: %s" % latest_result)
-    entries = payload["results"]
-    if not 1 <= result_index <= len(entries):
-        raise ValueError("Result index %s out of range (1..%d)" % (index_text, len(entries)))
-    entry = entries[result_index - 1]
-    if not isinstance(entry, dict):
-        raise ValueError("Selected result entry must be a mapping")
-    recorded = entry.get("%s_artifact" % kind)
-    if not isinstance(recorded, str) or not recorded:
-        raise ValueError("Selected result has no %s artifact path" % kind)
-    artifact = Path(recorded)
-    if not artifact.is_absolute() or ".." in artifact.parts:
-        raise ValueError("Refusing nonabsolute or parent-traversal artifact: %s" % artifact)
-    artifact = artifact.resolve(strict=True)
-    try:
-        artifact.relative_to(results_dir)
-    except ValueError:
-        raise ValueError("Refusing result artifact outside retained results directory: %s" % artifact)
-    if not artifact.is_file():
-        raise ValueError("Result artifact is not a regular file: %s" % artifact)
-    with artifact.open("rb") as source:
-        print("LATEST_RESULT=%s" % latest_result)
-        print("ARTIFACT=%s" % artifact, flush=True)
-        if full:
-            shutil.copyfileobj(source, sys.stdout.buffer)
-        else:
-            sys.stdout.buffer.writelines(deque(source, maxlen=120))
-except (OSError, ValueError, RuntimeError) as exc:
-    print("Cannot inspect retained result: %s" % exc, file=sys.stderr)
-    sys.exit(1)
-PY
-fi
+case "$SCENARIO" in
+  latest-result-summary|latest-result-tail)
+    if [ "$#" -lt 2 ] || { [ "$SCENARIO" = latest-result-tail ] && [ "$#" -gt 5 ]; }; then
+      echo "Usage: $0 $SCENARIO <scenario> [stdout|stderr|metadata] [result-index] [--full]" >&2
+      exit 2
+    fi
+    validate_scenario_name "$2" || exit $?
+    if ! scenario_path=$(retained_scenario_path "$2"); then
+      echo "Unsupported retained scenario for result inspection: $2" >&2
+      print_retained_scenarios >&2
+      exit 2
+    fi
+    if ! results_dir=$(inspection_results_directory "$scenario_path"); then
+      exit 1
+    fi
+    if [ ! -x "$PYTHON_BIN" ]; then
+      echo "Could not find Continuum smoke Python interpreter: $PYTHON_BIN" >&2
+      exit 2
+    fi
+    shift 2
+    exec "$PYTHON_BIN" -I -B "$REPO_ROOT/scripts/test/support/result_files.py" \
+      "$SCENARIO" "$results_dir" "$@"
+    ;;
+esac
 
 if [ "$SCENARIO" = "prune-scenario" ]; then
   shift

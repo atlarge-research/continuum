@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "kind": "ContinuumMajorFunctionCoverageAudit",
-  "updated": "2026-12-17",
+  "updated": "2026-12-18",
   "entries": [
     {
       "surface": "modules/benchmarks/empty_kata/timing_inputs.py",
@@ -296,6 +296,13 @@
       "test_paths": ["tests/integration/test_run_tests.py"],
       "success": "configured suite selection and success detection handoff",
       "failure": "unknown suites, bad prereq declarations, and runner failure classes"
+    },
+    {
+      "surface": "scripts/test/support/result_files.py",
+      "functions": ["output_directory", "artifact", "main"],
+      "test_paths": ["tests/integration/test_host_runner_scripts.py", "tests/integration/test_run_tests.py", "tests/unit/test_check_results.py"],
+      "success": "Read exact stored bytes from indexed relative paths and inspect unversioned results",
+      "failure": "Stream changes, redirects, mixed formats, conflicting metadata and stale evidence"
     },
     {
       "surface": "scripts/test/support/e2e_utils.py",

@@ -15,6 +15,7 @@ from uuid import UUID
 from input.configuration import validation_utils
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.yaml_io import load_yaml_source
+from scripts.test.support import result_files
 from scripts.test.support.scenarios import MONITORING_CASE, NETWORK_CASE, OPERATIONAL_CASES
 
 
@@ -344,79 +345,45 @@ def classify_test_failure(result: Dict) -> Optional[str]:
     return "runtime_failure"
 
 
-def artifact_stem(config_path: str) -> str:
-    """Return a filesystem-safe stem for one test result artifact directory."""
-    stem = Path(config_path).stem
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
-    return safe or "test"
-
-
 def save_test_results(results: List[Dict], output_dir: str) -> str:
-    """Save test results to JSON file.
-
-    Args:
-        results: List of test result dictionaries
-        output_dir: Directory to save results in
-
-    Returns:
-        Path to saved results file
-    """
-    os.makedirs(output_dir, exist_ok=True)
-
-    timestamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime())
-    results_file = os.path.join(output_dir, f"test_results_{timestamp}.json")
-    artifacts_dir = os.path.join(output_dir, f"test_results_{timestamp}")
-    os.makedirs(artifacts_dir, exist_ok=False)
-
-    serialized_results = []
+    """Write stdout and stderr once each. Publish the summary after all case files."""
+    stamp = time.strftime("%Y-%m-%d_%H-%M-%S", time.gmtime())
+    report = result_files.output_directory(output_dir) / f"test_results_{stamp}.json"
+    directory = report.with_suffix("")
+    directory.mkdir(parents=True)
+    records = []
     for index, result in enumerate(results, 1):
-        serialized = dict(result)
-        serialized["failure_class"] = classify_test_failure(serialized)
+        row = dict(result, failure_class=classify_test_failure(result))
+        folder = directory / result_files.folder(index, row.get("config_path", ""))
+        folder.mkdir()
+        for name in result_files.STREAMS:
+            raw = row.pop(name, "").encode("utf-8", errors="surrogateescape")
+            path = folder / (name + ".txt")
+            with path.open("xb") as stream:
+                stream.write(raw)
+            row[name + "_artifact"] = str(path.relative_to(report.parent))
+            row[name + "_sha256"] = result_files.digest(raw)
+        metadata = folder / "metadata.json"
+        with metadata.open("x", encoding="utf-8") as stream:
+            json.dump(row, stream, indent=2, allow_nan=False)
+            stream.write("\n")
+        row["metadata_artifact"] = str(metadata.relative_to(report.parent))
+        records.append(row)
 
-        artifact_name = "%02d_%s" % (
-            index,
-            artifact_stem(serialized.get("config_path", "")),
-        )
-        result_dir = os.path.join(artifacts_dir, artifact_name)
-        os.makedirs(result_dir, exist_ok=True)
-
-        stdout_path = os.path.join(result_dir, "stdout.txt")
-        stderr_path = os.path.join(result_dir, "stderr.txt")
-        metadata_path = os.path.join(result_dir, "metadata.json")
-
-        with open(stdout_path, "w", encoding="utf-8") as filep:
-            filep.write(serialized.get("stdout", ""))
-        with open(stderr_path, "w", encoding="utf-8") as filep:
-            filep.write(serialized.get("stderr", ""))
-
-        metadata_payload = dict(serialized)
-        metadata_payload["stdout_artifact"] = stdout_path
-        metadata_payload["stderr_artifact"] = stderr_path
-        with open(metadata_path, "w", encoding="utf-8") as filep:
-            json.dump(metadata_payload, filep, indent=2)
-            filep.write("\n")
-
-        serialized["stdout_artifact"] = stdout_path
-        serialized["stderr_artifact"] = stderr_path
-        serialized["metadata_artifact"] = metadata_path
-        serialized_results.append(serialized)
-
-    with open(results_file, "x", encoding="utf-8") as f:
-        json.dump(
-            {
-                "timestamp": timestamp,
-                "total_tests": len(results),
-                "passed": sum(1 for r in results if r.get("success", False)),
-                "failed": sum(1 for r in results if not r.get("success", False)),
-                "artifacts_dir": artifacts_dir,
-                "results": serialized_results,
-            },
-            f,
-            indent=2,
-        )
-        f.write("\n")
-
-    return results_file
+    passed = sum(1 for row in records if row.get("success"))
+    summary = {
+        "schema_version": result_files.SCHEMA_VERSION,
+        "timestamp": stamp,
+        "total_tests": len(records),
+        "passed": passed,
+        "failed": len(records) - passed,
+        "artifacts_dir": directory.name,
+        "results": records,
+    }
+    with report.open("x", encoding="utf-8") as stream:
+        json.dump(summary, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    return str(report)
 
 
 def load_test_manifest(manifest_path: str) -> Dict:

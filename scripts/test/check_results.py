@@ -26,24 +26,15 @@ from modules.infrastructure.qemu.phase_attempt import _private_bytes
 from modules.pilot_execution import _retained_document
 from modules.benchmarks.empty import analysis
 from scripts.test import static_audit
-from scripts.test.support import e2e_utils, scenarios
+from scripts.test.support import e2e_utils, result_files, scenarios
+from scripts.test.support.result_files import load_json as _load_json
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_CONFIG_PATH = Path("scripts/test/test_config.json")
 CONTROL_PLANE_TRACE_COLUMNS = {column for _, column, _ in analysis.FIELDS}
 
 
-def _load_json(path):
-    def unique(pairs):
-        obj = dict(pairs)
-        if len(obj) != len(pairs):
-            raise ValueError(f"{path} contains duplicate fields")
-        return obj
-
-    return json.loads(path.read_bytes(), object_pairs_hook=unique)
-
-
-def read_summary(root, path):
+def read_summary(root, path, *, candidate=False):
     """Match each row to the runner's indexed files, then recheck its native result."""
     if not path.is_file() or path.resolve(strict=True) != path:
         raise ValueError(f"expected a canonical absolute summary file: {path}")
@@ -54,9 +45,9 @@ def read_summary(root, path):
         or path.name != f"test_results_{stamp}.json"
     ):
         raise ValueError(f"{path} timestamp differs from its name")
-    directory = path.with_suffix("")
-    if summary["artifacts_dir"] != str(directory):
-        raise ValueError(f"{path} points to a different artifact directory")
+    modern = result_files.indexed(summary)
+    if candidate and not modern:
+        raise ValueError("Require a current runner summary for candidate evidence")
     rows = summary["results"]
     if (
         not isinstance(rows, list)
@@ -69,30 +60,22 @@ def read_summary(root, path):
 
     entries = []
     for index, row in enumerate(rows, 1):
-        name = e2e_utils.artifact_stem(row["config_path"])
-        folder = directory / f"{index:02d}_{name}"
-        for field in ("metadata", "stdout", "stderr"):
-            file = folder / ("metadata.json" if field == "metadata" else f"{field}.txt")
-            if (
-                row[field + "_artifact"] != str(file)
-                or not file.is_file()
-                or file.resolve(strict=True) != file
-            ):
-                raise ValueError(f"{folder} has missing or substituted {field}")
-        expected = {key: value for key, value in row.items() if key != "metadata_artifact"}
-        if _load_json(folder / "metadata.json") != expected:
-            raise ValueError(f"{folder} metadata differs from summary")
+        result_files.artifact(summary, path, index, "metadata")
+        verified = dict(row)
+        for name in result_files.STREAMS:
+            _, raw = result_files.artifact(summary, path, index, name)
+            verified[name] = raw.decode("utf-8", errors="surrogateescape")
         duration = row["execution_time"]
         if not is_float_representable_number(duration) or duration < 0:
-            raise ValueError(f"{folder} has invalid runtime duration")
+            raise ValueError(f"{path} has invalid runtime duration")
         if (
             not isinstance(row["start_time"], str)
             or not row["start_time"]
             or not isinstance(row["parameter_overrides"], dict)
             or not isinstance(row["base_images_rebuilt"], list)
         ):
-            raise ValueError(f"{folder} missing or invalid execution details")
-        entries.append(_read_canonical_result(root, row))
+            raise ValueError(f"{path} missing or invalid execution details")
+        entries.append(_read_canonical_result(root, verified))
 
     return entries
 
@@ -144,14 +127,6 @@ def _read_canonical_result(root, result):
     current = prepare_lock(resolve_experiment(Path(binding["experiment"])))
     if prepared.serialized != lock or current.serialized != lock:
         raise ValueError("complete composed prepared lock differs from saved invocation")
-    streams = {}
-    for name in ("stdout", "stderr"):
-        path = Path(result[name + "_artifact"])
-        if path.resolve(strict=True) != path:
-            raise ValueError("canonical stream path contains a symlink")
-        streams[name] = path.read_bytes().decode("utf-8")
-        if result.get(name) != streams[name]:
-            raise ValueError("canonical summary differs from captured " + name)
     criteria = {}
     config_path = root / TEST_CONFIG_PATH
     if config_path.is_file():
@@ -167,7 +142,7 @@ def _read_canonical_result(root, result):
         "success_detection": {**criteria, "canonical_network_validation": True},
     }
     success, reason, observed = e2e_utils.detect_canonical_success(
-        streams["stdout"], streams["stderr"], result["exit_code"], context
+        result["stdout"], result["stderr"], result["exit_code"], context
     )
     if historical:
         # The current detector verifies the same receipt/lock/native operands but
@@ -176,6 +151,11 @@ def _read_canonical_result(root, result):
         observed = {key: value for key, value in observed.items() if key != "execution_contract"}
     if not success or any(result.get(key) != value for key, value in observed.items()):
         raise ValueError("canonical receipt binding failed: " + reason)
+    if "stdout_sha256" in result and (
+        result.get("error") is not None or result.get("failure_class") is not None
+        or result.get("success_reason") != reason
+    ):
+        raise ValueError("Recorded success differs from replay")
     if experiment.run.required_prior_phase is not None:
         predecessor = _private_bytes(directory / "predecessor_state.json")
         if result.get("predecessor_state_sha256") != _sha256(predecessor):
@@ -624,7 +604,7 @@ def _check_pass(root, base, revision, previous, run_ids):
         summaries = list((workspace / ".continuum/test_results").glob("test_results_*.json"))
         if len(summaries) != 1:
             raise ValueError(f"{workspace} requires exactly one runner summary")
-        entries = read_summary(root, summaries[0])
+        entries = read_summary(root, summaries[0], candidate=True)
         if tuple(entry.selection for entry in entries) != tuple(root / case for case in cases):
             raise ValueError(f"{workspace} has missing, extra or reordered cases")
         for index, entry in enumerate(entries):

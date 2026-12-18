@@ -20,6 +20,29 @@ from scripts.test.support import e2e_utils
 from tests.unit.pilot_fixtures import pilot_case
 
 
+def _legacy(report):
+    """Write the previous absolute-path, inline format from a real runner output."""
+    summary = json.loads(report.read_bytes())
+    summary.pop("schema_version")
+    summary["artifacts_dir"] = str(report.with_suffix(""))
+    for row in summary["results"]:
+        for name in ("stdout", "stderr", "metadata"):
+            field = name + "_artifact"
+            path = report.parent / row[field]
+            row[field] = str(path)
+            if name != "metadata":
+                row[name] = path.read_bytes().decode("utf-8")
+                row.pop(name + "_sha256")
+        _metadata(row, report)
+    report.write_text(json.dumps(summary), encoding="utf-8")
+
+
+def _metadata(row, report):
+    path = report.parent / row["metadata_artifact"]
+    path.write_text(json.dumps({key: value for key, value in row.items()
+                                if key != "metadata_artifact"}), encoding="utf-8")
+
+
 class CanonicalReleaseEvidenceTests(unittest.TestCase):
     """Exercise saved normal-producer receipts at the release-reader boundary."""
 
@@ -119,18 +142,73 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
 
     def test_saved_zero_exit_rechecks_host_outcomes_even_when_all_stream_copies_agree(self):
         fixture, report = self.phase()
-        original = json.loads(report.read_bytes())["results"][0]
+        original = check_results.read_summary(fixture.root, report)[0].result
         for stream in ("stdout", "stderr"):
             for counter in ("failed", "unreachable"):
-                with self.subTest(stream=stream, counter=counter):
-                    # Reproduce an older runner marking a real receipt and bad recap successful.
-                    row = {k: v for k, v in original.items() if not k.endswith("_artifact")}
-                    row[stream] = f"node : ok=1 changed=0 {counter}=1\n" + row[stream]
-                    saved = e2e_utils.save_test_results(
-                        [row], str(fixture.root / stream / counter)
-                    )
-                    with self.assertRaisesRegex(ValueError, "Ansible.*" + stream):
-                        check_results.read_summary(fixture.root, Path(saved))
+                # Reproduce a writer marking a real receipt with a bad recap successful.
+                row = {k: v for k, v in original.items() if not k.endswith("_artifact")}
+                row[stream] = f"node : ok=1 changed=0 {counter}=1\n" + row[stream]
+                target = fixture.root / stream / counter
+                saved = Path(e2e_utils.save_test_results([row], str(target)))
+                for legacy in (False, True):
+                    with self.subTest(stream=stream, counter=counter, legacy=legacy):
+                        if legacy:
+                            _legacy(saved)
+                        with self.assertRaisesRegex(ValueError, "Ansible.*" + stream):
+                            check_results.read_summary(fixture.root, saved)
+
+    def test_legacy_replay_still_requires_matching_inline_output(self):
+        fixture, report = self.phase(stderr="earlier\r\n")
+        _legacy(report)
+        entries = check_results.read_summary(fixture.root, report)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
+        self.assertEqual(entry.result["stderr"], "earlier\r\n")
+        (report.parent / entry.result["stderr_artifact"]).write_bytes(b"earlier\n")
+        with self.assertRaisesRegex(ValueError, "captured stderr"):
+            check_results.read_summary(fixture.root, report)
+
+    def test_stream_format_and_bound_paths_cannot_be_substituted(self):
+        fixture, report = self.phase(stderr="first\r\n")
+        raw = report.read_bytes()
+        for version in (None, True, 2.0, 3, "2", "missing"):
+            data = json.loads(raw)
+            if version == "missing":
+                del data["schema_version"]
+            else:
+                data["schema_version"] = version
+            report.write_text(json.dumps(data), encoding="utf-8")
+            with self.subTest(version=version), self.assertRaises(ValueError):
+                check_results.read_summary(fixture.root, report)
+        row = json.loads(raw)["results"][0]
+        path = row["stdout_artifact"]
+        for key, value in (
+            ("stdout_artifact", str(report.parent / path)),
+            ("stdout_artifact", "./" + path),
+            ("stdout_artifact", path.replace("/", "//")),
+            ("stdout_artifact", row["stderr_artifact"]),
+            ("stdout_sha256", None), ("stderr_sha256", "sha256:" + "f" * 64),
+            ("stdout", ""), ("error", "failed"), ("failure_class", "timeout"),
+            ("success_reason", "skipped"),
+        ):
+            data = json.loads(raw)
+            row = data["results"][0]
+            if value is None:
+                del row[key]
+            else:
+                row[key] = value
+            _metadata(row, report)
+            report.write_text(json.dumps(data), encoding="utf-8")
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                check_results.read_summary(fixture.root, report)
+
+    def test_metadata_keeps_boolean_and_numeric_roles_distinct(self):
+        fixture, report = self.phase()
+        row, = json.loads(report.read_bytes())["results"]
+        for field, value in (("exit_code", False), ("timed_out", 0), ("success", 1)):
+            _metadata({**row, field: value}, report)
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "metadata"):
+                check_results.read_summary(fixture.root, report)
 
     def test_network_and_cleanup_are_verified_without_any_document(self):
         fixture, report = self.phase(network=True)
@@ -152,8 +230,9 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
     def test_canonical_bundle_network_claim_rechecks_actual_native_report(self):
         fixture, report = self.phase(network=True)
         reader = check_results
-        result = json.loads(report.read_bytes())["results"][0]
-        entry = reader._read_canonical_result(fixture.root, result)
+        entries = reader.read_summary(fixture.root, report)
+        self.assertEqual(len(entries), 1)
+        entry = entries[0]
         directory = fixture.root / "bundle-native"
         directory.mkdir()
         raw = (entry.directory / "network_validation.json").read_bytes()
@@ -235,7 +314,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
     def test_streams_preserve_carriage_returns_and_newlines(self):
         fixture, report = self.phase(stderr="progress\rprogress\r\n")
         entry = check_results.read_summary(fixture.root, report)[0]
-        Path(entry.result["stderr_artifact"]).write_bytes(b"progress\nprogress\n")
+        (report.parent / entry.result["stderr_artifact"]).write_bytes(b"progress\nprogress\n")
         with self.assertRaisesRegex(ValueError, "captured stderr"):
             check_results.read_summary(fixture.root, report)
 
@@ -246,14 +325,13 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 payload = json.loads(report.read_bytes())
                 result = payload["results"][0]
                 if changed == "metadata":
-                    path = Path(result["metadata_artifact"])
+                    path = report.parent / result["metadata_artifact"]
                     metadata = json.loads(path.read_bytes())
                     metadata["case_binding"]["experiment_sha256"] = "sha256:" + "f" * 64
                     path.write_text(json.dumps(metadata), encoding="utf-8")
                 elif changed == "stdout":
-                    Path(result["stdout_artifact"]).write_text(
-                        result["stdout"] + "substituted\n", encoding="utf-8"
-                    )
+                    path = report.parent / result["stdout_artifact"]
+                    path.write_bytes(path.read_bytes() + b"substituted\n")
                 elif changed == "cleanup":
                     path = Path(result["receipt_path"])
                     receipt = json.loads(path.read_bytes())
@@ -303,7 +381,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                 check_results.read_summary(fixture.root, report)
         data = json.loads(raw)
         row = data["results"][0]
-        original = Path(row["stdout_artifact"])
+        original = report.parent / row["stdout_artifact"]
         other = original.with_suffix(".alternate")
         original.rename(other)
         original.symlink_to(other)
@@ -738,12 +816,17 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     "stdout": str(receipt) + "\n",
                     "stderr": "",
                 }
-                for name in ("stdout", "stderr"):
-                    path = root / (name + ".txt")
-                    path.write_text(row[name])
-                    row[name + "_artifact"] = str(path)
                 if raw_count == 30:
-                    observed = reader._read_canonical_result(root, row)
+                    row.update(
+                        execution_time=0.1, start_time="offline",
+                        parameter_overrides={}, base_images_rebuilt=[],
+                        success_reason=("Success: canonical invocation receipt "
+                                        "and exact lock verified"),
+                    )
+                    report = Path(e2e_utils.save_test_results([row], str(root)))
+                    if historical:
+                        _legacy(report)
+                    observed = reader.read_summary(root, report)[0]
                     self.assertEqual(
                         observed.result["execution_contract"], row["execution_contract"]
                     )
@@ -923,6 +1006,11 @@ class OperationalPassTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest"):
             self.verify()
 
+    def test_candidate_rejects_unversioned_summaries_even_with_current_contract(self):
+        _legacy(self.reports[0])
+        with self.assertRaisesRegex(ValueError, "current runner summary"):
+            self.verify()
+
     def test_wrong_source_order_member_or_teardown_even_with_matching_metadata(self):
         first = json.loads(self.reports[0].read_bytes())["results"][0]
         last = self.reports[-1]
@@ -946,10 +1034,7 @@ class OperationalPassTests(unittest.TestCase):
             target = row if field in row else row["operational"]
             target[field] = value
             last.write_text(json.dumps(data), encoding="utf-8")
-            Path(row["metadata_artifact"]).write_text(
-                json.dumps({k: v for k, v in row.items() if k != "metadata_artifact"}),
-                encoding="utf-8",
-            )
+            _metadata(row, last)
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.verify()
 

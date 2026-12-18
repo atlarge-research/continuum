@@ -3,6 +3,7 @@
 # pylint: disable=missing-class-docstring,missing-function-docstring,line-too-long
 # pylint: disable=too-many-public-methods
 
+import io
 import json
 import os
 import pwd
@@ -14,6 +15,8 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+
+from scripts.test.support.e2e_utils import save_test_results
 
 
 class HostRunnerScriptTests(unittest.TestCase):
@@ -785,7 +788,7 @@ class RetainedResultTailTests(unittest.TestCase):
         python = self.root / "historical-python"
         python.write_text(
             f"#!{sys.executable}\nimport os, sys\n"
-            "if sys.argv[1:2] == ['-I']:\n    sys.exit('runtime probe forbidden')\n"
+            "if '-c' in sys.argv[1:]:\n    sys.exit('runtime probe forbidden')\n"
             "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])\n",
             encoding="utf-8",
         )
@@ -850,6 +853,56 @@ class RetainedResultTailTests(unittest.TestCase):
         self.assertEqual(self._content(self._tail(self.scenario, "--full")), content)
         self.assertEqual(self._content(self._tail(self.scenario)),
                          b"".join(content.splitlines(keepends=True)[-120:]))
+
+    def _relocated_failure(self):
+        old = self.root / "other results"
+        raw = b"".join(b"line-%03d\xff\rprogress\r\n" % n for n in range(150)) + b"last\xfe"
+        report = Path(save_test_results([{
+            "config_path": "private path.yaml", "success": False, "timed_out": True,
+            "stdout": raw.decode("utf-8", errors="surrogateescape"), "stderr": "timed out",
+        }], str(old)))
+        os.utime(self.summary, (1, 1))
+        for child in old.iterdir():
+            child.rename(self.results / child.name)
+        return self.results / report.name, raw
+
+    def test_relocated_failure_tail_checks_only_selected_bytes(self):
+        report, raw = self._relocated_failure()
+        row, = json.loads(report.read_bytes())["results"]
+        info = self._inspect("latest-result-summary", self.scenario)
+        self.assertIn(b"RESULT_01_FAILURE_CLASS=timeout", info.stdout)
+        self.assertNotIn(b"line-001", info.stdout)
+        self.assertEqual(self._content(self._tail(self.scenario, "--full")), raw)
+        self.assertEqual(self._content(self._tail(self.scenario)), b"".join(io.BytesIO(raw).readlines()[-120:]))
+        self.assertEqual(json.loads(self._content(self._tail(self.scenario, "metadata", "--full"))),
+                         {k: v for k, v in row.items() if k != "metadata_artifact"})
+        (report.parent / row["stdout_artifact"]).write_bytes(raw + b"changed")
+        failed = self._tail(self.scenario, "--full")
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, b"")
+        self.assertEqual(self._content(self._tail(self.scenario, "stderr")), b"timed out")
+
+    def test_new_tail_rejects_mixed_formats_and_relocated_aliases(self):
+        report, _ = self._relocated_failure()
+        original = report.read_bytes()
+        row, = json.loads(original)["results"]
+        relative = row["stdout_artifact"]
+        for changes in ({"stdout": "copy"}, {"stdout_artifact": str(report.parent / relative)},
+                        {"stdout_artifact": "./" + relative}, {"stdout_sha256": None}):
+            with self.subTest(changes=changes):
+                data = json.loads(original)
+                data["results"][0].update(changes)
+                report.write_text(json.dumps(data), encoding="utf-8")
+                failed = self._tail(self.scenario)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(failed.stdout, b"")
+        report.write_bytes(original)
+        path = report.parent / relative
+        target = path.rename(path.with_suffix(".elsewhere"))
+        path.symlink_to(target)
+        failed = self._tail(self.scenario)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertEqual(failed.stdout, b"")
 
     def test_latest_summary_not_latest_artifact_or_first_filename(self):
         newer = self.results / "test_results_2026-01-01_00-00-00.json"
