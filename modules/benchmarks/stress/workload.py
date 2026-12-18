@@ -4,6 +4,7 @@ import re
 
 from modules.benchmarks.analysis import require
 from modules.benchmarks.empty.trace import cri_messages
+from modules.benchmarks.stress.descriptor import FILESYSTEMS
 
 
 JOB_DEADLINE_SECONDS = 300
@@ -60,7 +61,7 @@ def check_binding(record, sandbox, containers, timeout, config_digest, *, runtim
     group = 'kubepods-besteffort-pod'+uid.replace('-', '_')+'.slice:cri-containerd:'
     require(record['status']['id'] != sid
             and sandbox['info']['image'] == containers[sid]['Image'], 'stress sandbox differs')
-    require(runtime in ('runc', 'kata-qemu'), 'stress runtime differs')
+    require(isinstance(runtime, str) and runtime in FILESYSTEMS, 'stress runtime differs')
     for current in (record, sandbox):
         info, status = current['info'], current['status']
         container = containers[status['id']]
@@ -71,7 +72,7 @@ def check_binding(record, sandbox, containers, timeout, config_digest, *, runtim
                 and info['runtimeSpec']['linux']['cgroupsPath'] == group+status['id']
                 and info['runtimeType'] == container['Runtime']['Name']
                 == f'io.containerd.{runtime}.v2'
-                and info['snapshotter'] == container['Snapshotter'] == 'overlayfs'
+                and info['snapshotter'] == container['Snapshotter'] == FILESYSTEMS[runtime]
                 and info['snapshotKey'] == container['SnapshotKey'] == status['id']
                 and info['runtimeSpec'] == container['Spec'], 'stress containerd binding differs')
     handler = '' if runtime == 'runc' else runtime

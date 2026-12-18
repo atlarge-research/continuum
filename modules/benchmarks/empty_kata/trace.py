@@ -1193,7 +1193,7 @@ R04_RAW_TRACES = TRACES.replace(
 
 # One finite read batch, run as the existing guest root observer. The caller still
 # validates every native response and retains this exact complete response.
-BINDINGS = r'''
+BINDING_CAPTURE = r'''
 import base64,json,os,pathlib,re,selectors,subprocess,sys,time
 q=json.load(sys.stdin)
 assert set(q)=={'cids'} and type(q['cids']) is list and 1<=len(q['cids'])<=16
@@ -1248,7 +1248,10 @@ def read(args, record):
   record.update({name:base64.b64encode(raw).decode() for name,raw in buffers.items()})
  if primary is not None:raise primary
  assert record['returncode']==0, 'native binding command failed'
- return json.loads(buffers['stdout'])
+'''
+
+# Preserve the entire QEMU command in existing R04 and CPU receipts.
+BINDINGS = BINDING_CAPTURE + r''' return json.loads(buffers['stdout'])
 try:
  prefix=['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io']
  with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-qemu.toml').open('rb') as stream:

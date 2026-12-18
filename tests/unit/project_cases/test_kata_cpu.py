@@ -1,4 +1,4 @@
-"""Resolve the twelve R07 overlayfs CPU labels, including both shared one-worker shapes."""
+"""Resolve all eighteen R07 CPU labels, including the shared one-worker shapes."""
 
 from copy import deepcopy
 import importlib.util
@@ -11,7 +11,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
-from modules.runtime_dispatch import load_benchmark_runtime
+from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
 from tests.unit.test_stress_runtime import prepared
 
 
@@ -26,8 +26,9 @@ class KataCpuTests(unittest.TestCase):
     """Check study labels and totals independently of the benchmark's allowed shapes."""
 
     def test_all_cases_resolve_with_sibling_profiles_and_preserve_image_and_resources(self):
-        """Check both runtime profiles and the exact matched shapes independently."""
-        for arm, runtime in [('runc', 'runc'), ('kata-qemu-overlayfs', 'kata-qemu')]:
+        """Check the three runtime profiles and the exact matched shapes independently."""
+        for arm, runtime in [('runc', 'runc'), ('kata-qemu-overlayfs', 'kata-qemu'),
+                             ('kata-fc-devmapper', 'kata-fc')]:
             with self.subTest(runtime=runtime):
                 self._check_shapes(arm, runtime)
 
@@ -58,6 +59,9 @@ class KataCpuTests(unittest.TestCase):
                         self.assertIn(b'  clusters:\n    - id: cloud\n', raw)
                         self.assertEqual(yaml.safe_load(raw), expected)
                         locked = prepare_lock(resolve_experiment(path))
+                        runtimes = load_software_runtimes(locked.experiment, locked.plan,
+                                                          repo_root=ROOT)
+                        self.assertEqual(len(runtimes), 1)
                         procedure = load_benchmark_runtime(locked, repo_root=ROOT)
                         self.assertEqual(procedure.procedure_id, 'stress')
                         image, = locked.plan.phases[-1].images
@@ -76,9 +80,14 @@ class KataCpuTests(unittest.TestCase):
                           [dict(row, runtime_filesystem='devmapper')]):
             with self.subTest(selection=selection), self.assertRaises(ValueError):
                 cpu.experiment(case_id, selection)
+        fc = 'r07-cpu-strong-kata-fc-devmapper-w2'
+        selected, = (case for case in rows if case['id'] == fc)
+        with self.assertRaises(ValueError):
+            cpu.experiment(fc, [dict(selected, runtime_filesystem='overlayfs')])
         with tempfile.TemporaryDirectory() as tmp:
             target = Path(tmp)/'inputs'
-            for name in ('../'+case_id, case_id+'0', 'r07-cpu-strong-kata-fc-devmapper-w2',
+            for name in ('../'+case_id, case_id+'0', 'r07-cpu-strong-kata-fc-overlayfs-w2',
+                         'r07-cpu-strong-kata-qemu-devmapper-w2',
                          'r07-start-weak-runc-w2'):
                 with self.subTest(name=name), self.assertRaises(ValueError):
                     cpu.generate(name, target)

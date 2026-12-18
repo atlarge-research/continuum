@@ -14,7 +14,7 @@ from unittest.mock import patch
 from infrastructure.pinned_image_registry import SharedRegistry
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.stress import runtime
-from modules.benchmarks.stress.kata import KataQemu
+from modules.benchmarks.stress.kata import KataRuntime
 from tests.unit.test_stress_runtime import (
     UID, binding_records, node_list, pod_reply, prepared, run_fixture,
 )
@@ -28,9 +28,12 @@ def wire(value):
     return json.dumps(value).encode()
 
 
-def setup_run(root, workers=1):
+def setup_run(root, workers=1, *, arm='kata-qemu'):
     run = run_fixture(root, workers)
-    run.kata = KataQemu(HASHES, 'software.module:stock', 'jaeger@sha256:'+'3'*64)
+    hashes = dict(HASHES)
+    if arm == 'kata-fc':
+        hashes[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
+    run.kata = KataRuntime(hashes, 'software.module:stock', 'jaeger@sha256:'+'3'*64, arm)
     for worker in run.workers:
         worker.uuid = UID[:-1]+str(worker.vm_id)
         run.nodes[worker.vm_id] = {'boot_id': worker.uuid}
@@ -54,8 +57,13 @@ class StressKataInputTests(unittest.TestCase):
                     runtime.planned_scope(replace(experiment, software=(bad,)), locked.plan)
 
     def test_pinned_collector_with_both_registry_modes_and_verified_archive(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(arm=arm):
+                self._check_archive(arm)
+
+    def _check_archive(self, arm):
         with tempfile.TemporaryDirectory() as tmp:
-            locked = prepared(Path(tmp), runtime='kata-qemu')
+            locked = prepared(Path(tmp), runtime=arm)
             phase, = (p for p in locked.plan.phases if p.phase == 'software')
             image, = (i for i in phase.images if i.role == 'jaeger')
             host = '127.0.0.1:5000'
@@ -66,35 +74,46 @@ class StressKataInputTests(unittest.TestCase):
                 staged = [SimpleNamespace(local_name=image.local_name, immutable_ref=reference)]
                 forward = SimpleNamespace(registry=registry)
                 with patch('modules.benchmarks.stress.kata.verify_archive') as archive, \
-                        patch.object(kata, 'archive_hashes', return_value=HASHES) as hashes:
-                    proof = KataQemu.from_software(locked.experiment, locked.plan, staged, forward)
+                        patch.object(kata, 'archive_hashes', return_value=dict(HASHES)) as hashes:
+                    proof = KataRuntime.from_software(
+                        locked.experiment, locked.plan, staged, forward)
                     archive.assert_called_once_with(
                         locked.experiment.software[0].config['kata_artifact'])
                     hashes.assert_called_once_with(archive.return_value)
                     self.assertEqual((proof.owner, proof.reference), (image.owner, reference))
+                    self.assertEqual(proof.runtime, arm)
+                    expected = dict(HASHES)
+                    if arm == 'kata-fc':
+                        expected[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
+                    self.assertEqual(proof.hashes, expected)
                 staged[0].immutable_ref = reference.split('@')[0]+'@sha256:'+'f'*64
                 with self.assertRaises(ValueError):
                     kata.jaeger_reference(phase.images, staged, forward, image.owner)
 
     def test_exact_class_uid_and_handler_across_both_jobs(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(arm=arm):
+                self._check_class(arm)
+
+    def _check_class(self, arm):
         with tempfile.TemporaryDirectory() as tmp:
-            run = setup_run(Path(tmp))
+            run = setup_run(Path(tmp), arm=arm)
             run.nodes.clear()
             guests = {g.vm_id: g for g in (run.controller, *run.workers)}
             nodes = node_list(guests, {k: UID[:-1]+str(k) for k in guests})
-            current = {'metadata': {'uid': UID, 'name': 'kata-qemu'}, 'handler': 'kata-qemu'}
+            current = {'metadata': {'uid': UID, 'name': arm}, 'handler': arm}
             for warming in (True, False):
                 run.warming = warming
                 with patch.object(run, 'kube', side_effect=[nodes, wire(current)]) as query:
                     run.ready()
-                    query.assert_called_with('get', 'runtimeclass', 'kata-qemu', '-o', 'json')
+                    query.assert_called_with('get', 'runtimeclass', arm, '-o', 'json')
                 request = run.request
                 request['metadata']['uid'] = UID
                 run.check_job(request)
                 job_spec = request['spec']['template']['spec']
                 pod_spec = pod_reply(run, 0)['spec']
                 for spec in (job_spec, pod_spec):
-                    self.assertEqual(spec['runtimeClassName'], 'kata-qemu')
+                    self.assertEqual(spec['runtimeClassName'], arm)
                     for change in ({'runtimeClassName': None}, {'runtimeClassName': 'runc'},
                                    {'overhead': {'cpu': '1'}}):
                         with patch.dict(spec, change), self.assertRaises(ValueError):
@@ -102,7 +121,7 @@ class StressKataInputTests(unittest.TestCase):
             deleting = {**current['metadata'], 'deletionTimestamp': 'now'}
             for change in ({'metadata': deleting}, {'handler': 'runc'},
                            {'metadata': {'uid': UID, 'name': 'other'}},
-                           {'metadata': {'uid': 'b'+UID[1:], 'name': 'kata-qemu'}},
+                           {'metadata': {'uid': 'b'+UID[1:], 'name': arm}},
                            {'scheduling': {'tolerations': ['all']}}, {'overhead': {'cpu': '1'}}):
                 with self.subTest(change=change), self.assertRaises(ValueError), \
                         patch.object(run, 'kube', side_effect=[nodes, wire({**current, **change})]):
@@ -114,11 +133,13 @@ def replies(run, pod, pid):
     record, sandbox = binding_records(run, pod)
     cid, sid = record['status']['id'], sandbox['status']['id']
     boot = run.hosts[pod['spec']['nodeName']].uuid
+    engine = f'io.containerd.{run.runtime}.v2'
+    filesystem = 'devmapper' if run.runtime == 'kata-fc' else 'overlayfs'
     for row in (sandbox, record):
-        row['info'].update(runtimeType=KATA, pid=pid)
-    sandbox['status']['runtimeHandler'] = sandbox['info']['runtimeHandler'] = 'kata-qemu'
-    containers = [{'ID': row['status']['id'], 'Runtime': {'Name': KATA},
-        'Snapshotter': 'overlayfs', 'SnapshotKey': row['status']['id'],
+        row['info'].update(runtimeType=engine, pid=pid, snapshotter=filesystem)
+    sandbox['status']['runtimeHandler'] = sandbox['info']['runtimeHandler'] = run.runtime
+    containers = [{'ID': row['status']['id'], 'Runtime': {'Name': engine},
+        'Snapshotter': filesystem, 'SnapshotKey': row['status']['id'],
         'Image': run.reference if row is record else 'pause-image',
         'Spec': row['info']['runtimeSpec']} for row in (sandbox, record)]
     tasks = f'TASK PID STATUS\n{cid} {pid} RUNNING\n{sid} {pid} RUNNING\n'
@@ -129,6 +150,12 @@ def replies(run, pod, pid):
                  'executable_sha256': HASHES[kata.SHIM],
                  'argv': [kata.SHIM, '-id', sid, '-namespace', 'k8s.io',
                           '-address', kata.CONTAINERD]}}
+    if run.runtime == 'kata-fc':
+        native.update(kvm_fds=['anon_inode:kvm-vm', 'anon_inode:kvm-vcpu:0'],
+                      shim_configuration=kata.FC_CONFIG)
+        native['vmm'].update(executable=kata.FC_EXECUTABLE,
+                             executable_sha256=kata.FIRECRACKER_SHA256,
+                             argv=[kata.FC_EXECUTABLE, '--id', sid[:32]])
     return [record, sandbox, *containers, tasks.encode(), native, {'Name': sid}, {'Name': cid}]
 
 
@@ -144,7 +171,7 @@ def encoded(value):
 
 
 def batch(worker, replies_by_pod):
-    """Match the native worker's six bounded subcommands and two independent reads."""
+    """Build the common CRI and ctr observations and two independent task and process reads."""
     def command(argv, value):
         return {'argv': argv, 'returncode': 0, 'stdout': encoded(value), 'stderr': ''}
 
@@ -157,8 +184,8 @@ def batch(worker, replies_by_pod):
                     command(['crictl', 'inspectp', '-o', 'json', sid], sandbox)]
         for container, snapshot in ((pause, first), (app, second)):
             commands.append(command(prefix+['containers', 'info', container['ID']], container))
-            commands.append(command(prefix+['snapshots', '--snapshotter', 'overlayfs', 'info',
-                                            container['SnapshotKey']], snapshot))
+            commands.append(command(prefix+['snapshots', '--snapshotter', container['Snapshotter'],
+                                            'info', container['SnapshotKey']], snapshot))
         rows.append({'cid': cid, 'sid': sid, 'commands': commands})
         tasks += pair.partition(b'\n')[2]
         native.append(processes)
@@ -265,8 +292,12 @@ class StressKataBindingTests(unittest.TestCase):
                     run._bind_running(pods)
                 self.assertFalse(run.routes)
                 if fault == 'truncated':
-                    with self.assertRaises(ValueError):
+                    gone = wire({'boot_id': run.workers[0].uuid, 'absent': True, 'alive': []})
+                    with patch.object(run, 'command', return_value=gone) as probe, \
+                            self.assertRaises(ValueError):
                         run._processes_absent('worker')
+                    known = json.loads(probe.call_args.kwargs['payload'])['processes']
+                    self.assertEqual({row['pid'] for row in known}, {499, 500})
                 if fault in ('bad-native', 'swapped', 'foreign-key', 'config'):
                     self.assertEqual(len(run.processes), 2)
                     gone = wire({'boot_id': run.workers[0].uuid, 'absent': True, 'alive': []})
@@ -274,6 +305,27 @@ class StressKataBindingTests(unittest.TestCase):
                         self.assertTrue(run._processes_absent('worker'))
                     checked = json.loads(probe.call_args.kwargs['payload'])['processes']
                     self.assertEqual({p['pid'] for p in checked}, {499, 500, 501, 502})
+
+    def test_split_reads_cannot_share_a_vmm_or_parent_or_substitute_an_unrelated_pid(self):
+        for fault in ('vmm', 'shim', 'other'):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
+                run = setup_run(Path(tmp))
+                first, second = pod_reply(run, 0), pod_reply(run, 1)
+                bind(run, first, replies(run, first, 500))
+                data = replies(run, second, 500 if fault == 'vmm' else 502)
+                if fault == 'shim':
+                    data[5]['vmm']['ppid'] = data[5]['shim']['pid'] = 499
+                if fault == 'other':
+                    data[5]['vmm']['pid'] = 700
+                with self.assertRaises(ValueError):
+                    bind(run, second, data)
+                gone = wire({'boot_id': run.workers[0].uuid, 'absent': True, 'alive': []})
+                with patch.object(run, 'command', return_value=gone) as probe, \
+                        self.assertRaisesRegex(ValueError, 'generation differs'):
+                    run._processes_absent('worker')
+                observed = json.loads(probe.call_args.kwargs['payload'])['processes']
+                self.assertEqual({row['pid'] for row in observed},
+                                 {499, 500, data[5]['vmm']['pid'], data[5]['shim']['pid']})
 
     def test_bad_second_container_read_keeps_both_attempted_ids_in_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,9 +478,17 @@ class StressKataBindingTests(unittest.TestCase):
                 if fault in ('pid', 'tasks'):
                     self.assertFalse(run.processes)
                     continue
-                if fault in ('boot', 'ticks'):
-                    with self.assertRaises(ValueError):
+                if fault in ('boot', 'ticks', 'parent'):
+                    gone = wire({'boot_id': run.workers[0].uuid, 'alive': [], 'absent': True})
+                    with patch.object(run, 'command', return_value=gone) as probe, \
+                            self.assertRaisesRegex(ValueError, 'generation differs'):
                         run._processes_absent('worker')
+                    if fault == 'boot':
+                        probe.assert_not_called()
+                    else:
+                        checked = json.loads(probe.call_args.kwargs['payload'])['processes']
+                        self.assertEqual({row['pid'] for row in checked},
+                                         {500} if fault == 'ticks' else {500, 499})
                     continue
                 still = wire({'boot_id': run.workers[0].uuid, 'alive': [499], 'absent': False})
                 with patch.object(run, 'command', return_value=still) as command:

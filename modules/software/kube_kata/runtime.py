@@ -4,24 +4,22 @@ from collections.abc import Mapping
 import copy
 from dataclasses import replace
 from datetime import datetime
-import hashlib
 import json
-import os
-from pathlib import Path
 import re
 import tomllib
 
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.image_requirements import verified_image_ref
+from input.configuration.runtime_receipt import decode_json
 from modules.runtime_dispatch import PreparedSoftware, SoftwareRuntime
 from modules.software.kube_kata import artifact, descriptor, metrics
+from modules.software.kube_kata.storage import POOL_HELPER, verify_pool, verify_snapshotters
 from modules.software.kubecontrol import runtime as kubecontrol
 from modules.software.kubernetes.runtime_assets import (
     check_containerd_config, prepare_kubernetes_assets,
 )
 from modules.software.phase_execution import retained_query
 
-POOL_HELPER = '/usr/local/libexec/continuum-kata-devmapper.py'
 PLUGIN_QUERY = ('sudo', '-n', 'ctr', '--address', '/run/containerd/containerd.sock',
                 'plugins', 'ls')
 FIRECRACKER_SHA256 = 'ae6adef23e7cf5ee46b8710f09c17f6e9c7d3a6f8e92c36b6ff30f44d5d2e6c6'
@@ -60,10 +58,18 @@ def preflight(experiment, plan, selection, actions):
     """Validate the complete exact owner's actions and image obligations, without effects."""
     options = dict(selection.config)
     if options['runtime'] == 'kata-fc' and 'benchmark' in plan.targets:
-        from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel
-        _require(experiment.benchmark is not None,
-                 'Kata Firecracker is admitted for software-only or exact empty_kata targets')
-        planned_scope(experiment, plan)
+        # Keep benchmark imports local to avoid a software/benchmark import cycle.
+        # pylint: disable=import-outside-toplevel
+        benchmark = experiment.benchmark
+        _require(benchmark is not None and benchmark.descriptor.name in ('empty_kata', 'stress'),
+                 'Firecracker requires software-only or exact empty_kata or stress targets')
+        if benchmark.descriptor.name == 'stress':
+            from modules.benchmarks.stress.runtime import planned_scope as stress_scope
+            stress_scope(experiment, plan)
+        else:
+            from modules.benchmarks.empty_kata.runtime import planned_scope as kata_scope
+            kata_scope(experiment, plan)
+        # pylint: enable=import-outside-toplevel
     if 'clock_witness' in options:
         from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel
         planned_scope(experiment, plan)
@@ -165,42 +171,7 @@ def _pool_readback(context, guest):
     owner = 'software.module:'+context.selection.id
     output = _query(context, guest, ['sudo', '-n', '/usr/bin/python3', POOL_HELPER, 'inspect',
                                     '--owner', owner, '--guest-uuid', guest.uuid], timeout=60)
-    observed = json.loads('\n'.join(output))
-    pool = 'continuum-kata-'+guest.uuid.replace('-', '')
-    root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
-    source = (Path(__file__).resolve().parents[3]
-              /'roles/resource_manager/kata_containers/files/devmapper.py')
-    _require(observed['status_result'] == 'verified' and observed['owner'] == owner
-             and observed['guest_uuid'] == guest.uuid and observed['pool_name'] == pool
-             and observed['root_path'] == root
-             and observed['source_sha256'] == hashlib.sha256(source.read_bytes()).hexdigest(),
-             'Devmapper helper, guest or pool identity differs')
-    receipt = observed['receipt']
-    _require(isinstance(receipt['uid'], int) and not isinstance(receipt['uid'], bool)
-             and receipt['uid'] == 0 and receipt['schema_version'] == 1
-             and receipt['pool_name'] == pool
-             and receipt['owner'] == owner and receipt['guest_uuid'] == guest.uuid
-             and set(receipt['files']) == {'data', 'meta'}, 'Devmapper root receipt differs')
-    for name, size in (('data', 20*1024**3), ('meta', 10*1024**3)):
-        _require(receipt['files'][name]['name'] == name
-                 and receipt['files'][name]['bytes'] == size
-                 and observed['loops'][name]['bytes'] == size
-                 and observed['loops'][name]['backing'] == root+'/'+name
-                 and observed['loops'][name]['backing_inode'] == receipt['files'][name]['inode']
-                 and observed['loops'][name]['backing_device'] == (
-                     f"{os.major(receipt['files'][name]['device'])}:"
-                     f"{os.minor(receipt['files'][name]['device'])}")
-                 and re.fullmatch(r'[0-9]+:[0-9]+', observed['loops'][name]['device'])
-                 and all(isinstance(receipt['files'][name][key], int)
-                         and not isinstance(receipt['files'][name][key], bool)
-                         and receipt['files'][name][key] > 0 for key in ('device', 'inode')),
-                 'Devmapper backing identity or logical shape differs')
-    physical = observed['physical']
-    values = [physical[key] for key in ('filesystem_available_before_bytes',
-                                      'filesystem_available_bytes')]
-    values.extend(physical['backing_allocated_bytes'][key] for key in ('data', 'meta'))
-    _require(all(isinstance(value, int) and not isinstance(value, bool) and value >= 0
-                 for value in values), 'Devmapper physical allocation observation differs')
+    verify_pool(decode_json('\n'.join(output)), guest.uuid, owner)
     service = dict(line.split('=', 1) for line in _query(context, guest,
         ['systemctl', 'show', 'continuum-kata-devmapper.service', '--property=ActiveState',
          '--property=Result', '--property=ExecMainStatus']))
@@ -312,22 +283,15 @@ def _postcheck(context, inventory, reference, assets):
                  "Kata containerd runtime or snapshotter differs")
         filesystem = context.selection.config['runtime_filesystem']
         selected = context.selection.config['runtime']
-        _require(all(cri['runtimes'].get(name, {}).get('snapshotter', 'overlayfs')
-                     == (filesystem if name == selected else 'overlayfs')
-                     for name in ('kata-qemu', 'kata-fc', 'runc')),
-                 'Selected Kata or ordinary handler snapshotter differs')
-        live = json.loads("\n".join(_query(context, guest, ["sudo", "-n", "crictl", "info"])))
+        verify_snapshotters(cri['runtimes'], selected, filesystem, live=False)
+        live = decode_json("\n".join(_query(context, guest, ["sudo", "-n", "crictl", "info"])))
         check_containerd_config(live, assets.authority, assets.image("pause").immutable_ref)
         active = live["config"]["containerd"]
         _require(active["snapshotter"] == "overlayfs" and active["defaultRuntimeName"] == "runc"
                  and all(active["runtimes"]["kata-" + name]["runtimeType"]
                          == f"io.containerd.kata-{name}.v2" for name in ("qemu", "fc")),
                  "Active Kata CRI handler or snapshotter differs")
-        _require(all(active['runtimes'].get(name, {}).get('snapshotter', '')
-                     in (('devmapper',) if name == selected and filesystem == 'devmapper'
-                         else ('', 'overlayfs'))
-                     for name in ('kata-qemu', 'kata-fc', 'runc')),
-                 'Active selected Kata or ordinary handler snapshotter differs')
+        verify_snapshotters(active['runtimes'], selected, filesystem, live=True)
         if filesystem == 'devmapper':
             expected_root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
             plugin = config['plugins']['io.containerd.snapshotter.v1.devmapper']

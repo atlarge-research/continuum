@@ -29,10 +29,12 @@ from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration import yaml_io
 from modules.benchmarks.empty import descriptor, runtime, trace
+from modules.benchmarks.empty_kata import devmapper as storage
 from modules.benchmarks.empty_kata import runtime as kata_runtime, trace as kata_trace
 from modules.benchmarks.empty_kata import descriptor as kata_descriptor
 from modules.benchmarks.execution import BenchmarkFailure
 from modules.runtime_dispatch import load_benchmark_runtime
+from tests.unit.kata_fixtures import devmapper_observation
 from tests.unit.kubernetes_fixtures import (
     APPLY_JOB, KUBECTL_APPLY_TRACE, KUBECTL_TRACE, control_options,
 )
@@ -1248,6 +1250,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     return json.dumps(value).encode()
                 process = deepcopy(native)
                 if arm == 'kata-fc':
+                    process['kvm_fds'] = ['anon_inode:kvm-vm', 'anon_inode:kvm-vcpu:0']
                     process['shim_configuration'] = kata_runtime.FC_CONFIG
                     process['vmm'].update(executable=kata_runtime.FC_EXECUTABLE,
                         executable_sha256=kata_runtime.FIRECRACKER_SHA256,
@@ -1317,7 +1320,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         from modules.software.kube_kata.runtime import FIRECRACKER_SHA256
         path = '/firecracker'
         hashes = {path: FIRECRACKER_SHA256, kata_runtime.SHIM: 'b'*64}
-        native = {'boot_id': UID, 'kvm_fds': ['anon_inode:kvm-vm'],
+        native = {'boot_id': UID, 'kvm_fds': ['anon_inode:kvm-vm', 'anon_inode:kvm-vcpu:0'],
             'shim_configuration': '/opt/kata/share/defaults/kata-containers/configuration-fc.toml',
             'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50, 'executable': path,
                 'executable_sha256': FIRECRACKER_SHA256, 'argv': [path, '--id', SID[:32]]},
@@ -1404,27 +1407,21 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
         pool = 'continuum-kata-'+UID.replace('-', '')
         target = '/run/continuum-empty-kata-mount'
         raw = ('mount -t ext4 /dev/mapper/'+pool+'-snap-42 '+target+' -o rw\n').encode()
-        self.assertEqual(kata_runtime.devmapper_mount(raw, pool), (pool+'-snap-42', '42'))
-        self.assertEqual(kata_runtime.devmapper_mount(raw.replace(b'-o rw', b'-o '), pool),
-                         (pool+'-snap-42', '42'))
+        self.assertEqual(storage.mount(raw, pool), pool+'-snap-42')
+        self.assertEqual(storage.mount(raw.replace(b'-o rw', b'-o '), pool),
+                         pool+'-snap-42')
         for bad in (raw+raw, raw.replace(b'ext4', b'xfs'),
                     raw.replace(b'-snap-42', b'-snap-42-evil'),
                     raw.replace(target.encode(), b'/other'),
                     raw.replace(pool.encode(), b'foreign'), raw+b'; touch /tmp/evil'):
             with self.subTest(raw=bad), self.assertRaises(ValueError):
-                kata_runtime.devmapper_mount(bad, pool)
+                storage.mount(bad, pool)
 
     def test_devmapper_readback_joins_exact_snapshot_thin_device_and_current_owned_pool(self):
         worker = SimpleNamespace(vm_id=2, uuid=UID)
         pool = 'continuum-kata-'+UID.replace('-', '')
         owner = 'software.module:kata'
-        helper = ROOT/'roles/resource_manager/kata_containers/files/devmapper.py'
-        observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': UID,
-            'pool_name': pool, 'source_sha256': hashlib.sha256(helper.read_bytes()).hexdigest(),
-            'pool_uuid': 'CONTINUUM-KATA-'+UID.replace('-', '')+'-'+
-                         hashlib.sha256(owner.encode()).hexdigest()[:16],
-            'table': '0 41943040 thin-pool 7:0 7:1 128 32768',
-            'loops': {'meta': {'device': '7:0'}, 'data': {'device': '7:1'}}}
+        observed = devmapper_observation(UID, owner)
         run = kata_runtime._Run(Path('/unused'), SimpleNamespace(), worker, worker, REF,
             PIN['config_digest'], {}, REF, owner, snapshotter='devmapper')
         for fault in (None, 'pool', 'thin', 'guest', 'hash', 'table', 'failed', 'rdev'):
@@ -1436,7 +1433,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                         '/run/continuum-empty-kata-mount', CID))
                     return ('mount -t ext4 /dev/mapper/'+pool+'-snap-42 '
                             '/run/continuum-empty-kata-mount -o \n').encode()
-                if kata_runtime.POOL_HELPER in args:
+                if storage.POOL_HELPER in args:
                     result = deepcopy(observed)
                     if fault == 'guest':
                         result['guest_uuid'] = POD

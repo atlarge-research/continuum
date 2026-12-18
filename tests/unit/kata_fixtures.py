@@ -1,7 +1,9 @@
 """Kata guest identity, storage, packages and scoped runtime fixtures."""
 
+import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 
 
@@ -19,6 +21,34 @@ def helper():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def devmapper_observation(guest_uuid, owner):
+    """Match the worker's helper receipt, backing file identities and kernel loop order."""
+    root = '/var/lib/continuum-kata-devmapper/'+guest_uuid
+    pool = 'continuum-kata-'+guest_uuid.replace('-', '')
+    source_hash = hashlib.sha256(HELPER.read_bytes()).hexdigest()
+    observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': guest_uuid,
+        'pool_name': pool, 'root_path': root,
+        'source_sha256': source_hash,
+        'receipt': {'uid': 0, 'schema_version': 1, 'pool_name': pool, 'owner': owner,
+            'guest_uuid': guest_uuid, 'files': {}}, 'loops': {},
+        'physical': {'filesystem_available_before_bytes': 8*1024**3,
+            'filesystem_available_bytes': 8*1024**3-4096,
+            'backing_allocated_bytes': {'data': 4096, 'meta': 8192}}}
+    for index, (name, size) in enumerate((('meta', 10*1024**3), ('data', 20*1024**3))):
+        observed['receipt']['files'][name] = {
+            'name': name, 'bytes': size, 'device': 42, 'inode': index+100}
+        observed['loops'][name] = {'backing': root+'/'+name, 'bytes': size,
+            'device': '7:'+str(index), 'backing_inode': index+100,
+            'backing_device': f'{os.major(42)}:{os.minor(42)}'}
+    observed['pool_uuid'] = ('CONTINUUM-KATA-'+guest_uuid.replace('-', '')+'-'+
+                             hashlib.sha256(owner.encode()).hexdigest()[:16])
+    observed['table'] = '0 41943040 thin-pool 7:0 7:1 128 32768 0'
+    observed['holders'] = {name: {'device': loop['device'], 'holders': [
+        {'device': '253:0\n', 'kernel_name': 'dm-0', 'name': pool+'\n',
+         'uuid': observed['pool_uuid']+'\n'}]} for name, loop in observed['loops'].items()}
+    return observed
 
 
 def kata_context(owner, arm="kata-qemu", metrics=False):

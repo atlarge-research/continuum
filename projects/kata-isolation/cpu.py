@@ -1,4 +1,4 @@
-"""Generate one R07 overlayfs CPU experiment for the ordinary Continuum CLI."""
+"""Generate one R07 CPU experiment for the ordinary Continuum CLI."""
 
 import argparse
 import json
@@ -10,6 +10,11 @@ import yaml
 
 
 PROJECT = Path(__file__).resolve().parent
+ARMS = {
+    'runc': ('runc', 'overlayfs'),
+    'kata-qemu-overlayfs': ('kata-qemu', 'overlayfs'),
+    'kata-fc-devmapper': ('kata-fc', 'devmapper'),
+}
 
 
 class _Dumper(yaml.SafeDumper):
@@ -21,16 +26,16 @@ class _Dumper(yaml.SafeDumper):
 
 def experiment(case_id, cases):
     """Match the study label to its exact scale and per-worker Pod count."""
-    match = re.fullmatch(r'r07-cpu-(strong|weak)-(runc|kata-qemu-overlayfs)-w([124])', case_id)
+    match = re.fullmatch(r'r07-cpu-(strong|weak)-([a-z-]+)-w([124])', case_id)
     selected = [row for row in cases if row['id'] == case_id]
-    if match is None or len(selected) != 1:
-        raise ValueError(f'Expected one supported overlayfs CPU case: {case_id}')
+    if match is None or match[2] not in ARMS or len(selected) != 1:
+        raise ValueError(f'Expected one supported CPU case: {case_id}')
     case, = selected
     scale, arm, count = match.groups()
-    runtime = arm.removesuffix('-overlayfs')
+    runtime, filesystem = ARMS[arm]
     workers = int(count)
     expected = {'pass': 'cpu', 'scale': scale, 'runtime': runtime,
-                'runtime_filesystem': 'overlayfs', 'workers': workers,
+                'runtime_filesystem': filesystem, 'workers': workers,
                 'pods_per_worker': 8 if scale == 'weak' else 8//workers}
     if any(type(case.get(key)) is not type(value) or case[key] != value
            for key, value in expected.items()):
@@ -61,7 +66,7 @@ def generate(case_id, output_dir):
 def main():
     """Generate an input only. VM admission and execution belong to Continuum."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case_id', help='r07-cpu-{strong,weak}-{runc,kata-qemu-overlayfs}-w{1,2,4}')
+    parser.add_argument('case_id', help='r07-cpu-{strong,weak}-{'+','.join(ARMS)+'}-w{1,2,4}')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     try:

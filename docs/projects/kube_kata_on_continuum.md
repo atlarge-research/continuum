@@ -11,8 +11,8 @@ Under [private software profiles](../guides/configuration_reference.md#file-mode
 | `runtime` | `runtime_filesystem` | Additional requirements and current scope |
 | --- | --- | --- |
 | `runc` | `overlayfs` | Omit `kata_artifact` and Jaeger. Supports the selected stress and Wasm routes. No `empty_kata` workload. |
-| `kata-qemu` | `overlayfs` | Kata archive, nested KVM and Jaeger. `empty_kata` allows one or 100 applications. R07 capacity uses its own procedure. |
-| `kata-qemu` or `kata-fc` | `devmapper` | Same extra inputs and a [guest-owned thin pool](#br23-devmapper-startup-cases). Only one application for `empty_kata`. Firecracker requires devmapper. |
+| `kata-qemu` | `overlayfs` | Kata archive, nested KVM and Jaeger. `empty_kata` allows one or 100 applications. Supports R07 CPU and capacity. |
+| `kata-qemu` or `kata-fc` | `devmapper` | Same extra inputs and a [guest-owned thin pool](#br23-devmapper-startup-cases). Only one application for `empty_kata`. Firecracker requires devmapper and also supports the [R07 CPU procedure](kata-isolation.md#cpu-pilot). |
 
 Use the [Kata 3.1.3 x86_64 archive](https://github.com/kata-containers/kata-containers/releases/download/3.1.3/kata-static-3.1.3-x86_64.tar.xz) from the tag resolving to `ee57732fe08504773b1b5474f2248834ae1fbd66`. Verify 149,377,196 bytes and the computed acquisition hash. The upstream release provided no publisher checksum. [SCOPE](../development/rework_release_handoff.md) `kata-3.1.3-jaeger1.47-inputs-20261117/` retains the metadata, archive and Jaeger 1.47 Linux/AMD64 evidence. Merge this fragment into the module’s `config` and keep one complete `image_pins` mapping.
 

@@ -2,6 +2,7 @@
 # pylint: disable=missing-function-docstring,import-outside-toplevel,protected-access
 
 from copy import deepcopy
+from dataclasses import replace
 import io
 import hashlib
 import json
@@ -403,9 +404,24 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertEqual(declaration.target_vm_ids, (2,))
             from modules.benchmarks.stress.descriptor import resolve_options
             for mutation in ({'pods': 4}, {'stress_app_timeout': True},
-                             {'runtime': 'kata-fc'}, {'limits': {'cpu': 1}}):
+                             {'runtime': 'kata'}, {'runtime': []}, {'limits': {'cpu': 1}}):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     resolve_options({**locked.experiment.benchmark.config, **mutation}, 'x', 'y')
+
+    def test_firecracker_software_admits_only_the_supported_stress_protocol(self):
+        from modules.runtime_dispatch import load_software_runtimes
+        with tempfile.TemporaryDirectory() as tmp:
+            locked = prepared(Path(tmp), runtime='kata-fc')
+            selected = locked.experiment.benchmark
+            self.assertEqual(len(load_software_runtimes(
+                locked.experiment, locked.plan, repo_root=ROOT)), 1)
+            foreign = replace(selected.descriptor, name='foreign')
+            for other in (replace(selected, descriptor=foreign),
+                          replace(selected, config={**selected.config, 'pods': 16}),
+                          replace(selected, config={**selected.config, 'runtime': 'kata-qemu'})):
+                with self.subTest(other=other.descriptor.name), self.assertRaises(ValueError):
+                    load_software_runtimes(replace(locked.experiment, benchmark=other),
+                                           locked.plan, repo_root=ROOT)
 
     def test_request_preserves_baked_command_timeout_and_absent_resources(self):
         from modules.benchmarks.stress import runtime
@@ -442,7 +458,9 @@ class StressRuntimeTests(unittest.TestCase):
                 self._exercise_jobs(workers, total)
 
     def test_kata_selection_reaches_both_jobs_and_portable_result(self):
-        self._exercise_jobs(1, 8, arm='kata-qemu')
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(arm=arm):
+                self._exercise_jobs(1, 8, arm=arm)
 
     def _exercise_jobs(self, workers, total, *, arm='runc'):
         from modules.benchmarks.stress import runtime
@@ -507,7 +525,7 @@ class StressRuntimeTests(unittest.TestCase):
                 index = int(cid, 16)-10
                 run.cri[uid] = {'container_id': cid, 'sandbox_id': f'{100+index:064x}'}
                 pid = 500+index//workers
-                if arm == 'kata-qemu':
+                if arm != 'runc':
                     guest = run.hosts[run.assigned[uid]]
                     run.processes[uid] = {'boot_id': boots[guest.vm_id],
                                           'vmm': {'pid': pid, 'start_ticks': 50},
@@ -550,7 +568,7 @@ class StressRuntimeTests(unittest.TestCase):
                 gone = json.loads(kwargs['payload'])
                 count = 1 if run.warming else total//workers
                 expected = list(range(500, 500+count))
-                if arm == 'kata-qemu':
+                if arm != 'runc':
                     expected.extend(range(600, 600+count))
                 self.assertEqual(sorted(row['pid'] for row in gone['processes']), expected)
                 checked.append((guest.vm_id, count))
@@ -576,15 +594,15 @@ class StressRuntimeTests(unittest.TestCase):
                   patch.object(run, 'kube', side_effect=kube),
                   patch.object(run, 'bind', side_effect=bind),
                   patch.object(run, '_bind_kata', side_effect=kata_batch) as batch,
-                  patch.object(runtime.kata_cpu.KataQemu, 'from_software',
-                               return_value=SimpleNamespace(class_uid=None)) as software,
+                  patch.object(runtime.kata_cpu.KataRuntime, 'from_software', return_value=(
+                      SimpleNamespace(class_uid=None, runtime=arm))) as software,
                   patch.object(run, '_runtime_identity', side_effect=identity),
                   patch.object(run, '_collect_log') as logs,
                   patch.object(run, 'command', side_effect=command),
                   patch.object(runtime.time, 'sleep', side_effect=wait) as sleep):
                 evidence = runtime.run_benchmark(locked.experiment, locked.plan, None, None,
                                                  (), None, run.directory)
-            if arm == 'kata-qemu':
+            if arm != 'runc':
                 software.assert_called_once_with(locked.experiment, locked.plan, (), None)
                 self.assertEqual(batch.call_count, workers*2)
             else:
@@ -614,7 +632,7 @@ class StressRuntimeTests(unittest.TestCase):
         self.assertEqual(len(creates), 2)
         for request, prefix in zip(creates, ('warmup-', ''), strict=True):
             spec = request['spec']['template']['spec']
-            self.assertEqual(spec.get('runtimeClassName'), arm if arm == 'kata-qemu' else None)
+            self.assertEqual(spec.get('runtimeClassName'), arm if arm != 'runc' else None)
             path = run.directory/'benchmark'/(prefix+'runtime-proof.json')
             self.assertEqual(json.loads(path.read_bytes())[arm].keys(), run.hosts.keys())
         self.assertNotEqual(creates[0]['metadata']['name'], creates[1]['metadata']['name'])

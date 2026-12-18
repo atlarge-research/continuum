@@ -6,7 +6,6 @@
 from dataclasses import replace
 import hashlib
 import json
-import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -19,9 +18,10 @@ from infrastructure.qemu import qemu
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from modules.runtime_dispatch import load_software_runtimes, software_action_groups
+from modules.software.kube_kata.storage import verify_pool
 from modules.software.kubecontrol.node_artifact import NodeArtifact
 from resource_manager.owned_plan import build_plan
-from tests.unit.kata_fixtures import kata_context, kata_query
+from tests.unit.kata_fixtures import devmapper_observation, kata_context, kata_query
 from tests.unit.kubernetes_fixtures import kata_options
 from tests.unit.node_artifact_fixtures import node_archive, save_manifest
 
@@ -86,7 +86,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
             descriptor.DESCRIPTOR.resolve_options({**kata_options('runc'),
                 'runtime_filesystem': 'devmapper'}, 'x', 'config')
 
-    def test_normal_software_dispatch_rejects_firecracker_benchmark_before_effects(self):
+    def test_normal_software_dispatch_rejects_unspecified_firecracker_benchmark(self):
         _descriptor, runtime = self.modules()
         for arm in ('runc', 'kata-qemu', 'kata-fc'):
             experiment, lock = self.resolved(arm)
@@ -498,25 +498,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
     def test_devmapper_native_readback_requires_owned_pool_service_and_loaded_plugin(self):
         _fixture, runtime, context = kata_context(self)
         guest = context.targets[1][1]
-        root = '/var/lib/continuum-kata-devmapper/'+guest.uuid
-        owner = 'software.module:'+context.selection.id
-        pool = 'continuum-kata-'+guest.uuid.replace('-', '')
-        source_hash = hashlib.sha256((ROOT/
-            'roles/resource_manager/kata_containers/files/devmapper.py').read_bytes()).hexdigest()
-        observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': guest.uuid,
-            'pool_name': pool, 'root_path': root,
-            'source_sha256': source_hash,
-            'receipt': {'uid': 0, 'schema_version': 1, 'pool_name': pool, 'owner': owner,
-                'guest_uuid': guest.uuid, 'files': {}}, 'loops': {},
-            'physical': {'filesystem_available_before_bytes': 8*1024**3,
-                'filesystem_available_bytes': 8*1024**3-4096,
-                'backing_allocated_bytes': {'data': 4096, 'meta': 8192}}}
-        for index, (name, size) in enumerate((('data', 20*1024**3), ('meta', 10*1024**3))):
-            observed['receipt']['files'][name] = {
-                'name': name, 'bytes': size, 'device': 42, 'inode': index+100}
-            observed['loops'][name] = {'backing': root+'/'+name, 'bytes': size,
-                'device': '7:'+str(index), 'backing_inode': index+100,
-                'backing_device': f'{os.major(42)}:{os.minor(42)}'}
+        observed = devmapper_observation(guest.uuid, 'software.module:'+context.selection.id)
         output = [[json.dumps(observed)],
                   ['ActiveState=active', 'Result=success', 'ExecMainStatus=0'],
                   ['Requires=continuum-kata-devmapper.service',
@@ -543,6 +525,35 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                     mock.patch.object(runtime, 'retained_query', side_effect=values), \
                     self.assertRaises(ValueError):
                 runtime._pool_readback(context, guest)
+
+    def test_devmapper_helper_rejects_mismatched_pool_and_aliased_backing(self):
+        _fixture, _runtime, context = kata_context(self)
+        guest = context.targets[1][1]
+        owner = 'software.module:'+context.selection.id
+        for fault in ('owner', 'schema', 'loop', 'backing', 'inode', 'table', 'uuid', None):
+            observed = devmapper_observation(guest.uuid, owner)
+            loops, receipt = observed['loops'], observed['receipt']
+            if fault == 'owner':
+                receipt['owner'] = 'software.module:foreign'
+            elif fault == 'schema':
+                receipt['schema_version'] = True
+            elif fault == 'loop':
+                loops['meta']['device'] = loops['data']['device']
+                observed['table'] = observed['table'].replace('7:0', '7:1')
+            elif fault == 'backing':
+                loops['meta']['backing'] = loops['data']['backing']
+            elif fault == 'inode':
+                loops['data']['backing_inode'] = receipt['files']['data']['inode'] = 100
+            elif fault == 'table':
+                observed['table'] = observed['table'].replace('7:0 7:1', '7:1 7:0')
+            elif fault == 'uuid':
+                observed['pool_uuid'] += '-other'
+            else:
+                observed['table'] = observed['table'].removesuffix(' 0')
+                verify_pool(observed, guest.uuid, owner)
+                continue
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                verify_pool(observed, guest.uuid, owner)
 
     def test_plugin_warning_policy_is_exact_worker_query_only(self):
         _fixture, runtime, context = kata_context(self)
@@ -579,7 +590,7 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
         for fault in ('firecracker', 'jailer', 'path', 'jailer_path', 'kernel', 'image',
                       'rootfs_type', 'block_device_driver', 'written-selected',
                       'written-other', 'written-runc', 'loaded-selected', 'loaded-other',
-                      'loaded-runc', 'not-executable'):
+                      'loaded-runc', 'written-extra', 'loaded-extra', 'not-executable'):
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 self._devmapper_case('kata-fc', fault)
 
@@ -625,9 +636,10 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                     output = [line.replace('runtime_type="io.containerd.kata-qemu.v2"',
                         'runtime_type="io.containerd.kata-qemu.v2"\nsnapshotter="devmapper"')
                         for line in output]
-                if fault == 'written-runc':
-                    output += ['[plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc]',
-                               'snapshotter="devmapper"']
+                if fault in ('written-runc', 'written-extra'):
+                    handler = 'runc' if fault == 'written-runc' else 'extra'
+                    section = 'plugins."io.containerd.grpc.v1.cri".containerd.runtimes.'
+                    output += ['['+section+handler+']', 'snapshotter="devmapper"']
                 guest = args[1]
                 output.extend(['[plugins."io.containerd.snapshotter.v1.devmapper"]',
                     'async_remove=false', 'base_image_size="10GB"', 'discard_blocks=true',
@@ -640,8 +652,10 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                     'devmapper'
                 if fault == 'loaded-selected':
                     routes[arm]['snapshotter'] = 'overlayfs'
-                if fault in ('loaded-other', 'loaded-runc'):
-                    routes['kata-qemu' if fault == 'loaded-other' else 'runc'] = {
+                if fault in ('loaded-other', 'loaded-runc', 'loaded-extra'):
+                    handler = ('kata-qemu' if fault == 'loaded-other'
+                               else fault.removeprefix('loaded-'))
+                    routes[handler] = {
                         'runtimeType': 'io.containerd.kata-qemu.v2', 'snapshotter': 'devmapper'}
                 output = [json.dumps(document)]
             return output

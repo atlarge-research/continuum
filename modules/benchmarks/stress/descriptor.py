@@ -8,6 +8,7 @@ from input.configuration.descriptor_discovery import (
 from input.configuration.image_requirements import ImageDeclaration
 from resource_manager.owned_plan import ModuleInvocation
 
+FILESYSTEMS = {'runc': 'overlayfs', 'kata-qemu': 'overlayfs', 'kata-fc': 'devmapper'}
 TOTALS = {1: (8,), 2: (8, 16), 4: (8, 32)}
 IMAGE_PIN = {'source_ref': 'docker.io/ansk/empty@sha256:'
              '77279690bb0e6163ac4065317a655649dbffc2f1961a4b1408e61cadd592fa9f',
@@ -20,11 +21,12 @@ def resolve_options(options, path, key):
     values = {name: value for name, value in options.items() if name != 'image_pins'}
     if set(values) != {'runtime', 'pods', 'stress_app_timeout'}:
         raise ValueError('stress requires runtime, pods and stress_app_timeout')
-    if (values['runtime'] not in ('runc', 'kata-qemu') or not isinstance(values['pods'], int)
-            or values['pods'] not in (8, 16, 32)
+    if not isinstance(values['runtime'], str) or values['runtime'] not in FILESYSTEMS:
+        raise ValueError('stress requires runc, kata-qemu or kata-fc')
+    if (not isinstance(values['pods'], int) or values['pods'] not in (8, 16, 32)
             or not isinstance(values['stress_app_timeout'], int)
             or values['stress_app_timeout'] != 60):
-        raise ValueError('stress requires 8, 16 or 32 runc or kata-qemu Pods and a 60s timeout')
+        raise ValueError('stress requires 8, 16 or 32 Pods and a 60s timeout')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {role: dict(pin) if isinstance(pin, Mapping) else pin

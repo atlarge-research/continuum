@@ -27,7 +27,7 @@ from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution
 from modules.benchmarks.empty import trace as raw_trace
-from modules.benchmarks.empty_kata import clock_witness
+from modules.benchmarks.empty_kata import clock_witness, devmapper
 from modules.benchmarks.empty_kata import trace
 from modules.benchmarks.empty_kata import timing_inputs
 from modules.benchmarks.empty_kata import resource_producer
@@ -40,7 +40,7 @@ from modules.infrastructure.qemu.runtime import Deployment
 from modules.software.kube_kata.artifact import WITNESS_EXECUTABLE, WITNESS_SHA256, verify_archive
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
 from modules.software.kube_kata import metrics as kata_metrics
-from modules.software.kube_kata.runtime import FIRECRACKER_SHA256, POOL_HELPER
+from modules.software.kube_kata.runtime import FIRECRACKER_SHA256
 from modules.software.kubecontrol.runtime import (
     accept_kubectl_apply_stderr, accept_kubectl_trace_stderr,
 )
@@ -55,7 +55,6 @@ CONTAINERD = '/run/containerd/containerd.sock'
 FIRECRACKER = '/opt/kata/bin/firecracker'
 FC_EXECUTABLE = '/firecracker'
 FC_CONFIG = '/opt/kata/share/defaults/kata-containers/configuration-fc.toml'
-MOUNT_TARGET = '/run/continuum-empty-kata-mount'
 ROLES = ('protocol.json', 'warmup.completed.json', 'measured.completed.json',
          'runtime-proof.json', 'trace-proof.json', 'commands.jsonl')
 HUNDRED_ROLES = ROLES+('worker-capacity.json', 'measured.snapshots.json', 'measured.cleanup.json',
@@ -103,7 +102,8 @@ def _ctr_registry_warnings(arguments, stderr, *, snapshotter='overlayfs'):
                or len(tail) == 5 and tail[:4] == ('snapshots', '--snapshotter', snapshotter, 'info')
                and isinstance(tail[4], str) and bool(tail[4])
                or snapshotter == 'devmapper' and len(tail) == 6
-               and tail[:5] == ('snapshots', '--snapshotter', 'devmapper', 'mounts', MOUNT_TARGET)
+               and tail[:5] == ('snapshots', '--snapshotter', 'devmapper', 'mounts',
+                                devmapper.MOUNT_TARGET)
                and isinstance(tail[5], str) and bool(tail[5])
                or tail == ('tasks', 'list'))
     if not command or not stderr.endswith(b'\n') or b'\r' in stderr:
@@ -283,6 +283,13 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shi
     trace.require(native['shim_configuration'] == configuration,
                   'Current shim configuration differs')
     if runtime == 'kata-fc':
+        fds = native['kvm_fds']
+        trace.require(isinstance(fds, list) and all(isinstance(fd, str) for fd in fds)
+                      and fds.count('anon_inode:kvm-vm') == 1
+                      and any(fd.startswith('anon_inode:kvm-vcpu:') for fd in fds)
+                      and all(fd in ('/dev/kvm', 'anon_inode:kvm-vm')
+                              or re.fullmatch(r'anon_inode:kvm-vcpu:[0-9]+', fd) for fd in fds),
+                      'Firecracker KVM descriptors differ')
         args = vmm['argv']
         trace.require(args.count('--id') == 1 and args.index('--id')+1 < len(args)
                       and args[args.index('--id')+1] == sid[:32],
@@ -290,80 +297,105 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shi
     return native
 
 
-def devmapper_mount(raw, pool):
-    """Parse one ctr printMounts record; the printed mount is never executed."""
-    text = raw.decode('ascii')
-    trace.require(text.endswith('\n') and len(text.splitlines()) == 1 and len(raw) <= 4096,
-                  'Devmapper mount record differs')
-    fields = shlex.split(text)
-    trace.require(len(fields) in (6, 7) and fields[:3] == ['mount', '-t', 'ext4']
-                  and fields[4:6] == [MOUNT_TARGET, '-o']
-                  and (len(fields) == 6 or re.fullmatch(r'[a-zA-Z0-9_=,.-]+', fields[6])),
-                  'Devmapper mount shape differs')
-    match = re.fullmatch(re.escape('/dev/mapper/'+pool)+r'-snap-([1-9][0-9]*)', fields[3])
-    trace.require(match is not None, 'Devmapper mount source differs')
-    return pool+'-snap-'+match[1], match[1]
-
-
-def qemu_configuration(raw):
-    """Check the observed QEMU configuration before comparing its digest across reads."""
+def configuration_digest(raw, runtime):
+    """Check the selected hypervisor before comparing its digest across reads."""
     trace.require(len(raw) <= 65536, 'Kata configuration exceeds its bound')
     config = tomllib.loads(raw.decode())
-    trace.require(config['hypervisor']['qemu']['path'] == QEMU
-                  and config['runtime']['enable_tracing'] is True, 'QEMU config differs')
+    hypervisor, path = {'kata-qemu': ('qemu', QEMU), 'kata-fc': ('firecracker', FIRECRACKER)}[
+        runtime]
+    trace.require(config['hypervisor'][hypervisor]['path'] == path
+                  and config['runtime']['enable_tracing'] is True, 'Kata config differs')
     return hashlib.sha256(raw).hexdigest()
 
 
-def _binding_output(record, expected):
-    trace.require(record['argv'] == expected and isinstance(record['returncode'], int)
-                  and not isinstance(record['returncode'], bool)
-                  and record['returncode'] == 0 and not record.get('cleanup_errors'),
-                  'Native batch command identity or completion differs')
-    error = base64.b64decode(record['stderr'], validate=True)
-    trace.require(not error or _ctr_registry_warnings(('sudo', '-n', *expected), error),
-                  'Unexpected Kata native batch stderr')
-    return decode_json(base64.b64decode(record['stdout'], validate=True))
+def _binding_reader(commands, count, snapshotter):
+    """Consume native records in their exact order and check both streams."""
+    trace.require(isinstance(commands, list) and len(commands) == count,
+                  'Native Kata command count differs')
+    records = iter(commands)
+
+    def read(arguments):
+        record = next(records)
+        trace.require(set(record) == {'argv', 'returncode', 'stdout', 'stderr'}
+                      and record['argv'] == list(arguments)
+                      and isinstance(record['returncode'], int)
+                      and not isinstance(record['returncode'], bool)
+                      and record['returncode'] == 0,
+                      'Native batch command identity or completion differs')
+        error = base64.b64decode(record['stderr'], validate=True)
+        trace.require(not error or _ctr_registry_warnings(
+            ('sudo', '-n', *arguments), error, snapshotter=snapshotter),
+            'Unexpected Kata native batch stderr')
+        return base64.b64decode(record['stdout'], validate=True)
+
+    return read
 
 
-def _qemu_binding(row, reference):
-    commands, cid, sid = row['commands'], row['cid'], row['sid']
-    trace.require(len(commands) == 6 and trace.CID.fullmatch(sid),
-                  'Native Kata command count or sandbox differs')
-    record = _binding_output(commands[0], ['crictl', 'inspect', '-o', 'json', cid])
-    sandbox = _binding_output(commands[1], ['crictl', 'inspectp', '-o', 'json', sid])
+def _binding(row, reference, pool):
+    cid, sid = row['cid'], row['sid']
+    trace.require(set(row) == {'cid', 'sid', 'commands'} and trace.CID.fullmatch(sid),
+                  'Native Kata sandbox differs')
+    runtime, filesystem, count = (('kata-fc', 'devmapper', 14) if pool is not None
+                                  else ('kata-qemu', 'overlayfs', 6))
+    read = _binding_reader(row['commands'], count, filesystem)
+    record = decode_json(read(('crictl', 'inspect', '-o', 'json', cid)))
+    sandbox = decode_json(read(('crictl', 'inspectp', '-o', 'json', sid)))
     trace.require(record['info']['sandboxID'] == sid, 'Native sandbox differs from inspect')
-    prefix = ['ctr', '--address', CONTAINERD, '-n', 'k8s.io']
+    prefix = ('ctr', '--address', CONTAINERD, '-n', 'k8s.io')
+    snapshots = prefix+('snapshots', '--snapshotter', filesystem)
     containers = {}
-    for index, identifier in ((2, sid), (4, cid)):
-        info = _binding_output(commands[index], prefix+['containers', 'info', identifier])
+    for identifier in (sid, cid):
+        info = decode_json(read(prefix+('containers', 'info', identifier)))
+        key = info['SnapshotKey']
         trace.require(info['ID'] == identifier
-                      and info['Runtime']['Name'] == 'io.containerd.kata-qemu.v2'
-                      and info['Snapshotter'] == 'overlayfs'
-                      and isinstance(info['SnapshotKey'], str) and info['SnapshotKey'],
+                      and info['Runtime']['Name'] == f'io.containerd.{runtime}.v2'
+                      and info['Snapshotter'] == filesystem and isinstance(key, str) and key
+                      and (pool is None or key == identifier),
                       'Container runtime/snapshot binding differs')
         if identifier == cid:
             trace.require(info['Image'] == reference, 'Current image differs')
-        snapshot = _binding_output(commands[index+1], prefix+[
-            'snapshots', '--snapshotter', 'overlayfs', 'info', info['SnapshotKey']])
+        snapshot = decode_json(read(snapshots+('info', key)))
         containers[identifier] = {'container': info, 'snapshot': snapshot}
+        if pool is not None:
+            trace.require(snapshot['Kind'] == 'Active' and snapshot['Name'] == key
+                          and snapshot['Labels'].get('containerd.io/snapshot/devmapper/fstype')
+                          == 'ext4', 'Devmapper snapshot differs')
+            raw = read(snapshots+('mounts', devmapper.MOUNT_TARGET, key))
+            device = devmapper.mount(raw, pool['pool_name'])
+            containers[identifier]['devmapper'] = devmapper.mapping(read, device,
+                                                                     pool['pool_device'])
     return record, sandbox, containers
 
 
-def qemu_bindings(command, worker, cids, boot, reference):
+def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu', owner=None):
     """Read the exact CRI, container and snapshot commands for one worker in order."""
-    trace.require(1 <= len(cids) <= 16 and len(set(cids)) == len(cids)
-                  and all(trace.CID.fullmatch(cid) for cid in cids), 'Kata batch IDs differ')
+    fc = runtime == 'kata-fc'
+    trace.require(runtime in ('kata-fc', 'kata-qemu') and 1 <= len(cids) <= (8 if fc else 16)
+                  and len(set(cids)) == len(cids) and all(trace.CID.fullmatch(cid) for cid in cids),
+                  'Kata batch IDs differ')
+    program = devmapper.batch_program(owner, worker.uuid) if fc else (trace.BINDINGS,)
     document = decode_json(command(worker,
-        ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.BINDINGS),
+        ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', *program),
         payload=canonical_json({'cids': cids}), timeout=45))
     trace.require(document.get('boot_id') == boot, 'Native Kata worker boot changed')
-    trace.require('error_type' not in document, 'Native Kata identity batch failed')
+    keys = {'boot_id', 'containers', 'configuration'}
+    trace.require(set(document) == (keys | {'pool'} if fc else keys),
+                  'Native Kata identity batch failed')
     rows = document['containers']
     trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
     trace.require(len(set(cids+[row['sid'] for row in rows])) == 2*len(cids),
                   'Kata batch reused a sandbox or container')
-    digest = qemu_configuration(base64.b64decode(document['configuration'], validate=True))
-    return digest, [_qemu_binding(row, reference) for row in rows]
+    raw = base64.b64decode(document['configuration'], validate=True)
+    digest = configuration_digest(raw, runtime)
+    pool = None
+    if fc:
+        read = _binding_reader(document['pool'], 3, 'devmapper')
+        observed, number = devmapper.inspect_pool(read, worker.uuid, owner)
+        # Compare stable ownership across reads. Allocation counters change during the Job.
+        pool = {key: observed[key] for key in ('owner', 'guest_uuid', 'pool_name', 'pool_uuid',
+                'source_sha256', 'receipt', 'loops', 'table')}
+        pool['pool_device'] = number
+    return digest, [_binding(row, reference, pool) for row in rows], pool
 
 
 @dataclass
@@ -720,68 +752,21 @@ class _Run:
         self.save('runtime-proof.json', canonical_json(self.proof))
 
     def devmapper(self, key):
-        """Join the current snapshot mount to its thin device and inspected owned guest pool."""
-        prefix = ('sudo', '-n', 'ctr', '--address', CONTAINERD, '-n', 'k8s.io')
-        pool = 'continuum-kata-'+self.worker.uuid.replace('-', '')
-        mount = self.command(self.worker, prefix+('snapshots', '--snapshotter', 'devmapper',
-                                                'mounts', MOUNT_TARGET, key))
-        device, _snapshot_id = devmapper_mount(mount, pool)
-        observed = json.loads(self.command(self.worker,
-            ('sudo', '-n', '/usr/bin/python3', POOL_HELPER, 'inspect',
-             '--owner', self.software_owner, '--guest-uuid', self.worker.uuid)))
-        source = (Path(__file__).resolve().parents[3]
-                  /'roles/resource_manager/kata_containers/files/devmapper.py')
-        pool_uuid = ('CONTINUUM-KATA-'+self.worker.uuid.replace('-', '')+'-'+
-                     hashlib.sha256(self.software_owner.encode()).hexdigest()[:16])
-        trace.require(observed['status_result'] == 'verified'
-                      and observed['owner'] == self.software_owner
-                      and observed['guest_uuid'] == self.worker.uuid
-                      and observed['pool_name'] == pool and observed['pool_uuid'] == pool_uuid
-                      and observed['source_sha256'] == hashlib.sha256(
-                          source.read_bytes()).hexdigest(),
-                      'Current owned devmapper pool identity differs')
-        expected = ['0', str(20*1024**3//512), 'thin-pool',
-                    observed['loops']['meta']['device'], observed['loops']['data']['device'],
-                    '128', '32768']
-        trace.require(observed['table'].split() in (expected, expected+['0']),
-                      'Inspected devmapper pool table differs')
-        info = self.command(self.worker, ('sudo', '-n', 'dmsetup', 'info', '-c', '--noheadings',
-            '--separator', '|', '-o', 'name,major,minor,uuid', pool)).decode().strip().split('|')
-        trace.require(len(info) == 4 and info[0] == pool and info[3] == pool_uuid
-                      and all(re.fullmatch(r'[0-9]+', item) for item in info[1:3]),
-                      'Current devmapper pool device differs')
-        table = self.command(self.worker,
-            ('sudo', '-n', 'dmsetup', 'table', pool)).decode().strip()
-        trace.require(table == observed['table'], 'Current devmapper pool table differs')
-        thin = self.command(self.worker,
-            ('sudo', '-n', 'dmsetup', 'table', device)).decode().split()
-        trace.require(len(thin) == 5 and thin[0] == '0'
-                      and re.fullmatch(r'[1-9][0-9]*', thin[1])
-                      and thin[2:4] == ['thin', info[1]+':'+info[2]]
-                      and re.fullmatch(r'[1-9][0-9]*', thin[4]),
-                      'Current devmapper thin mapping differs')
-        device_info = self.command(self.worker, ('sudo', '-n', 'dmsetup', 'info', '-c',
-            '--noheadings', '--separator', '|', '-o', 'name,major,minor', device))
-        fields = device_info.decode().strip().split('|')
-        trace.require(len(fields) == 3 and fields[0] == device
-                      and all(re.fullmatch(r'[0-9]+', item) for item in fields[1:]),
-                      'Current devmapper snapshot device differs')
-        stat = self.command(self.worker, ('sudo', '-n', '/usr/bin/stat', '-L',
-            '--format=%F:%t:%T', '/dev/mapper/'+device)).decode().strip().split(':')
-        trace.require(len(stat) == 3 and stat[0] == 'block special file'
-                      and all(re.fullmatch(r'[0-9a-f]+', item) for item in stat[1:])
-                      and [int(item, 16) for item in stat[1:]]
-                      == [int(item) for item in fields[1:]],
-                      'Current devmapper source block identity differs')
-        return {'device': '/dev/mapper/'+device, 'thin_id': thin[4], 'thin_table': thin,
-                'device_number': fields[1]+':'+fields[2],
-                'pool_device': info[1]+':'+info[2], 'pool': observed}
+        """Join the one-Pod mount to the same inspected pool as a grouped worker read."""
+        def read(arguments):
+            return self.command(self.worker, ('sudo', '-n', *arguments))
+
+        raw = read(('ctr', '--address', CONTAINERD, '-n', 'k8s.io', 'snapshots',
+                    '--snapshotter', 'devmapper', 'mounts', devmapper.MOUNT_TARGET, key))
+        device = devmapper.mount(raw, 'continuum-kata-'+self.worker.uuid.replace('-', ''))
+        observed, number = devmapper.inspect_pool(read, self.worker.uuid, self.software_owner)
+        return {**devmapper.mapping(read, device, number), 'pool': observed}
 
     def bind_batch(self, pending):
         """Bind at most sixteen current Pods using the fixed native read batch."""
         cids = [cid for _pod, cid in pending]
-        config_digest, rows = qemu_bindings(self.command, self.worker, cids, self.boot,
-                                           self.reference)
+        config_digest, rows, _ = live_bindings(self.command, self.worker, cids, self.boot,
+                                               self.reference)
         parsed, pids = [], []
         existing = tuple(self.proofs.values())
         known_cids = {proof['current']['container_id'] for proof in existing}
