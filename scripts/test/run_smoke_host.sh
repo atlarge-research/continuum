@@ -33,8 +33,11 @@ fi
 SCENARIO="${1:-infra_one_vm}"
 MANIFEST_PATH=""
 DELETE_REQUEST=""
+LAUNCH=""
 case "$SCENARIO" in
-  phase_smoke_matrix|operational_regression|infra_one_vm|software_k8s_two_vm|network_netperf_two_vm|benchmark_k8s_resume*|network_validation|qemu_k8s_nobench_parity)
+  phase_smoke_matrix|operational_regression|infra_one_vm|software_k8s_two_vm|network_netperf_two_vm|benchmark_k8s_resume|\
+  benchmark_k8s_resume_infra|benchmark_k8s_resume_software|benchmark_k8s_resume_application|network_validation|qemu_k8s_nobench_parity)
+    LAUNCH=1
     if [ "$#" -gt 0 ]; then shift; fi
     while [ "$#" -gt 0 ]; do
       case "$1" in
@@ -77,7 +80,6 @@ VENV_BIN=$(dirname -- "$PYTHON_BIN")
 LIBVIRT_URI="${LIBVIRT_DEFAULT_URI:-qemu:///system}"
 QEMU_BRIDGE_NAME="${CONTINUUM_QEMU_BRIDGE_NAME:-}"
 QEMU_BRIDGE_GATEWAY="${CONTINUUM_QEMU_BRIDGE_GATEWAY:-}"
-SUITE=""
 
 invalid_name_pattern() {
   case "$1" in
@@ -416,64 +418,7 @@ require_runner_python() {
   "$PYTHON_BIN" -I -B -c 'import sys; sys.exit(0 if sys.version_info[:2] == (3, 12) else "Continuum launcher requires Python 3.12")'
 }
 
-run_child_scenarios() {
-  for child_scenario in "$@"; do
-    printf '\n=== Running smoke scenario: %s ===\n' "$child_scenario"
-    if [ -n "$MANIFEST_PATH" ]; then
-      sh "$0" "$child_scenario" --manifest "$MANIFEST_PATH"
-    else
-      sh "$0" "$child_scenario"
-    fi
-  done
-}
-
 case "$SCENARIO" in
-  phase_smoke_matrix)
-    for child_scenario in infra_one_vm software_k8s_two_vm network_netperf_two_vm; do
-      printf '\n=== Running smoke scenario: %s ===\n' "$child_scenario"
-      if [ -n "$MANIFEST_PATH" ]; then
-        sh "$0" "$child_scenario" --delete-on-exit --manifest "$MANIFEST_PATH"
-      else
-        sh "$0" "$child_scenario" --delete-on-exit
-      fi
-    done
-    exit 0
-    ;;
-  operational_regression)
-    read -r CONTINUUM_OPERATIONAL_PASS < /proc/sys/kernel/random/uuid
-    export CONTINUUM_OPERATIONAL_PASS
-    run_child_scenarios phase_smoke_matrix benchmark_k8s_resume
-    exit 0
-    ;;
-  infra_one_vm)
-    CONFIG="configs/experiments/smoke/infra_one_vm.yaml"
-    BASE_PATH="$BASE_ROOT/infra_one_vm"
-    ;;
-  software_k8s_two_vm)
-    CONFIG="configs/experiments/smoke/software_k8s_two_vm.yaml"
-    BASE_PATH="$BASE_ROOT/software_k8s_two_vm"
-    ;;
-  network_netperf_two_vm)
-    CONFIG="configs/experiments/smoke/network_netperf_two_vm.yaml"
-    BASE_PATH="$BASE_ROOT/network_netperf_two_vm"
-    ;;
-  benchmark_k8s_resume_infra)
-    CONFIG="configs/experiments/benchmark_smoke/01_infra_k8s_three_vm.yaml"
-    BASE_PATH="$BASE_ROOT/benchmark_k8s_resume"
-    ;;
-  benchmark_k8s_resume_software)
-    CONFIG="configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml"
-    BASE_PATH="$BASE_ROOT/benchmark_k8s_resume"
-    ;;
-  benchmark_k8s_resume_application)
-    CONFIG="configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml"
-    BASE_PATH="$BASE_ROOT/benchmark_k8s_resume"
-    ;;
-  benchmark_k8s_resume|network_validation|qemu_k8s_nobench_parity)
-    SUITE=$SCENARIO
-    if [ "$SCENARIO" = "benchmark_k8s_resume" ]; then SUITE=benchmark_smoke; fi
-    BASE_PATH="$BASE_ROOT/$SCENARIO"
-    ;;
   release-artifact-audit)
     require_runner_python
     shift
@@ -487,42 +432,28 @@ case "$SCENARIO" in
     exec env -i HOME="$HOME" PATH="$VENV_BIN:$SAFE_PATH" PYTHONPATH=. \
       "$PYTHON_BIN" -B scripts/test/run_tests.py "$@"
     ;;
-  *)
-    echo "Unsupported smoke scenario: $SCENARIO" >&2
-    echo "See docs/guides/smoke_runner_isolation.md for supported commands." >&2
-    exit 2
-    ;;
 esac
 
-require_runner_python
-TEST_RESULTS_DIR="$BASE_PATH/.continuum/test_results"
-MPLCONFIGDIR_PATH="$BASE_ROOT/.cache/$SCENARIO/mplconfig"
-mkdir -p "$MPLCONFIGDIR_PATH"
-chmod 0750 "$MPLCONFIGDIR_PATH"
-set --
-if [ -n "$MANIFEST_PATH" ]; then set -- --manifest "$MANIFEST_PATH"; fi
-
-cd "$REPO_ROOT"
-if [ -n "$DELETE_REQUEST" ]; then set -- "$@" --delete-on-exit; fi
-if [ -n "$SUITE" ]; then
-  set -- --suite "$SUITE" --base-path "$BASE_PATH" "$@"
-else
-  set -- --config "$CONFIG" --base-path "$BASE_PATH" "$@"
+if [ -z "$LAUNCH" ]; then
+  echo "Unsupported smoke scenario: $SCENARIO" >&2
+  echo "See docs/guides/smoke_runner_isolation.md for supported commands." >&2
+  exit 2
 fi
-
+require_runner_python
+WRAPPER=$(realpath -e -- "$0")
+cd "$REPO_ROOT"
 exec env -i \
   HOME="$HOME" \
   PATH="$VENV_BIN:$SAFE_PATH" \
   PYTHONPATH=. \
   PYTHONDONTWRITEBYTECODE=1 \
   XDG_CACHE_HOME="$BASE_ROOT/.cache" \
-  MPLCONFIGDIR="$MPLCONFIGDIR_PATH" \
   CONTINUUM_SMOKE_BASE_ROOT="$BASE_ROOT" \
   CONTINUUM_SMOKE_PYTHON="$PYTHON_BIN" \
-  CONTINUUM_TEST_RESULTS_DIR="$TEST_RESULTS_DIR" \
   LIBVIRT_DEFAULT_URI="$LIBVIRT_URI" \
   ${ANSIBLE_LOG_PATH:+ANSIBLE_LOG_PATH="$ANSIBLE_LOG_PATH"} \
   ${QEMU_BRIDGE_NAME:+CONTINUUM_QEMU_BRIDGE_NAME="$QEMU_BRIDGE_NAME"} \
   ${QEMU_BRIDGE_GATEWAY:+CONTINUUM_QEMU_BRIDGE_GATEWAY="$QEMU_BRIDGE_GATEWAY"} \
   CONTINUUM_OPERATIONAL_PASS="${CONTINUUM_OPERATIONAL_PASS:-}" \
-  "$PYTHON_BIN" scripts/test/run_tests.py "$@"
+  "$PYTHON_BIN" -I -B scripts/test/support/scenarios.py \
+  "$SCENARIO" "$MANIFEST_PATH" "$DELETE_REQUEST" "$WRAPPER"

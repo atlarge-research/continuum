@@ -26,7 +26,7 @@ from modules.infrastructure.qemu.phase_attempt import _private_bytes
 from modules.pilot_execution import _retained_document
 from modules.benchmarks.empty import analysis
 from scripts.test import static_audit
-from scripts.test.support import e2e_utils
+from scripts.test.support import e2e_utils, scenarios
 
 ROOT = Path(__file__).resolve().parents[2]
 TEST_CONFIG_PATH = Path("scripts/test/test_config.json")
@@ -619,7 +619,7 @@ def _check_pass(root, base, revision, previous, run_ids):
     if base.resolve(strict=True) != base:
         raise ValueError("pass root must be canonical and absolute")
     pass_ids = set()
-    for scenario, cases in e2e_utils.OPERATIONAL_CASES.items():
+    for scenario, cases in scenarios.OPERATIONAL_CASES.items():
         workspace = base / scenario
         summaries = list((workspace / ".continuum/test_results").glob("test_results_*.json"))
         if len(summaries) != 1:
@@ -658,7 +658,7 @@ def _check_pass(root, base, revision, previous, run_ids):
             ):
                 raise ValueError(f"{run_id} reused or wrong workspace, invocation or teardown")
             run_ids.add(run_id)
-        if scenario == "benchmark_k8s_resume":
+        if scenario == scenarios.BENCHMARK:
             _check_canonical_retained_chain(entries)
     if len(pass_ids) != 1:
         raise ValueError("mixed operational runs within one pass")

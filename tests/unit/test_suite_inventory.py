@@ -5,7 +5,8 @@ from contextlib import chdir
 from pathlib import Path
 import unittest
 
-from scripts.test.support.e2e_utils import OPERATIONAL_CASES, discover_config_files
+from scripts.test.support.e2e_utils import discover_config_files
+from scripts.test.support.scenarios import OPERATIONAL_CASES, FIXED_SUITES
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -35,3 +36,9 @@ class SuiteInventoryTests(unittest.TestCase):
                     "configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml"
                 ],
             })
+            manifest = json.loads(Path("scripts/test/test_manifest.json.example").read_bytes())
+            ordered = [case for cases in OPERATIONAL_CASES.values() for case in cases]
+            self.assertEqual(list(manifest["experiments"]), ordered)
+            self.assertEqual(set(FIXED_SUITES), set(selections) - {"smoke"})
+            for name, paths in FIXED_SUITES.items():
+                self.assertEqual(paths, tuple(ROOT / path for path in selections[name]))

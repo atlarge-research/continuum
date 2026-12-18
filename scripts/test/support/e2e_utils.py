@@ -15,29 +15,10 @@ from uuid import UUID
 from input.configuration import validation_utils
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.yaml_io import load_yaml_source
-
-
-# Child order and the three retained legs are part of the operational contract.
-OPERATIONAL_CASES = {
-    "infra_one_vm": ("configs/experiments/smoke/infra_one_vm.yaml",),
-    "software_k8s_two_vm": ("configs/experiments/smoke/software_k8s_two_vm.yaml",),
-    "network_netperf_two_vm": ("configs/experiments/smoke/network_netperf_two_vm.yaml",),
-    "benchmark_k8s_resume": (
-        "configs/experiments/benchmark_smoke/01_infra_k8s_three_vm.yaml",
-        "configs/experiments/benchmark_smoke/02_software_k8s_three_vm.yaml",
-        "configs/experiments/benchmark_smoke/03_application_k8s_image_classification.yaml",
-    ),
-}
+from scripts.test.support.scenarios import MONITORING_CASE, NETWORK_CASE, OPERATIONAL_CASES
 
 
 _ROOT = Path(__file__).resolve().parents[3]
-NETWORK_CASE = _ROOT / "configs/experiments/network_validation/bench_net_4g.yaml"
-MONITORING_CASE = _ROOT / "configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml"
-FIXED_SUITES = {
-    "benchmark_smoke": tuple(_ROOT / path for path in OPERATIONAL_CASES["benchmark_k8s_resume"]),
-    "network_validation": (NETWORK_CASE,),
-    "qemu_k8s_nobench_parity": (MONITORING_CASE,),
-}
 
 
 def is_operational_case(path):

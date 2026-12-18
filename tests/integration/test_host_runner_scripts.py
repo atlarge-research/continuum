@@ -7,9 +7,11 @@ import json
 import os
 import pwd
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -28,6 +30,23 @@ class HostRunnerScriptTests(unittest.TestCase):
             "CONTINUUM_SMOKE_PYTHON": str(python),
             "CONTINUUM_SMOKE_BASE_ROOT": str(root / "retained"),
         }
+
+    def _dispatch_stub(self, root, source):
+        """Use the real selector and an inert runner in an isolated fixture directory."""
+        repo = root / "repo"
+        self._copy_selector(repo)
+        (repo / "scripts/test/run_tests.py").write_text(source, encoding="utf-8")
+        return {
+            "HOME": str(root), "CONTINUUM_REPO_ROOT": str(repo),
+            "CONTINUUM_SMOKE_PYTHON": self._python312(),
+            "CONTINUUM_SMOKE_BASE_ROOT": str(root / "retained"),
+        }
+
+    def _copy_selector(self, repo):
+        module = Path("scripts/test/support/scenarios.py")
+        (repo / module.parent).mkdir(parents=True)
+        (repo / "continuum.py").touch()
+        shutil.copyfile(self.repo_root / module, repo / module)
 
     def test_retired_scenarios_cannot_launch_or_touch_retained_roots(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -106,8 +125,7 @@ class HostRunnerScriptTests(unittest.TestCase):
             home = root / "home"
             home.mkdir()
             repo = root / "repo"
-            (repo / "scripts/test").mkdir(parents=True)
-            (repo / "continuum.py").touch()
+            self._copy_selector(repo)
             (repo / "ansible.cfg").write_text("[defaults]\n", encoding="utf-8")
             play = repo / "play.yml"
             play.write_text(
@@ -354,73 +372,118 @@ class HostRunnerScriptTests(unittest.TestCase):
 
     def test_run_smoke_operational_regression_chains_smoke_matrix_and_benchmark(self):
         with tempfile.TemporaryDirectory() as tempdir:
-            temp_root = Path(tempdir)
-            runner_home = temp_root / "runner-home"
-            runner_home.mkdir()
-            venv_bin = temp_root / "venv" / "bin"
-            venv_bin.mkdir(parents=True)
-            fake_python = venv_bin / "python3"
-            fake_python.write_text(
-                "#!/bin/sh\n"
-                "if [ \"${1:-}\" = -I ]; then exit 0; fi\n"
-                "printf 'PASS_ID:%s\\n' \"$CONTINUUM_OPERATIONAL_PASS\"\n"
-                "printf 'PYARGS:%s\\n' \"$*\"\n",
-                encoding="utf-8",
-            )
-            fake_python.chmod(0o755)
-            smoke_base_root = temp_root / "smoke-base"
-            manifest = temp_root / 'private-manifest.json'
-            manifest.write_text('{}')
-
+            root = Path(tempdir)
+            env = self._dispatch_stub(root, (
+                'import json, os, sys\n'
+                'print(json.dumps([os.environ["CONTINUUM_OPERATIONAL_PASS"], sys.argv]))\n'
+            ))
+            manifest = root / "private cases.json"
+            manifest.write_text("{}", encoding="utf-8")
             result = self._run_smoke_script(
-                "operational_regression",
-                '--manifest', str(manifest),
-                extra_env={
-                    "HOME": str(runner_home),
-                    "CONTINUUM_REPO_ROOT": str(self.repo_root),
-                    "CONTINUUM_SMOKE_PYTHON": str(fake_python),
-                    "CONTINUUM_SMOKE_BASE_ROOT": str(smoke_base_root),
-                },
+                "operational_regression", "--manifest", str(manifest), extra_env=env,
             )
-
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("=== Running smoke scenario: phase_smoke_matrix ===", result.stdout)
-            self.assertIn("=== Running smoke scenario: infra_one_vm ===", result.stdout)
-            self.assertIn("=== Running smoke scenario: software_k8s_two_vm ===", result.stdout)
-            self.assertIn("=== Running smoke scenario: network_netperf_two_vm ===", result.stdout)
-            self.assertIn("=== Running smoke scenario: benchmark_k8s_resume ===", result.stdout)
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --config "
-                "configs/experiments/smoke/infra_one_vm.yaml --base-path",
-                result.stdout,
+            rows = [json.loads(line) for line in result.stdout.splitlines() if line.startswith("[")]
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(len({uid for uid, _ in rows}), 1)
+            self.assertRegex(rows[0][0], r"^[0-9a-f-]{36}$")
+            names = ("infra_one_vm", "software_k8s_two_vm", "network_netperf_two_vm",
+                     "benchmark_k8s_resume")
+            self.assertEqual(
+                [line for line in result.stdout.splitlines() if line.startswith("===")],
+                [f"=== Running smoke scenario: {name} ==="
+                 for name in ("phase_smoke_matrix", *names)],
             )
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --config "
-                "configs/experiments/smoke/software_k8s_two_vm.yaml --base-path",
-                result.stdout,
-            )
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --config "
-                "configs/experiments/smoke/network_netperf_two_vm.yaml --base-path",
-                result.stdout,
-            )
-            self.assertIn(
-                "PYARGS:scripts/test/run_tests.py --suite benchmark_smoke --base-path",
-                result.stdout,
-            )
-            invocations = [line for line in result.stdout.splitlines() if line.startswith("PYARGS:")]
-            ids = [line.split(":")[1] for line in result.stdout.splitlines()
-                   if line.startswith("PASS_ID:")]
-            self.assertEqual(len(ids), 4)
-            self.assertEqual(len(set(ids)), 1)
-            self.assertRegex(ids[0], r"^[0-9a-f-]{36}$")
-            self.assertEqual(len(invocations), 4)
-            self.assertTrue(all('--manifest '+str(manifest) in line for line in invocations))
-            self.assertTrue(all(line.endswith(" --delete-on-exit") for line in invocations[:3]))
-            self.assertNotIn("--delete-on-exit", invocations[3])
-            for name in ('infra_one_vm', 'software_k8s_two_vm', 'network_netperf_two_vm',
-                         'benchmark_k8s_resume'):
-                self.assertFalse((smoke_base_root / name / '.continuum').exists())
+            for name, (_, args) in zip(names, rows):
+                base = root / "retained" / name
+                retained = name == names[-1]
+                selection = (["--suite", "benchmark_smoke"] if retained else
+                             ["--config", f"configs/experiments/smoke/{name}.yaml"])
+                self.assertEqual(args, [
+                    "scripts/test/run_tests.py", *selection, "--base-path", str(base),
+                    "--manifest", str(manifest), *([] if retained else ["--delete-on-exit"]),
+                ])
+                self.assertFalse((base / ".continuum").exists())
+
+    def test_individual_legs_have_separate_caches_and_shared_results(self):
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir)
+            env = self._dispatch_stub(root, (
+                'import json, os, sys\n'
+                'print(json.dumps([sys.argv, os.environ["MPLCONFIGDIR"], '
+                'os.environ["CONTINUUM_TEST_RESULTS_DIR"]]))\n'
+            ))
+            base = root / "retained/benchmark_k8s_resume"
+            for alias, case in (
+                ("infra", "01_infra_k8s_three_vm"),
+                ("software", "02_software_k8s_three_vm"),
+                ("application", "03_application_k8s_image_classification"),
+            ):
+                name = "benchmark_k8s_resume_" + alias
+                result = self._run_smoke_script(name, extra_env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), [
+                    ["scripts/test/run_tests.py", "--config",
+                     f"configs/experiments/benchmark_smoke/{case}.yaml", "--base-path", str(base)],
+                    str(root / "retained/.cache" / name / "mplconfig"),
+                    str(base / ".continuum/test_results"),
+                ])
+
+    def test_matrix_stops_at_nonzero_exit_or_redirected_root(self):
+        for redirect in (False, True):
+            with self.subTest(redirect=redirect), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir)
+                env = self._dispatch_stub(root, (
+                    'import os, sys\n'
+                    'from pathlib import Path\n'
+                    'print("launched", flush=True)\n'
+                    'root = Path(os.environ["CONTINUUM_SMOKE_BASE_ROOT"])\n'
+                    'if not ' + str(redirect) + ': sys.exit(7)\n'
+                    'root.rename(root.with_name("original"))\n'
+                    'root.symlink_to(root.with_name("original"))\n'
+                ))
+                result = self._run_smoke_script("operational_regression", extra_env=env)
+                self.assertEqual(result.returncode, 2 if redirect else 7, result.stderr)
+                self.assertEqual(result.stdout.count("launched"), 1)
+                if redirect:
+                    self.assertIn("canonical", result.stderr)
+                    self.assertFalse((root / "original/.cache/software_k8s_two_vm").exists())
+
+    def test_matrix_waits_for_child_cleanup_and_stops_after_cancellation(self):
+        for sig, status in ((signal.SIGINT, 0), (signal.SIGTERM, 0), (signal.SIGTERM, 7)):
+            with self.subTest(sig=sig, status=status), tempfile.TemporaryDirectory() as tempdir:
+                root = Path(tempdir)
+                env = self._dispatch_stub(root, (
+                    'import signal, time\n'
+                    'from pathlib import Path\n'
+                    'seen = []\n'
+                    'for sig in (signal.SIGINT, signal.SIGTERM):\n'
+                    '    signal.signal(sig, lambda signum, frame: seen.append(signum))\n'
+                    'signal.alarm(8)\n'
+                    'Path("ready").touch()\n'
+                    'while not seen: time.sleep(0.01)\n'
+                    'time.sleep(0.35)\n'
+                    'print("cleaned", seen[0])\n'
+                    f'raise SystemExit({status})\n'
+                ))
+                with subprocess.Popen(
+                    ["sh", str(self.run_smoke_script), "phase_smoke_matrix"],
+                    env=env, cwd=self.repo_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    text=True, start_new_session=True,
+                ) as proc:
+                    deadline = time.monotonic() + 6
+                    while not (root / "repo/ready").is_file():
+                        self.assertIsNone(proc.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    if sig == signal.SIGINT:
+                        os.killpg(proc.pid, sig)
+                    else:
+                        proc.send_signal(sig)
+                    stdout, stderr = proc.communicate(timeout=10)
+                    self.assertEqual(proc.returncode, status or 128 + sig, stderr)
+                    self.assertIn(f"cleaned {int(sig)}", stdout)
+                    self.assertNotIn("software_k8s_two_vm", stdout)
 
     def test_run_smoke_storage_report_does_not_require_runner_python(self):
         with tempfile.TemporaryDirectory() as tempdir:
@@ -641,7 +704,10 @@ class HostRunnerScriptTests(unittest.TestCase):
     def test_standalone_suites_forward_their_private_manifest_and_workspace(self):
         with tempfile.TemporaryDirectory() as tempdir:
             root = Path(tempdir)
-            env = self._runner_stub(root)
+            env = self._dispatch_stub(root, (
+                'import os, sys\n'
+                'print(os.environ["HOME"], *sys.argv, sep="\\n")\n'
+            ))
             manifest = root / "private cases.json"
             manifest.write_text("{}", encoding="utf-8")
             for suite in ("network_validation", "qemu_k8s_nobench_parity"):

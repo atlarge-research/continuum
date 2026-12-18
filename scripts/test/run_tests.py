@@ -23,6 +23,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 
 from scripts.test import static_audit  # pylint: disable=wrong-import-position
 from scripts.test.support import e2e_utils as test_utils  # pylint: disable=wrong-import-position
+from scripts.test.support.scenarios import FIXED_SUITES  # pylint: disable=wrong-import-position
 
 
 _PROCESS_GROUP_CLEANUP_GRACE_SECONDS = 5.0
@@ -199,14 +200,14 @@ def _success_criteria(config):
 def merge_success_detection_config(test_config: Dict, suite_name: Optional[str], files) -> Dict:
     """Check the selection and apply the same benchmark limit to suites and single legs."""
     selected = tuple(Path(path).resolve() for path in files)
-    required = test_utils.FIXED_SUITES.get(suite_name)
+    required = FIXED_SUITES.get(suite_name)
     if required and selected != required:
         raise ValueError(f"{suite_name} requires its complete ordered selection. "
                          "Use --config for an individual leg.")
 
     suites = test_config["test_suites"]
     criteria = dict(_success_criteria(test_config))
-    application = test_utils.FIXED_SUITES["benchmark_smoke"][-1] in selected
+    application = FIXED_SUITES["benchmark_smoke"][-1] in selected
     if application and suite_name != "benchmark_smoke":
         criteria.update(_success_criteria(suites.get("benchmark_smoke", {})))
     if suite_name:
