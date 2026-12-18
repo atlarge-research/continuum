@@ -20,7 +20,7 @@ from modules.benchmarks.empty import runtime as r03, trace
 from modules.benchmarks.empty_kata import trace as kata_trace
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import analysis
-from tests.unit.test_columbo_analysis import correlated_fixture
+from tests.unit.empty_clock_fixtures import correlated_fixture
 from tests.unit.test_benchmark_result_bundle import _result
 
 

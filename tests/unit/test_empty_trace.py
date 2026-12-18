@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from tests.unit.test_columbo_analysis import correlated_fixture
+from tests.unit.empty_clock_fixtures import correlated_fixture
 from modules.benchmarks.empty import runtime, trace
 
 

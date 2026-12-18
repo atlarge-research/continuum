@@ -18,7 +18,7 @@ from modules.benchmarks import result_bundle
 from modules.benchmarks.execution import CaptureFailure
 from modules.benchmarks.empty_kata import resource_replay, timing_inputs, trace
 from modules.benchmarks import analysis
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
 

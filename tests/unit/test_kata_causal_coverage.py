@@ -14,7 +14,7 @@ from modules.benchmarks import result_bundle
 from modules.benchmarks.empty_kata import resource_replay, trace
 from modules.benchmarks.empty_kata.timing_inputs import START_LOG_BATCH, LEGACY_CODES
 from modules.benchmarks import analysis
-from tests.unit import test_empty_clock as clocks
+from tests.unit.empty_clock_fixtures import observation
 from tests.unit import test_kata_timing_inputs as fixtures
 
 
@@ -287,7 +287,7 @@ class KataCausalCoverageTests(unittest.TestCase):
         pins = {}
         for vm_id, node, boot in ((1, 'controller-node', 'controller-boot'),
                                   (2, 'worker-node', 'worker-boot')):
-            clock = clocks.observation('node-'+str(vm_id), node, boot)
+            clock = observation('node-'+str(vm_id), node, boot)
             clock['run_id'] = 'fixture'
             for row in clock['samples']:
                 reply = json.loads(row['response'])

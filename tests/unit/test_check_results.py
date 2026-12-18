@@ -438,7 +438,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
     def test_strict_r03_uses_actual_analyzer_and_rejects_held_and_nonfinite_offsets(self):
         import csv
         from modules.benchmarks.empty import analysis
-        from tests.unit.test_columbo_analysis import correlated_fixture
+        from tests.unit.empty_clock_fixtures import correlated_fixture, save_proof
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -495,7 +495,6 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     check_results._check_canonical_trace(root, receipt)
             proof = json.loads((root / manifest["proof"]["path"]).read_bytes())
             proof["clocks"] = {}
-            from tests.unit.test_columbo_analysis import save_proof
 
             save_proof(root, manifest, proof)
             (root / "manifest.json").write_bytes(analysis.encode(manifest))

@@ -19,7 +19,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import dense_memory_replay, replay, runtime
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply, prepared
 
 

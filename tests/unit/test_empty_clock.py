@@ -4,7 +4,6 @@
 # pylint: disable=missing-function-docstring,missing-class-docstring,protected-access
 # pylint: disable=import-outside-toplevel,exec-used
 
-import base64
 import errno
 import io
 import json
@@ -19,63 +18,7 @@ from modules.benchmarks import analysis
 from modules.benchmarks.empty.analysis import analyze
 from modules.benchmarks.empty import runtime
 from tests.unit.test_empty_runtime import run_fixture, POD
-from tests.unit.test_columbo_analysis import correlated_fixture, save_proof
-
-
-def observation(clock_id='clock', node='node', boot='boot'):
-    """Finite causal samples deliberately carry broad absolute uncertainty."""
-    rows = []
-    for index in range(10):
-        wall = index*1000000000
-        rows.append({'request': json.dumps({'action': 'sample', 'id': index})+'\n',
-            'before_ns': wall+100, 'after_ns': wall+200000100,
-            'response': json.dumps({'type': 'sample', 'id': index,
-                                   'wall_ns': wall, 'boot_id': boot})+'\n'})
-    ready = {'type': 'ready', 'boot_id': boot, 'armed': True, 'wall_ns': 0}
-    final = {'type': 'stopped', 'id': 10, 'boot_id': boot, 'step_free': True,
-             'samples': 10, 'wall_ns': 10000000000}
-    return {'protocol': 'r03-causal-envelope-v1', 'run_id': 'synthetic-only',
-            'clock_id': clock_id, 'node_uid': node, 'boot_id': boot,
-            'reference': {'clock': 'CLOCK_MONOTONIC_RAW', 'boot_id': 'owner-boot'},
-            'observer_source_sha256': analysis.CAUSAL_OBSERVER_SHA256, 'samples': rows,
-            'ready': ready, 'ready_raw': json.dumps(ready)+'\n',
-            'final': final, 'final_raw': json.dumps(final)+'\n',
-            'stop_request': '{"action":"stop","id":10}\n',
-            'owner_boot_id_after': 'owner-boot',
-            'returncode': 0, 'stderr': '', 'errors': [], 'partial_stdout_b64': '',
-            'remote_exit': 'normal_foreground_stop'}
-
-
-def causal_fixture(root):
-    manifest, proof, _records = correlated_fixture(root)
-    worker_files = set()
-    for row in manifest['files']:
-        if row['component'] in ('kubelet', 'application'):
-            row.update(clock_id='worker', node_uid='worker', boot_id='worker-boot')
-            worker_files.add(row['path'])
-    for row in proof['associations']:
-        if row['file'] in worker_files:
-            row.update(node_uid='worker', boot_id='worker-boot')
-    proof['clock_protocol'] = 'r03-causal-envelope-v1'
-    proof['clock_files'] = {}
-    for clock_id, node, boot in (('clock', 'node', 'boot'), ('worker', 'worker', 'worker-boot')):
-        raw = analysis.encode(observation(clock_id, node, boot))
-        path = clock_id+'.json'
-        (root/path).write_bytes(raw)
-        proof['clock_files'][clock_id] = {'path': path, 'bytes': len(raw),
-                                         'sha256': analysis.sha(raw)}
-    log = (root/'app.log').read_bytes()
-    read = {'boot_id': 'worker-boot',
-            'path': '/var/log/pods/default_empty-1-abc_pod-uid/empty-1/0.log',
-            'bytes': len(log), 'sha256': analysis.sha(log), 'device': 1, 'inode': 2,
-            'data': base64.b64encode(log).decode()}
-    proof['clock_start'] = {'owner_before_ns': 7300000000, 'owner_after_ns': 7400000000}
-    for name, raw in (('log', log), ('read', analysis.encode(read))):
-        path = 'start-'+name+'.json'
-        (root/path).write_bytes(raw)
-        proof['clock_start'][name] = {'path': path, 'bytes': len(raw), 'sha256': analysis.sha(raw)}
-    save_proof(root, manifest, proof)
-    return manifest, proof
+from tests.unit.empty_clock_fixtures import causal_fixture, fixture, observation, save_proof
 
 
 class EmptyClockTests(unittest.TestCase):
@@ -238,7 +181,6 @@ class EmptyClockTests(unittest.TestCase):
     def test_strict_portable_trace_reader_replays_new_clock_files_and_keeps_old_path(self):
         from scripts.test.check_results import _check_canonical_trace
         from modules.benchmarks.empty import trace
-        from tests.unit.test_columbo_analysis import fixture
         for causal in (False, True):
             with self.subTest(causal=causal), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)

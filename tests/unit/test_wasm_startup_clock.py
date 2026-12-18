@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 from modules.benchmarks import analysis
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import runtime, startup_clock
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 from tests.unit.wasm_memory_fixtures import UID, run_fixture
 
 

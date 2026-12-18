@@ -10,7 +10,7 @@ from unittest.mock import patch
 from modules.benchmarks import result_bundle
 from modules.benchmarks.wasm_memory import memory_clock as mc
 from modules.benchmarks import analysis
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 
 RUN = 'a'*32
 NODE = {'node_uid': 'worker-uid', 'boot_id': 'worker-boot'}

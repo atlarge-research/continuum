@@ -15,7 +15,7 @@ from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import (
     dense_memory_replay, memory_clock, memory_membership, replay, runtime,
 )
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 from tests.unit.test_wasm_memory_membership import frames
 from tests.unit.wasm_memory_fixtures import (
     UID, WasmRuntimeCase, binding_fixture, job_reply, pod_reply,

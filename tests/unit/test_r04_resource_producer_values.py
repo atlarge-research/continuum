@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.empty_kata import resource_producer_values as replay
 from modules.benchmarks import analysis
-from tests.unit.test_empty_clock import observation
+from tests.unit.empty_clock_fixtures import observation
 
 CONTROLLER_UID = '7b7f8e0d-f702-49f1-a0dc-17051d9c2d01'
 WORKER_UID = '31d18aa4-70ad-4ca0-a0c2-842c507445c1'
