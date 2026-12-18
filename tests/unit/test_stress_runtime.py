@@ -283,7 +283,9 @@ class StressRuntimeTests(unittest.TestCase):
                     return json.dumps(worker_cpu(len(run.samples)+1)).encode()
                 if arguments[:4] == ('sudo', '-n', 'crictl', 'pods'):
                     return b'{"items":[]}'
-                return json.dumps({'boot_id': UID, 'absent': True}).encode()
+                if arguments[2:5] == ('crictl', 'ps', '-a'):
+                    return b'{"containers":[]}'
+                return json.dumps({'boot_id': UID, 'absent': True, 'alive': []}).encode()
             with patch.object(run, 'kube', side_effect=kube), \
                     patch.object(run, 'bind', side_effect=bind), \
                     patch.object(run, 'runc_identity', side_effect=runc), \
@@ -701,10 +703,14 @@ class StressRuntimeTests(unittest.TestCase):
                 self.assertEqual(run.runc, before)
 
     def test_real_initial_cri_binding_rejects_image_boot_attempt_and_resource_faults(self):
-        for fault in (None, 'image', 'boot', 'attempt', 'runtime'):
+        measured = '93844e67d4521eede8cc28ebf763c8834ffcd7a01001411240ee613a4a4e617b'
+        warmup = 'bcbd98ac05fa47a5835cba2bbd3d5d9a4064c4395fe7d4e2afbf886b710fee5d'
+        for fault in (None, 'warmup', 'image', 'boot', 'attempt', 'runtime', 'path', 'digest',
+                      'measured_timeout', 'warmup_timeout'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 run = run_fixture(Path(tmp))
                 run.nodes = {2: {'boot_id': UID}}
+                run.warming = fault in ('warmup', 'warmup_timeout')
                 pod = pod_reply(run, 0)
                 uid = pod['metadata']['uid']
                 cid = pod['status']['containerStatuses'][0]['containerID'].split('://')[1]
@@ -718,14 +724,23 @@ class StressRuntimeTests(unittest.TestCase):
                     'metadata': {'uid': uid, 'name': 'stress-pod-0', 'namespace': 'default',
                                  'attempt': 0}}}
                 native = {'boot_id': UID, 'host_pid': 500, 'namespace_pid': 1, 'start_ticks': 55,
-                    'executable': '/bin/busybox', 'executable_sha256': 'a'*64,
-                    'cmdline_sha256': 'b'*64, 'cgroup': '0::/kubepods/'+cid}
+                    'executable': '/usr/bin/stress-ng',
+                    'executable_sha256':
+                        '08059ca8b0a9530e7ffe2e69ae9b46409b5e7490416050b54f970a6393c37cfd',
+                    'cmdline_sha256': warmup if run.warming else measured,
+                    'cgroup': '0::/kubepods/'+cid}
                 if fault == 'image':
                     record['status']['imageRef'] = 'foreign'
                 elif fault == 'boot':
                     native['boot_id'] = 'foreign'
                 elif fault == 'attempt':
                     record['status']['metadata']['attempt'] = 1
+                elif fault == 'path':
+                    native['executable'] = '/bin/busybox'
+                elif fault == 'digest':
+                    native['executable_sha256'] = 'a'*64
+                elif fault in ('measured_timeout', 'warmup_timeout'):
+                    native['cmdline_sha256'] = measured if run.warming else warmup
                 def command(_guest, argv, records=(record, sandbox, run, fault, native), **_kwargs):
                     current, pause, binding, selected, process = records
                     if argv[2:4] == ('crictl', 'inspect'):
@@ -741,13 +756,36 @@ class StressRuntimeTests(unittest.TestCase):
                         result = process
                     return json.dumps(result).encode()
                 with patch.object(run, 'command', side_effect=command):
-                    if fault is None:
+                    if fault in (None, 'warmup'):
                         run.bind(pod)
                         self.assertEqual(run.cri[uid]['container_id'], cid)
                         self.assertEqual(run.processes[uid]['host_pid'], 500)
                     else:
                         with self.assertRaises(ValueError):
                             run.bind(pod)
+                if fault in ('path', 'digest', 'measured_timeout', 'warmup_timeout'):
+                    self._check_failed_binding_cleanup(run, uid)
+
+    def _check_failed_binding_cleanup(self, run, uid):
+        from modules.benchmarks.stress import runtime
+        run.attempted, run.uid = True, UID
+        run.pod_uids = {'stress-pod-0': uid}
+        phase = 'warmup-' if run.warming else ''
+        empty = [{'items': []}, {'containers': []}]
+        live = {'boot_id': UID, 'absent': False, 'alive': [500]}
+        gone = {'boot_id': UID, 'absent': True, 'alive': []}
+        replies = empty+[live]+empty+[gone]
+        with patch.object(run, 'get_job', return_value=None), \
+                patch.object(run, 'pods', return_value=[]), \
+                patch.object(run, 'command', side_effect=map(json.dumps, replies)) as cmd, \
+                patch.object(runtime.time, 'sleep') as sleep:
+            run.cleanup()
+        sleep.assert_called_once_with(.5)
+        for call in cmd.call_args_list[2::3]:
+            self.assertEqual(json.loads(call.kwargs['payload']),
+                             {'action': 'gone', 'processes': [{'pid': 500, 'start_ticks': 55}]})
+        self.assertEqual(cmd.call_count, 6)
+        self.assertIn(phase+'cleanup.json', run.artifacts)
 
     def test_actual_capture_retains_streams_and_nonzero_status_before_validation(self):
         for code in (0, 7):
@@ -819,6 +857,71 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertIn('unconfirmed', caught.exception.evidence.cleanup_detail)
             self.assertEqual(calls[-1][0], 'create')
             self.assertIn('cpu-samples.json', run.artifacts)
+
+
+class StressCleanupTests(unittest.TestCase):
+    """Reconcile the API, CRI and observed processes before claiming cleanup."""
+
+    def test_cleanup_waits_for_late_sandboxes_and_exited_containers_in_both_phases(self):
+        from modules.benchmarks.stress import runtime
+        for warming in (True, False):
+            with self.subTest(warmup=warming), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.warming, run.attempted, run.uid = warming, True, UID
+                pod = {'name': run.name+'-12345', 'namespace': 'default'}
+                late = [{'id': 'a'*64, 'metadata': pod},
+                        {'id': 'b'*64, 'labels': run.labels}]
+                other = {'id': 'c'*64, 'metadata': dict(pod, namespace='other')}
+                unrelated = {'id': 'd'*64, 'podSandboxId': other['id']}
+                exited = {'state': 'CONTAINER_EXITED', 'id': 'e'*64, 'podSandboxId': 'a'*64}
+                replies = [{'items': late}, {'items': [other]}, {'containers': [exited]},
+                           {'items': [other]}, {'containers': [unrelated]}]
+                with patch.object(run, 'get_job', return_value=None), \
+                        patch.object(run, 'pods', return_value=[]), \
+                        patch.object(run, 'command', side_effect=map(json.dumps, replies)) as cmd, \
+                        patch.object(runtime.time, 'sleep') as sleep:
+                    run.cleanup()
+                self.assertEqual(sleep.call_count, 2)
+                self.assertEqual([call.args[1][3:-2] for call in cmd.call_args_list],
+                                 [('pods',), ('pods',), ('ps', '-a'), ('pods',), ('ps', '-a')])
+                path = 'warmup-cleanup.json' if warming else 'cleanup.json'
+                receipt = json.loads((run.directory/run.artifacts[path]).read_bytes())
+                self.assertEqual(receipt['sandboxes'], ['a'*64, 'b'*64])
+
+    def test_cleanup_rejects_malformed_pod_list_and_detects_late_labeled_containers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            with patch.object(run, 'kube', return_value=b'{"items":{}}'), \
+                    self.assertRaises(ValueError):
+                run.pods(deleting=True)
+            labels = {'io.kubernetes.pod.namespace': 'default',
+                      'io.kubernetes.pod.name': run.name+'-12345'}
+            late = {'id': 'e'*64, 'state': 'CONTAINER_EXITED', 'labels': labels}
+            with patch.object(run, 'command', side_effect=[
+                    b'{"items":[]}', json.dumps({'containers': [late]})]):
+                self.assertFalse(run._cri_absent(set()))
+
+    def test_cleanup_refuses_invalid_inventories_and_contradictory_process_absence(self):
+        valid = {'boot_id': UID, 'absent': True, 'alive': []}
+        for change in ({'pods': {'items': {}}}, {'ps': {'containers': ''}},
+                       {'gone': dict(valid, alive=[51])}, {'gone': dict(valid, absent=1)},
+                       {'gone': dict(valid, boot_id='other')}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.nodes = {2: {'boot_id': UID}}
+                run.attempted, run.uid = True, UID
+                run.processes = {UID: {'host_pid': 51, 'start_ticks': 34}}
+                replies = {'pods': {'items': []}, 'ps': {'containers': []}, 'gone': valid, **change}
+
+                def command(_guest, argv, data=replies, **_kwargs):
+                    return json.dumps(data[argv[3] if argv[2] == 'crictl' else 'gone'])
+
+                with patch.object(run, 'get_job', return_value=None), \
+                        patch.object(run, 'pods', return_value=[]), \
+                        patch.object(run, 'command', side_effect=command), \
+                        self.assertRaises(ValueError):
+                    run.cleanup()
+                self.assertNotIn('cleanup.json', run.artifacts)
 
 
 if __name__ == '__main__':

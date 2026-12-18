@@ -34,6 +34,7 @@ ROLES = ('protocol.json', 'commands.jsonl', 'request.json', 'created.json', 'run
          'warmup-created.json', 'warmup-completed.json', 'warmup-runtime-proof.json',
          'warmup-cleanup.json', 'warmup-settled.json')
 SOCKET = '/run/containerd/containerd.sock'
+STRESS_SHA256 = '08059ca8b0a9530e7ffe2e69ae9b46409b5e7490416050b54f970a6393c37cfd'
 
 
 def require(condition, message):
@@ -364,7 +365,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                                    'continuum.io/run='+self.labels['continuum.io/run'],
                                    '-o', 'json'))
         rows, names, uids = raw['items'], set(), set()
-        require(len(rows) <= self.count, 'extra Pods')
+        require(isinstance(rows, list) and len(rows) <= self.count, 'invalid Pod inventory')
         for row in rows:
             metadata = row['metadata']
             name, uid = metadata['name'], metadata['uid']
@@ -488,7 +489,16 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         process = trace.process_identity(raw, boot=self.nodes[self.worker.vm_id]['boot_id'],
                                          container_id=cid)
         require(process['host_pid'] == pid and process['namespace_pid'] == 1, 'process differs')
+        # Cleanup must check this container's observed PID even if the workload differs.
         self.processes[uid] = process
+        container, = self.request['spec']['template']['spec']['containers']
+        timeout, = container['env']
+        cmdline = b'\0'.join((b'stress-ng', b'--cpu', b'1', b'--timeout',
+                              timeout['value'].encode('ascii'), b''))
+        require(process['executable'] == '/usr/bin/stress-ng'
+                and process['executable_sha256'] == STRESS_SHA256
+                and process['cmdline_sha256'] == hashlib.sha256(cmdline).hexdigest(),
+                'stress-ng process or arguments differ')
         self.save('binding-'+uid+'.json', canonical_json({'pod': pod, 'cri': record,
             'sandbox': sandbox, 'containerd': containers, 'process': process}))
 
@@ -647,31 +657,56 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         if self.get_job() is not None:
             self.kube('delete', '--raw', '/apis/batch/v1/namespaces/default/jobs/'+self.name,
                 '-f', '-', payload=canonical_json(shared._delete_options(self.uid)))
+        sandboxes = {row['sandbox_id'] for row in self.cri.values()}
         while time.monotonic() < self.deadline:
-            if self.get_job() is None and not self.pods(deleting=True):
-                rows = json.loads(self.command(self.worker,
-                    ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
-                owned = {value['sandbox_id'] for value in self.cri.values()}
-                if not any(row['id'] in owned or row.get('metadata', {}).get('uid') in
-                           self.pod_uids.values() for row in rows):
-                    if self.processes:
-                        gone = json.loads(self.command(self.worker,
-                            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
-                            payload=canonical_json({'action': 'gone', 'processes': [
-                                {'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
-                                for row in self.processes.values()]+[
-                                    {'pid': row['pid'], 'start_ticks': row['start_ticks']}
-                                    for row in self.runc.get('shims', {}).values()]})))
-                        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id'],
-                                'cleanup boot changed')
-                        if not gone['absent']:
-                            time.sleep(.5)
-                            continue
-                    self.save('cleanup.json', canonical_json({'job_uid': self.uid,
-                        'pod_uids': self.pod_uids, 'sandboxes': sorted(owned), 'absent': True}))
-                    return
+            if (self.get_job() is None and not self.pods(deleting=True)
+                    and self._cri_absent(sandboxes) and self._processes_absent()):
+                self.save('cleanup.json', canonical_json({'job_uid': self.uid,
+                    'pod_uids': self.pod_uids, 'sandboxes': sorted(sandboxes), 'absent': True}))
+                return
             time.sleep(.5)
         raise TimeoutError('Owned stress cleanup unverified')
+
+    def _cri_absent(self, sandboxes):
+        """Track late sandboxes across polls and include exited containers."""
+        rows = json.loads(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'pods', '-o', 'json')))['items']
+        require(isinstance(rows, list), 'invalid sandbox inventory')
+        uids = set(self.pod_uids.values())
+        token = self.labels['continuum.io/run']
+        scoped = set()
+        for row in rows:
+            metadata = row.get('metadata', {})
+            if (row['id'] in sandboxes or metadata.get('uid') in uids
+                    or row.get('labels', {}).get('continuum.io/run') == token
+                    or (metadata.get('namespace') == 'default'
+                        and re.fullmatch(re.escape(self.name)+r'-[a-z0-9]{1,16}',
+                                         metadata.get('name', '')))):
+                scoped.add(row['id'])
+        if scoped:
+            sandboxes.update(scoped)
+            return False
+        containers = json.loads(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json')))['containers']
+        return not control.dense_owned_containers(containers, self.name, uids, sandboxes,
+            {row['container_id'] for row in self.cri.values()})
+
+    def _processes_absent(self):
+        """Check the observed application and shim generations on the original boot."""
+        processes = [{'pid': row['host_pid'], 'start_ticks': row['start_ticks']}
+                     for row in self.processes.values()]
+        processes.extend({'pid': row['pid'], 'start_ticks': row['start_ticks']}
+                         for row in self.runc.get('shims', {}).values())
+        if not processes:
+            return True
+        gone = json.loads(self.command(self.worker,
+            ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', control.NATIVE),
+            payload=canonical_json({'action': 'gone', 'processes': processes})))
+        alive = gone['alive']
+        require(gone['boot_id'] == self.nodes[self.worker.vm_id]['boot_id']
+                and isinstance(alive, list) and gone['absent'] is (not alive),
+                'cleanup process absence differs')
+        return gone['absent']
 
 
 # Established dispatcher interface.
