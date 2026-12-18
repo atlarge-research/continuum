@@ -691,6 +691,16 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                     "environment": str(root / "environment.yaml"),
                 }
                 selection.write_text(yaml.safe_dump(document))
+                port = 5000 if historical else 15300
+                if not historical:
+                    self.enterContext(mock.patch.dict(
+                        e2e_utils.OPERATIONAL_CASES, fixture=(str(selection),)
+                    ))
+                    operator_env = root / "operator-environment.yaml"
+                    environment = yaml.safe_load((root / "environment.yaml").read_bytes())
+                    environment["provider"]["config"]["registry_port"] = port
+                    operator_env.write_text(yaml.safe_dump(environment))
+                    document["use"]["environment"] = str(operator_env)
                 document["benchmark"]["config"]["image_pins"] = {
                     role: {
                         "source_ref": "oci-archive:/private/" + role + ".tar@sha256:" + leaf,
@@ -739,7 +749,7 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                         manifest_digest=leaf,
                         config_digest=pin["config_digest"],
                         observed_image_id=pin["config_digest"],
-                        staged_ref="127.0.0.1:15300/" + item["role"] + "@" + leaf,
+                        staged_ref=f"127.0.0.1:{port}/{item['role']}@{leaf}",
                     )
                 samples, measurement, _ = extract(
                     components,
@@ -836,6 +846,11 @@ class CanonicalReleaseEvidenceTests(unittest.TestCase):
                             with self.subTest(key=key), self.assertRaises(ValueError):
                                 reader._read_canonical_result(root, row)
                             row[key] = original
+                    else:
+                        environment["provider"]["config"]["registry_port"] = 15301
+                        operator_env.write_text(yaml.safe_dump(environment))
+                        with self.assertRaisesRegex(ValueError, "complete composed prepared lock"):
+                            reader.read_summary(root, report)
                 else:
                     with self.assertRaisesRegex(ValueError, "configured raw count"):
                         reader._read_canonical_result(root, row)

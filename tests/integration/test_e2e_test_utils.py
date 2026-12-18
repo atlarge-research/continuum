@@ -228,10 +228,11 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                         (document['use']['environment']+'.yaml')).read_bytes())
                     environment['provider']['config']['base_path'] = str(authority.base)
                     tool_names = ('guest_python_bundle', 'guest_python_manifest')
-                    if document['use']['software'] != 'operational-none':
-                        tool_names += ('regctl', 'flannel_manifest')
-                    environment['provider']['config']['tools'] = authority.tools(*tool_names)
                     software_name = document['use']['software']
+                    if software_name != 'operational-none':
+                        tool_names += ('regctl', 'flannel_manifest')
+                        environment['provider']['config']['registry_port'] = 15300
+                    environment['provider']['config']['tools'] = authority.tools(*tool_names)
                     software = (yaml.safe_load(none.read_bytes()) if software_name == 'operational-none'
                                 else yaml.safe_load((root / 'configs/profiles/software' /
                                      (software_name+'.yaml')).read_bytes()))
@@ -259,6 +260,16 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                                                           }}}
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private):
                         binding = test_utils.canonical_case_mapping(str(case), manifest)
+                        self.assertEqual(binding, test_utils.canonical_case_mapping(
+                            str(case), manifest, for_launch=True))
+                        if software_name == 'operational-none':
+                            environment['provider']['config']['registry_port'] = 15300
+                            profile = private / f'{index}-environment.yaml'
+                            profile.write_text(yaml.safe_dump(environment))
+                            with self.assertRaisesRegex(ValueError, 'provider/resource'):
+                                test_utils.canonical_case_mapping(str(case), manifest)
+                            del environment['provider']['config']['registry_port']
+                            profile.write_text(yaml.safe_dump(environment))
                     self.assertEqual(binding['selection_sha256'],
                                      'sha256:'+hashlib.sha256(case.read_bytes()).hexdigest())
                     prepared = prepare_lock(resolve_experiment(copy))
@@ -294,18 +305,60 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
             self.assertEqual(policies, [False, False, True])
             self.assertEqual(len(set(fingerprints)), 1)
             test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
-            # A later leg cannot change the workspace selected by this chain.
+            # A later leg must keep the original port and workspace.
             final = next(reversed(chain))
             copy = Path(chain[final]['experiment'])
             document = yaml.safe_load(copy.read_bytes())
             environment_path = private / document['use']['environment']
             environment = yaml.safe_load(environment_path.read_bytes())
+            environment['provider']['config']['registry_port'] = 15301
+            environment_path.write_text(yaml.safe_dump(environment))
+            with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
+                test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
+            environment['provider']['config']['registry_port'] = 15300
             other_base = authority.root / 'other-admitted-base'
             other_base.mkdir(mode=0o711)
             environment['provider']['config']['base_path'] = str(other_base)
             environment_path.write_text(yaml.safe_dump(environment))
             with self.assertRaisesRegex(ValueError, 'one compatible base and admission'):
                 test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
+
+    def test_private_registry_port_is_not_a_shared_or_explicit_port_override(self):
+        """Only current operational image cases may supply a free, unspecified port."""
+        fixture = pilot_case(self)
+        selection = fixture.ordinary_endpoint('docker.io/library/busybox@sha256:'+'a'*64)
+        public = yaml.safe_load(selection.read_bytes())
+        environment = yaml.safe_load(Path(public['use']['environment']).read_bytes())
+        actual = selection.with_name('operator.yaml')
+        manifest = {'experiments': {str(selection): {'experiment': str(actual)}}}
+
+        def profile(path, **changes):
+            provider = environment['provider']
+            data = {**provider, 'config': {**provider['config'], **changes}}
+            config = path.with_name(path.stem+'-environment.yaml')
+            config.write_text(yaml.safe_dump({**environment, 'provider': data}))
+            public['use']['environment'] = str(config)
+            path.write_text(yaml.safe_dump(public))
+
+        def check(**options):
+            return test_utils.canonical_case_mapping(str(selection), manifest, **options)
+
+        profile(selection)
+        profile(actual, registry_port=15300)
+        with self.assertRaisesRegex(ValueError, 'provider/resource'):
+            check()
+        with mock.patch.dict(test_utils.OPERATIONAL_CASES, fixture=(str(selection),)):
+            for launch in (True, False):
+                self.assertEqual(check(for_launch=launch)['experiment'], str(actual))
+            with self.assertRaisesRegex(ValueError, 'provider/resource'):
+                check(historical=True)
+            profile(selection, registry_port=5000)
+            with self.assertRaisesRegex(ValueError, 'provider/resource'):
+                check()
+            profile(selection, registry_namespace='continuum/course')
+            profile(actual, registry_namespace='continuum/course', registry_port=15300)
+            with self.assertRaisesRegex(ValueError, 'provider/resource'):
+                check()
 
     def test_explicit_manifest_is_closed_and_never_falls_back(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -470,6 +470,23 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
     if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):
         # Fresh matrix children explicitly request teardown through the existing wrapper flag.
         locators.add('delete_on_exit')
+    operational = is_operational_case(selection)
+    if operational:
+        from input.configuration.resolved_lock import prepare_lock
+
+        prepared = prepare_lock(actual)
+        if any(module.descriptor.name == 'kubernetes' for module in actual.software):
+            software_phase, = (phase for phase in prepared.plan.phases if phase.phase == 'software')
+            if len(software_phase.images) != 9:
+                raise ValueError('operational Kubernetes requires all seven stock and two Flannel pins')
+        # An isolated loopback port is a host attachment. Keep the chosen value
+        # in the executed lock and require it across every retained phase.
+        if (not historical and prepared.plan.image_declarations
+            and 'registry_port' not in selected.provider.config
+            and 'registry_namespace' not in selected.provider.config
+            and 'registry_namespace' not in actual.provider.config):
+            locators.add('registry_port')
+
     def provider_policy(experiment):
         values = {key: value for key, value in experiment.provider.config.items()
                   if key not in locators | {'tools'}}
@@ -488,22 +505,14 @@ def canonical_case_mapping(selection, manifest, *, historical=False, for_launch=
         return values
     if provider_policy(selected) != provider_policy(actual):
         raise ValueError('operator profile changes the selected provider/resource/teardown policy')
-    if is_operational_case(selection):
-        from input.configuration.resolved_lock import prepare_lock
+    if operational and actual.benchmark is not None:
+        from modules.runtime_dispatch import load_benchmark_runtime
 
-        prepared = prepare_lock(actual)
-        if any(module.descriptor.name == 'kubernetes' for module in actual.software):
-            software_phase, = (phase for phase in prepared.plan.phases if phase.phase == 'software')
-            if len(software_phase.images) != 9:
-                raise ValueError('operational Kubernetes requires all seven stock and two Flannel pins')
-        if actual.benchmark is not None:
-            from modules.runtime_dispatch import load_benchmark_runtime
-
-            load_benchmark_runtime(prepared, repo_root=_ROOT)
+        load_benchmark_runtime(prepared, repo_root=_ROOT)
     if (Path(selection).name in ('infra_one_vm.yaml', 'network_netperf_two_vm.yaml')
         and actual.software):
         raise ValueError('operational infrastructure-only cases require an empty software roster')
-    if (is_operational_case(selection) and selected.benchmark
+    if (operational and selected.benchmark
         and selected.benchmark.descriptor.name == 'image_classification'):
         pins = actual.benchmark.config.get('image_pins', {})
         identities = {
