@@ -1,17 +1,11 @@
 """Discrete Metrics API samples and whole-worker counter windows for CPU stress."""
 
 from copy import deepcopy
-from datetime import datetime
 import re
 
-from modules.benchmarks.analysis import decode, metrics_interval, require, timestamp as timestamp_ns
-
-
-def _timestamp(value):
-    require(isinstance(value, str) and len(value) <= 64, 'metrics timestamp malformed')
-    result = datetime.fromisoformat(value.replace('Z', '+00:00'))
-    require(result.tzinfo is not None, 'metrics timestamp lacks timezone')
-    return result.timestamp()
+from modules.benchmarks.analysis import (
+    decode, metrics_duration_ns, require, timestamp as timestamp_ns,
+)
 
 
 def _producer(row):
@@ -23,7 +17,7 @@ def _producer(row):
 def _fresh_window(row, origin):
     """Match the pinned Metrics Server's first window to a millisecond in this API second."""
     stamp = timestamp_ns(row['timestamp'])
-    width = stamp-metrics_interval(row)[0]
+    width = metrics_duration_ns(row['window'])
     end = origin+width
     require(len(row['timestamp']) == 20 and row['timestamp'].endswith('Z')
             and 10*10**9 <= width < 15*10**9 and end % 10**6 == 0
@@ -80,10 +74,10 @@ def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None):
                 'duplicate/foreign CPU Pod record')
         selected[name] = row
     for name, row in {**nodes, **selected}.items():
-        timestamp = _timestamp(row['timestamp'])
-        window = row['window']
-        require(isinstance(window, str) and re.fullmatch(r'[0-9]+(?:\.[0-9]+)?s', window)
-                and 0 < float(window[:-1]) <= 300, 'CPU scrape window malformed')
+        require(isinstance(row['timestamp'], str), 'metrics timestamp malformed')
+        stamp = timestamp_ns(row['timestamp'])
+        window = metrics_duration_ns(row['window'])
+        require(window <= 300*10**9, 'CPU scrape window exceeds 300 seconds')
         usage = row['usage'] if name in nodes else row['containers'][0]['usage']
         if name not in nodes:
             require(len(row['containers']) == 1 and row['containers'][0]['name'] == 'empty',
@@ -94,22 +88,23 @@ def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None):
         identity = (bindings or {}).get(uid)
         binding = (uid, identity['container_id'], identity.get('created_at')) if identity else None
         old = previous.get(name)
-        duplicate = old is not None and timestamp == old['timestamp']
-        record = {'raw': deepcopy(row), 'pod_uid': uid, 'window_seconds': float(window[:-1])}
+        duplicate = old is not None and stamp == old['timestamp_ns']
+        record = {'raw': deepcopy(row), 'pod_uid': uid, 'window_seconds': window / 10**9}
         if old is not None:
             require(old['pod_uid'] == uid and (old['binding'] is None or old['binding'] == binding),
                     'CPU metric binding changed')
-            require(timestamp >= old['timestamp'], 'CPU scrape moved backwards')
+            require(stamp >= old['timestamp_ns'], 'CPU scrape moved backwards')
             if duplicate:
                 if _producer(row) == _producer(old['raw']):
                     binding = old['binding']
                 else:
                     record['same_second_window_delta_ns'] = _window_change(old, row, binding)
                     duplicate = False
-            elif timestamp-float(window[:-1]) > old['timestamp']:
-                gaps.append({'name': name, 'after': old['timestamp'],
-                             'before': timestamp-float(window[:-1])})
-        previous[name] = {'timestamp': timestamp, 'raw': deepcopy(row),
+            elif stamp-window > old['timestamp_ns']:
+                gaps.append({'name': name, 'after': old['timestamp_ns'] / 10**9,
+                             'before': (stamp-window) / 10**9,
+                             'reported_gap_ns': stamp-window-old['timestamp_ns']})
+        previous[name] = {'timestamp_ns': stamp, 'raw': deepcopy(row),
                           'binding': binding, 'pod_uid': uid}
         rows[name] = {**record, 'duplicate': duplicate}
     return {'records': rows, 'missing_pods': sorted(set(current)-set(selected)), 'gaps': gaps,

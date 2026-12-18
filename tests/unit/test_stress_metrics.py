@@ -1,4 +1,4 @@
-"""Fresh PodMetrics windows can end within the same API timestamp second."""
+"""Discrete CPU scrape widths and repeated PodMetrics timestamps."""
 
 from copy import deepcopy
 import json
@@ -54,6 +54,53 @@ class FreshWindowTests(unittest.TestCase):
         self.assertEqual(pods.call_count, 2)
         path = run.directory/run.artifacts[f'cpu-{len(run.samples)}.json']
         return json.loads(path.read_bytes())['records'][self.name]
+
+    def test_subsecond_pod_window_survives_sampling_and_repeats(self):
+        """A new scrape can span less than a second on the four-worker run."""
+        self.observe(dict(reading(self.name, '14.984s', '899543846n'),
+                          timestamp='2026-12-18T10:39:12Z'))
+        row = dict(reading(self.name, '943ms', '967679745n'), timestamp='2026-12-18T10:39:13Z')
+        saved = self.observe(row)
+        self.assertEqual(saved['raw'], row)
+        self.assertEqual(saved['window_seconds'], 0.943)
+        self.assertFalse(saved['duplicate'])
+        sample = self.run_state.samples[-1]
+        gap, = sample['gaps']
+        self.assertEqual((gap['name'], gap['reported_gap_ns']), (self.name, 57_000_000))
+        self.assertFalse(sample['clock_qualified'] or sample['continuous_coverage'])
+        self.assertTrue(self.observe(row)['duplicate'])
+        with self.assertRaises(ValueError):
+            self.observe(dict(row, window='944ms'))
+        self.observe(dict(row, timestamp='2026-12-18T10:39:14Z', window='568ms'))
+        self.assertEqual(self.run_state.samples[-1]['gaps'][0]['reported_gap_ns'], 432_000_000)
+
+    def test_worker_window_bounds_are_exact_to_nanoseconds(self):
+        """Use the same positive, bounded duration for workers and Pods."""
+        for window, seconds in (('568ms', 0.568), ('1.153s', 1.153), ('1ns', 1e-9), ('300s', 300)):
+            with self.subTest(window=window):
+                node = metric('worker', window=window)
+                sample = cpu_observation({'worker': node}, {'items': []}, {}, {}, labels={})
+                self.assertEqual(sample['records']['worker']['raw'], node)
+                self.assertEqual(sample['records']['worker']['window_seconds'], seconds)
+        for window in ('0s', '-1ms', '0.1ns', '0.0000000001s', '300000000001ns',
+                       '300.00000000000001s', '568', '5 ms', '2xs', 3, None):
+            with self.subTest(window=window), self.assertRaises(ValueError):
+                node = metric('worker', window=window)
+                cpu_observation({'worker': node}, {'items': []}, {}, {}, labels={})
+
+    def test_fractional_seconds_keep_distinct_scrape_endpoints(self):
+        """One nanosecond of progress cannot round back to the previous endpoint."""
+        first = dict(self.first, timestamp='2026-12-18T07:48:56.000000001Z', window='1ns')
+        second = dict(first, timestamp='2026-12-18T07:48:56.000000002Z')
+        self.observe(first)
+        self.assertFalse(self.observe(second)['duplicate'])
+        self.assertFalse(self.run_state.samples[-1]['gaps'])
+        with self.assertRaisesRegex(ValueError, 'backwards'):
+            self.observe(first)
+        self.observe(dict(first, timestamp='2026-12-18T07:48:56.000000004Z'))
+        gap, = self.run_state.samples[-1]['gaps']
+        self.assertEqual(gap['after'], gap['before'])
+        self.assertEqual(gap['reported_gap_ns'], 1)
 
     def test_equal_second_preserves_both_windows_and_respective_repeats(self):
         """Both advancing windows survive, with their repeats marked as duplicates."""

@@ -105,9 +105,10 @@ def timestamp(text):
                    + int((match[2] or "").ljust(9, "0")))
 
 
-def metrics_interval(observation):
-    """Return all possible endpoints of an encoded Kubernetes Metrics window."""
-    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)', observation['window'])
+def metrics_duration_ns(window):
+    """Decode a positive, single-unit Metrics API duration exactly in nanoseconds."""
+    require(isinstance(window, str), 'Metrics window must be a string')
+    match = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)(ns|us|ms|s|m|h)', window)
     require(match is not None, 'Metrics window unit differs')
     value, unit = match.groups()
     units = {'ns': 1, 'us': 1000, 'ms': 10**6, 's': 10**9,
@@ -115,6 +116,12 @@ def metrics_interval(observation):
     whole, _, fraction = value.partition('.')
     duration, remainder = divmod(int(whole+fraction)*units[unit], 10**len(fraction))
     require(duration > 0 and remainder == 0, 'Metrics window precision differs')
+    return duration
+
+
+def metrics_interval(observation):
+    """Return all possible endpoints of an encoded Kubernetes Metrics window."""
+    duration = metrics_duration_ns(observation['window'])
     text = observation['timestamp']
     stamp = timestamp(text)
     decimals = re.search(r'\.(\d{1,9})', text)
