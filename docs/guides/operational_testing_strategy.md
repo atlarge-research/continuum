@@ -20,6 +20,14 @@ For a quick check across configuration, planning, the CLI and results, run the f
 python3 -m unittest tests.unit.test_resolved_experiment tests.unit.test_owned_plan tests.unit.test_resolved_lock tests.unit.test_pilot_cli tests.unit.test_benchmark_result_bundle
 ```
 
+For a wider run, select the top-level unit modules, the [research and teaching tests](../../tests/unit/project_cases/) or the integration suite. Top-level modules cover framework, application and development code. Some use project inputs and packaging fixtures. Recursive discovery under `tests/unit` includes the project tests.
+
+```bash
+python3 -B -m unittest tests/unit/test_*.py
+python3 -B -m unittest discover -s tests/unit/project_cases -t .
+python3 -B -m unittest discover -s tests/integration -t .
+```
+
 Activate the [Python 3.12 environment](developer_walkthrough.md) with the [development dependencies](../../requirements-dev.txt) and [Ansible collections](../../collections/requirements.yml). The local role tests use `ansible-playbook` both beside the interpreter and on `PATH`. The Mahimahi checks also use Git, GNU make, GNU tar and GNU patch.
 
 ```bash

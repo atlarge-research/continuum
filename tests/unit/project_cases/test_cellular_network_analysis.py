@@ -29,7 +29,7 @@ from modules.benchmarks.text_translation.fixture import FIXTURE, PINS
 from tests.unit.test_benchmark_result_bundle import _result
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 PROJECT = ROOT / 'projects/cellular-network'
 
 

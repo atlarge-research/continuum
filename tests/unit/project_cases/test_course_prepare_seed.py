@@ -20,7 +20,7 @@ from projects.course import prepare_seed as seed
 from tests.unit.workload_fixtures import pilot_pin_fixture
 
 
-_ROOT = Path(__file__).resolve().parents[2]
+_ROOT = Path(__file__).resolve().parents[3]
 
 
 def _metadata():

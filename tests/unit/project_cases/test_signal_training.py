@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 
-PATH = Path(__file__).resolve().parents[2] / 'projects/edgeless-signal/train.py'
+PATH = Path(__file__).resolve().parents[3] / 'projects/edgeless-signal/train.py'
 SPEC = importlib.util.spec_from_file_location('r06_training', PATH)
 training = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(training)

@@ -10,7 +10,8 @@ From the repository root, use a fresh report path. An empty selection `{"schema_
 
 ```sh
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json
-PYTHONPATH=. python3 -B -m unittest tests.unit.test_fastcontinuum_analysis tests.unit.test_fastcontinuum_scaling tests.unit.test_ccgrid_analysis
+PYTHONPATH=. python3 -B -m unittest tests.unit.project_cases.test_fastcontinuum_analysis tests.unit.project_cases.test_fastcontinuum_scaling \
+    tests.unit.project_cases.test_ccgrid_analysis
 ```
 
 ### Selection and receipts

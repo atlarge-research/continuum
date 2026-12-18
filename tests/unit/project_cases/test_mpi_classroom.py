@@ -10,7 +10,7 @@ import tempfile
 import unittest
 
 
-_PROJECT = Path(__file__).resolve().parents[2]/'projects/mpi-classroom'
+_PROJECT = Path(__file__).resolve().parents[3]/'projects/mpi-classroom'
 _CA_SHA256 = '22b557a27055b33606b6559f37703928d3e4ad79f110b407d04986e1843543d1'
 _APT = '''#!/usr/bin/python3
 import json,os,sys

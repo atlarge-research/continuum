@@ -17,7 +17,7 @@ from modules.software.kubernetes import runtime as kubernetes_runtime
 from tests.unit.test_knative_classification_contract import options
 
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = Path(__file__).resolve().parents[3]
 
 
 class FastContinuumInputTests(unittest.TestCase):

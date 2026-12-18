@@ -6,7 +6,8 @@ The [catalog](../../projects/ccgrid-2023/cases.json) binds the paper and 17 work
 
 ```sh
 PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.json
-PYTHONPATH=. python3 -B -m unittest tests.unit.test_fastcontinuum_analysis tests.unit.test_fastcontinuum_scaling tests.unit.test_ccgrid_analysis
+PYTHONPATH=. python3 -B -m unittest tests.unit.project_cases.test_fastcontinuum_analysis tests.unit.project_cases.test_fastcontinuum_scaling \
+    tests.unit.project_cases.test_ccgrid_analysis
 ```
 
 Before collection, declare metrics, decisions and repetitions. Only Figure 6 has a recovered explicit repeat count. Use [private Jammy QEMU profiles, software and cached image pins](fastcontinuum-2023.md#prepare-a-private-deployment). Select stock Kubernetes for cloud, KubeEdge for edge and endpoint runtime on senders or all direct/local guests. Each endpoint sender or local container has 1 CPU/1 GiB. Use one application per worker, 5 Hz for 300 seconds, 1,500 nominal images per sender. VM memory in Figures 6 and 8 is a study choice of 1 GiB per vCPU. Verify effective VM quotas, container limits, interpreter counts and directed links independently, including with netperf disabled.

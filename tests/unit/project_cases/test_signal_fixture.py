@@ -13,7 +13,7 @@ from unittest import mock
 import zipfile
 
 
-PROJECT = Path(__file__).resolve().parents[2] / "projects/edgeless-signal"
+PROJECT = Path(__file__).resolve().parents[3] / "projects/edgeless-signal"
 
 
 def wav(value):
