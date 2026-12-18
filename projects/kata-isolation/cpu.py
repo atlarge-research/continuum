@@ -1,0 +1,63 @@
+"""Generate one R07 runc CPU experiment for the ordinary Continuum CLI."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+
+import yaml
+
+
+PROJECT = Path(__file__).resolve().parent
+
+
+def experiment(case_id, cases):
+    """Match the study label to its exact scale and per-worker Pod count."""
+    match = re.fullmatch(r'r07-cpu-(strong|weak)-runc-w([124])', case_id)
+    selected = [row for row in cases if row['id'] == case_id]
+    if match is None or len(selected) != 1:
+        raise ValueError(f'Expected one supported runc CPU case: {case_id}')
+    case, = selected
+    scale, count = match.groups()
+    workers = int(count)
+    expected = {'pass': 'cpu', 'scale': scale, 'runtime': 'runc',
+                'runtime_filesystem': 'overlayfs', 'workers': workers,
+                'pods_per_worker': 8 if scale == 'weak' else 8//workers}
+    if any(type(case.get(key)) is not type(value) or case[key] != value
+           for key, value in expected.items()):
+        raise ValueError(f'CPU case disagrees with scaling protocol: {case_id}')
+
+    document = yaml.safe_load((PROJECT/'r07-cpu-runc-w1-p8.yaml').read_bytes())
+    cluster, = document['infrastructure']['clusters']
+    cluster['resources']['vms']['count'] = 1+workers
+    document['benchmark']['config']['pods'] = workers*expected['pods_per_worker']
+    return document
+
+
+def generate(case_id, output_dir):
+    """Write a private experiment without replacing an earlier selection."""
+    cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
+    document = experiment(case_id, cases)
+    output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = output_dir/(case_id+'.yaml')
+    with open(path, 'x', encoding='utf-8',
+              opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
+        yaml.safe_dump(document, stream, sort_keys=False)
+    return path
+
+
+def main():
+    """Generate an input only. VM admission and execution belong to Continuum."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('case_id', help='r07-cpu-{strong,weak}-runc-w{1,2,4}')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        print(generate(args.case_id, args.output_dir))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()

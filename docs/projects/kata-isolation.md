@@ -14,10 +14,13 @@ The [thesis](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page
 
 ## CPU pilot
 
-[`r07-cpu-runc-w1-p8`](../../projects/kata-isolation/r07-cpu-runc-w1-p8.yaml) selects `kata-study-local` and `kata-study-runc-local`. Use `runc` on `overlayfs`, Kubernetes v1.27.0, Pod deployment, worker caching and stock resource metrics. The [stress procedure](../../modules/benchmarks/stress/runtime.py) accepts one controller and one, two or four workers. Set the VM count to one plus the worker count. Set `benchmark.config.pods` to eight for strong scaling or eight times the worker count for weak scaling.
+[`r07-cpu-runc-w1-p8`](../../projects/kata-isolation/r07-cpu-runc-w1-p8.yaml) selects `kata-study-local` and `kata-study-runc-local`. Use `runc` on `overlayfs`, Kubernetes v1.27.0, Pod deployment, worker caching and stock resource metrics. The [stress procedure](../../modules/benchmarks/stress/runtime.py) accepts one controller and one, two or four workers. The [project generator](../../projects/kata-isolation/cpu.py) takes one `r07-cpu-{strong,weak}-runc-w{1,2,4}` ID. Strong scaling splits eight Pods equally. Weak scaling uses eight per worker. The two one-worker IDs produce equivalent inputs. Preserve the case ID and run ID for each result.
+
+Place `kata-study-local.yaml` and `kata-study-runc-local.yaml` in the private input directory. Generate a fresh case there. The generator preserves both profile references and refuses to overwrite an existing file. Run the second command only after host admission.
 
 ```sh
-python3 continuum.py projects/kata-isolation/r07-cpu-runc-w1-p8.yaml --output-dir /absolute/private/cpu-results
+python3 projects/kata-isolation/cpu.py r07-cpu-strong-runc-w2 --output-dir /absolute/private/inputs
+python3 continuum.py /absolute/private/inputs/r07-cpu-strong-runc-w2.yaml --output-dir /absolute/private/cpu-results
 ```
 
 The YAML pins the Linux/AMD64 leaf and config recovered from `ansk/empty:stress` on 2026-11-23. The preserved acquisition receipt SHA-256 is `6715b78ffc33e09042618319a28156703d39848c23596758fb51582ce2ccc734`. Verify both compressed layers, ordered DiffIDs and Alpine 3.18.4 package database for stress-ng 0.14.00-r0, GPL-2.0-or-later. Recovery from the public tag leaves historical byte identity unproved.

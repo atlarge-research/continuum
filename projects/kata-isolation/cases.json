@@ -1117,7 +1117,7 @@
   ],
   "development_status": {
     "startup_and_memory": "Selected scaling and memory procedures remain held.",
-    "cpu": "Only the one-worker runc precursor has a bounded exact canonical development run.",
+    "cpu": "cpu.py generates six runc cases from five shapes. Only one worker has a verified development run.",
     "capacity": "The 128-GiB nested-KVM worker, exact workload route and bounded native observation are held.",
     "independent_r04_gate": "r04-startup-kata-qemu-overlayfs-w1-p100",
     "one_pod_devmapper_precursors": [
