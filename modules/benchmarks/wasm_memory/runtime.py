@@ -21,6 +21,7 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import analysis, execution
+from modules.benchmarks.kubernetes_metrics import read_worker_metrics
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.empty_kata import runtime as kata
@@ -975,25 +976,9 @@ def require(condition, message):
 
 def worker_metrics(kube, exact_worker, deadline, *, baseline,
                    poll_seconds=NODE_METRICS_RETRY_SECONDS, pause=None):
-    """Select one unique worker metric, waiting only for an absent baseline scrape."""
-    while True:
-        remaining = deadline-time.monotonic()
-        require(remaining > 0, 'Node metrics acquisition deadline exceeded')
-        nodes = analysis.decode(kube('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
-                                timeout=remaining))
-        require(isinstance(nodes['items'], list), 'invalid Node metrics list')
-        samples = {}
-        for row in nodes['items']:
-            name = row['metadata']['name']
-            require(isinstance(name, str) and name and name not in samples,
-                    'invalid or duplicate Node metrics name')
-            samples[name] = row
-        remaining = deadline-time.monotonic()
-        require(remaining > 0, 'Node metrics acquisition deadline exceeded')
-        if exact_worker in samples:
-            return samples[exact_worker]
-        require(baseline, 'current worker metrics missing')
-        (pause or time.sleep)(min(poll_seconds, remaining))
+    """Keep the one-worker R12 cadence and return its raw NodeMetrics row."""
+    return read_worker_metrics(kube, (exact_worker,), deadline, baseline=baseline,
+                               poll_seconds=poll_seconds, pause=pause)[exact_worker]
 
 
 def planned_scope(experiment, plan):

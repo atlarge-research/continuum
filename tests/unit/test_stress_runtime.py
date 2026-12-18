@@ -10,7 +10,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -106,6 +106,56 @@ def worker_cpu(step=1):
             'before_ns': step*100, 'after_ns': step*100+10,
             'rows': [f'{name} {step*scale} 0 1 4 3 2 0 0 0 0'
                      for name, scale in (('cpu', 2), ('cpu0', 1), ('cpu1', 1))]}
+
+
+class WorkerMetricsTests(unittest.TestCase):
+    """NodeMetrics list reads must establish one complete worker set."""
+
+    def test_baseline_requires_one_response_covering_every_worker(self):
+        from modules.benchmarks import kubernetes_metrics as metrics
+        first = metric('left')
+        right = metric('right')
+        fresh = metric('left', timestamp='2026-11-23T12:00:30Z')
+        responses = [json.dumps({'items': rows}).encode() for rows in
+                     ([first], [right], [right, metric('controller'), fresh])]
+        with (patch.object(metrics.time, 'monotonic', side_effect=[1, 2, 5, 6, 9, 10]),
+              patch.object(metrics.time, 'sleep') as sleep):
+            query = Mock(side_effect=responses)
+            pause = Mock()
+            rows = metrics.read_worker_metrics(query, ('left', 'right'), 11, baseline=True,
+                                               poll_seconds=3, pause=pause)
+        self.assertEqual(list(rows), ['left', 'right'])
+        self.assertEqual(rows, {'left': fresh, 'right': right})
+        self.assertEqual([c.kwargs['timeout'] for c in query.call_args_list], [10, 6, 2])
+        self.assertEqual([c.args for c in pause.call_args_list], [(3,), (3,)])
+        sleep.assert_not_called()
+
+    def test_bad_worker_requests_never_query_and_bad_replies_never_retry(self):
+        from modules.benchmarks import kubernetes_metrics as metrics
+        query = Mock()
+        for workers in ((), 'left', [''], ['left', 'left'], ['left', None]):
+            with self.subTest(workers=workers), self.assertRaises(ValueError):
+                metrics.read_worker_metrics(query, workers, 100, baseline=True)
+        query.assert_not_called()
+        one, two, controller = map(metric, ('left', 'right', 'controller'))
+        for rows, baseline in (([one], False), ([one, one, two], True), ({}, True),
+                               ([one, two, controller, controller], True),
+                               ([one, two, None], True), ([one, {'metadata': {}}], True)):
+            query = Mock(side_effect=[json.dumps({'items': rows})])
+            with (self.subTest(rows=rows), patch.object(metrics.time, 'monotonic', return_value=1),
+                  patch.object(metrics.time, 'sleep') as sleep, self.assertRaises(ValueError)):
+                metrics.read_worker_metrics(query, ('left', 'right'), 100, baseline=baseline)
+            query.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_complete_response_at_deadline_is_too_late(self):
+        from modules.benchmarks import kubernetes_metrics as metrics
+        query = Mock(return_value=json.dumps({'items': [metric('left')]}))
+        with (patch.object(metrics.time, 'monotonic', side_effect=[1, 2]),
+              self.assertRaisesRegex(ValueError, 'acquisition deadline')):
+            metrics.read_worker_metrics(query, ('left',), 2, baseline=True)
+        query.assert_called_once_with('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
+                                      timeout=1)
 
 
 class WorkerCpuTests(unittest.TestCase):

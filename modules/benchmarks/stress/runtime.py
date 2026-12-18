@@ -17,6 +17,7 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution
+from modules.benchmarks.kubernetes_metrics import read_worker_metrics
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
@@ -481,8 +482,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                 'terminal worker CPU sample differs')
         rows = self.pods() if self.uid else []
         names = {row['metadata']['name']: row['metadata']['uid'] for row in rows}
-        node = control.worker_metrics(self.kube, shared._hostname(self.worker),
-            min(self.deadline, time.monotonic()+20), baseline=phase == 'baseline')
+        worker = shared._hostname(self.worker)
+        nodes = read_worker_metrics(self.kube, (worker,), min(self.deadline, time.monotonic()+20),
+                                    baseline=phase == 'baseline')
         pods = json.loads(self.kube('get', '--raw',
                                   '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
         if self.uid:
@@ -490,8 +492,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         labels = {**self.labels, 'controller-uid': self.uid, 'job-name': self.name,
                   'batch.kubernetes.io/controller-uid': self.uid,
                   'batch.kubernetes.io/job-name': self.name}
-        observation = cpu_observation(node, pods, shared._hostname(self.worker), names,
-                                      self.cpu_previous, labels=labels)
+        observation = cpu_observation(nodes[worker], pods, worker, names, self.cpu_previous,
+                                      labels=labels)
         self.cpu_seen.update(names.keys()-set(observation['missing_pods']))
         after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         if terminal_cpu is None:
