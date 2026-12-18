@@ -117,16 +117,45 @@ def _timestamp(value):
     return result.timestamp()
 
 
-def cpu_observation(node, pods, worker, current, previous):
+def job_complete(record, count):
+    """Distinguish a count awaiting confirmation from a completed, failed or deleted Job."""
+    require(record is not None and not record['metadata'].get('deletionTimestamp'),
+            'Job disappeared or is terminating')
+    status = record.get('status', {})
+    active, succeeded, failed, ready = (
+        status.get(key, 0) for key in ('active', 'succeeded', 'failed', 'ready'))
+    require(all(isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= count
+                for value in (active, succeeded, failed, ready)), 'invalid Job counts')
+    uncounted = status.get('uncountedTerminatedPods', {})
+    pending = uncounted.get('succeeded', [])
+    require(isinstance(pending, list) and not uncounted.get('failed')
+            and ready <= active and active+succeeded+len(pending) <= count,
+            'failed or inconsistent Job accounting')
+    conditions = status.get('conditions', [])
+    require(isinstance(conditions, list)
+            and len({row['type'] for row in conditions}) == len(conditions)
+            and all(row['status'] in ('True', 'False', 'Unknown') for row in conditions),
+            'invalid Job conditions')
+    positive = [row['type'] for row in conditions if row['status'] == 'True']
+    require(not failed and positive in ([], ['Complete']), 'Job failed or inconsistent')
+    if not positive:
+        return False
+    require(succeeded == count, 'Job completion counts differ')
+    return True
+
+
+def cpu_observation(node, pods, worker, current, previous, *, labels):
     """Retain scrape windows, missing sets, duplicate scrapes and observed gaps explicitly."""
     require(node['metadata']['name'] == worker, 'CPU node differs')
     selected, rows, gaps = {}, {}, []
     for row in pods['items']:
-        name = row['metadata']['name']
+        metadata = row['metadata']
+        name = metadata['name']
         if name not in current:
             continue
-        require(name not in selected and row['metadata']['namespace'] == 'default',
-                'duplicate/foreign CPU Pod record')
+        require(name not in selected and metadata['namespace'] == 'default'
+                and metadata.get('uid', current[name]) == current[name]
+                and shared._matches_labels(metadata, labels), 'duplicate/foreign CPU Pod record')
         selected[name] = row
     for name, row in {'node': node, **selected}.items():
         timestamp = _timestamp(row['timestamp'])
@@ -233,6 +262,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     uid: str | None = None
     attempted: bool = False
     pod_uids: dict = field(default_factory=dict)
+    exit_phases: dict = field(default_factory=dict)
     cri: dict = field(default_factory=dict)
     processes: dict = field(default_factory=dict)
     runc: dict = field(default_factory=dict)
@@ -359,6 +389,33 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         require(self.uid is not None, 'unbound Job readback')
         return record
 
+    def check_status(self, uid, pod):
+        """Check intermediate exits too. The Pod phase may lag a container's exit."""
+        phase = pod['phase']
+        previous = self.exit_phases.get(uid)
+        require(phase in ('Pending', 'Running', 'Succeeded')
+                and (phase != 'Pending' or uid not in self.cri)
+                and (not previous or phase in (previous, 'Succeeded')), 'invalid Pod transition')
+        entries = pod.get('containerStatuses', [])
+        if phase == 'Pending' and not entries:
+            return
+        require(len(entries) == 1, 'missing or extra Pod container')
+        status, = entries
+        require(status['name'] == 'empty' and status['restartCount'] == 0, 'container restarted')
+        container = status.get('containerID')
+        if uid in self.cri:
+            require(container == 'containerd://'+self.cri[uid]['container_id'],
+                    'container replaced')
+        state = status['state']
+        if previous or phase == 'Succeeded' or 'terminated' in state:
+            require(set(state) == {'terminated'} and uid in self.cri,
+                    'Pod completed without a bound container exit')
+            terminated = state['terminated']
+            code = terminated['exitCode']
+            require(isinstance(code, int) and not isinstance(code, bool) and code == 0
+                    and terminated.get('containerID', container) == container, 'completion differs')
+            self.exit_phases[uid] = phase
+
     def pods(self, *, deleting=False):
         """Bind the phase's exact Pod set and refuse replacement or foreign ancestry."""
         raw = json.loads(self.kube('get', 'pods', '-l',
@@ -381,14 +438,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             self.pod_uids[name] = uid
             if not deleting:
                 self.check_spec(row['spec'], pod=bool(row['spec'].get('nodeName')))
-                require(row['status']['phase'] not in ('Failed', 'Unknown'), 'Pod failed')
-                if row['status'].get('containerStatuses'):
-                    status, = row['status']['containerStatuses']
-                    require(status['name'] == 'empty' and status['restartCount'] == 0,
-                            'container restarted')
-                    if uid in self.cri:
-                        require(status['containerID'] == 'containerd://'+
-                            self.cri[uid]['container_id'], 'container replaced')
+                require(not metadata.get('deletionTimestamp'), 'Pod terminating')
+                self.check_status(uid, row['status'])
+        require(deleting or names == set(self.pod_uids), 'previously observed Pod disappeared')
         return rows
 
     def ready(self):
@@ -434,12 +486,12 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         pods = json.loads(self.kube('get', '--raw',
                                   '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'))
         if self.uid:
-            after_rows = self.pods()
-            after_names = {row['metadata']['name']: row['metadata']['uid'] for row in after_rows}
-            require(all(after_names.get(name) == uid for name, uid in names.items()),
-                    'CPU query lost/replaced a mapped Pod')
+            self.pods()  # Reconfirm every pre-query UID before accepting the scrape.
+        labels = {**self.labels, 'controller-uid': self.uid, 'job-name': self.name,
+                  'batch.kubernetes.io/controller-uid': self.uid,
+                  'batch.kubernetes.io/job-name': self.name}
         observation = cpu_observation(node, pods, shared._hostname(self.worker), names,
-                                      self.cpu_previous)
+                                      self.cpu_previous, labels=labels)
         self.cpu_seen.update(names.keys()-set(observation['missing_pods']))
         after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
         if terminal_cpu is None:
@@ -567,62 +619,52 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.uid = created['metadata']['uid']
         last_incomplete = before
         while time.monotonic() < self.deadline:
-            record = self.get_job()
-            require(record is not None and not record.get('status', {}).get('failed')
-                and not any(row['type'] == 'Failed' and row['status'] == 'True'
-                            for row in record.get('status', {}).get('conditions', [])),
-                'Job failed')
+            poll_before = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            final = self.get_job()
+            done = job_complete(final, self.count)
             rows = self.pods()
+            poll_after = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+            if done:
+                require(len(rows) == self.count
+                        and all(pod['status']['phase'] == 'Succeeded' for pod in rows),
+                        'Job and Pod completion differ')
+                break
+            last_incomplete = poll_before
             for pod in rows:
                 uid = pod['metadata']['uid']
                 if uid not in self.cri and pod['status']['phase'] == 'Running':
                     self.bind(pod)
-                require(pod['status']['phase'] != 'Succeeded' or uid in self.cri,
-                        'Pod completed before live runtime binding')
             if len(self.cri) == self.count and not self.runc:
                 self.runc_identity('before')
             if not self.warming:
                 self.sample('running')
-            poll_before = (time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-                           if not self.warming else None)
-            final = self.get_job()
-            final_rows = self.pods()
-            poll_after = (time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
-                          if not self.warming else None)
-            if (len(final_rows) == self.count and final is not None
-                and final.get('status', {}).get('succeeded') == self.count
-                and all(pod['status']['phase'] == 'Succeeded' for pod in final_rows)):
-                for pod in final_rows:
-                    status, = pod['status']['containerStatuses']
-                    require(status['state']['terminated']['exitCode'] == 0
-                        and pod['metadata']['uid'] in self.cri, 'completion differs')
-                terminal_cpu = None if self.warming else self._worker_cpu()
-                for pod in final_rows:
-                    self.collect_log(pod)
-                bounds = {}
-                if not self.warming:
-                    self.sample('terminal', terminal_cpu=terminal_cpu)
-                    bounds = cpu_window(self.samples, before, poll_after)
-                require(len(self.cri) == self.count
-                        and (self.warming or set(self.pod_uids) <= self.cpu_seen),
-                        'incomplete current runtime or CPU Pod coverage')
-                self.completed = self.count
-                self.observed_elapsed_ns = poll_after-before if not self.warming else None
-                self.ready()
-                self.runc_identity('after')
-                self.save('completed.json', canonical_json({'job': final, 'pods': final_rows,
-                    'timing': None if self.warming else {
-                        **bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
-                        'scope': 'submission until observed current Job+Pod completion',
-                        'submission_before_ns': before, 'terminal_before_ns': poll_before,
-                        'terminal_after_ns': poll_after,
-                        'last_incomplete_before_ns': last_incomplete,
-                        'observed_elapsed_ns': poll_after-before,
-                        'cpu_clock_equivalence': False}}))
-                return
-            last_incomplete = poll_before
             time.sleep(1)
-        raise TimeoutError('Owned stress completion expired')
+        else:
+            raise TimeoutError('Owned stress completion expired')
+
+        terminal_cpu = None if self.warming else self._worker_cpu()
+        for pod in rows:
+            self.collect_log(pod)
+        bounds = {}
+        if not self.warming:
+            self.sample('terminal', terminal_cpu=terminal_cpu)
+            bounds = cpu_window(self.samples, before, poll_after)
+        require(len(self.cri) == self.count
+                and (self.warming or set(self.pod_uids) <= self.cpu_seen),
+                'incomplete current runtime or CPU Pod coverage')
+        self.completed = self.count
+        self.observed_elapsed_ns = poll_after-before if not self.warming else None
+        self.ready()
+        self.runc_identity('after')
+        self.save('completed.json', canonical_json({'job': final, 'pods': rows,
+            'timing': None if self.warming else {
+                **bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
+                'scope': 'submission until observed current Job+Pod completion',
+                'submission_before_ns': before, 'terminal_before_ns': poll_before,
+                'terminal_after_ns': poll_after,
+                'last_incomplete_before_ns': last_incomplete,
+                'observed_elapsed_ns': poll_after-before,
+                'cpu_clock_equivalence': False}}))
 
     def warmup(self):
         """Run and remove the separate historical cache Job before the measured baseline."""
@@ -636,6 +678,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         self.save('settled.json', canonical_json({'deleted': True, 'settle_seconds': 10}))
         self.warming, self.uid, self.attempted = False, None, False
         self.pod_uids, self.cri, self.processes, self.runc = {}, {}, {}, {}
+        self.exit_phases.clear()
         self.completed = 0
 
     def cleanup(self):

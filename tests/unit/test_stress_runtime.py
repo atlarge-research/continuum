@@ -90,6 +90,11 @@ def metric(name, *, pod=False, timestamp='2026-11-23T12:00:00Z', window='15s'):
     """Metrics API times are raw scrape operands, not the controller clock."""
     result = {'metadata': {'name': name, 'namespace': 'default'},
               'timestamp': timestamp, 'window': window}
+    if pod:
+        result['metadata']['labels'] = {
+            'continuum.io/run': TOKEN, 'continuum.io/procedure': 'stress',
+            'controller-uid': UID, 'batch.kubernetes.io/controller-uid': UID,
+            'job-name': 'stress-'+TOKEN, 'batch.kubernetes.io/job-name': 'stress-'+TOKEN}
     usage = {'cpu': '123456n', 'memory': '1234Ki'}
     result.update(containers=[{'name': 'empty', 'usage': usage}] if pod else [], usage=usage)
     return result
@@ -247,6 +252,8 @@ class StressRuntimeTests(unittest.TestCase):
                     record['metadata']['uid'] = run.uid
                     record['status'] = ({'succeeded': run.count} if state['polls'] >= 2
                                         else {'active': run.count})
+                    if state['polls'] >= (2 if run.warming else 3):
+                        record['status']['conditions'] = [{'type': 'Complete', 'status': 'True'}]
                     return json.dumps(record).encode()
                 if args[:2] == ('get', 'pods'):
                     rows = [] if not state['created'] or state['deleted'] else [
@@ -256,7 +263,7 @@ class StressRuntimeTests(unittest.TestCase):
                 if args[-1] == '/apis/metrics.k8s.io/v1beta1/nodes':
                     self.assertGreater(timeout, 0)
                     self.assertLessEqual(timeout, 20)
-                    if state['polls'] == 2 and not state['deleted']:
+                    if state['polls'] == 3 and not state['deleted']:
                         self.assertEqual(logs.call_count, 9)
                     state['node_queries'] += 1
                     return json.dumps({'items': [] if state['node_queries'] == 1
@@ -277,9 +284,9 @@ class StressRuntimeTests(unittest.TestCase):
                 if arguments[:4] == ('/usr/bin/python3', '-I', '-B', '-c'):
                     self.assertIs(_guest, run.worker)
                     self.assertFalse(run.warming)
-                    if state['polls'] == 2 and not state['deleted']:
+                    if state['polls'] == 3 and not state['deleted']:
                         self.assertEqual(logs.call_count, 1)
-                        self.assertEqual(state['node_queries'], 3)
+                        self.assertEqual(state['node_queries'], 4)
                     return json.dumps(worker_cpu(len(run.samples)+1)).encode()
                 if arguments[:4] == ('sudo', '-n', 'crictl', 'pods'):
                     return b'{"items":[]}'
@@ -299,6 +306,7 @@ class StressRuntimeTests(unittest.TestCase):
                 self.assertEqual(run.cpu_seen, set())
                 self.assertEqual(run.completed, 0)
                 self.assertEqual(run.cri, {})
+                self.assertFalse(run.exit_phases)
                 self.assertTrue(state['deleted'])
                 self.assertIn('warmup-cleanup.json', run.artifacts)
                 self.assertIn('warmup-runtime-proof.json', run.artifacts)
@@ -307,15 +315,16 @@ class StressRuntimeTests(unittest.TestCase):
                 self.assertNotEqual(proof['job_uid'], UID)
                 self.assertIsNone(json.loads((run.directory/
                     'benchmark/warmup-completed.json').read_bytes())['timing'])
-                sleep.assert_called_once_with(10)
+                self.assertEqual(sleep.call_args.args, (10,))
                 run.execute()
+                self.assertEqual(state['polls'], 3)
                 run.cleanup()
                 self.assertEqual(run.deadline, deadline)
             self.assertEqual(run.completed, 8)
             self.assertEqual(run.uid, UID)
             self.assertEqual(logs.call_count, 9)
             self.assertEqual([row['phase'] for row in run.samples],
-                             ['baseline', 'running', 'terminal'])
+                             ['baseline', 'running', 'running', 'terminal'])
             self.assertEqual(len(run.cpu_seen), 8)
             self.assertTrue(set(proof['pods']).isdisjoint(run.cri))
             self.assertTrue(run.samples[-1]['records']['node']['duplicate'])
@@ -325,14 +334,20 @@ class StressRuntimeTests(unittest.TestCase):
             timing = completed['timing']
             for row in run.samples:
                 self.assertIn('worker_cpu', row)
-            first, _, last = [row['worker_cpu'] for row in run.samples]
+            counters = [row['worker_cpu'] for row in run.samples]
+            first, last = counters[0], counters[-1]
             for sample in run.samples[:-1]:
                 self.assertLessEqual(sample['owner_after_ns'],
                                      sample['worker_cpu']['owner_before_ns'])
             self.assertLessEqual(last['owner_after_ns'], run.samples[-1]['owner_before_ns'])
             self.assertLessEqual(first['owner_after_ns'], timing['submission_before_ns'])
             self.assertGreaterEqual(last['owner_before_ns'], timing['terminal_after_ns'])
-            self.assertEqual(last['ticks']['cpu'][0]-first['ticks']['cpu'][0], 4)
+            self.assertLessEqual(counters[1]['owner_after_ns'], timing['last_incomplete_before_ns'])
+            self.assertLess(timing['last_incomplete_before_ns'], counters[2]['owner_before_ns'])
+            self.assertLessEqual(counters[2]['owner_after_ns'], timing['terminal_before_ns'])
+            self.assertEqual(last['ticks']['cpu'][0]-first['ticks']['cpu'][0], 6)
+            self.assertEqual(completed['job']['status']['conditions'],
+                             [{'type': 'Complete', 'status': 'True'}])
             self.assertEqual(timing['terminal_lag_ns_max'],
                              last['owner_after_ns']-timing['terminal_after_ns'])
             self.assertEqual(timing['baseline_lead_ns_max'],
@@ -341,8 +356,7 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertEqual(len(creates), 2)
             self.assertNotEqual(creates[0]['metadata']['name'], creates[1]['metadata']['name'])
             self.assertNotEqual(creates[0]['metadata']['labels'], creates[1]['metadata']['labels'])
-            self.assertEqual(state['node_queries'], 4)
-            self.assertEqual([call.args for call in sleep.call_args_list], [(10,), (1,)])
+            self.assertEqual(state['node_queries'], 5)
             self.assertIn('cleanup.json', run.artifacts)
             for role, body in (('protocol.json', {'synthetic_fixture': True}),
                                ('runtime-proof.json', {'pods': run.cri}),
@@ -439,12 +453,14 @@ class StressRuntimeTests(unittest.TestCase):
         previous = {}
         names = {'current': UID, 'pending': 'other'}
         node, pods = metric('worker'), {'items': [metric('current', pod=True)]}
-        first = cpu_observation(node, pods, 'worker', names, previous)
+        labels = pods['items'][0]['metadata']['labels']
+        first = cpu_observation(node, pods, 'worker', names, previous, labels=labels)
         self.assertEqual(first['missing_pods'], ['pending'])
-        duplicate = cpu_observation(node, pods, 'worker', names, previous)
+        duplicate = cpu_observation(node, pods, 'worker', names, previous, labels=labels)
         self.assertTrue(duplicate['records']['current']['duplicate'])
         late = metric('worker', timestamp='2026-11-23T12:00:30Z', window='5s')
-        self.assertTrue(cpu_observation(late, pods, 'worker', names, previous)['gaps'])
+        report = cpu_observation(late, pods, 'worker', names, previous, labels=labels)
+        self.assertTrue(report['gaps'])
         for mutation in ('duplicate', 'changed', 'backwards', 'quantity', 'window'):
             altered = deepcopy(pods)
             if mutation == 'duplicate':
@@ -458,7 +474,7 @@ class StressRuntimeTests(unittest.TestCase):
             else:
                 altered['items'][0]['window'] = 'not-time'
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                cpu_observation(late, altered, 'worker', names, deepcopy(previous))
+                cpu_observation(late, altered, 'worker', names, deepcopy(previous), labels=labels)
 
     def test_duplicate_node_and_pod_scrapes_ignore_only_response_creation_timestamp(self):
         from modules.benchmarks.stress.runtime import cpu_observation
@@ -477,16 +493,17 @@ class StressRuntimeTests(unittest.TestCase):
         pod['metadata'].update(name='current', namespace='default')
         pod['containers'] = [{'name': 'empty', 'usage': pod.pop('usage')}]
         names = {'current': UID}
+        labels = pod['metadata']['labels']
         for selected in ('node', 'current'):
             with self.subTest(selected=selected):
                 previous = {}
                 inputs = deepcopy((node, {'items': [pod]}))
-                before = cpu_observation(*inputs, 'cloud2matthijs', names, previous)
+                before = cpu_observation(*inputs, 'cloud2matthijs', names, previous, labels=labels)
                 changed = deepcopy(inputs)
                 row = changed[0] if selected == 'node' else changed[1]['items'][0]
                 row['metadata']['creationTimestamp'] = '2026-11-24T10:54:21Z'
                 saved = deepcopy(changed)
-                after = cpu_observation(*changed, 'cloud2matthijs', names, previous)
+                after = cpu_observation(*changed, 'cloud2matthijs', names, previous, labels=labels)
                 self.assertTrue(after['records'][selected]['duplicate'])
                 self.assertEqual(changed, saved)
                 self.assertEqual(inputs, (node, {'items': [pod]}))
@@ -512,7 +529,8 @@ class StressRuntimeTests(unittest.TestCase):
                         target['metadata'][fault] = 'changed'
                     with self.subTest(selected=selected, fault=fault), \
                             self.assertRaises(ValueError):
-                        cpu_observation(*altered, 'cloud2matthijs', names, deepcopy(previous))
+                        cpu_observation(*altered, 'cloud2matthijs', names, deepcopy(previous),
+                                        labels=labels)
 
     def test_lost_or_invalid_create_reply_never_adopts_cleanup_uid(self):
         for reply in ('lost', 'invalid'):
@@ -857,6 +875,154 @@ class StressRuntimeTests(unittest.TestCase):
             self.assertIn('unconfirmed', caught.exception.evidence.cleanup_detail)
             self.assertEqual(calls[-1][0], 'create')
             self.assertIn('cpu-samples.json', run.artifacts)
+
+
+class StressCompletionTests(unittest.TestCase):
+    """Only consistent Job, Pod and metrics observations can complete a phase."""
+
+    def test_failed_or_contradictory_job_cannot_finish_and_can_still_be_deleted(self):
+        from modules.benchmarks.stress import runtime
+        complete = {'type': 'Complete', 'status': 'True'}
+        failed = {'type': 'Failed', 'status': 'True'}
+        for change in (
+                {'conditions': [failed]}, {'conditions': [complete, failed]},
+                {'conditions': [complete, complete]}, {'active': 1}, {'failed': 1},
+                {'succeeded': True}, {'succeeded': 1.0}, {'succeeded': 0}, {'ready': 1},
+                {'uncountedTerminatedPods': {'failed': [UID]}}, {}):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.warming = True
+                job = run.request
+                job['metadata']['uid'] = UID
+                created = json.dumps(job).encode()
+                job['status'] = {'succeeded': 1, 'conditions': [complete], **change}
+                rejected = json.dumps(job).encode()
+                running = pod_reply(run, 0)
+                # A clean Job also fails if its Pod is still Running.
+                final = pod_reply(run, 0, 'Succeeded') if change else running
+
+                def bind(pod, target=run):
+                    target.cri[pod['metadata']['uid']] = {
+                        'container_id': f'{10:064x}', 'sandbox_id': 'a'*64}
+                    target.runc = {'shims': {}}
+
+                empty = b'{"items":[]}'
+                replies = [b'', empty, created, created, json.dumps({'items': [running]}),
+                           rejected, json.dumps({'items': [final]})]
+                with (patch.object(run, 'ready'), patch.object(run, 'bind', side_effect=bind),
+                      patch.object(run, 'kube', side_effect=replies),
+                      patch.object(run, 'runc_identity'), patch.object(run, 'collect_log') as logs,
+                      patch.object(runtime.time, 'sleep')):
+                    with self.assertRaisesRegex(ValueError, 'Job'):
+                        run.execute()
+                self.assertEqual(run.completed, 0)
+                logs.assert_not_called()
+                with (patch.object(run, 'kube', side_effect=[rejected, b'{}', b'', empty]) as kube,
+                      patch.object(run, 'command', side_effect=[empty, b'{"containers":[]}'])):
+                    run.cleanup()
+                deletion = kube.call_args_list[1]
+                self.assertEqual(deletion.args[0], 'delete')
+                self.assertEqual(json.loads(deletion.kwargs['payload'])['preconditions'],
+                                 {'uid': UID})
+
+    def test_incomplete_job_allows_unaccounted_success_only_while_totals_fit(self):
+        from modules.benchmarks.stress.runtime import job_complete
+        successes = [f'a0000000-0000-0000-0000-{i+1:012d}' for i in range(7)]
+        pending = {'succeeded': 1, 'uncountedTerminatedPods': {'succeeded': successes}}
+        job = {'metadata': {}, 'status': pending}
+        self.assertFalse(job_complete(job, 8))
+        for status in (
+                {'active': 1, 'ready': 2}, {'active': 8, 'succeeded': 1},
+                {**pending, 'active': 1}, {'uncountedTerminatedPods': {'failed': [UID]}},
+                {**pending, 'succeeded': 8,
+                 'conditions': [{'type': 'Complete', 'status': 'True'}]}):
+            with self.subTest(status=status), self.assertRaises(ValueError):
+                job_complete({**job, 'status': status}, 8)
+        with self.assertRaises(ValueError):
+            job_complete({**job, 'metadata': {'deletionTimestamp': 'now'}}, 8)
+
+    def test_every_pod_read_checks_termination_and_preserves_success(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            run.uid = UID
+            succeeded = pod_reply(run, 0, 'Succeeded')
+            uid = succeeded['metadata']['uid']
+            ended = deepcopy(succeeded)
+            ended['status']['phase'] = 'Running'
+
+            def read(pod, **kwargs):
+                with patch.object(run, 'kube', return_value=json.dumps({'items': [pod]})):
+                    return run.pods(**kwargs)
+
+            with self.assertRaises(ValueError):
+                read(ended)
+            run.cri[uid] = {'container_id': f'{10:064x}'}
+            for phase in ('Running', 'Succeeded'):
+                for change in ({'exitCode': 1}, {'exitCode': False}, {'containerID': 'other'}):
+                    bad = deepcopy(succeeded)
+                    bad['status']['phase'] = phase
+                    state = bad['status']['containerStatuses'][0]['state']
+                    state['terminated'].update(change)
+                    with self.subTest(phase=phase, change=change), self.assertRaises(ValueError):
+                        read(bad)
+            for statuses in ([], pod_reply(run, 0)['status']['containerStatuses']):
+                bad = deepcopy(succeeded)
+                bad['status']['containerStatuses'] = statuses
+                with self.assertRaises(ValueError):
+                    read(bad)
+            self.assertEqual(read(ended), [ended])
+            running = pod_reply(run, 0)
+            pending = deepcopy(running)
+            pending['status'] = {'phase': 'Pending'}
+            for reverted in (running, pending):
+                with self.subTest(phase=reverted['status']['phase']), self.assertRaises(ValueError):
+                    read(reverted)
+            self.assertEqual(read(succeeded), [succeeded])
+            with self.assertRaises(ValueError):
+                read(ended)
+            self.assertEqual(read(running, deleting=True), [running])
+
+    def test_previous_pods_cannot_disappear_or_terminate_before_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            run.uid = UID
+            pod = pod_reply(run, 0)
+            terminating = deepcopy(pod)
+            terminating['metadata']['deletionTimestamp'] = '2026-11-23T12:00:00Z'
+            with patch.object(run, 'kube', side_effect=[
+                    json.dumps({'items': rows}) for rows in ([pod], [], [terminating], [])]):
+                self.assertEqual(run.pods(), [pod])
+                for _ in range(2):
+                    with self.assertRaisesRegex(ValueError, 'Pod'):
+                        run.pods()
+                self.assertEqual(run.pods(deleting=True), [])
+            self.assertEqual(run.pod_uids, {pod['metadata']['name']: pod['metadata']['uid']})
+
+    def test_first_cpu_scrape_requires_current_job_and_run_identity(self):
+        for field in ('continuum.io/run', 'continuum.io/procedure', 'controller-uid',
+                      'batch.kubernetes.io/controller-uid', 'job-name',
+                      'batch.kubernetes.io/job-name', 'uid', 'missing'):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as tmp:
+                run = run_fixture(Path(tmp))
+                run.uid = UID
+                pod = pod_reply(run, 0)
+                row = metric(pod['metadata']['name'], pod=True)
+                if field == 'uid':
+                    row['metadata']['uid'] = UID
+                elif field == 'missing':
+                    del row['metadata']['labels']
+                else:
+                    row['metadata']['labels'][field] = 'foreign'
+                native = [json.dumps({'items': [item]}) for item in (metric('worker'), row)]
+                now = {'owner_before_ns': 10**20}
+                with (patch.object(run, 'pods', return_value=[pod]),
+                      patch.object(run, 'kube', side_effect=native),
+                      patch.object(run, '_worker_cpu', return_value=now) as worker,
+                      self.assertRaisesRegex(ValueError, 'CPU Pod')):
+                    run.sample('running')
+                worker.assert_not_called()
+                self.assertFalse(run.samples)
+                self.assertFalse(run.cpu_seen)
 
 
 class StressCleanupTests(unittest.TestCase):
