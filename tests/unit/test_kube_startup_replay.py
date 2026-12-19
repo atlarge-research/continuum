@@ -234,6 +234,10 @@ class KataStartupReplayTests(MovedResult):
             role, batch = self.cache_binding()
             owner = batch['pool'][0]
             pool = decode_json(b64decode(owner['stdout'], validate=True))
+            pool['status']['metadata']['used_blocks'] += 1
+            owner['stdout'] = b64encode(canonical_json(pool)).decode()
+            self.reject(role, canonical_json(batch))
+            pool['status']['metadata']['used_blocks'] -= 1
             pool['receipt']['files']['meta']['inode'] = 9999
             pool['loops']['meta']['backing_inode'] = 9999
             owner['stdout'] = b64encode(canonical_json(pool)).decode()

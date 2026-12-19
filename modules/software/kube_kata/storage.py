@@ -25,6 +25,38 @@ def verify_snapshotters(routes, selected, filesystem, *, live):
         'Selected or ordinary handler snapshotter differs')
 
 
+def _pool_status(observed, pool):
+    """Match the helper's counters to the final read of this pool, including in moved results."""
+    commands, status = observed.get('commands'), observed.get('status')
+    _require(isinstance(status, dict) and isinstance(commands, list) and 1 <= len(commands) <= 48
+             and all(isinstance(c, dict) and isinstance(c.get('argv', []), list) for c in commands)
+             and not any('status' in c.get('argv', []) for c in commands[:-1]),
+             'Missing or repeated devmapper status')
+    query = commands[-1]
+    argv, code, output = query.get('argv'), query.get('returncode'), query.get('stdout')
+    _require(argv and argv[0] in ('/usr/sbin/dmsetup', '/sbin/dmsetup')
+             and argv[1:] == ['status', pool]
+             and isinstance(code, int) and not isinstance(code, bool) and code == 0
+             and query.get('stderr') == '' and isinstance(output, str)
+             and len(output.splitlines()) == 1 and output.strip() == status.get('raw'),
+             'Devmapper status query differs')
+    fields = output.split()
+    _require(len(fields) >= 10 and fields[:3] == ['0', str(20*1024**3//512), 'thin-pool']
+             and fields[7] == 'rw' and not {'Fail', 'Error', 'ro', 'needs_check',
+                                           'out_of_data_space'}.intersection(fields),
+             'Devmapper pool is not healthy and writable')
+    files = observed['receipt']['files']
+    for name, pair, size, backing in (('metadata', fields[4], 4096, files['meta']),
+                                      ('data', fields[5], 65536, files['data'])):
+        _require(re.fullmatch(r'[0-9]{1,16}/[0-9]{1,16}', pair), 'Devmapper counter differs')
+        used, total = map(int, pair.split('/'))
+        counters = status.get(name)
+        expected = {'used_blocks': used, 'total_blocks': total, 'block_bytes': size}
+        _require(used < total and total*size <= backing['bytes'] and counters == expected
+                 and all(isinstance(v, int) and not isinstance(v, bool) for v in counters.values()),
+                 'Devmapper capacity exhausted or counters differ')
+
+
 def verify_pool(observed, guest_uuid, owner):
     """Match the inspected guest pool and both backing files before trusting its devices."""
     pool = 'continuum-kata-'+guest_uuid.replace('-', '')
@@ -66,6 +98,7 @@ def verify_pool(observed, guest_uuid, owner):
                          and not isinstance(files[name][key], bool)
                          and files[name][key] > 0 for key in ('device', 'inode')),
                  'Devmapper backing identity or logical shape differs')
+    _pool_status(observed, pool)
     table = ['0', str(20*1024**3//512), 'thin-pool', loops['meta']['device'],
              loops['data']['device'], '128', '32768']
     _require(observed['table'].split() in (table, table+['0']),

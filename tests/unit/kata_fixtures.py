@@ -28,7 +28,15 @@ def devmapper_observation(guest_uuid, owner):
     root = '/var/lib/continuum-kata-devmapper/'+guest_uuid
     pool = 'continuum-kata-'+guest_uuid.replace('-', '')
     source_hash = hashlib.sha256(HELPER.read_bytes()).hexdigest()
+    raw = ('0 41943040 thin-pool 0 4330/2621440 7476/327680 - rw '
+           'discard_passdown queue_if_no_space - 1024')
     observed = {'status_result': 'verified', 'owner': owner, 'guest_uuid': guest_uuid,
+        'commands': [{'kernel_loop_holders': {}}, {
+            'argv': ['/usr/sbin/dmsetup', 'status', pool],
+            'returncode': 0, 'stdout': raw+' \n', 'stderr': ''}],
+        'status': {'raw': raw,
+            'metadata': {'used_blocks': 4330, 'total_blocks': 2621440, 'block_bytes': 4096},
+            'data': {'used_blocks': 7476, 'total_blocks': 327680, 'block_bytes': 65536}},
         'pool_name': pool, 'root_path': root,
         'source_sha256': source_hash,
         'receipt': {'uid': 0, 'schema_version': 1, 'pool_name': pool, 'owner': owner,

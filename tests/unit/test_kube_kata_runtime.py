@@ -21,7 +21,7 @@ from modules.runtime_dispatch import load_software_runtimes, software_action_gro
 from modules.software.kube_kata.storage import verify_pool
 from modules.software.kubecontrol.node_artifact import NodeArtifact
 from resource_manager.owned_plan import build_plan
-from tests.unit.kata_fixtures import devmapper_observation, kata_context, kata_query
+from tests.unit.kata_fixtures import GUEST, OWNER, devmapper_observation, kata_context, kata_query
 from tests.unit.kubernetes_fixtures import kata_options
 from tests.unit.node_artifact_fixtures import node_archive, save_manifest
 
@@ -554,6 +554,67 @@ class KubeKataRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-publi
                 continue
             with self.subTest(fault=fault), self.assertRaises(ValueError):
                 verify_pool(observed, guest.uuid, owner)
+
+    def test_pool_status_must_come_from_one_successful_final_query(self):
+        for fault in ('missing', 'duplicate', 'late', 'foreign', 'program', 'failed', 'boolean',
+                      'warning', 'changed', 'multiline'):
+            sample = devmapper_observation(GUEST, OWNER)
+            commands = sample['commands']
+            query = commands[-1]
+            if fault == 'missing':
+                commands.pop()
+            elif fault == 'duplicate':
+                commands.append(query)
+            elif fault == 'late':
+                commands.reverse()
+            elif fault == 'foreign':
+                query['argv'][-1] += '-other'
+            elif fault == 'program':
+                query['argv'][0] = '/tmp/dmsetup'
+            elif fault in ('failed', 'boolean'):
+                query['returncode'] = 1 if fault == 'failed' else False
+            elif fault == 'warning':
+                query['stderr'] = 'warning'
+            elif fault == 'multiline':
+                query['stdout'] *= 2
+                sample['status']['raw'] = query['stdout'].strip()
+            else:
+                query['stdout'] = query['stdout'].replace('7476', '7477')
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                verify_pool(sample, GUEST, OWNER)
+
+    def test_verified_pool_label_cannot_override_unhealthy_or_changed_counters(self):
+        for fault in ('ro', 'needs_check', 'out_of_data_space', 'Error', 'Fail', 'exhausted',
+                      'metadata', 'data', 'size', 'float', 'missing'):
+            sample = devmapper_observation(GUEST, OWNER)
+            status = sample['status']
+            if fault in ('metadata', 'data'):
+                status[fault]['total_blocks'] += 1
+            elif fault == 'size':
+                status['data']['block_bytes'] = 4096
+            elif fault == 'float':
+                status['metadata']['used_blocks'] = 4330.0
+            elif fault == 'missing':
+                del sample['status']
+            elif fault == 'exhausted':
+                status['data']['used_blocks'] = 327680
+                status['raw'] = status['raw'].replace('7476/', '327680/')
+            else:
+                status['raw'] = status['raw'].replace(' - 1024', ' '+fault+' 1024')
+            sample['commands'][-1]['stdout'] = status['raw']+'\n'
+            with self.subTest(fault=fault), self.assertRaises(ValueError):
+                verify_pool(sample, GUEST, OWNER)
+
+    def test_pool_cannot_claim_free_blocks_beyond_its_verified_backing(self):
+        for name, old, size in (('data', '7476/327680', 327680),
+                                ('metadata', '4330/2621440', 2621440)):
+            sample = devmapper_observation(GUEST, OWNER)
+            status = sample['status']
+            status[name].update(used_blocks=size, total_blocks=size+1)
+            status['raw'] = status['raw'].replace(old, f'{size}/{size+1}')
+            sample['commands'][-1]['stdout'] = status['raw']+'\n'
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                verify_pool(sample, GUEST, OWNER)
 
     def test_plugin_warning_policy_is_exact_worker_query_only(self):
         _fixture, runtime, context = kata_context(self)
