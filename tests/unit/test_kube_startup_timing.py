@@ -66,6 +66,51 @@ class StartupCacheTests(unittest.TestCase):
         self.assertFalse(run.attempted)
         self.assertIsNone(run.job_uid)
 
+    def test_cache_requires_live_initial_pair_and_exact_staged_image(self):
+        for key in ('reference', 'created', 'finished', 'application', 'sandbox'):
+            cache = StartupCache()
+            app, sandbox = cache.row[:2]
+            status = app['status']
+            if key == 'reference':
+                status['imageRef'] = DIGEST
+            elif key == 'created':
+                sandbox['status']['createdAt'] = '2026-01-01T10:00:15Z'
+            elif key == 'finished':
+                status['finishedAt'] = status['startedAt']
+            else:
+                native = app if key == 'application' else sandbox
+                annotations = native['info']['runtimeSpec']['annotations']
+                annotations['io.kubernetes.cri.container-type'] = 'foreign'
+            with self.subTest(key=key):
+                with self.assertRaises(ValueError):
+                    cache.run.warmup()
+                self.assertEqual(cache.run.cids, {CID})
+                self.assertEqual(cache.run.sids, {sandbox['status']['id']})
+                self.assertIsNone(cache.run.cache)
+
+    def test_confirmed_cache_pair_remains_bound_until_its_last_inventory(self):
+        cache = StartupCache()
+        meta = cache.pod['metadata']
+        labels = {'io.kubernetes.pod.'+k: meta[k] for k in ('uid', 'name', 'namespace')}
+        remaining = [{'id': CID, 'podSandboxId': cache.row[1]['status']['id'],
+                      'metadata': {'name': 'empty', 'attempt': 1}, 'state': 'CONTAINER_EXITED',
+                      'labels': {**labels, 'io.kubernetes.container.name': 'empty'},
+                      'imageRef': DIGEST, 'image': {'image': DIGEST}}]
+
+        def delayed(guest, args, **kwargs):
+            if args[3] == 'ps' and remaining:
+                return canonical_json({'containers': [remaining.pop()]})
+            return cache.command(guest, args, **kwargs)
+
+        cache.cleanup_pods = [[]]
+        cache.prepare(LOG)
+        cache.run.command = delayed
+        with self.assertRaisesRegex(ValueError, 'attempt'):
+            cache.run.warmup()
+        self.assertFalse(remaining)
+        self.assertIsNone(cache.run.cache)
+        self.assertEqual(cache.run.job_uid, JOB)
+
     def test_altered_native_cache_fails_with_owned_ids_available(self):
         for index, key, value in [(0, 'args', ['sh', '-c', 'sleep 30']),
                                   (1, 'args', ['/bin/false']), (1, 'image', 'other'),

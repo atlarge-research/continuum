@@ -7,6 +7,7 @@ from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.mem_usage import membership
 
 WARMUP_SECONDS = 30
 WARMUP_LIMIT = 150
@@ -106,6 +107,7 @@ class CachedRun(kube_sleep.SleepRun):
     def __post_init__(self):
         super().__post_init__()
         self.cache = None
+        self.confirmed_pairs = {}
         self.pause = None
         self.handler = '' if self.runtime == 'runc' else self.runtime
         self.configuration = None
@@ -123,6 +125,32 @@ class CachedRun(kube_sleep.SleepRun):
                 and isinstance(meta.get('finalizers'), list)
                 and 'foregroundDeletion' in meta['finalizers'], 'Unconfirmed sleep Job deletion')
         return raw
+
+    @property
+    def inventory_pairs(self):
+        """Check each remaining row against the original, fully verified identities."""
+        return self.confirmed_pairs
+
+    def _track(self, sandboxes, containers):
+        """Keep exact ownership through termination even when one list empties first."""
+        current = super()._track(sandboxes, containers)
+        pairs = self.inventory_pairs
+        tasks = {key for pair in pairs.values() for key in pair}
+        for sandbox, rows in ((True, sandboxes), (False, containers)):
+            for row in rows:
+                uid = row['labels']['io.kubernetes.pod.uid']
+                if (uid not in pairs and row['id'] not in tasks
+                        and row.get('podSandboxId') not in tasks):
+                    continue
+                require(self.attempted and uid in pairs, 'CRI workload outside its phase')
+                membership.cri_owner(self, row, sandbox=sandbox)
+                cid, sid = pairs[uid]
+                if sandbox:
+                    require(row['id'] == sid, 'CRI sandbox changed')
+                else:
+                    require(row['id'] == cid and row['podSandboxId'] == sid,
+                            'CRI application or sandbox changed')
+        return current
 
     def inventory(self):
         """Exclude all prior identities even on a container-only response."""
@@ -221,6 +249,7 @@ class CachedRun(kube_sleep.SleepRun):
             proof = self._wait_warmup()
         finally:
             self.phase_deadline = None
+        self.confirmed_pairs[proof['pod_uid']] = (proof['container_id'], proof['sandbox_id'])
         self.save('warmup.json', canonical_json(proof))
         require(self.cleanup() == 'succeeded' and set(self.pod_names) == {proof['pod_uid']}
                 and self.cids == {proof['container_id']} and self.sids == {proof['sandbox_id']},

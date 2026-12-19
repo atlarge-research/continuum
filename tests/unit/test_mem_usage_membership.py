@@ -52,6 +52,7 @@ class Group:
             'labels': {**labels, 'io.kubernetes.container.name': 'empty'}})
 
     def setup(self, run):
+        run.attempted = True
         run.job_uid = self.job['metadata']['uid']
         run.node_identities = {2: {'pod_cidr': '10.244.1.0/24'}}
         run.kube = Mock(side_effect=lambda *_a: canonical_json(self.job))
@@ -173,6 +174,15 @@ class MembershipTests(unittest.TestCase):
         other['spec']['hostNetwork'] = False
         other['status']['phase'] = 'Succeeded'
         membership.loaded(run, expected)
+
+    def test_confirmed_container_cannot_reappear_after_retirement(self):
+        run, group = measured()
+        membership.loaded(run, membership.wait_ready(run))
+        run.attempted = False
+        group.sandboxes.clear()
+        group.apps = group.apps[:1]
+        with self.assertRaisesRegex(ValueError, 'outside its phase'):
+            run.inventory()
 
     def test_worker_must_independently_confirm_every_version(self):
         run, group = measured()

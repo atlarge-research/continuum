@@ -9,7 +9,7 @@ from modules.benchmarks import kube_sleep, kube_sleep_cache, kube_sleep_runtime
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
-from modules.benchmarks.mem_usage import admission, membership
+from modules.benchmarks.mem_usage import admission
 
 
 class StoredWorkerMixin:
@@ -134,23 +134,10 @@ class StoredWorkerMixin:
         if self.job_uid in self.deletions:
             self._check_pod(pod)
 
-    def _track(self, sandboxes, containers):
-        """Keep exact ownership through termination even when one list empties first."""
-        for sandbox, rows in ((True, sandboxes), (False, containers)):
-            for row in rows:
-                uid = row['labels']['io.kubernetes.pod.uid']
-                if (uid not in self.pairs and row['id'] not in self.tasks
-                        and row.get('podSandboxId') not in self.tasks):
-                    continue
-                require(self.attempted, 'CRI workload outside its phase')
-                membership.cri_owner(self, row, sandbox=sandbox)
-                cid, sid = self.pairs[uid]
-                if sandbox:
-                    require(row['id'] == sid, 'CRI sandbox changed')
-                else:
-                    require(row['id'] == cid and row['podSandboxId'] == sid,
-                            'CRI application or sandbox changed')
-        return super()._track(sandboxes, containers)
+    @property
+    def inventory_pairs(self):
+        """Also exclude identities reported in later commands, before the live checks bind them."""
+        return self.pairs
 
     def verify(self):
         """Derive both image references from the lock and check every command and artifact."""

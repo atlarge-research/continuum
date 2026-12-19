@@ -8,6 +8,7 @@ from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_cache import CachedRun, WARMUP_LIMIT, WARMUP_SECONDS
 from modules.benchmarks.kube_startup import timing
 from modules.benchmarks.kube_startup.descriptor import PODS, SLEEP_SECONDS
+from modules.benchmarks.mem_usage import bindings as worker_bindings
 
 REQUEST_BYTES = 500*1024**2
 
@@ -54,6 +55,7 @@ class StartupRun(CachedRun):
                                         self.reference, runtime=self.runtime)
         (record, sandbox, bindings), = rows
         self.sids.add(sandbox['status']['id'])
+        worker_bindings.active_pair(record, sandbox, self.runtime, self.reference)
         require(sandbox['info']['image'] == self.pause
                 and sandbox['info']['runtimeSpec']['process']['args'] == ['/pause'],
                 'Startup cache sandbox differs')

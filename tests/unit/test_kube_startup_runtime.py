@@ -225,6 +225,33 @@ class StartupRuntimeTests(unittest.TestCase):
         self.assertIn('startup.json', result['artifacts'])
         self.assertFalse(result['acceptance']['passed'])
 
+    def test_last_exited_container_must_still_belong_to_its_original_sandbox(self):
+        class LastContainer(StartupWire):
+            """Keep an exited container visible for one poll after every sandbox disappears."""
+
+            remaining = None
+
+            def _cri(self, operation):
+                if len(self.deleted) == 2 and self.remaining and operation == 'ps':
+                    row, self.remaining = self.remaining, None
+                    return {'containers': [row]}
+                return super()._cri(operation)
+
+        for swap in (False, True):
+            with self.subTest(swap=swap), TemporaryDirectory() as tmp:
+                wire = LastContainer(Path(tmp))
+                wire.remaining = {**wire.group.apps[0], 'state': 'CONTAINER_EXITED'}
+                if swap:
+                    wire.remaining['podSandboxId'] = wire.group.sandboxes[1]['id']
+                result = wire.publish(failure=swap)
+                self.assertIsNone(wire.remaining)
+                self.assertEqual(result['outcome']['status'], 'succeeded')
+                self.assertEqual(result['acceptance']['passed'], not swap)
+                self.assertEqual(result['workload_cleanup']['status'],
+                                 'failed' if swap else 'succeeded')
+                self.assertEqual(len(wire.native.absences), 300)
+                self.assertEqual(wire.deleted, [str(UUID(int=1)), str(UUID(int=4))])
+
     def test_unconfirmed_measured_create_never_deletes_by_name(self):
         class Unconfirmed(StartupWire):
             """Lose the reply to the measured create."""

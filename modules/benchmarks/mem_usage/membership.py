@@ -183,6 +183,7 @@ def _pairs(run, pods):
         pairs[uid] = (cid, sid)
     require(pairs.keys() == pods.keys() and len(run.sids | run.cids) == 2*PODS
             and len(run.sids) == len(run.cids) == PODS, 'Unexpected sleep identities')
+    run.confirmed_pairs.update(pairs)
     return pairs
 
 

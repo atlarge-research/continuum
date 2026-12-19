@@ -92,6 +92,37 @@ class MovedResult(unittest.TestCase):
             manifest.write_bytes(canonical_json(self.result)+b'\n')
 
 
+class LiveMemoryCleanupTests(unittest.TestCase):
+    """Apply the same custody checks to the delayed live replies as to moved evidence."""
+
+    def test_later_absence_cannot_hide_a_changed_owner_handler_or_attempt(self):
+        class Changed(DelayedWire):
+            """Alter only a terminating sandbox while retaining its original ID."""
+
+            def _cri(self, operation):
+                if self.deleting and operation == 'pods':
+                    value = deepcopy(super()._cri(operation))
+                    row = value['items'][0]
+                    if fault == 'owner':
+                        row['labels']['batch.kubernetes.io/controller-uid'] = self.deleted[0]
+                    elif fault == 'handler':
+                        row['runtimeHandler'] = 'kata-qemu'
+                    else:
+                        row['metadata']['attempt'] = 1
+                    return value
+                return super()._cri(operation)
+
+        for fault in ('owner', 'handler', 'attempt'):
+            with self.subTest(fault=fault), TemporaryDirectory() as tmp:
+                wire = Changed(Path(tmp))
+                result = wire.publish(failure=True)
+                self.assertEqual(result['outcome']['status'], 'succeeded')
+                self.assertEqual(result['workload_cleanup']['status'], 'failed')
+                self.assertFalse(result['acceptance']['passed'])
+                self.assertEqual(len(wire.native.absences), 300)
+                self.assertEqual(len(wire.deleted), 2)
+
+
 class MemoryReplayTests(MovedResult):
     """Exercise the reader against a moved directory after its source profiles are gone."""
 

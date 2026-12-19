@@ -39,28 +39,36 @@ def route(run, pause):
     return handler
 
 
+def active_pair(record, sandbox, runtime, reference):
+    """Match live application and sandbox roles to the staged image on the chosen handler."""
+    require(record['status']['imageRef'] == reference, 'Sleep image reference differs')
+    for native, kind in ((record, 'container'), (sandbox, 'sandbox')):
+        annotations = native['info']['runtimeSpec']['annotations']
+        require(annotations['io.kubernetes.cri.container-type'] == kind,
+                'Sleep container type differs')
+    return control.cri_lifetime(record, sandbox, '' if runtime == 'runc' else runtime)
+
+
 def _check_pair(run, pod, row, pair, pause):
     """Join the two native specs to exactly the pair observed at the measurement."""
     record, sandbox, bindings = row
     cid, sid = pair
     identity = kata.cri_identity(record, sandbox, pod, cid, run.reference, run.config_digest)
     app, = pod['status']['containerStatuses']
-    life = control.cri_lifetime(record, sandbox, '' if run.runtime == 'runc' else run.runtime)
+    life = active_pair(record, sandbox, run.runtime, run.reference)
     started = timestamp(app['state']['running']['startedAt'])
     require(identity['sandbox_id'] == sid and app['containerID'] == 'containerd://'+cid
             and life['started_ns']//10**9 == started//10**9
-            and record['status']['imageRef'] == run.reference
             and record['status']['state'] == 'CONTAINER_RUNNING'
             and sandbox['status']['state'] == 'SANDBOX_READY'
             and sandbox['info']['image'] == pause
             and sandbox['info']['runtimeSpec']['process']['args'] == ['/pause'],
             'Measured CRI identity differs')
     containers = {}
-    for native, kind in ((record, 'container'), (sandbox, 'sandbox')):
+    for native in (record, sandbox):
         key = native['status']['id']
         current = bindings[key]
         container, snapshot = current['container'], current['snapshot']
-        info = native['info']
         check_attempt(native, run.runtime)
         runtime_options = container['Runtime']['Options']
         if run.runtime == 'runc':
@@ -71,8 +79,6 @@ def _check_pair(run, pod, row, pair, pause):
                     'Measured runc options differ')
         else:
             require(runtime_options is None, 'Measured Kata options differ')
-        require(info['runtimeSpec']['annotations']['io.kubernetes.cri.container-type'] == kind,
-                'Measured container type differs')
         containers[key] = container
     run.check_measured(record, sandbox, containers)
 
