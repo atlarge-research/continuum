@@ -26,7 +26,7 @@ python3 continuum.py projects/kata-isolation/r07-start-strong-runc-w1.yaml --out
 
 The [procedure](../../modules/benchmarks/kube_startup/runtime.py) allows 30 seconds for the same Pods and their Job to report Ready after the timed observation. All checks through the final worker read must finish within 180 seconds of starting verification. Keep the same initial applications Running with unchanged start times through every check. Compare their Ready objects, assignments and 100 native pairs before and after the task checks. Verify the same worker boot, process identities, runtime and effective resource settings.
 
-Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command replies and the cleanup records. Check both foreground Job deletions by UID and the absence of all 300 measured process generations. A successful measurement can survive a cleanup failure in the result. Require successful workload cleanup, VM teardown and overall acceptance before using it. Physical validation remains open.
+Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command replies and the cleanup records. Check both foreground Job deletions by UID and the absence of all 300 measured process generations. A successful measurement can survive a cleanup failure in the result. Require successful workload cleanup, VM teardown and overall acceptance before using it. The [100-Pod pilot](../rework_kickoff.md#research-projects) passed these checks. The current procedure supports one runc worker on overlayfs. A single observation cannot establish scaling or isolate runtime effects.
 
 ### Check a moved startup result
 
