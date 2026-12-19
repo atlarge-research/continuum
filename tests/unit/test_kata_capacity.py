@@ -70,15 +70,18 @@ class KataCapacityTests(unittest.TestCase):
             "1 node(s) didn't match Pod's node affinity/selector."}]
         owned = [running, starting, pending]
         assigned = [running, starting, background]
-        counters = runtime.pod_counters(owned, assigned, 'worker', 3)
+        uids = {row['metadata']['uid'] for row in owned}
+        counters = runtime.pod_counters(owned, assigned, 'worker', 3, uids)
         self.assertEqual((counters['running'], counters['background_slots']), (1, 1))
         self.assertEqual(counters['owned_slots'], 2)
         self.assertEqual((counters['pending_total'], counters['pending_assigned'],
                           counters['pending_unassigned']), (2, 1, 1))
         self.assertTrue(counters['slots_saturated'])
-        self.assertFalse(runtime.pod_counters(owned, assigned[1:], 'worker', 2)['slots_saturated'])
+        missing = runtime.pod_counters(owned, assigned[1:], 'worker', 2, uids)
+        self.assertFalse(missing['slots_saturated'])
         pending['status']['conditions'][0]['message'] = '0/2 nodes: 1 Insufficient memory'
-        self.assertFalse(runtime.pod_counters(owned, assigned, 'worker', 3)['slots_saturated'])
+        other = runtime.pod_counters(owned, assigned, 'worker', 3, uids)
+        self.assertFalse(other['slots_saturated'])
 
     def test_native_cleanup_includes_sandbox_only_and_known_older_generations(self):
         """Retain related application identities after their original metadata is lost."""
@@ -159,6 +162,147 @@ class KataCapacityTests(unittest.TestCase):
             broken])}]))
 
 
+class CapacitySnapshotTests(unittest.TestCase):
+    """The owned and worker-wide Pod queries are sequential snapshots."""
+
+    def setUp(self):
+        guest = SimpleNamespace(name='cloud2', vm_id=2)
+        self.current = runtime.CapacityRun(SimpleNamespace(name='a'*32), None,
+                                           guest, guest, 'pinned', 'config', {}, '', '')
+        self.current.job_uid = str(UUID(int=1))
+        self.running = self.pod(2)
+        self.running['status']['containerStatuses'] = [{
+            'name': 'empty', 'containerID': 'containerd://cid', 'restartCount': 0,
+            'state': {'running': {}}}]
+        self.pending = self.pod(3)
+        del self.pending['spec']['nodeName']
+        self.pending['status'] = {'phase': 'Pending', 'conditions': [{
+            'type': 'PodScheduled', 'status': 'False', 'reason': 'Unschedulable',
+            'message': '0/2 nodes: 1 Too many pods'}]}
+        self.current.pods = Mock(return_value=([self.running, self.pending], '10'))
+        self.events = [self.event(10, self.pending, 'FailedScheduling')]
+        self.system = {'metadata': {'uid': str(UUID(int=4)), 'namespace': 'kube-system'},
+                       'spec': {'nodeName': guest.name}, 'status': {'phase': 'Running'}}
+
+    def pod(self, index):
+        """One assigned Pod of this Job, with an independent identity."""
+        run = self.current
+        pod = copy.deepcopy(run.request['spec']['template'])
+        pod['metadata'].update(name=f'pod-{index}', namespace='default', uid=str(UUID(int=index)),
+                               ownerReferences=[{'controller': True, 'apiVersion': 'batch/v1',
+                                                 'kind': 'Job', 'name': run.name,
+                                                 'uid': run.job_uid}])
+        pod['spec']['nodeName'] = run.worker_name
+        pod['status'] = {'phase': 'Running'}
+        return pod
+
+    @staticmethod
+    def event(index, pod, reason):
+        """One scheduler or setup event tied to an exact Pod identity."""
+        meta = pod['metadata']
+        return {'metadata': {'uid': str(UUID(int=index))}, 'reason': reason,
+                'involvedObject': {'uid': meta['uid'], 'name': meta['name'],
+                                   'kind': 'Pod', 'namespace': 'default'},
+                'source': {'component': 'default-scheduler'}, 'message': '1 Too many pods'}
+
+    def observe(self, assigned):
+        """Supply a native match for the one Running Pod in the first list."""
+        run = self.current
+        run.assigned = Mock(return_value=([*assigned, self.system], '11'))
+        sandbox = {'id': 'sid', 'state': 'SANDBOX_READY', 'metadata': self.running['metadata']}
+        container = {'id': 'cid', 'state': 'CONTAINER_RUNNING', 'metadata': {'name': 'empty'},
+                     'podSandboxId': 'sid', 'imageRef': run.reference}
+        with (patch.object(runtime, 'cri_inventory', return_value=([sandbox], [container])),
+              patch.object(runtime, 'list_snapshot', return_value=(self.events, '12'))):
+            run.sample(1+len(assigned), 0)
+        return run.observations[-1]
+
+    def test_worker_only_assignment_is_not_background(self):
+        """Newly assigned work invalidates this poll, even if all slots are occupied."""
+        late = self.pod(5)
+        row = self.observe([self.running, late])
+        self.assertEqual(row['background_slots'], 1)
+        self.assertFalse(row['owned_sets_agree'])
+        self.assertFalse(runtime.qualifies([row]))
+        self.assertIn(late['metadata']['uid'], self.current.pod_names)
+
+        other = copy.deepcopy(self.system)
+        other['metadata']['uid'] = str(UUID(int=7))
+        later = self.observe([self.running, other])
+        self.assertTrue(runtime.qualifies([later]))
+        self.assertIn(late['metadata']['uid'], self.current.pod_names)
+
+    def test_replacement_and_phase_change(self):
+        """Equal counts do not prove equal membership. Phase changes alone preserve it."""
+        replacement = self.observe([self.pod(5)])
+        self.assertFalse(replacement['owned_sets_agree'])
+        self.assertEqual(replacement['background_slots'], 1)
+        changed = copy.deepcopy(self.running)
+        self.running['status'] = {'phase': 'Pending'}
+        row = self.observe([changed])
+        self.assertTrue(row['owned_sets_agree'])
+        self.assertEqual((row['running'], row['pending_assigned']), (0, 1))
+
+    def test_recheck_worker_identity_before_classifying_a_background_pod(self):
+        """A missing label or changed Job owner cannot hide the workload."""
+        for known, labels, owner in ((False, False, True), (False, True, False),
+                                     (True, False, False)):
+            with self.subTest(known=known, labels=labels, owner=owner):
+                late = self.pod(5)
+                meta = late['metadata']
+                if known:
+                    self.observe([self.running, late])
+                if not labels:
+                    del meta['labels']
+                if not owner:
+                    meta['ownerReferences'][0]['uid'] = str(UUID(int=6))
+                with self.assertRaisesRegex(ValueError, 'Capacity Pod owner differs'):
+                    self.observe([self.running, late])
+
+    def test_record_confirmed_uid_before_policy_check(self):
+        """A changed template cannot erase the cleanup identity."""
+        late = self.pod(5)
+        late['spec']['containers'][0]['image'] = 'wrong'
+        with self.assertRaisesRegex(ValueError, 'application or resources'):
+            self.observe([self.running, late])
+        self.assertIn(late['metadata']['uid'], self.current.pod_names)
+
+    def test_worker_side_failure_holds_the_attempt(self):
+        """A later clean poll cannot undo a deletion or terminal state."""
+        changed = copy.deepcopy(self.running)
+        changed['metadata']['deletionTimestamp'] = '2026-01-01T00:00:00Z'
+        failed = self.observe([changed])
+        recovered = self.observe([self.running])
+        uid = self.running['metadata']['uid']
+        self.assertEqual(failed['route_failures'], [{'pod_uid': uid, 'reasons': ['deleting']}])
+        self.assertTrue(runtime.qualifies([recovered]))
+        self.assertFalse(runtime.qualifies([failed, recovered]))
+
+        changed['status'] = {'phase': 'Failed', 'reason': 'Evicted'}
+        self.running['metadata'].update(changed['metadata'])
+        terminal = self.observe([changed])
+        self.assertEqual(terminal['route_failures'], [
+            {'pod_uid': uid, 'reasons': ['Evicted', 'deleting']}])
+
+    def test_delayed_setup_events_on_worker_only_pod(self):
+        """A disappearing Pod still has a confirmed owner and name."""
+        late = self.pod(5)
+        first = self.observe([self.running, late])
+        self.events.extend([self.event(11, late, 'FailedCreatePodSandBox'),
+                            self.event(12, late, 'FailedCreatePodSandBox'),
+                            self.event(13, self.pod(6), 'FailedMount')])
+        later = self.observe([self.running])
+        self.assertEqual([e['event_uid'] for e in later['setup_events']],
+                         [str(UUID(int=11)), str(UUID(int=12))])
+        self.assertFalse(runtime.qualifies([first, later]))
+
+    def test_known_uid_cannot_change_names(self):
+        """Keep name-based setup evidence bound to the same Pod across reads."""
+        changed = copy.deepcopy(self.running)
+        changed['metadata']['name'] = 'substitute'
+        with self.assertRaisesRegex(ValueError, 'Pod name changed'):
+            self.observe([changed])
+
 
 class CapacityCleanupTests(unittest.TestCase):
     """Use a deterministic clock for the Kubernetes and CRI cleanup intervals."""
@@ -223,12 +367,12 @@ class CapacityCleanupTests(unittest.TestCase):
         run = self.run_state
         owner = {'kind': 'Job', 'apiVersion': 'batch/v1', 'controller': True,
                  'uid': run.job_uid, 'name': run.name}
-        pod = {'metadata': {'uid': str(UUID(int=2)), 'labels': run.labels,
+        pod = {'metadata': {'name': 'pod-2', 'uid': str(UUID(int=2)), 'labels': run.labels,
                             'ownerReferences': [owner], 'namespace': 'default'}}
         with self.assertRaises(TimeoutError):
             self.cleanup([(None, 149, 149.75, [], [])], [pod])
         self.assertEqual(self.elapsed, 150)
-        self.assertEqual(run.pod_uids, {pod['metadata']['uid']})
+        self.assertEqual(run.pod_names, {pod['metadata']['uid']: 'pod-2'})
         self.assertIsNone(run.phase_deadline)
         run.save.assert_not_called()
 

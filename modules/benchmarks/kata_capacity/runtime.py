@@ -197,15 +197,7 @@ def owned_pod_uid(pod, request, job_uid):
     return metadata['uid']
 
 
-def check_owned_pod(pod, request, job_uid, worker):
-    """Identify attempt Pods even before the scheduler assigns them."""
-    owned_pod_uid(pod, request, job_uid)
-    spec = pod['spec']
-    require(spec.get('nodeName') in (None, '', worker), 'Capacity Pod placement differs')
-    check_pod_spec(spec, request['spec']['template']['spec'])
-
-
-def pod_counters(owned, assigned, worker, slots):
+def pod_counters(owned, assigned, worker, slots, pod_uids):
     """Attribute observed contention only when separately captured worker slots reconcile."""
     def active(rows):
         return {pod['metadata']['uid'] for pod in rows
@@ -224,25 +216,27 @@ def pod_counters(owned, assigned, worker, slots):
                       and condition.get('reason') == 'Unschedulable'
                       and SINGLE_NODE_SLOT_REASON.search(condition.get('message', ''))
                       for condition in row['status'].get('conditions', []))]
-    owned_ids = {row['metadata']['uid'] for row in owned}
     worker_ids, owned_here = active(assigned), active(here)
-    reconciled = worker_ids & owned_ids == owned_here
+    assigned_here = worker_ids & pod_uids
+    reconciled = assigned_here == owned_here
     return {'running': len(running), 'pending_total': len(pending),
             'pending_assigned': len(pending)-len(unassigned), 'pending_unassigned': len(unassigned),
             'owned_slots': len(owned_here), 'worker_slots': len(worker_ids),
-            'background_slots': len(worker_ids-owned_ids), 'owned_sets_agree': reconciled,
+            'background_slots': len(worker_ids-assigned_here), 'owned_sets_agree': reconciled,
             'too_many_pods': blocked, 'slots_saturated': bool(
                 reconciled and len(worker_ids) == slots and blocked)}
 
 
 def route_failures(pods):
     """Keep native early exits, deletes or explicit container setup errors visible."""
-    failures = []
+    failures = {}
     for pod in pods:
         meta, status = pod['metadata'], pod['status']
         reasons = set()
-        if meta.get('deletionTimestamp') or status.get('phase') in ('Failed', 'Succeeded'):
-            reasons.add(status.get('reason') or status.get('phase') or 'deleting')
+        if meta.get('deletionTimestamp'):
+            reasons.add('deleting')
+        if status.get('phase') in ('Failed', 'Succeeded'):
+            reasons.add(status.get('reason') or status['phase'])
         for container in status.get('containerStatuses', []):
             state = container.get('state', {})
             if container.get('restartCount', 0) or 'terminated' in state:
@@ -251,8 +245,8 @@ def route_failures(pods):
             if waiting and waiting not in ('ContainerCreating', 'PodInitializing'):
                 reasons.add(waiting)
         if reasons:
-            failures.append({'pod_uid': meta['uid'], 'reasons': sorted(reasons)})
-    return failures
+            failures.setdefault(meta['uid'], set()).update(reasons)
+    return [{'pod_uid': uid, 'reasons': sorted(reasons)} for uid, reasons in failures.items()]
 
 
 def qualifies(observations):
@@ -308,7 +302,7 @@ class CapacityRun(kata._Run):
         self.attempted = False
         self.job_uid = None
         self.class_uid = None
-        self.pod_uids, self.sids, self.cids = set(), set(), set()
+        self.pod_names, self.sids, self.cids = {}, set(), set()
         self.observations = []
 
     def raw(self, route):
@@ -416,16 +410,22 @@ class CapacityRun(kata._Run):
         self.job_uid = job_identity(record, self.request)
         check_job(record, self.request, self.job_uid)
 
-    def snapshot_events(self, owned, blocked):
-        """Collect bounded scheduling and setup events from the same owned Pod UIDs."""
+    def _remember_pod(self, pod):
+        """Keep verified identities for delayed events and cleanup across both Pod lists."""
+        uid = owned_pod_uid(pod, self.request, self.job_uid)
+        name = pod['metadata']['name']
+        require(isinstance(name, str) and name and self.pod_names.setdefault(uid, name) == name,
+                'Capacity Pod name changed for a known UID')
+
+    def snapshot_events(self, blocked):
+        """Bind delayed warnings to known identities and slot events to current demand."""
         rows, version = list_snapshot(self.raw, '/api/v1/namespaces/default/events', 'EventList',
             fieldSelector='involvedObject.kind=Pod,involvedObject.namespace=default')
-        names = {row['metadata']['uid']: row['metadata']['name'] for row in owned}
         events, failures = [], []
         for row in rows:
             target = row['involvedObject']
             pod_uid = target.get('uid')
-            if (pod_uid not in names or target.get('name') != names[pod_uid]
+            if (pod_uid not in self.pod_names or target.get('name') != self.pod_names[pod_uid]
                     or target.get('kind') != 'Pod' or target.get('namespace') != 'default'):
                 continue
             reason = row.get('reason')
@@ -441,17 +441,31 @@ class CapacityRun(kata._Run):
         return events, failures, version
 
     def sample(self, slots, started):
-        """Capture scheduler and CRI evidence for this observation while the Job still owns Pods."""
+        """Capture scheduler and CRI evidence while the Job owns these Pods."""
         owned, owned_version = self.pods()
-        assigned, worker_version = self.assigned()
         require(len(owned) <= OPTIONS['pods'], 'More capacity Pods than requested')
         for pod in owned:
-            check_owned_pod(pod, self.request, self.job_uid, self.worker_name)
-            self.pod_uids.add(pod['metadata']['uid'])
-        counters = pod_counters(owned, assigned, self.worker_name, slots)
+            self._remember_pod(pod)
+
+        # The worker may see new assignments after the label-selected list.
+        assigned, worker_version = self.assigned()
+        observed = list(owned)
+        for pod in assigned:
+            meta = pod['metadata']
+            owners = meta.get('ownerReferences', [])
+            if (meta['uid'] in self.pod_names or shared._matches_labels(meta, self.labels)
+                    or any(ref.get('uid') == self.job_uid for ref in owners)):
+                self._remember_pod(pod)
+                observed.append(pod)
+        for pod in observed:
+            spec = pod['spec']
+            require(spec.get('nodeName') in (None, '', self.worker_name),
+                    'Capacity Pod placement differs')
+            check_pod_spec(spec, self.request['spec']['template']['spec'])
+        counters = pod_counters(owned, assigned, self.worker_name, slots, self.pod_names.keys())
         sandboxes, containers = cri_inventory(self)
         sids, cids = owned_cri(sandboxes, containers, self.labels,
-                               self.pod_uids, self.sids, self.cids)
+                               self.pod_names.keys(), self.sids, self.cids)
         self.sids.update(sids)
         self.cids.update(cids)
         running = {row['metadata']['uid']: row for row in owned
@@ -479,13 +493,13 @@ class CapacityRun(kata._Run):
                        and 'running' in item['state'] for item in statuses):
                     current.append({'pod_uid': sandbox['uid'], 'cid': row['id'],
                                     'sid': row['podSandboxId']})
-        events, setup, event_version = self.snapshot_events(owned, set(counters['too_many_pods']))
+        events, setup, event_version = self.snapshot_events(set(counters['too_many_pods']))
         self.observations.append({
             **counters, 'elapsed_seconds': time.monotonic()-started,
             'owned_resource_version': owned_version, 'worker_resource_version': worker_version,
             'event_resource_version': event_version,
             'cri_running': current, 'pod_cap_events': events,
-            'route_failures': route_failures(owned), 'setup_events': setup})
+            'route_failures': route_failures(observed), 'setup_events': setup})
 
     def observe(self, slots):
         """Follow the fixed schedule and retain completed samples on interruption."""
@@ -526,10 +540,10 @@ class CapacityRun(kata._Run):
                     self.phase_deadline = now+CLEANUP_PHASE_SECONDS
                     waiting_for_cri = True
                 for pod in pods:
-                    self.pod_uids.add(owned_pod_uid(pod, self.request, self.job_uid))
+                    self._remember_pod(pod)
                 sandboxes, containers = cri_inventory(self)
                 sids, cids = owned_cri(sandboxes, containers, self.labels,
-                                       self.pod_uids, self.sids, self.cids)
+                                       self.pod_names.keys(), self.sids, self.cids)
                 self.sids.update(sids)
                 self.cids.update(cids)
                 remaining = self.phase_deadline-time.monotonic()
@@ -537,7 +551,7 @@ class CapacityRun(kata._Run):
                     break
                 if api_empty and not sids and not cids:
                     self.save('cleanup.json', canonical_json({
-                        'job_uid': self.job_uid, 'pod_uids': sorted(self.pod_uids),
+                        'job_uid': self.job_uid, 'pod_uids': sorted(self.pod_names),
                         'sandbox_ids': sorted(self.sids), 'container_ids': sorted(self.cids),
                         'pod_list_resource_version': version, 'absent': True}))
                     return 'succeeded'
