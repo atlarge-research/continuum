@@ -2,7 +2,7 @@
 
 [Source and YAML](../../projects/kata-isolation) · [Study contract and figure map](kube_kata_on_continuum.md#br23-thesis-reproduction) · [Development results and holds](../development/rework_release_handoff.md#columbo-and-kata)
 
-The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pins 41 archived configurations. Six pairs with identical archived bytes stay distinct until effective inputs and protocols agree. The published memory target is 100 Pods per worker despite 50 in each archived input. Keep the independent [R04 startup](kube_kata_on_continuum.md#r04-startup-procedure) gate separate. The [CPU reader](#cpu-results) renders development plots. Full scaling, memory, the remaining figures and scientific qualification stay open.
+The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pins 41 archived configurations. Six pairs with identical archived bytes stay distinct until effective inputs and protocols agree. The published memory target is 100 Pods per worker despite 50 in each archived input. Keep the independent [R04 startup](kube_kata_on_continuum.md#r04-startup-procedure) gate separate. Use the [memory tables](#memory-results) and [CPU figures](#cpu-results) for development comparisons. Startup scaling, capacity attribution and scientific qualification stay open.
 
 For each admitted case use one local QEMU owner, fresh exclusive addresses and workspace, pinned full-quota Jammy VMs, no emulation or netperf and deletion on exit. Complete the private [environment and software profiles](kube_kata_on_continuum.md#canonical-maintained-software-inputs) named by `use`. Follow [host admission](../guides/smoke_runner_isolation.md). The commands below illustrate individual cases with separate private results.
 
@@ -14,7 +14,7 @@ Match runc/overlayfs, Kata-QEMU/overlayfs and Firecracker/devmapper on the maint
 
 The [worker probe](../../modules/benchmarks/mem_usage/measurement.py) adds equal settling and sampling windows to the two archived single reads. In each window wait ten seconds, then read `/proc/meminfo` eleven times at one-second intervals. Require every read to start at or after its target and finish within 250 ms on the same worker monotonic clock. Preserve the raw readings. Check the same 100 owned Pods remain Ready throughout the loaded window and report background differences separately. The probe alone cannot establish membership.
 
-For Table 5.1 subtract mean loaded `MemFree` from mean baseline `MemFree` in KiB and divide by 1,024 and by the observed Pod count. Keep the signed estimate in MiB per Pod, including worker and runtime effects. Use 100 times the unrounded estimate divided by the positive matched runc estimate for [Table 7.1](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=47). All three [development pilots](../rework_kickoff.md#r07-memory-pilots) passed on one worker. The matched tables and scientific qualification remain open.
+For Table 5.1 subtract mean loaded `MemFree` from mean baseline `MemFree` in KiB and divide by 1,024 and by the observed Pod count. Keep the signed estimate in MiB per Pod, including worker and runtime effects. Use 100 times the unrounded estimate divided by the positive matched runc estimate for [Table 7.1](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=47). All three [development pilots](../rework_kickoff.md#r07-memory-pilots) passed on one worker. Each estimate comes from one run.
 
 Use the private `kata-study-local` environment for all three inputs. Keep each runtime in its own fresh allocation. Record the observed CPU model, tracing and collector settings alongside the estimates.
 
@@ -41,6 +41,20 @@ The Job and Pod lists can empty while containerd still retains stopped container
 Keep the directory containing `result.json` intact. From a matching checkout run [`replay(directory)`](../../modules/benchmarks/mem_usage/replay.py) offline. The reader needs no guests, original profiles or release archive. It rechecks the resolved plan, guest addresses, image references, warmup and both observations against the original commands. It compares all eight regenerated documents, both Jobs’ cleanup and the result summary. The reader accepts up to 4,096 commands and 192 MiB of benchmark evidence. The manifest and each artifact except `commands.jsonl` must fit in 2 MiB.
 
 Use `measurement` only for `worker_memory_verified`. A `held` result supplies no estimate. The reader checks the Nodes’ reported identities and the sample times on the worker. The command log cannot establish SSH durations or owner deadlines. Verify physical pinning, guest UUIDs and VM teardown against the host evidence separately. A verified result alone cannot qualify the scientific comparison.
+
+### Memory results
+
+Run the [memory reader](../../projects/kata-isolation/memory_results.py) offline with one complete result directory per runtime in any order. Choose a new output directory outside the inputs.
+
+```sh
+PYTHONPATH=. python3 projects/kata-isolation/memory_results.py \
+    /absolute/private/runc /absolute/private/qemu /absolute/private/firecracker \
+    --output-dir /absolute/private/memory-tables
+```
+
+The reader replays all three runs, matches the tracked experiment bytes and rebuilds the locks with the recorded settings. Keep the original profile names in the lock, both beside the experiment or both under the same `~/.continuum/configs/profiles/` tree. Use matching guest versions, common software inputs, Kata release and collector pins. The invocations must report one host and distinct workspaces. All six guests must have distinct VM, Node and boot identities.
+
+Use `table-5.1.csv` for signed MiB per Ready Pod and `table-7.1.csv` for the same estimates with percentages of runc. The runc percentage stays blank. Both tables link to `runs` in `analysis.json` by run ID. Check both sets of readings, their signed sum difference in KiB and all four background snapshots there. Compare the source revisions, private profiles, physical CPU modes, tracing and collector settings against the separate host records before interpreting differences. The reported host identifier alone cannot prove placement.
 
 ## CPU comparison
 

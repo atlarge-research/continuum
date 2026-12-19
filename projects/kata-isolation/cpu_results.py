@@ -1,25 +1,26 @@
 """Reproduce the observed R07 CPU figure data from moved stress bundles."""
 
-import argparse
-from copy import deepcopy
 import importlib.util
 from io import BytesIO
 from pathlib import Path
-import re
 
-from input.configuration.image_requirements import local_oci_archive_path
-from input.configuration.resolve_experiment import resolve_documents
-from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.analysis import require, sha
 from modules.benchmarks.stress.replay import verified_inputs
 
 
 PROJECT = Path(__file__).resolve().parent
-_SPEC = importlib.util.spec_from_file_location('r07_cpu', PROJECT/'cpu.py')
-cpu = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(cpu)
 
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location('r07_'+name, PROJECT/(name+'.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+cpu = _load('cpu')
+results = _load('results')
 WORKERS = (1, 2, 4)
 SCALES = {'strong': 'figure_5_8', 'weak': 'figure_5_9'}
 
@@ -34,34 +35,7 @@ def _inputs(inputs, cases):
             and environment.path == experiment.path.with_name(use['environment']+'.yaml')
             and software.path == experiment.path.with_name(use['software']+'.yaml')
             and experiment.sha256 == sha(cpu.render(document)), 'R07 CPU source differs')
-    settings = inputs.document('experiment.lock')['payload']['settings']
-    module, = settings['software']['modules']
-    profile = {k: module[k] for k in ('id', 'type', 'assign_to', 'config')}
-    resolved = resolve_documents(document, {'provider': settings['provider']},
-                                 {'software': {'modules': [profile]}}, inputs.experiment.sources)
-    require(prepare_lock(resolved).serialized == inputs.read('experiment.lock'),
-            'R07 CPU experiment and resolved settings differ')
-    return case, profile['config']
-
-
-def _software(config):
-    """Keep immutable inputs comparable when archive locations move."""
-    common = deepcopy(config)
-    runtime = common.pop('runtime')
-    common.pop('runtime_filesystem')
-    node = common['node_artifact']
-    del node['archive'], node['manifest']
-    kata = common.pop('kata_artifact', None)
-    collector = common['image_pins'].pop('jaeger', None)
-    for image in common['image_pins'].values():
-        ref = image['source_ref']
-        if local_oci_archive_path(ref):
-            image['source_ref'] = 'oci-archive@'+ref.partition('@')[2]
-    if runtime == 'runc':
-        require(kata is None and collector is None, 'unexpected runc collector or archive')
-        return sha(canonical_json(common)), None
-    require(kata and collector, 'missing Kata archive or collector')
-    return sha(canonical_json(common)), sha(canonical_json([kata['sha256'], collector]))
+    return case, results.resolve_settings(inputs, document, 'CPU')
 
 
 def _span(reading):
@@ -72,33 +46,16 @@ def read_case(directory, cases):
     """Read one complete native result. Retain only the summary once verified."""
     inputs, report = verified_inputs(directory)
     case, config = _inputs(inputs, cases)
-    shared, kata = _software(config)
-    versions = inputs.controller.versions
-    require(all(g.versions == versions for g in inputs.workers), 'R07 guest versions differ')
-    release = re.escape(inputs.experiment.provider.config['guest_release'])
-    kube = re.escape(config['kube_version'])
-    suffix = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
-    build = rf'{kube}(?:-{suffix})?(?:\+{suffix})?'
-    require(versions['architecture'] == 'amd64' and versions['operatingSystem'] == 'linux'
-            and re.fullmatch(rf'Ubuntu {release}(?:\.[0-9]+)? LTS', versions['osImage'])
-            and versions['containerRuntimeVersion'] == 'containerd://1.7.27'
-            and all(re.fullmatch(build, versions[field])
-                    for field in ('kubeletVersion', 'kubeProxyVersion')),
-            'R07 guest versions conflict with the declared platform')
+    builds = [g.versions for g in (inputs.controller, *inputs.workers)]
     running = inputs.samples[1:-1]
     timing = report['timing']
     counter_reads = (c for s in running for c in s['worker_cpu'].values())
     return {
-        'case': case, 'run_id': report['run_id'], 'lock_sha256': report['lock_sha256'],
-        'canonical_result_sha256': sha(canonical_json(inputs.result)+b'\n'),
-        'experiment_sha256': inputs.experiment.sources[0].sha256,
-        'common_software_sha256': shared, 'kata_inputs_sha256': kata,
-        'guest_versions': versions,
+        'case': case, **results.provenance(inputs, report, config, builds),
         'runtime': report['runtime'], 'workers': report['workers'], 'pods': report['pods'],
         'observed_ns': timing['observed_elapsed_ns'], 'poll_width_ns': report['poll_width_ns'],
         'terminal_poll_ns': timing['terminal_after_ns']-timing['terminal_before_ns'],
         'worker_bounds': timing['worker_bounds'], 'samples': report['cpu_samples'],
-        'native_commands': report['native_commands'],
         'running_api_validation_ns': sum(map(_span, running)),
         'running_counter_reads_ns': sum(map(_span, counter_reads)),
         'missing_pod_entries': report['missing_pod_entries'],
@@ -167,11 +124,7 @@ def _match(rows, catalog):
 
     expected = {name for labels in figures.values() for name in labels}
     require(by_label.keys() == expected, 'expected all R07 CPU cases')
-    require(len({canonical_json(r['guest_versions']) for r in runs.values()}) == 1,
-            'R07 guest versions differ across runs')
-    require(len({r['common_software_sha256'] for r in runs.values()}) == 1
-            and len({r['kata_inputs_sha256'] for r in runs.values()
-                     if r['runtime'] != 'runc'}) == 1, 'R07 software inputs differ')
+    results.match_software(runs.values())
     outputs = {name: [{'case': case, 'run_id': by_label[case]['run_id']} for case in labels]
                for name, labels in figures.items()}
     outputs['figure_7_2'] = _ratios(catalog, by_label)
@@ -277,41 +230,13 @@ def _pdf(data, number):
 def render(directories, output_dir):
     """Render only complete native sets and keep the plots with their exact input data."""
     paths = tuple(map(Path, directories))
-    output = Path(output_dir)
-    target = output.parent.resolve(strict=True)/output.name
-    require(all(not target.is_relative_to(path.resolve(strict=True)) for path in paths),
-            'Choose an output directory outside every result')
+    target = results.output_directory(paths, output_dir)
     data = analyze(paths)
     files = {'analysis.json': canonical_json(data)+b'\n'}
     for number in _TITLES:
         files[f'figure-{number}.pdf'] = _pdf(data, number)
-    target.mkdir(mode=0o700)
-    created = []
-    try:
-        for name, raw in files.items():
-            path = target/name
-            with path.open('xb') as stream:
-                created.append(path)
-                stream.write(raw)
-    except OSError:
-        for path in created:
-            path.unlink()
-        target.rmdir()
-        raise
-
-
-def main():
-    """Rebuild Figures 5.8, 5.9 and 7.2 in a new private directory."""
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('directories', nargs=15, type=Path, metavar='RESULT')
-    parser.add_argument('--output-dir', type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        render(args.directories, args.output_dir)
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
-            OverflowError) as error:
-        parser.error(str(error))
+    results.write_files(target, files)
 
 
 if __name__ == '__main__':
-    main()
+    results.run_cli(__doc__, 15, render)

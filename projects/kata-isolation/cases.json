@@ -1116,7 +1116,7 @@
     ]
   ],
   "development_status": {
-    "startup_and_memory": "Selected scaling and memory procedures remain held.",
+    "startup_and_memory": "See KATA-STUDY in docs/rework_kickoff.md for startup and memory pilot results and limits.",
     "cpu": "cpu.py generates six labels each for runc, Kata-QEMU on overlayfs and Firecracker on devmapper, five shapes per runtime. See STRESS in docs/rework_kickoff.md for pilot results and limits.",
     "capacity": "The 128-GiB nested-KVM worker, exact workload route and bounded native observation are held.",
     "independent_r04_gate": "r04-startup-kata-qemu-overlayfs-w1-p100",

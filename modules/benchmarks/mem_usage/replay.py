@@ -166,19 +166,26 @@ class _StoredRun(workload.MemoryRun):
                 'native_commands': count, 'measurement': measured}
 
 
+def verified_inputs(directory):
+    """Expose the same checked inputs, Node identities and measurement to offline analyses."""
+    # Up to 4096 command pairs, 235 inputs and twelve procedure and root artifacts.
+    inputs = KubeKataInputs(directory, procedure='mem_usage', roles=runtime.ROLES,
+        planned_scope=runtime.planned_scope, max_bytes=192*1024**2, max_artifacts=8439)
+    result = inputs.result
+    options = runtime.protocol(inputs.experiment.benchmark.config['runtime'])
+    require(result['acceptance']['passed'] is True
+            and result['outcome'] == {'status': 'succeeded', 'detail': None}
+            and canonical_json(result['resolved_inputs']) == canonical_json(options),
+            'Memory outcome or options differ')
+    run = _StoredRun(inputs)
+    report = run.verify()
+    return inputs, run.node_identities, report
+
+
 def replay(directory):
     """Return a signed estimate only after complete replay of a successful run."""
     try:
-        # Up to 4096 command pairs, 235 inputs and twelve procedure and root artifacts.
-        inputs = KubeKataInputs(directory, procedure='mem_usage', roles=runtime.ROLES,
-            planned_scope=runtime.planned_scope, max_bytes=192*1024**2, max_artifacts=8439)
-        result = inputs.result
-        options = runtime.protocol(inputs.experiment.benchmark.config['runtime'])
-        require(result['acceptance']['passed'] is True
-                and result['outcome'] == {'status': 'succeeded', 'detail': None}
-                and canonical_json(result['resolved_inputs']) == canonical_json(options),
-                'Memory outcome or options differ')
-        return _StoredRun(inputs).verify()
+        return verified_inputs(directory)[2]
     except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
             ArithmeticError) as error:
         return {'status': 'held', 'reason': (str(error) or type(error).__name__)[:512],
