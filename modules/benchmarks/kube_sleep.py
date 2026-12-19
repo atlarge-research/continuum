@@ -7,14 +7,81 @@ import re
 import time
 from urllib.parse import urlencode
 
+from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.analysis import decode, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
+from resource_manager.owned_plan import ModuleInvocation
 
+NODE_PIN = 'f243cb4940e2d8c967099280bb15884e0c19abf0dcfe5dacb0b4a12339a864d6'
+MANIFEST_PIN = '6ae44bed6eff011129a13222b82913975762e978499bd234aeac18061ff08f4d'
 CLEANUP_PHASE_SECONDS = 150
 PAGE_BYTES = 2 * 1024 * 1024
 JOB_API = '/apis/batch/v1/namespaces/default/jobs/'
+
+
+def planned_scope(experiment, plan, *, descriptor, runtime, memory, image_pin):
+    """Admit a fresh exact two-guest topology with the supported stock scheduler settings."""
+    selection = experiment.benchmark
+    require(selection is not None and selection.descriptor.name == descriptor.name,
+            'Expected '+descriptor.name+' benchmark')
+    descriptor.resolve_options(selection.config, descriptor.name, 'config')
+    provider = experiment.provider.config
+    require(experiment.provider.descriptor.name == 'qemu'
+            and provider.get('cpu_pin') is True and provider.get('delete_on_exit') is True
+            and provider.get('guest_release') == '22.04' and not provider.get('netperf', False)
+            and not provider.get('external_physical_machines')
+            and not experiment.infrastructure.network.emulation
+            and experiment.run.required_prior_phase is None
+            and not experiment.run.prepare_for_resume, 'Expected fresh pinned Jammy QEMU')
+    resources = experiment.infrastructure.resources
+    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == 8
+            and vm.spec.cpu_quota == 1 for vm in resources), 'Expected two eight-core cloud VMs')
+    controller, = (vm for vm in resources if vm.tags.get('role') == 'controller')
+    worker, = (vm for vm in resources if vm.tags.get('role') == 'worker')
+    require((controller.spec.memory_gb, worker.spec.memory_gb) == memory,
+            'Unexpected sleep benchmark VM memory')
+    software, = experiment.software
+    options = software.config
+    node = options.get('node_artifact', {})
+    participants = {controller.vm_id, worker.vm_id}
+    require(software.descriptor.name == 'kube_kata'
+            and options.get('runtime') == runtime
+            and options.get('runtime_filesystem') == 'overlayfs'
+            and options.get('kube_version') == 'v1.27.0' and options.get('cache_worker') is True
+            and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
+            and 'pod_capacity' not in options and 'clock_witness' not in options
+            and (node.get('sha256'), node.get('manifest_sha256')) == (NODE_PIN, MANIFEST_PIN)
+            and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids) == participants,
+            'Expected the pinned stock Kata installation with official Metrics Server')
+    phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
+    action, = phase.actions
+    require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
+            and action.owner_type == descriptor.name
+            and isinstance(action.action, ModuleInvocation)
+            and action.action.participant_capability is None
+            and set(action.action.vm_ids) == participants, 'Unexpected sleep benchmark invocation')
+    image, = phase.images
+    owner = 'benchmark.stage:'+selection.id
+    require(image.owner == owner and image.role == 'worker'
+            and image.target_vm_ids == (worker.vm_id,)
+            and image.platform == 'linux/amd64' and image.source_ref == image_pin['source_ref']
+            and image.expected_config_digest == image_pin['config_digest'],
+            'Unexpected sleep workload image target')
+    return owner, controller.vm_id, worker.vm_id, {'worker': image}
+
+
+def local_bindings(experiment, plan, deployment, staged, forwards, *, directory, scope):
+    """Match the exact worker image and both guests to the same admitted owner."""
+    require(re.fullmatch(r'[0-9a-f]{32}', directory.name), 'Invalid invocation token')
+    owner, controller, worker, declarations = scope
+    guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
+                                        owner, declarations)
+    require(guests[controller].owner_id == guests[worker].owner_id == 'local'
+            and guests[controller].owner_login == guests[worker].owner_login,
+            'Sleep controller and worker must share one local owner')
+    return guests[controller], guests[worker], bound['worker']
 
 
 def job(name, labels, worker, reference, *, runtime, pods, seconds, deadline):
@@ -97,8 +164,10 @@ def admitted_job(record, expected, uid):
     """Validate the admitted policy without deciding when completion is expected."""
     identifier = job_identity(record, expected, uid)
     actual, wanted = record['spec'], expected['spec']
-    require(all(actual.get(key) == wanted[key] for key in
+    require(all(isinstance(actual.get(key), int) and not isinstance(actual[key], bool)
+                and actual[key] == wanted[key] for key in
                 ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds'))
+            and actual.get('completionMode', 'NonIndexed') == 'NonIndexed'
             and actual['selector'] == {'matchLabels': {
                 'batch.kubernetes.io/controller-uid': identifier}}
             and shared._matches_labels(actual['template']['metadata'],
@@ -129,7 +198,8 @@ def check_pod_spec(actual, wanted):
             and all(actual.get(key) == wanted.get(key)
                     for key in ('runtimeClassName', 'restartPolicy', 'affinity'))
             and actual.get('schedulerName') == 'default-scheduler'
-            and not any(actual.get(key) for key in ('initContainers', 'ephemeralContainers'))
+            and not any(actual.get(key) for key in ('initContainers', 'ephemeralContainers',
+                    'hostNetwork', 'hostIPC', 'hostPID', 'overhead'))
             and len(actual['containers']) == 1 and kata.service_account_projection(actual),
             'Sleep Pod template changed')
     container = actual['containers'][0]

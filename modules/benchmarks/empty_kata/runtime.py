@@ -5,10 +5,8 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime
-from decimal import Decimal
 import base64
 import hashlib
-import ipaddress
 import json
 import logging
 from pathlib import Path
@@ -25,7 +23,7 @@ from infrastructure.pinned_image_registry import SharedRegistry
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
-from modules.benchmarks import execution
+from modules.benchmarks import execution, kube_headroom
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty_kata import clock_witness, devmapper
 from modules.benchmarks.empty_kata import trace
@@ -571,64 +569,12 @@ class _Run:
                  if row['metadata']['name'] == name)
         assigned = [row for row in json.loads(self.kube('get', 'pods', '--all-namespaces',
                     '-o', 'json'))['items'] if row['spec'].get('nodeName') == name]
-        pods = [row for row in assigned
-                if row.get('status', {}).get('phase') not in ('Succeeded', 'Failed')]
-        trace.require(node['spec'].get('podCIDR') and any(
-            row['metadata'].get('labels', {}).get('app') == 'flannel'
-            and row['status'].get('phase') == 'Running'
-            and any(condition['type'] == 'Ready' and condition['status'] == 'True'
-                    for condition in row['status'].get('conditions', [])) for row in pods),
-            'Worker PodCIDR or current Ready CNI is missing')
-        pool = ipaddress.IPv4Network(node['spec']['podCIDR'], strict=True)
-        trace.require(node['spec'].get('podCIDRs', [str(pool)]) == [str(pool)],
-                      'Worker requires one consistent IPv4 PodCIDR')
-        consumers = [row for row in assigned if not row['spec'].get('hostNetwork', False)]
-        for pod in consumers:
-            addresses = pod.get('status', {}).get('podIPs', [])
-            if not addresses and pod.get('status', {}).get('podIP'):
-                addresses = [{'ip': pod['status']['podIP']}]
-            trace.require(len(addresses) <= 1 and all(
-                ipaddress.IPv4Address(row['ip']) in pool for row in addresses),
-                'Current worker Pod IP is outside its selected IPv4 pool')
-        # Flannel host-local reserves network, broadcast and the first usable
-        # address for its bridge gateway. Keep even terminal Pod allocations charged.
-        cni_free = pool.num_addresses-3-len(consumers)
-        trace.require(cni_free >= 100, 'Worker IPv4 PodCIDR has fewer than 100 free addresses')
-        def quantity(value, resource):
-            value = str(value)
-            pattern = (r'([0-9]+(?:\.[0-9]+)?)(m?)' if resource == 'cpu'
-                       else r'([0-9]+)(Ki|Mi|Gi|Ti|k|M|G|T)?')
-            match = re.fullmatch(pattern, value)
-            trace.require(match is not None, 'Unsupported current Kubernetes quantity')
-            scales = {'': 1, None: 1, 'm': Decimal('.001'), 'Ki': 1024,
-                      'Mi': 1024**2, 'Gi': 1024**3, 'Ti': 1024**4,
-                      'k': 1000, 'M': 1000**2, 'G': 1000**3, 'T': 1000**4}
-            return Decimal(match[1])*scales[match[2]]
-        allocated = node['status']['allocatable']
-        trace.require(int(allocated['pods'])-len(pods) >= 100,
-                      'Worker has fewer than 100 free Pod slots')
-        totals = {'cpu': Decimal(5), 'memory': Decimal(500*1024**2*100)}
-        for pod in pods:
-            spec = pod['spec']
-            for resource in totals:
-                regular = sum(quantity(container.get('resources', {}).get('requests', {}).get(
-                    resource, '0'), resource) for container in spec['containers'])
-                initial = max([quantity(container.get('resources', {}).get('requests', {}).get(
-                    resource, '0'), resource) for container in spec.get('initContainers', [])]
-                              or [Decimal(0)])
-                totals[resource] += max(regular, initial)+quantity(
-                    spec.get('overhead', {}).get(resource, '0'), resource)
-        trace.require(all(quantity(allocated[key], key) >= value
-                          for key, value in totals.items()),
-                      'Worker allocatable resources cannot admit the selected Job')
+        checked = kube_headroom.for_hundred(node, assigned)
         memory = self.command(self.worker, ('cat', '/proc/meminfo')).decode()
         available, = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', memory, re.MULTILINE)
-        trace.require(int(available)*1024 >= 500*1024**2*100,
+        trace.require(int(available)*1024 >= kube_headroom.MEMORY_BYTES,
                       'Worker available memory is below the selected request footprint')
-        self.save('worker-capacity.json', canonical_json({'node': node, 'pods': pods,
-            'cni_allocations_charged': len(consumers), 'cni_free_addresses': cni_free,
-            'meminfo': memory, 'required_requests': {key: str(value)
-                for key, value in totals.items()},
+        self.save('worker-capacity.json', canonical_json({**checked, 'meminfo': memory,
             'scope': 'current admission headroom only; actual Kata memory remains observed'}))
 
     def collector(self):

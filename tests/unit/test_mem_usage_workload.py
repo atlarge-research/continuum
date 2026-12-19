@@ -23,10 +23,12 @@ LOG = b'2026-01-01T10:00:00Z stdout F Start the application\n' \
 class Cache:
     """One owned initial Pod with a transient uncounted Job success."""
 
-    def __init__(self):
-        worker = SimpleNamespace(vm_id=2, name='cloud2', ip='192.0.2.2')
-        self.run = MemoryRun(SimpleNamespace(name='a'*32), None, None, worker,
-                             'ref', 'digest', {}, '', '', runtime='runc', boot='boot')
+    def __init__(self, run=None):
+        if run is None:
+            guest = SimpleNamespace(vm_id=2, name='cloud2', ip='192.0.2.2')
+            run = MemoryRun(SimpleNamespace(name='a'*32), None, None, guest,
+                            'ref', 'digest', {}, '', '', runtime='runc', boot='boot')
+        self.run = run
         self.clock = Mock(return_value=10)
         self.run._now = self.clock
         self.run._pause = Mock()
@@ -42,8 +44,8 @@ class Cache:
         self.pod['spec']['nodeName'] = self.run.worker_name
         status = {'name': 'empty', 'restartCount': 0, 'containerID': 'containerd://'+CID,
                   'state': {'running': {'startedAt': START}}, 'ready': True,
-                  'imageID': 'ref', 'image': 'digest'}
-        self.pod['status'] = {'phase': 'Running', 'hostIP': worker.ip, 'qosClass': 'BestEffort',
+                  'imageID': run.reference, 'image': run.config_digest}
+        self.pod['status'] = {'phase': 'Running', 'hostIP': run.worker.ip, 'qosClass': 'BestEffort',
             'conditions': [{'type': 'Ready', 'status': 'True'}], 'containerStatuses': [status]}
         self.ended = deepcopy(self.pod)
         self.ended['status'].update(phase='Succeeded', conditions=[])
@@ -56,7 +58,8 @@ class Cache:
         self.application = {'info': {**info, 'sandboxID': SID, 'snapshotKey': CID}, 'status': {
             'id': CID, 'metadata': {'name': 'empty', 'attempt': 0}, 'logPath': self.path,
             'labels': {'io.kubernetes.pod.uid': POD}, 'state': 'CONTAINER_RUNNING',
-            'imageRef': 'ref', 'image': {'image': 'digest'}, 'startedAt': START}}
+            'imageRef': run.reference, 'image': {'image': run.config_digest},
+            'startedAt': START}}
         self.sandbox = {'info': {**info, 'snapshotKey': SID, 'runtimeHandler': ''},
                         'status': {'id': SID, 'state': 'SANDBOX_READY', 'runtimeHandler': '',
                                    'metadata': {**meta, 'attempt': 0}}}
@@ -232,6 +235,17 @@ class MemoryWarmupTests(unittest.TestCase):
             cache.warm()
         self.assertIsNone(cache.run.cache)
         self.assertEqual(len(cache.run.pod_names), 2)
+
+    def test_new_container_first_seen_during_deletion_prevents_handoff(self):
+        """Track an extra container ID even if the late Pod UID stays the same."""
+        cache = Cache()
+        other = deepcopy(cache.pod)
+        other['status']['containerStatuses'][0]['containerID'] = 'containerd://'+'d'*64
+        cache.cleanup_pods.append([other])
+        with self.assertRaisesRegex(ValueError, 'identity or cleanup'):
+            cache.warm()
+        self.assertEqual(cache.run.cids, {CID, 'd'*64})
+        self.assertIsNone(cache.run.cache)
 
     def test_timeout_keeps_current_job_for_scoped_cleanup(self):
         """Even a stalled operation retains the original UID and clears its deadline."""

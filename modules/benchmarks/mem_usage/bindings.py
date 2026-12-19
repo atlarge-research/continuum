@@ -79,6 +79,18 @@ def _check_pair(run, pod, row, pair, pause):
     _check_sleep(record, '6000')
 
 
+def check_task_absence(run):
+    """Include the cache even after its API and CRI identities have been retired."""
+    known = run.cids | run.sids
+    if run.cache:
+        known.update((run.cache['container_id'], run.cache['sandbox_id']))
+    tasks = run.command(run.worker, _TASKS).decode().splitlines()
+    rows = [line.split() for line in tasks[1:]]
+    require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS']
+            and all(len(row) == 3 and row[0] not in known for row in rows),
+            'Missing task list or workload task still present')
+
+
 class RuncBindings:
     """Track verified process generations, including those observed before a failure."""
 
@@ -164,11 +176,7 @@ class RuncBindings:
     def verify_absence(self):
         """Check task IDs and every recorded generation after API and CRI cleanup."""
         run = self.run
-        tasks = run.command(run.worker, _TASKS).decode().splitlines()
-        rows = [line.split() for line in tasks[1:]]
-        require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS']
-                and all(len(row) == 3 and row[0] not in run.cids | run.sids for row in rows),
-                'Missing task list or workload task still present')
+        check_task_absence(run)
         processes = [{'pid': pid, 'start_ticks': ticks} for pid, ticks in self.generations.items()]
         for start in range(0, len(processes), 30):
             payload = canonical_json({'action': 'gone', 'processes': processes[start:start+30]})

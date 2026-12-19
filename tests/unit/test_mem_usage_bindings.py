@@ -25,8 +25,8 @@ def _process(pid, executable):
     return {'pid': pid, 'start_ticks': pid*10, 'sha256': 'a'*64, 'executable': executable}
 
 
-def runc_config():
-    return {'config': {'sandboxImage': PAUSE, 'containerd': {
+def runc_config(pause=PAUSE):
+    return {'config': {'sandboxImage': pause, 'containerd': {
         'snapshotter': 'overlayfs', 'defaultRuntimeName': 'runc', 'runtimes': {'runc': {
             'snapshotter': '', 'runtimeType': 'io.containerd.runc.v2',
             'options': {'SystemdCgroup': True, 'BinaryName': ''},
@@ -36,10 +36,10 @@ def runc_config():
 class Worker:
     """Supply raw command streams for the exact Linux sleep image and native task set."""
 
-    def __init__(self, run, pods):
+    def __init__(self, run, pods, pause=PAUSE):
         self.run = run
         self.rows, self.pairs, self.shims, self.tasks = {}, {}, {}, {}
-        self.config = runc_config()
+        self.config = runc_config(pause)
         self.daemon = _process(10, '/usr/bin/containerd')
         self.batches, self.absences = [], []
         self.table = b'TASK PID STATUS\n'
@@ -61,10 +61,11 @@ class Worker:
         record['status'].update(createdAt=START, startedAt=START, exitCode=0,
                                 finishedAt='0001-01-01T00:00:00Z')
         sandbox['status']['createdAt'] = START
-        sandbox['info']['image'] = PAUSE
+        pause = self.config['config']['sandboxImage']
+        sandbox['info']['image'] = pause
         sandbox['info']['runtimeSpec']['process'] = {'args': ['/pause']}
         row = [record, sandbox]
-        for native, kind, pid, image in ((sandbox, 'sandbox', 500+index, PAUSE),
+        for native, kind, pid, image in ((sandbox, 'sandbox', 500+index, pause),
                                            (record, 'container', 700+index, run.reference)):
             identifier = native['status']['id']
             native['info'].update(pid=pid, runtimeOptions={'systemd_cgroup': True})
@@ -156,6 +157,15 @@ class MemoryBindingTests(unittest.TestCase):
         self.worker.live.add(999)
         with self.assertRaisesRegex(ValueError, 'absence'):
             self.proof.verify_absence()
+
+    def test_cleanup_includes_retired_cache_tasks(self):
+        for key in ('container_id', 'sandbox_id'):
+            task_id = self.run_state.cache[key]
+            self.worker.table = b'TASK PID STATUS\n'+task_id.encode()+b' 44 STOPPED\n'
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'task still present'):
+                self.proof.verify_absence()
+        self.worker.table = b'TASK PID STATUS\nother 555 RUNNING\n'
+        self.proof.verify_absence()
 
     def test_cross_batch_pid_collision(self):
         self.worker.shims['c'+f'{99:063x}']['pid'] = 500

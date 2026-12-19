@@ -140,6 +140,14 @@ class MemoryRun(kube_sleep.SleepRun):
 
     def _remember_pod(self, pod):
         super()._remember_pod(pod)
+        # Deletion can expose an application that never appeared in a live CRI list.
+        for row in pod['status'].get('containerStatuses', []):
+            value = row.get('containerID')
+            if value:
+                cid = value.removeprefix('containerd://')
+                require(value == 'containerd://'+cid and kata.trace.CID.fullmatch(cid),
+                        'Invalid sleep container ID')
+                self.cids.add(cid)
         require(not self.cache or self.cache['pod_uid'] not in self.pod_names, 'Reused warmup Pod')
 
     def _warmup_pod(self, pod, proof):

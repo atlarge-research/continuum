@@ -27,7 +27,8 @@ def _prepared(source, witness=False):
     """Use the stock two-cluster allocation and resolve a real lock."""
     options = kata_options(metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
-    options['node_artifact'].update(sha256=runtime.NODE_PIN, manifest_sha256=runtime.MANIFEST_PIN)
+    options['node_artifact'].update(sha256=kube_sleep.NODE_PIN,
+                                    manifest_sha256=kube_sleep.MANIFEST_PIN)
     if witness:
         options['clock_witness'] = {'path': '/private/shim', 'sha256': WITNESS_SHA256}
     clusters = [{'id': role, 'tier': 'cloud', 'resources': {'vms': {'count': 1,
@@ -192,7 +193,7 @@ def _bundle(parent, *, warning=False):
     primary, evidence = None, None
     with (patch.object(kube_sleep, 'time', clock), patch.object(runtime.kata, 'time', clock),
           patch.object(runtime.shared, '_bound_images', return_value=(
-              guests, {'worker': (None, image)})),
+              guests, {'worker': (pin, image)})),
           patch.object(runtime.execution, 'capture', capture)):
         try:
             evidence = runtime.run_benchmark(locked.experiment, locked.plan, deployment,

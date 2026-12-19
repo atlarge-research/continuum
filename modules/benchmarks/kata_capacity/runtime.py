@@ -8,18 +8,14 @@ import json
 from pathlib import Path
 import re
 
-from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution, kube_sleep
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.empty_kata.trace import require
 from modules.benchmarks.image_classification import runtime as shared
-from modules.benchmarks.kata_capacity.descriptor import IMAGE_PIN, OPTIONS, resolve_options
+from modules.benchmarks.kata_capacity.descriptor import DESCRIPTOR, IMAGE_PIN, OPTIONS
 from modules.runtime_dispatch import BenchmarkRuntime
-from resource_manager.owned_plan import ModuleInvocation
 
-NODE_PIN = 'f243cb4940e2d8c967099280bb15884e0c19abf0dcfe5dacb0b4a12339a864d6'
-MANIFEST_PIN = '6ae44bed6eff011129a13222b82913975762e978499bd234aeac18061ff08f4d'
 RUNTIME_CLASS = 'kata-qemu'
 ROLES = ('protocol.json', 'worker-capacity.json', 'observations.json', 'cleanup.json',
          'commands.jsonl')
@@ -31,53 +27,9 @@ SINGLE_NODE_SLOT_REASON = re.compile(r'(?:^|[ .;,])1 Too many pods(?:[.,; ]|$)')
 
 
 def planned_scope(experiment, plan):
-    """Admit a fresh exact two-guest topology with the supported stock scheduler settings."""
-    selection = experiment.benchmark
-    require(selection is not None and selection.descriptor.name == 'kata_capacity',
-            'Expected the Kata worker capacity benchmark')
-    resolve_options(selection.config, 'kata_capacity', 'config')
-    provider = experiment.provider.config
-    require(experiment.provider.descriptor.name == 'qemu'
-            and provider.get('cpu_pin') is True and provider.get('delete_on_exit') is True
-            and provider.get('guest_release') == '22.04' and not provider.get('netperf', False)
-            and not provider.get('external_physical_machines')
-            and not experiment.infrastructure.network.emulation
-            and experiment.run.required_prior_phase is None
-            and not experiment.run.prepare_for_resume, 'Expected fresh pinned Jammy QEMU')
-    resources = experiment.infrastructure.resources
-    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == 8
-            and vm.spec.cpu_quota == 1 for vm in resources), 'Expected two eight-core cloud VMs')
-    controller, = (vm for vm in resources if vm.tags.get('role') == 'controller')
-    worker, = (vm for vm in resources if vm.tags.get('role') == 'worker')
-    require((controller.spec.memory_gb, worker.spec.memory_gb) == (16, 128),
-            'Expected 16-GiB controller and 128-GiB worker')
-    software, = experiment.software
-    options = software.config
-    node = options.get('node_artifact', {})
-    participants = {controller.vm_id, worker.vm_id}
-    require(software.descriptor.name == 'kube_kata'
-            and options.get('runtime') == RUNTIME_CLASS
-            and options.get('runtime_filesystem') == 'overlayfs'
-            and options.get('kube_version') == 'v1.27.0' and options.get('cache_worker') is True
-            and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
-            and 'pod_capacity' not in options and 'clock_witness' not in options
-            and (node.get('sha256'), node.get('manifest_sha256')) == (NODE_PIN, MANIFEST_PIN)
-            and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids) == participants,
-            'Expected the pinned stock Kata installation with official Metrics Server')
-    phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
-    action, = phase.actions
-    require(action.owner.kind == ModuleKind.BENCHMARK and action.owner.id == selection.id
-            and action.owner_type == 'kata_capacity' and isinstance(action.action, ModuleInvocation)
-            and action.action.participant_capability is None
-            and set(action.action.vm_ids) == participants, 'Unexpected capacity invocation')
-    image, = phase.images
-    owner = 'benchmark.stage:'+selection.id
-    require(image.owner == owner and image.role == 'worker'
-            and image.target_vm_ids == (worker.vm_id,)
-            and image.platform == 'linux/amd64' and image.source_ref == IMAGE_PIN['source_ref']
-            and image.expected_config_digest == IMAGE_PIN['config_digest'],
-            'Unexpected capacity workload image target')
-    return owner, controller.vm_id, worker.vm_id, {'worker': image}
+    """Retain the original asymmetric guest sizes for the stock ceiling attempt."""
+    return kube_sleep.planned_scope(experiment, plan, descriptor=DESCRIPTOR,
+        runtime=RUNTIME_CLASS, memory=(16, 128), image_pin=IMAGE_PIN)
 
 
 def preflight(prepared):
@@ -341,26 +293,21 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
     try:
         directory = Path(directory)
-        require(re.fullmatch(r'[0-9a-f]{32}', directory.name), 'Invalid invocation token')
-        owner, controller, worker, declarations = planned_scope(experiment, plan)
-        guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
-                                            owner, declarations)
-        require(guests[controller].owner_id == guests[worker].owner_id == 'local'
-                and guests[controller].owner_login == guests[worker].owner_login,
-                'Capacity controller and worker must be on one local owner')
+        controller, worker, (declaration, image) = kube_sleep.local_bindings(
+            experiment, plan, deployment, staged, forwards, directory=directory,
+            scope=planned_scope(experiment, plan))
         (directory/'benchmark').mkdir(mode=0o700)
-        image = bound['worker'][1]
-        current = CapacityRun(directory, deployment, guests[controller], guests[worker],
+        current = CapacityRun(directory, deployment, controller, worker,
                               image.immutable_ref, image.identity.config_digest, {}, '', '')
         current.record_protocol()
         status = 'launch_failed'
         slots, image_id = current.prepare_worker()
-        images = ({'role': 'worker', 'vm_id': worker,
-                   'source_ref': declarations['worker'].source_ref,
+        images = ({'role': 'worker', 'vm_id': worker.vm_id,
+                   'source_ref': declaration.source_ref,
                    'manifest_digest': image.identity.manifest_digest,
                    'config_digest': current.config_digest, 'staged_ref': current.reference,
                    'observed_image_id': image_id},)
-        placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': current.worker.name,
+        placements = ({'role': 'worker', 'vm_id': worker.vm_id, 'guest_name': current.worker.name,
                        'runtime_node': current.worker_name},)
         current.create()
         status = 'execution_failed'
