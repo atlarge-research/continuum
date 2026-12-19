@@ -330,12 +330,11 @@ def _binding_reader(commands, count, snapshotter):
     return read
 
 
-def _binding(row, reference, pool):
+def _binding(row, reference, runtime, pool):
     cid, sid = row['cid'], row['sid']
     trace.require(set(row) == {'cid', 'sid', 'commands'} and trace.CID.fullmatch(sid),
                   'Native Kata sandbox differs')
-    runtime, filesystem, count = (('kata-fc', 'devmapper', 14) if pool is not None
-                                  else ('kata-qemu', 'overlayfs', 6))
+    filesystem, count = ('devmapper', 14) if pool is not None else ('overlayfs', 6)
     read = _binding_reader(row['commands'], count, filesystem)
     record = decode_json(read(('crictl', 'inspect', '-o', 'json', cid)))
     sandbox = decode_json(read(('crictl', 'inspectp', '-o', 'json', sid)))
@@ -369,23 +368,31 @@ def _binding(row, reference, pool):
 def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu', owner=None):
     """Read the exact CRI, container and snapshot commands for one worker in order."""
     fc = runtime == 'kata-fc'
-    trace.require(runtime in ('kata-fc', 'kata-qemu') and 1 <= len(cids) <= (8 if fc else 16)
+    limits = {'kata-fc': 8, 'kata-qemu': 16, 'runc': 10}
+    trace.require(runtime in limits and 1 <= len(cids) <= limits[runtime]
                   and len(set(cids)) == len(cids) and all(trace.CID.fullmatch(cid) for cid in cids),
                   'Kata batch IDs differ')
-    program = devmapper.batch_program(owner, worker.uuid) if fc else (trace.BINDINGS,)
+    if fc:
+        program = devmapper.batch_program(owner, worker.uuid)
+    else:
+        program = (trace.RUNC_BINDINGS if runtime == 'runc' else trace.BINDINGS,)
     document = decode_json(command(worker,
         ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', *program),
         payload=canonical_json({'cids': cids}), timeout=45))
     trace.require(document.get('boot_id') == boot, 'Native Kata worker boot changed')
-    keys = {'boot_id', 'containers', 'configuration'}
+    keys = {'boot_id', 'containers'}
+    if runtime != 'runc':
+        keys.add('configuration')
     trace.require(set(document) == (keys | {'pool'} if fc else keys),
                   'Native Kata identity batch failed')
     rows = document['containers']
     trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
     trace.require(len(set(cids+[row['sid'] for row in rows])) == 2*len(cids),
                   'Kata batch reused a sandbox or container')
-    raw = base64.b64decode(document['configuration'], validate=True)
-    digest = configuration_digest(raw, runtime)
+    digest = None
+    if runtime != 'runc':
+        raw = base64.b64decode(document['configuration'], validate=True)
+        digest = configuration_digest(raw, runtime)
     pool = None
     if fc:
         read = _binding_reader(document['pool'], 3, 'devmapper')
@@ -394,7 +401,7 @@ def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu'
         pool = {key: observed[key] for key in ('owner', 'guest_uuid', 'pool_name', 'pool_uuid',
                 'source_sha256', 'receipt', 'loops', 'table')}
         pool['pool_device'] = number
-    return digest, [_binding(row, reference, pool) for row in rows], pool
+    return digest, [_binding(row, reference, runtime, pool) for row in rows], pool
 
 
 @dataclass

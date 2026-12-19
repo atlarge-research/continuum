@@ -1250,15 +1250,19 @@ def read(args, record):
  assert record['returncode']==0, 'native binding command failed'
 '''
 
-# Preserve the entire QEMU command in existing R04 and CPU receipts.
-BINDINGS = BINDING_CAPTURE + r''' return json.loads(buffers['stdout'])
+# Both overlay observers retain the native command streams in the same order.
+_OVERLAY_START = BINDING_CAPTURE + r''' return json.loads(buffers['stdout'])
 try:
  prefix=['ctr','--address','/run/containerd/containerd.sock','-n','k8s.io']
- with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-qemu.toml').open('rb') as stream:
-  config=stream.read(65537)
- assert len(config)<=65536, 'Kata configuration cap'
- out['configuration']=base64.b64encode(config).decode()
- for cid in q['cids']:
+'''
+_QEMU_CONFIG = (
+    " with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-qemu.toml')"
+    ".open('rb') as stream:\n"
+    "  config=stream.read(65537)\n"
+    " assert len(config)<=65536, 'Kata configuration cap'\n"
+    " out['configuration']=base64.b64encode(config).decode()\n"
+)
+_OVERLAY_CONTAINERS = r''' for cid in q['cids']:
   row={'cid':cid,'commands':[]};out['containers'].append(row)
   def query(args):
    record={};row['commands'].append(record);return read(args,record)
@@ -1269,13 +1273,18 @@ try:
   for identifier in (sid,cid):
    container=query(prefix+['containers','info',identifier])
    key=container['SnapshotKey'];assert type(key)is str and 0<len(key)<=4096
-   query(prefix+['snapshots','--snapshotter','overlayfs','info',key])
+'''
+_OVERLAY_FINISH = r'''   query(prefix+['snapshots','--snapshotter','overlayfs','info',key])
  assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()==out['boot_id']
 except BaseException as error:
  out['error_type']=type(error).__name__
  out['error_detail']=str(error)[:256]
 json.dump(out,sys.stdout,sort_keys=True)
 '''
+
+BINDINGS = _OVERLAY_START + _QEMU_CONFIG + _OVERLAY_CONTAINERS + _OVERLAY_FINISH
+RUNC_BINDINGS = (_OVERLAY_START + _OVERLAY_CONTAINERS +
+                 "   assert key==identifier\n" + _OVERLAY_FINISH)
 
 
 def cri_vmm_pid(container, sandbox):
