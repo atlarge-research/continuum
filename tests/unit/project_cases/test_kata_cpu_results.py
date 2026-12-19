@@ -234,3 +234,76 @@ class CpuFiguresTests(unittest.TestCase):
             catalog['derived_cpu_overhead']['pairs'][0]['workers'] = count
             with self.subTest(count=count), self.assertRaises(ValueError):
                 self.analyze(_rows(), catalog)
+
+
+class CpuRenderingTests(unittest.TestCase):
+    """Render from fresh inputs and preserve the original results even on failure."""
+
+    def setUp(self):
+        # pylint: disable=consider-using-with
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.rows = {self.root/r['run_id']: r for r in _rows()}
+        for path in self.rows:
+            path.mkdir()
+        self.output = self.root/'plots'
+        self.reader = self.enterContext(patch.object(results, 'read_case',
+            side_effect=lambda path, _: self.rows[path]))
+
+    def test_plots_and_source_data_are_complete_and_deterministic(self):
+        results.render(self.rows, self.output)
+        self.assertEqual(self.reader.call_count, 15)
+        files = {f.name: f.read_bytes() for f in self.output.iterdir()}
+        self.assertEqual(set(files), {'analysis.json', 'figure-5.8.pdf', 'figure-5.9.pdf',
+                                      'figure-7.2.pdf'})
+        self.assertFalse(self.output.stat().st_mode & 0o077)
+        self.assertEqual(decode_json(files['analysis.json']), results.analyze(self.rows))
+        for name, raw in files.items():
+            if name.endswith('.pdf'):
+                self.assertTrue(raw.startswith(b'%PDF-') and raw.rstrip().endswith(b'%%EOF'))
+        other = self.root/'second'
+        results.render(reversed(self.rows), other)
+        self.assertEqual(files, {f.name: f.read_bytes() for f in other.iterdir()})
+
+    def test_markers_and_intervals_follow_exact_run_and_weak_ratio_sources(self):
+        data = results.analyze(self.rows)
+        for number in ('5.8', '5.9', '7.2'):
+            points = list(results._points(data, number))  # pylint: disable=protected-access
+            selected = data['figures']['figure_'+number.replace('.', '_')]
+            for point, (run, value, start) in zip(selected, points, strict=True):
+                self.assertEqual(run['run_id'], point['run_id'])
+                if number == '7.2':
+                    self.assertIsNone(start)
+                    self.assertEqual(value, point['percent_of_baseline'])
+                else:
+                    self.assertEqual(value, run['observed_ns']/1e9)
+                    self.assertEqual(start, (run['observed_ns']-run['poll_width_ns'])/1e9)
+
+    def test_occupied_linked_or_nested_destinations_preserve_inputs(self):
+        source = next(iter(self.rows))
+        link = self.root/'alias'
+        link.symlink_to(source)
+        for out in (source/'plots', link/'plots', link, source):
+            with self.subTest(path=out), self.assertRaises((ValueError, FileExistsError)):
+                results.render(self.rows, out)
+        self.assertEqual(list(source.iterdir()), [])
+        self.output.symlink_to(self.root/'missing')
+        with self.assertRaises(FileExistsError):
+            results.render(self.rows, self.output)
+        self.assertFalse((self.root/'missing').exists())
+
+    def test_incomplete_analysis_and_write_errors_leave_no_plots(self):
+        self.reader.side_effect = ValueError('held')
+        with self.assertRaisesRegex(ValueError, 'held'):
+            results.render(self.rows, self.output)
+        self.assertFalse(self.output.exists())
+        self.reader.side_effect = lambda path, _: self.rows[path]
+        real_open = Path.open
+
+        def fail_second(path, *args, **kwargs):
+            if path.name == 'figure-5.9.pdf':
+                raise OSError('storage unavailable')
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(Path, 'open', fail_second), self.assertRaisesRegex(OSError, 'storage'):
+            results.render(self.rows, self.output)
+        self.assertFalse(self.output.exists())

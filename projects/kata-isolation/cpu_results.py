@@ -1,7 +1,9 @@
 """Reproduce the observed R07 CPU figure data from moved stress bundles."""
 
+import argparse
 from copy import deepcopy
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import re
 
@@ -190,3 +192,126 @@ def analyze(directories):
     catalog = decode_json(source)
     report = _match((read_case(path, catalog['cases']) for path in paths), catalog)
     return dict(report, catalog_sha256=sha(source))
+
+
+# Markers distinguish runtimes in monochrome as well as in colour.
+_SERIES = {
+    'runc': ('runc / overlayfs', '#324967', 's'),
+    'kata-qemu': ('Kata QEMU / overlayfs', '#007661', 'o'),
+    'kata-fc': ('Kata Firecracker / devmapper', '#ae481b', '^'),
+}
+_TITLES = {
+    '5.8': 'Strong scaling with eight Pods in total',
+    '5.9': 'Weak scaling with eight Pods per worker',
+    '7.2': 'Job duration relative to runc in weak scaling',
+}
+
+
+def _points(data, number):
+    """Join through run IDs since the one-worker case can carry either scaling label."""
+    rows = data['figures']['figure_'+number.replace('.', '_')]
+    for point in rows:
+        run = data['runs'][point['run_id']]
+        if number == '7.2':
+            yield run, point['percent_of_baseline'], None
+        else:
+            yield run, run['observed_ns']/1e9, (run['observed_ns']-run['poll_width_ns'])/1e9
+
+
+def _draw(axis, data, number):
+    ratio = number == '7.2'
+    series = ['kata-qemu', 'kata-fc'] if ratio else list(_SERIES)
+    offsets = (0.14, -0.14) if ratio else (0.24, 0, -0.24)
+    seen = set()
+    for run, value, start in _points(data, number):
+        key = run['runtime']
+        label, colour, marker = _SERIES[key]
+        y = 2-WORKERS.index(run['workers'])+offsets[series.index(key)]
+        if start is not None:
+            axis.plot([start, value], [y, y], color=colour, linewidth=1.5)
+            axis.plot(start, y, marker='|', color=colour, markersize=6)
+        axis.plot(value, y, marker=marker, markersize=6, color=colour, linestyle='none',
+                  label=None if key in seen else label)
+        seen.add(key)
+        text = f'{value:.1f}%' if ratio else f'{value:.2f}'
+        axis.annotate(text, (value, y), (8, 0), textcoords='offset points', color=colour,
+                      size=9, va='center')
+
+    if ratio:
+        axis.axvline(100, color=_SERIES['runc'][1], linestyle='--', linewidth=1.1)
+    axis.set_yticks([2, 1, 0], ['1 worker', '2 workers', '4 workers'])
+    axis.set_ylim(-0.45, 2.45)
+    axis.margins(x=0.15)
+    axis.set_xlabel('Observed duration (% of runc)' if ratio else 'Time to observed completion (s)')
+    axis.spines[:].set_visible(False)
+    axis.tick_params(length=0, pad=7, colors='#344358', labelsize=10)
+    axis.set_axisbelow(True)
+    axis.grid(axis='x', color='#d7dee6', linewidth=0.6)
+    for y in (0.5, 1.5):
+        axis.axhline(y, color='#d7dee6', linewidth=0.6)
+    axis.legend(loc='lower center', bbox_to_anchor=(0.45, 1), frameon=False,
+                fontsize=9, ncols=len(series), handletextpad=0.3)
+
+
+def _pdf(data, number):
+    # pylint: disable=import-outside-toplevel
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=(8, 5.3))
+    header = f'R07    /    FIGURE {number}       •       DEVELOPMENT     /     ONE RUN PER SETTING'
+    fig.text(0.06, 0.928, header, color='#4c6176', size=9, weight='bold')
+    fig.text(0.06, 0.85, _TITLES[number], size=16, weight='bold', color='#203247')
+    _draw(fig.add_axes([0.17, 0.255, 0.77, 0.49]), data, number)
+    if number == '7.2':
+        note = 'Same worker count and eight Pods per worker. The dashed line marks runc at 100%.'
+    else:
+        note = 'Lines span the last incomplete poll to confirmed completion on the owner clock.'
+    fig.text(0.06, 0.10, note, color='#33455b', size=9)
+    fig.text(0.06, 0.055, 'CPU settings differ (runc host-model, Kata host-passthrough). '
+             'Kata adds tracing. Sampling costs vary.', color='#33455b', size=9)
+    buf = BytesIO()
+    fig.savefig(buf, format='pdf', metadata={'CreationDate': None})
+    return buf.getvalue()
+
+
+def render(directories, output_dir):
+    """Render only complete native sets and keep the plots with their exact input data."""
+    paths = tuple(map(Path, directories))
+    output = Path(output_dir)
+    target = output.parent.resolve(strict=True)/output.name
+    require(all(not target.is_relative_to(path.resolve(strict=True)) for path in paths),
+            'Choose an output directory outside every result')
+    data = analyze(paths)
+    files = {'analysis.json': canonical_json(data)+b'\n'}
+    for number in _TITLES:
+        files[f'figure-{number}.pdf'] = _pdf(data, number)
+    target.mkdir(mode=0o700)
+    created = []
+    try:
+        for name, raw in files.items():
+            path = target/name
+            with path.open('xb') as stream:
+                created.append(path)
+                stream.write(raw)
+    except OSError:
+        for path in created:
+            path.unlink()
+        target.rmdir()
+        raise
+
+
+def main():
+    """Rebuild Figures 5.8, 5.9 and 7.2 in a new private directory."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directories', nargs=15, type=Path, metavar='RESULT')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        render(args.directories, args.output_dir)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
+            OverflowError) as error:
+        parser.error(str(error))
+
+
+if __name__ == '__main__':
+    main()
