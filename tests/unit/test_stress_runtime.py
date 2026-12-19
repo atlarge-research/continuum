@@ -128,12 +128,16 @@ def run_fixture(root, workers=1, pods=8):
 def pod_reply(run, index, phase='Running'):
     """Model the native API defaults and initial container identity."""
     spec = deepcopy(run.request['spec']['template']['spec'])
-    spec['nodeName'] = run.workers[index % len(run.workers)].name
+    worker = run.workers[index % len(run.workers)]
+    spec['nodeName'] = worker.name
     uid = f'a0000000-0000-0000-0000-{index+10+(1000 if run.warming else 0):012d}'
-    return {'metadata': {'name': 'stress-pod-'+str(index), 'namespace': 'default', 'uid': uid,
-        'labels': run.labels, 'ownerReferences': [{'kind': 'Job', 'controller': True,
-            'uid': run.uid or UID, 'name': run.name}]}, 'spec': spec, 'status': {'phase': phase,
+    return {'kind': 'Pod', 'apiVersion': 'v1',
+        'metadata': {'name': 'stress-pod-'+str(index), 'namespace': 'default', 'uid': uid,
+            'labels': run.labels, 'ownerReferences': [{'apiVersion': 'batch/v1', 'kind': 'Job',
+                'controller': True, 'uid': run.uid or UID, 'name': run.name}]},
+        'spec': spec, 'status': {'phase': phase, 'qosClass': 'BestEffort', 'hostIP': worker.ip,
         'containerStatuses': [{'name': 'empty', 'restartCount': 0,
+            'image': run.config_digest, 'imageID': run.reference,
             'containerID': 'containerd://'+f'{index+10:064x}', 'state': {
                 'running': {'startedAt': 'now'}} if phase == 'Running' else {
                 'terminated': {'exitCode': 0}}}]}}
@@ -1396,6 +1400,28 @@ class StressCleanupTests(unittest.TestCase):
                 receipt = json.loads((run.directory/run.artifacts[path]).read_bytes())
                 self.assertEqual(receipt['sandboxes'], ['a'*64, 'b'*64])
 
+    def test_cleanup_remembers_every_late_container_and_sandbox_across_polls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp))
+            worker, = run.workers
+
+            def absent(*rows):
+                replies = [b'{"items":[]}', json.dumps({'containers': rows})]
+                with patch.object(run, 'command', side_effect=replies):
+                    return run._cri_absent(worker)
+
+            first = {'id': 'a'*64, 'podSandboxId': '1'*64, 'labels': run.labels}
+            second = {'id': 'b'*64, 'podSandboxId': '2'*64, 'labels': run.labels}
+            sibling = {'id': 'c'*64, 'podSandboxId': first['podSandboxId']}
+            other = {'id': 'd'*64, 'podSandboxId': '3'*64}
+            self.assertFalse(absent(sibling, first, other, second))
+            self.assertEqual(run.sandboxes, {'1'*64, '2'*64})
+            self.assertFalse(absent({'id': 'e'*64, 'podSandboxId': '1'*64}))
+            self.assertFalse(absent({'id': 'b'*64, 'podSandboxId': '4'*64}))
+            self.assertFalse(absent({'id': 'c'*64, 'podSandboxId': '5'*64}))
+            self.assertEqual(run.sandboxes, {'1'*64, '2'*64, '4'*64, '5'*64})
+            self.assertTrue(absent(other))
+
     def test_cleanup_rejects_malformed_pod_list_and_detects_late_labeled_containers(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = run_fixture(Path(tmp))
@@ -1404,7 +1430,8 @@ class StressCleanupTests(unittest.TestCase):
                 run.pods(deleting=True)
             labels = {'io.kubernetes.pod.namespace': 'default',
                       'io.kubernetes.pod.name': run.name+'-12345'}
-            late = {'id': 'e'*64, 'state': 'CONTAINER_EXITED', 'labels': labels}
+            late = {'id': 'e'*64, 'state': 'CONTAINER_EXITED', 'labels': labels,
+                    'podSandboxId': 'd'*64}
             with patch.object(run, 'command', side_effect=[
                     b'{"items":[]}', json.dumps({'containers': [late]})]):
                 self.assertFalse(run._cri_absent(run.workers[0]))

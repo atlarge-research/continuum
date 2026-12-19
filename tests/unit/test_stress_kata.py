@@ -339,8 +339,9 @@ class StressKataBindingTests(unittest.TestCase):
             with patch.object(run, 'command', return_value=wire(doc)), \
                     self.assertRaisesRegex(ValueError, 'batch command'):
                 run._bind_running(pods)
-            for row in doc['containers']:
-                residual = wire({'containers': [{'id': row['cid']}]})
+            for index, row in enumerate(doc['containers']):
+                entry = {'id': row['cid'], 'podSandboxId': f'{index+7000:064x}'}
+                residual = wire({'containers': [entry]})
                 with patch.object(run, 'command', side_effect=[b'{"items":[]}', residual]):
                     self.assertFalse(run._cri_absent(worker))
             with (patch.object(run, 'get_job', return_value=None),
