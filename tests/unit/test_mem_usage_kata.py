@@ -142,15 +142,34 @@ class KataMemoryBindingTests(unittest.TestCase):
                 proof.verify(pods, worker.pairs)
             self.assertFalse(worker.batches)
 
-    def test_malformed_first_shim_keeps_vmm_and_later_generations_for_cleanup(self):
+    def test_bad_process_generation_keeps_valid_siblings_for_cleanup(self):
+        for role, key, value in (('shim', 'start_ticks', True), ('shim', 'start_ticks', 2**63),
+                                 ('vmm', 'start_ticks', 2**63), ('shim', 'pid', 2**31),
+                                 ('vmm', 'pid', 2**31)):
+            with self.subTest(role=role, key=key, value=value):
+                pods, worker, proof = fixture()
+                native = worker.rows['0'*64][5]
+                missing = native[role]['pid']
+                native[role][key] = value
+                if role == 'shim' and key == 'pid':
+                    native['vmm']['ppid'] = value
+                with self.assertRaisesRegex(ValueError, 'Incomplete or reused'):
+                    proof.verify(pods, worker.pairs)
+                worker.cleaned = True
+                with self.assertRaisesRegex(ValueError, 'coverage'):
+                    proof.verify_absence()
+                self.assertEqual({row['pid'] for row in worker.absences},
+                                 set(range(1499, 1515))-{missing})
+
+    def test_noninteger_vmm_parent_rejects_the_join_but_retains_both_generations(self):
         pods, worker, proof = fixture()
-        worker.rows['0'*64][5]['shim']['start_ticks'] = True
-        with self.assertRaises(ValueError):
+        worker.rows['0'*64][5]['vmm']['ppid'] = 1499.0
+        with self.assertRaisesRegex(ValueError, 'parent'):
             proof.verify(pods, worker.pairs)
         worker.cleaned = True
         with self.assertRaisesRegex(ValueError, 'coverage'):
             proof.verify_absence()
-        self.assertEqual({row['pid'] for row in worker.absences}, set(range(1500, 1515)))
+        self.assertEqual({row['pid'] for row in worker.absences}, set(range(1499, 1515)))
 
     def test_changed_boot_or_executable_or_pid_never_proves_the_batch(self):
         for path, replacement in ((('boot_id',), str(UUID(int=8))),

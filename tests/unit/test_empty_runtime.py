@@ -1482,6 +1482,15 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                                '-namespace', 'k8s.io', '-id', SID,
                                '-address', '/run/containerd/containerd.sock']}}
         self.assertEqual(kata_runtime.process_identity(native, 200, SID, UID, hashes), native)
+        for role, key, value in (('vmm', 'ppid', 100.0), ('shim', 'pid', 100.0),
+                                 ('vmm', 'pid', 200.0), ('shim', 'start_ticks', 2**63),
+                                 ('vmm', 'start_ticks', 2**63)):
+            bad = deepcopy(native)
+            bad[role][key] = value
+            with self.subTest(role=role, key=key, value=value), self.assertRaises(ValueError):
+                kata_runtime.process_identity(bad, 200, SID, UID, hashes)
+        with self.assertRaises(ValueError):
+            kata_runtime.process_identity(native, 200.0, SID, UID, hashes)
         for fds in ('/dev/kvm', ['/dev/kvm'], ['unrelated'], [*QEMU_KVM, None],
                     list(QEMU_KVM[:2]), ['anon_inode:kvm-vcpu:0'],
                     [*QEMU_KVM, 'anon_inode:kvm-vm'], [*QEMU_KVM, 'anon_inode:kvm-vcpu:x']):

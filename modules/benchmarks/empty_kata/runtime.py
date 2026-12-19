@@ -24,6 +24,7 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.image_requirements import verified_image_ref
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import execution, kube_headroom
+from modules.benchmarks.analysis import MAX_NS
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty_kata import clock_witness, devmapper
 from modules.benchmarks.empty_kata import trace
@@ -258,19 +259,26 @@ def cri_identity(record, sandbox, pod, cid, reference, config_digest):
             'container_attempt': 0, 'sandbox_attempt': 0}
 
 
+def valid_generation(record):
+    """Require a native PID and start tick usable in both live and cleanup checks."""
+    pid, ticks = record['pid'], record['start_ticks']
+    return (all(isinstance(n, int) and not isinstance(n, bool) for n in (pid, ticks))
+            and 1 < pid < 2**31 and 0 < ticks <= MAX_NS)
+
+
 def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shim_path=SHIM):
     """Accept only the source-supported direct VMM-parent-shim relationship observed now."""
-    # Bool is not a valid native start tick.
     # pylint: disable=unidiomatic-typecheck
     vmm, shim = native['vmm'], native['shim']
-    trace.require(native['boot_id'] == boot and vmm['pid'] == pid
-                  and vmm['ppid'] == shim['pid'], 'VMM/parent/boot identity differs')
+    trace.require(native['boot_id'] == boot and type(pid) is int and vmm['pid'] == pid
+                  and type(vmm['ppid']) is int and vmm['ppid'] == shim['pid'],
+                  'VMM/parent/boot identity differs')
     executable = FC_EXECUTABLE if runtime == 'kata-fc' else QEMU
     configuration = FC_CONFIG if runtime == 'kata-fc' else CONFIG
     for record, path in ((vmm, executable), (shim, shim_path)):
         trace.require(record['executable'] == path
                       and record['executable_sha256'] == hashes[path]
-                      and type(record['start_ticks']) is int and record['start_ticks'] > 0,
+                      and valid_generation(record),
                       'Pinned host executable/start identity differs')
     args = shim['argv']
     for flag, value in (('-namespace', 'k8s.io'), ('-id', sid),

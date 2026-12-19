@@ -29,9 +29,7 @@ def generation(native, boot, role):
     """Check a VMM or shim independently so a bad sibling cannot hide a valid process."""
     record = native[role]
     pair = {'pid': record['pid'], 'start_ticks': record['start_ticks']}
-    require(native['boot_id'] == boot
-            and all(isinstance(n, int) and not isinstance(n, bool) and n > 0
-                    for n in pair.values()) and pair['pid'] > 1, 'Kata generation differs')
+    require(native['boot_id'] == boot and kata.valid_generation(pair), 'Kata generation differs')
     return pair
 
 
