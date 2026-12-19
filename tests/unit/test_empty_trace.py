@@ -180,6 +180,25 @@ class EmptyTraceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace.process_identity(record, boot=record['boot_id'], executable_sha256='a'*64)
 
+    def test_grouped_observation_retains_siblings_of_a_missing_process(self):
+        def read(pids, *, check=True):
+            return subprocess.run([sys.executable, '-I', '-B', '-c', trace.PROCESSES],
+                input=json.dumps({'pids': pids}).encode(), capture_output=True,
+                timeout=10, check=check)
+
+        pid = os.getpid()
+        with subprocess.Popen([sys.executable, '-c', 'import sys; sys.stdin.read()'],
+                              stdin=subprocess.PIPE) as child:
+            first, missing, last = json.loads(read([pid, 2**31-1, child.pid]).stdout)
+        self.assertEqual(missing['host_pid'], 2**31-1)
+        self.assertEqual(missing['error'], 'FileNotFoundError')
+        for record, expected in ((first, pid), (last, child.pid)):
+            identity = trace.process_identity(record, boot=first['boot_id'])
+            self.assertEqual(identity['host_pid'], expected)
+        for request in ([], [pid, pid], [True], [1], [1.0], list(range(2, 23))):
+            with self.subTest(request=request):
+                self.assertNotEqual(read(request, check=False).returncode, 0)
+
     def test_journal_receipt_rejects_changed_process_boot_or_incomplete_line(self):
         row = {'_BOOT_ID': 'aa-bb', '_PID': '123', 'MESSAGE': 'exact message'}
         raw = json.dumps(row).encode()+b'\n'

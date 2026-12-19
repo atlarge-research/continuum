@@ -332,6 +332,7 @@ class MemoryRuntimeTests(unittest.TestCase):
                 self.assertEqual(wire.created, ['warmup', 'measured'])
                 self.assertEqual(wire.deleted, [str(UUID(int=1)), str(UUID(int=4))])
                 self.assertEqual(wire.windows, [False, True])
+                self.assertEqual(list(map(len, wire.native.task_batches)), [20]*10)
                 self.assertEqual(len(wire.native.absences), 300)
                 self.assertEqual(result['counts'], {'pods.ready': 100, 'samples.baseline': 11,
                                                     'samples.loaded': 11})
@@ -400,6 +401,7 @@ class MemoryRuntimeTests(unittest.TestCase):
         wire.window = changed
         result = wire.publish(failure=True)
         self.assertIn('resourceVersion', result['outcome']['detail'])
+        self.assertNotIn('process-cleanup.json', result['artifacts'])
         self.assertEqual(len(wire.deleted), 2)
         self.assertEqual(result['metrics'], {})
         self.assertFalse(result['acceptance']['passed'])
@@ -431,10 +433,20 @@ class MemoryRuntimeTests(unittest.TestCase):
         result = wire.publish(failure=True)
         self.assertIn('executable', result['outcome']['detail'])
         self.assertEqual(len(wire.deleted), 2)
-        self.assertEqual(len(wire.native.absences), 31)
+        self.assertEqual(len(wire.native.absences), 50)
+        self.assertNotIn('process-cleanup.json', result['artifacts'])
         self.assertEqual(result['workload_cleanup']['status'], 'failed')
         self.assertFalse(result['acceptance']['passed'])
         self.assertEqual(result['metrics'], {})
+
+    def test_late_task_failure_holds_cleanup_even_after_all_absences(self):
+        wire = Wire(self.parent)
+        wire.native.table = wire.native.table.replace(b' 799 RUNNING', b' 799 STOPPED')
+        result = wire.publish(failure=True)
+        self.assertIn('not running', result['outcome']['detail'])
+        self.assertEqual(len(wire.native.absences), 300)
+        self.assertEqual(result['workload_cleanup']['status'], 'failed')
+        self.assertNotIn('process-cleanup.json', result['artifacts'])
 
     def test_lingering_shim_blocks_acceptance_after_a_successful_measurement(self):
         wire = Wire(self.parent)

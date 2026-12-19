@@ -43,7 +43,7 @@ class Worker:
         self.rows, self.pairs, self.shims, self.tasks = {}, {}, {}, {}
         self.config = runc_config(pause)
         self.daemon = _process(10, '/usr/bin/containerd')
-        self.batches, self.absences = [], []
+        self.batches, self.task_batches, self.absences = [], [], []
         self.table = b'TASK PID STATUS\n'
         for index, pod in enumerate(pods):
             self._add(pod, index)
@@ -53,6 +53,8 @@ class Worker:
     def _add(self, pod, index):
         run = self.run
         uid = pod['metadata']['uid']
+        qos = pod['status'].get('qosClass', 'BestEffort').lower()
+        group = f"0::/kubepods.slice/kubepods-{qos}.slice/kubepods-{qos}-pod{uid.replace('-', '_')}"
         record, sandbox = binding_records(SimpleNamespace(warming=False, reference=run.reference),
                                           pod)
         cid, sid = record['status']['id'], sandbox['status']['id']
@@ -83,7 +85,7 @@ class Worker:
                 'executable': '/pause' if identifier == sid else '/bin/busybox',
                 'executable_sha256': '1'*64 if identifier == sid else
                     '97ddcfce2d8f7504315984402d805d0194cecd45a4d3cd6d2ff8397dbeb66a8e',
-                'cgroup': '0::/cri-containerd-'+identifier+'.scope\n',
+                'cgroup': group+'.slice/cri-containerd-'+identifier+'.scope\n',
                 'cmdline_sha256': sha(('\0'.join(spec['process']['args'])+'\0').encode())}
         self.rows[cid] = [*row, b'header\n', {}, {'Name': sid, 'Kind': 'Active'},
                           {'Name': cid, 'Kind': 'Active'}]
@@ -111,6 +113,9 @@ class Worker:
             return canonical_json(self.tasks[request['pid']])
         if arguments[-1] == control.NATIVE:
             return self.runtime(request)
+        if arguments[-1] == trace.PROCESSES:
+            self.task_batches.append(request['pids'])
+            return canonical_json([self.tasks[pid] for pid in request['pids']])
         raise AssertionError('unknown command')
 
     def runtime(self, request):
@@ -156,16 +161,71 @@ class MemoryBindingTests(unittest.TestCase):
     def test_exact_native_batches_and_cleanup(self):
         self.verify()
         self.assertEqual(list(map(len, self.worker.batches)), [10]*10)
+        self.assertEqual(self.worker.task_batches, [
+            [pid for i in range(start, start+10) for pid in (700+i, 500+i)]
+            for start in range(0, 100, 10)])
         self.assertEqual(len(self.proof.generations), 300)
         with self.assertRaisesRegex(ValueError, 'task still present'):
             self.proof.verify_absence()
+        self.assertEqual(self.worker.absences, self.proof.generations)
         self.worker.cleaned = True
+        self.worker.absences.clear()
         self.proof.verify_absence()
-        self.assertEqual({r['pid']: r['start_ticks'] for r in self.worker.absences},
-                         self.proof.generations)
-        self.worker.live.add(999)
+        self.assertEqual(self.worker.absences, self.proof.generations)
+        self.worker.absences.clear()
+        self.worker.live.add(700)
         with self.assertRaisesRegex(ValueError, 'absence'):
             self.proof.verify_absence()
+        self.assertEqual(self.worker.absences, self.proof.generations)
+
+    def test_partial_or_misdirected_batch_retains_only_observed_requested_generations(self):
+        for row in (None, {'host_pid': 503, 'error': 'FileNotFoundError'},
+                    {**self.worker.tasks[503], 'host_pid': 555},
+                    {**self.worker.tasks[503], 'start_ticks': True},
+                    {**self.worker.tasks[503], 'start_ticks': 2**63},
+                    {**self.worker.tasks[503], 'boot_id': 'other'}):
+            with self.subTest(row=row):
+                self.worker.tasks[503] = row
+                self.worker.cleaned = False
+                proof = bindings.RuncBindings(self.run_state, PAUSE)
+                with self.assertRaises(ValueError):
+                    proof.verify(self.pods, self.worker.pairs)
+                self.worker.cleaned = True
+                self.worker.absences.clear()
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    proof.verify_absence()
+                self.assertEqual([r['pid'] for r in self.worker.absences],
+                                 [p for p in self.worker.task_batches[-1] if p != 503])
+
+    def test_bad_shim_does_not_hide_later_siblings(self):
+        for ticks in (False, 2**63):
+            with self.subTest(ticks=ticks):
+                self.worker.shims['c'+f'{1:063x}']['start_ticks'] = ticks
+                self.worker.cleaned = False
+                proof = bindings.RuncBindings(self.run_state, PAUSE)
+                with self.assertRaises(ValueError):
+                    proof.verify(self.pods, self.worker.pairs)
+                self.worker.cleaned = True
+                self.worker.absences.clear()
+                with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                    proof.verify_absence()
+                self.assertEqual({row['pid'] for row in self.worker.absences},
+                                 (set(self.worker.task_batches[0]) | set(range(900, 910)))-{901})
+
+    def test_reordered_task_batch_keeps_siblings_and_rejects_the_join(self):
+        tasks = self.worker.tasks
+        tasks[700], tasks[509] = tasks[509], tasks[700]
+        with self.assertRaisesRegex(ValueError, 'PID'):
+            self.verify()
+        self.assertEqual({row['pid'] for row in self.proof.generations},
+                         set(self.worker.task_batches[0]))
+
+    def test_failed_end_of_group_stat_check_retains_the_original_generation(self):
+        self.worker.tasks[501]['error'] = 'FileNotFoundError'
+        with self.assertRaises(ValueError):
+            self.verify()
+        self.assertEqual(len(self.proof.generations), 20)
+        self.assertIn({'pid': 501, 'start_ticks': 5010}, self.proof.generations)
 
     def test_cleanup_includes_retired_cache_tasks(self):
         for key in ('container_id', 'sandbox_id'):
@@ -180,6 +240,11 @@ class MemoryBindingTests(unittest.TestCase):
         self.worker.shims['c'+f'{99:063x}']['pid'] = 500
         with self.assertRaisesRegex(ValueError, 'PID overlap'):
             self.verify()
+        self.worker.cleaned = True
+        with self.assertRaisesRegex(ValueError, 'Incomplete'):
+            self.proof.verify_absence()
+        self.assertEqual([r['start_ticks'] for r in self.worker.absences if r['pid'] == 500],
+                         [5000, 9990])
 
     def test_cross_batch_daemon_change(self):
         runtime = self.worker.runtime
@@ -208,7 +273,7 @@ class MemoryBindingTests(unittest.TestCase):
                 proof = bindings.RuncBindings(self.run_state, PAUSE)
                 with self.assertRaisesRegex(ValueError, 'executable'):
                     proof.verify(self.pods, self.worker.pairs)
-                self.assertIn(pid, proof.generations)
+                self.assertIn({'pid': pid, 'start_ticks': pid*10}, proof.generations)
                 self.worker.tasks[pid][key] = old
 
     def test_reused_identifier(self):

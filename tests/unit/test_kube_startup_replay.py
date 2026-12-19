@@ -3,6 +3,7 @@
 # pylint: disable=missing-function-docstring
 from base64 import b64decode, b64encode
 from copy import deepcopy
+from functools import partialmethod
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -13,6 +14,7 @@ from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import cgroups, devmapper, runtime as kata
 from modules.benchmarks.kube_sleep_replay import StoredWorkerMixin
+from modules.benchmarks.kube_sleep_runtime import WorkerProcedure
 from modules.benchmarks.kube_startup import workload
 from modules.benchmarks.kube_startup.replay import replay
 from tests.unit.test_kube_startup_runtime import KATA_LOG, StartupWire
@@ -118,18 +120,55 @@ class StartupReplayTests(MovedResult):
         self.assertEqual(len(reply['items']), 100)
         reply['items'][0]['status']['containerStatuses'][0]['ready'] = False
         self.reject(role, canonical_json(reply))
-        process = next(row for row in self.commands if row['argv'][-1] == trace.NATIVE
-                       and decode_json(self.raw(row['receipt']+'.stdin'))['action'] == 'process')
-        role = process['receipt']+'.stdout'
-        native = decode_json(self.raw(role))
-        native['executable_sha256'] = '1'*64
-        self.reject(role, canonical_json(native))
         role = self.stream('delete', '--raw', index=-1, suffix='stdin')
         removal = decode_json(self.raw(role))
         removal['preconditions']['uid'] = RUN_ID
         self.reject(role, canonical_json(removal))
         role = self.commands[-1]['receipt']+'.stdout'
         self.reject(role, canonical_json({**decode_json(self.raw(role)), 'alive': [900]}))
+
+    def test_grouped_task_protocol_requests_and_order_are_bound(self):
+        protocol = decode_json(self.raw('protocol.json'))
+        self.assertEqual(protocol.pop('runc_tasks_per_read'), 20)
+        self.reject('protocol.json', canonical_json(protocol))
+        for value in (19, 20.0):
+            changed = {**protocol, 'runc_tasks_per_read': value}
+            self.reject('protocol.json', canonical_json(changed))
+        reads = [r['receipt'] for r in self.commands if r['argv'][-1] == trace.PROCESSES]
+        self.assertEqual(len(reads), 10)
+        role = reads[-1]+'.stdin'
+        pids = decode_json(self.raw(role))['pids']
+        self.reject(role, canonical_json({'pids': pids[::-1]}))
+        role = reads[-1]+'.stdout'
+        rows = decode_json(self.raw(role))
+        self.assertEqual([row['host_pid'] for row in rows], pids)
+        for changed in (rows[:-1], rows+[rows[-1]], rows[::-1]):
+            self.reject(role, canonical_json(changed))
+        scope = rows[0]['cgroup']
+        other = rows[2]['cgroup'].rsplit('/', 1)[0]+'/'+scope.rsplit('/', 1)[1]
+        for changed in (other, scope.replace('burstable', 'besteffort'),
+                        scope.replace('.scope', '-other.scope'), '0::/other.scope\n'+scope):
+            self.reject(role, canonical_json([{**rows[0], 'cgroup': changed}, *rows[1:]]))
+        rows[0]['executable_sha256'] = '1'*64
+        self.reject(role, canonical_json(rows))
+
+    def test_moved_scalar_protocol_keeps_the_original_native_program(self):
+        with TemporaryDirectory() as home:
+            scalar = partialmethod(WorkerProcedure.prepare, grouped=False)
+            with patch.object(WorkerProcedure, 'prepare', scalar):
+                self.move(StartupWire(Path(home), small=True))
+            self.assertNotIn('runc_tasks_per_read', decode_json(self.raw('protocol.json')))
+            digest = '758d4032517a198bb060a8f101f5e79f04b87814917cb8761d32f1a9750d8c16'
+            reads = [r['receipt'] for r in self.commands if sha(r['argv'][-1].encode()) == digest
+                     and decode_json(self.raw(r['receipt']+'.stdin'))['action'] == 'process']
+            self.assertEqual(len(reads), 50)
+            report = replay(self.root)
+            self.assertEqual(report['status'], 'startup_observation_verified', report)
+            role = reads[0]+'.stdout'
+            native = decode_json(self.raw(role))
+            self.reject(role, canonical_json({**native, 'executable_sha256': '1'*64}))
+            short = '0::/'+native['cgroup'].rsplit('/', 1)[1]
+            self.reject(role, canonical_json({**native, 'cgroup': short}))
 
     def test_derived_results_and_summary_are_recomputed(self):
         for role in ('protocol.json', 'startup.json', 'process-cleanup.json'):
@@ -234,7 +273,10 @@ class KataStartupReplayTests(MovedResult):
                 self.assertEqual(report['native_commands'], len(self.commands))
                 self.assertFalse(report['scientific_qualified'])
                 self.assertEqual(canonical_json(report['measurement']), self.raw('startup.json'))
-
+                protocol = decode_json(self.raw('protocol.json'))
+                self.assertNotIn('runc_tasks_per_read', protocol)
+                protocol['runc_tasks_per_read'] = 20
+                self.reject('protocol.json', canonical_json(protocol))
                 role, batch = self.cache_binding()
                 read = batch['containers'][0]['commands'][1]
                 self.assertEqual(read['argv'][:2], ['crictl', 'inspectp'])

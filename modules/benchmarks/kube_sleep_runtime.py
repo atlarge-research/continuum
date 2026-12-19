@@ -31,16 +31,16 @@ def cleanup(run, proof):
         proof.verify_absence()
         if run.collector_id:
             run.collector()
+        if measured:
+            per_pod = 3 if run.runtime == 'runc' else 2
+            pods = run.request['spec']['parallelism']
+            require(len(run.pod_names) == len(run.cids) == len(run.sids) == pods
+                    and len(proof.generations) == per_pod*pods,
+                    'Incomplete process coverage or extra identities during cleanup')
         run.save('process-cleanup.json', canonical_json({
             'boot_id': run.boot, 'absent': True, 'generations': len(proof.generations)}))
     except BaseException as error:
         failures.append(str(error) or type(error).__name__)
-    per_pod = 3 if run.runtime == 'runc' else 2
-    pods = run.request['spec']['parallelism']
-    if measured and (len(run.pod_names) != pods
-                     or len(run.cids) != pods or len(run.sids) != pods
-                     or len(proof.generations) != per_pod*pods):
-        failures.append('Incomplete process coverage or extra identities during cleanup')
     return ('failed', ' / '.join(failures)) if failures else ('succeeded', None)
 
 
@@ -83,16 +83,20 @@ class WorkerProcedure:
                                                    self.descriptor.name, 'config')
         return {key: value for key, value in resolved.items() if key != 'image_pins'}
 
-    def prepare(self, run, pause, options):
-        """Retain the original requests and check the worker before submitting either Job."""
+    def prepare(self, run, pause, options, *, grouped=True):
+        """Use grouped runc reads for new runs and reproduce earlier scalar reads on replay."""
         run.pause = pause
-        run.save('protocol.json', canonical_json({
-            'options': options, 'warmup': run.request,
-            'measured': run.job(warmup=False),
-            'pause': pause, **self.settings}))
+        protocol = {'options': options, 'warmup': run.request, 'measured': run.job(warmup=False),
+                    'pause': pause, **self.settings}
+        if run.runtime == 'runc':
+            proof = bindings.RuncBindings(run, pause, grouped=grouped)
+            if grouped:
+                protocol['runc_tasks_per_read'] = bindings.TASKS_PER_READ
+        else:
+            proof = bindings.KataBindings(run, pause)
+        run.save('protocol.json', canonical_json(protocol))
         admission.headroom(run, pause, 'initial-capacity.json')
-        proof = bindings.RuncBindings if run.runtime == 'runc' else bindings.KataBindings
-        return proof(run, pause), admission.pull(run)
+        return proof, admission.pull(run)
 
     def _worker_run(self, experiment, plan, deployment, staged, *, forwards, directory):
         """Match the live software installation, local guests and staged image before either Job."""

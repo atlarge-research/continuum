@@ -300,6 +300,7 @@ class StartupRuntimeTests(unittest.TestCase):
                 self.assertEqual(wire.deleted, [str(UUID(int=1)), str(UUID(int=4))])
                 self.assertEqual(wire.windows, [])
                 self.assertEqual(wire.lists, 6)
+                self.assertEqual(list(map(len, wire.native.task_batches)), [20]*10)
                 self.assertEqual(len(wire.native.absences), 300)
                 self.assertEqual(wire.document('process-cleanup.json')['generations'], 300)
                 self.assertIn('owner-clock.json', result['expected_artifact_roles'])
@@ -313,7 +314,11 @@ class StartupRuntimeTests(unittest.TestCase):
                                                     'startup.polls': 2})
                 self.assertEqual(result['metrics'], {'startup.observed_ns': 875000000,
                                                      'startup.poll_width_ns': 750000000})
-                self.assertGreater(wire.now, 40)
+                commands = (wire.root/'benchmark/commands.jsonl').read_bytes().splitlines()
+                reads = [index for index, row in enumerate(commands, 1)
+                         if decode_json(row)['argv'][-1] == trace.PROCESSES]
+                self.assertEqual(len(reads), 10)
+                self.assertGreater(reads[0], clock['intervals'][-1]['last_command'])
 
     def test_idle_check_uses_startup_cache_name_after_failed_admission(self):
         class Reduced(StartupWire):
@@ -509,6 +514,8 @@ class SmallStartupTests(unittest.TestCase):
                                  [24, 25])
                 self.assertEqual(list(map(len, wire.native.batches)),
                                  [10, 10, 5] if arm == 'runc' else [8, 8, 8, 1])
+                if arm == 'runc':
+                    self.assertEqual(list(map(len, wire.native.task_batches)), [20, 20, 10])
                 expected = 75 if arm == 'runc' else 50
                 self.assertEqual(len(wire.native.absences), expected)
                 self.assertEqual(wire.document('process-cleanup.json')['generations'], expected)

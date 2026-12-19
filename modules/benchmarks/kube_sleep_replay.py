@@ -143,7 +143,8 @@ class StoredWorkerMixin:
     def verify(self, options):
         """Derive both image references from the lock and check every command and artifact."""
         result = self.inputs.result
-        proof, observed = self.procedure.prepare(self, self.pause, options)
+        grouped = 'runc_tasks_per_read' in self.inputs.document('protocol.json')
+        proof, observed = self.procedure.prepare(self, self.pause, options, grouped=grouped)
         require(observed == result['observed_images'][0]['observed_image_id'],
                 'Observed sleep image differs')
         measured = self.procedure.measure(self, proof)

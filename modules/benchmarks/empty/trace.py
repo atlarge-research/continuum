@@ -17,13 +17,12 @@ RAW_CAP = 4 * 1024 * 1024
 
 # Fixed stdlib-only observation, executed through the admitted SSH transport.
 # /proc/<pid>/exe is intentionally followed to hash the actual running executable.
-NATIVE = r'''
+_HEADER = r'''
 import base64, hashlib, json, os, pathlib, stat, sys, time
 q = json.load(sys.stdin)
-boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()
-out = {'boot_id': boot, 'wall_ns': time.time_ns()}
-if q['action'] == 'process':
-    pid = q['pid']
+boot = pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip()'''
+
+_PROCESS = r'''
     assert type(pid) is int and pid > 0
     base = pathlib.Path('/proc') / str(pid)
     before = (base/'stat').read_bytes()
@@ -44,7 +43,12 @@ if q['action'] == 'process':
                executable=os.readlink(base/'exe'), executable_sha256=h.hexdigest(),
                cmdline_sha256=hashlib.sha256((base/'cmdline').read_bytes()).hexdigest(),
                cgroup=(base/'cgroup').read_text())
-    assert len(out['cgroup']) <= 8192
+    assert len(out['cgroup']) <= 8192'''
+
+NATIVE = _HEADER + r'''
+out = {'boot_id': boot, 'wall_ns': time.time_ns()}
+if q['action'] == 'process':
+    pid = q['pid']''' + _PROCESS + r'''
 elif q['action'] == 'log':
     path = q['path']
     assert path.startswith('/var/log/pods/') and path.endswith('/0.log')
@@ -66,6 +70,35 @@ else:
     assert q['action'] == 'clock'
 json.dump(out, sys.stdout, sort_keys=True)
 '''
+
+# One SSH round trip per group of application and sandbox pairs. A disappearing task
+# must not erase the other observations or permit a successful partial proof.
+PROCESS_LIMIT = 20
+PROCESSES = _HEADER + f'''
+pids = q['pids']
+assert set(q) == {{'pids'}} and type(pids) is list and 1 <= len(pids) <= {PROCESS_LIMIT}
+assert all(type(pid) is int and 1 < pid < 2**31 for pid in pids) and len(set(pids)) == len(pids)
+def observe(pid, out):
+''' + _PROCESS + r'''
+rows = []
+for pid in pids:
+    out = {'boot_id': boot, 'wall_ns': time.time_ns(), 'host_pid': pid}
+    try:
+        observe(pid, out)
+    except (OSError, ValueError, AssertionError, StopIteration, IndexError) as error:
+        out['error'] = type(error).__name__
+    rows.append(out)
+for out in rows:
+    if 'error' not in out:
+        try:
+            path = pathlib.Path('/proc') / str(out['host_pid']) / 'stat'
+            assert int(path.read_bytes().rsplit(b')', 1)[1].split()[19]) == out['start_ticks']
+        except (OSError, ValueError, AssertionError, IndexError) as error:
+            out['error'] = type(error).__name__
+assert pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip() == boot
+json.dump(rows, sys.stdout, sort_keys=True)
+'''
+
 
 
 def require(condition, message):

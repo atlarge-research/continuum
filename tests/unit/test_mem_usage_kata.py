@@ -118,8 +118,11 @@ class KataMemoryBindingTests(unittest.TestCase):
                 self.assertEqual(len(proof.generations), 200)
                 with self.assertRaisesRegex(ValueError, 'task still present'):
                     proof.verify_absence()
+                self.assertEqual(worker.absences, proof.generations)
+                worker.absences.clear()
                 worker.cleaned = True
                 proof.verify_absence()
+                self.assertEqual(worker.absences, proof.generations)
                 self.assertEqual({row['pid'] for row in worker.absences}, set(range(1499, 1699)))
                 self.assertEqual(len(worker.absences), 200)
                 worker.live.add(1697)
