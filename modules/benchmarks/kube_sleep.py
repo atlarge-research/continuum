@@ -373,10 +373,11 @@ class SleepRun(kata._Run):
         return list_pods(self.raw, '/api/v1/namespaces/default/pods',
                          labelSelector='continuum.io/run='+self.directory.name)
 
-    def assigned(self):
+    def assigned(self, name=None):
         """List assigned work across namespaces on the exact worker."""
-        return list_pods(self.raw, '/api/v1/pods',
-                         fieldSelector='spec.nodeName='+self.worker_name)
+        if name is None:
+            name = self.worker_name
+        return list_pods(self.raw, '/api/v1/pods', fieldSelector='spec.nodeName='+name)
 
     def get_job(self, *, identity_only=False):
         """Read the exact Job and optionally validate its running workload contract."""

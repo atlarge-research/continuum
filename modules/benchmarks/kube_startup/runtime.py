@@ -39,7 +39,7 @@ def measure(run, proof):
                 'Startup identities changed or verification ended late')
     finally:
         run.phase_deadline = None
-    result.update(worker=run.worker_name, boot_id=run.boot, pairs=pairs,
+    result.update(worker=run.worker_name, boot_id=proof.boot, pairs=pairs,
                   background={'before_verification': before, 'after_verification': after})
     run.save('startup.json', canonical_json(result))
     return result

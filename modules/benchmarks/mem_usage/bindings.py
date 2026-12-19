@@ -16,9 +16,9 @@ COMMAND = list(REDPLANET.command)
 BUSYBOX_SHA256 = '97ddcfce2d8f7504315984402d805d0194cecd45a4d3cd6d2ff8397dbeb66a8e'
 
 
-def route(run, pause):
+def route(run, guest, pause):
     """Check the selected default, sandbox image and loaded runtime configuration."""
-    config = decode(run.command(run.worker, ('sudo', '-n', 'crictl', 'info')))['config']
+    config = decode(run.command(guest, ('sudo', '-n', 'crictl', 'info')))['config']
     loaded = config['containerd']
     routes = loaded['runtimes']
     require((run.runtime, run.snapshotter) in (('runc', 'overlayfs'), ('kata-qemu', 'overlayfs'),
@@ -51,46 +51,12 @@ def active_pair(record, sandbox, runtime, reference):
     return control.cri_lifetime(record, sandbox, '' if runtime == 'runc' else runtime)
 
 
-def _check_pair(run, pod, row, pair, pause):
-    """Join the two native specs to exactly the pair observed at the measurement."""
-    record, sandbox, bindings = row
-    cid, sid = pair
-    identity = kata.cri_identity(record, sandbox, pod, cid, run.reference, run.config_digest)
-    app, = pod['status']['containerStatuses']
-    life = active_pair(record, sandbox, run.runtime, run.reference)
-    started = timestamp(app['state']['running']['startedAt'])
-    require(identity['sandbox_id'] == sid and app['containerID'] == 'containerd://'+cid
-            and life['started_ns']//10**9 == started//10**9
-            and record['status']['state'] == 'CONTAINER_RUNNING'
-            and sandbox['status']['state'] == 'SANDBOX_READY'
-            and sandbox['info']['image'] == pause
-            and sandbox['info']['runtimeSpec']['process']['args'] == ['/pause'],
-            'Measured CRI identity differs')
-    containers = {}
-    for native in (record, sandbox):
-        key = native['status']['id']
-        current = bindings[key]
-        container, snapshot = current['container'], current['snapshot']
-        check_attempt(native, run.runtime)
-        runtime_options = container['Runtime']['Options']
-        if run.runtime == 'runc':
-            require(snapshot['Name'] == key and snapshot['Kind'] == 'Active',
-                    'Measured runc snapshot differs')
-            require(runtime_options == {
-                        'type_url': 'containerd.runc.v1.Options', 'value': 'SAE='},
-                    'Measured runc options differ')
-        else:
-            require(runtime_options is None, 'Measured Kata options differ')
-        containers[key] = container
-    run.check_measured(record, sandbox, containers)
-
-
-def check_task_absence(run):
+def check_task_absence(run, guest):
     """Include the cache even after its API and CRI identities have been retired."""
     known = run.cids | run.sids
     if run.cache:
         known.update((run.cache['container_id'], run.cache['sandbox_id']))
-    tasks = run.command(run.worker, kube_kata_bindings.TASKS).decode().splitlines()
+    tasks = run.command(guest, kube_kata_bindings.TASKS).decode().splitlines()
     rows = [line.split() for line in tasks[1:]]
     require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS']
             and all(len(row) == 3 and row[0] not in known for row in rows),
@@ -112,33 +78,81 @@ def _measured_pods(run, pods, pairs):
     return by_uid
 
 
-def _verify_absence(run, processes):
-    """Check all task IDs and each observed generation after API and CRI cleanup."""
-    failures = []
-    try:
-        check_task_absence(run)
-    except Exception as error:
-        failures.append(str(error) or type(error).__name__)
-    for start in range(0, len(processes), 30):
-        payload = canonical_json({'action': 'gone', 'processes': processes[start:start+30]})
-        try:
-            doc = decode(run.command(run.worker, _PYTHON+(control.NATIVE,), payload=payload))
-            require(doc['boot_id'] == run.boot and doc['absent'] is True and doc['alive'] == [],
-                    'Worker process absence unconfirmed')
-        except Exception as error:
-            failures.append(str(error) or type(error).__name__)
-    require(not failures, ' / '.join(failures))
+class _WorkerBindings:
+    """Pin all observed processes to the guest and boot admitted before either Job."""
 
-
-class RuncBindings:
-    """Track verified process generations, including those observed before a failure."""
-
-    def __init__(self, run, pause, *, grouped=True):
+    def __init__(self, run, worker, pause):
         self.run = run
+        self.worker = worker
+        self.guest = worker.guest
+        self.boot = worker.boot
         self.pause = pause
-        self.grouped = grouped
         self.generations = []
         self.incomplete = False
+
+    def check_pair(self, pod, row, pair):
+        """Join the two native specs to exactly the pair observed at the measurement."""
+        run = self.run
+        record, sandbox, bindings = row
+        cid, sid = pair
+        identity = kata.cri_identity(record, sandbox, pod, cid, run.reference, run.config_digest)
+        app, = pod['status']['containerStatuses']
+        life = active_pair(record, sandbox, run.runtime, run.reference)
+        started = timestamp(app['state']['running']['startedAt'])
+        require(identity['sandbox_id'] == sid and app['containerID'] == 'containerd://'+cid
+                and life['started_ns']//10**9 == started//10**9
+                and record['status']['state'] == 'CONTAINER_RUNNING'
+                and sandbox['status']['state'] == 'SANDBOX_READY'
+                and sandbox['info']['image'] == self.pause
+                and sandbox['info']['runtimeSpec']['process']['args'] == ['/pause'],
+                'Measured CRI identity differs')
+        containers = {}
+        for native in (record, sandbox):
+            key = native['status']['id']
+            current = bindings[key]
+            container, snapshot = current['container'], current['snapshot']
+            check_attempt(native, run.runtime)
+            runtime_options = container['Runtime']['Options']
+            if run.runtime == 'runc':
+                require(snapshot['Name'] == key and snapshot['Kind'] == 'Active',
+                        'Measured runc snapshot differs')
+                require(runtime_options == {
+                            'type_url': 'containerd.runc.v1.Options', 'value': 'SAE='},
+                        'Measured runc options differ')
+            else:
+                require(runtime_options is None, 'Measured Kata options differ')
+            containers[key] = container
+        run.check_measured(self.worker, record, sandbox, containers)
+
+    def verify_absence(self):
+        """Check all task IDs and each observed generation after API and CRI cleanup."""
+        failures = []
+        try:
+            check_task_absence(self.run, self.guest)
+        except Exception as error:
+            failures.append(str(error) or type(error).__name__)
+        for start in range(0, len(self.generations), 30):
+            payload = canonical_json({'action': 'gone',
+                                      'processes': self.generations[start:start+30]})
+            try:
+                raw = self.run.command(self.guest, _PYTHON+(control.NATIVE,), payload=payload)
+                doc = decode(raw)
+                require(doc['boot_id'] == self.boot and doc['absent'] is True
+                        and doc['alive'] == [],
+                        'Worker process absence unconfirmed')
+            except Exception as error:
+                failures.append(str(error) or type(error).__name__)
+        require(not failures, ' / '.join(failures))
+        kind = 'runc' if self.run.runtime == 'runc' else 'Kata'
+        require(not self.incomplete, f'Incomplete {kind} process coverage')
+
+
+class RuncBindings(_WorkerBindings):
+    """Track verified process generations, including those observed before a failure."""
+
+    def __init__(self, run, worker, pause, *, grouped=True):
+        super().__init__(run, worker, pause)
+        self.grouped = grouped
         self.runtime = None
 
     def _remember(self, row, key):
@@ -157,21 +171,21 @@ class RuncBindings:
         require(0 < len(pids) <= TASKS_PER_READ and len(set(pids)) == len(pids)
                 and all(1 < pid < 2**31 for pid in pids), 'Invalid CRI task PIDs')
         if self.grouped:
-            rows = decode(run.command(run.worker, _PYTHON+(trace.PROCESSES,),
+            rows = decode(run.command(self.guest, _PYTHON+(trace.PROCESSES,),
                                       payload=canonical_json({'pids': pids})))
         else:
-            rows = [decode(run.command(run.worker, _PYTHON+(trace.NATIVE,),
+            rows = [decode(run.command(self.guest, _PYTHON+(trace.NATIVE,),
                            payload=canonical_json({'action': 'process', 'pid': pid})))
                     for pid in pids]
         require(isinstance(rows, list), 'Task observation batch differs')
         previous = {row['pid'] for row in self.generations}
         for row in rows:
-            if (isinstance(row, dict) and row.get('boot_id') == run.boot
+            if (isinstance(row, dict) and row.get('boot_id') == self.boot
                     and row.get('host_pid') in pids):
                 self._remember(row, 'host_pid')
         require(not previous.intersection(pids), 'Reused task PID')
         require(len(rows) == len(pids) and all(isinstance(row, dict) and 'error' not in row
-                and row.get('boot_id') == run.boot for row in rows),
+                and row.get('boot_id') == self.boot for row in rows),
                 'Incomplete task observation or changed boot')
         require([row.get('host_pid') for row in rows] == pids, 'Task PID differs')
         require(len(self.generations) == len(previous)+len(pids), 'Incomplete task generations')
@@ -184,7 +198,7 @@ class RuncBindings:
         qos = parent.partition('-pod')[0]
         scope = f'0::/kubepods.slice/{qos}.slice/{parent}/cri-containerd-{cid}.scope\n'
         require(row['cgroup'] == scope, 'Task cgroup differs')
-        proc = trace.process_identity(row, boot=self.run.boot, container_id=cid)
+        proc = trace.process_identity(row, boot=self.boot, container_id=cid)
         argv = native['info']['runtimeSpec']['process']['args']
         if argv == COMMAND:
             require(proc['executable'] == '/bin/busybox'
@@ -201,14 +215,14 @@ class RuncBindings:
         """Observe the selected shim set and the daemon's configured runc resolution."""
         run = self.run
         request = {'action': 'runtime', 'sandboxes': sorted(sids), 'binary': ''}
-        raw = run.command(run.worker, _PYTHON+(control.NATIVE,), payload=canonical_json(request))
+        raw = run.command(self.guest, _PYTHON+(control.NATIVE,), payload=canonical_json(request))
         doc = decode(raw)
         previous = {row['pid'] for row in self.generations}
-        if doc.get('boot_id') == run.boot and isinstance(doc.get('shims'), dict):
+        if doc.get('boot_id') == self.boot and isinstance(doc.get('shims'), dict):
             for sid, row in doc['shims'].items():
                 if sid in sids:
                     self._remember(row, 'pid')
-        control.check_runtime(doc, run.boot, set(sids), task_pids=previous)
+        control.check_runtime(doc, self.boot, set(sids), task_pids=previous)
         require(len(self.generations) == len(previous)+len(sids), 'Incomplete shim generations')
         common = {'containerd': doc['containerd'], 'runc': doc['runc']}
         require(common['runc']['configured_binary'] == '' and self.runtime in (None, common),
@@ -221,42 +235,31 @@ class RuncBindings:
         run = self.run
         require(run.runtime == 'runc', 'Expected the default runc route')
         by_uid = _measured_pods(run, pods, pairs)
-        route(run, self.pause)
+        route(run, self.guest, self.pause)
         applications, sandboxes = {}, {}
         uids = sorted(pairs)
         batch_size = TASKS_PER_READ//2
         for start in range(0, len(uids), batch_size):
             group = uids[start:start+batch_size]
             cids = [pairs[uid][0] for uid in group]
-            _, rows, _ = kata.live_bindings(run.command, run.worker, cids, run.boot, run.reference,
+            _, rows, _ = kata.live_bindings(run.command, self.guest, cids, self.boot, run.reference,
                                              runtime='runc')
             for uid, row in zip(group, rows, strict=True):
-                _check_pair(run, by_uid[uid], row, pairs[uid], self.pause)
+                self.check_pair(by_uid[uid], row, pairs[uid])
             processes = self._tasks([native for row in rows for native in row[:2]])
             for uid, app, pause in zip(group, processes[::2], processes[1::2], strict=True):
                 cid, sid = pairs[uid]
                 applications[cid], sandboxes[sid] = app, pause
             self._shims([pairs[uid][1] for uid in group])
-        tasks = run.command(run.worker, kube_kata_bindings.TASKS).decode().splitlines()
+        tasks = run.command(self.guest, kube_kata_bindings.TASKS).decode().splitlines()
         control.check_live_tasks(tasks, applications, sandboxes)
         require(all(row['pid'] != self.runtime['containerd']['pid'] for row in self.generations),
                 'Daemon and workload PID overlap')
         self.incomplete = False
 
-    def verify_absence(self):
-        """Check recorded application, pause and shim processes."""
-        _verify_absence(self.run, self.generations)
-        require(not self.incomplete, 'Incomplete runc process coverage')
 
-
-class KataBindings:
+class KataBindings(_WorkerBindings):
     """Bind the same memory window to a distinct VMM and parent shim for every Pod."""
-
-    def __init__(self, run, pause):
-        self.run = run
-        self.pause = pause
-        self.generations = []
-        self.incomplete = False
 
     def _remember(self, native, count):
         """Keep valid siblings and later rows even if the worker reply is incomplete."""
@@ -264,7 +267,7 @@ class KataBindings:
         for row in native[:count]:
             for role in ('vmm', 'shim'):
                 try:
-                    record = kube_kata_bindings.generation(row, self.run.boot, role)
+                    record = kube_kata_bindings.generation(row, self.boot, role)
                 except (KeyError, TypeError, ValueError):
                     continue
                 self.generations.append(record)
@@ -278,10 +281,10 @@ class KataBindings:
         run = self.run
         require(run.runtime in ('kata-qemu', 'kata-fc'), 'Expected a Kata route')
         by_uid = _measured_pods(run, pods, pairs)
-        route(run, self.pause)
+        route(run, self.guest, self.pause)
         # All Pods are Ready by this point. Bind every group to one common task table.
-        tasks = run.command(run.worker, kube_kata_bindings.TASKS)
-        pool, devices = run.cache_pool, set()
+        tasks = run.command(self.guest, kube_kata_bindings.TASKS)
+        pool, devices = self.worker.cache_pool, set()
         measured, other_members = set(), set()
         if (run.runtime, run.snapshotter) == ('kata-qemu', 'devmapper'):
             require(pool is not None, 'Missing QEMU cache pool')
@@ -290,25 +293,22 @@ class KataBindings:
             group = uids[start:start+8]
             cids = [pairs[uid][0] for uid in group]
             digest, rows, observed = kata.live_bindings(
-                run.command, run.worker, cids, run.boot, run.reference,
+                run.command, self.guest, cids, self.boot, run.reference,
                 runtime=run.runtime, owner=run.software_owner, snapshotter=run.snapshotter)
             for uid, row in zip(group, rows, strict=True):
-                _check_pair(run, by_uid[uid], row, pairs[uid], self.pause)
+                self.check_pair(by_uid[uid], row, pairs[uid])
             pids, native = kube_kata_bindings.read_processes(
-                run.command, run.worker, rows, tasks=tasks)
+                run.command, self.guest, rows, tasks=tasks)
             self._remember(native, len(group))
-            kube_kata_bindings.check_active(rows, pids, native, run.boot, run.hashes,
+            kube_kata_bindings.check_active(rows, pids, native, self.boot, run.hashes,
                                             runtime=run.runtime)
-            require(run.configuration == digest, 'Kata configuration changed')
+            require(self.worker.configuration == digest, 'Kata configuration changed')
             if run.snapshotter == 'devmapper':
                 require(observed is not None and pool in (None, observed), 'Kata pool changed')
                 pool = observed
                 kube_kata_bindings.record_devices(rows, devices)
                 if run.runtime == 'kata-qemu':
-                    kube_kata_bindings.check_scopes(run, rows, native, measured, other_members)
+                    kube_kata_bindings.check_scopes(
+                        run.command, self.guest, self.boot, rows, native,
+                        seen=measured, other_members=other_members)
         self.incomplete = False
-
-    def verify_absence(self):
-        """Check recorded VMM and parent shim processes, including rejected batches."""
-        _verify_absence(self.run, self.generations)
-        require(not self.incomplete, 'Incomplete Kata process coverage')

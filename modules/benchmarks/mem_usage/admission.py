@@ -1,7 +1,9 @@
-"""Admission and identity checks for paired memory windows on one worker."""
+"""Check guest identities and per-worker headroom for cached sleep Jobs."""
 
 # Keep the deployment's Kubernetes name and canonical UID validation.
 # pylint: disable=protected-access
+from ipaddress import IPv4Network
+from itertools import combinations
 from uuid import UUID
 
 from input.configuration.image_requirements import verified_image_ref
@@ -21,7 +23,9 @@ def software_image(experiment, plan, role):
     owner = 'software.module:'+software.id
     image, = (i for i in phase.images if i.owner == owner and i.role == role)
     pin = software.config['image_pins'][role]
-    targets = {'pause': (1, 2), 'jaeger': (2,)}
+    resources = experiment.infrastructure.resources
+    targets = {'pause': tuple(vm.vm_id for vm in resources),
+               'jaeger': tuple(vm.vm_id for vm in resources if vm.tags.get('role') == 'worker')}
     require(image.target_vm_ids == targets[role] and image.platform == 'linux/amd64'
             and image.source_ref == pin['source_ref']
             and image.expected_config_digest == pin['config_digest'],
@@ -56,8 +60,8 @@ def kata_inputs(experiment, plan, staged, registry):
     return hashes, image.owner, reference
 
 
-def _check_kata(run):
-    """Keep the original RuntimeClass, configuration and worker collector across both Jobs."""
+def _runtime_class(run):
+    """Check the cluster-wide selection once per Node list."""
     current = decode(run.kube('get', 'runtimeclass', run.runtime, '-o', 'json'))
     meta = current['metadata']
     uid = meta['uid']
@@ -68,14 +72,18 @@ def _check_kata(run):
             and not current.get('overhead') and not current.get('scheduling'),
             'Memory RuntimeClass differs')
     run.class_uid = uid
-    require(run.command(run.worker, ('sudo', '-n', '/usr/bin/test', '-c', '/dev/kvm')) == b'',
+
+
+def _check_kata(run, worker):
+    """Keep the original hypervisor configuration and collector across both Jobs."""
+    require(run.command(worker.guest, ('sudo', '-n', '/usr/bin/test', '-c', '/dev/kvm')) == b'',
             'KVM device check differs')
     path = kata.FC_CONFIG if run.runtime == 'kata-fc' else kata.CONFIG
-    raw = run.command(run.worker, ('sudo', '-n', 'cat', path))
+    raw = run.command(worker.guest, ('sudo', '-n', 'cat', path))
     digest = kata.configuration_digest(raw, run.runtime, snapshotter=run.snapshotter)
-    require(run.configuration in (None, digest), 'Kata configuration changed')
-    run.configuration = digest
-    run.collector()
+    require(worker.configuration in (None, digest), 'Kata configuration changed')
+    worker.configuration = digest
+    worker.collector_id = kata.read_collector(run, worker.guest, worker.collector_id)
 
 
 def _node(guest, node, size):
@@ -112,62 +120,79 @@ def _node(guest, node, size):
 
 
 def nodes(run):
-    """Check both nodes on each admission, without requesting a RuntimeClass for runc."""
+    """Join the exact controller and worker set to live Nodes on every admission."""
     body = decode(run.kube('get', 'nodes', '-o', 'json'))
-    require(body['apiVersion'] == 'v1' and body['kind'] == 'List' and len(body['items']) == 2,
-            'Memory Node list differs')
-    values = {}
-    for guest in (run.controller, run.worker):
-        node, = (n for n in body['items'] if n['metadata']['name'] == shared._hostname(guest))
-        values[guest.vm_id] = _node(guest, node, run.size)
-    first, last = values[run.controller.vm_id], values[run.worker.vm_id]
-    require(first['uid'] != last['uid']
-            and all(first['info'][k] != last['info'][k] for k in ('systemUUID', 'bootID'))
+    guests = [run.controller, *(worker.guest for worker in run.workers.values())]
+    count = len(guests)
+    by_name = {row['metadata']['name']: row for row in body['items']}
+    require(body['apiVersion'] == 'v1' and body['kind'] == 'List'
+            and len(body['items']) == len(by_name) == count
+            and {shared._hostname(guest) for guest in guests} == by_name.keys()
+            and all(name == shared._hostname(worker.guest) for name, worker in run.workers.items()),
+            'Sleep Node list differs')
+    values = {g.vm_id: _node(g, by_name[shared._hostname(g)], run.size) for g in guests}
+    pools = [IPv4Network(node['pod_cidr']) for node in values.values()]
+    require(len(values) == len({g.ip for g in guests}) == count
+            and len({node['uid'] for node in values.values()}) == count
+            and all(len({node['info'][key] for node in values.values()}) == count
+                    for key in ('bootID', 'systemUUID'))
+            and not any(a.overlaps(b) for a, b in combinations(pools, 2))
             and (not run.node_identities or run.node_identities == values),
-            'Memory Node identities changed or overlap')
+            'Sleep Node identities changed or overlap')
     run.node_identities = values
-    run.boot = last['info']['bootID']
-    boot = run.command(run.worker, ('/usr/bin/cat', '/proc/sys/kernel/random/boot_id'))
-    require(boot == (run.boot+'\n').encode(), 'Memory worker rebooted')
-    worker, = (n for n in body['items'] if n['metadata']['name'] == run.worker_name)
-    require(not worker['spec'].get('unschedulable')
-            and worker['status']['capacity']['pods']
-            == worker['status']['allocatable']['pods'] == '110',
-            'Worker is unschedulable or stock slots differ')
+    for name, worker in run.workers.items():
+        node = by_name[name]
+        worker.boot = values[worker.guest.vm_id]['info']['bootID']
+        raw = run.command(worker.guest, ('/usr/bin/cat', '/proc/sys/kernel/random/boot_id'))
+        require(raw == (worker.boot+'\n').encode(), 'Sleep worker rebooted')
+        require(not node['spec'].get('unschedulable')
+                and node['status']['capacity']['pods'] == node['status']['allocatable']['pods']
+                == '110', 'Worker is unschedulable or stock slots differ')
+        if len(run.workers) > 1:
+            require(node['metadata']['labels']['kubernetes.io/hostname'] == name,
+                    'Worker topology label differs')
     if run.runtime != 'runc':
-        _check_kata(run)
-    return worker
+        _runtime_class(run)
+        for worker in run.workers.values():
+            _check_kata(run, worker)
+    return by_name
+
+
+def _capacity(run, name, worker, node, pause):
+    config = decode(run.raw('/api/v1/nodes/'+name+'/proxy/configz'))['kubeletconfig']
+    require(integer(config['maxPods']) == 110 and integer(config.get('podsPerCore', 0)) == 0,
+            'Kubelet stock slots differ')
+    bindings.route(run, worker.guest, pause)
+    assigned, version = run.assigned(name)
+    require(all(pod['spec']['nodeName'] == name for pod in assigned), 'Worker assignment differs')
+    checked = kube_headroom.for_worker(node, assigned, run.size)
+    memory = run.command(worker.guest, ('/usr/bin/cat', '/proc/meminfo')).decode()
+    total = measurement.memory_kib(memory, 'MemTotal')
+    require(total*1024 == run.node_identities[worker.guest.vm_id]['memory_bytes']
+            and measurement.memory_kib(memory, 'MemAvailable')*1024 >= run.size.request_bytes,
+            'Worker memory or current headroom differs')
+    return {'boot_id': worker.boot, 'worker': name, 'total_kib': total,
+            'worker_list_version': version, 'background_pods': len(assigned),
+            'free_addresses': checked['cni_free_addresses'],
+            'demand_with_allowance': checked['required_requests']}
 
 
 def headroom(run, pause, role):
-    """Reserve conservative capacity on a stock worker, never in the Job."""
-    node = nodes(run)
-    config = decode(run.raw('/api/v1/nodes/'+run.worker_name+'/proxy/configz'))['kubeletconfig']
-    require(integer(config['maxPods']) == 110 and integer(config.get('podsPerCore', 0)) == 0,
-            'Kubelet stock slots differ')
-    bindings.route(run, pause)
-    assigned, version = run.assigned()
-    require(all(pod['spec']['nodeName'] == run.worker_name for pod in assigned),
-            'Worker assignment differs')
-    checked = kube_headroom.for_worker(node, assigned, run.size)
-    memory = run.command(run.worker, ('/usr/bin/cat', '/proc/meminfo')).decode()
-    total = measurement.memory_kib(memory, 'MemTotal')
-    require(total*1024 == run.node_identities[run.worker.vm_id]['memory_bytes']
-            and measurement.memory_kib(memory, 'MemAvailable')*1024 >= run.size.request_bytes,
-            'Worker memory or current headroom differs')
-    run.save(role, canonical_json({'boot_id': run.boot, 'worker': run.worker_name,
-        'total_kib': total, 'worker_list_version': version,
-        'background_pods': len(assigned), 'free_addresses': checked['cni_free_addresses'],
-        'demand_with_allowance': checked['required_requests']}))
-    return total
+    """Require room for both Jobs independently on every assigned worker."""
+    current = nodes(run)
+    records = {name: _capacity(run, name, worker, current[name], pause)
+               for name, worker in run.workers.items()}
+    document = next(iter(records.values())) if len(records) == 1 else {'workers': records}
+    run.save(role, canonical_json(document))
+    return records
 
 
-def pull(run):
+def pull(run, worker):
     """Pre-pull the exact digest on the worker, then check image and original shell command."""
-    raw = run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
+    raw = run.command(worker.guest, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
     require(raw == f'Image is up to date for {run.config_digest}\n'.encode(),
             'Sleep image pull acknowledgement differs')
-    image = decode(run.command(run.worker,
+    image = decode(run.command(worker.guest,
                    ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
     check_cri_image(image, run.reference, run.config_digest)
     config = image['info']['imageSpec']['config']

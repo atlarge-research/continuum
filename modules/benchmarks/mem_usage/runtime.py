@@ -19,10 +19,11 @@ def measure(run, proof):
     """Keep Kubernetes reads and native binding observations outside the two windows."""
     run.warmup()
     background = {'before_baseline': membership.baseline(run)}
-    baseline = run.command(run.worker, measurement.COMMAND)
-    before = measurement.window(baseline, run.boot)
+    baseline = run.command(proof.guest, measurement.COMMAND)
+    before = measurement.window(baseline, proof.boot)
     background['after_baseline'] = membership.baseline(run)
-    total = admission.headroom(run, proof.pause, 'worker-capacity.json')
+    records = admission.headroom(run, proof.pause, 'worker-capacity.json')
+    total = records[run.worker_name]['total_kib']
     require(before['total_kib'] == total, 'Sample and worker memory differ')
 
     started = run._now()
@@ -31,10 +32,10 @@ def measure(run, proof):
     run.phase_deadline = started+run.request['spec']['activeDeadlineSeconds']
     try:
         pairs, background['before_loaded'] = membership.loaded(run, pods)
-        loaded = run.command(run.worker, measurement.COMMAND)
+        loaded = run.command(proof.guest, measurement.COMMAND)
         current, background['after_loaded'] = membership.loaded(run, pods)
         require(current == pairs, 'Memory CRI membership changed across probe')
-        result = measurement.footprint(baseline, loaded, boot_id=run.boot, ready_pods=len(pods))
+        result = measurement.footprint(baseline, loaded, boot_id=proof.boot, ready_pods=len(pods))
         proof.verify(list(pods.values()), pairs)
         admission.nodes(run)
         final, _ = membership.loaded(run, pods)
@@ -42,7 +43,7 @@ def measure(run, proof):
                 'Memory identities changed or observation ended late')
     finally:
         run.phase_deadline = None
-    result.update(worker=run.worker_name, boot_id=run.boot, job_uid=run.job_uid, pairs=pairs,
+    result.update(worker=run.worker_name, boot_id=proof.boot, job_uid=run.job_uid, pairs=pairs,
                   background=background)
     run.save('memory.json', canonical_json(result))
     return result

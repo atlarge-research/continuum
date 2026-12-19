@@ -595,10 +595,7 @@ class _Run:
 
     def collector(self):
         """Bind the existing software-owned collector before and after workload cleanup."""
-        name = 'continuum-kata-'+self.worker.uuid
-        raw = self.command(self.worker, ('sudo', '-n', 'docker', 'inspect', name))
-        self.collector_id = collector_identity(raw, self.worker, self.software_owner,
-                                               self.jaeger_reference, self.collector_id)
+        self.collector_id = read_collector(self, self.worker, self.collector_id)
 
     def get_job(self):
         """Read only the current unique name, retaining UID/spec checks even during cleanup."""
@@ -1198,6 +1195,13 @@ class _Run:
             trace.require(not failures, 'Incomplete hundred-Pod private clock witness')
         finally:
             self.phase_deadline = None
+
+
+def read_collector(run, guest, previous):
+    """Inspect the software-owned Jaeger collector on this guest."""
+    name = 'continuum-kata-'+guest.uuid
+    raw = run.command(guest, ('sudo', '-n', 'docker', 'inspect', name))
+    return collector_identity(raw, guest, run.software_owner, run.jaeger_reference, previous)
 
 
 def collector_identity(raw, worker, software_owner, reference, previous):

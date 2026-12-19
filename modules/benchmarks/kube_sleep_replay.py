@@ -112,9 +112,9 @@ class StoredWorkerMixin:
             _, complete = kube_sleep_cache.accounting(job, self.warm)
             require(complete, 'Warmup Job lost completion')
 
-    def assigned(self):
+    def assigned(self, name=None):
         """Exclude future or retired workload identities from every background snapshot."""
-        pods, version = super().assigned()
+        pods, version = super().assigned(name)
         for pod in pods:
             meta = pod['metadata']
             if self.attempted and meta['uid'] in self.pod_names:

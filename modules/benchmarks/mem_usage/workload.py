@@ -22,7 +22,7 @@ class MemoryRun(CachedRun):
     def job(self, *, warmup):
         return request(self, warmup=warmup)
 
-    def check_measured(self, record, sandbox, containers):
+    def check_measured(self, _worker, record, sandbox, containers):
         """Require BestEffort settings and the long sleep throughout the memory window."""
         kube_best_effort.check_binding(record, sandbox, containers, self.config_digest,
                                        runtime=self.runtime, snapshotter=self.snapshotter)

@@ -8,6 +8,7 @@ from input.configuration.descriptor_discovery import ModuleDescriptor
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution, kube_headroom, kube_sleep
 from modules.benchmarks.analysis import require
+from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_cache import CachedRun
 from modules.benchmarks.mem_usage import admission, bindings, membership
 
@@ -29,8 +30,9 @@ def cleanup(run, proof):
         failures.append(str(error) or type(error).__name__)
     try:
         proof.verify_absence()
-        if run.collector_id:
-            run.collector()
+        worker = proof.worker
+        if worker.collector_id:
+            worker.collector_id = kata.read_collector(run, proof.guest, worker.collector_id)
         if measured:
             per_pod = 3 if run.runtime == 'runc' else 2
             pods = run.request['spec']['parallelism']
@@ -38,7 +40,7 @@ def cleanup(run, proof):
                     and len(proof.generations) == per_pod*pods,
                     'Incomplete process coverage or extra identities during cleanup')
         run.save('process-cleanup.json', canonical_json({
-            'boot_id': run.boot, 'absent': True, 'generations': len(proof.generations)}))
+            'boot_id': proof.boot, 'absent': True, 'generations': len(proof.generations)}))
     except BaseException as error:
         failures.append(str(error) or type(error).__name__)
     return ('failed', ' / '.join(failures)) if failures else ('succeeded', None)
@@ -88,15 +90,16 @@ class WorkerProcedure:
         run.pause = pause
         protocol = {'options': options, 'warmup': run.request, 'measured': run.job(warmup=False),
                     'pause': pause, **self.settings}
-        if run.runtime == 'runc':
-            proof = bindings.RuncBindings(run, pause, grouped=grouped)
-            if grouped:
-                protocol['runc_tasks_per_read'] = bindings.TASKS_PER_READ
-        else:
-            proof = bindings.KataBindings(run, pause)
+        if run.runtime == 'runc' and grouped:
+            protocol['runc_tasks_per_read'] = bindings.TASKS_PER_READ
         run.save('protocol.json', canonical_json(protocol))
         admission.headroom(run, pause, 'initial-capacity.json')
-        return proof, admission.pull(run)
+        worker, = run.workers.values()
+        if run.runtime == 'runc':
+            proof = bindings.RuncBindings(run, worker, pause, grouped=grouped)
+        else:
+            proof = bindings.KataBindings(run, worker, pause)
+        return proof, admission.pull(run, worker)
 
     def _worker_run(self, experiment, plan, deployment, staged, *, forwards, directory):
         """Match the live software installation, local guests and staged image before either Job."""

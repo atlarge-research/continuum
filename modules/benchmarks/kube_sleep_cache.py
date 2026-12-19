@@ -9,8 +9,20 @@ from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.mem_usage import membership
+from modules.infrastructure.qemu.deployment_state import GuestBinding
 
 WARMUP_LIMIT = 150
+
+
+@dataclass
+class Worker:
+    """Keep admission and cache observations on the guest that supplied them."""
+
+    guest: GuestBinding
+    boot: str | None = None
+    configuration: str | None = None
+    collector_id: str | None = None
+    cache_pool: dict | None = None
 
 
 def accounting(job, proof):
@@ -35,7 +47,7 @@ def accounting(job, proof):
 def _running(run, pod, cid):
     """Bind the initial CRI application and sandbox to the exact runtime and snapshotter."""
     run.cids.add(cid)
-    record, sandbox = run.cache_pair(cid)
+    record, sandbox = run.cache_pair(run.workers[pod['spec']['nodeName']], cid)
     proof = kata.cri_identity(record, sandbox, pod, cid, run.reference, run.config_digest)
     for native in (record, sandbox):
         kube_sleep.check_attempt(native, run.runtime)
@@ -52,14 +64,14 @@ def _running(run, pod, cid):
             'log': record['status']['logPath']}
 
 
-def _log(run, binding):
+def _log(run, worker, binding):
     """Read the complete, current attempt-zero log and check every expected stdout marker."""
     args = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.NATIVE)
-    raw = run.command(run.worker, args,
+    raw = run.command(worker.guest, args,
                       payload=canonical_json({'action': 'log', 'path': binding['log']}))
     record = decode(raw)
     body = base64.b64decode(record['data'], validate=True)
-    require(record['boot_id'] == run.boot and record['path'] == binding['log']
+    require(record['boot_id'] == worker.boot and record['path'] == binding['log']
             and record['bytes'] == len(body) and record['sha256'] == sha(body)
             and trace.cri_messages(body) == run.sleep_image.cache_output
             and all(line.split(b' ', 2)[1] == b'stdout' for line in body.splitlines()),
@@ -95,11 +107,11 @@ class CachedRun(kube_sleep.SleepRun):
         """Construct one of the procedure's two trusted Job requests."""
         raise NotImplementedError
 
-    def cache_pair(self, cid):
+    def cache_pair(self, worker, cid):
         """Read the default cached application and its sandbox on the one worker."""
         def inspect(operation, identifier):
-            return decode(self.command(self.worker, ('sudo', '-n', 'crictl', operation,
-                                                      '-o', 'json', identifier)))
+            return decode(self.command(worker.guest, ('sudo', '-n', 'crictl', operation,
+                                                       '-o', 'json', identifier)))
 
         record = inspect('inspect', cid)
         sid = record['info']['sandboxID']
@@ -115,8 +127,7 @@ class CachedRun(kube_sleep.SleepRun):
         self.confirmed_pairs = {}
         self.pause = None
         self.handler = '' if self.runtime == 'runc' else self.runtime
-        self.configuration = None
-        self.cache_pool = None
+        self.workers = {self.worker_name: Worker(self.worker, self.boot)}
         self._select_job(self.job(warmup=True), cleanup_role='warmup-cleanup.json')
 
     def _delete_job(self):
@@ -240,7 +251,7 @@ class CachedRun(kube_sleep.SleepRun):
             previous = progress
             if complete:
                 require(ended, 'Missing successful warmup Pod')
-                _log(self, proof)
+                _log(self, self.workers[self.worker_name], proof)
                 require(self._now() < self.phase_deadline, 'Late warmup completion')
                 return {**proof, 'job_uid': self.job_uid}
             self._pause(min(2, max(0, self.phase_deadline-self._now())))

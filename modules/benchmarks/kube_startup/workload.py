@@ -71,21 +71,21 @@ class StartupRun(CachedRun):
     def job(self, *, warmup):
         return request(self, warmup=warmup)
 
-    def cache_pair(self, cid):
+    def cache_pair(self, worker, cid):
         """Check both active snapshots, the live route and the effective cache requests."""
         digest, rows, pool = kata.live_bindings(
-            self.command, self.worker, [cid], self.boot, self.reference,
+            self.command, worker.guest, [cid], worker.boot, self.reference,
             runtime=self.runtime, snapshotter=self.snapshotter, owner=self.software_owner)
         (record, sandbox, bindings), = rows
         self.sids.add(sandbox['status']['id'])
         worker_bindings.active_pair(record, sandbox, self.runtime, self.reference)
         if self.runtime != 'runc':
             kata.trace.cri_vmm_pid(record, sandbox)
-        require(digest == self.configuration, 'Startup cache configuration changed')
+        require(digest == worker.configuration, 'Startup cache configuration changed')
         if self.snapshotter == 'devmapper':
             require(pool is not None, 'Startup cache pool missing')
             kube_kata_bindings.record_devices(rows, set())
-            self.cache_pool = pool
+            worker.cache_pool = pool
         require(sandbox['info']['image'] == self.pause
                 and sandbox['info']['runtimeSpec']['process']['args'] == ['/pause'],
                 'Startup cache sandbox differs')
@@ -98,14 +98,14 @@ class StartupRun(CachedRun):
         check_binding(record, sandbox, {k: v['container'] for k, v in bindings.items()},
                       self.config_digest, runtime=self.runtime,
                       snapshotter=self.snapshotter, size=self.size, warmup=True,
-                      memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
+                      memory_bytes=self.node_identities[worker.guest.vm_id]['memory_bytes'])
         return record, sandbox
 
-    def check_measured(self, record, sandbox, containers):
+    def check_measured(self, worker, record, sandbox, containers):
         """Check measured shares and sleep against the original worker capacity."""
         check_binding(record, sandbox, containers, self.config_digest, runtime=self.runtime,
                       snapshotter=self.snapshotter, size=self.size, warmup=False,
-                      memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
+                      memory_bytes=self.node_identities[worker.guest.vm_id]['memory_bytes'])
 
     def stamp(self):
         """Use only the owner's monotonic clock for cross-command intervals."""

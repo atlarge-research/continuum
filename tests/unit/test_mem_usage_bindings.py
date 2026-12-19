@@ -11,6 +11,7 @@ from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.kube_sleep_cache import Worker as SleepWorker
 from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.workload import MemoryRun
 from modules.benchmarks.wasm_memory import runtime as control
@@ -153,7 +154,8 @@ class MemoryBindingTests(unittest.TestCase):
         self.run_state.command = self.worker.command
         self.run_state.cids = set(self.worker.rows)
         self.run_state.sids = set(self.worker.shims)
-        self.proof = bindings.RuncBindings(self.run_state, PAUSE)
+        self.state = SleepWorker(self.run_state.worker, self.run_state.boot)
+        self.proof = bindings.RuncBindings(self.run_state, self.state, PAUSE)
 
     def verify(self):
         self.proof.verify(self.pods, self.worker.pairs)
@@ -187,7 +189,7 @@ class MemoryBindingTests(unittest.TestCase):
             with self.subTest(row=row):
                 self.worker.tasks[503] = row
                 self.worker.cleaned = False
-                proof = bindings.RuncBindings(self.run_state, PAUSE)
+                proof = bindings.RuncBindings(self.run_state, self.state, PAUSE)
                 with self.assertRaises(ValueError):
                     proof.verify(self.pods, self.worker.pairs)
                 self.worker.cleaned = True
@@ -202,7 +204,7 @@ class MemoryBindingTests(unittest.TestCase):
             with self.subTest(ticks=ticks):
                 self.worker.shims['c'+f'{1:063x}']['start_ticks'] = ticks
                 self.worker.cleaned = False
-                proof = bindings.RuncBindings(self.run_state, PAUSE)
+                proof = bindings.RuncBindings(self.run_state, self.state, PAUSE)
                 with self.assertRaises(ValueError):
                     proof.verify(self.pods, self.worker.pairs)
                 self.worker.cleaned = True
@@ -226,6 +228,14 @@ class MemoryBindingTests(unittest.TestCase):
             self.verify()
         self.assertEqual(len(self.proof.generations), 20)
         self.assertIn({'pid': 501, 'start_ticks': 5010}, self.proof.generations)
+
+    def test_reboot_after_binding_cannot_prove_absence_on_a_different_boot(self):
+        self.verify()
+        self.worker.cleaned = True
+        self.state.boot = self.run_state.boot = str(UUID(int=999))
+        with self.assertRaisesRegex(ValueError, 'absence'):
+            self.proof.verify_absence()
+        self.assertEqual(self.worker.absences, self.proof.generations)
 
     def test_cleanup_includes_retired_cache_tasks(self):
         for key in ('container_id', 'sandbox_id'):
@@ -270,7 +280,7 @@ class MemoryBindingTests(unittest.TestCase):
             with self.subTest(pid=pid, key=key):
                 old = self.worker.tasks[pid][key]
                 self.worker.tasks[pid][key] = value
-                proof = bindings.RuncBindings(self.run_state, PAUSE)
+                proof = bindings.RuncBindings(self.run_state, self.state, PAUSE)
                 with self.assertRaisesRegex(ValueError, 'executable'):
                     proof.verify(self.pods, self.worker.pairs)
                 self.assertIn({'pid': pid, 'start_ticks': pid*10}, proof.generations)

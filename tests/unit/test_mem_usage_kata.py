@@ -9,6 +9,7 @@ from uuid import UUID
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.empty_kata import devmapper, runtime as kata
+from modules.benchmarks.kube_sleep_cache import Worker as SleepWorker
 from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.workload import MemoryRun
 from tests.unit import test_stress_firecracker as fc
@@ -96,14 +97,14 @@ def fixture(arm='kata-qemu'):
         request={'spec': {'parallelism': 100}},
         snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs',
         cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))},
-        hashes=hashes, software_owner='software.module:stock', cache_pool=None)
+        hashes=hashes, software_owner='software.module:stock')
     worker = KataWorker(run, pods)
-    run.configuration = kata.configuration_digest(worker.configuration, arm)
+    state = SleepWorker(run.worker, run.boot, kata.configuration_digest(worker.configuration, arm))
     run.check_measured = partial(MemoryRun.check_measured, run)
     run.command = worker.command
     run.cids = set(worker.rows)
     run.sids = set(worker.shims)
-    return pods, worker, bindings.KataBindings(run, PAUSE)
+    return pods, worker, bindings.KataBindings(run, state, PAUSE)
 
 
 class KataMemoryBindingTests(unittest.TestCase):
@@ -128,6 +129,15 @@ class KataMemoryBindingTests(unittest.TestCase):
                 worker.live.add(1697)
                 with self.assertRaisesRegex(ValueError, 'absence'):
                     proof.verify_absence()
+
+    def test_reboot_during_cleanup_rejects_all_later_groups(self):
+        pods, worker, proof = fixture()
+        proof.verify(pods, worker.pairs)
+        worker.cleaned = True
+        proof.worker.boot = worker.run.boot = str(UUID(int=999))
+        with self.assertRaisesRegex(ValueError, 'absence'):
+            proof.verify_absence()
+        self.assertEqual(worker.absences, proof.generations)
 
     def test_selected_route_must_match(self):
         for change in ({'runtimeType': fc.ENGINE}, {'runtimePath': '/other'},

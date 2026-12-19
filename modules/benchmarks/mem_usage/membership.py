@@ -143,7 +143,8 @@ def check_idle(run):
 def baseline(run):
     """Bracket the baseline with complete confirmed absence of both Jobs and tasks."""
     background = check_idle(run)
-    bindings.check_task_absence(run)
+    for worker in run.workers.values():
+        bindings.check_task_absence(run, worker.guest)
     return background
 
 

@@ -89,14 +89,14 @@ def scope_threads(item, native, observed):
     return set(before), (procs | threads) - before.keys()
 
 
-def check_scopes(run, rows, native, seen, other_members):
+def check_scopes(command, guest, boot, rows, native, *, seen, other_members):
     """Read each sandbox only after recording the VMM and shim generations for cleanup."""
     request = [{'pid': process['vmm']['pid'], 'pod_uid': sandbox['status']['metadata']['uid'],
                 'sandbox_id': sandbox['status']['id']}
                for (_, sandbox, _), process in zip(rows, native, strict=True)]
-    reply = decode(run.command(run.worker, cgroups.command(), payload=canonical_json(request)))
+    reply = decode(command(guest, cgroups.command(), payload=canonical_json(request)))
     require(set(reply) == {'boot_id', 'scopes', 'boot_after'}
-            and reply['boot_id'] == reply['boot_after'] == run.boot
+            and reply['boot_id'] == reply['boot_after'] == boot
             and isinstance(reply['scopes'], list), 'QEMU scope batch or boot differs')
     for item, process, observed in zip(request, native, reply['scopes'], strict=True):
         tids, extra = scope_threads(item, process, observed)
