@@ -10,7 +10,7 @@ Under [private software profiles](../guides/configuration_reference.md#file-mode
 
 | `runtime` | `runtime_filesystem` | Additional requirements and current scope |
 | --- | --- | --- |
-| `runc` | `overlayfs` | Omit `kata_artifact` and Jaeger. Supports the selected stress and Wasm routes. The [R07 memory procedure](kata-isolation.md#memory-comparison) has offline checks. Physical qualification remains open. No `empty_kata` workload. |
+| `runc` | `overlayfs` | Omit `kata_artifact` and Jaeger. Supports the selected stress and Wasm routes. The [R07 memory procedure](kata-isolation.md#memory-comparison) passed a 100-Pod development pilot. Qualification remains open. No `empty_kata` workload. |
 | `kata-qemu` | `overlayfs` | Kata archive, nested KVM and Jaeger. `empty_kata` allows one or 100 applications. Supports R07 CPU and capacity. |
 | `kata-qemu` or `kata-fc` | `devmapper` | Same extra inputs and a [guest-owned thin pool](#br23-devmapper-startup-cases). Only one application for `empty_kata`. Firecracker requires devmapper and also supports the [R07 CPU procedure](kata-isolation.md#cpu-pilot). |
 
