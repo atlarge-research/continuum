@@ -160,11 +160,11 @@ CAPACITY = 65843492*1024
 DIGEST = IMAGE_PIN['config_digest']
 
 
-def burstable(record, sandbox, *, warmup, kata=False, small=False):
-    """Supply the effective CRI and OCI settings independently of the Job generator."""
-    shares = (2048 if small else 4096) if warmup else 51
-    seconds = ('10' if kata else '30') if warmup else ('60' if small else '180')
-    oom = 969 if small else 993
+def burstable(record, sandbox, *, warmup, kata=False, pods=100):
+    """Apply the cache or measured settings from each of the three worker sizes."""
+    shares = {25: 2048, 50: 3072, 100: 4096}[pods] if warmup else 51
+    seconds = (('10' if kata else '30') if warmup else {25: '60', 50: '120', 100: '180'}[pods])
+    oom = {25: 969, 50: 985, 100: 993}[pods]
     for native in (record, sandbox):
         info = native['info']
         info['config']['linux']['resources']['cpu_shares'] = shares

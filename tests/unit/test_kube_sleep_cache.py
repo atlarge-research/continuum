@@ -62,7 +62,7 @@ class Cluster:
                                  config_digest=run.config_digest)
         native = self.native[guest.name] = Worker(target, [self.active[-1]], run.pause)
         row = native.rows[cid]
-        burstable(*row[:2], warmup=True, small=True)
+        burstable(*row[:2], warmup=True, pods=25)
         self.logs[guest.name] = {'boot_id': boot, 'path': row[0]['status']['logPath'],
                                  'sha256': sha(LOG), 'bytes': len(LOG),
                                  'data': b64encode(LOG).decode()}

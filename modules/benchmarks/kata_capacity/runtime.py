@@ -297,7 +297,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     status, cleanup, cleanup_detail = 'invalid_input', 'not_started', None
     try:
         directory = Path(directory)
-        controller, worker, (declaration, image) = kube_sleep.local_bindings(
+        controller, (worker,), (declaration, image) = kube_sleep.local_bindings(
             experiment, plan, deployment, staged, forwards, directory=directory,
             scope=planned_scope(experiment, plan))
         (directory/'benchmark').mkdir(mode=0o700)

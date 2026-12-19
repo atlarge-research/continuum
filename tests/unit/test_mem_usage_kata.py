@@ -104,7 +104,8 @@ def fixture(arm='kata-qemu'):
     run.command = worker.command
     run.cids = set(worker.rows)
     run.sids = set(worker.shims)
-    return pods, worker, bindings.KataBindings(run, state, PAUSE)
+    by_uid = {p['metadata']['uid']: p for p in pods}
+    return by_uid, worker, bindings.KataBindings(run, state, PAUSE)
 
 
 class KataMemoryBindingTests(unittest.TestCase):

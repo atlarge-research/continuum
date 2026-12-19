@@ -1,11 +1,11 @@
-"""Replay the exact two-Job procedure from a moved one-worker result."""
+"""Replay the exact two-Job procedure from a moved sleep benchmark result."""
 
 # Reuse the precise worker-side stderr policy of the live transport.
 # pylint: disable=protected-access
 from pathlib import Path
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_headroom, kube_sleep, kube_sleep_cache, kube_sleep_runtime
+from modules.benchmarks import kube_sleep, kube_sleep_cache, kube_sleep_runtime
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
@@ -21,14 +21,15 @@ class StoredWorkerMixin:
     max_artifacts: int
 
     def __init__(self, inputs):
-        worker, = inputs.workers
+        worker = inputs.workers[0]
         software, = inputs.experiment.software
         hashes, owner, collector = inputs.kata_inputs()
         super().__init__(Path(inputs.token), None, inputs.controller, worker, inputs.reference,
                          inputs.config_digest, hashes, collector, owner,
                          runtime=software.config['runtime'],
                          snapshotter=software.config['runtime_filesystem'],
-                         size=kube_headroom.worker_size(inputs.experiment.benchmark.config['pods']))
+                         additional_workers=inputs.workers[1:],
+                         size=self.procedure.layout(inputs.experiment.benchmark.config)[1])
         self.inputs = inputs
         self.commands = StoredCommands(inputs)
         self.elapsed = 0.0
@@ -82,23 +83,22 @@ class StoredWorkerMixin:
         if error:
             accepted = (guest is self.controller and arguments[0] == '/usr/bin/kubectl'
                         and kata.accept_kubectl_trace_stderr(error)
-                        or guest is self.worker and kata._ctr_registry_warnings(
+                        or self._worker_guest(guest) and kata._ctr_registry_warnings(
                             arguments, error, snapshotter=self.snapshotter))
             require(accepted, 'Unexpected sleep command stderr')
         if guest is self.controller:
             if arguments[3:5] == ('get', 'nodes') and not self.node_identities:
                 # A moved result retains the reported UUIDs. Physical placement is a separate check.
                 nodes = decode(out)['items']
-                for machine in (self.controller, self.worker):
+                for machine in (self.controller, *self.inputs.workers):
                     name = machine.name.replace('_', '')
                     node, = (n for n in nodes if n['metadata']['name'] == name)
                     machine.uuid = node['status']['nodeInfo']['systemUUID']
             if arguments[3:5] in (('get', 'job'), ('delete', '--raw')) and out:
                 self._job_reply(arguments[3], decode(out))
-        elif arguments[7:] == ('tasks', 'list'):
+        elif not self.attempted and arguments[7:] == ('tasks', 'list'):
             ids = {row.split()[0] for row in out.decode().splitlines()[1:] if row.strip()}
-            expected = self.cids | self.sids if self.attempted else set()
-            require(ids & self.tasks == expected, 'Workload task outside its phase')
+            require(ids.isdisjoint(self.tasks), 'Workload task outside its phase')
         return out
 
     def _job_reply(self, operation, job):
@@ -147,11 +147,11 @@ class StoredWorkerMixin:
         """Derive both image references from the lock and check every command and artifact."""
         result = self.inputs.result
         grouped = 'runc_tasks_per_read' in self.inputs.document('protocol.json')
-        proof, observed = self.procedure.prepare(self, self.pause, options, grouped=grouped)
-        require(observed == result['observed_images'][0]['observed_image_id'],
-                'Observed sleep image differs')
-        measured = self.procedure.measure(self, proof)
-        removed, detail = kube_sleep_runtime.cleanup(self, proof)
+        proofs, observed = self.procedure.prepare(self, self.pause, options, grouped=grouped)
+        expected = [i['observed_image_id'] for i in result['observed_images']]
+        require(list(observed.values()) == expected, 'Observed sleep image differs')
+        measured = self.procedure.measure(self, proofs)
+        removed, detail = kube_sleep_runtime.cleanup(self, proofs)
         require(removed == 'succeeded', detail or 'Sleep cleanup is incomplete')
         require(self.deletions.keys() == self.jobs, 'Expected both Job deletions')
         require(set(self.artifacts) == set(self.procedure.roles)-{'commands.jsonl'},

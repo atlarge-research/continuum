@@ -152,6 +152,9 @@ class CachedRun(kube_sleep.SleepRun):
         self._select_job(self.job(warmup=True), cleanup_role='warmup-cleanup.json')
         self.warmup_name = self.name
 
+    def _worker_guest(self, guest):
+        return any(worker.guest is guest for worker in self.workers.values())
+
     def _terminal_job(self, record):
         """Keep status failures separate from the authority to delete this exact UID."""
         try:

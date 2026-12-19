@@ -3,10 +3,10 @@
 # Keep the worker's own deadline clock.
 # pylint: disable=protected-access
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import execution
+from modules.benchmarks import execution, kube_headroom
 from modules.benchmarks.analysis import require
 from modules.benchmarks.kube_sleep_runtime import WorkerProcedure
-from modules.benchmarks.mem_usage import admission, measurement, membership, workload
+from modules.benchmarks.mem_usage import admission, bindings, measurement, membership, workload
 from modules.benchmarks.mem_usage.descriptor import DESCRIPTOR
 from modules.runtime_dispatch import BenchmarkRuntime
 
@@ -15,8 +15,9 @@ ROLES = ('protocol.json', 'initial-capacity.json', 'warmup.json', 'warmup-cleanu
          'commands.jsonl')
 
 
-def measure(run, proof):
+def measure(run, proofs):
     """Keep Kubernetes reads and native binding observations outside the two windows."""
+    proof, = proofs.values()
     run.warmup()
     background = {'before_baseline': membership.baseline(run)}
     baseline = run.command(proof.guest, measurement.COMMAND)
@@ -36,7 +37,7 @@ def measure(run, proof):
         current, background['after_loaded'] = membership.loaded(run, pods)
         require(current == pairs, 'Memory CRI membership changed across probe')
         result = measurement.footprint(baseline, loaded, boot_id=proof.boot, ready_pods=len(pods))
-        proof.verify(list(pods.values()), pairs)
+        bindings.verify(run, proofs, pods, pairs)
         admission.nodes(run)
         final, _ = membership.loaded(run, pods)
         require(final == pairs and run._now() < run.phase_deadline,
@@ -71,7 +72,7 @@ PROCEDURE = WorkerProcedure(
     settings={'settle_seconds': measurement.SETTLE_SECONDS, 'samples': measurement.SAMPLES,
               'max_delay_ns': measurement.MAX_DELAY_NS,
               'scope': 'whole-worker MemFree estimate including runtime and background activity'},
-    measure=measure, summarize=summarize)
+    layout=lambda _: (1, kube_headroom.FULL), measure=measure, summarize=summarize)
 planned_scope = PROCEDURE.planned_scope
 RUNTIME = BenchmarkRuntime('mem_usage', PROCEDURE.preflight, PROCEDURE.run_benchmark,
                            finalize_result)

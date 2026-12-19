@@ -1,4 +1,4 @@
-"""Generate one R07 weak startup experiment for the ordinary Continuum CLI."""
+"""Generate one R07 startup scaling experiment for the ordinary Continuum CLI."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ PROJECT = Path(__file__).resolve().parent
 ARMS = {
     'runc': ('runc', 'overlayfs'),
     'kata-qemu-overlayfs': ('kata-qemu', 'overlayfs'),
+    'kata-qemu-devmapper': ('kata-qemu', 'devmapper'),
     'kata-fc-devmapper': ('kata-fc', 'devmapper'),
 }
 
@@ -27,35 +28,45 @@ class _Dumper(yaml.SafeDumper):
 def _check(row, expected):
     if any(key not in row or type(row[key]) is not type(value) or row[key] != value
            for key, value in expected.items()):
-        raise ValueError('Startup case disagrees with the one-worker weak scaling protocol')
+        raise ValueError('Startup case disagrees with its scaling protocol')
 
 
 def experiment(case_id, cases):
     """Keep the pinned strong input's runtime, image and profiles for the same arm."""
-    match = re.fullmatch(r'r07-start-weak-([a-z-]+)-w1', case_id)
+    match = re.fullmatch(r'r07-start-(strong|weak)-([a-z-]+)-w([124])', case_id)
     selected = [case for case in cases if case['id'] == case_id]
-    if match is None or match[1] not in ARMS or len(selected) != 1:
-        raise ValueError(f'Expected one supported weak startup case: {case_id}')
+    if match is None or match[2] not in ARMS or len(selected) != 1:
+        raise ValueError(f'Expected one supported startup case: {case_id}')
+    scale, arm, count = match.groups()
+    workers = int(count)
+    if scale == 'strong' and workers == 1:
+        raise ValueError('Use the checked-in one-worker strong input')
+    if arm == 'kata-qemu-devmapper' and (scale, workers) != ('strong', 2):
+        raise ValueError('Only the two-worker strong QEMU/devmapper case is generated')
     case, = selected
-    runtime, filesystem = ARMS[match[1]]
-    _check(case, {'pass': 'start', 'scale': 'weak', 'workers': 1, 'pods_per_worker': 25,
-                  'runtime': runtime, 'runtime_filesystem': filesystem})
+    runtime, filesystem = ARMS[arm]
+    per_worker = 100//workers if scale == 'strong' else 25
+    cores, memory, seconds = (6, 32, 120) if per_worker == 50 else (4, 16, 60)
+    _check(case, {'pass': 'start', 'scale': scale, 'workers': workers,
+                  'pods_per_worker': per_worker, 'runtime': runtime,
+                  'runtime_filesystem': filesystem})
     archive = case['archived_configuration']
-    declared = 'overlayfs' if runtime == 'kata-qemu' else None
-    _check(archive, {'cloud_vms': 2, 'vcpus_per_vm': 4, 'memory_gib_per_vm': 16,
-                     'cpu_pin': True, 'pods_per_worker': 25, 'sleep_time': 60,
+    declared = filesystem if runtime == 'kata-qemu' else None
+    _check(archive, {'cloud_vms': workers+1, 'vcpus_per_vm': cores, 'memory_gib_per_vm': memory,
+                     'cpu_pin': True, 'pods_per_worker': per_worker, 'sleep_time': seconds,
                      'declared_runtime_filesystem': declared})
-    template = f'r07-start-strong-{match[1]}-w1'
+    template = f'r07-start-strong-{arm}-w1'
     document = yaml.safe_load((PROJECT/(template+'.yaml')).read_bytes())
     cluster, = document['infrastructure']['clusters']
     vms = cluster['resources']['vms']
     _check(vms, {'count': 2})
-    vms['spec'].update(cores=archive['vcpus_per_vm'], memory_gb=archive['memory_gib_per_vm'])
+    vms['count'] = workers+1
+    vms['spec'].update(cores=cores, memory_gb=memory)
     benchmark = document['benchmark']
     _check(benchmark, {'id': template, 'type': 'kube_startup'})
     _check(benchmark['config'], {'runtime': runtime})
     benchmark['id'] = case_id
-    benchmark['config'].update(pods=case['pods_per_worker'], sleep_time=archive['sleep_time'])
+    benchmark['config'].update(pods=workers*per_worker, sleep_time=seconds)
     return document
 
 
@@ -79,7 +90,7 @@ def generate(case_id, output_dir):
 def main():
     """Generate an input only. VM admission and execution belong to Continuum."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('case_id', help='r07-start-weak-{'+','.join(ARMS)+'}-w1')
+    parser.add_argument('case_id', help='Weak or multi-worker startup ID from cases.json')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
     try:

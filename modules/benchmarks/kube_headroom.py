@@ -1,4 +1,4 @@
-"""Admission headroom for cached sleep Jobs on one stock Flannel worker."""
+"""Admission headroom for cached sleep Jobs on stock Flannel workers."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -23,14 +23,16 @@ class WorkerSize:
 
 
 FULL = WorkerSize(100, 8, 64)
+HALF = WorkerSize(50, 6, 32)
 SMALL = WorkerSize(25, 4, 16)
 
 
 def worker_size(pods):
-    """Select by declared count, independently of live capacity and recorded Pod lists."""
-    require(isinstance(pods, int) and pods in (FULL.pods, SMALL.pods),
-            'Unsupported sleep Pod count')
-    return FULL if pods == FULL.pods else SMALL
+    """Size the worker from its share of the requested Pods."""
+    for size in (FULL, HALF, SMALL):
+        if isinstance(pods, int) and pods == size.pods:
+            return size
+    raise ValueError('Unsupported sleep Pod count per worker')
 
 
 def quantity(value, resource):

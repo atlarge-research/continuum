@@ -45,34 +45,43 @@ class StartupWire(Wire):
     run_class = workload.StartupRun
     group_class = StartupGroup
 
-    def __init__(self, parent, *, shared=False, arm='runc', qemu_devmapper=False, small=False):
+    def __init__(self, parent, *, shared=False, arm='runc', qemu_devmapper=False, small=False,
+                 workers=1):
         if qemu_devmapper:
             arm = 'kata-qemu'
         self.case = QEMU_DEVMAPPER if qemu_devmapper else CASES[arm]
-        if small:
+        if small or workers > 1:
             generate = runpy.run_path(PROJECT/'startup.py')['generate']
-            self.case = generate(self.case.replace('strong', 'weak'), parent)
+            case = self.case.replace('strong', 'weak') if small else self.case
+            self.case = generate(case.replace('-w1', f'-w{workers}'), parent)
         options = DEVMAPPER if qemu_devmapper else {}
         super().__init__(parent, shared=shared, arm=arm, **options)
-        if small:
-            self.total_kib = 16373056
-            self.available = 14000000
+        if self.run.size.pods != 100:
+            size = self.run.size
+            self.total_kib = {25: 16373056, 50: 32862520}[size.pods]
+            self.available = self.total_kib-2000000
             for node in self.nodes:
-                node['status']['capacity'].update(cpu='4', memory='16373056Ki')
-                node['status']['allocatable'].update(cpu='4', memory='15Gi')
+                node['status']['capacity'].update(cpu=str(size.cores), memory=f'{self.total_kib}Ki')
+                node['status']['allocatable'].update(cpu=str(size.cores),
+                                                      memory=f'{size.memory_gib-1}Gi')
         self.log = None
         if arm != 'runc':
             self.log = KATA_LOG
             self.cache.exit['finishedAt'] = '2026-01-01T10:00:10Z'
+        self.lists = 0
+        self.idle_reads = []
+        if workers == 1:
+            self.bind_tasks()
+
+    def bind_tasks(self):
+        self.scopes = []
         for pod in (self.cache.pod, self.cache.ended):
             pod['status']['qosClass'] = 'Burstable'
         self.warm = type(self.native)(self.run, [self.cache.pod], self.run.pause)
         for worker in (self.warm, self.native):
             for row in worker.rows.values():
-                burstable(*row[:2], warmup=worker is self.warm, kata=arm != 'runc', small=small)
-        self.lists = 0
-        self.idle_reads = []
-        self.scopes = []
+                burstable(*row[:2], warmup=worker is self.warm, kata=self.run.runtime != 'runc',
+                          pods=self.run.size.pods)
 
     def _cri(self, operation):
         reply = super()._cri(operation)
@@ -122,9 +131,9 @@ class StartupWire(Wire):
                 value['items'] = [*self.group.pods[:-1], pending]
         return value
 
-    def capture(self, *args, **kwargs):
+    def capture(self, argv, payload, timeout, **kwargs):
         self.now += 0.125
-        return super().capture(*args, **kwargs)
+        return super().capture(argv, payload, timeout, **kwargs)
 
     def publish(self, *, failure=False):
         clock = SimpleNamespace(monotonic_ns=lambda: int(self.now*10**9))
@@ -174,11 +183,27 @@ class StartupRuntimeTests(unittest.TestCase):
                 other = replace(exp, benchmark=replace(selection, config=options))
                 with self.assertRaises(ValueError):
                     load_benchmark_runtime(replace(lock, experiment=other), repo_root=ROOT)
-            for change in ({'pods': 25.0}, {'pods': 24}, {'pods': 50}, {'pods': True},
+            for change in ({'pods': 25.0}, {'pods': 24}, {'pods': 51}, {'pods': True},
                            {'pods': []}, {'sleep_time': 60.0}, {'sleep_time': True},
                            {'sleep_time': 180}, {'runtime_filesystem': 'devmapper'}):
                 with self.subTest(arm=arm, change=change), self.assertRaises(ValueError):
                     resolve({**options, **change}, 'fixture', 'config')
+
+    def test_total_and_sleep_must_match_the_actual_worker_count(self):
+        locked = prepared(self.parent, case=CASE)
+        exp = locked.experiment
+        selection = exp.benchmark
+        resolve = selection.descriptor.resolve_options
+        for pods, seconds in ((50, 60), (100, 60), (100, 120)):
+            options = dict(selection.config, pods=pods, sleep_time=seconds)
+            self.assertEqual(resolve(options, 'fixture', 'config'), options)
+            other = replace(exp, benchmark=replace(selection, config=options))
+            with self.assertRaises(ValueError):
+                load_benchmark_runtime(replace(locked, experiment=other), repo_root=ROOT)
+        for pods, seconds in ((50, 120), (50.0, 60), (100, 120.0), (100, []), ({}, 60)):
+            options = dict(selection.config, pods=pods, sleep_time=seconds)
+            with self.subTest(pods=pods, seconds=seconds), self.assertRaises(ValueError):
+                resolve(options, 'fixture', 'config')
 
     def test_kata_case_binds_the_software_runtime_and_recovered_pin(self):
         catalog = decode_json((PROJECT/'cases.json').read_bytes())['cases']
@@ -573,6 +598,8 @@ class QemuDevmapperStartupTests(unittest.TestCase):
                                    'image_pins': {'worker': KATA_IMAGE}})
         load_software_runtimes(exp, lock.plan, repo_root=ROOT)
         load_benchmark_runtime(lock, repo_root=ROOT)
+        with self.assertRaises(ValueError):
+            selection.descriptor.resolve_options(dict(options, sleep_time=60), 'fixture', 'config')
         for value in (None, '', True, 'overlayfs', 'other', []):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 selection.descriptor.resolve_options(

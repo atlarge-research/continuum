@@ -1,4 +1,4 @@
-"""Check the three weak one-worker inputs against the R07 startup protocol."""
+"""Check the generated inputs against the R07 startup catalog and CLI."""
 
 from copy import deepcopy
 import importlib.util
@@ -54,8 +54,41 @@ class KataStartupTests(unittest.TestCase):
                     startup.generate(case, root)
                 self.assertEqual(path.read_bytes(), startup.render(expected))
 
+    def test_all_two_and_four_worker_cases_reach_ordinary_admission(self):
+        """Check total parallelism, per-VM resources, sleep and all three image roles."""
+        cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
+        selected = [c for c in cases if c['pass'] == 'start' and c['workers'] > 1]
+        self.assertEqual(len(selected), 13)
+        for case in selected:
+            arm, workers = case['runtime'], case['workers']
+            archive = case['archived_configuration']
+            with self.subTest(case=case['id']), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                path = startup.generate(case['id'], root)
+                options = {}
+                if (arm, case['runtime_filesystem']) == ('kata-qemu', 'devmapper'):
+                    options = {'profile': 'kata-study-kata-qemu-devmapper-local',
+                               'runtime_filesystem': 'devmapper'}
+                lock = prepared(root, arm=arm, case=path, **options)
+                exp = lock.experiment
+                load_software_runtimes(exp, lock.plan, repo_root=ROOT)
+                load_benchmark_runtime(lock, repo_root=ROOT)
+                self.assertEqual(exp.benchmark.id, case['id'])
+                self.assertEqual(exp.benchmark.config['pods'], workers*case['pods_per_worker'])
+                self.assertEqual(exp.benchmark.config['sleep_time'], archive['sleep_time'])
+                self.assertEqual(len(exp.infrastructure.resources), workers+1)
+                for guest in exp.infrastructure.resources:
+                    self.assertEqual((guest.spec.cores, guest.spec.memory_gb, guest.spec.cpu_quota),
+                                     (archive['vcpus_per_vm'], archive['memory_gib_per_vm'], 1))
+                targets = tuple(range(2, workers+2))
+                images = {i.role: i.target_vm_ids for i in lock.plan.image_declarations}
+                self.assertEqual(images['worker'], targets)
+                self.assertEqual(images['pause'], (1, *targets))
+                if arm != 'runc':
+                    self.assertEqual(images['jaeger'], targets)
+
     def test_catalog_disagreements_and_unsupported_labels_are_rejected(self):
-        """Only the agreed three labels admit a weak one-worker selection."""
+        """Reject a label that disagrees with any of its execution inputs."""
         cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
         case = 'r07-start-weak-kata-qemu-overlayfs-w1'
         row, = (r for r in cases if r['id'] == case)

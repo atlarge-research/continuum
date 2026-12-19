@@ -39,7 +39,7 @@ REDPLANET = SleepImage(
 
 
 def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
-    """Admit a fresh exact two-guest topology with the supported stock scheduler settings."""
+    """Admit an exact local topology with the supported stock scheduler settings."""
     selection = experiment.benchmark
     require(selection is not None and selection.descriptor.name == descriptor.name,
             'Expected '+descriptor.name+' benchmark')
@@ -54,18 +54,21 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
             and experiment.run.required_prior_phase is None
             and not experiment.run.prepare_for_resume, 'Expected fresh pinned Jammy QEMU')
     resources = experiment.infrastructure.resources
-    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == cores
+    require(len(resources) == len(memory) and all(vm.tier == 'cloud' and vm.spec.cores == cores
             and vm.spec.cpu_quota == 1 for vm in resources),
-            'Expected two full-quota cloud VMs with the selected core count')
+            'Expected full-quota cloud VMs with the selected core count')
     controller, = (vm for vm in resources if vm.tags.get('role') == 'controller')
-    worker, = (vm for vm in resources if vm.tags.get('role') == 'worker')
-    require((controller.spec.memory_gb, worker.spec.memory_gb) == memory,
+    workers = tuple(vm for vm in resources if vm.tags.get('role') == 'worker')
+    require(tuple(vm.spec.memory_gb for vm in (controller, *workers)) == memory,
             'Unexpected sleep benchmark VM memory')
     software, = experiment.software
     options = software.config
     default = 'devmapper' if runtime == 'kata-fc' else 'overlayfs'
     node = options.get('node_artifact', {})
-    participants = {controller.vm_id, worker.vm_id}
+    worker_ids = tuple(vm.vm_id for vm in workers)
+    participants = (controller.vm_id, *worker_ids)
+    require(participants == tuple(range(1, len(resources)+1)),
+            'Expected the controller followed by the assigned workers')
     require(software.descriptor.name == 'kube_kata'
             and options.get('runtime') == runtime
             and options.get('runtime_filesystem') == validated.get('runtime_filesystem', default)
@@ -73,7 +76,7 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
             and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
             and 'pod_capacity' not in options and 'clock_witness' not in options
             and (node.get('sha256'), node.get('manifest_sha256')) == (NODE_PIN, MANIFEST_PIN)
-            and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids) == participants,
+            and software.assigned_vm_ids == selection.assigned_vm_ids == participants,
             'Expected the pinned stock Kata installation with official Metrics Server')
     phase, = (phase for phase in plan.phases if phase.phase == 'benchmark')
     action, = phase.actions
@@ -81,27 +84,29 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
             and action.owner_type == descriptor.name
             and isinstance(action.action, ModuleInvocation)
             and action.action.participant_capability is None
-            and set(action.action.vm_ids) == participants, 'Unexpected sleep benchmark invocation')
+            and action.action.vm_ids == participants, 'Unexpected sleep benchmark invocation')
     image, = phase.images
     owner = 'benchmark.stage:'+selection.id
     require(image.owner == owner and image.role == 'worker'
-            and image.target_vm_ids == (worker.vm_id,)
+            and image.target_vm_ids == worker_ids
             and image.platform == 'linux/amd64' and image.source_ref == image_pin['source_ref']
             and image.expected_config_digest == image_pin['config_digest'],
             'Unexpected sleep workload image target')
-    return owner, controller.vm_id, worker.vm_id, {'worker': image}
+    return owner, controller.vm_id, worker_ids, {'worker': image}
 
 
 def local_bindings(experiment, plan, deployment, staged, forwards, *, directory, scope):
-    """Match the exact worker image and both guests to the same admitted owner."""
+    """Match the exact worker image and all guests to the same admitted owner."""
     require(re.fullmatch(r'[0-9a-f]{32}', directory.name), 'Invalid invocation token')
-    owner, controller, worker, declarations = scope
+    owner, controller, worker_ids, declarations = scope
     guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
                                         owner, declarations)
-    require(guests[controller].owner_id == guests[worker].owner_id == 'local'
-            and guests[controller].owner_login == guests[worker].owner_login,
-            'Sleep controller and worker must share one local owner')
-    return guests[controller], guests[worker], bound['worker']
+    workers = tuple(guests[key] for key in worker_ids)
+    first = guests[controller]
+    require(first.owner_id == 'local' and all(
+        guest.owner_id == 'local' and guest.owner_login == first.owner_login for guest in workers),
+        'Sleep controller and workers must share one local owner')
+    return first, workers, bound['worker']
 
 
 def job(name, labels, workers, reference, *, runtime, pods, seconds, deadline):

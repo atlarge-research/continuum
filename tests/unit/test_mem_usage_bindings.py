@@ -156,15 +156,19 @@ class MemoryBindingTests(unittest.TestCase):
             request={'spec': {'parallelism': 100}},
             cache=warmup())
         self.worker = Worker(self.run_state, self.pods)
+        self.pods = {p['metadata']['uid']: p for p in self.pods}
         self.run_state.check_measured = partial(MemoryRun.check_measured, self.run_state)
         self.run_state.command = self.worker.command
         self.run_state.cids = set(self.worker.rows)
         self.run_state.sids = set(self.worker.shims)
         self.state = SleepWorker(self.run_state.worker, self.run_state.boot)
+        self.run_state.workers = {'worker': self.state}
+        self.run_state.placements = dict.fromkeys(self.pods, 'worker')
+        self.run_state.size = SimpleNamespace(pods=len(self.pods))
         self.proof = bindings.RuncBindings(self.run_state, self.state, PAUSE)
 
     def verify(self):
-        self.proof.verify(self.pods, self.worker.pairs)
+        bindings.verify(self.run_state, {'worker': self.proof}, self.pods, self.worker.pairs)
 
     def test_exact_native_batches_and_cleanup(self):
         self.verify()
@@ -251,6 +255,14 @@ class MemoryBindingTests(unittest.TestCase):
                 self.proof.verify_absence()
         self.worker.table = b'TASK PID STATUS\nother 555 RUNNING\n'
         self.proof.verify_absence()
+
+    def test_active_task_table_excludes_both_retired_ids(self):
+        table = self.worker.table
+        for task in self.run_state.cache.tasks:
+            self.worker.table = table+task.encode()+b' 8080 RUNNING\n'
+            with self.subTest(task=task), self.assertRaisesRegex(ValueError, 'outside'):
+                bindings.RuncBindings(self.run_state, self.state, PAUSE).verify(
+                    self.pods, self.worker.pairs)
 
     def test_cross_batch_pid_collision(self):
         self.worker.shims['c'+f'{99:063x}']['pid'] = 500

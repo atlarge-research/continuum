@@ -123,8 +123,6 @@ class KubeKataInputs:
         self.token = identifier.hex
         self.experiment, self.plan = _resolve(self.read('experiment.lock'), self.result)
         _, controller, ids, images = planned_scope(self.experiment, self.plan)
-        if isinstance(ids, int):
-            ids = (ids,)
         declaration = images['worker']
         require(controller == 1 and ids == tuple(range(2, len(ids)+2)), 'VM order differs')
         self.controller, self.workers = _guests(self, ids)

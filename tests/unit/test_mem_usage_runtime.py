@@ -106,7 +106,8 @@ class Wire:
             self.locked = prepared(Path(source), shared, arm=arm, case=self.case, **options)
         self.root = parent/UUID(RUN_ID).hex
         self.root.mkdir(mode=0o700)
-        self.inputs = write_guest_inputs(self.root, self.locked, 1, shared=shared)
+        workers = len(self.locked.experiment.infrastructure.resources)-1
+        self.inputs = write_guest_inputs(self.root, self.locked, workers, shared=shared)
         del self.inputs['experiment.lock']
         software, = (p for p in self.locked.plan.phases if p.phase == 'software')
         registry = (SharedRegistry(AUTHORITY, 'continuum/test', software.images) if shared
@@ -114,9 +115,10 @@ class Wire:
         pin, = self.locked.plan.phases[-1].images
         pause = admission.software_image(self.locked.experiment, self.locked.plan, 'pause')
         self.staged = _staged(pin, registry), _staged(pause, registry)
+        names = ['cloud_controller', *(f'cloud{i}' for i in range(2, workers+2))]
         guests = tuple(SimpleNamespace(vm_id=i, name=prefix+'_operator', ip=f'192.168.100.{i+1}',
                        uuid=str(UUID(int=i+30)), owner_id='local', owner_login='operator')
-                       for i, prefix in [(1, 'cloud_controller'), (2, 'cloud2')])
+                       for i, prefix in enumerate(names, 1))
         self.forwards = SimpleNamespace(guests=guests, registry=registry)
         self.deployment = SimpleNamespace(bindings=guests, ssh_key=self.root/'unused',
                                           known_hosts=self.root/'guest_known_hosts')
@@ -133,10 +135,11 @@ class Wire:
             self.collector = collector(target, guests[1])
             self.runtime_class = {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
                 'metadata': {'uid': str(UUID(int=88)), 'name': arm}, 'handler': arm}
-        self.run = self.run_class(self.root, None, *guests, self.staged[0].immutable_ref,
+        per_worker = self.locked.experiment.benchmark.config['pods']//workers
+        self.run = self.run_class(self.root, None, *guests[:2], self.staged[0].immutable_ref,
             pin.expected_config_digest, hashes, ref, owner, runtime=arm, boot=BOOT,
             snapshotter=self.locked.experiment.software[0].config['runtime_filesystem'],
-            size=kube_headroom.worker_size(self.locked.experiment.benchmark.config['pods']))
+            size=kube_headroom.worker_size(per_worker), additional_workers=guests[2:])
         self.cache = Cache(self.run, pause=self.staged[1].immutable_ref)
         self.group = self.group_class(self.run)
         worker = Worker if arm == 'runc' else KataWorker
@@ -244,7 +247,7 @@ class Wire:
             assert args == ('sudo', '-n', 'cat', path)
             return self.native.configuration
         if args[-1] == '/proc/sys/kernel/random/boot_id':
-            return (BOOT+'\n').encode()
+            return (self.run.boot+'\n').encode()
         if args[-1] == '/proc/meminfo':
             return f'MemTotal: {self.total_kib} kB\nMemAvailable: {self.available} kB\n'.encode()
         raise AssertionError(args)
@@ -258,7 +261,7 @@ class Wire:
         if args[:3] == ('sudo', '-n', 'crictl') and args[3] != 'info':
             return self._cri(args[3])
         if args[-1] == trace.NATIVE and decode_json(data)['action'] == 'log':
-            return {'boot_id': BOOT, 'path': self.cache.path, 'sha256': sha(LOG),
+            return {'boot_id': self.run.boot, 'path': self.cache.path, 'sha256': sha(LOG),
                     'bytes': len(LOG), 'data': b64encode(LOG).decode()}
         return self.native.command(self.run.worker, args, payload=data, timeout=timeout)
 

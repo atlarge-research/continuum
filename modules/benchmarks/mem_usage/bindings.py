@@ -1,4 +1,4 @@
-"""Bind a measured sleep workload to live task identities on a single worker."""
+"""Match a measured sleep workload to live tasks on their assigned workers."""
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_kata_bindings
@@ -63,19 +63,22 @@ def check_task_absence(run, guest):
             'Missing task list or workload task still present')
 
 
-def _measured_pods(run, pods, pairs):
-    """Match both native IDs of every measured Pod, excluding all warmup identities."""
+def verify(run, proofs, pods, pairs):
+    """Partition the measured identities by their confirmed API and CRI placement."""
     count = run.request['spec']['parallelism']
-    by_uid = {p['metadata']['uid']: p for p in pods}
-    identifiers = {key for cid, sid in pairs.values() for key in (cid, sid)}
-    require(len(pods) == len(by_uid) == count and by_uid.keys() == pairs.keys()
-            and len(identifiers) == 2*count
+    identifiers = {key for pair in pairs.values() for key in pair}
+    require(len(pods) == count and pods.keys() == pairs.keys() and len(identifiers) == 2*count
             and run.cids == {cid for cid, _ in pairs.values()}
             and run.sids == {sid for _, sid in pairs.values()}
             and identifiers.isdisjoint(run.cache.tasks)
             and run.cache.pairs.keys().isdisjoint(pairs),
             'Incomplete measured identity set')
-    return by_uid
+    require(proofs.keys() == run.workers.keys(), 'Expected binding for each sleep worker')
+    for name, proof in proofs.items():
+        local = {uid: pair for uid, pair in pairs.items() if run.placements[uid] == name}
+        require(proof.worker is run.workers[name] and len(local) == run.size.pods,
+                'Sleep worker placement differs')
+        proof.verify(pods, local)
 
 
 class _WorkerBindings:
@@ -89,6 +92,15 @@ class _WorkerBindings:
         self.pause = pause
         self.generations = []
         self.incomplete = False
+
+    def _task_table(self, pairs):
+        """Keep retired or other workers' tasks out of the local PID checks."""
+        raw = self.run.command(self.guest, kube_kata_bindings.TASKS)
+        observed = {row.split()[0] for row in raw.decode().splitlines()[1:] if row.strip()}
+        local = {key for pair in pairs.values() for key in pair}
+        other = (self.run.cids | self.run.sids | self.run.cache.tasks)-local
+        require(observed.isdisjoint(other), 'Workload task outside its phase or worker')
+        return raw
 
     def check_pair(self, pod, row, pair):
         """Join the two native specs to exactly the pair observed at the measurement."""
@@ -229,12 +241,11 @@ class RuncBindings(_WorkerBindings):
                 'Worker daemon or runc binary changed')
         self.runtime = common
 
-    def verify(self, pods, pairs):
+    def verify(self, by_uid, pairs):
         """Bind both tasks of every measured Pod on one boot."""
         self.incomplete = True
         run = self.run
         require(run.runtime == 'runc', 'Expected the default runc route')
-        by_uid = _measured_pods(run, pods, pairs)
         route(run, self.guest, self.pause)
         applications, sandboxes = {}, {}
         uids = sorted(pairs)
@@ -251,7 +262,7 @@ class RuncBindings(_WorkerBindings):
                 cid, sid = pairs[uid]
                 applications[cid], sandboxes[sid] = app, pause
             self._shims([pairs[uid][1] for uid in group])
-        tasks = run.command(self.guest, kube_kata_bindings.TASKS).decode().splitlines()
+        tasks = self._task_table(pairs).decode().splitlines()
         control.check_live_tasks(tasks, applications, sandboxes)
         require(all(row['pid'] != self.runtime['containerd']['pid'] for row in self.generations),
                 'Daemon and workload PID overlap')
@@ -275,15 +286,14 @@ class KataBindings(_WorkerBindings):
                 and len({row['pid'] for row in self.generations}) == len(self.generations),
                 'Incomplete or reused Kata VMM or shim')
 
-    def verify(self, pods, pairs):
+    def verify(self, by_uid, pairs):
         """Check the loaded handler, both snapshots and the task and KVM identities."""
         self.incomplete = True
         run = self.run
         require(run.runtime in ('kata-qemu', 'kata-fc'), 'Expected a Kata route')
-        by_uid = _measured_pods(run, pods, pairs)
         route(run, self.guest, self.pause)
         # All Pods are Ready by this point. Bind every group to one common task table.
-        tasks = run.command(self.guest, kube_kata_bindings.TASKS)
+        tasks = self._task_table(pairs)
         pool, devices = self.worker.cache_pool, set()
         measured, other_members = set(), set()
         if (run.runtime, run.snapshotter) == ('kata-qemu', 'devmapper'):

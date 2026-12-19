@@ -456,6 +456,9 @@ class _Run:
         self.artifacts[role] = 'benchmark/'+name
         return raw
 
+    def _worker_guest(self, guest):
+        return guest is self.worker
+
     def command(self, guest, arguments, *, payload=None, timeout=30, stream_limit=None):
         """Existing bounded transport and strict status/stderr policy, with raw receipts."""
         if self.phase_deadline is not None:
@@ -494,7 +497,7 @@ class _Run:
             trace.require(self._accept_measured_create(guest, payload, output, error),
                           'Unexpected successor measured-create stderr or identity')
         elif error:
-            if guest.vm_id == self.worker.vm_id and _ctr_registry_warnings(
+            if self._worker_guest(guest) and _ctr_registry_warnings(
                     arguments, error, snapshotter=self.snapshotter):
                 accepted = True
             elif arguments == ('/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s',
