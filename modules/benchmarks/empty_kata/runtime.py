@@ -266,8 +266,7 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shi
     # pylint: disable=unidiomatic-typecheck
     vmm, shim = native['vmm'], native['shim']
     trace.require(native['boot_id'] == boot and vmm['pid'] == pid
-                  and vmm['ppid'] == shim['pid'] and native['kvm_fds'],
-                  'VMM/parent/KVM/boot identity differs')
+                  and vmm['ppid'] == shim['pid'], 'VMM/parent/boot identity differs')
     executable = FC_EXECUTABLE if runtime == 'kata-fc' else QEMU
     configuration = FC_CONFIG if runtime == 'kata-fc' else CONFIG
     for record, path in ((vmm, executable), (shim, shim_path)):
@@ -282,14 +281,14 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shi
                       and args[args.index(flag)+1] == value, 'Current shim argv differs')
     trace.require(native['shim_configuration'] == configuration,
                   'Current shim configuration differs')
+    fds = native.get('kvm_fds')
+    trace.require(isinstance(fds, list) and all(isinstance(fd, str) for fd in fds)
+                  and fds.count('anon_inode:kvm-vm') == 1
+                  and any(fd.startswith('anon_inode:kvm-vcpu:') for fd in fds)
+                  and all(fd in ('/dev/kvm', 'anon_inode:kvm-vm')
+                          or re.fullmatch(r'anon_inode:kvm-vcpu:[0-9]+', fd) for fd in fds),
+                  'KVM descriptors differ')
     if runtime == 'kata-fc':
-        fds = native['kvm_fds']
-        trace.require(isinstance(fds, list) and all(isinstance(fd, str) for fd in fds)
-                      and fds.count('anon_inode:kvm-vm') == 1
-                      and any(fd.startswith('anon_inode:kvm-vcpu:') for fd in fds)
-                      and all(fd in ('/dev/kvm', 'anon_inode:kvm-vm')
-                              or re.fullmatch(r'anon_inode:kvm-vcpu:[0-9]+', fd) for fd in fds),
-                      'Firecracker KVM descriptors differ')
         args = vmm['argv']
         trace.require(args.count('--id') == 1 and args.index('--id')+1 < len(args)
                       and args[args.index('--id')+1] == sid[:32],

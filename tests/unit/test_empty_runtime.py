@@ -44,6 +44,7 @@ UID = 'a0000000-0000-0000-0000-000000000001'
 POD = 'a0000000-0000-0000-0000-000000000002'
 CID = 'b'*64
 SID = 'c'*64
+QEMU_KVM = ('/dev/kvm', 'anon_inode:kvm-vm', 'anon_inode:kvm-vcpu:0')
 PIN = descriptor.IMAGE_PIN
 REF = '127.0.0.1:15300/columbo-r03-empty@'+PIN['source_ref'].partition('@')[2]
 ROOT = Path(__file__).resolve().parents[2]
@@ -594,7 +595,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             self.assertEqual(hash_calls.call_count, 2)
 
     def test_kata_runtime_batch_rejects_foreign_snapshot_and_keeps_native_bindings(self):
-        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm'],
+        native = {'boot_id': UID, 'kvm_fds': list(QEMU_KVM),
             'shim_configuration': kata_runtime.CONFIG,
             'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
                 'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
@@ -1191,7 +1192,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
 
     def test_kata_actual_bind_joins_cri_runtime_snapshot_and_live_process_records(self):
         worker = SimpleNamespace(vm_id=2, name='worker', ip='192.0.2.2')
-        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm'],
+        native = {'boot_id': UID, 'kvm_fds': list(QEMU_KVM),
             'shim_configuration': kata_runtime.CONFIG,
             'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
                     'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
@@ -1472,7 +1473,7 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
             with self.assertRaises(ValueError):
                 kata_trace.task_pid(bad, CID, SID)
         hashes = {kata_runtime.QEMU: 'a'*64, kata_runtime.SHIM: 'b'*64}
-        native = {'boot_id': UID, 'kvm_fds': ['/dev/kvm', 'anon_inode:kvm-vm'],
+        native = {'boot_id': UID, 'kvm_fds': list(QEMU_KVM),
                   'shim_configuration': kata_runtime.CONFIG,
                   'vmm': {'pid': 200, 'ppid': 100, 'start_ticks': 50,
                           'executable': kata_runtime.QEMU, 'executable_sha256': 'a'*64},
@@ -1481,6 +1482,11 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                                '-namespace', 'k8s.io', '-id', SID,
                                '-address', '/run/containerd/containerd.sock']}}
         self.assertEqual(kata_runtime.process_identity(native, 200, SID, UID, hashes), native)
+        for fds in ('/dev/kvm', ['/dev/kvm'], ['unrelated'], [*QEMU_KVM, None],
+                    list(QEMU_KVM[:2]), ['anon_inode:kvm-vcpu:0'],
+                    [*QEMU_KVM, 'anon_inode:kvm-vm'], [*QEMU_KVM, 'anon_inode:kvm-vcpu:x']):
+            with self.subTest(fds=fds), self.assertRaises(ValueError):
+                kata_runtime.process_identity(dict(native, kvm_fds=fds), 200, SID, UID, hashes)
         for fault in ('boot', 'parent', 'executable', 'hash', 'sid', 'configuration', 'kvm'):
             bad = deepcopy(native)
             if fault == 'boot':

@@ -143,7 +143,8 @@ def replies(run, pod, pid):
         'Image': run.reference if row is record else 'pause-image',
         'Spec': row['info']['runtimeSpec']} for row in (sandbox, record)]
     tasks = f'TASK PID STATUS\n{cid} {pid} RUNNING\n{sid} {pid} RUNNING\n'
-    native = {'boot_id': boot, 'kvm_fds': ['/dev/kvm'], 'shim_configuration': kata.CONFIG,
+    native = {'boot_id': boot, 'shim_configuration': kata.CONFIG,
+        'kvm_fds': ['/dev/kvm', 'anon_inode:kvm-vcpu:0', 'anon_inode:kvm-vm'],
         'vmm': {'pid': pid, 'start_ticks': 55, 'ppid': pid-1,
                 'executable': kata.QEMU, 'executable_sha256': HASHES[kata.QEMU]},
         'shim': {'pid': pid-1, 'start_ticks': 50, 'executable': kata.SHIM,
@@ -156,7 +157,8 @@ def replies(run, pod, pid):
         native['vmm'].update(executable=kata.FC_EXECUTABLE,
                              executable_sha256=kata.FIRECRACKER_SHA256,
                              argv=[kata.FC_EXECUTABLE, '--id', sid[:32]])
-    return [record, sandbox, *containers, tasks.encode(), native, {'Name': sid}, {'Name': cid}]
+    return [record, sandbox, *containers, tasks.encode(), native,
+            {'Name': sid, 'Kind': 'Active'}, {'Name': cid, 'Kind': 'Active'}]
 
 
 def collector(run, guest):
@@ -449,7 +451,7 @@ class StressKataBindingTests(unittest.TestCase):
 
     def test_rejected_native_identity_or_snapshot_still_requires_both_absences(self):
         for fault in ('pid', 'tasks', 'vmm', 'shim', 'parent', 'kvm', 'guest', 'snapshot',
-                      'class', 'boot', 'ticks'):
+                      'class', 'boot', 'ticks', 'committed', 'missing-kind'):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp:
                 run = setup_run(Path(tmp))
                 pod = pod_reply(run, 0)
@@ -468,6 +470,10 @@ class StressKataBindingTests(unittest.TestCase):
                     data[5]['shim']['argv'][2] = 'foreign'
                 elif fault == 'snapshot':
                     data[-1]['Name'] = 'foreign'
+                elif fault == 'committed':
+                    data[-2]['Kind'] = 'Committed'
+                elif fault == 'missing-kind':
+                    del data[-1]['Kind']
                 elif fault == 'class':
                     data[1]['info']['runtimeHandler'] = ''
                 elif fault == 'boot':

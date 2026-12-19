@@ -105,7 +105,9 @@ class KataRuntime:
         for pid, observed, (_, sandbox, bindings) in zip(pids, native, rows, strict=True):
             sid = sandbox['status']['id']
             kata.process_identity(observed, pid, sid, boot, self.hashes, runtime=self.runtime)
-            require(all(row['snapshot']['Name'] == key for key, row in bindings.items()),
+            require(all(row['snapshot'].get('Name') == key
+                        and row['snapshot'].get('Kind') == 'Active'
+                        for key, row in bindings.items()),
                     'Kata snapshot differs')
 
 
