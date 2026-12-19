@@ -18,6 +18,9 @@ NODE_PIN = 'f243cb4940e2d8c967099280bb15884e0c19abf0dcfe5dacb0b4a12339a864d6'
 MANIFEST_PIN = '6ae44bed6eff011129a13222b82913975762e978499bd234aeac18061ff08f4d'
 CLEANUP_PHASE_SECONDS = 150
 PAGE_BYTES = 2 * 1024 * 1024
+# Exact Cmd of the recovered amd64 shell image, including its spaces.
+COMMAND = ['sh', '-c', "    echo 'Start the application';     sleep ${SLEEP_TIME};     "
+                       "echo 'End the application';     "]
 JOB_API = '/apis/batch/v1/namespaces/default/jobs/'
 
 
@@ -103,6 +106,16 @@ def job(name, labels, worker, reference, *, runtime, pods, seconds, deadline):
             'spec': {'completions': pods, 'parallelism': pods, 'backoffLimit': 0,
                      'activeDeadlineSeconds': deadline,
                      'template': {'metadata': {'labels': labels}, 'spec': spec}}}
+
+
+def check_sleep(record, seconds):
+    """Match the actual command and both environment sources for either Job."""
+    config = record['info']['config']
+    process = record['info']['runtimeSpec']['process']
+    values = [e for e in process['env'] if e.startswith('SLEEP_TIME=')]
+    require(process['args'] == COMMAND and values == ['SLEEP_TIME='+seconds]
+            and [e['value'] for e in config['envs'] if e['key'] == 'SLEEP_TIME'] == [seconds],
+            'Effective sleep command differs')
 
 
 def list_snapshot(fetch, path, kind, **selector):
@@ -194,7 +207,7 @@ def check_job(record, expected, uid=None):
 
 
 def check_pod_spec(actual, wanted):
-    """Admit the selected image, exact runtime and no requests or limits."""
+    """Match the selected image, runtime and requested Pod resources."""
     require(('runtimeClassName' in actual) == ('runtimeClassName' in wanted)
             and all(actual.get(key) == wanted.get(key)
                     for key in ('runtimeClassName', 'restartPolicy', 'affinity'))
@@ -204,9 +217,10 @@ def check_pod_spec(actual, wanted):
             and len(actual['containers']) == 1 and kata.service_account_projection(actual),
             'Sleep Pod template changed')
     container = actual['containers'][0]
-    require(all(container.get(key) == value for key, value in wanted['containers'][0].items())
-            and not any(container.get(key) for key in
-                        ('command', 'args', 'envFrom', 'lifecycle', 'resources')),
+    expected = wanted['containers'][0]
+    require(all(container.get(key) == value for key, value in expected.items())
+            and container.get('resources', {}) == expected.get('resources', {})
+            and not any(container.get(key) for key in ('command', 'args', 'envFrom', 'lifecycle')),
             'Sleep Pod application or resources differ')
 
 

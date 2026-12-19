@@ -5,15 +5,14 @@ from modules.benchmarks import kube_best_effort, kube_kata_bindings
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.kube_sleep import COMMAND, check_sleep
 from modules.benchmarks.mem_usage.measurement import PODS
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.software.kube_kata.storage import verify_snapshotters
 
 _PYTHON = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c')
-# The recovered amd64 image's BusyBox and exact Cmd, including its spaces.
+# BusyBox in the recovered amd64 shell image.
 BUSYBOX_SHA256 = '97ddcfce2d8f7504315984402d805d0194cecd45a4d3cd6d2ff8397dbeb66a8e'
-COMMAND = ['sh', '-c', "    echo 'Start the application';     sleep ${SLEEP_TIME};     "
-                       "echo 'End the application';     "]
 
 
 def route(run, pause):
@@ -38,16 +37,6 @@ def route(run, pause):
                 and handler['options'] is None and all(handler[k] == '' for k in paths),
                 'Selected Kata route differs')
     return handler
-
-
-def check_sleep(record, seconds):
-    """Match the actual command and both environment sources for either Job."""
-    config = record['info']['config']
-    process = record['info']['runtimeSpec']['process']
-    values = [e for e in process['env'] if e.startswith('SLEEP_TIME=')]
-    require(process['args'] == COMMAND and values == ['SLEEP_TIME='+seconds]
-            and [e['value'] for e in config['envs'] if e['key'] == 'SLEEP_TIME'] == [seconds],
-            'Effective sleep command differs')
 
 
 def check_attempt(native, runtime):
