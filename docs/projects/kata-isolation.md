@@ -14,9 +14,9 @@ Match runc/overlayfs, Kata-QEMU/overlayfs and Firecracker/devmapper on the maint
 
 The [worker probe](../../modules/benchmarks/mem_usage/measurement.py) adds equal settling and sampling windows to the two archived single reads. In each window wait ten seconds, then read `/proc/meminfo` eleven times at one-second intervals. Require every read to start at or after its target and finish within 250 ms on the same worker monotonic clock. Preserve the raw readings. Check the same 100 owned Pods remain Ready throughout the loaded window and report background differences separately. The probe alone cannot establish membership.
 
-For Table 5.1 subtract mean loaded `MemFree` from mean baseline `MemFree` in KiB and divide by 1,024 and by the observed Pod count. Keep the signed estimate in MiB per Pod, including worker and runtime effects. Use 100 times the unrounded estimate divided by the positive matched runc estimate for [Table 7.1](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=47). The [runc development pilot](../rework_kickoff.md#research-projects) passed on one worker. The matched comparison and scientific qualification remain open.
+For Table 5.1 subtract mean loaded `MemFree` from mean baseline `MemFree` in KiB and divide by 1,024 and by the observed Pod count. Keep the signed estimate in MiB per Pod, including worker and runtime effects. Use 100 times the unrounded estimate divided by the positive matched runc estimate for [Table 7.1](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=47). All three [development pilots](../rework_kickoff.md#r07-memory-pilots) passed on one worker. The matched tables and scientific qualification remain open.
 
-Use the private `kata-study-local` environment for all three inputs. Keep each runtime in its own fresh allocation. Both Kata inputs have offline coverage.
+Use the private `kata-study-local` environment for all three inputs. Keep each runtime in its own fresh allocation. Record the observed CPU model, tracing and collector settings alongside the estimates.
 
 | CLI input | Private software profile | Storage |
 | --- | --- | --- |
