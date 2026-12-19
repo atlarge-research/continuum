@@ -176,6 +176,27 @@ class MembershipTests(unittest.TestCase):
         other['status']['phase'] = 'Succeeded'
         membership.loaded(run, expected)
 
+    def test_foreign_pool_or_reused_tasks_in_background(self):
+        for key in ('containerStatuses', 'initContainerStatuses', 'ephemeralContainerStatuses',
+                    'address', 'retired'):
+            with self.subTest(key=key):
+                run, group = measured()
+                expected = membership.wait_ready(run)
+                other = {'metadata': {'uid': str(UUID(int=900)), 'namespace': 'kube-system',
+                         'name': 'proxy', 'resourceVersion': '630'},
+                         'spec': {'nodeName': run.worker_name}, 'status': {'phase': 'Running'}}
+                if key == 'address':
+                    other['status'].update(podIP='10.244.2.81', podIPs=[{'ip': '10.244.2.81'}])
+                else:
+                    cid = {'containerStatuses': group.apps[-1]['id'],
+                           'retired': 'a'*64}.get(key, group.sandboxes[-1]['id'])
+                    field = 'initContainerStatuses' if key == 'retired' else key
+                    other['status'][field] = [{'name': 'proxy', 'restartCount': 0,
+                                               'containerID': 'containerd://'+cid}]
+                run.assigned.return_value[0].append(other)
+                with self.assertRaises(ValueError):
+                    membership.loaded(run, expected)
+
     def test_confirmed_container_cannot_reappear_after_retirement(self):
         run, group = measured()
         membership.loaded(run, membership.wait_ready(run))

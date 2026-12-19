@@ -1302,20 +1302,20 @@ class StressCompletionTests(unittest.TestCase):
                                  {'uid': UID})
 
     def test_incomplete_job_allows_unaccounted_success_only_while_totals_fit(self):
-        from modules.benchmarks.stress.runtime import job_complete
+        from modules.benchmarks import kube_job
         successes = [f'a0000000-0000-0000-0000-{i+1:012d}' for i in range(7)]
         pending = {'succeeded': 1, 'uncountedTerminatedPods': {'succeeded': successes}}
         job = {'metadata': {}, 'status': pending}
-        self.assertFalse(job_complete(job, 8))
+        self.assertFalse(kube_job.complete(job, 8))
         for status in (
                 {'active': 1, 'ready': 2}, {'active': 8, 'succeeded': 1},
                 {**pending, 'active': 1}, {'uncountedTerminatedPods': {'failed': [UID]}},
                 {**pending, 'succeeded': 8,
                  'conditions': [{'type': 'Complete', 'status': 'True'}]}):
             with self.subTest(status=status), self.assertRaises(ValueError):
-                job_complete({**job, 'status': status}, 8)
+                kube_job.complete({**job, 'status': status}, 8)
         with self.assertRaises(ValueError):
-            job_complete({**job, 'metadata': {'deletionTimestamp': 'now'}}, 8)
+            kube_job.complete({**job, 'metadata': {'deletionTimestamp': 'now'}}, 8)
 
     def test_every_pod_read_checks_termination_and_preserves_success(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -46,16 +46,12 @@ def _check_interval(run):
         raise TimeoutError('Late startup observation')
 
 
-def _running(run, pod, assigned):
+def _running(run, pod):
     """Require one initial application. Readiness is an independent, later check."""
-    run._check_pod(pod)
-    uid = pod['metadata']['uid']
     node = pod['spec'].get('nodeName')
     status = pod['status']
-    require(status['qosClass'] == 'Burstable' and status['phase'] in ('Pending', 'Running')
-            and (node or uid not in assigned), 'Startup phase, QoS or assignment regressed')
-    if node:
-        assigned.add(uid)
+    require(status['qosClass'] == 'Burstable' and status['phase'] in ('Pending', 'Running'),
+            'Startup phase or QoS differs')
     containers = status.get('containerStatuses', [])
     for app in containers:
         require(integer(app['restartCount']) == 0 and app.get('lastState', {}) == {},
@@ -66,13 +62,13 @@ def _running(run, pod, assigned):
         return None
     require(len(containers) == 1, 'Missing running startup application')
     app, = containers
-    require(node == run.worker_name and status.get('hostIP') == run.worker.ip
+    require(node in run.workers and status.get('hostIP') == run.workers[node].guest.ip
             and set(app['state']) == {'running'} and app.get('containerID')
             and app['image'] == run.config_digest and app['imageID'] == run.reference,
             'Startup placement, state or image differs')
     cid = app['containerID'].removeprefix('containerd://')
     started = app['state']['running']['startedAt']
-    require(cid not in (run.cache['container_id'], run.cache['sandbox_id'])
+    require(cid not in run.cache.tasks
             and timestamp(started) > 0, 'Reused cache identity or invalid startup time')
     return {'worker': node, 'container_id': cid, 'started_at': started}
 
@@ -115,18 +111,18 @@ def confirm(run, running, pods, version):
     _versions(run.versions, pods, version)
     require({pod['metadata']['uid'] for pod in pods} == running.keys(),
             'Startup membership changed after timing')
-    assigned = set(running)
     for pod in pods:
-        _check_start(_running(run, pod, assigned), running[pod['metadata']['uid']])
+        _check_start(_running(run, pod), running[pod['metadata']['uid']])
 
 
-def _snapshot(run, pods, assigned, running, index):
+def _snapshot(run, pods, running, index):
     require(len(pods) <= run.request['spec']['parallelism'] and not kube_sleep.route_failures(pods)
             and {p['metadata']['uid'] for p in pods} == run.pod_names.keys()
             and len(set(run.pod_names.values())) == len(pods), 'Startup Pod set changed or failed')
     for pod in pods:
         uid = pod['metadata']['uid']
-        point = _running(run, pod, assigned)
+        run._check_pod(pod)
+        point = _running(run, pod)
         old = running.get(uid)
         if old is not None:
             _check_start(point, old)
@@ -138,14 +134,14 @@ def _snapshot(run, pods, assigned, running, index):
 def _poll(run):
     origin = run.intervals[0]['before_ns']
     last_incomplete = origin
-    assigned, running, polls = set(), {}, []
+    running, polls = {}, []
     run.versions = {}
     for index in range(1, MAX_POLLS+1):
         if run._now() >= run.phase_deadline:
             break
         pods, version = _read_pods(run)
         _check_interval(run)
-        _snapshot(run, pods, assigned, running, index)
+        _snapshot(run, pods, running, index)
         _versions(run.versions, pods, version)
         polls.append({'version': version, 'observed': len(pods), 'running': len(running)})
         current = run.intervals[-1]

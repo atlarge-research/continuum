@@ -31,8 +31,9 @@ def _ready(run, pod):
     require(app['ready'] is True and app['started'] is True
             and set(app['state']) == {'running'} and timestamp(app['state']['running']['startedAt'])
             and app['imageID'] == run.reference and app['image'] == run.config_digest
-            and app['containerID'] and pod['spec']['nodeName'] == run.worker_name
-            and status['hostIP'] == run.worker.ip, 'Ready sleep container differs')
+            and app['containerID'] and pod['spec']['nodeName'] in run.workers
+            and status['hostIP'] == run.workers[pod['spec']['nodeName']].guest.ip,
+            'Ready sleep container differs')
     return True
 
 
@@ -51,13 +52,9 @@ def _owned(run, confirm):
     """Allow early controller lag but no losses, replacement, retries or terminal attempts."""
     job = run.get_job()
     require(job, 'Missing measured Job')
-    status = job.get('status', {})
+    # get_job verifies every count and rejects terminal progress.
     count = run.request['spec']['parallelism']
-    active, ready = (integer(status.get(key, 0)) for key in ('active', 'ready'))
-    require(ready <= active <= count
-            and all(integer(status.get(k, 0)) == 0 for k in ('succeeded', 'failed'))
-            and not any(c['status'] == 'True' for c in status.get('conditions', [])),
-            'Unexpected sleep Job progress')
+    ready = job.get('status', {}).get('ready', 0)
     pods, version = run.pods()
     failure = remember(run, pods)
     if failure:
@@ -94,16 +91,24 @@ def wait_ready(run, *, timeout=STARTUP_SECONDS, confirm=None):
         run.phase_deadline = None
 
 
-def _background(run, owned):
-    """Cross-check a second all-namespace list and retain other activity separately."""
-    assigned, _ = run.assigned()
-    matched, other = {}, {}
-    pool = IPv4Network(run.node_identities[run.worker.vm_id]['pod_cidr'])
+def background_tasks(pod):
+    """Include init and ephemeral containers when ruling out reused workload IDs."""
+    return {entry['containerID'].removeprefix('containerd://')
+            for key in ('containerStatuses', 'initContainerStatuses', 'ephemeralContainerStatuses')
+            for entry in pod['status'].get(key, []) if entry.get('containerID')}
+
+
+def _worker_background(run, name, owned):
+    assigned, _ = run.assigned(name)
+    matched, other, tasks = {}, {}, set()
+    guest = run.workers[name].guest
+    pool = IPv4Network(run.node_identities[guest.vm_id]['pod_cidr'])
     addresses, background_ips = set(), set()
     for pod in assigned:
         meta, spec, status = pod['metadata'], pod['spec'], pod['status']
         uid = meta['uid']
-        require(spec['nodeName'] == run.worker_name and uid != run.cache['pod_uid'],
+        require(spec['nodeName'] == name and uid not in run.cache.pairs
+                and uid not in matched and uid not in other,
                 'Worker scope changed or warmup Pod reappeared')
         if uid in owned:
             matched[uid] = pod
@@ -113,10 +118,14 @@ def _background(run, owned):
                     and ip not in addresses, 'Sleep Pod IP differs or overlaps')
             addresses.add(ip)
             continue
-        require(not kube_sleep.candidate_labels(run, meta.get('labels', {}), meta['namespace'])
-                and not any(ref['uid'] in (run.job_uid, run.cache['job_uid'])
+        require(uid not in run.pod_names
+                and not kube_sleep.candidate_labels(run, meta.get('labels', {}), meta['namespace'])
+                and not kube_sleep.job_labels(meta.get('labels', {}), meta['namespace'],
+                                              run.warmup_name, run.cache.job_uid)
+                and not any(ref['uid'] in (run.job_uid, run.cache.job_uid)
                             for ref in meta.get('ownerReferences', [])),
                 'Additional sleep Pod on worker')
+        tasks.update(background_tasks(pod))
         if (not spec.get('hostNetwork')
                 and status['phase'] not in ('Failed', 'Succeeded')):
             if status.get('podIP'):
@@ -126,18 +135,34 @@ def _background(run, owned):
                       'version': meta['resourceVersion'], 'phase': status['phase'],
                       'restarts': {c['name']: integer(c['restartCount'])
                                    for c in status.get('containerStatuses', [])}}
+        if len(run.workers) > 1:
+            other[uid]['worker'] = name
+    require(all(ip in pool for ip in background_ips), 'Background Pod IP outside worker pool')
     require(addresses.isdisjoint(background_ips), 'Sleep and background Pod IPs overlap')
     require(canonical_json(matched) == canonical_json(owned), 'Worker and owned Pods differ')
-    return other
+    return other, tasks
+
+
+def _background(run, owned):
+    """Cross-check a separate all-namespace list per worker and the actual distribution."""
+    other, tasks = {}, set()
+    for name in run.workers:
+        expected = {uid: pod for uid, pod in owned.items() if run.placements[uid] == name}
+        require(not owned or len(expected) == run.size.pods, 'Uneven sleep Pod placement')
+        background, native = _worker_background(run, name, expected)
+        require(set(other).isdisjoint(background), 'Background Pod on multiple workers')
+        other.update(background)
+        tasks.update(native)
+    require(tasks.isdisjoint(run.cache.tasks), 'Warmup task in background Pod')
+    return other, tasks
 
 
 def check_idle(run):
     """Check both Job names, all matching Pods and the worker without adopting leftovers."""
-    warmup = run.job(warmup=True)['metadata']['name']
-    require(not run.kube('get', 'job', warmup, '--ignore-not-found', '-o', 'json').strip()
+    require(not run.kube('get', 'job', run.warmup_name, '--ignore-not-found', '-o', 'json').strip()
             and run.get_job() is None and not run.pods()[0] and not any(run.inventory()),
             'Residual workload in sleep baseline')
-    return _background(run, {})
+    return _background(run, {})[0]
 
 
 def baseline(run):
@@ -194,5 +219,7 @@ def loaded(run, pods, *, confirm=None):
     current = _owned(run, confirm)
     require(current and canonical_json(current) == canonical_json(pods),
             'Sleep Pod state or resourceVersion changed')
-    background = _background(run, current)
-    return _pairs(run, current), background
+    background, tasks = _background(run, current)
+    pairs = _pairs(run, current)
+    require(tasks.isdisjoint(run.cids | run.sids), 'Workload task in background Pod')
+    return pairs, background

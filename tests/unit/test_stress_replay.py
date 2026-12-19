@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import analysis, result_bundle
+from modules.benchmarks import analysis, kube_job, result_bundle
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.replay import _ledger, replay, verified_inputs
 from tests.unit import test_stress_kata
@@ -158,14 +158,13 @@ class StressReplayTests(unittest.TestCase):
                 run._check_status(uid, {'phase': 'Pending'})
 
     def test_job_successes_can_lag_but_must_include_transferred_pod_uids(self):
-        rows = [{'metadata': {'uid': uid}, 'status': {'phase': 'Succeeded'}}
-                for uid in (RUN_ID, 'a'+RUN_ID[1:])]
+        completed = {RUN_ID, 'a'+RUN_ID[1:]}
 
         def advance(prior, count, pending):
             job = {'metadata': {}, 'status': {'succeeded': count,
                     'uncountedTerminatedPods': {'succeeded': pending}}}
-            self.assertFalse(runtime.job_complete(job, 4))
-            return runtime._successes(job, rows, prior)
+            self.assertFalse(kube_job.complete(job, 4))
+            return kube_job.successes(job, completed, prior)
 
         first = advance(None, 0, [RUN_ID])
         with self.assertRaises(ValueError):
@@ -181,11 +180,10 @@ class StressReplayTests(unittest.TestCase):
 
     def test_uncounted_uid_cannot_explain_an_earlier_success(self):
         def advance(prior, total, count, pending=()):
-            rows = [{'metadata': {'uid': uid}, 'status': {'phase': 'Succeeded'}}
-                    for uid in 'abcd'[:total]]
+            completed = set('abcd'[:total])
             job = {'status': {'succeeded': count,
                               'uncountedTerminatedPods': {'succeeded': pending}}}
-            return runtime._successes(job, rows, prior)
+            return kube_job.successes(job, completed, prior)
 
         first = advance(None, 1, 1)
         with self.assertRaises(ValueError):

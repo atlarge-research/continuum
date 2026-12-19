@@ -55,7 +55,7 @@ def check_task_absence(run, guest):
     """Include the cache even after its API and CRI identities have been retired."""
     known = run.cids | run.sids
     if run.cache:
-        known.update((run.cache['container_id'], run.cache['sandbox_id']))
+        known.update(run.cache.tasks)
     tasks = run.command(guest, kube_kata_bindings.TASKS).decode().splitlines()
     rows = [line.split() for line in tasks[1:]]
     require(tasks and tasks[0].split() == ['TASK', 'PID', 'STATUS']
@@ -72,9 +72,9 @@ def _measured_pods(run, pods, pairs):
             and len(identifiers) == 2*count
             and run.cids == {cid for cid, _ in pairs.values()}
             and run.sids == {sid for _, sid in pairs.values()}
-            and run.cache['container_id'] not in identifiers
-            and run.cache['sandbox_id'] not in identifiers
-            and run.cache['pod_uid'] not in pairs, 'Incomplete measured identity set')
+            and identifiers.isdisjoint(run.cache.tasks)
+            and run.cache.pairs.keys().isdisjoint(pairs),
+            'Incomplete measured identity set')
     return by_uid
 
 

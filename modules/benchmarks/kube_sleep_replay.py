@@ -9,7 +9,7 @@ from modules.benchmarks import kube_headroom, kube_sleep, kube_sleep_cache, kube
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
-from modules.benchmarks.mem_usage import admission
+from modules.benchmarks.mem_usage import admission, membership
 
 
 class StoredWorkerMixin:
@@ -39,17 +39,25 @@ class StoredWorkerMixin:
         self.deletions = {}
         # Look ahead only to exclude conflicting identities in earlier records.
         # Both documents must be regenerated independently from the native replies.
-        self.warm = inputs.document('warmup.json')
+        warm = inputs.document('warmup.json')
+        if len(self.workers) == 1:
+            by_worker = {self.worker_name: {k: v for k, v in warm.items() if k != 'job_uid'}}
+        else:
+            by_worker = warm['workers']
+            require(by_worker.keys() == self.workers.keys(), 'Warmup workers differ')
+        self.warm = kube_sleep_cache.Warmup(warm['job_uid'], by_worker)
         measured = inputs.document(self.measurement_role)
         pairs = measured['pairs']
         pod_count = self.job(warmup=False)['spec']['parallelism']
         require(isinstance(pairs, dict) and len(pairs) == pod_count
                 and all(isinstance(p, list) and len(p) == 2 for p in pairs.values()),
                 'Recorded sleep pairs differ')
-        self.jobs = {self.warm['job_uid'], measured['job_uid']}
-        self.pairs = {self.warm['pod_uid']: (self.warm['container_id'], self.warm['sandbox_id']),
-                      **pairs}
+        self.jobs = {self.warm.job_uid, measured['job_uid']}
+        require(len(self.jobs) == 2 and self.warm.pairs.keys().isdisjoint(pairs),
+                'Reused sleep Job or Pod UID')
+        self.pairs = {**self.warm.pairs, **pairs}
         self.tasks = {key for pair in self.pairs.values() for key in pair}
+        require(len(self.tasks) == 2*len(self.pairs), 'Reused sleep task')
 
     def _now(self):
         return self.elapsed
@@ -108,9 +116,6 @@ class StoredWorkerMixin:
             kube_sleep.check_job(job, self.request, self.job_uid)
             require(all(integer(job['status'][key]) == self.request['spec']['parallelism']
                         for key in ('active', 'ready')), 'Measured Job lost readiness')
-        else:
-            _, complete = kube_sleep_cache.accounting(job, self.warm)
-            require(complete, 'Warmup Job lost completion')
 
     def assigned(self, name=None):
         """Exclude future or retired workload identities from every background snapshot."""
@@ -124,15 +129,13 @@ class StoredWorkerMixin:
                                                         meta['namespace'])
                     and all(r['uid'] not in self.jobs for r in meta.get('ownerReferences', [])),
                     'Workload Pod among background Pods')
-            for key in ('containerStatuses', 'initContainerStatuses', 'ephemeralContainerStatuses'):
-                for status in pod['status'].get(key, []):
-                    cid = status.get('containerID', '').removeprefix('containerd://')
-                    require(cid not in self.tasks, 'Workload task in background Pod')
+            require(membership.background_tasks(pod).isdisjoint(self.tasks),
+                    'Workload task in background Pod')
         return pods, version
 
     def _remember_pod(self, pod):
         super()._remember_pod(pod)
-        if self.job_uid in self.deletions:
+        if self.cache and self.job_uid in self.deletions:
             self._check_pod(pod)
 
     @property

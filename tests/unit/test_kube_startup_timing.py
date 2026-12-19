@@ -56,10 +56,8 @@ class StartupCacheTests(unittest.TestCase):
         cache = StartupCache()
         run = cache.run
         run.warmup()
-        self.assertEqual(run.cache['pod_uid'], POD)
-        self.assertEqual(run.cache['job_uid'], JOB)
-        self.assertEqual(run.cache['container_id'], CID)
-        self.assertEqual(run.cache['sandbox_id'], cache.row[1]['status']['id'])
+        self.assertEqual(run.cache.job_uid, JOB)
+        self.assertEqual(run.cache.pairs, {POD: (CID, cache.row[1]['status']['id'])})
         self.assertEqual(run.labels['continuum.io/phase'], 'measured')
         self.assertEqual([args[0][0] for args in run.save.call_args_list],
                          ['warmup.json', 'warmup-cleanup.json'])
@@ -290,6 +288,16 @@ class StartupTimingTests(unittest.TestCase):
                 del trial.rows[0]['spec']['nodeName']
             with self.subTest(field=field), self.assertRaises(ValueError):
                 trial.measure(before, trial.rows)
+
+    def test_malformed_pending_node_is_not_an_unassigned_pod(self):
+        for value in (False, 0, []):
+            trial = Trial()
+            pod = deepcopy(trial.rows[0])
+            pod['metadata']['resourceVersion'] = 'pending'
+            pod['spec']['nodeName'] = value
+            pod['status'] = {'phase': 'Pending', 'qosClass': 'Burstable'}
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                trial.measure([pod], trial.rows)
 
     def test_first_report_may_contain_unassigned_and_waiting_pods(self):
         trial = Trial()

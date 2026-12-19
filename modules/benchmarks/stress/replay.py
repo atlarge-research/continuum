@@ -8,6 +8,7 @@ import re
 from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks import kube_job
 from modules.benchmarks.analysis import decode, integer, require, timestamp
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.inputs import Inputs
@@ -142,7 +143,7 @@ class _StoredRun(runtime._Run):
             require(isinstance(stamp, str) and timestamp(stamp) > 0, 'missing Job deletion time')
         else:
             require(stamp is None, 'stress Job already deleting')
-        require(runtime.job_complete({**record, 'metadata': metadata}, self.count),
+        require(kube_job.complete({**record, 'metadata': metadata}, self.count),
                 'stress terminal Job changed during cleanup')
 
     def _guest_ids(self, record):

@@ -232,6 +232,10 @@ class CapacityRun(kube_sleep.SleepRun):
                 self._remember_pod(pod)
                 observed.append(pod)
         for pod in observed:
+            require(pod['spec'].get('nodeName') in (None, '', self.worker_name)
+                    and (not pod['status'].get('hostIP')
+                         or pod['status']['hostIP'] == self.worker.ip),
+                    'Sleep Pod placement differs')
             self._check_pod(pod)
         counters = pod_counters(owned, assigned, self.worker_name, slots, self.pod_names.keys())
         sandboxes, containers = self.inventory()

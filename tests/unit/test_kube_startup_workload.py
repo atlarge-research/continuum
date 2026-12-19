@@ -93,7 +93,7 @@ class StartupJobTests(unittest.TestCase):
 
     def test_cache_and_measured_are_distinct_burstable_jobs(self):
         run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), size=kube_headroom.FULL,
-                              reference='pinned', worker_name='cloud2', runtime='runc',
+                              reference='pinned', workers=('cloud2',), runtime='runc',
                               snapshotter='overlayfs')
         names = set()
         for warmup, n, cpu, seconds in [(True, 1, '4', '30'), (False, 100, '50m', '180')]:
@@ -141,7 +141,7 @@ class StartupJobTests(unittest.TestCase):
         for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'),
                                     ('kata-fc', 'devmapper')):
             run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), size=kube_headroom.FULL,
-                                  reference='pinned', worker_name='cloud2', runtime=runtime,
+                                  reference='pinned', workers=('cloud2',), runtime=runtime,
                                   snapshotter=filesystem)
             for warmup, n, cpu, seconds in [(True, 1, '4', '10'), (False, 100, '50m', '180')]:
                 policy = workload.request(run, warmup=warmup)['spec']

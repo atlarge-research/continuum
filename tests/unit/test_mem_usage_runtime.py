@@ -200,7 +200,10 @@ class Wire:
             if uid != self.active['metadata']['uid']:
                 raise AssertionError('foreign delete')
             self.deleted.append(uid)
-            deleted = deepcopy(self.active)
+            current = self.active
+            if current == self.cache.job:
+                current = self._get_job(current['metadata']['name'])
+            deleted = deepcopy(current)
             deleted['metadata'].update(deletionTimestamp=END, finalizers=['foregroundDeletion'])
             self.native.cleaned = True
             self.active = None

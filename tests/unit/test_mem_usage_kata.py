@@ -14,7 +14,7 @@ from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.workload import MemoryRun
 from tests.unit import test_stress_firecracker as fc
 from tests.unit import test_stress_kata as qemu
-from tests.unit.test_mem_usage_bindings import PAUSE, Worker, measured_pods
+from tests.unit.test_mem_usage_bindings import PAUSE, Worker, measured_pods, warmup
 
 
 class KataWorker(Worker):
@@ -96,7 +96,7 @@ def fixture(arm='kata-qemu'):
         boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
         request={'spec': {'parallelism': 100}},
         snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs',
-        cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))},
+        cache=warmup(),
         hashes=hashes, software_owner='software.module:stock')
     worker = KataWorker(run, pods)
     state = SleepWorker(run.worker, run.boot, kata.configuration_digest(worker.configuration, arm))

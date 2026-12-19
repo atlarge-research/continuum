@@ -1,13 +1,14 @@
-"""Verify and retire a single cache Pod before a measured sleep Job on the same worker."""
+"""Verify and retire one cache Pod per worker before the measured sleep Job."""
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_headroom, kube_sleep
+from modules.benchmarks import kube_headroom, kube_job, kube_sleep
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.mem_usage import membership
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 
@@ -25,23 +26,33 @@ class Worker:
     cache_pool: dict | None = None
 
 
-def accounting(job, proof):
-    """Allow delayed success accounting only for the one known warmup Pod."""
-    status = job.get('status', {})
-    active, ready, succeeded, failed = (integer(status.get(k, 0)) for k in
-                                        ('active', 'ready', 'succeeded', 'failed'))
-    uncounted = status.get('uncountedTerminatedPods', {})
-    pending = uncounted.get('succeeded', [])
-    conditions = [row['type'] for row in status.get('conditions', []) if row['status'] == 'True']
-    require(not job['metadata'].get('deletionTimestamp') and not job['spec'].get('suspend')
-            and not uncounted.get('failed') and not failed
-            and (pending == [] or (proof and pending == [proof['pod_uid']]))
-            and (not (pending or succeeded) or (proof and 'exit' in proof))
-            and ready <= active and active+succeeded+len(pending) <= 1
-            and conditions in ([], ['Complete'])
-            and (not conditions or succeeded == 1), 'Invalid warmup Job state')
-    # A counted success supersedes the pending UID, which in turn follows the active Job.
-    return (succeeded, len(pending)), conditions == ['Complete']
+@dataclass(frozen=True)
+class Warmup:
+    """Keep retired identities for both late cleanup replies and the measured Job."""
+
+    job_uid: str
+    workers: dict
+
+    def __post_init__(self):
+        require(len(self.pairs) == len(self.workers) and len(self.tasks) == 2*len(self.workers),
+                'Reused warmup Pod or task')
+
+    @property
+    def pairs(self):
+        """Index all retired container and sandbox IDs by Pod UID."""
+        return {p['pod_uid']: (p['container_id'], p['sandbox_id']) for p in self.workers.values()}
+
+    @property
+    def tasks(self):
+        """Exclude both kinds of task even on a different worker."""
+        return {key for pair in self.pairs.values() for key in pair}
+
+    def document(self):
+        """Preserve the original one-worker file."""
+        if len(self.workers) == 1:
+            proof, = self.workers.values()
+            return {**proof, 'job_uid': self.job_uid}
+        return {'job_uid': self.job_uid, 'workers': self.workers}
 
 
 def _running(run, pod, cid):
@@ -101,6 +112,7 @@ class CachedRun(kube_sleep.SleepRun):
     """Require one completed cache Job and native absence before the measured Job."""
 
     size: kube_headroom.WorkerSize = kube_headroom.FULL
+    additional_workers: tuple[GuestBinding, ...] = field(default=(), kw_only=True)
     sleep_image = kube_sleep.REDPLANET
 
     def job(self, *, warmup):
@@ -122,13 +134,41 @@ class CachedRun(kube_sleep.SleepRun):
         return record, sandbox
 
     def __post_init__(self):
+        # Use the same hostname normalization as deployment and Node admission.
+        # pylint: disable=protected-access
         super().__post_init__()
         self.cache = None
+        self.retiring = None
+        self.deleted_at = None
+        self.retirement_error = None
         self.confirmed_pairs = {}
         self.pause = None
         self.handler = '' if self.runtime == 'runc' else self.runtime
-        self.workers = {self.worker_name: Worker(self.worker, self.boot)}
+        guests = (self.worker, *self.additional_workers)
+        self.workers = {shared._hostname(guest): Worker(guest) for guest in guests}
+        require(len(self.workers) == len(guests), 'Duplicate worker name')
+        self.workers[self.worker_name].boot = self.boot
+        self.placements = {}
         self._select_job(self.job(warmup=True), cleanup_role='warmup-cleanup.json')
+        self.warmup_name = self.name
+
+    def _terminal_job(self, record):
+        """Keep status failures separate from the authority to delete this exact UID."""
+        try:
+            kube_sleep.admitted_job(record, self.request, self.job_uid)
+            meta = dict(record['metadata'])
+            require(meta.pop('deletionTimestamp', None) == self.deleted_at
+                    and not record['spec'].get('suspend')
+                    and kube_job.complete({**record, 'metadata': meta}, len(self.workers)),
+                    'Warmup Job lost completion')
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            self.retirement_error = self.retirement_error or error
+
+    def get_job(self, *, identity_only=False):
+        record = super().get_job(identity_only=identity_only)
+        if record and self.retiring:
+            self._terminal_job(record)
+        return record
 
     def _delete_job(self):
         """Require the UID-preconditioned foreground deletion to be acknowledged."""
@@ -141,6 +181,9 @@ class CachedRun(kube_sleep.SleepRun):
         require(isinstance(stamp, str) and timestamp(stamp)
                 and isinstance(meta.get('finalizers'), list)
                 and 'foregroundDeletion' in meta['finalizers'], 'Unconfirmed sleep Job deletion')
+        if self.retiring:
+            self.deleted_at = stamp
+            self._terminal_job(record)
         return raw
 
     @property
@@ -148,43 +191,63 @@ class CachedRun(kube_sleep.SleepRun):
         """Check each remaining row against the original, fully verified identities."""
         return self.confirmed_pairs
 
-    def _track(self, sandboxes, containers):
-        """Keep exact ownership through termination even when one list empties first."""
-        current = super()._track(sandboxes, containers)
-        pairs = self.inventory_pairs
-        tasks = {key for pair in pairs.values() for key in pair}
-        for sandbox, rows in ((True, sandboxes), (False, containers)):
-            for row in rows:
-                uid = row['labels']['io.kubernetes.pod.uid']
-                if (uid not in pairs and row['id'] not in tasks
-                        and row.get('podSandboxId') not in tasks):
-                    continue
-                require(self.attempted and uid in pairs, 'CRI workload outside its phase')
-                membership.cri_owner(self, row, sandbox=sandbox)
-                cid, sid = pairs[uid]
-                if sandbox:
-                    require(row['id'] == sid, 'CRI sandbox changed')
-                else:
-                    require(row['id'] == cid and row['podSandboxId'] == sid,
-                            'CRI application or sandbox changed')
-        return current
+    def _check_inventory(self, name, rows, pairs, tasks, *, sandbox):
+        """Match every remaining native identity to the worker that ran the Pod."""
+        for row in rows:
+            labels = row['labels']
+            uid = labels['io.kubernetes.pod.uid']
+            if self.cache:
+                require(uid not in self.cache.pairs and not kube_sleep.job_labels(
+                        labels, labels['io.kubernetes.pod.namespace'],
+                        self.warmup_name, self.cache.job_uid), 'Warmup runtime reappeared')
+            if uid in self.placements:
+                require(self.placements[uid] == name, 'CRI worker placement changed')
+            if uid not in pairs and row['id'] not in tasks and row.get('podSandboxId') not in tasks:
+                continue
+            require(self.attempted and uid in pairs and uid in self.placements,
+                    'CRI workload outside its phase')
+            membership.cri_owner(self, row, sandbox=sandbox)
+            cid, sid = pairs[uid]
+            if sandbox:
+                require(row['id'] == sid, 'CRI sandbox changed')
+            else:
+                require(row['id'] == cid and row['podSandboxId'] == sid,
+                        'CRI application or sandbox changed')
 
     def inventory(self):
-        """Exclude all prior identities even on a container-only response."""
-        sandboxes, containers = kube_sleep.cri_inventory(self)
+        """Classify all rows together so later workers can expose earlier aliases."""
+        replies, failure = {}, None
+        for name, worker in self.workers.items():
+            try:
+                replies[name] = kube_sleep.cri_inventory(self, worker.guest)
+            except Exception as error:
+                failure = failure or error
+        sandboxes = [row for rows, _ in replies.values() for row in rows]
+        containers = [row for _, rows in replies.values() for row in rows]
+        current = self._track(sandboxes, containers)
+        if failure:
+            raise failure
+        rows = sandboxes+containers
+        require(len({row['id'] for row in rows}) == len(rows)
+                and self.cids.isdisjoint(row['podSandboxId'] for row in containers),
+                'CRI identity reused')
         if self.cache:
-            retired = {self.cache['container_id'], self.cache['sandbox_id']}
+            retired = self.cache.tasks
             require(all(row['id'] not in retired and row.get('podSandboxId') not in retired
-                        and row['labels']['io.kubernetes.pod.uid'] != self.cache['pod_uid']
-                        for row in sandboxes+containers), 'Warmup runtime reappeared')
-        return self._track(sandboxes, containers)
+                        for row in rows), 'Warmup runtime reappeared')
+        pairs = self.inventory_pairs
+        tasks = {key for pair in pairs.values() for key in pair}
+        for name, (pods, apps) in replies.items():
+            self._check_inventory(name, pods, pairs, tasks, sandbox=True)
+            self._check_inventory(name, apps, pairs, tasks, sandbox=False)
+        return current
 
     def create(self):
         """Recheck runtime absence immediately before starting the measured Job."""
         if self.cache:
             require(not any(self.inventory()), 'Residual workload before measured sleep Job')
         super().create()
-        require(not self.cache or self.job_uid != self.cache['job_uid'], 'Reused warmup Job')
+        require(not self.cache or self.job_uid != self.cache.job_uid, 'Reused warmup Job')
 
     def _remember_pod(self, pod):
         super()._remember_pod(pod)
@@ -196,16 +259,37 @@ class CachedRun(kube_sleep.SleepRun):
                 require(value == 'containerd://'+cid and kata.trace.CID.fullmatch(cid),
                         'Invalid sleep container ID')
                 self.cids.add(cid)
-        require(not self.cache or self.cache['pod_uid'] not in self.pod_names, 'Reused warmup Pod')
+        uid = pod['metadata']['uid']
+        require(not self.cache or uid not in self.cache.pairs, 'Reused warmup Pod')
+        node = pod['spec'].get('nodeName')
+        address = pod['status'].get('hostIP')
+        if node in (None, ''):
+            require(uid not in self.placements and address in (None, ''),
+                    'Sleep Pod placement lost')
+            return
+        require(isinstance(node, str) and node in self.workers
+                and self.placements.setdefault(uid, node) == node
+                and (self.workers[node].guest.ip == address
+                     or (address in (None, '') and uid not in self.confirmed_pairs)),
+                'Sleep Pod placement differs')
+        if uid in self.confirmed_pairs:
+            cid, _ = self.confirmed_pairs[uid]
+            require(all(not row.get('containerID') or row['containerID'] == 'containerd://'+cid
+                        for row in pod['status'].get('containerStatuses', [])),
+                    'Sleep identity or cleanup changed')
+        if self.retiring:
+            proof = self.retiring.workers[node]
+            require(proof['pod_uid'] == uid and pod['status']['phase'] == 'Succeeded',
+                    'Warmup identity or cleanup changed')
+            self._warmup_pod(pod, proof)
 
     def _warmup_pod(self, pod, proof):
-        self._remember_pod(pod)
         self._check_pod(pod)
         status = pod['status']
         phase = status['phase']
         expected, = self.request['spec']['template']['spec']['containers']
         qos = 'Burstable' if expected.get('resources') else 'BestEffort'
-        require(len(self.pod_names) == 1 and not pod['metadata'].get('deletionTimestamp')
+        require((self.retiring or not pod['metadata'].get('deletionTimestamp'))
                 and phase in ('Pending', 'Running', 'Succeeded')
                 and status['qosClass'] == qos, 'Warmup Pod changed or failed')
         if phase == 'Pending':
@@ -218,8 +302,7 @@ class CachedRun(kube_sleep.SleepRun):
                 and integer(container['restartCount']) == 0 and not container.get('lastState')
                 and container['imageID'] == self.reference
                 and container['image'] == self.config_digest
-                and pod['spec']['nodeName'] == self.worker_name
-                and status['hostIP'] == self.worker.ip,
+                and status['hostIP'] == self.workers[pod['spec']['nodeName']].guest.ip,
                 'Warmup container differs')
         if phase == 'Running' and set(state) == {'running'}:
             require(not proof or 'exit' not in proof, 'Warmup exit disappeared')
@@ -236,24 +319,44 @@ class CachedRun(kube_sleep.SleepRun):
         require(proof.get('exit', state) == state, 'Warmup exit changed')
         return {**proof, 'exit': state}, phase == 'Succeeded'
 
+    def _cache_poll(self, pods, proofs, ended):
+        """Accept asynchronous progress only from the same cache Pod per worker."""
+        failure = membership.remember(self, pods)
+        if failure:
+            raise failure
+        require(len(self.pod_names) == len(pods) <= len(self.workers)
+                and {p['metadata']['uid'] for p in pods} == self.pod_names.keys()
+                and len(set(self.pod_names.values())) == len(pods)
+                and len(set(self.placements.values())) == len(self.placements),
+                'Warmup Pod count or placement differs')
+        for pod in pods:
+            uid = pod['metadata']['uid']
+            proof, finished = self._warmup_pod(pod, proofs.get(uid))
+            if proof:
+                proofs[uid] = proof
+            if finished:
+                ended.add(uid)
+            else:
+                require(uid not in ended, 'Warmup success regressed')
+
     def _wait_warmup(self):
-        proof, previous = None, (0, 0)
+        proofs, ended, history = {}, set(), None
         while self._now() < self.phase_deadline:
             job = decode(self.kube('get', 'job', self.name, '-o', 'json'))
             kube_sleep.admitted_job(job, self.request, self.job_uid)
+            require(not job['spec'].get('suspend'), 'Suspended warmup Job')
+            complete = kube_job.complete(job, len(self.workers))
             pods, _ = self.pods()
-            require(len(pods) <= 1 and (pods or not self.pod_names), 'Warmup Pod count differs')
-            ended = False
-            if pods:
-                proof, ended = self._warmup_pod(pods[0], proof)
-            progress, complete = accounting(job, proof)
-            require(progress >= previous, 'Warmup Job success regressed')
-            previous = progress
+            self._cache_poll(pods, proofs, ended)
+            exits = {uid for uid, p in proofs.items() if 'exit' in p}
+            history = kube_job.successes(job, exits, history)
             if complete:
-                require(ended, 'Missing successful warmup Pod')
-                _log(self, self.workers[self.worker_name], proof)
+                require(len(ended) == len(self.workers), 'Missing successful warmup Pod')
+                by_worker = {self.placements[uid]: p for uid, p in proofs.items()}
+                for name, worker in self.workers.items():
+                    _log(self, worker, by_worker[name])
                 require(self._now() < self.phase_deadline, 'Late warmup completion')
-                return {**proof, 'job_uid': self.job_uid}
+                return Warmup(self.job_uid, by_worker)
             self._pause(min(2, max(0, self.phase_deadline-self._now())))
         raise TimeoutError('Warmup did not complete')
 
@@ -266,10 +369,15 @@ class CachedRun(kube_sleep.SleepRun):
             proof = self._wait_warmup()
         finally:
             self.phase_deadline = None
-        self.confirmed_pairs[proof['pod_uid']] = (proof['container_id'], proof['sandbox_id'])
-        self.save('warmup.json', canonical_json(proof))
-        require(self.cleanup() == 'succeeded' and set(self.pod_names) == {proof['pod_uid']}
-                and self.cids == {proof['container_id']} and self.sids == {proof['sandbox_id']},
+        self.confirmed_pairs.update(proof.pairs)
+        self.save('warmup.json', canonical_json(proof.document()))
+        self.retiring = proof
+        require(self.cleanup() == 'succeeded' and self.pod_names.keys() == proof.pairs.keys()
+                and self.cids == {cid for cid, _ in proof.pairs.values()}
+                and self.sids == {sid for _, sid in proof.pairs.values()},
                 'Warmup identity or cleanup changed')
-        self.cache = proof
+        if self.retirement_error:
+            raise self.retirement_error
+        self.cache, self.retiring = proof, None
+        self.placements.clear()
         self._select_job(self.job(warmup=False))

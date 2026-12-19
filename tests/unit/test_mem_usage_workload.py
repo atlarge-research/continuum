@@ -72,7 +72,7 @@ class Cache:
                         'status': {'id': SID, 'state': 'SANDBOX_READY', 'runtimeHandler': handler,
                                    'metadata': {**meta, 'attempt': 0}}}
         self.cleanup_pods = []
-        self.deleted = deepcopy(self.job)
+        self.deleted = deepcopy({**self.job, 'status': self.done})
         self.deleted['metadata'].update(deletionTimestamp=END, finalizers=['foregroundDeletion'])
 
     def prepare(self, log):
@@ -119,7 +119,7 @@ class MemoryWarmupTests(unittest.TestCase):
         proof, cleanup = run.save.call_args_list
         self.assertEqual([proof.args[0], cleanup.args[0]], ['warmup.json', 'warmup-cleanup.json'])
         self.assertEqual(decode_json(cleanup.args[1])['sandbox_ids'], [SID])
-        self.assertEqual((run.cache['pod_uid'], run.cache['container_id']), (POD, CID))
+        self.assertEqual(run.cache.pairs, {POD: (CID, SID)})
         self.assertIsNone(run.job_uid)
         self.assertFalse(run.attempted)
         self.assertNotEqual(run.name, name)
@@ -237,6 +237,62 @@ class MemoryWarmupTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cache.run.create()
                 cache.run.kube.assert_not_called()
+
+    def test_regressed_completion_still_deletes_by_uid_and_checks_absence(self):
+        """Deletion must proceed even if the authorized Job lost its completed status."""
+        for index in (5, 6):
+            for problem in ('failed', 'suspended'):
+                cache = Cache()
+                cache.prepare(LOG)
+                replies = list(cache.run.kube.side_effect)
+                job = decode_json(replies[index])
+                if problem == 'failed':
+                    job['status']['failed'] = 1
+                else:
+                    job['spec']['suspend'] = True
+                replies[index] = canonical_json(job)
+                cache.run.kube.side_effect = replies
+                with self.subTest(index=index, problem=problem), self.assertRaises(ValueError):
+                    cache.run.warmup()
+                deletion = cache.run.kube.call_args_list[6]
+                self.assertEqual(deletion.args[0], 'delete')
+                options = decode_json(deletion.kwargs['payload'])
+                self.assertEqual(options['preconditions']['uid'], JOB)
+                self.assertEqual(cache.run.save.call_args.args[0], 'warmup-cleanup.json')
+                self.assertIsNone(cache.run.cache)
+
+    def test_terminating_warmup_pod_keeps_its_verified_exit(self):
+        """A foreground deletion timestamp can coexist with the original successful exit."""
+        for change in (None, 'phase', 'exit'):
+            cache = Cache()
+            last = deepcopy(cache.ended)
+            last['metadata']['deletionTimestamp'] = END
+            if change == 'phase':
+                last['status']['phase'] = 'Failed'
+            elif change == 'exit':
+                app, = last['status']['containerStatuses']
+                app['state']['terminated']['exitCode'] = 1
+            cache.cleanup_pods.append([last])
+            if change:
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    cache.warm()
+                self.assertIsNone(cache.run.cache)
+            else:
+                cache.warm()
+                self.assertEqual(cache.run.cache.job_uid, JOB)
+
+    def test_warmup_placement_remains_bound_until_deletion(self):
+        """The last Pod read cannot replace or remove the known worker or address."""
+        for node, ip in (('other', '192.0.2.2'), ('', ''), ('cloud2', ''), ('cloud2', '192.0.2.3')):
+            with self.subTest(node=node, ip=ip):
+                cache = Cache()
+                last = deepcopy(cache.ended)
+                last['spec']['nodeName'] = node
+                last['status']['hostIP'] = ip
+                cache.cleanup_pods.append([last])
+                with self.assertRaisesRegex(ValueError, 'placement'):
+                    cache.warm()
+                self.assertIsNone(cache.run.cache)
 
     def test_late_replacement_seen_only_during_cleanup(self):
         """An additional Pod rules out even a cleanly removed warmup."""

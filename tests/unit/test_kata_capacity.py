@@ -236,6 +236,18 @@ class CapacitySnapshotTests(unittest.TestCase):
             run.sample(1+len(assigned), 0)
         return run.observations[-1]
 
+    def test_wrong_placement_in_either_of_the_two_reads(self):
+        """One late assignment is allowed only on the designated worker."""
+        self.current.worker.ip = '192.0.2.2'
+        self.pending['spec']['nodeName'] = 'another'
+        with self.assertRaisesRegex(ValueError, 'placement'):
+            self.observe([self.running])
+        del self.pending['spec']['nodeName']
+        late = self.pod(3)
+        late['status']['hostIP'] = '192.0.2.3'
+        with self.assertRaisesRegex(ValueError, 'placement'):
+            self.observe([self.running, late])
+
     def test_worker_only_assignment_is_not_background(self):
         """Newly assigned work invalidates this poll, even if all slots are occupied."""
         late = self.pod(5)
@@ -372,8 +384,9 @@ class CapacityCleanupTests(unittest.TestCase):
             self.elapsed = when
             return lingering_pods, str(index)
 
-        def inventory(current):
+        def inventory(current, guest):
             self.assertIs(current, run)
+            self.assertIs(guest, run.worker)
             _, _, when, sandboxes, containers = polls[run.pods.call_count-1]
             self.elapsed = when
             return sandboxes, containers

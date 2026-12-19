@@ -147,53 +147,6 @@ def _count(value):
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def job_complete(record, count):
-    """Distinguish a count awaiting confirmation from a completed, failed or deleted Job."""
-    require(record is not None and not record['metadata'].get('deletionTimestamp'),
-            'Job disappeared or is terminating')
-    status = record.get('status', {})
-    active, succeeded, failed, ready = (
-        status.get(key, 0) for key in ('active', 'succeeded', 'failed', 'ready'))
-    require(all(_count(value) and value <= count
-                for value in (active, succeeded, failed, ready)), 'invalid Job counts')
-    uncounted = status.get('uncountedTerminatedPods', {})
-    pending = uncounted.get('succeeded', [])
-    require(isinstance(pending, list) and all(shared._uid(uid) for uid in pending)
-            and len(set(pending)) == len(pending) and uncounted.get('failed', []) == []
-            and ready <= active and active+succeeded+len(pending) <= count,
-            'failed or inconsistent Job accounting')
-    conditions = status.get('conditions', [])
-    require(isinstance(conditions, list)
-            and len({row['type'] for row in conditions}) == len(conditions)
-            and all(row['status'] in ('True', 'False', 'Unknown') for row in conditions),
-            'invalid Job conditions')
-    positive = [row['type'] for row in conditions if row['status'] == 'True']
-    require(not failed and positive in ([], ['Complete']), 'Job failed or inconsistent')
-    if not positive:
-        return False
-    require(succeeded == count, 'Job completion counts differ')
-    return True
-
-
-def _successes(record, rows, prior=None):
-    """The Pod read can be ahead of the Job, but it must cover its known successes."""
-    previous, pending, retired, history = prior or (0, set(), set(), [])
-    status = record.get('status', {})
-    count = status.get('succeeded', 0)
-    current = set(status.get('uncountedTerminatedPods', {}).get('succeeded', []))
-    completed = {p['metadata']['uid'] for p in rows if p['status']['phase'] == 'Succeeded'}
-    transferred = pending-current
-    # The Job has no UIDs for counted successes. A newly uncounted Pod cannot
-    # explain any earlier tally. These candidate sets are nested as Pods finish.
-    history = [(n, candidates-current) for n, candidates in history]
-    if count > previous:
-        history.append((count, completed-current))
-    require(count >= previous+len(transferred) and not retired.intersection(current)
-            and current <= completed and all(n <= len(candidates) for n, candidates in history),
-            'Job and Pod success accounting differs')
-    return count, current, retired | transferred, history
-
-
 def _owned_cri(row, name, token, identities):
     """Match either native CRI inventory, including late objects after API deletion."""
     metadata = row.get('metadata', {})
@@ -863,16 +816,17 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         created = decode(raw)
         self.check_job(created)
         self.uid = created['metadata']['uid']
-        require(not job_complete(created, self.count), 'Job completed before its first poll')
-        successes = _successes(created, [])
+        require(not kube_job.complete(created, self.count), 'Job completed before its first poll')
+        successes = kube_job.successes(created, set())
         last_incomplete = before
         while self._now() < self.deadline:
             poll_before = self._stamp('poll_before_ns')
             final = self.get_job()
-            done = job_complete(final, self.count)
+            done = kube_job.complete(final, self.count)
             rows = self.pods()
             poll_after = self._stamp('poll_after_ns')
-            successes = _successes(final, rows, successes)
+            completed = {p['metadata']['uid'] for p in rows if p['status']['phase'] == 'Succeeded'}
+            successes = kube_job.successes(final, completed, successes)
             if done:
                 require(len(rows) == self.count
                         and all(pod['status']['phase'] == 'Succeeded' for pod in rows),

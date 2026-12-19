@@ -212,10 +212,9 @@ def check_job(record, expected, uid=None):
     identifier = admitted_job(record, expected, uid)
     status = record.get('status', {})
     uncounted = status.get('uncountedTerminatedPods', {})
-    terminal = {row['type'] for row in status.get('conditions', []) if row['status'] == 'True'}
-    require(not record['metadata'].get('deletionTimestamp') and not record['spec'].get('suspend')
-            and not any(status.get(k) or uncounted.get(k) for k in ('failed', 'succeeded'))
-            and not terminal & {'Failed', 'Complete', 'Suspended'},
+    require(not kube_job.complete(record, expected['spec']['parallelism'])
+            and not record['spec'].get('suspend')
+            and not status.get('succeeded') and not uncounted.get('succeeded'),
             'Sleep Job is deleting, suspended or terminal')
     return identifier
 
@@ -277,10 +276,10 @@ def route_failures(pods):
     return [{'pod_uid': uid, 'reasons': sorted(reasons)} for uid, reasons in failures.items()]
 
 
-def cri_inventory(run):
+def cri_inventory(run, guest):
     """Require enough identity to classify each row before checking runtime absence."""
     def read(operation, key):
-        raw = run.command(run.worker, ('sudo', '-n', 'crictl', *operation, '-o', 'json'),
+        raw = run.command(guest, ('sudo', '-n', 'crictl', *operation, '-o', 'json'),
                           stream_limit=PAGE_BYTES)
         rows = decode(raw).get(key)
         require(isinstance(rows, list) and all(kata.trace.CID.fullmatch(row['id']) for row in rows)
@@ -296,17 +295,26 @@ def cri_inventory(run):
                 require(kata.trace.CID.fullmatch(row['podSandboxId']), 'Invalid sandbox reference')
         return rows
 
-    return read(('pods',), 'items'), read(('ps', '-a'), 'containers')
+    sandboxes = read(('pods',), 'items')
+    try:
+        return sandboxes, read(('ps', '-a'), 'containers')
+    except Exception:
+        run._track(sandboxes, [])
+        raise
+
+
+def job_labels(labels, namespace, name, uid):
+    """Match either Kubernetes controller label or the Job name in its namespace."""
+    return ((uid is not None and any(labels.get(k) == uid
+             for k in ('controller-uid', 'batch.kubernetes.io/controller-uid')))
+            or (namespace == 'default' and any(
+                labels.get(k) == name for k in ('job-name', 'batch.kubernetes.io/job-name'))))
 
 
 def candidate_labels(run, labels, namespace):
     """Recognize even a partially labelled Pod before checking its exact ownership."""
     return (labels.get('continuum.io/run') == run.directory.name
-            or (run.job_uid is not None and any(
-                labels.get(k) == run.job_uid
-                for k in ('controller-uid', 'batch.kubernetes.io/controller-uid')))
-            or (namespace == 'default' and any(
-                labels.get(k) == run.name for k in ('job-name', 'batch.kubernetes.io/job-name'))))
+            or job_labels(labels, namespace, run.name, run.job_uid))
 
 
 def owned_cri(run, sandboxes, containers):
@@ -386,8 +394,9 @@ class SleepRun(kata._Run):
             return None
         record = decode(raw)
         if identity_only:
-            return job_identity(record, self.request, self.job_uid)
-        check_job(record, self.request, self.job_uid)
+            job_identity(record, self.request, self.job_uid)
+        else:
+            check_job(record, self.request, self.job_uid)
         return record
 
     def create(self):
@@ -415,12 +424,9 @@ class SleepRun(kata._Run):
                 'Sleep Pod name changed for a known UID')
 
     def _check_pod(self, pod):
-        """Check scheduler placement and keep the first reported application identity."""
+        """Check scheduler constraints and keep the first reported application identity."""
         check_controller(pod['metadata'], self.name, self.job_uid)
         spec, status = pod['spec'], pod['status']
-        require(spec.get('nodeName') in (None, '', self.worker_name)
-                and (not status.get('hostIP') or status['hostIP'] == self.worker.ip),
-                'Sleep Pod placement differs')
         check_pod_spec(spec, self.request['spec']['template']['spec'])
         containers = status.get('containerStatuses', [])
         require(len(containers) <= 1, 'Multiple sleep application statuses')
@@ -434,7 +440,7 @@ class SleepRun(kata._Run):
 
     def inventory(self):
         """Track all owned generations and return the currently visible objects."""
-        return self._track(*cri_inventory(self))
+        return self._track(*cri_inventory(self, self.worker))
 
     def _track(self, sandboxes, containers):
         sids, cids = owned_cri(self, sandboxes, containers)
