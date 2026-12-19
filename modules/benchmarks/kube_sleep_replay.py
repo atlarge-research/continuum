@@ -5,7 +5,7 @@
 from pathlib import Path
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_sleep, kube_sleep_cache, kube_sleep_runtime
+from modules.benchmarks import kube_headroom, kube_sleep, kube_sleep_cache, kube_sleep_runtime
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
@@ -27,7 +27,8 @@ class StoredWorkerMixin:
         super().__init__(Path(inputs.token), None, inputs.controller, worker, inputs.reference,
                          inputs.config_digest, hashes, collector, owner,
                          runtime=software.config['runtime'],
-                         snapshotter=software.config['runtime_filesystem'])
+                         snapshotter=software.config['runtime_filesystem'],
+                         size=kube_headroom.worker_size(inputs.experiment.benchmark.config['pods']))
         self.inputs = inputs
         self.commands = StoredCommands(inputs)
         self.elapsed = 0.0

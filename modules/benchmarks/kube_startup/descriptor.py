@@ -10,34 +10,30 @@ from modules.benchmarks.empty.descriptor import IMAGE_PIN as RUNC_IMAGE
 from modules.benchmarks.empty_kata.descriptor import IMAGE_PIN as KATA_IMAGE
 from resource_manager.owned_plan import ModuleInvocation
 
-PODS = 100
-SLEEP_SECONDS = 180
+SLEEP_SECONDS = {25: 60, 100: 180}
 IMAGE_PINS = {'runc': RUNC_IMAGE, 'kata-qemu': KATA_IMAGE, 'kata-fc': KATA_IMAGE}
 
 
-def protocol(runtime):
-    """Select the supported workload independently of any recorded result."""
+def resolve_options(options, path, key):
+    """Match the sleep interval, runtime and image to a supported startup workload."""
+    values = {name: value for name, value in options.items() if name != 'image_pins'}
+    runtime, pods = values.get('runtime'), values.get('pods')
     if not isinstance(runtime, str) or runtime not in IMAGE_PINS:
         raise ValueError('kube_startup requires runc, kata-qemu or kata-fc')
-    return {'runtime': runtime, 'pods': PODS, 'sleep_time': SLEEP_SECONDS}
-
-
-def resolve_options(options, path, key):
-    """Require the fixed sleep interval and the recovered image leaf and configuration."""
-    values = {name: value for name, value in options.items() if name != 'image_pins'}
-    expected = protocol(values.get('runtime'))
+    if not isinstance(pods, int) or pods not in SLEEP_SECONDS:
+        raise ValueError('kube_startup requires 25 or 100 Pods')
+    expected = {'runtime': runtime, 'pods': pods, 'sleep_time': SLEEP_SECONDS[pods]}
     if 'runtime_filesystem' in values:
-        if (values['runtime'], values['runtime_filesystem']) != ('kata-qemu', 'devmapper'):
-            raise ValueError('Only QEMU startup can override its snapshotter with devmapper')
+        if (runtime, pods, values['runtime_filesystem']) != ('kata-qemu', 100, 'devmapper'):
+            raise ValueError('Only 100-Pod QEMU startup can select devmapper')
         expected['runtime_filesystem'] = 'devmapper'
-    if (values != expected
-            or not all(isinstance(values[k], int) for k in ('pods', 'sleep_time'))):
-        raise ValueError('kube_startup requires 100 Pods with a 180-second sleep')
+    if values != expected or not isinstance(values['sleep_time'], int):
+        raise ValueError('kube_startup requires 25 Pods for 60 seconds or 100 for 180 seconds')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {name: dict(pin) if isinstance(pin, Mapping) else pin for name, pin in pins.items()}
     pins = resolve_image_pins(pins, path, key+'.image_pins', {'worker'})
-    if pins['worker'] != IMAGE_PINS[values['runtime']]:
+    if pins['worker'] != IMAGE_PINS[runtime]:
         raise ValueError('kube_startup requires the recovered empty image')
     return {**values, 'image_pins': pins}
 

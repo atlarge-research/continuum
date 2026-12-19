@@ -37,7 +37,7 @@ REDPLANET = SleepImage(
     30, b'Start the application\nEnd the application\n')
 
 
-def planned_scope(experiment, plan, *, descriptor, runtime, memory):
+def planned_scope(experiment, plan, *, descriptor, runtime, memory, cores=8):
     """Admit a fresh exact two-guest topology with the supported stock scheduler settings."""
     selection = experiment.benchmark
     require(selection is not None and selection.descriptor.name == descriptor.name,
@@ -53,8 +53,9 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory):
             and experiment.run.required_prior_phase is None
             and not experiment.run.prepare_for_resume, 'Expected fresh pinned Jammy QEMU')
     resources = experiment.infrastructure.resources
-    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == 8
-            and vm.spec.cpu_quota == 1 for vm in resources), 'Expected two eight-core cloud VMs')
+    require(len(resources) == 2 and all(vm.tier == 'cloud' and vm.spec.cores == cores
+            and vm.spec.cpu_quota == 1 for vm in resources),
+            'Expected two full-quota cloud VMs with the selected core count')
     controller, = (vm for vm in resources if vm.tags.get('role') == 'controller')
     worker, = (vm for vm in resources if vm.tags.get('role') == 'worker')
     require((controller.spec.memory_gb, worker.spec.memory_gb) == memory,

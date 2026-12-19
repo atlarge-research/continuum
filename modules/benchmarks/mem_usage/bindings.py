@@ -6,7 +6,6 @@ from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep import REDPLANET, check_attempt
-from modules.benchmarks.mem_usage.measurement import PODS
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.software.kube_kata.storage import verify_snapshotters
 
@@ -99,10 +98,11 @@ def check_task_absence(run):
 
 def _measured_pods(run, pods, pairs):
     """Match both native IDs of every measured Pod, excluding all warmup identities."""
+    count = run.request['spec']['parallelism']
     by_uid = {p['metadata']['uid']: p for p in pods}
     identifiers = {key for cid, sid in pairs.values() for key in (cid, sid)}
-    require(len(pods) == len(by_uid) == PODS and by_uid.keys() == pairs.keys()
-            and len(identifiers) == 2*PODS
+    require(len(pods) == len(by_uid) == count and by_uid.keys() == pairs.keys()
+            and len(identifiers) == 2*count
             and run.cids == {cid for cid, _ in pairs.values()}
             and run.sids == {sid for _, sid in pairs.values()}
             and run.cache['container_id'] not in identifiers
@@ -172,14 +172,14 @@ class RuncBindings:
         self.runtime = common
 
     def verify(self, pods, pairs):
-        """Bind exactly 100 distinct observed Pods and their 200 tasks on one boot."""
+        """Bind both tasks of every measured Pod on one boot."""
         run = self.run
         require(run.runtime == 'runc', 'Expected the default runc route')
         by_uid = _measured_pods(run, pods, pairs)
         route(run, self.pause)
         applications, sandboxes = {}, {}
         uids = sorted(pairs)
-        for start in range(0, PODS, 10):
+        for start in range(0, len(uids), 10):
             group = uids[start:start+10]
             cids = [pairs[uid][0] for uid in group]
             _, rows, _ = kata.live_bindings(run.command, run.worker, cids, run.boot, run.reference,
@@ -238,7 +238,7 @@ class KataBindings:
         if (run.runtime, run.snapshotter) == ('kata-qemu', 'devmapper'):
             require(pool is not None, 'Missing QEMU cache pool')
         uids = sorted(pairs)
-        for start in range(0, PODS, 8):
+        for start in range(0, len(uids), 8):
             group = uids[start:start+8]
             cids = [pairs[uid][0] for uid in group]
             digest, rows, observed = kata.live_bindings(

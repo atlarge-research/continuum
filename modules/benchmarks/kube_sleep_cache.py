@@ -1,9 +1,10 @@
 """Verify and retire a single cache Pod before a measured sleep Job on the same worker."""
 
 import base64
+from dataclasses import dataclass
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_sleep
+from modules.benchmarks import kube_headroom, kube_sleep
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
@@ -83,9 +84,11 @@ def _termination(state, proof, seconds):
             and end-start >= seconds*10**9, 'Warmup exit or duration differs')
 
 
+@dataclass(kw_only=True)
 class CachedRun(kube_sleep.SleepRun):
     """Require one completed cache Job and native absence before the measured Job."""
 
+    size: kube_headroom.WorkerSize = kube_headroom.FULL
     sleep_image = kube_sleep.REDPLANET
 
     def job(self, *, warmup):

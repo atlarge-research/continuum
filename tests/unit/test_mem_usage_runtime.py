@@ -19,7 +19,7 @@ from infrastructure.pinned_image_registry import OwnedRegistry, SharedRegistry
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json
-from modules.benchmarks import execution, kube_sleep, result_bundle
+from modules.benchmarks import execution, kube_headroom, kube_sleep, result_bundle
 from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
@@ -63,8 +63,9 @@ def prepared(root, shared=False, *, arm='runc', case=None, profile=None, **chang
         path = root/'.continuum/configs/profiles'/key/(name+'.yaml')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({'schema_version': 1, **document}))
+    source = case if isinstance(case, Path) else PROJECT/((case or CASES[arm])+'.yaml')
     with patch.dict(os.environ, {'HOME': str(root)}):
-        return prepare_lock(resolve_experiment(PROJECT/((case or CASES[arm])+'.yaml')))
+        return prepare_lock(resolve_experiment(source))
 
 
 def _staged(pin, registry):
@@ -120,6 +121,8 @@ class Wire:
         self.deployment = SimpleNamespace(bindings=guests, ssh_key=self.root/'unused',
                                           known_hosts=self.root/'guest_known_hosts')
         self.nodes = [_node(g) for g in guests]
+        self.total_kib = 64*1024**2
+        self.available = 60000000
         hashes, ref, owner = {}, '', ''
         if arm != 'runc':
             jaeger, = (i for i in software.images if i.role == 'jaeger')
@@ -132,7 +135,8 @@ class Wire:
                 'metadata': {'uid': str(UUID(int=88)), 'name': arm}, 'handler': arm}
         self.run = self.run_class(self.root, None, *guests, self.staged[0].immutable_ref,
             pin.expected_config_digest, hashes, ref, owner, runtime=arm, boot=BOOT,
-            snapshotter=self.locked.experiment.software[0].config['runtime_filesystem'])
+            snapshotter=self.locked.experiment.software[0].config['runtime_filesystem'],
+            size=kube_headroom.worker_size(self.locked.experiment.benchmark.config['pods']))
         self.cache = Cache(self.run, pause=self.staged[1].immutable_ref)
         self.group = self.group_class(self.run)
         worker = Worker if arm == 'runc' else KataWorker
@@ -140,7 +144,6 @@ class Wire:
         self.native.cleaned = True
         self.created, self.deleted, self.windows = [], [], []
         self.active, self.completed = None, False
-        self.available = 60000000
         self.late_warmup = None
         self.residual = None
         self.flannel = {'metadata': {'namespace': 'kube-flannel', 'uid': str(UUID(int=45)),
@@ -240,7 +243,7 @@ class Wire:
         if args[-1] == '/proc/sys/kernel/random/boot_id':
             return (BOOT+'\n').encode()
         if args[-1] == '/proc/meminfo':
-            return f'MemTotal: {64*1024**2} kB\nMemAvailable: {self.available} kB\n'.encode()
+            return f'MemTotal: {self.total_kib} kB\nMemAvailable: {self.available} kB\n'.encode()
         raise AssertionError(args)
 
     def _worker(self, args, data, timeout):

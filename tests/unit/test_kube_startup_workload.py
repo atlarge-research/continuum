@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from modules.benchmarks import kube_best_effort, kube_sleep
+from modules.benchmarks import kube_best_effort, kube_headroom, kube_sleep
 from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.kube_startup import workload
 from tests.unit.test_kata_capacity import admitted_job
@@ -31,8 +31,9 @@ class StartupJobTests(unittest.TestCase):
                 kube_sleep.check_job(record, request)
 
     def test_cache_and_measured_are_distinct_burstable_jobs(self):
-        run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), reference='pinned',
-                              worker_name='cloud2', runtime='runc', snapshotter='overlayfs')
+        run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), size=kube_headroom.FULL,
+                              reference='pinned', worker_name='cloud2', runtime='runc',
+                              snapshotter='overlayfs')
         names = set()
         for warmup, n, cpu, seconds in [(True, 1, '4', '30'), (False, 100, '50m', '180')]:
             request = workload.request(run, warmup=warmup)
@@ -78,8 +79,9 @@ class StartupJobTests(unittest.TestCase):
     def test_kata_uses_the_archived_cache_duration_with_the_same_requests(self):
         for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'),
                                     ('kata-fc', 'devmapper')):
-            run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), reference='pinned',
-                worker_name='cloud2', runtime=runtime, snapshotter=filesystem)
+            run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), size=kube_headroom.FULL,
+                                  reference='pinned', worker_name='cloud2', runtime=runtime,
+                                  snapshotter=filesystem)
             for warmup, n, cpu, seconds in [(True, 1, '4', '10'), (False, 100, '50m', '180')]:
                 policy = workload.request(run, warmup=warmup)['spec']
                 self.assertEqual((policy['completions'], policy['parallelism']), (n, n))
@@ -97,9 +99,11 @@ CAPACITY = 65843492*1024
 DIGEST = IMAGE_PIN['config_digest']
 
 
-def burstable(record, sandbox, *, warmup, kata=False):
-    """Apply the reported CRI and OCI fields for the 64 GiB worker."""
-    shares, seconds = (4096, '10' if kata else '30') if warmup else (51, '180')
+def burstable(record, sandbox, *, warmup, kata=False, small=False):
+    """Supply the effective CRI and OCI settings independently of the Job generator."""
+    shares = (2048 if small else 4096) if warmup else 51
+    seconds = ('10' if kata else '30') if warmup else ('60' if small else '180')
+    oom = 969 if small else 993
     for native in (record, sandbox):
         info = native['info']
         info['config']['linux']['resources']['cpu_shares'] = shares
@@ -109,10 +113,10 @@ def burstable(record, sandbox, *, warmup, kata=False):
     if kata:
         app['runtimeSpec']['process']['args'] = KATA_COMMAND.copy()
     app['config']['envs'] = [{'key': 'SLEEP_TIME', 'value': seconds}]
-    app['config']['linux']['resources']['oom_score_adj'] = 993
-    app['runtimeSpec']['process'].update(oomScoreAdj=993, env=['SLEEP_TIME='+seconds])
+    app['config']['linux']['resources']['oom_score_adj'] = oom
+    app['runtimeSpec']['process'].update(oomScoreAdj=oom, env=['SLEEP_TIME='+seconds])
     app['runtimeSpec']['linux']['resources']['cpu']['shares'] = shares
-    record['status']['resources']['linux'].update(cpuShares=str(shares), oomScoreAdj='993')
+    record['status']['resources']['linux'].update(cpuShares=str(shares), oomScoreAdj=str(oom))
     pause = sandbox['info']['runtimeSpec']
     pause['process']['oomScoreAdj'] = -998
     pause['annotations']['io.kubernetes.cri.sandbox-cpu-shares'] = str(shares)
@@ -131,7 +135,7 @@ class StartupBindingTests(unittest.TestCase):
     def check(self, warmup=False, capacity=CAPACITY):
         workload.check_binding(self.app, self.sandbox, self.containers, DIGEST,
                                runtime='runc', snapshotter='overlayfs', warmup=warmup,
-                               memory_bytes=capacity)
+                               size=kube_headroom.FULL, memory_bytes=capacity)
 
     def test_phase_and_qos_are_not_inferred_from_matching_specs(self):
         with self.assertRaises(ValueError):

@@ -136,7 +136,7 @@ class StartupCacheTests(unittest.TestCase):
 
 
 class StartupGroup(Group):
-    """Use a real selected Job, controller UID and 100 different worker containers."""
+    """Use a real selected Job, controller UID and distinct worker containers."""
 
     def __init__(self, run):
         super().__init__(run)

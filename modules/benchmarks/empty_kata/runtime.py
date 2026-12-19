@@ -577,10 +577,10 @@ class _Run:
                  if row['metadata']['name'] == name)
         assigned = [row for row in json.loads(self.kube('get', 'pods', '--all-namespaces',
                     '-o', 'json'))['items'] if row['spec'].get('nodeName') == name]
-        checked = kube_headroom.for_hundred(node, assigned)
+        checked = kube_headroom.for_worker(node, assigned, kube_headroom.FULL)
         memory = self.command(self.worker, ('cat', '/proc/meminfo')).decode()
         available, = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', memory, re.MULTILINE)
-        trace.require(int(available)*1024 >= kube_headroom.MEMORY_BYTES,
+        trace.require(int(available)*1024 >= kube_headroom.FULL.request_bytes,
                       'Worker available memory is below the selected request footprint')
         self.save('worker-capacity.json', canonical_json({**checked, 'meminfo': memory,
             'scope': 'current admission headroom only; actual Kata memory remains observed'}))

@@ -78,7 +78,7 @@ def _check_kata(run):
     run.collector()
 
 
-def _node(guest, node):
+def _node(guest, node, size):
     """Bind the QEMU guest UUID in live runs and retain each observed identity."""
     meta, status = node['metadata'], node['status']
     info = status['nodeInfo']
@@ -98,7 +98,9 @@ def _node(guest, node):
             'Memory guest identity differs')
     capacity = status['capacity']
     memory = kube_headroom.quantity(capacity['memory'], 'memory')
-    require(capacity['cpu'] == '8' and 60*1024**3 <= memory <= 64*1024**3
+    # Allow for guest kernel reservations, as in the original 60–64 GiB range.
+    expected = size.memory_gib*1024**3
+    require(capacity['cpu'] == str(size.cores) and expected*15//16 <= memory <= expected
             and info['architecture'] == 'amd64' and info['operatingSystem'] == 'linux'
             and info['osImage'].startswith('Ubuntu 22.04')
             and info['kubeletVersion'] == info['kubeProxyVersion']
@@ -117,7 +119,7 @@ def nodes(run):
     values = {}
     for guest in (run.controller, run.worker):
         node, = (n for n in body['items'] if n['metadata']['name'] == shared._hostname(guest))
-        values[guest.vm_id] = _node(guest, node)
+        values[guest.vm_id] = _node(guest, node, run.size)
     first, last = values[run.controller.vm_id], values[run.worker.vm_id]
     require(first['uid'] != last['uid']
             and all(first['info'][k] != last['info'][k] for k in ('systemUUID', 'bootID'))
@@ -147,11 +149,11 @@ def headroom(run, pause, role):
     assigned, version = run.assigned()
     require(all(pod['spec']['nodeName'] == run.worker_name for pod in assigned),
             'Worker assignment differs')
-    checked = kube_headroom.for_hundred(node, assigned)
+    checked = kube_headroom.for_worker(node, assigned, run.size)
     memory = run.command(run.worker, ('/usr/bin/cat', '/proc/meminfo')).decode()
     total = measurement.memory_kib(memory, 'MemTotal')
     require(total*1024 == run.node_identities[run.worker.vm_id]['memory_bytes']
-            and measurement.memory_kib(memory, 'MemAvailable')*1024 >= kube_headroom.MEMORY_BYTES,
+            and measurement.memory_kib(memory, 'MemAvailable')*1024 >= run.size.request_bytes,
             'Worker memory or current headroom differs')
     run.save(role, canonical_json({'boot_id': run.boot, 'worker': run.worker_name,
         'total_kib': total, 'worker_list_version': version,

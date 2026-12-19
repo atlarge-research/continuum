@@ -93,6 +93,7 @@ def fixture(arm='kata-qemu'):
     hashes = {**qemu.HASHES, kata.FC_EXECUTABLE: kata.FIRECRACKER_SHA256}
     run = SimpleNamespace(worker=SimpleNamespace(uuid=str(UUID(int=3))), runtime=arm,
         boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
+        request={'spec': {'parallelism': 100}},
         snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs',
         cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))},
         hashes=hashes, software_owner='software.module:stock', cache_pool=None)

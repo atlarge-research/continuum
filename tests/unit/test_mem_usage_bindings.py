@@ -141,6 +141,7 @@ class MemoryBindingTests(unittest.TestCase):
         self.pods = measured_pods()
         self.run_state = SimpleNamespace(worker=object(), runtime='runc', snapshotter='overlayfs',
             boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
+            request={'spec': {'parallelism': 100}},
             cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))})
         self.worker = Worker(self.run_state, self.pods)
         self.run_state.check_measured = partial(MemoryRun.check_measured, self.run_state)

@@ -7,7 +7,7 @@ from modules.benchmarks.analysis import integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_cache import CachedRun, WARMUP_LIMIT
 from modules.benchmarks.kube_startup import timing
-from modules.benchmarks.kube_startup.descriptor import PODS, SLEEP_SECONDS
+from modules.benchmarks.kube_startup.descriptor import SLEEP_SECONDS
 from modules.benchmarks.mem_usage import bindings as worker_bindings
 
 REQUEST_BYTES = 500*1024**2
@@ -34,16 +34,17 @@ def request(run, *, warmup):
     phase = 'warmup' if warmup else 'measured'
     labels = {'continuum.io/run': token, 'continuum.io/phase': phase}
     job = kube_sleep.job('startup-'+phase+'-'+token, labels, run.worker_name, run.reference,
-                         runtime=run.runtime, pods=1 if warmup else PODS,
-                         seconds=image.cache_seconds if warmup else SLEEP_SECONDS,
+                         runtime=run.runtime, pods=1 if warmup else run.size.pods,
+                         seconds=image.cache_seconds if warmup else SLEEP_SECONDS[run.size.pods],
                          deadline=WARMUP_LIMIT if warmup else 900)
     app, = job['spec']['template']['spec']['containers']
-    app['resources'] = {'requests': {'cpu': '4' if warmup else '50m', 'memory': '500Mi'}}
+    cpu = str(run.size.cores//2) if warmup else '50m'
+    app['resources'] = {'requests': {'cpu': cpu, 'memory': '500Mi'}}
     return job
 
 
 def check_binding(record, sandbox, containers, config_digest, *, runtime, snapshotter, warmup,
-                  memory_bytes):
+                  size, memory_bytes):
     """Compare the live settings with the phase and the worker's reported memory capacity."""
     image = _image(runtime, snapshotter)
     kube_kata_bindings.check_specs(record, sandbox, containers, config_digest,
@@ -51,11 +52,11 @@ def check_binding(record, sandbox, containers, config_digest, *, runtime, snapsh
     # Kubernetes 1.27 scales the OOM score to the requested fraction of Node memory.
     require(integer(memory_bytes) >= REQUEST_BYTES, 'Worker memory below startup request')
     oom = max(3, min(999, 1000-1000*REQUEST_BYTES//memory_bytes))
-    shares = (4000 if warmup else 50)*1024//1000
+    shares = size.cores//2*1024 if warmup else 50*1024//1000
     kube_kata_bindings.check_resources(record, sandbox, shares=shares, oom=oom)
     require(sandbox['info']['runtimeSpec']['process']['oomScoreAdj'] == -998,
             'Startup pause OOM priority differs')
-    seconds = image.cache_seconds if warmup else SLEEP_SECONDS
+    seconds = image.cache_seconds if warmup else SLEEP_SECONDS[size.pods]
     kube_sleep.check_sleep(record, str(seconds), image=image)
 
 
@@ -96,14 +97,14 @@ class StartupRun(CachedRun):
                     'Startup cache snapshot or options differ')
         check_binding(record, sandbox, {k: v['container'] for k, v in bindings.items()},
                       self.config_digest, runtime=self.runtime,
-                      snapshotter=self.snapshotter, warmup=True,
+                      snapshotter=self.snapshotter, size=self.size, warmup=True,
                       memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
         return record, sandbox
 
     def check_measured(self, record, sandbox, containers):
         """Check measured shares and sleep against the original worker capacity."""
         check_binding(record, sandbox, containers, self.config_digest, runtime=self.runtime,
-                      snapshotter=self.snapshotter, warmup=False,
+                      snapshotter=self.snapshotter, size=self.size, warmup=False,
                       memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
 
     def stamp(self):

@@ -14,14 +14,15 @@ from tests.unit.test_mem_usage_workload import Cache
 
 
 class Group:
-    """Supply one hundred admitted, assigned sleep Pods and their attempt-zero records."""
+    """Supply all requested sleep Pods and their attempt-zero records."""
 
     def __init__(self, run):
         request = run.job(warmup=False)
         self.job = admitted_job(request, str(UUID(int=4)))
-        self.job['status'] = {'active': 100, 'ready': 100}
+        count = request['spec']['parallelism']
+        self.job['status'] = {'active': count, 'ready': count}
         self.pods, self.sandboxes, self.apps = [], [], []
-        for i in range(100):
+        for i in range(count):
             self._add(run, i)
 
     def _add(self, run, index):

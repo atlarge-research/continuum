@@ -32,8 +32,8 @@ class PagedWire(StartupWire):
             return reply
         reply = super()._read_api(args)
         if self.active == self.group.job and self.lists == 2 and reply['kind'] == 'PodList':
-            self.remainder = {**reply, 'items': reply['items'][99:]}
-            reply['items'] = reply['items'][:99]
+            self.remainder = {**reply, 'items': reply['items'][-1:]}
+            reply['items'] = reply['items'][:-1]
             reply['metadata'] = {**reply['metadata'], 'continue': 'next'}
         return reply
 
@@ -172,6 +172,42 @@ class StartupReplayTests(MovedResult):
             report = replay(self.root)
         self.assertEqual(report['status'], 'held')
         self.assertNotIn('measurement', report)
+
+
+class SmallStartupReplayTests(MovedResult):
+    """Recover the small workload from the lock before validating the cache and native pairs."""
+
+    reader = staticmethod(replay)
+
+    def test_paged_small_runs_verify_node_sizing_and_every_native_batch(self):
+        for arm in ('runc', 'kata-qemu', 'kata-fc'):
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp:
+                self.move(PagedWire(Path(tmp), arm=arm, small=True))
+                report = replay(self.root)
+                self.assertEqual(report['status'], 'startup_observation_verified', report)
+                self.assertEqual(len(report['measurement']['pairs']), 25)
+                self.assertEqual(canonical_json(report['measurement']), self.raw('startup.json'))
+                role = self.stream('get', 'nodes', index=-1)
+                nodes = decode_json(self.raw(role))
+                nodes['items'][0]['status']['capacity']['cpu'] = '8'
+                self.reject(role, canonical_json(nodes))
+                role = self.stream('ps', index=-2)
+                cri = decode_json(self.raw(role))
+                self.assertEqual(len(cri['containers']), 25)
+                cri['containers'][-1]['podSandboxId'] = cri['containers'][0]['podSandboxId']
+                self.reject(role, canonical_json(cri))
+                removals = []
+                for row in self.commands:
+                    role = row['receipt']+'.stdin'
+                    if role in self.result['artifacts']:
+                        request = decode_json(self.raw(role))
+                        if isinstance(request, dict) and request.get('action') == 'gone':
+                            removals.append((role, request['processes']))
+                self.assertEqual([len(group) for _, group in removals],
+                                 [30, 30, 15] if arm == 'runc' else [30, 20])
+                role, last = removals[-1]
+                last[-1]['start_ticks'] += 1
+                self.reject(role, canonical_json({'action': 'gone', 'processes': last}))
 
 
 class KataStartupReplayTests(MovedResult):

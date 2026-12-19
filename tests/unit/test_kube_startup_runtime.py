@@ -6,6 +6,7 @@ from copy import deepcopy
 from dataclasses import replace
 import os
 from pathlib import Path
+import runpy
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
@@ -39,17 +40,26 @@ KATA_LOG = (b'2026-01-01T10:00:00Z stdout F Start the application\n'
 
 
 class StartupWire(Wire):
-    """Report 99 Running, 100 Running and then delayed readiness on the same worker."""
+    """Report one missing Pod, a full Running list and then delayed readiness."""
 
     run_class = workload.StartupRun
     group_class = StartupGroup
 
-    def __init__(self, parent, *, shared=False, arm='runc', qemu_devmapper=False):
+    def __init__(self, parent, *, shared=False, arm='runc', qemu_devmapper=False, small=False):
         if qemu_devmapper:
             arm = 'kata-qemu'
         self.case = QEMU_DEVMAPPER if qemu_devmapper else CASES[arm]
+        if small:
+            generate = runpy.run_path(PROJECT/'startup.py')['generate']
+            self.case = generate(self.case.replace('strong', 'weak'), parent)
         options = DEVMAPPER if qemu_devmapper else {}
         super().__init__(parent, shared=shared, arm=arm, **options)
+        if small:
+            self.total_kib = 16373056
+            self.available = 14000000
+            for node in self.nodes:
+                node['status']['capacity'].update(cpu='4', memory='16373056Ki')
+                node['status']['allocatable'].update(cpu='4', memory='15Gi')
         self.log = None
         if arm != 'runc':
             self.log = KATA_LOG
@@ -59,7 +69,7 @@ class StartupWire(Wire):
         self.warm = type(self.native)(self.run, [self.cache.pod], self.run.pause)
         for worker in (self.warm, self.native):
             for row in worker.rows.values():
-                burstable(*row[:2], warmup=worker is self.warm, kata=arm != 'runc')
+                burstable(*row[:2], warmup=worker is self.warm, kata=arm != 'runc', small=small)
         self.lists = 0
         self.idle_reads = []
         self.scopes = []
@@ -89,7 +99,9 @@ class StartupWire(Wire):
     def _get_job(self, name):
         job = super()._get_job(name)
         if self.active == self.group.job:
-            return {**job, 'status': {'active': 100, 'ready': 99 if self.lists < 3 else 100}}
+            count = job['spec']['parallelism']
+            ready = count-1 if self.lists < 3 else count
+            return {**job, 'status': {'active': count, 'ready': ready}}
         if not job and self.deleted:
             self.idle_reads.append(name)
         return job
@@ -149,6 +161,24 @@ class StartupRuntimeTests(unittest.TestCase):
                         **options['image_pins']['worker'], 'config_digest': 'sha256:'+'1'*64}}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 selection.descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+
+    def test_twenty_five_pods_require_the_small_vms_and_short_sleep(self):
+        for arm, case in CASES.items():
+            lock = prepared(self.parent, case=case, arm=arm)
+            exp = lock.experiment
+            selection = exp.benchmark
+            options = dict(selection.config, pods=25, sleep_time=60)
+            resolve = selection.descriptor.resolve_options
+            with self.subTest(runtime=arm):
+                self.assertEqual(resolve(options, 'fixture', 'config'), options)
+                other = replace(exp, benchmark=replace(selection, config=options))
+                with self.assertRaises(ValueError):
+                    load_benchmark_runtime(replace(lock, experiment=other), repo_root=ROOT)
+            for change in ({'pods': 25.0}, {'pods': 24}, {'pods': 50}, {'pods': True},
+                           {'pods': []}, {'sleep_time': 60.0}, {'sleep_time': True},
+                           {'sleep_time': 180}, {'runtime_filesystem': 'devmapper'}):
+                with self.subTest(arm=arm, change=change), self.assertRaises(ValueError):
+                    resolve({**options, **change}, 'fixture', 'config')
 
     def test_kata_case_binds_the_software_runtime_and_recovered_pin(self):
         catalog = decode_json((PROJECT/'cases.json').read_bytes())['cases']
@@ -443,6 +473,79 @@ class StartupRuntimeTests(unittest.TestCase):
         self.assertEqual(wire.native.batches, [])
         self.assertEqual(len(wire.deleted), 2)
         self.assertEqual(result['metrics'], {})
+
+
+class SmallStartupTests(unittest.TestCase):
+    """Check the 25-Pod resource boundary and both native read sizes."""
+
+    def test_exact_capacity_and_final_partial_batch(self):
+        for arm in CASES:
+            with self.subTest(arm=arm), TemporaryDirectory() as tmp:
+                wire = StartupWire(Path(tmp), arm=arm, small=True)
+                worker = wire.nodes[1]
+                worker['status']['allocatable'].update(cpu='2000m', memory='12500Mi')
+                worker['spec']['podCIDR'] = '10.244.1.0/27'
+                wire.available = 12500*1024
+                result = wire.publish()
+                self.assertTrue(result['acceptance']['passed'])
+                self.assertEqual(result['counts'], {'pods.running': 25, 'pods.ready': 25,
+                                                    'startup.polls': 2})
+                for name in ('initial-capacity.json', 'worker-capacity.json'):
+                    record = wire.document(name)
+                    self.assertEqual(record['free_addresses'], 29)
+                    self.assertEqual(record['demand_with_allowance'],
+                                     {'cpu': '2', 'memory': '13107200000'})
+                jobs = wire.document('protocol.json')
+                cache = '30' if arm == 'runc' else '10'
+                for role, count, cpu, seconds in (('warmup', 1, '2', cache),
+                                                  ('measured', 25, '50m', '60')):
+                    job = jobs[role]['spec']
+                    self.assertEqual((job['parallelism'], job['completions']), (count, count))
+                    app, = job['template']['spec']['containers']
+                    self.assertEqual(app['env'], [{'name': 'SLEEP_TIME', 'value': seconds}])
+                    self.assertEqual(app['resources'],
+                                     {'requests': {'cpu': cpu, 'memory': '500Mi'}})
+                self.assertEqual([p['running'] for p in wire.document('startup.json')['polls']],
+                                 [24, 25])
+                self.assertEqual(list(map(len, wire.native.batches)),
+                                 [10, 10, 5] if arm == 'runc' else [8, 8, 8, 1])
+                expected = 75 if arm == 'runc' else 50
+                self.assertEqual(len(wire.native.absences), expected)
+                self.assertEqual(wire.document('process-cleanup.json')['generations'], expected)
+
+    def test_small_capacity_is_checked_before_the_cache(self):
+        for change in ('controller', 'worker', 'cpu', 'cidr', 'memory', 'available'):
+            with self.subTest(change=change), TemporaryDirectory() as tmp:
+                wire = StartupWire(Path(tmp), small=True)
+                controller, worker = wire.nodes
+                if change == 'controller':
+                    controller['status']['capacity']['cpu'] = '8'
+                elif change == 'worker':
+                    worker['status']['capacity']['memory'] = '64Gi'
+                elif change == 'cpu':
+                    worker['status']['allocatable']['cpu'] = '1999m'
+                elif change == 'cidr':
+                    worker['spec']['podCIDR'] = '10.244.1.0/28'
+                elif change == 'memory':
+                    worker['status']['allocatable']['memory'] = '12499Mi'
+                else:
+                    wire.available = 12500*1024-1
+                result = wire.publish(failure=True)
+                self.assertEqual(wire.created, [])
+                self.assertEqual(result['outcome']['status'], 'launch_failed')
+
+    def test_strong_cache_or_last_measured_binding_fails_the_small_run(self):
+        for warmup in (True, False):
+            with self.subTest(warmup=warmup), TemporaryDirectory() as tmp:
+                wire = StartupWire(Path(tmp), small=True)
+                worker = wire.warm if warmup else wire.native
+                row = next(reversed(worker.rows.values()))
+                burstable(*row[:2], warmup=warmup)
+                result = wire.publish(failure=True)
+                self.assertFalse(result['acceptance']['passed'])
+                self.assertEqual(result['metrics'], {})
+                self.assertEqual(wire.created, ['warmup'] if warmup else ['warmup', 'measured'])
+                self.assertEqual(len(wire.deleted), len(wire.created))
 
 
 class QemuDevmapperStartupTests(unittest.TestCase):

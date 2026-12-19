@@ -8,7 +8,6 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import integer, require, timestamp
 from modules.benchmarks.mem_usage import bindings
-from modules.benchmarks.mem_usage.measurement import PODS
 
 STARTUP_SECONDS = 300
 POLL_SECONDS = 5
@@ -53,8 +52,9 @@ def _owned(run, confirm):
     job = run.get_job()
     require(job, 'Missing measured Job')
     status = job.get('status', {})
+    count = run.request['spec']['parallelism']
     active, ready = (integer(status.get(key, 0)) for key in ('active', 'ready'))
-    require(ready <= active <= PODS
+    require(ready <= active <= count
             and all(integer(status.get(k, 0)) == 0 for k in ('succeeded', 'failed'))
             and not any(c['status'] == 'True' for c in status.get('conditions', [])),
             'Unexpected sleep Job progress')
@@ -62,7 +62,7 @@ def _owned(run, confirm):
     failure = remember(run, pods)
     if failure:
         raise failure
-    require(len(pods) <= PODS and not kube_sleep.route_failures(pods),
+    require(len(pods) <= count and not kube_sleep.route_failures(pods),
             'Measured sleep workload failed or exceeded its count')
     if confirm:
         confirm(pods, version)
@@ -70,7 +70,7 @@ def _owned(run, confirm):
     current = {row['metadata']['uid']: row for row in pods}
     require(current.keys() == run.pod_names.keys()
             and len(set(run.pod_names.values())) == len(pods), 'Measured Pod set changed')
-    if running == ready == PODS:
+    if running == ready == count:
         return current
     return None
 
@@ -89,7 +89,7 @@ def wait_ready(run, *, timeout=STARTUP_SECONDS, confirm=None):
             if pods:
                 return pods
             run._pause(min(POLL_SECONDS, left))
-        raise TimeoutError('Expected 100 owned Ready sleep Pods')
+        raise TimeoutError('Expected all owned sleep Pods to be Ready')
     finally:
         run.phase_deadline = None
 
@@ -168,8 +168,9 @@ def cri_owner(run, row, *, sandbox):
 
 def _pairs(run, pods):
     """Check all current and cumulative native identities before trusting membership."""
+    count = run.request['spec']['parallelism']
     sandboxes, apps = run.inventory()
-    require(len(sandboxes) == len(apps) == PODS, 'Incomplete sleep CRI inventory')
+    require(len(sandboxes) == len(apps) == count, 'Incomplete sleep CRI inventory')
     by_uid, pairs = {}, {}
     for row in sandboxes:
         uid = cri_owner(run, row, sandbox=True)
@@ -181,8 +182,8 @@ def _pairs(run, pods):
         require(uid not in pairs and by_uid.get(uid) == sid
                 and row['state'] == 'CONTAINER_RUNNING', 'Sleep application differs')
         pairs[uid] = (cid, sid)
-    require(pairs.keys() == pods.keys() and len(run.sids | run.cids) == 2*PODS
-            and len(run.sids) == len(run.cids) == PODS, 'Unexpected sleep identities')
+    require(pairs.keys() == pods.keys() and len(run.sids | run.cids) == 2*count
+            and len(run.sids) == len(run.cids) == count, 'Unexpected sleep identities')
     run.confirmed_pairs.update(pairs)
     return pairs
 

@@ -1,12 +1,36 @@
-"""Admission headroom for 100 Pods on one stock Flannel worker."""
+"""Admission headroom for cached sleep Jobs on one stock Flannel worker."""
 
+from dataclasses import dataclass
 from decimal import Decimal
 import ipaddress
 import re
 
 from modules.benchmarks.analysis import require
 
-MEMORY_BYTES = 500*1024**2*100
+
+@dataclass(frozen=True)
+class WorkerSize:
+    """Bind the selected Pod count to the controller and worker VM resources."""
+
+    pods: int
+    cores: int
+    memory_gib: int
+
+    @property
+    def request_bytes(self):
+        """Reserve 500 MiB per application even for the BestEffort memory observation."""
+        return self.pods*500*1024**2
+
+
+FULL = WorkerSize(100, 8, 64)
+SMALL = WorkerSize(25, 4, 16)
+
+
+def worker_size(pods):
+    """Select by declared count, independently of live capacity and recorded Pod lists."""
+    require(isinstance(pods, int) and pods in (FULL.pods, SMALL.pods),
+            'Unsupported sleep Pod count')
+    return FULL if pods == FULL.pods else SMALL
 
 
 def quantity(value, resource):
@@ -22,7 +46,7 @@ def quantity(value, resource):
     return Decimal(match[1])*scales[match[2]]
 
 
-def for_hundred(node, assigned):
+def for_worker(node, assigned, size):
     """Charge running demand, init peaks, overhead and even terminal IP allocations."""
     pods = [row for row in assigned
             if row.get('status', {}).get('phase') not in ('Succeeded', 'Failed')]
@@ -46,11 +70,13 @@ def for_hundred(node, assigned):
     # Flannel host-local reserves network, broadcast and the first usable
     # address for its bridge gateway. Keep even terminal Pod allocations charged.
     cni_free = pool.num_addresses-3-len(consumers)
-    require(cni_free >= 100, 'Worker IPv4 PodCIDR has fewer than 100 free addresses')
+    require(cni_free >= size.pods, f'Worker IPv4 PodCIDR has fewer than {size.pods} free addresses')
     allocated = node['status']['allocatable']
-    require(int(allocated['pods'])-len(pods) >= 100,
-            'Worker has fewer than 100 free Pod slots')
-    totals = {'cpu': Decimal(5), 'memory': Decimal(MEMORY_BYTES)}
+    require(int(allocated['pods'])-len(pods) >= size.pods,
+            f'Worker has fewer than {size.pods} free Pod slots')
+    # The cache and measured Jobs run separately. The cache asks for half the worker CPUs.
+    cpu = max(Decimal(size.cores)/2, Decimal(size.pods*50)/1000)
+    totals = {'cpu': cpu, 'memory': Decimal(size.request_bytes)}
     for pod in pods:
         spec = pod['spec']
         for resource in totals:
