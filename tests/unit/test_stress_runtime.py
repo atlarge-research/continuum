@@ -377,18 +377,47 @@ class WorkerCpuTests(unittest.TestCase):
                 self.assertEqual((directory/(command['receipt']+'.stdout')).read_bytes(), output)
             self.assertFalse((directory/'cpu-2.json').exists())
 
-    def test_worker_cpu_window_requires_baseline_and_terminal_outside_job(self):
-        from modules.benchmarks.stress.cpu import cpu_window
-        phases = ('baseline', 'running', 'terminal')
-        samples = [{'phase': phase, 'worker_cpu': {'worker': {
-            'owner_before_ns': index*10, 'owner_after_ns': index*10+2}}}
-            for index, phase in enumerate(phases)]
-        self.assertEqual(cpu_window(samples, 3, 19),
-                         {'worker': {'baseline_lead_ns_max': 3, 'terminal_lag_ns_max': 3}})
-        for series, start, end in ((samples[:-1], 3, 19), (samples[1:], 3, 19),
-                                   (samples, 1, 19), (samples, 3, 21), (samples, 4, 3)):
-            with self.subTest(series=series, start=start, end=end), self.assertRaises(ValueError):
-                cpu_window(series, start, end)
+    def test_worker_cpu_window_requires_ordered_owner_reads_around_job_polls(self):
+        from modules.benchmarks.stress.cpu import completion_timing
+
+        def cycle(phase, metrics, counter):
+            return {'phase': phase, 'owner_before_ns': metrics, 'owner_after_ns': metrics+1,
+                    'worker_cpu': {'worker': {'owner_before_ns': counter,
+                                              'owner_after_ns': counter+2}}}
+
+        rows = [cycle('baseline', 0, 1), cycle('running', 9, 10),
+                cycle('running', 19, 20), cycle('terminal', 27, 25)]
+        times = {'submission_before_ns': 3, 'last_incomplete_before_ns': 12,
+                 'terminal_before_ns': 22, 'terminal_after_ns': 25}
+        timing = completion_timing(rows, ('worker',), **times)
+        self.assertEqual(timing, {**times, 'observed_elapsed_ns': 22,
+            'worker_bounds': {'worker': {'baseline_lead_ns_max': 2, 'terminal_lag_ns_max': 2}},
+            'clock': 'Continuum owner CLOCK_MONOTONIC_RAW', 'cpu_clock_equivalence': False,
+            'scope': 'submission until observed current Job+Pod completion'})
+        for series in (rows[:-1], rows[1:], rows[::3], rows[:1]+rows[1:3][::-1]+rows[3:],
+                       [rows[0], rows[0], *rows[2:]]):
+            with self.subTest(series=series), self.assertRaises(ValueError):
+                completion_timing(series, ('worker',), **times)
+        for key, invalid in (
+            ('submission_before_ns', (2, 9, 10, 3.0)),
+            ('last_incomplete_before_ns', (11, 19, float('nan'))),
+            ('terminal_before_ns', (21, 25, 22.0)),
+            ('terminal_after_ns', (22, 26, 2**64)),
+        ):
+            for value in invalid:
+                with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                    completion_timing(rows, ('worker',), **{**times, key: value})
+        for i, worker, key, value in (
+            (0, False, 'owner_before_ns', False), (1, False, 'owner_after_ns', 9),
+            (1, True, 'owner_before_ns', 9), (2, True, 'owner_after_ns', 20),
+            (2, True, 'owner_before_ns', 20.0), (3, False, 'owner_before_ns', 26),
+        ):
+            with self.subTest(i=i, worker=worker, key=key, value=value), \
+                    self.assertRaises(ValueError):
+                changed = deepcopy(rows)
+                target = changed[i]['worker_cpu']['worker'] if worker else changed[i]
+                target[key] = value
+                completion_timing(changed, ('worker',), **times)
 
 
 class StressRuntimeTests(unittest.TestCase):

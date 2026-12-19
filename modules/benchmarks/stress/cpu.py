@@ -4,7 +4,7 @@ from copy import deepcopy
 import re
 
 from modules.benchmarks.analysis import (
-    decode, metrics_duration_ns, require, timestamp as timestamp_ns,
+    decode, integer, metrics_duration_ns, require, timestamp as timestamp_ns,
 )
 
 
@@ -156,20 +156,56 @@ def worker_counters(raw, boot, previous):
             'before_ns': read['before_ns'], 'after_ns': read['after_ns']}
 
 
-def cpu_window(samples, submitted, completed):
-    """Bound the extra whole-worker activity included around the observed Job interval."""
+def _sample_end(sample, workers, earliest):
+    """Check serial owner reads in placement order, independent of JSON key order."""
+    counters = sample['worker_cpu']
+    require(counters.keys() == set(workers), 'worker CPU membership differs')
+    reads = [counters[name] for name in workers]
+    if sample['phase'] == 'terminal':
+        reads.append(sample)
+    else:
+        reads.insert(0, sample)
+    for read in reads:
+        start = integer(read['owner_before_ns'])
+        end = integer(read['owner_after_ns'])
+        require(earliest <= start < end, 'CPU sample reads overlap or move backwards')
+        earliest = end
+    return earliest
+
+
+def completion_timing(samples, workers, *, submission_before_ns, last_incomplete_before_ns,
+                      terminal_before_ns, terminal_after_ns):
+    """Derive elapsed time and whole-worker bounds on the owner's raw clock alone."""
+    require(workers and len(set(workers)) == len(workers), 'worker CPU membership differs')
     require(len(samples) >= 3 and samples[0]['phase'] == 'baseline'
             and samples[-1]['phase'] == 'terminal'
             and all(row['phase'] == 'running' for row in samples[1:-1]),
             'incomplete worker CPU series')
-    baseline = samples[0]['worker_cpu']
-    require(baseline and all(row['worker_cpu'].keys() == baseline.keys() for row in samples),
-            'worker CPU membership differs')
-    bounds = {}
-    for name, first in baseline.items():
-        last = samples[-1]['worker_cpu'][name]
-        require(first['owner_after_ns'] <= submitted < completed <= last['owner_before_ns'],
-                'worker CPU reads do not bracket Job execution')
-        bounds[name] = {'baseline_lead_ns_max': submitted-first['owner_before_ns'],
-                        'terminal_lag_ns_max': last['owner_after_ns']-completed}
-    return bounds
+    require(integer(submission_before_ns) < integer(last_incomplete_before_ns)
+            < integer(terminal_before_ns) < integer(terminal_after_ns),
+            'Job poll order differs')
+    require(_sample_end(samples[0], workers, 0) <= submission_before_ns
+            < integer(samples[1]['owner_before_ns']), 'submission outside CPU samples')
+    # Each incomplete Job and Pod check precedes its running sample. Only the
+    # last such poll has a recorded timestamp, even with one running sample.
+    end = submission_before_ns
+    for sample in samples[1:-2]:
+        end = _sample_end(sample, workers, end)
+    require(end <= last_incomplete_before_ns < integer(samples[-2]['owner_before_ns']),
+            'last incomplete poll outside CPU samples')
+    require(_sample_end(samples[-2], workers, last_incomplete_before_ns) <= terminal_before_ns,
+            'worker CPU read crosses terminal poll')
+    _sample_end(samples[-1], workers, terminal_after_ns)
+
+    first, last = samples[0]['worker_cpu'], samples[-1]['worker_cpu']
+    bounds = {name: {
+        'baseline_lead_ns_max': submission_before_ns-first[name]['owner_before_ns'],
+        'terminal_lag_ns_max': last[name]['owner_after_ns']-terminal_after_ns,
+    } for name in workers}
+    return {'worker_bounds': bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
+            'scope': 'submission until observed current Job+Pod completion',
+            'submission_before_ns': submission_before_ns, 'terminal_before_ns': terminal_before_ns,
+            'terminal_after_ns': terminal_after_ns,
+            'last_incomplete_before_ns': last_incomplete_before_ns,
+            'observed_elapsed_ns': terminal_after_ns-submission_before_ns,
+            'cpu_clock_equivalence': False}

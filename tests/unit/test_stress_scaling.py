@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from modules.benchmarks.stress import runtime
-from modules.benchmarks.stress.cpu import cpu_window
+from modules.benchmarks.stress.cpu import completion_timing
 from modules.runtime_dispatch import load_benchmark_runtime
 from tests.unit.test_stress_runtime import ROOT, UID, pod_reply, prepared, run_fixture
 
@@ -106,18 +106,32 @@ class StressPlacementTests(unittest.TestCase):
                       self.assertRaises(ValueError)):
                     run.ready()
 
-    def test_cpu_coverage_fails_if_only_the_second_worker_is_late_or_missing(self):
-        samples = [{'phase': phase, 'worker_cpu': {
-            name: {'owner_before_ns': index*10+offset, 'owner_after_ns': index*10+offset+1}
-            for offset, name in enumerate(('one', 'two'))}}
-            for index, phase in enumerate(('baseline', 'running', 'terminal'))]
-        self.assertEqual(cpu_window(samples, 2, 20)['two'],
-                         {'baseline_lead_ns_max': 1, 'terminal_lag_ns_max': 2})
-        with self.assertRaisesRegex(ValueError, 'bracket'):
-            cpu_window(samples, 1, 20)
-        del samples[1]['worker_cpu']['two']
+    def test_cpu_coverage_follows_bound_worker_order_across_all_reads(self):
+        # Canonical JSON sorts names independently of numeric VM order.
+        workers = ('z', 'a')
+        rows = [{'phase': phase, 'owner_before_ns': start, 'owner_after_ns': start+1,
+                 'worker_cpu': {'a': {'owner_before_ns': tick+2, 'owner_after_ns': tick+3},
+                                'z': {'owner_before_ns': tick, 'owner_after_ns': tick+2}}}
+                for phase, start, tick in (('baseline', 0, 1), ('running', 9, 10),
+                                           ('terminal', 23, 20))]
+        times = {'submission_before_ns': 4, 'last_incomplete_before_ns': 7,
+                 'terminal_before_ns': 15, 'terminal_after_ns': 20}
+        bounds = completion_timing(rows, workers, **times)['worker_bounds']
+        self.assertEqual(bounds['a'], {'baseline_lead_ns_max': 1, 'terminal_lag_ns_max': 3})
+        self.assertEqual(bounds['z'], {'baseline_lead_ns_max': 3, 'terminal_lag_ns_max': 2})
+        for order in (('a', 'z'), ('z', 'other'), ('z', 'a', 'a'), ()):
+            with self.subTest(workers=order), self.assertRaises(ValueError):
+                completion_timing(rows, order, **times)
+        for key, value in (('submission_before_ns', 3), ('last_incomplete_before_ns', 4),
+                           ('terminal_after_ns', 21)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                completion_timing(rows, workers, **{**times, key: value})
+        rows[1]['worker_cpu']['a']['owner_before_ns'] = 11
+        with self.assertRaises(ValueError):
+            completion_timing(rows, workers, **times)
+        del rows[1]['worker_cpu']['a']
         with self.assertRaisesRegex(ValueError, 'membership'):
-            cpu_window(samples, 2, 20)
+            completion_timing(rows, workers, **times)
 
 
 class StressIsolationTests(unittest.TestCase):

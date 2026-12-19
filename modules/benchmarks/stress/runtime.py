@@ -26,7 +26,9 @@ from modules.benchmarks.image_classification import runtime as shared
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.benchmarks.stress import kata as kata_cpu
 from modules.benchmarks.stress import workload
-from modules.benchmarks.stress.cpu import WORKER_CPU, cpu_observation, cpu_window, worker_counters
+from modules.benchmarks.stress.cpu import (
+    WORKER_CPU, completion_timing, cpu_observation, worker_counters,
+)
 from modules.benchmarks.stress.descriptor import FILESYSTEMS, resolve_options, worker_ids
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -753,27 +755,22 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         terminal_cpu = None if self.warming else self._worker_cpu()
         for pod in rows:
             self._collect_log(pod)
-        bounds = {}
+        timing = None
         if not self.warming:
             self.sample('terminal', terminal_cpu=terminal_cpu)
-            bounds = cpu_window(self.samples, before, poll_after)
+            timing = completion_timing(self.samples, tuple(self.hosts), submission_before_ns=before,
+                last_incomplete_before_ns=last_incomplete, terminal_before_ns=poll_before,
+                terminal_after_ns=poll_after)
         require(len(self.cri) == self.count and self.routes.keys() == self.hosts.keys()
                 and (self.warming or set(self.pod_uids) <= self.cpu_seen),
                 'incomplete current runtime or CPU Pod coverage')
         self.completed = self.count
-        self.observed_elapsed_ns = poll_after-before if not self.warming else None
+        self.observed_elapsed_ns = timing['observed_elapsed_ns'] if timing else None
         self.ready()
         for node in self.hosts:
             self._runtime_identity(node, 'after')
         self.save('completed.json', canonical_json({'job': final, 'pods': rows,
-            'timing': None if self.warming else {
-                'worker_bounds': bounds, 'clock': 'Continuum owner CLOCK_MONOTONIC_RAW',
-                'scope': 'submission until observed current Job+Pod completion',
-                'submission_before_ns': before, 'terminal_before_ns': poll_before,
-                'terminal_after_ns': poll_after,
-                'last_incomplete_before_ns': last_incomplete,
-                'observed_elapsed_ns': poll_after-before,
-                'cpu_clock_equivalence': False}}))
+            'timing': timing}))
 
     def save_proof(self):
         """Retain the per-Pod assignments beside the corresponding guest observations."""
