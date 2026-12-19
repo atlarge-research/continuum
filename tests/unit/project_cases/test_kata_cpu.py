@@ -58,6 +58,7 @@ class KataCpuTests(unittest.TestCase):
                         self.assertIn(b'  targets:\n    - infrastructure\n', raw)
                         self.assertIn(b'  clusters:\n    - id: cloud\n', raw)
                         self.assertEqual(yaml.safe_load(raw), expected)
+                        self.assertEqual(raw, cpu.render(expected))
                         locked = prepare_lock(resolve_experiment(path))
                         runtimes = load_software_runtimes(locked.experiment, locked.plan,
                                                           repo_root=ROOT)

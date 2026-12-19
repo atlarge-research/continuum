@@ -51,15 +51,20 @@ def experiment(case_id, cases):
     return document
 
 
+def render(document):
+    """Return the exact bytes used for the experiment source in a resolved lock."""
+    return yaml.dump(document, Dumper=_Dumper, explicit_start=True, sort_keys=False).encode()
+
+
 def generate(case_id, output_dir):
     """Write a private experiment without replacing an earlier selection."""
     cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
     document = experiment(case_id, cases)
     output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = output_dir/(case_id+'.yaml')
-    with open(path, 'x', encoding='utf-8',
+    with open(path, 'xb',
               opener=lambda name, flags: os.open(name, flags, 0o600)) as stream:
-        yaml.dump(document, stream, Dumper=_Dumper, explicit_start=True, sort_keys=False)
+        stream.write(render(document))
     return path
 
 

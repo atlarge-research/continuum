@@ -149,7 +149,7 @@ class _StoredRun(runtime._Run):
                 'stress terminal Job changed during cleanup')
 
     def _guest_ids(self, record):
-        """Keep node UUIDs stable and bind each Kata collector and pool to its guest."""
+        """Keep guest UUIDs and the reported software versions stable across both Jobs."""
         require(record['kind'] == 'List' and record['apiVersion'] == 'v1'
                 and isinstance(record['items'], list), 'stress Node list differs')
         guests = {runtime.shared._hostname(g): g for g in (self.controller, *self.workers)}
@@ -160,7 +160,16 @@ class _StoredRun(runtime._Run):
             require(row['kind'] == 'Node' and row['apiVersion'] == 'v1'
                     and row['metadata'].get('deletionTimestamp') is None and ready == ['True'],
                     'stress Node type or readiness differs')
-            value = row['status']['nodeInfo']['systemUUID']
+            info = row['status']['nodeInfo']
+            versions = {k: info[k] for k in (
+                'architecture', 'operatingSystem', 'osImage', 'kernelVersion',
+                'containerRuntimeVersion', 'kubeletVersion', 'kubeProxyVersion')}
+            require(all(isinstance(v, str) and v and v == v.strip() and v.isprintable()
+                        for v in versions.values())
+                    and getattr(guest, 'versions', versions) == versions,
+                    'stress guest versions missing or changed')
+            guest.versions = versions
+            value = info['systemUUID']
             require(runtime.shared._uid(value) and UUID(value).int and value not in seen
                     and getattr(guest, 'uuid', value) == value, 'stress guest UUID differs')
             guest.uuid = value
@@ -268,22 +277,31 @@ def _coverage(samples, names):
     return {'distinct': distinct, 'repeats': repeats, 'apparent_gaps': gaps}
 
 
+def verified_inputs(directory):
+    """Return checked native inputs and their summary from the same complete replay."""
+    inputs = Inputs(directory)
+    run = _StoredRun(inputs)
+    run.verify()
+    timing = inputs.timing
+    report = {
+        'status': 'discrete_samples_verified',
+        'continuous_coverage': False, 'scientific_qualified': False,
+        'run_id': inputs.result['run_id'], 'lock_sha256': inputs.result['lock_sha256'],
+        'runtime': run.runtime, 'pods': run.completed, 'workers': len(run.workers),
+        'native_commands': run.serial, 'cpu_samples': len(run.samples), 'timing': timing,
+        'poll_width_ns': timing['terminal_after_ns']-timing['last_incomplete_before_ns'],
+        'worker_scrapes': _coverage(run.samples, run.hosts),
+        'pod_scrapes': _coverage(run.samples, run.pod_uids),
+        'missing_pod_entries': sum(len(row['missing_pods']) for row in run.samples),
+    }
+    return inputs, report
+
+
 def replay(directory):
     """Report observed completion and discrete CPU coverage only after full native replay."""
-    limits = {'continuous_coverage': False, 'scientific_qualified': False}
     try:
-        inputs = Inputs(directory)
-        run = _StoredRun(inputs)
-        run.verify()
-        timing = inputs.timing
-        return {**limits, 'status': 'discrete_samples_verified',
-                'run_id': inputs.result['run_id'], 'lock_sha256': inputs.result['lock_sha256'],
-                'runtime': run.runtime, 'pods': run.completed, 'workers': len(run.workers),
-                'native_commands': run.serial, 'cpu_samples': len(run.samples), 'timing': timing,
-                'poll_width_ns': timing['terminal_after_ns']-timing['last_incomplete_before_ns'],
-                'worker_scrapes': _coverage(run.samples, run.hosts),
-                'pod_scrapes': _coverage(run.samples, run.pod_uids),
-                'missing_pod_entries': sum(len(row['missing_pods']) for row in run.samples)}
+        return verified_inputs(directory)[1]
     except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
             OverflowError) as error:
-        return {**limits, 'status': 'held', 'reason': (str(error) or type(error).__name__)[:512]}
+        return {'continuous_coverage': False, 'scientific_qualified': False, 'status': 'held',
+                'reason': (str(error) or type(error).__name__)[:512]}

@@ -11,7 +11,7 @@ from unittest.mock import patch
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.stress import runtime
-from modules.benchmarks.stress.replay import _ledger, replay
+from modules.benchmarks.stress.replay import _ledger, replay, verified_inputs
 from tests.unit import test_stress_kata
 from tests.unit.stress_replay_fixtures import Native, native_bundle
 from tests.unit.test_stress_inputs import RUN_ID, moved_inputs, replace_artifact
@@ -119,9 +119,24 @@ class StressReplayTests(unittest.TestCase):
                         with self.assertRaises(ValueError):
                             run._probe_absent(worker, processes)
 
+    def test_checked_inputs_remain_usable_after_the_result_directory_moves(self):
+        with TemporaryDirectory() as tmp:
+            directory = native_bundle(Path(tmp))
+            inputs, summary = verified_inputs(directory)
+            self.assertEqual(summary, replay(directory))
+        self.assertEqual(inputs.document('completed.json')['timing'], summary['timing'])
+        self.assertEqual(inputs.document('cpu-samples.json')['samples'], inputs.samples)
+        self.assertEqual(inputs.result['run_id'], summary['run_id'])
+        self.assertEqual(inputs.controller.versions['kernelVersion'], '5.15.0-test')
+        for guest in inputs.workers:
+            self.assertEqual(guest.versions, inputs.controller.versions)
+
     def test_summary_without_its_commands_is_held(self):
         with TemporaryDirectory() as tmp:
-            report = replay(moved_inputs(Path(tmp)))
+            directory = moved_inputs(Path(tmp))
+            with self.assertRaises((KeyError, ValueError)):
+                verified_inputs(directory)
+            report = replay(directory)
             self.assertEqual(report['status'], 'held')
             self.assertNotIn('timing', report)
 
@@ -246,6 +261,22 @@ class StressSubstitutionTests(unittest.TestCase):
         doc = analysis.decode(self._raw(key))
         doc['items'][1]['status']['conditions'].append({'type': 'Ready', 'status': 'False'})
         self._reject({key: canonical_json(doc)})
+
+    def test_reported_versions_must_be_present_and_stable_across_both_jobs(self):
+        roles = [r['receipt']+'.stdout' for r in self.rows if r['argv'][3:5] == ['get', 'nodes']]
+        self.assertEqual(len(roles), 4)
+        for replies, value in [(4, None), (4, 123), (4, '  '), (2, 'other'), (1, 'other')]:
+            changes = {}
+            for role in roles[-replies:]:
+                doc = analysis.decode(self._raw(role))
+                info = doc['items'][1]['status']['nodeInfo']
+                if value is None:
+                    del info['kernelVersion']
+                else:
+                    info['kernelVersion'] = value
+                changes[role] = canonical_json(doc)
+            with self.subTest(replies=replies, version=value):
+                self._reject(changes)
 
     def test_kata_node_identity_and_software_owned_collector_must_agree(self):
         self._load('kata-qemu')

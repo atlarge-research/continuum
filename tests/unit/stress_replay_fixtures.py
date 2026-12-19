@@ -103,7 +103,11 @@ class Native:
             guests = (run.controller, *run.workers)
             for row, guest in zip(nodes['items'], guests, strict=True):
                 row.update(kind='Node', apiVersion='v1')
-                row['status']['nodeInfo']['systemUUID'] = guest.uuid
+                row['status']['nodeInfo'].update(
+                    systemUUID=guest.uuid, architecture='amd64', operatingSystem='linux',
+                    osImage='Ubuntu 22.04.5 LTS', kernelVersion='5.15.0-test',
+                    containerRuntimeVersion='containerd://1.7.27',
+                    kubeletVersion='v1.27.0-16+test', kubeProxyVersion='v1.27.0-16+test')
             return nodes
         if args[1] == 'runtimeclass':
             return {'kind': 'RuntimeClass', 'apiVersion': 'node.k8s.io/v1',
