@@ -96,3 +96,21 @@ python3 continuum.py projects/kata-isolation/r07-capacity-w1-p1000.yaml --output
 Review `worker-capacity.json`, `observations.json` and `cleanup.json`. Verify actual slots, system Pods, assigned and Running counts, CRI coverage and scheduler events by UID. Require no setup or route failures and a saturated observation with all owned slots Running and Pod-cap events. The two sequential Pod lists must agree on the active workload UIDs assigned to the worker for that poll to confirm saturation. Exclude a late assignment of this Job from background occupancy. Count phases from the first list. Check both lists for failures and include delayed setup events for previously observed Pod UIDs. A later successful start cannot clear an earlier failure.
 
 Allow up to 150 seconds for the confirmed Job and its Pods to disappear. The first empty API check starts one 150-second wait for the remaining sandboxes and containers, including exited ones. Check both the API and CRI on every poll. A late reply or a remaining object at expiry leaves cleanup unverified, even if VM teardown succeeds.
+
+### Check a moved capacity result
+
+With the repository on the Python path, pass the directory containing `result.json` to the [reader](../../modules/benchmarks/kata_capacity/replay.py). Keep all referenced files with the result.
+
+```python
+from modules.benchmarks.kata_capacity.replay import replay
+
+report = replay("/absolute/private/capacity-results/run-id")
+if report["status"] == "held":
+    raise ValueError(report["reason"])
+for row in report["observations"]:
+    print(row["running"], row["pending_unassigned"], row["background_slots"])
+```
+
+Replay checks the resolved plan, guest bindings, image, commands, six polls, scheduler and runtime joins, foreground Job deletion and final absence. It accepts up to 128 MiB of native evidence and 4,096 commands, with a 2 MiB limit per file except the command ledger. A missing cleanup receipt blocks replay. A complete attempt can still be held after all commands match.
+
+`stock_slots_verified` covers the observed slot limit only. Elapsed readings must fit the observation schedule. A copied result cannot independently establish command durations, cleanup deadlines, physical placement or host teardown. Keep the host checks with the run.

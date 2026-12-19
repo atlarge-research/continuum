@@ -27,8 +27,10 @@ RUNTIME_CLASS = 'kata-qemu'
 ROLES = ('protocol.json', 'worker-capacity.json', 'observations.json', 'cleanup.json',
          'commands.jsonl')
 WAIT_POINTS = (25, 60, 100, 140, 190, OPTIONS['observation_seconds'])
+OBSERVATION_LIMIT = 300
 CLEANUP_PHASE_SECONDS = 150
 PAGE_BYTES = 2 * 1024 * 1024
+UNCONFIRMED = 'Stock scheduling ceiling remains unconfirmed in the bounded observations'
 JOB_API = '/apis/batch/v1/namespaces/default/jobs/'
 POSITIVE_SLOTS = re.compile(r'[1-9][0-9]{0,3}')
 SINGLE_NODE_SLOT_REASON = re.compile(r'(?:^|[ .;,])1 Too many pods(?:[.,; ]|$)')
@@ -64,7 +66,7 @@ def planned_scope(experiment, plan):
             and options.get('runtime_filesystem') == 'overlayfs'
             and options.get('kube_version') == 'v1.27.0' and options.get('cache_worker') is True
             and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
-            and 'pod_capacity' not in options
+            and 'pod_capacity' not in options and 'clock_witness' not in options
             and (node.get('sha256'), node.get('manifest_sha256')) == (NODE_PIN, MANIFEST_PIN)
             and set(software.assigned_vm_ids) == set(selection.assigned_vm_ids) == participants,
             'Expected the pinned stock Kata installation with official Metrics Server')
@@ -156,15 +158,32 @@ def job_identity(record, expected, uid=None):
     return metadata['uid']
 
 
+def check_controller(meta, name, uid):
+    """Match the stock Job selector and both sets of Kubernetes 1.27 controller labels."""
+    require(shared._matches_labels(meta, {
+        'controller-uid': uid, 'job-name': name, 'batch.kubernetes.io/controller-uid': uid,
+        'batch.kubernetes.io/job-name': name}), 'Capacity controller labels differ')
+
+
 def check_job(record, expected, uid=None):
-    """Check the separately bound Job's workload and scheduling contract."""
+    """Check the admitted, still active Job and its workload before deletion."""
     identifier = job_identity(record, expected, uid)
     actual, wanted = record['spec'], expected['spec']
+    status = record.get('status', {})
+    uncounted = status.get('uncountedTerminatedPods', {})
+    terminal = {row['type'] for row in status.get('conditions', []) if row['status'] == 'True'}
+    require(not record['metadata'].get('deletionTimestamp') and not actual.get('suspend')
+            and not any(status.get(k) or uncounted.get(k) for k in ('failed', 'succeeded'))
+            and not terminal & {'Failed', 'Complete', 'Suspended'},
+            'Capacity Job is deleting, suspended or terminal')
     require(all(actual.get(key) == wanted[key] for key in
                 ('completions', 'parallelism', 'backoffLimit', 'activeDeadlineSeconds'))
+            and actual['selector'] == {'matchLabels': {
+                'batch.kubernetes.io/controller-uid': identifier}}
             and shared._matches_labels(actual['template']['metadata'],
                                        wanted['template']['metadata']['labels']),
             'Capacity Job protocol differs')
+    check_controller(actual['template']['metadata'], expected['metadata']['name'], identifier)
     check_pod_spec(actual['template']['spec'], wanted['template']['spec'])
     require(not actual['template']['spec'].get('nodeName'), 'Capacity Job bypassed scheduling')
     return identifier
@@ -174,6 +193,7 @@ def check_pod_spec(actual, wanted):
     """Admit the selected image, exact runtime and no requests or limits."""
     require(all(actual.get(key) == wanted[key]
                 for key in ('runtimeClassName', 'restartPolicy', 'affinity'))
+            and actual.get('schedulerName') == 'default-scheduler'
             and not any(actual.get(key) for key in ('initContainers', 'ephemeralContainers'))
             and len(actual['containers']) == 1 and kata.service_account_projection(actual),
             'Capacity Pod template changed')
@@ -241,6 +261,9 @@ def route_failures(pods):
             state = container.get('state', {})
             if container.get('restartCount', 0) or 'terminated' in state:
                 reasons.add(state.get('terminated', {}).get('reason') or 'container_restart')
+            previous = container.get('lastState', {})
+            if 'terminated' in previous:
+                reasons.add(previous['terminated'].get('reason') or 'container_restart')
             waiting = state.get('waiting', {}).get('reason')
             if waiting and waiting not in ('ContainerCreating', 'PodInitializing'):
                 reasons.add(waiting)
@@ -258,35 +281,70 @@ def qualifies(observations):
                and row['running'] == row['owned_slots'] for row in observations)
 
 
+def summarize(observations):
+    """Derive peak counts and the number of individually qualifying polls."""
+    metrics = {'kubernetes.observed_peak_running': float(max(
+        (row['running'] for row in observations), default=0)),
+        'cri.observed_peak_joined_running': float(max(
+            (len({item['pod_uid'] for item in row['cri_running']})
+             for row in observations), default=0))}
+    counts = {'pods.requested': OPTIONS['pods'], 'observations': len(observations),
+              'observations.stock_slot_ceiling': sum(qualifies([row]) for row in observations)}
+    return counts, metrics
+
+
 def cri_inventory(run):
-    """Read both runtime inventories, including sandboxes lacking an application container."""
+    """Require enough identity to classify each row before checking runtime absence."""
     def read(operation, key):
         raw = run.command(run.worker, ('sudo', '-n', 'crictl', *operation, '-o', 'json'),
                           stream_limit=PAGE_BYTES)
         rows = json.loads(raw).get(key)
         require(isinstance(rows, list) and all(kata.trace.CID.fullmatch(row['id']) for row in rows)
                 and len({row['id'] for row in rows}) == len(rows), 'Invalid CRI '+key+' inventory')
+        for row in rows:
+            labels = row.get('labels', {})
+            pod = {k: labels.get('io.kubernetes.pod.'+k) for k in ('uid', 'namespace', 'name')}
+            require(shared._uid(pod['uid']) and all(pod.values()), 'Missing CRI Pod identity')
+            if key == 'items':
+                require(all(row['metadata'].get(k) == v for k, v in pod.items()),
+                        'Contradictory sandbox metadata')
+            else:
+                require(kata.trace.CID.fullmatch(row['podSandboxId']), 'Invalid sandbox reference')
         return rows
 
     return read(('pods',), 'items'), read(('ps', '-a'), 'containers')
 
 
-def owned_cri(sandboxes, containers, labels, pod_uids, known_sids, known_cids):
-    """Match every known generation and discover late objects via propagated labels."""
-    def owned(row):
-        actual = row.get('labels', {})
-        token = labels['continuum.io/run']
-        name = actual.get('io.kubernetes.pod.name', '')
-        namespace = actual.get('io.kubernetes.pod.namespace')
-        return (actual.get('continuum.io/run') == token
-                or actual.get('io.kubernetes.pod.uid') in pod_uids
-                or namespace == 'default' and re.fullmatch(
-                    r'kata-capacity-'+re.escape(token)+r'-[a-z0-9]{5}', name))
+def candidate_labels(run, labels, namespace):
+    """Recognize even a partially labelled Pod before checking its exact ownership."""
+    return (labels.get('continuum.io/run') == run.directory.name
+            or any(labels.get(k) == run.job_uid
+                   for k in ('controller-uid', 'batch.kubernetes.io/controller-uid'))
+            or (namespace == 'default' and any(
+                labels.get(k) == run.name for k in ('job-name', 'batch.kubernetes.io/job-name'))))
 
-    sids = {row['id'] for row in sandboxes if row['id'] in known_sids or owned(row)
-            or row.get('metadata', {}).get('uid') in pod_uids}
-    cids = {row['id'] for row in containers if row['id'] in known_cids or owned(row)
-            or row.get('podSandboxId') in sids | known_sids}
+
+def owned_cri(run, sandboxes, containers):
+    """Track each generation, including a sandbox first discovered in the container list."""
+    def named(name, namespace):
+        return namespace == 'default' and re.fullmatch(re.escape(run.name)+r'-[a-z0-9]{5}', name)
+
+    def owned(row):
+        labels = row.get('labels', {})
+        meta = row.get('metadata', {})
+        namespace = labels.get('io.kubernetes.pod.namespace', meta.get('namespace'))
+        return (candidate_labels(run, labels, namespace)
+                or labels.get('io.kubernetes.pod.uid') in run.pod_names
+                or meta.get('uid') in run.pod_names
+                or named(meta.get('name', ''), meta.get('namespace'))
+                or named(labels.get('io.kubernetes.pod.name', ''), namespace))
+
+    sids = {r['id'] for r in sandboxes if r['id'] in run.sids or owned(r)}
+    for row in containers:
+        if row.get('podSandboxId') and (row['id'] in run.cids or owned(row)):
+            sids.add(row['podSandboxId'])
+    known = sids | run.sids
+    cids = {r['id'] for r in containers if r['id'] in run.cids or r.get('podSandboxId') in known}
     return sids, cids
 
 
@@ -302,7 +360,8 @@ class CapacityRun(kata._Run):
         self.attempted = False
         self.job_uid = None
         self.class_uid = None
-        self.pod_names, self.sids, self.cids = {}, set(), set()
+        self.pod_names, self.app_ids = {}, {}
+        self.sids, self.cids = set(), set()
         self.observations = []
 
     def raw(self, route):
@@ -385,6 +444,24 @@ class CapacityRun(kata._Run):
             'background_uids': sorted(row['metadata']['uid'] for row in assigned)}))
         return slots
 
+    def record_protocol(self):
+        """Retain the exact pre-admission Job and scope."""
+        self.save('protocol.json', canonical_json({
+            'kind': 'KataStockWorkerPodCapacityAttempt', 'options': OPTIONS,
+            'scope': 'maintained inputs with official Metrics Server and normal scheduling',
+            'claim': 'native stock slot attribution and observed Running count only',
+            'job_request': self.request}))
+
+    def prepare_worker(self):
+        """Bind the worker runtime and image before creating the Job."""
+        slots = self.capacity()
+        self.command(self.worker, ('sudo', '-n', 'crictl', 'pull', self.reference),
+                     timeout=120)
+        inspected = json.loads(self.command(self.worker,
+            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', self.reference)))
+        kata.check_cri_image(inspected, self.reference, self.config_digest)
+        return slots, inspected['status']['id']
+
     def get_job(self, *, identity_only=False):
         """Read the exact Job and optionally validate its running workload contract."""
         raw = self.kube('get', 'job', self.name, '--ignore-not-found', '-o', 'json')
@@ -394,11 +471,6 @@ class CapacityRun(kata._Run):
         if identity_only:
             return job_identity(record, self.request, self.job_uid)
         check_job(record, self.request, self.job_uid)
-        status = record.get('status', {})
-        terminal = {row.get('type') for row in status.get('conditions', [])
-                    if row.get('status') == 'True'}
-        require(not status.get('failed') and not terminal & {'Failed', 'Complete'},
-                'Capacity Job ended early')
         return record
 
     def create(self):
@@ -417,6 +489,24 @@ class CapacityRun(kata._Run):
         require(isinstance(name, str) and name and self.pod_names.setdefault(uid, name) == name,
                 'Capacity Pod name changed for a known UID')
 
+    def _check_pod(self, pod):
+        """Check scheduler placement and keep the first reported application identity."""
+        check_controller(pod['metadata'], self.name, self.job_uid)
+        spec, status = pod['spec'], pod['status']
+        require(spec.get('nodeName') in (None, '', self.worker_name)
+                and (not status.get('hostIP') or status['hostIP'] == self.worker.ip),
+                'Capacity Pod placement differs')
+        check_pod_spec(spec, self.request['spec']['template']['spec'])
+        containers = status.get('containerStatuses', [])
+        require(len(containers) <= 1, 'Multiple capacity application statuses')
+        for row in containers:
+            require(row['name'] == 'empty'
+                    and all(not row.get(k) or row[k] in (self.reference, self.config_digest)
+                            for k in ('image', 'imageID')), 'Capacity Pod image differs')
+            uid, cid = pod['metadata']['uid'], row.get('containerID')
+            if cid:
+                require(self.app_ids.setdefault(uid, cid) == cid, 'Capacity Pod container changed')
+
     def snapshot_events(self, blocked):
         """Bind delayed warnings to known identities and slot events to current demand."""
         rows, version = list_snapshot(self.raw, '/api/v1/namespaces/default/events', 'EventList',
@@ -425,9 +515,10 @@ class CapacityRun(kata._Run):
         for row in rows:
             target = row['involvedObject']
             pod_uid = target.get('uid')
-            if (pod_uid not in self.pod_names or target.get('name') != self.pod_names[pod_uid]
-                    or target.get('kind') != 'Pod' or target.get('namespace') != 'default'):
+            if pod_uid not in self.pod_names:
                 continue
+            require(target.get('name') == self.pod_names[pod_uid] and target.get('kind') == 'Pod'
+                    and target.get('namespace') == 'default', 'Capacity event identity differs')
             reason = row.get('reason')
             scheduler = {row.get('reportingComponent'), row.get('source', {}).get('component')}
             if (reason == 'FailedScheduling' and pod_uid in blocked
@@ -439,6 +530,21 @@ class CapacityRun(kata._Run):
                 failures.append({'pod_uid': pod_uid, 'reason': reason,
                                  'event_uid': row['metadata']['uid']})
         return events, failures, version
+
+    def inventory(self):
+        """Track all owned generations and return the currently visible objects."""
+        sandboxes, containers = cri_inventory(self)
+        sids, cids = owned_cri(self, sandboxes, containers)
+        self.sids.update(sids)
+        self.cids.update(cids)
+        return ([row for row in sandboxes if row['id'] in sids],
+                [row for row in containers if row['id'] in cids])
+
+    def _now(self):
+        return time.monotonic()
+
+    def _pause(self, seconds):
+        time.sleep(seconds)
 
     def sample(self, slots, started):
         """Capture scheduler and CRI evidence while the Job owns these Pods."""
@@ -453,27 +559,21 @@ class CapacityRun(kata._Run):
         for pod in assigned:
             meta = pod['metadata']
             owners = meta.get('ownerReferences', [])
-            if (meta['uid'] in self.pod_names or shared._matches_labels(meta, self.labels)
+            if (meta['uid'] in self.pod_names
+                    or candidate_labels(self, meta.get('labels', {}), meta['namespace'])
                     or any(ref.get('uid') == self.job_uid for ref in owners)):
                 self._remember_pod(pod)
                 observed.append(pod)
         for pod in observed:
-            spec = pod['spec']
-            require(spec.get('nodeName') in (None, '', self.worker_name),
-                    'Capacity Pod placement differs')
-            check_pod_spec(spec, self.request['spec']['template']['spec'])
+            self._check_pod(pod)
         counters = pod_counters(owned, assigned, self.worker_name, slots, self.pod_names.keys())
-        sandboxes, containers = cri_inventory(self)
-        sids, cids = owned_cri(sandboxes, containers, self.labels,
-                               self.pod_names.keys(), self.sids, self.cids)
-        self.sids.update(sids)
-        self.cids.update(cids)
+        sandboxes, containers = self.inventory()
         running = {row['metadata']['uid']: row for row in owned
                    if row['spec'].get('nodeName') == self.worker_name
                    and row['status'].get('phase') == 'Running'
                    and not row['metadata'].get('deletionTimestamp')}
-        ready = {row['id']: row['metadata'] for row in sandboxes if row['id'] in sids
-                 and row.get('state') == 'SANDBOX_READY'}
+        ready = {row['id']: row['metadata'] for row in sandboxes
+                 if row.get('state') == 'SANDBOX_READY'}
         current = []
         for row in containers:
             sandbox = ready.get(row.get('podSandboxId'))
@@ -495,7 +595,7 @@ class CapacityRun(kata._Run):
                                     'sid': row['podSandboxId']})
         events, setup, event_version = self.snapshot_events(set(counters['too_many_pods']))
         self.observations.append({
-            **counters, 'elapsed_seconds': time.monotonic()-started,
+            **counters, 'elapsed_seconds': self._now()-started,
             'owned_resource_version': owned_version, 'worker_resource_version': worker_version,
             'event_resource_version': event_version,
             'cri_running': current, 'pod_cap_events': events,
@@ -503,11 +603,11 @@ class CapacityRun(kata._Run):
 
     def observe(self, slots):
         """Follow the fixed schedule and retain completed samples on interruption."""
-        started = time.monotonic()
-        self.phase_deadline = started+300
+        started = self._now()
+        self.phase_deadline = started+OBSERVATION_LIMIT
         try:
             for offset in WAIT_POINTS:
-                time.sleep(max(0, started+offset-time.monotonic()))
+                self._pause(max(0, started+offset-self._now()))
                 require(self.get_job() is not None, 'Capacity Job disappeared during observation')
                 self.sample(slots, started)
             _, final_slots, _ = self.check_worker()
@@ -524,15 +624,15 @@ class CapacityRun(kata._Run):
         # Pending Pods can be assigned while the Job is being removed. Give the
         # last runtime objects a bounded wait after the API first looks empty.
         waiting_for_cri = False
-        self.phase_deadline = time.monotonic()+CLEANUP_PHASE_SECONDS
+        self.phase_deadline = self._now()+CLEANUP_PHASE_SECONDS
         try:
             if self.get_job(identity_only=True) is not None:
                 self.kube('delete', '--raw', JOB_API+self.name, '-f', '-',
                           payload=canonical_json(shared._delete_options(self.job_uid)))
-            while time.monotonic() < self.phase_deadline:
+            while self._now() < self.phase_deadline:
                 remaining_job = self.get_job(identity_only=True)
                 pods, version = self.pods()
-                now = time.monotonic()
+                now = self._now()
                 if now >= self.phase_deadline:
                     break
                 api_empty = remaining_job is None and not pods
@@ -541,21 +641,17 @@ class CapacityRun(kata._Run):
                     waiting_for_cri = True
                 for pod in pods:
                     self._remember_pod(pod)
-                sandboxes, containers = cri_inventory(self)
-                sids, cids = owned_cri(sandboxes, containers, self.labels,
-                                       self.pod_names.keys(), self.sids, self.cids)
-                self.sids.update(sids)
-                self.cids.update(cids)
-                remaining = self.phase_deadline-time.monotonic()
+                sandboxes, containers = self.inventory()
+                remaining = self.phase_deadline-self._now()
                 if remaining <= 0:
                     break
-                if api_empty and not sids and not cids:
+                if api_empty and not sandboxes and not containers:
                     self.save('cleanup.json', canonical_json({
                         'job_uid': self.job_uid, 'pod_uids': sorted(self.pod_names),
                         'sandbox_ids': sorted(self.sids), 'container_ids': sorted(self.cids),
                         'pod_list_resource_version': version, 'absent': True}))
                     return 'succeeded'
-                time.sleep(min(2, remaining))
+                self._pause(min(2, remaining))
             raise TimeoutError('Capacity Job, Pod and CRI teardown is unverified')
         finally:
             self.phase_deadline = None
@@ -581,23 +677,14 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         image = bound['worker'][1]
         current = CapacityRun(directory, deployment, guests[controller], guests[worker],
                               image.immutable_ref, image.identity.config_digest, {}, '', '')
-        current.save('protocol.json', canonical_json({
-            'kind': 'KataStockWorkerPodCapacityAttempt', 'options': OPTIONS,
-            'scope': 'maintained inputs with official Metrics Server and normal scheduling',
-            'claim': 'native stock slot attribution and observed Running count only',
-            'job_request': current.request}))
+        current.record_protocol()
         status = 'launch_failed'
-        slots = current.capacity()
-        current.command(current.worker, ('sudo', '-n', 'crictl', 'pull', current.reference),
-                        timeout=120)
-        inspected = json.loads(current.command(current.worker,
-            ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', current.reference)))
-        kata.check_cri_image(inspected, current.reference, current.config_digest)
+        slots, image_id = current.prepare_worker()
         images = ({'role': 'worker', 'vm_id': worker,
                    'source_ref': declarations['worker'].source_ref,
                    'manifest_digest': image.identity.manifest_digest,
                    'config_digest': current.config_digest, 'staged_ref': current.reference,
-                   'observed_image_id': inspected['status']['id']},)
+                   'observed_image_id': image_id},)
         placements = ({'role': 'worker', 'vm_id': worker, 'guest_name': current.worker.name,
                        'runtime_node': current.worker_name},)
         current.create()
@@ -606,7 +693,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         status = 'succeeded'
         if not qualifies(current.observations):
             status = 'missing_required_data'
-            detail = 'Stock scheduling ceiling remains unconfirmed in the bounded observations'
+            detail = UNCONFIRMED
     except BaseException as error:
         cause, detail = error, str(error) or type(error).__name__
     finally:
@@ -616,13 +703,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
             except BaseException as error:
                 cleanup, cleanup_detail = 'failed', str(error) or type(error).__name__
     observations = current.observations if current is not None else []
-    metrics = {'kubernetes.observed_peak_running': float(max(
-        (row['running'] for row in observations), default=0)),
-        'cri.observed_peak_joined_running': float(max(
-            (len({item['pod_uid'] for item in row['cri_running']})
-             for row in observations), default=0))}
-    counts = {'pods.requested': OPTIONS['pods'], 'observations': len(observations),
-              'observations.stock_slot_ceiling': sum(qualifies([row]) for row in observations)}
+    counts, metrics = summarize(observations)
     evidence = execution.BenchmarkExecution('kata_capacity', dict(OPTIONS), ROLES,
         dict(current.artifacts) if current is not None else {}, images, placements,
         counts, metrics, status, detail, cleanup, cleanup_detail)

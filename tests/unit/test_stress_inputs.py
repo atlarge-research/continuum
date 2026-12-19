@@ -13,7 +13,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import analysis, result_bundle
+from modules.benchmarks import analysis, kube_kata_inputs, result_bundle
 from modules.benchmarks.stress import inputs, runtime
 from modules.benchmarks.stress.cpu import completion_timing
 from tests.unit.test_stress_runtime import prepared
@@ -34,6 +34,27 @@ def _summary(nodes):
                                terminal_before_ns=40, terminal_after_ns=50)
     return {'cpu-samples.json': runtime.cpu_series(rows), 'completed.json': {'timing': timing},
             **{f'cpu-{i}.json': row for i, row in enumerate(rows, 1)}}
+
+
+def write_guest_inputs(directory, locked, workers, *, shared=False):
+    """Provide one local QEMU owner, the reserved VM and base addresses and guest keys."""
+    ips = [f'192.168.100.{i}' for i in range(2, 3+workers)]
+    base = locked.experiment.provider.config['base_path']
+    invocation = {'kind': 'ContinuumInvocation', 'schema_version': 1, 'workspace': base,
+                  'owners': [{'owner_id': 'local', 'real_root': base}],
+                  'reserved_ips': sorted([*ips, '192.168.90.2']), 'registry_port': 5000,
+                  'bridge': 'virbr0', 'gateway': '192.168.100.1'}
+    if shared:
+        invocation['registry_namespace'] = 'continuum/test'
+    keys = [b64encode(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 '+bytes([i])*32).decode()
+            for i in range(1, len(ips)+1)]
+    trust = ''.join(f'{ip} ssh-ed25519 {key}\n' for ip, key in zip(ips, keys, strict=True))
+    (directory/'guest_known_hosts').write_text(trust)
+    (directory/'experiment_lock.json').write_bytes(locked.serialized)
+    (directory/'invocation.json').write_bytes(canonical_json(invocation)+b'\n')
+    return {'experiment.lock': 'experiment_lock.json',
+             'infrastructure.invocation': 'invocation.json',
+             'infrastructure.guest_known_hosts': 'guest_known_hosts'}
 
 
 def moved_inputs(root, workers=2, *, arm='runc', shared=False):
@@ -70,23 +91,7 @@ def moved_inputs(root, workers=2, *, arm='runc', shared=False):
         'deployment_teardown': {**success, 'requested': True},
         'counts': {'applications.requested': 8, 'applications.completed': 8},
         'metrics': {'stress.submission_to_observed_completion_seconds': 40/1e9}}
-    ips = [f'192.168.100.{i}' for i in range(2, 3+workers)]
-    base = locked.experiment.provider.config['base_path']
-    invocation = {'kind': 'ContinuumInvocation', 'schema_version': 1, 'workspace': base,
-                  'owners': [{'owner_id': 'local', 'real_root': base}],
-                  'reserved_ips': sorted([*ips, '192.168.90.2']), 'registry_port': 5000,
-                  'bridge': 'virbr0', 'gateway': '192.168.100.1'}
-    if shared:
-        invocation['registry_namespace'] = 'continuum/test'
-    keys = [b64encode(b'\x00\x00\x00\x0bssh-ed25519\x00\x00\x00 '+bytes([i])*32).decode()
-            for i in range(1, len(ips)+1)]
-    trust = ''.join(f'{ip} ssh-ed25519 {key}\n' for ip, key in zip(ips, keys, strict=True))
-    (directory/'guest_known_hosts').write_text(trust)
-    (directory/'experiment_lock.json').write_bytes(locked.serialized)
-    (directory/'invocation.json').write_bytes(canonical_json(invocation)+b'\n')
-    files = {'experiment.lock': 'experiment_lock.json',
-             'infrastructure.invocation': 'invocation.json',
-             'infrastructure.guest_known_hosts': 'guest_known_hosts'}
+    files = write_guest_inputs(directory, locked, workers, shared=shared)
     expected = (*runtime.ROLES, *files)
     documents = {'protocol.json': runtime.protocol(options, workers), **_summary(nodes)}
     for role in sorted(set(runtime.ROLES) | documents.keys()):
@@ -131,6 +136,14 @@ class StressInputTests(unittest.TestCase):
     def _reject(self, record):
         (self.root/'result.json').write_bytes(canonical_json(record)+b'\n')
         self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+        with self.assertRaises(ValueError):
+            inputs.Inputs(self.root)
+
+    def test_complete_but_held_result_cannot_supply_stress_inputs(self):
+        self.result['outcome'] = {'status': 'missing_required_data', 'detail': 'held'}
+        self.result['acceptance']['passed'] = False
+        (self.root/'result.json').write_bytes(canonical_json(self.result)+b'\n')
+        self.assertFalse(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
         with self.assertRaises(ValueError):
             inputs.Inputs(self.root)
 
@@ -220,7 +233,7 @@ class StressInputTests(unittest.TestCase):
         raw = canonical_json(lock)+b'\n'
         replace_artifact(self.root, self.result, 'experiment.lock', raw)
         self.result['lock_sha256'] = 'sha256:'+analysis.sha(raw)
-        with patch.object(inputs, 'replay_lock', side_effect=AssertionError):
+        with patch.object(kube_kata_inputs, 'replay_lock', side_effect=AssertionError):
             self._reject(self.result)
 
     def test_bound_artifacts_before_hashing_and_recheck_after_open(self):

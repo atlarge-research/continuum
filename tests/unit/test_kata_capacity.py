@@ -11,6 +11,20 @@ from uuid import UUID
 from modules.benchmarks.kata_capacity import descriptor, runtime
 
 
+def admitted_job(request, uid):
+    """Add the stock scheduler and controller identity supplied by the API server."""
+    record = copy.deepcopy(request)
+    meta, spec = record['metadata'], record['spec']
+    meta['uid'] = uid
+    spec['selector'] = {'matchLabels': {'batch.kubernetes.io/controller-uid': uid}}
+    template = spec['template']
+    template['spec']['schedulerName'] = 'default-scheduler'
+    template['metadata']['labels'] = {
+        **meta['labels'], 'controller-uid': uid, 'job-name': meta['name'],
+        'batch.kubernetes.io/controller-uid': uid, 'batch.kubernetes.io/job-name': meta['name']}
+    return record
+
+
 class KataCapacityTests(unittest.TestCase):
     """Exercise the exact capacity route and its independent cleanup contract."""
 
@@ -90,16 +104,21 @@ class KataCapacityTests(unittest.TestCase):
                      {'id': 'foreign-sandbox', 'labels': {'continuum.io/run': 'foreign'}}]
         containers = [{'id': 'app', 'podSandboxId': 'old-sandbox'},
                       {'id': 'old-app'}, {'id': 'foreign-app', 'podSandboxId': 'foreign-sandbox'}]
-        self.assertEqual(runtime.owned_cri(sandboxes, containers, labels, set(),
-                                          {'old-sandbox'}, {'old-app'}),
+        run = SimpleNamespace(directory=SimpleNamespace(name='owned'), name='kata-capacity-owned',
+                              job_uid='job', sids={'old-sandbox'}, cids={'old-app'}, pod_names={})
+        self.assertEqual(runtime.owned_cri(run, sandboxes, containers),
                          ({'late-sandbox', 'old-sandbox'}, {'app', 'old-app'}))
+        late = [{'id': 'app-2', 'labels': labels, 'podSandboxId': 'new'}]
+        self.assertEqual(runtime.owned_cri(run, [], late), ({'new'}, {'app-2'}))
+        rows = [{'id': 'named', 'metadata': {'name': run.name+'-abcde', 'namespace': 'default'}},
+                {'id': 'linked', 'labels': {'batch.kubernetes.io/controller-uid': 'job'}}]
+        self.assertEqual(runtime.owned_cri(run, rows, []), ({'named', 'linked'}, set()))
 
     def test_changed_admission_does_not_bind_job_for_cleanup(self):
         """Reject modified policy or foreign UID as workload proof."""
         request = runtime.job('owned', {'continuum.io/run': 'run'}, 'worker', 'pinned')
-        response = copy.deepcopy(request)
         uid = str(UUID(int=1))
-        response['metadata']['uid'] = uid
+        response = admitted_job(request, uid)
         self.assertEqual(runtime.check_job(response, request), uid)
         with self.assertRaisesRegex(ValueError, 'Foreign capacity Job'):
             runtime.check_job(response, request, str(UUID(int=2)))
@@ -124,9 +143,8 @@ class KataCapacityTests(unittest.TestCase):
         directory = SimpleNamespace(name='a'*32)
         guest = SimpleNamespace(name='cloud1', vm_id=1)
         current = runtime.CapacityRun(directory, None, guest, guest, 'pinned', 'config', {}, '', '')
-        response = copy.deepcopy(current.request)
         uid = str(UUID(int=1))
-        response['metadata']['uid'] = uid
+        response = admitted_job(current.request, uid)
         response['spec']['template']['spec']['containers'][0]['resources'] = {
             'requests': {'memory': '500Mi'}}
         raw = json.dumps(response).encode()
@@ -187,7 +205,7 @@ class CapacitySnapshotTests(unittest.TestCase):
     def pod(self, index):
         """One assigned Pod of this Job, with an independent identity."""
         run = self.current
-        pod = copy.deepcopy(run.request['spec']['template'])
+        pod = admitted_job(run.request, run.job_uid)['spec']['template']
         pod['metadata'].update(name=f'pod-{index}', namespace='default', uid=str(UUID(int=index)),
                                ownerReferences=[{'controller': True, 'apiVersion': 'batch/v1',
                                                  'kind': 'Job', 'name': run.name,
@@ -259,6 +277,23 @@ class CapacitySnapshotTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'Capacity Pod owner differs'):
                     self.observe([self.running, late])
 
+    def test_recheck_worker_only_pods_matching_the_job_labels(self):
+        """Controller UIDs are unique, whereas a Job name is namespace-local."""
+        for prefix in ('', 'batch.kubernetes.io/'):
+            for key in ('controller-uid', 'job-name'):
+                with self.subTest(label=prefix+key):
+                    late = self.pod(5)
+                    meta = late['metadata']
+                    del meta['ownerReferences']
+                    meta['labels'] = {prefix+key: meta['labels'][prefix+key]}
+                    with self.assertRaisesRegex(ValueError, 'Capacity Pod owner differs'):
+                        self.observe([self.running, late])
+                    if key == 'job-name':
+                        meta['namespace'] = 'another'
+                        row = self.observe([self.running, late])
+                        self.assertEqual(row['background_slots'], 2)
+                        self.assertTrue(runtime.qualifies([row]))
+
     def test_record_confirmed_uid_before_policy_check(self):
         """A changed template cannot erase the cleanup identity."""
         late = self.pod(5)
@@ -295,6 +330,14 @@ class CapacitySnapshotTests(unittest.TestCase):
         self.assertEqual([e['event_uid'] for e in later['setup_events']],
                          [str(UUID(int=11)), str(UUID(int=12))])
         self.assertFalse(runtime.qualifies([first, later]))
+
+    def test_warning_for_known_uid_with_changed_name_cannot_be_ignored(self):
+        """Keep a conflicting event target from hiding a setup failure."""
+        warning = self.event(11, self.running, 'FailedCreatePodSandBox')
+        warning['involvedObject']['name'] = 'other'
+        self.events.append(warning)
+        with self.assertRaises(ValueError):
+            self.observe([self.running])
 
     def test_known_uid_cannot_change_names(self):
         """Keep name-based setup evidence bound to the same Pod across reads."""
