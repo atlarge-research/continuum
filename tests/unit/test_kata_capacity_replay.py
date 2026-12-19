@@ -16,6 +16,7 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import analysis, kube_sleep, result_bundle
 from modules.benchmarks.kata_capacity import runtime
+from modules.benchmarks.kata_capacity.descriptor import IMAGE_PIN
 from modules.benchmarks.kata_capacity.replay import replay
 from modules.software.kube_kata.artifact import WITNESS_SHA256
 from tests.unit.kubernetes_fixtures import kata_options
@@ -46,7 +47,7 @@ def _prepared(source, witness=False):
             'run': {'targets': ['infrastructure', 'software', 'benchmark']},
             'benchmark': {'id': 'capacity', 'type': 'kata_capacity',
                           'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
-                              **runtime.OPTIONS, 'image_pins': {'worker': runtime.IMAGE_PIN}}}},
+                              **runtime.OPTIONS, 'image_pins': {'worker': IMAGE_PIN}}}},
     }
     for key, document in documents.items():
         (source/(key+'.yaml')).write_text(yaml.safe_dump({'schema_version': 1, **document}))
@@ -97,8 +98,8 @@ def _workload(job, worker, warning):
         sandbox.append({'id': sid, 'state': 'SANDBOX_READY', 'metadata': {**meta, 'attempt': 0},
                         'runtimeHandler': 'kata-qemu', 'labels': {**identity, **labels}})
         apps.append({'id': cid, 'metadata': {'name': 'empty', 'attempt': 0}, 'podSandboxId': sid,
-                     'state': 'CONTAINER_RUNNING', 'imageRef': runtime.IMAGE_PIN['config_digest'],
-                     'image': {'image': runtime.IMAGE_PIN['config_digest']},
+                     'state': 'CONTAINER_RUNNING', 'imageRef': IMAGE_PIN['config_digest'],
+                     'image': {'image': IMAGE_PIN['config_digest']},
                      'labels': {**identity, 'io.kubernetes.container.name': 'empty'}})
 
     def event(index, pod, reason):

@@ -8,7 +8,6 @@ from input.configuration.descriptor_discovery import ModuleDescriptor
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution, kube_sleep
 from modules.benchmarks.analysis import require
-from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.kube_sleep_cache import CachedRun
 from modules.benchmarks.mem_usage import admission, bindings, membership
 
@@ -67,7 +66,7 @@ class WorkerProcedure:
                 'Sleep benchmark requires all phases and Pod deployment')
         arm = experiment.benchmark.config['runtime']
         result = kube_sleep.planned_scope(experiment, plan, descriptor=self.descriptor,
-            runtime=arm, memory=(64, 64), image_pin=IMAGE_PIN)
+            runtime=arm, memory=(64, 64))
         require(result[1:3] == (1, 2), 'Expected controller then worker')
         admission.software_image(experiment, plan, 'pause')
         if arm != 'runc':

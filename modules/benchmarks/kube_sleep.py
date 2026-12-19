@@ -18,18 +18,32 @@ NODE_PIN = 'f243cb4940e2d8c967099280bb15884e0c19abf0dcfe5dacb0b4a12339a864d6'
 MANIFEST_PIN = '6ae44bed6eff011129a13222b82913975762e978499bd234aeac18061ff08f4d'
 CLEANUP_PHASE_SECONDS = 150
 PAGE_BYTES = 2 * 1024 * 1024
-# Exact Cmd of the recovered amd64 shell image, including its spaces.
-COMMAND = ['sh', '-c', "    echo 'Start the application';     sleep ${SLEEP_TIME};     "
-                       "echo 'End the application';     "]
 JOB_API = '/apis/batch/v1/namespaces/default/jobs/'
 
 
-def planned_scope(experiment, plan, *, descriptor, runtime, memory, image_pin):
+@dataclass(frozen=True)
+class SleepImage:
+    """The recovered shell command and the cache run that must finish before measurement."""
+
+    command: tuple[str, ...]
+    cache_seconds: int
+    cache_output: bytes
+
+
+# Keep the exact Cmd of the recovered amd64 image, including its spaces.
+REDPLANET = SleepImage(
+    ('sh', '-c', "    echo 'Start the application';     sleep ${SLEEP_TIME};     "
+                 "echo 'End the application';     "),
+    30, b'Start the application\nEnd the application\n')
+
+
+def planned_scope(experiment, plan, *, descriptor, runtime, memory):
     """Admit a fresh exact two-guest topology with the supported stock scheduler settings."""
     selection = experiment.benchmark
     require(selection is not None and selection.descriptor.name == descriptor.name,
             'Expected '+descriptor.name+' benchmark')
-    descriptor.resolve_options(selection.config, descriptor.name, 'config')
+    validated = descriptor.resolve_options(selection.config, descriptor.name, 'config')
+    image_pin = validated['image_pins']['worker']
     provider = experiment.provider.config
     require(experiment.provider.descriptor.name == 'qemu'
             and provider.get('cpu_pin') is True and provider.get('delete_on_exit') is True
@@ -108,12 +122,12 @@ def job(name, labels, worker, reference, *, runtime, pods, seconds, deadline):
                      'template': {'metadata': {'labels': labels}, 'spec': spec}}}
 
 
-def check_sleep(record, seconds):
+def check_sleep(record, seconds, *, image=REDPLANET):
     """Match the actual command and both environment sources for either Job."""
     config = record['info']['config']
     process = record['info']['runtimeSpec']['process']
     values = [e for e in process['env'] if e.startswith('SLEEP_TIME=')]
-    require(process['args'] == COMMAND and values == ['SLEEP_TIME='+seconds]
+    require(process['args'] == list(image.command) and values == ['SLEEP_TIME='+seconds]
             and [e['value'] for e in config['envs'] if e['key'] == 'SLEEP_TIME'] == [seconds],
             'Effective sleep command differs')
 

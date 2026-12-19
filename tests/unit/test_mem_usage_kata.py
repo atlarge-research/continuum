@@ -91,7 +91,7 @@ def fixture(arm='kata-qemu'):
         boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
         snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs',
         cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))},
-        hashes=hashes, software_owner='software.module:stock')
+        hashes=hashes, software_owner='software.module:stock', cache_pool=None)
     worker = KataWorker(run, pods)
     run.configuration = kata.configuration_digest(worker.configuration, arm)
     run.check_measured = partial(MemoryRun.check_measured, run)

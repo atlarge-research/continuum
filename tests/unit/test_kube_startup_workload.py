@@ -69,25 +69,44 @@ class StartupJobTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         kube_sleep.check_pod_spec(admitted, spec)
         self.assertEqual(len(names), 2)
-        for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('runc', 'devmapper')):
+        for runtime, filesystem in (('kata-qemu', 'devmapper'), ('kata-fc', 'overlayfs'),
+                                    ('runc', 'devmapper'), ('unknown', 'overlayfs')):
             run.runtime, run.snapshotter = runtime, filesystem
             with self.assertRaises(ValueError):
                 workload.request(run, warmup=False)
 
+    def test_kata_uses_the_archived_cache_duration_with_the_same_requests(self):
+        for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('kata-fc', 'devmapper')):
+            run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), reference='pinned',
+                worker_name='cloud2', runtime=runtime, snapshotter=filesystem)
+            for warmup, n, cpu, seconds in [(True, 1, '4', '10'), (False, 100, '50m', '180')]:
+                policy = workload.request(run, warmup=warmup)['spec']
+                self.assertEqual((policy['completions'], policy['parallelism']), (n, n))
+                spec = policy['template']['spec']
+                self.assertEqual(spec['runtimeClassName'], runtime)
+                app, = spec['containers']
+                self.assertEqual(app['env'], [{'name': 'SLEEP_TIME', 'value': seconds}])
+                self.assertEqual(app['resources'], {'requests': {'cpu': cpu, 'memory': '500Mi'}})
+                self.assertEqual(app['imagePullPolicy'], 'Never')
 
+
+KATA_COMMAND = ['sh', '-c', "echo 'Start the application'; sleep ${SLEEP_TIME}; "
+                            "echo 'End the application'; echo '(alpine:3.18.4)'"]
 CAPACITY = 65843492*1024
 DIGEST = IMAGE_PIN['config_digest']
 
 
-def burstable(record, sandbox, *, warmup):
+def burstable(record, sandbox, *, warmup, kata=False):
     """Apply the reported CRI and OCI fields for the 64 GiB worker."""
-    shares, seconds = (4096, '30') if warmup else (51, '180')
+    shares, seconds = (4096, '10' if kata else '30') if warmup else (51, '180')
     for native in (record, sandbox):
         info = native['info']
         info['config']['linux']['resources']['cpu_shares'] = shares
         linux = info['runtimeSpec']['linux']
         linux['cgroupsPath'] = linux['cgroupsPath'].replace('besteffort', 'burstable')
     app = record['info']
+    if kata:
+        app['runtimeSpec']['process']['args'] = KATA_COMMAND.copy()
     app['config']['envs'] = [{'key': 'SLEEP_TIME', 'value': seconds}]
     app['config']['linux']['resources']['oom_score_adj'] = 993
     app['runtimeSpec']['process'].update(oomScoreAdj=993, env=['SLEEP_TIME='+seconds])
@@ -110,7 +129,8 @@ class StartupBindingTests(unittest.TestCase):
 
     def check(self, warmup=False, capacity=CAPACITY):
         workload.check_binding(self.app, self.sandbox, self.containers, DIGEST,
-                               warmup=warmup, memory_bytes=capacity)
+                               runtime='runc', snapshotter='overlayfs', warmup=warmup,
+                               memory_bytes=capacity)
 
     def test_phase_and_qos_are_not_inferred_from_matching_specs(self):
         with self.assertRaises(ValueError):

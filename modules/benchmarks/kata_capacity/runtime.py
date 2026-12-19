@@ -13,7 +13,7 @@ from modules.benchmarks import execution, kube_sleep
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.empty_kata.trace import require
 from modules.benchmarks.image_classification import runtime as shared
-from modules.benchmarks.kata_capacity.descriptor import DESCRIPTOR, IMAGE_PIN, OPTIONS
+from modules.benchmarks.kata_capacity.descriptor import DESCRIPTOR, OPTIONS
 from modules.runtime_dispatch import BenchmarkRuntime
 
 RUNTIME_CLASS = 'kata-qemu'
@@ -29,7 +29,7 @@ SINGLE_NODE_SLOT_REASON = re.compile(r'(?:^|[ .;,])1 Too many pods(?:[.,; ]|$)')
 def planned_scope(experiment, plan):
     """Retain the original asymmetric guest sizes for the stock ceiling attempt."""
     return kube_sleep.planned_scope(experiment, plan, descriptor=DESCRIPTOR,
-        runtime=RUNTIME_CLASS, memory=(16, 128), image_pin=IMAGE_PIN)
+        runtime=RUNTIME_CLASS, memory=(16, 128))
 
 
 def preflight(prepared):
@@ -286,7 +286,7 @@ class CapacityRun(kube_sleep.SleepRun):
 
 def run_benchmark(experiment, plan, deployment, runner, staged, forwards, directory):
     """Preserve partial scheduling evidence and report teardown independently."""
-    # pylint: disable=too-many-arguments,too-many-locals
+    # pylint: disable=too-many-arguments,too-many-positional-arguments,too-many-locals
     del runner
     current, cause, detail = None, None, None
     images, placements = (), ()

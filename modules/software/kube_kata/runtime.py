@@ -68,11 +68,15 @@ def preflight(experiment, plan, selection, actions):
         elif name == 'mem_usage':
             from modules.benchmarks.mem_usage.runtime import planned_scope as memory_scope
             memory_scope(experiment, plan)
+        elif name == 'kube_startup':
+            from modules.benchmarks.kube_startup.runtime import PROCEDURE
+            PROCEDURE.planned_scope(experiment, plan)
         elif name == 'empty_kata':
             from modules.benchmarks.empty_kata.runtime import planned_scope as kata_scope
             kata_scope(experiment, plan)
         else:
-            raise ValueError('Firecracker requires software-only, empty_kata, stress or mem_usage')
+            raise ValueError('Firecracker requires software-only, empty_kata, stress, '
+                             'mem_usage or kube_startup')
         # pylint: enable=import-outside-toplevel
     if 'clock_witness' in options:
         from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel

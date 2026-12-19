@@ -164,11 +164,11 @@ def pull(run):
     """Pre-pull the exact digest on the worker, then check image and original shell command."""
     raw = run.command(run.worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
     require(raw == f'Image is up to date for {run.config_digest}\n'.encode(),
-            'Memory image pull acknowledgement differs')
+            'Sleep image pull acknowledgement differs')
     image = decode(run.command(run.worker,
                    ('sudo', '-n', 'crictl', 'inspecti', '-o', 'json', run.reference)))
     check_cri_image(image, run.reference, run.config_digest)
     config = image['info']['imageSpec']['config']
-    require(config.get('Cmd') == bindings.COMMAND and not config.get('Entrypoint'),
-            'Memory image command differs')
+    require(config.get('Cmd') == list(run.sleep_image.command) and not config.get('Entrypoint'),
+            'Sleep image command differs')
     return image['status']['id']

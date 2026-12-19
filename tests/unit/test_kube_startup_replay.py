@@ -1,6 +1,7 @@
 """Verify moved startup measurements against native commands and owner clock boundaries."""
 
 # pylint: disable=missing-function-docstring
+from base64 import b64decode, b64encode
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,11 +9,13 @@ from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import execution, kube_sleep, result_bundle
+from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
+from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_replay import StoredWorkerMixin
 from modules.benchmarks.kube_startup import workload
 from modules.benchmarks.kube_startup.replay import replay
-from tests.unit.test_kube_startup_runtime import StartupWire
+from tests.unit.test_kube_startup_runtime import KATA_LOG, StartupWire
 from tests.unit.test_mem_usage_replay import MovedResult
 from tests.unit.test_stress_inputs import RUN_ID
 
@@ -169,3 +172,69 @@ class StartupReplayTests(MovedResult):
             report = replay(self.root)
         self.assertEqual(report['status'], 'held')
         self.assertNotIn('measurement', report)
+
+
+class KataStartupReplayTests(MovedResult):
+    """The moved reader verifies the archived application and each active Kata generation."""
+
+    reader = staticmethod(replay)
+
+    def cache_binding(self):
+        programs = (kata.trace.BINDINGS, self.wire.run.worker.uuid)
+        cache = next(row for row in self.commands if row['argv'][-1] in programs)
+        role = cache['receipt']+'.stdout'
+        batch = decode_json(self.raw(role))
+        self.assertEqual(len(batch['containers']), 1)
+        return role, batch
+
+    def test_both_runtimes_replay_without_transport_and_reject_rehashed_evidence(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(runtime=arm), TemporaryDirectory() as tmp:
+                self.move(StartupWire(Path(tmp), arm=arm, shared=True))
+                with (patch.object(execution, 'capture', side_effect=AssertionError),
+                      patch.object(kata, 'verify_archive', side_effect=AssertionError)):
+                    report = replay(self.root)
+                self.assertEqual(report['status'], 'startup_observation_verified', report)
+                self.assertEqual(report['native_commands'], len(self.commands))
+                self.assertFalse(report['scientific_qualified'])
+                self.assertEqual(canonical_json(report['measurement']), self.raw('startup.json'))
+
+                role, batch = self.cache_binding()
+                read = batch['containers'][0]['commands'][1]
+                self.assertEqual(read['argv'][:2], ['crictl', 'inspectp'])
+                sandbox = decode_json(b64decode(read['stdout'], validate=True))
+                sandbox['info']['pid'] = 0
+                read['stdout'] = b64encode(canonical_json(sandbox)).decode()
+                self.reject(role, canonical_json(batch))
+
+                role = self.stream('inspecti')
+                image = decode_json(self.raw(role))
+                image['info']['imageSpec']['config']['Cmd'] = ['sh', '-c', 'sleep 10']
+                self.reject(role, canonical_json(image))
+
+                log = next(row for row in self.commands if row['argv'][-1] == trace.NATIVE
+                           and decode_json(self.raw(row['receipt']+'.stdin'))['action'] == 'log')
+                role = log['receipt']+'.stdout'
+                changed = KATA_LOG.replace(b'10Z stdout F End', b'08Z stdout F End')
+                record = decode_json(self.raw(role))
+                record.update(bytes=len(changed), data=b64encode(changed).decode(),
+                              sha256=sha(changed))
+                self.reject(role, canonical_json(record))
+
+                native = [r for r in self.commands if r['argv'][-1] == kata.trace.NATIVE]
+                role = native[-1]['receipt']+'.stdout'
+                rows = decode_json(self.raw(role))
+                rows[-1]['shim']['start_ticks'] += 1
+                self.reject(role, canonical_json(rows))
+
+    def test_firecracker_pool_must_survive_cache_retirement(self):
+        with TemporaryDirectory() as tmp:
+            self.move(StartupWire(Path(tmp), arm='kata-fc'))
+            self.assertEqual(replay(self.root)['status'], 'startup_observation_verified')
+            role, batch = self.cache_binding()
+            owner = batch['pool'][0]
+            pool = decode_json(b64decode(owner['stdout'], validate=True))
+            pool['receipt']['files']['meta']['inode'] = 9999
+            pool['loops']['meta']['backing_inode'] = 9999
+            owner['stdout'] = b64encode(canonical_json(pool)).decode()
+            self.reject(role, canonical_json(batch))

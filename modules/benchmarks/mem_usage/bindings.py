@@ -5,13 +5,14 @@ from modules.benchmarks import kube_kata_bindings
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
-from modules.benchmarks.kube_sleep import COMMAND, check_attempt
+from modules.benchmarks.kube_sleep import REDPLANET, check_attempt
 from modules.benchmarks.mem_usage.measurement import PODS
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.software.kube_kata.storage import verify_snapshotters
 
 _PYTHON = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c')
 # BusyBox in the recovered amd64 shell image.
+COMMAND = list(REDPLANET.command)
 BUSYBOX_SHA256 = '97ddcfce2d8f7504315984402d805d0194cecd45a4d3cd6d2ff8397dbeb66a8e'
 
 
@@ -231,7 +232,7 @@ class KataBindings:
         route(run, self.pause)
         # All Pods are Ready by this point. Bind every group to one common task table.
         tasks = run.command(run.worker, kube_kata_bindings.TASKS)
-        pool, devices = None, set()
+        pool, devices = run.cache_pool, set()
         uids = sorted(pairs)
         for start in range(0, PODS, 8):
             group = uids[start:start+8]

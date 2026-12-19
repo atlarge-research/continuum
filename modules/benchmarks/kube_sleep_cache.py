@@ -9,7 +9,6 @@ from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.mem_usage import membership
 
-WARMUP_SECONDS = 30
 WARMUP_LIMIT = 150
 
 
@@ -53,7 +52,7 @@ def _running(run, pod, cid):
 
 
 def _log(run, binding):
-    """Read the complete, current attempt-zero log and check both stdout markers."""
+    """Read the complete, current attempt-zero log and check every expected stdout marker."""
     args = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.NATIVE)
     raw = run.command(run.worker, args,
                       payload=canonical_json({'action': 'log', 'path': binding['log']}))
@@ -61,30 +60,33 @@ def _log(run, binding):
     body = base64.b64decode(record['data'], validate=True)
     require(record['boot_id'] == run.boot and record['path'] == binding['log']
             and record['bytes'] == len(body) and record['sha256'] == sha(body)
-            and trace.cri_messages(body) == b'Start the application\nEnd the application\n'
+            and trace.cri_messages(body) == run.sleep_image.cache_output
             and all(line.split(b' ', 2)[1] == b'stdout' for line in body.splitlines()),
             'Warmup log differs')
-    start, end = (timestamp(line.split()[0]) for line in body.decode().splitlines())
+    start, end, *extra = (timestamp(line.split()[0]) for line in body.decode().splitlines())
     # Containerd can log the first line just before recording the start. Pod status
     # rounds both times down to seconds. Permit one more second for log delivery.
     exit_state = binding['exit']['terminated']
     began, finished = timestamp(exit_state['startedAt']), timestamp(exit_state['finishedAt'])
     require(began-10**9 <= start < began+2*10**9 and finished-10**9 <= end < finished+2*10**9
-            and end-start >= (WARMUP_SECONDS-1)*10**9, 'Warmup log timing differs')
+            and end-start >= (run.sleep_image.cache_seconds-1)*10**9
+            and all(end <= t < finished+2*10**9 for t in extra), 'Warmup log timing differs')
 
 
-def _termination(state, proof):
+def _termination(state, proof, seconds):
     """Kubernetes Pod status reports worker wall times at whole-second precision."""
     start, end = timestamp(state['startedAt']), timestamp(state['finishedAt'])
     require(integer(state['exitCode']) == integer(state.get('signal', 0)) == 0
             and state['reason'] == 'Completed'
             and state['containerID'] == 'containerd://'+proof['container_id']
             and start//10**9 == timestamp(proof['started_at'])//10**9
-            and end-start >= WARMUP_SECONDS*10**9, 'Warmup exit or duration differs')
+            and end-start >= seconds*10**9, 'Warmup exit or duration differs')
 
 
 class CachedRun(kube_sleep.SleepRun):
     """Require one completed cache Job and native absence before the measured Job."""
+
+    sleep_image = kube_sleep.REDPLANET
 
     def job(self, *, warmup):
         """Construct one of the procedure's two trusted Job requests."""
@@ -101,7 +103,7 @@ class CachedRun(kube_sleep.SleepRun):
         require(kata.trace.CID.fullmatch(sid) and sid != cid, 'Invalid warmup sandbox')
         self.sids.add(sid)
         sandbox = inspect('inspectp', sid)
-        kube_sleep.check_sleep(record, str(WARMUP_SECONDS))
+        kube_sleep.check_sleep(record, str(self.sleep_image.cache_seconds), image=self.sleep_image)
         return record, sandbox
 
     def __post_init__(self):
@@ -111,6 +113,7 @@ class CachedRun(kube_sleep.SleepRun):
         self.pause = None
         self.handler = '' if self.runtime == 'runc' else self.runtime
         self.configuration = None
+        self.cache_pool = None
         self._select_job(self.job(warmup=True), cleanup_role='warmup-cleanup.json')
 
     def _delete_job(self):
@@ -215,7 +218,7 @@ class CachedRun(kube_sleep.SleepRun):
                     == timestamp(proof['started_at'])//10**9, 'Warmup start changed')
             return proof, False
         require(proof and set(state) == {'terminated'}, 'Unobserved warmup container exit')
-        _termination(state['terminated'], proof)
+        _termination(state['terminated'], proof, self.sleep_image.cache_seconds)
         require(proof.get('exit', state) == state, 'Warmup exit changed')
         return {**proof, 'exit': state}, phase == 'Succeeded'
 
