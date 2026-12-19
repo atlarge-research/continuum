@@ -125,13 +125,18 @@ class Worker:
         raise AssertionError('unknown runtime action')
 
 
+def measured_pods():
+    """Give every measured sleep Pod a distinct UID and attempt-zero container."""
+    return [{'metadata': {'uid': str(UUID(int=100+i)), 'name': 'work-'+str(i)},
+             'status': {'containerStatuses': [{'containerID': f'containerd://{i:064x}',
+                        'state': {'running': {'startedAt': START}}}]}} for i in range(100)]
+
+
 class MemoryBindingTests(unittest.TestCase):
     """Native proof requires the current measured set on a single, unchanged worker."""
 
     def setUp(self):
-        self.pods = [{'metadata': {'uid': str(UUID(int=100+i)), 'name': 'work-'+str(i)},
-                      'status': {'containerStatuses': [{'containerID': f'containerd://{i:064x}',
-                                 'state': {'running': {'startedAt': START}}}]}} for i in range(100)]
+        self.pods = measured_pods()
         self.run_state = SimpleNamespace(worker=object(), runtime='runc', snapshotter='overlayfs',
             boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
             cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))})

@@ -19,6 +19,7 @@ from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution
 from modules.benchmarks.analysis import decode
+from modules.benchmarks.kube_kata_bindings import generation as kata_generation
 from modules.benchmarks.kubernetes_metrics import read_worker_metrics
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
@@ -795,7 +796,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
     def _kata_generations(self, node, uids):
         boot = self.nodes[self.hosts[node].vm_id]['boot_id']
-        return [kata_cpu.generation(self.processes[uid], boot, role)
+        return [kata_generation(self.processes[uid], boot, role)
                 for uid in uids for role in ('vmm', 'shim')]
 
     def _runc_identity(self, node, route, sandboxes, pids, *, terminal):
@@ -1031,7 +1032,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                     continue
                 for role in ('vmm', 'shim'):
                     try:
-                        processes.append(kata_cpu.generation(self.processes[uid], boot, role))
+                        processes.append(kata_generation(self.processes[uid], boot, role))
                     except (KeyError, TypeError, ValueError):
                         complete = False
             absent = self._probe_absent(worker, processes)
