@@ -14,7 +14,11 @@ Start with [one runc worker](../../configuration/experiment_kata/1_startup_perfo
 
 The [startup Jobs](../../modules/benchmarks/kube_startup/workload.py) preserve the [launcher’s requests](https://github.com/atlarge-research/continuum/blob/0fae5e5226529f0f1d5323c82de143c55677b4b2/application/empty/launch_benchmark_kubecontrol_pod.yml) without limits. Cache one Pod for 30 seconds with four CPUs and 500 MiB. Verify completion and removal, then settle for ten seconds. Measure 100 parallel Pods with 50m CPU, 500 MiB and a 180-second sleep each. Pre-pull by digest and use `Never` for both Jobs. The archive used `IfNotPresent` for the cache. Set completions equal to parallelism and allow no retries. The archive omitted completions.
 
-Check the Burstable cgroup, CPU shares and memory-based OOM score against both CRI and containerd. The sandbox annotations carry the Pod shares while the pause task has two shares. The workload checks are available offline. Runtime integration, portable replay and physical validation remain open.
+Check the Burstable cgroup, CPU shares and memory-based OOM score against both CRI and containerd. The sandbox annotations carry the Pod shares while the pause task has two shares. The [cache check](../../modules/benchmarks/kube_sleep_cache.py) requires a successful application exit, the two log markers and verified removal before selecting the measured Job.
+
+The [timer](../../modules/benchmarks/kube_startup/timing.py) uses `CLOCK_MONOTONIC` on the Continuum owner. The archive used controller timestamps and polled without a fixed pause. Here `owner-clock.json` brackets the create and each complete Pod list, including continuation pages. Elapsed time includes SSH and API overhead. Wait half a second between incomplete observations and stop after 180 polls or 180 seconds, whichever comes first.
+
+The first complete list must contain all 100 original Pods Running with their initial application containers on the worker. A missing Pod after its first appearance, a replacement or a lost assignment invalidates the run. Subtract `poll_width_ns` from `observed_ns` to locate the start of the last incomplete poll relative to submission. Use zero if the first poll was complete. This interval bounds API observation uncertainty. It cannot identify the exact instant of the last container start. CLI integration, portable replay and physical validation remain open.
 
 ## Memory comparison
 

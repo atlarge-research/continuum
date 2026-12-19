@@ -5,7 +5,7 @@ from modules.benchmarks import kube_best_effort, kube_kata_bindings
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
-from modules.benchmarks.kube_sleep import COMMAND, check_sleep
+from modules.benchmarks.kube_sleep import COMMAND, check_attempt, check_sleep
 from modules.benchmarks.mem_usage.measurement import PODS
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.software.kube_kata.storage import verify_snapshotters
@@ -37,17 +37,6 @@ def route(run, pause):
                 and handler['options'] is None and all(handler[k] == '' for k in paths),
                 'Selected Kata route differs')
     return handler
-
-
-def check_attempt(native, runtime):
-    """Match the first application or sandbox instance and its effective CRI options."""
-    require(integer(native['status']['metadata']['attempt']) == 0, 'Unexpected CRI attempt')
-    options = native['info']['runtimeOptions']
-    if runtime == 'runc':
-        require(isinstance(options, dict) and set(options) == {'systemd_cgroup'}
-                and options['systemd_cgroup'] is True, 'Memory runc options differ')
-    else:
-        require(options is None, 'Memory Kata options differ')
 
 
 def _check_pair(run, pod, row, pair, pause):

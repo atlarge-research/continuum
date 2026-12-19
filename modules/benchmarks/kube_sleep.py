@@ -9,7 +9,7 @@ from urllib.parse import urlencode
 
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks.analysis import decode, require
+from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
 from resource_manager.owned_plan import ModuleInvocation
@@ -116,6 +116,17 @@ def check_sleep(record, seconds):
     require(process['args'] == COMMAND and values == ['SLEEP_TIME='+seconds]
             and [e['value'] for e in config['envs'] if e['key'] == 'SLEEP_TIME'] == [seconds],
             'Effective sleep command differs')
+
+
+def check_attempt(native, runtime):
+    """Match the first application or sandbox instance and its effective CRI options."""
+    require(integer(native['status']['metadata']['attempt']) == 0, 'Unexpected CRI attempt')
+    options = native['info']['runtimeOptions']
+    if runtime == 'runc':
+        require(isinstance(options, dict) and set(options) == {'systemd_cgroup'}
+                and options['systemd_cgroup'] is True, 'Sleep runc options differ')
+    else:
+        require(options is None, 'Sleep Kata options differ')
 
 
 def list_snapshot(fetch, path, kind, **selector):
@@ -379,11 +390,16 @@ class SleepRun(kata._Run):
         require(not self.attempted and self.job_uid is None
                 and self.get_job() is None and not self.pods()[0],
                 'Sleep invocation already exists')
+        record = self._submit()
+        check_job(record, self.request, self.job_uid)
+
+    def _submit(self):
+        """Keep the confirmed UID even if a later clock or admission check fails."""
         self.attempted = True
         raw = self.kube('create', '-f', '-', '-o', 'json', payload=canonical_json(self.request))
         record = decode(raw)
         self.job_uid = job_identity(record, self.request)
-        check_job(record, self.request, self.job_uid)
+        return record
 
     def _remember_pod(self, pod):
         """Keep verified identities for delayed events and cleanup across both Pod lists."""

@@ -5,7 +5,7 @@
 from pathlib import Path
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_sleep
+from modules.benchmarks import kube_sleep, kube_sleep_cache
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
@@ -102,7 +102,7 @@ class _StoredRun(workload.MemoryRun):
             require(all(integer(job['status'][key]) == measurement.PODS
                         for key in ('active', 'ready')), 'Measured Job lost readiness')
         else:
-            _, complete = workload._accounting(job, self.warm)
+            _, complete = kube_sleep_cache.accounting(job, self.warm)
             require(complete, 'Warmup Job lost completion')
 
     def assigned(self):

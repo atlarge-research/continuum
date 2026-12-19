@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks.mem_usage import membership, workload
+from modules.benchmarks.mem_usage import membership
 from tests.unit.test_kata_capacity import admitted_job
 from tests.unit.test_mem_usage_bindings import START
 from tests.unit.test_mem_usage_workload import Cache
@@ -17,7 +17,7 @@ class Group:
     """Supply one hundred admitted, assigned sleep Pods and their attempt-zero records."""
 
     def __init__(self, run):
-        request = workload.request(run, warmup=False)
+        request = run.job(warmup=False)
         self.job = admitted_job(request, str(UUID(int=4)))
         self.job['status'] = {'active': 100, 'ready': 100}
         self.pods, self.sandboxes, self.apps = [], [], []
