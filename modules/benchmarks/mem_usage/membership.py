@@ -138,12 +138,22 @@ def baseline(run):
     return background
 
 
-def _cri_uid(run, row):
+def cri_owner(run, row, *, sandbox):
+    """Check immutable identity even while an observed task is being removed."""
     labels = row['labels']
     uid = labels['io.kubernetes.pod.uid']
     require(uid in run.pod_names and labels['io.kubernetes.pod.name'] == run.pod_names[uid]
             and labels['io.kubernetes.pod.namespace'] == 'default'
             and integer(row['metadata']['attempt']) == 0, 'Memory CRI owner or attempt differs')
+    if sandbox:
+        require(row['runtimeHandler'] == ''
+                and all(labels.get(k) == v for k, v in run.labels.items()),
+                'Memory sandbox differs')
+        kube_sleep.check_controller(row, run.name, run.job_uid)
+    else:
+        require(row['metadata']['name'] == labels['io.kubernetes.container.name'] == 'empty'
+                and row['imageRef'] == row['image']['image'] == run.config_digest
+                and run.app_ids[uid] == 'containerd://'+row['id'], 'Memory application differs')
     return uid
 
 
@@ -153,21 +163,14 @@ def _pairs(run, pods):
     require(len(sandboxes) == len(apps) == PODS, 'Incomplete memory CRI inventory')
     by_uid, pairs = {}, {}
     for row in sandboxes:
-        uid = _cri_uid(run, row)
-        require(uid not in by_uid and row['state'] == 'SANDBOX_READY'
-                and row['runtimeHandler'] == ''
-                and all(row['labels'].get(k) == v for k, v in run.labels.items()),
-                'Memory sandbox differs')
-        kube_sleep.check_controller(row, run.name, run.job_uid)
+        uid = cri_owner(run, row, sandbox=True)
+        require(uid not in by_uid and row['state'] == 'SANDBOX_READY', 'Memory sandbox differs')
         by_uid[uid] = row['id']
     for row in apps:
-        uid = _cri_uid(run, row)
+        uid = cri_owner(run, row, sandbox=False)
         cid, sid = row['id'], row['podSandboxId']
         require(uid not in pairs and by_uid.get(uid) == sid
-                and row['metadata']['name'] == row['labels']['io.kubernetes.container.name']
-                == 'empty' and row['state'] == 'CONTAINER_RUNNING'
-                and row['imageRef'] == row['image']['image'] == run.config_digest
-                and run.app_ids[uid] == 'containerd://'+cid, 'Memory application differs')
+                and row['state'] == 'CONTAINER_RUNNING', 'Memory application differs')
         pairs[uid] = (cid, sid)
     require(pairs.keys() == pods.keys() and len(run.sids | run.cids) == 2*PODS
             and len(run.sids) == len(run.cids) == PODS, 'Unexpected memory identities')

@@ -24,6 +24,12 @@ python3 continuum.py projects/kata-isolation/r07-mem-runc-w1-p100.yaml --output-
 
 Allow up to 300 seconds for all 100 Ready Pods. Check `benchmark/memory.json` for the worker boot, signed estimate, readings, Pod UID to container and sandbox pairs, and background snapshots. The procedure compares each owned Pod’s full API object, including its resource version, between the selected and worker-wide reads and across the loaded window. The unchanged objects establish API-level readiness within that bracket. They cannot detect an interruption hidden from Kubernetes. Check the subsequent native task and shim observations in `commands.jsonl`, both UID-scoped deletions and the absence of all 300 recorded process generations. Confirm VM teardown separately. Treat missing evidence or a failed cleanup as a hold.
 
+### Check a moved memory result
+
+Keep the directory containing `result.json` intact. From a matching checkout run [`replay(directory)`](../../modules/benchmarks/mem_usage/replay.py) offline. The reader needs no guests or original profiles. It rechecks the resolved plan, guest addresses, image references, warmup and both observations against the original commands. It compares all eight regenerated documents, both Jobs’ cleanup and the result summary. The reader accepts up to 4,096 commands and 192 MiB of benchmark evidence. The manifest and each artifact except `commands.jsonl` must fit in 2 MiB.
+
+Use `measurement` only for `worker_memory_verified`. A `held` result supplies no estimate. The reader checks the Nodes’ reported identities and the sample times on the worker. The command log cannot establish SSH durations or owner deadlines. Verify physical pinning, guest UUIDs and VM teardown against the host evidence separately. A verified result alone cannot qualify the scientific comparison.
+
 ## CPU comparison
 
 For Figures 5.8, 5.9 and 7.2 use the [catalog’s CPU allocation](../../projects/kata-isolation/cases.json) on the controller and every worker. Give each VM two vCPUs pinned to distinct physical cores, full quota and 16 GiB. One, two and four workers therefore have two, four and eight worker cores. Keep the controller separate from these totals.

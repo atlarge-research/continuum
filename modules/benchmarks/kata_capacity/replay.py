@@ -6,7 +6,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import decode, require, timestamp
 from modules.benchmarks.kata_capacity import runtime
-from modules.benchmarks.kube_kata_inputs import KubeKataInputs
+from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
 
 
 class _StoredRun(runtime.CapacityRun):
@@ -17,10 +17,7 @@ class _StoredRun(runtime.CapacityRun):
         super().__init__(Path(inputs.token), None, inputs.controller, worker, inputs.reference,
                          inputs.config_digest, {}, '', '')
         self.inputs = inputs
-        ledger = inputs.read('commands.jsonl')
-        require(ledger.endswith(b'\n') and 1 <= ledger.count(b'\n') <= 4096,
-                'Capacity command count or framing differs')
-        self.commands = ledger[:-1].split(b'\n')
+        self.commands = StoredCommands(inputs)
         self.samples = inputs.document('observations.json')
         require(isinstance(self.samples, list) and len(self.samples) == len(runtime.WAIT_POINTS),
                 'Expected a complete capacity observation schedule')
@@ -109,17 +106,7 @@ class _StoredRun(runtime.CapacityRun):
     def command(self, guest, arguments, *, payload=None, timeout=30, stream_limit=None):
         """Require the exact next successful command, payload, output and stderr policy."""
         del timeout
-        self.serial += 1
-        name = f'command-{self.serial:04d}'
-        expected = {'receipt': name, 'vm_id': guest.vm_id, 'argv': list(arguments), 'returncode': 0}
-        require(self.serial <= len(self.commands)
-                and self.commands[self.serial-1] == canonical_json(expected),
-                'Capacity command differs: '+name)
-        read = self.inputs.read
-        if payload is not None:
-            require(read(name+'.stdin') == payload, 'Capacity command payload differs')
-        out = read(name+'.stdout', stream_limit)
-        error = read(name+'.stderr', stream_limit)
+        out, error = self.commands.read(guest, arguments, payload, stream_limit)
         controller = guest is self.controller
         require(not error or (controller and runtime.kata.accept_kubectl_trace_stderr(error)),
                 'Unexpected capacity command stderr')
@@ -181,9 +168,7 @@ class _StoredRun(runtime.CapacityRun):
                 and self.sandbox_pods.keys() == self.sids, 'Capacity cleanup is incomplete')
         for role, raw in self.artifacts.items():
             require(self.inputs.read(role) == raw, 'Capacity document differs: '+role)
-        require(self.serial == len(self.commands)
-                and self.inputs.cache.keys() == result['artifacts'].keys(),
-                'Unconsumed capacity commands or evidence')
+        count = self.commands.finish()
         counts, metrics = runtime.summarize(self.observations)
         require(canonical_json(result['counts']) == canonical_json(counts)
                 and canonical_json(result['metrics']) == canonical_json(metrics),
@@ -194,7 +179,7 @@ class _StoredRun(runtime.CapacityRun):
         require(result['outcome'] == outcome and result['acceptance']['passed'] == passed,
                 'Capacity outcome differs')
         report = {'run_id': result['run_id'], 'lock_sha256': result['lock_sha256'],
-                  'native_commands': self.serial, 'scientific_qualified': False}
+                  'native_commands': count, 'scientific_qualified': False}
         if not passed:
             return {**report, 'status': 'held', 'reason': runtime.UNCONFIRMED}
         return {**report, 'status': 'stock_slots_verified', 'pod_slots': slots,

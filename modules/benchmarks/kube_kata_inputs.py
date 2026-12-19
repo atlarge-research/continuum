@@ -153,3 +153,35 @@ class KubeKataInputs:
     def document(self, role, cap=_FILE):
         """Decode a checked JSON artifact without permitting duplicate fields."""
         return decode(self.read(role, cap))
+
+
+class StoredCommands:
+    """Read the exact sequential command receipts of one local sleep Job procedure."""
+
+    def __init__(self, inputs):
+        self.inputs = inputs
+        ledger = inputs.read('commands.jsonl')
+        require(ledger.endswith(b'\n') and 1 <= ledger.count(b'\n') <= 4096,
+                'Command count or framing differs')
+        self.rows = ledger[:-1].split(b'\n')
+        self.count = 0
+
+    def read(self, guest, arguments, payload, stream_limit):
+        """Require one canonical successful command, its input and both bounded streams."""
+        self.count += 1
+        name = f'command-{self.count:04d}'
+        expected = {'receipt': name, 'vm_id': guest.vm_id, 'argv': list(arguments), 'returncode': 0}
+        require(self.count <= len(self.rows)
+                and self.rows[self.count-1] == canonical_json(expected),
+                'Command differs: '+name)
+        read = self.inputs.read
+        if payload is not None:
+            require(read(name+'.stdin') == payload, 'Command payload differs: '+name)
+        return read(name+'.stdout', stream_limit), read(name+'.stderr', stream_limit)
+
+    def finish(self):
+        """Refuse extra commands, unrequested stdin and any other unused artifact."""
+        require(self.count == len(self.rows)
+                and self.inputs.cache.keys() == self.inputs.result['artifacts'].keys(),
+                'Unconsumed commands or evidence')
+        return self.count
