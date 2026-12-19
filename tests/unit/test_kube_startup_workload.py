@@ -18,7 +18,7 @@ class StartupJobTests(unittest.TestCase):
     """Distinguish empty memory/capacity requests from explicit startup requests."""
 
     def test_best_effort_still_requires_an_empty_resource_object(self):
-        request = kube_sleep.job('mem', {'continuum.io/run': TOKEN}, 'worker', 'ref',
+        request = kube_sleep.job('mem', {'continuum.io/run': TOKEN}, ('worker',), 'ref',
                                  runtime='runc', pods=100, seconds=6000, deadline=900)
         record = admitted_job(request, UID)
         container, = record['spec']['template']['spec']['containers']
@@ -29,6 +29,67 @@ class StartupJobTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 container['resources'] = value
                 kube_sleep.check_job(record, request)
+
+    def test_parallel_sleep_uses_only_the_selected_workers_and_phase(self):
+        for count in (1, 2, 4):
+            workers = ('cloud3', 'cloud2', 'cloud5', 'cloud4')[:count]
+            for phase, pods in (('warmup', count), ('measured', 25*count)):
+                labels = {'continuum.io/run': TOKEN, 'continuum.io/phase': phase}
+                request = kube_sleep.job('startup', labels, workers, 'ref', runtime='kata-fc',
+                                         pods=pods, seconds=60, deadline=900)
+                record = admitted_job(request, UID)
+                kube_sleep.check_job(record, request)
+                policy = request['spec']
+                self.assertEqual((policy['parallelism'], policy['completions']), (pods, pods))
+                spec = policy['template']['spec']
+                node = spec['affinity']['nodeAffinity']
+                rule = node['requiredDuringSchedulingIgnoredDuringExecution']
+                self.assertEqual(rule['nodeSelectorTerms'], [{'matchFields': [
+                    {'key': 'metadata.name', 'operator': 'In', 'values': [w]}]} for w in workers])
+                if count == 1:
+                    self.assertNotIn('topologySpreadConstraints', spec)
+                else:
+                    self.assertEqual(spec['topologySpreadConstraints'], [{
+                        'maxSkew': 1, 'topologyKey': 'kubernetes.io/hostname',
+                        'whenUnsatisfiable': 'DoNotSchedule',
+                        'labelSelector': {'matchLabels': labels}}])
+
+    def test_job_and_pod_reject_placement_changes(self):
+        labels = {'continuum.io/run': TOKEN, 'continuum.io/phase': 'measured'}
+        for workers in (('cloud2',), ('cloud2', 'cloud3')):
+            request = kube_sleep.job('startup', labels, workers, 'ref', runtime='runc',
+                                     pods=100, seconds=120, deadline=900)
+            expected = request['spec']['template']['spec']
+            record = admitted_job(request, UID)
+            spec = record['spec']['template']['spec']
+            spread = 'topologySpreadConstraints'
+            changes = [{'nodeSelector': {'other': 'true'}}, {'affinity': {}}]
+            if len(workers) == 1:
+                changes.append({spread: [{'maxSkew': 1}]})
+            else:
+                rule, = expected[spread]
+                changes.extend({spread: [{**rule, 'maxSkew': n}]} for n in (True, 1.0, 2))
+                changes.append({spread: [{**rule, 'labelSelector': {'matchLabels': {
+                    **labels, 'continuum.io/phase': 'warmup'}}}]})
+                del spec[spread]
+                with self.assertRaises(ValueError):
+                    kube_sleep.check_job(record, request)
+                with self.assertRaises(ValueError):
+                    kube_sleep.check_pod_spec(spec, expected)
+                spec[spread] = [rule]
+            for change in changes:
+                with self.subTest(change=change), patch.dict(spec, change):
+                    with self.assertRaises(ValueError):
+                        kube_sleep.check_job(record, request)
+                    with self.assertRaises(ValueError):
+                        kube_sleep.check_pod_spec(spec, expected)
+
+    def test_parallel_sleep_needs_distinct_workers_and_even_pod_counts(self):
+        for workers, count in (('cloud2', 6), ((), 1), (('a', 'a'), 2), (('a', ''), 2),
+                               (('a', 'b'), 3), (('a',), True), (('a',), 0)):
+            with self.subTest(workers=workers, count=count), self.assertRaises(ValueError):
+                kube_sleep.job('startup', {'run': TOKEN}, workers, 'ref',
+                               runtime='runc', pods=count, seconds=120, deadline=900)
 
     def test_cache_and_measured_are_distinct_burstable_jobs(self):
         run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), size=kube_headroom.FULL,

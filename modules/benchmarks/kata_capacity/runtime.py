@@ -39,7 +39,7 @@ def preflight(prepared):
 
 def job(name, labels, worker, reference):
     """Keep the stock Job bounded independently of its long-running containers."""
-    return kube_sleep.job(name, labels, worker, reference, runtime=RUNTIME_CLASS,
+    return kube_sleep.job(name, labels, (worker,), reference, runtime=RUNTIME_CLASS,
                           pods=OPTIONS['pods'], seconds=OPTIONS['sleep_time'], deadline=420)
 
 

@@ -9,6 +9,7 @@ from urllib.parse import urlencode
 
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks import kube_job
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
@@ -103,24 +104,11 @@ def local_bindings(experiment, plan, deployment, staged, forwards, *, directory,
     return guests[controller], guests[worker], bound['worker']
 
 
-def job(name, labels, worker, reference, *, runtime, pods, seconds, deadline):
-    """Run the pinned command on one worker without resource requests or retries."""
-    spec = {
-        'restartPolicy': 'Never',
-        'affinity': {'nodeAffinity': {
-            'requiredDuringSchedulingIgnoredDuringExecution': {
-                'nodeSelectorTerms': [{'matchFields': [{
-                    'key': 'metadata.name', 'operator': 'In', 'values': [worker]}]}]}}},
-        'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
-                        'env': [{'name': 'SLEEP_TIME', 'value': str(seconds)}]}],
-    }
-    if runtime != 'runc':
-        spec['runtimeClassName'] = runtime
-    return {'apiVersion': 'batch/v1', 'kind': 'Job',
-            'metadata': {'namespace': 'default', 'name': name, 'labels': labels},
-            'spec': {'completions': pods, 'parallelism': pods, 'backoffLimit': 0,
-                     'activeDeadlineSeconds': deadline,
-                     'template': {'metadata': {'labels': labels}, 'spec': spec}}}
+def job(name, labels, workers, reference, *, runtime, pods, seconds, deadline):
+    """Run the pinned sleep command on the assigned workers without retries."""
+    return kube_job.parallel(name, labels, workers, reference, runtime=runtime, pods=pods,
+                             deadline=deadline,
+                             env=[{'name': 'SLEEP_TIME', 'value': str(seconds)}])
 
 
 def check_sleep(record, seconds, *, image=REDPLANET):
@@ -235,8 +223,9 @@ def check_job(record, expected, uid=None):
 def check_pod_spec(actual, wanted):
     """Match the selected image, runtime and requested Pod resources."""
     require(('runtimeClassName' in actual) == ('runtimeClassName' in wanted)
-            and all(actual.get(key) == wanted.get(key)
-                    for key in ('runtimeClassName', 'restartPolicy', 'affinity'))
+            and actual.get('runtimeClassName') == wanted.get('runtimeClassName')
+            and actual.get('restartPolicy') == wanted['restartPolicy']
+            and kube_job.matches_placement(actual, wanted)
             and actual.get('schedulerName') == 'default-scheduler'
             and not any(actual.get(key) for key in ('initContainers', 'ephemeralContainers',
                     'hostNetwork', 'hostIPC', 'hostPID', 'overhead'))

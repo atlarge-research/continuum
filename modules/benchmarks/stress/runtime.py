@@ -17,7 +17,7 @@ from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import execution
+from modules.benchmarks import execution, kube_job
 from modules.benchmarks.analysis import decode
 from modules.benchmarks.kube_kata_bindings import generation as kata_generation
 from modules.benchmarks.kubernetes_metrics import read_worker_metrics
@@ -137,28 +137,10 @@ def _timeout(warmup):
 
 def job(name, labels, workers, reference, *, count, warmup=False, runtime='runc'):
     """Keep the baked command and distribute one parallel Job over only these nodes."""
-    terms = [{'matchFields': [{'key': 'metadata.name', 'operator': 'In', 'values': [worker]}]}
-             for worker in workers]
-    spec = {
-        'restartPolicy': 'Never',
-        'affinity': {'nodeAffinity': {
-            'requiredDuringSchedulingIgnoredDuringExecution': {'nodeSelectorTerms': terms}}},
-        'containers': [{'name': 'empty', 'image': reference, 'imagePullPolicy': 'Never',
-                        'env': [{'name': 'TIMEOUT', 'value': _timeout(warmup)}]}],
-    }
-    if runtime != 'runc':
-        require(isinstance(runtime, str) and runtime in FILESYSTEMS, 'unsupported runtime')
-        spec['runtimeClassName'] = runtime
-    if len(workers) > 1:
-        spec['topologySpreadConstraints'] = [{
-            'maxSkew': 1, 'topologyKey': 'kubernetes.io/hostname',
-            'whenUnsatisfiable': 'DoNotSchedule', 'labelSelector': {'matchLabels': labels}}]
-    return {'apiVersion': 'batch/v1', 'kind': 'Job',
-        'metadata': {'name': name, 'namespace': 'default', 'labels': labels},
-        'spec': {'parallelism': count, 'completions': count, 'backoffLimit': 0,
-            'activeDeadlineSeconds': workload.JOB_DEADLINE_SECONDS,
-            'template': {'metadata': {'labels': labels},
-                                                        'spec': spec}}}
+    require(isinstance(runtime, str) and runtime in FILESYSTEMS, 'unsupported runtime')
+    return kube_job.parallel(name, labels, workers, reference, runtime=runtime, pods=count,
+                             deadline=workload.JOB_DEADLINE_SECONDS,
+                             env=[{'name': 'TIMEOUT', 'value': _timeout(warmup)}])
 
 
 def _count(value):
@@ -443,10 +425,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         """Reject command/resource/runtime/placement injections, allowing only standard SA data."""
         wanted = self.request['spec']['template']['spec']
         require(spec.get('restartPolicy') == 'Never'
-            and spec.get('affinity') == wanted['affinity']
-            and canonical_json(spec.get('topologySpreadConstraints'))
-            == canonical_json(wanted.get('topologySpreadConstraints'))
-            and not spec.get('nodeSelector')
+            and kube_job.matches_placement(spec, wanted)
             and spec.get('runtimeClassName') == wanted.get('runtimeClassName')
             and not any(spec.get(key) for key in ('overhead', 'initContainers',
                 'ephemeralContainers', 'hostNetwork', 'hostPID', 'hostIPC', 'securityContext'))

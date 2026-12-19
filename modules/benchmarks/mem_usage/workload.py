@@ -10,7 +10,7 @@ def request(run, *, warmup):
     token = run.directory.name
     phase = 'warmup' if warmup else 'measured'
     labels = {'continuum.io/run': token, 'continuum.io/phase': phase}
-    return kube_sleep.job('mem-'+phase+'-'+token, labels, run.worker_name, run.reference,
+    return kube_sleep.job('mem-'+phase+'-'+token, labels, (run.worker_name,), run.reference,
                           runtime=run.runtime, pods=1 if warmup else PODS,
                           seconds=kube_sleep.REDPLANET.cache_seconds if warmup else 6000,
                           deadline=WARMUP_LIMIT if warmup else 900)
