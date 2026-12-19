@@ -14,7 +14,7 @@ import yaml
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json
-from modules.benchmarks import analysis, result_bundle
+from modules.benchmarks import analysis, kube_sleep, result_bundle
 from modules.benchmarks.kata_capacity import runtime
 from modules.benchmarks.kata_capacity.replay import replay
 from modules.software.kube_kata.artifact import WITNESS_SHA256
@@ -190,7 +190,7 @@ def _bundle(parent, *, warning=False):
     clock.monotonic = lambda: clock.now
     clock.sleep = lambda seconds: setattr(clock, 'now', clock.now+seconds)
     primary, evidence = None, None
-    with (patch.object(runtime, 'time', clock), patch.object(runtime.kata, 'time', clock),
+    with (patch.object(kube_sleep, 'time', clock), patch.object(runtime.kata, 'time', clock),
           patch.object(runtime.shared, '_bound_images', return_value=(
               guests, {'worker': (None, image)})),
           patch.object(runtime.execution, 'capture', capture)):
@@ -242,7 +242,7 @@ class CapacityReplayTests(unittest.TestCase):
 
     def test_moved_result_replays_without_guests_or_waits(self):
         with (patch.object(runtime.execution, 'capture', side_effect=AssertionError),
-              patch.object(runtime.time, 'sleep', side_effect=AssertionError),
+              patch.object(kube_sleep.time, 'sleep', side_effect=AssertionError),
               patch.object(runtime.CapacityRun, 'save', side_effect=AssertionError)):
             report = replay(self.root)
         self.assertEqual(report['status'], 'stock_slots_verified', report)

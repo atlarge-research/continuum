@@ -3,6 +3,7 @@
 from pathlib import Path
 
 from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import decode, require, timestamp
 from modules.benchmarks.kata_capacity import runtime
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs
@@ -93,12 +94,12 @@ class _StoredRun(runtime.CapacityRun):
         elif args[:2] == ('get', 'job'):
             if self.deleted is None:
                 # The live cleanup path may delete a known Job despite a policy change.
-                runtime.check_job(body, self.request, self.job_uid)
+                kube_sleep.check_job(body, self.request, self.job_uid)
             else:
                 require(body['metadata']['deletionTimestamp'] == self.deleted,
                         'Capacity Job deletion timestamp changed')
         elif args[:2] == ('delete', '--raw'):
-            runtime.job_identity(body, self.request, self.job_uid)
+            kube_sleep.job_identity(body, self.request, self.job_uid)
             metadata = body['metadata']
             require(metadata.get('deletionTimestamp') and isinstance(metadata['finalizers'], list)
                     and 'foregroundDeletion' in metadata['finalizers'], 'Unconfirmed Job deletion')

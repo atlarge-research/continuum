@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+from modules.benchmarks import kube_sleep
 from modules.benchmarks.kata_capacity import descriptor, runtime
 
 
@@ -58,7 +59,7 @@ class KataCapacityTests(unittest.TestCase):
             routes.append(parse_qs(urlsplit(uri).query))
             return json.dumps(first if len(routes) == 1 else last).encode()
 
-        rows, version = runtime.list_pods(fetch, '/api/v1/namespaces/default/pods',
+        rows, version = kube_sleep.list_pods(fetch, '/api/v1/namespaces/default/pods',
                                           labelSelector='continuum.io/run=run')
         self.assertEqual((rows, version), ([], '42'))
         self.assertEqual(routes[1]['continue'], [token])
@@ -67,7 +68,7 @@ class KataCapacityTests(unittest.TestCase):
             routes.clear()
             last['metadata'] = mutation
             with self.subTest(mutation=mutation), self.assertRaises(ValueError):
-                runtime.list_pods(fetch, '/api/v1/namespaces/default/pods')
+                kube_sleep.list_pods(fetch, '/api/v1/namespaces/default/pods')
 
     def test_stock_slots_include_background_and_require_the_native_reason(self):
         """Separate assigned occupancy from Running and unscheduled demand."""
@@ -106,26 +107,26 @@ class KataCapacityTests(unittest.TestCase):
                       {'id': 'old-app'}, {'id': 'foreign-app', 'podSandboxId': 'foreign-sandbox'}]
         run = SimpleNamespace(directory=SimpleNamespace(name='owned'), name='kata-capacity-owned',
                               job_uid='job', sids={'old-sandbox'}, cids={'old-app'}, pod_names={})
-        self.assertEqual(runtime.owned_cri(run, sandboxes, containers),
+        self.assertEqual(kube_sleep.owned_cri(run, sandboxes, containers),
                          ({'late-sandbox', 'old-sandbox'}, {'app', 'old-app'}))
         late = [{'id': 'app-2', 'labels': labels, 'podSandboxId': 'new'}]
-        self.assertEqual(runtime.owned_cri(run, [], late), ({'new'}, {'app-2'}))
+        self.assertEqual(kube_sleep.owned_cri(run, [], late), ({'new'}, {'app-2'}))
         rows = [{'id': 'named', 'metadata': {'name': run.name+'-abcde', 'namespace': 'default'}},
                 {'id': 'linked', 'labels': {'batch.kubernetes.io/controller-uid': 'job'}}]
-        self.assertEqual(runtime.owned_cri(run, rows, []), ({'named', 'linked'}, set()))
+        self.assertEqual(kube_sleep.owned_cri(run, rows, []), ({'named', 'linked'}, set()))
 
     def test_changed_admission_does_not_bind_job_for_cleanup(self):
         """Reject modified policy or foreign UID as workload proof."""
         request = runtime.job('owned', {'continuum.io/run': 'run'}, 'worker', 'pinned')
         uid = str(UUID(int=1))
         response = admitted_job(request, uid)
-        self.assertEqual(runtime.check_job(response, request), uid)
-        with self.assertRaisesRegex(ValueError, 'Foreign capacity Job'):
-            runtime.check_job(response, request, str(UUID(int=2)))
+        self.assertEqual(kube_sleep.check_job(response, request), uid)
+        with self.assertRaisesRegex(ValueError, 'Foreign sleep Job'):
+            kube_sleep.check_job(response, request, str(UUID(int=2)))
         pod = response['spec']['template']['spec']
         pod['containers'][0]['resources'] = {'requests': {'memory': '500Mi'}}
         with self.assertRaisesRegex(ValueError, 'resources'):
-            runtime.check_job(response, request)
+            kube_sleep.check_job(response, request)
 
     def test_no_cleanup_delete_on_unconfirmed_create(self):
         """Avoid deleting a Job without an atomic ownership receipt."""
@@ -154,10 +155,11 @@ class KataCapacityTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'resources'):
             current.create()
         self.assertEqual(current.job_uid, uid)
-        with patch.object(runtime, 'cri_inventory', return_value=([], [])):
+        with patch.object(kube_sleep, 'cri_inventory', return_value=([], [])):
             self.assertEqual(current.cleanup(), 'succeeded')
         delete = current.kube.call_args_list[3]
-        self.assertEqual(delete.args, ('delete', '--raw', runtime.JOB_API+current.name, '-f', '-'))
+        self.assertEqual(delete.args,
+                         ('delete', '--raw', kube_sleep.JOB_API+current.name, '-f', '-'))
         self.assertEqual(json.loads(delete.kwargs['payload'])['preconditions'], {'uid': uid})
         self.assertTrue(json.loads(current.save.call_args.args[1])['absent'])
 
@@ -174,10 +176,9 @@ class KataCapacityTests(unittest.TestCase):
             'setup_events': [{'reason': 'FailedCreatePodSandBox'}]}]))
         broken = {'metadata': {'uid': '1'}, 'status': {'phase': 'Pending', 'containerStatuses': [
             {'restartCount': 0, 'state': {'waiting': {'reason': 'ErrImageNeverPull'}}}]}}
-        self.assertEqual(runtime.route_failures([broken]), [
-            {'pod_uid': '1', 'reasons': ['ErrImageNeverPull']}])
-        self.assertFalse(runtime.qualifies([{**current, 'route_failures': runtime.route_failures([
-            broken])}]))
+        issues = kube_sleep.route_failures([broken])
+        self.assertEqual(issues, [{'pod_uid': '1', 'reasons': ['ErrImageNeverPull']}])
+        self.assertFalse(runtime.qualifies([{**current, 'route_failures': issues}]))
 
 
 class CapacitySnapshotTests(unittest.TestCase):
@@ -230,8 +231,8 @@ class CapacitySnapshotTests(unittest.TestCase):
         sandbox = {'id': 'sid', 'state': 'SANDBOX_READY', 'metadata': self.running['metadata']}
         container = {'id': 'cid', 'state': 'CONTAINER_RUNNING', 'metadata': {'name': 'empty'},
                      'podSandboxId': 'sid', 'imageRef': run.reference}
-        with (patch.object(runtime, 'cri_inventory', return_value=([sandbox], [container])),
-              patch.object(runtime, 'list_snapshot', return_value=(self.events, '12'))):
+        with (patch.object(kube_sleep, 'cri_inventory', return_value=([sandbox], [container])),
+              patch.object(kube_sleep, 'list_snapshot', return_value=(self.events, '12'))):
             run.sample(1+len(assigned), 0)
         return run.observations[-1]
 
@@ -274,7 +275,7 @@ class CapacitySnapshotTests(unittest.TestCase):
                     del meta['labels']
                 if not owner:
                     meta['ownerReferences'][0]['uid'] = str(UUID(int=6))
-                with self.assertRaisesRegex(ValueError, 'Capacity Pod owner differs'):
+                with self.assertRaisesRegex(ValueError, 'Sleep Pod owner differs'):
                     self.observe([self.running, late])
 
     def test_recheck_worker_only_pods_matching_the_job_labels(self):
@@ -286,7 +287,7 @@ class CapacitySnapshotTests(unittest.TestCase):
                     meta = late['metadata']
                     del meta['ownerReferences']
                     meta['labels'] = {prefix+key: meta['labels'][prefix+key]}
-                    with self.assertRaisesRegex(ValueError, 'Capacity Pod owner differs'):
+                    with self.assertRaisesRegex(ValueError, 'Sleep Pod owner differs'):
                         self.observe([self.running, late])
                     if key == 'job-name':
                         meta['namespace'] = 'another'
@@ -383,8 +384,8 @@ class CapacityCleanupTests(unittest.TestCase):
 
         run.pods = Mock(side_effect=pods)
         clock = SimpleNamespace(monotonic=lambda: self.elapsed, sleep=pause)
-        with (patch.object(runtime, 'time', clock),
-              patch.object(runtime, 'cri_inventory', inventory)):
+        with (patch.object(kube_sleep, 'time', clock),
+              patch.object(kube_sleep, 'cri_inventory', inventory)):
             return run.cleanup()
 
     def test_native_wait_after_api_absence_remembers_late_runtime_objects(self):
