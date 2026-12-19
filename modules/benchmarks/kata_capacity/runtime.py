@@ -27,6 +27,7 @@ RUNTIME_CLASS = 'kata-qemu'
 ROLES = ('protocol.json', 'worker-capacity.json', 'observations.json', 'cleanup.json',
          'commands.jsonl')
 WAIT_POINTS = (25, 60, 100, 140, 190, OPTIONS['observation_seconds'])
+CLEANUP_PHASE_SECONDS = 150
 PAGE_BYTES = 2 * 1024 * 1024
 JOB_API = '/apis/batch/v1/namespaces/default/jobs/'
 POSITIVE_SLOTS = re.compile(r'[1-9][0-9]{0,3}')
@@ -506,7 +507,10 @@ class CapacityRun(kata._Run):
         if not self.attempted:
             return 'not_started'
         require(self.job_uid is not None, 'Atomic capacity create was unconfirmed')
-        self.phase_deadline = time.monotonic()+150
+        # Pending Pods can be assigned while the Job is being removed. Give the
+        # last runtime objects a bounded wait after the API first looks empty.
+        waiting_for_cri = False
+        self.phase_deadline = time.monotonic()+CLEANUP_PHASE_SECONDS
         try:
             if self.get_job(identity_only=True) is not None:
                 self.kube('delete', '--raw', JOB_API+self.name, '-f', '-',
@@ -514,6 +518,13 @@ class CapacityRun(kata._Run):
             while time.monotonic() < self.phase_deadline:
                 remaining_job = self.get_job(identity_only=True)
                 pods, version = self.pods()
+                now = time.monotonic()
+                if now >= self.phase_deadline:
+                    break
+                api_empty = remaining_job is None and not pods
+                if api_empty and not waiting_for_cri:
+                    self.phase_deadline = now+CLEANUP_PHASE_SECONDS
+                    waiting_for_cri = True
                 for pod in pods:
                     self.pod_uids.add(owned_pod_uid(pod, self.request, self.job_uid))
                 sandboxes, containers = cri_inventory(self)
@@ -521,13 +532,16 @@ class CapacityRun(kata._Run):
                                        self.pod_uids, self.sids, self.cids)
                 self.sids.update(sids)
                 self.cids.update(cids)
-                if remaining_job is None and not pods and not sids and not cids:
+                remaining = self.phase_deadline-time.monotonic()
+                if remaining <= 0:
+                    break
+                if api_empty and not sids and not cids:
                     self.save('cleanup.json', canonical_json({
                         'job_uid': self.job_uid, 'pod_uids': sorted(self.pod_uids),
                         'sandbox_ids': sorted(self.sids), 'container_ids': sorted(self.cids),
                         'pod_list_resource_version': version, 'absent': True}))
                     return 'succeeded'
-                time.sleep(2)
+                time.sleep(min(2, remaining))
             raise TimeoutError('Capacity Job, Pod and CRI teardown is unverified')
         finally:
             self.phase_deadline = None

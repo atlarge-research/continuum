@@ -159,5 +159,102 @@ class KataCapacityTests(unittest.TestCase):
             broken])}]))
 
 
+
+class CapacityCleanupTests(unittest.TestCase):
+    """Use a deterministic clock for the Kubernetes and CRI cleanup intervals."""
+
+    def setUp(self):
+        guest = SimpleNamespace(name='cloud1', vm_id=1)
+        self.run_state = runtime.CapacityRun(SimpleNamespace(name='a'*32), None,
+                                             guest, guest, 'pinned', 'config', {}, '', '')
+        self.run_state.attempted = True
+        self.run_state.job_uid = str(UUID(int=1))
+        self.run_state.save = Mock()
+        self.run_state.kube = Mock()
+        self.elapsed = 0
+
+    def cleanup(self, polls, lingering_pods=()):
+        """Drive sequential Job, Pod and CRI reads at the indicated elapsed times."""
+        run = self.run_state
+        run.get_job = Mock(side_effect=[run.job_uid, *(job for job, *_ in polls)])
+        pending = iter(enumerate(polls, 1))
+
+        def pods():
+            index, (_, when, _, _, _) = next(pending)
+            self.elapsed = when
+            return lingering_pods, str(index)
+
+        def inventory(current):
+            self.assertIs(current, run)
+            _, _, when, sandboxes, containers = polls[run.pods.call_count-1]
+            self.elapsed = when
+            return sandboxes, containers
+
+        def pause(seconds):
+            self.assertTrue(0 < seconds <= min(2, run.phase_deadline-self.elapsed))
+            self.elapsed += seconds
+
+        run.pods = Mock(side_effect=pods)
+        clock = SimpleNamespace(monotonic=lambda: self.elapsed, sleep=pause)
+        with (patch.object(runtime, 'time', clock),
+              patch.object(runtime, 'cri_inventory', inventory)):
+            return run.cleanup()
+
+    def test_native_wait_after_api_absence_remembers_late_runtime_objects(self):
+        """A last-minute sandbox can lose its labels before either CRI object disappears."""
+        run = self.run_state
+        late = {'id': 'sandbox', 'labels': run.labels}
+        app = {'id': 'container', 'podSandboxId': 'sandbox'}
+        result = self.cleanup([(None, 104, 105, [late], [app]),
+                               (None, 147, 148, [{'id': 'sandbox'}], []),
+                               (None, 151, 152, [], [{'id': 'container'}]),
+                               (None, 162, 163, [], [])])
+        self.assertEqual(result, 'succeeded')
+        self.assertIsNone(run.phase_deadline)
+        run.kube.assert_called_once()
+        run.save.assert_called_once()
+        self.assertEqual(json.loads(run.save.call_args.args[1]), {
+            'job_uid': run.job_uid, 'pod_uids': [], 'absent': True,
+            'sandbox_ids': ['sandbox'], 'container_ids': ['container'],
+            'pod_list_resource_version': '4'})
+
+    def test_job_absence_alone_cannot_start_the_runtime_wait(self):
+        """Hold when Pods remain after the Job has gone."""
+        run = self.run_state
+        owner = {'kind': 'Job', 'apiVersion': 'batch/v1', 'controller': True,
+                 'uid': run.job_uid, 'name': run.name}
+        pod = {'metadata': {'uid': str(UUID(int=2)), 'labels': run.labels,
+                            'ownerReferences': [owner], 'namespace': 'default'}}
+        with self.assertRaises(TimeoutError):
+            self.cleanup([(None, 149, 149.75, [], [])], [pod])
+        self.assertEqual(self.elapsed, 150)
+        self.assertEqual(run.pod_uids, {pod['metadata']['uid']})
+        self.assertIsNone(run.phase_deadline)
+        run.save.assert_not_called()
+
+    def test_no_extension_for_late_api_or_repeated_absence(self):
+        """Neither an expired poll nor a temporarily visible Job can restart the budget."""
+        run = self.run_state
+        stale = [{'id': 'sandbox', 'labels': run.labels}]
+        cases = {
+            'api deadline': [(None, 150, 151, [], [])],
+            'job still present': [(run.job_uid, 149, 149.75, [], [])],
+            'cri deadline': [(None, 100, 101, stale, []), (None, 249, 250, [], [])],
+            'persistent sandbox': [(None, 100, 101, stale, []), (None, 249, 249.75, stale, [])],
+            'reappearing job': [(None, 100, 101, stale, []), (run.job_uid, 140, 141, [], []),
+                                (None, 230, 231, stale, []), (None, 249, 250, [], [])],
+        }
+        for reason, polls in cases.items():
+            with self.subTest(reason=reason):
+                self.elapsed = 0
+                run.kube.reset_mock()
+                run.sids.clear()
+                with self.assertRaises(TimeoutError):
+                    self.cleanup(polls)
+                self.assertIsNone(run.phase_deadline)
+                run.kube.assert_called_once()
+                run.save.assert_not_called()
+
+
 if __name__ == '__main__':
     unittest.main()
