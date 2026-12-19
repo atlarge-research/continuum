@@ -41,6 +41,15 @@ Keep offline `unittest` coverage under `tests/unit/` and `tests/integration/`, w
 
 Consolidate only equivalent coverage at the same boundary. Remove tests for retired code with the corresponding [reviewed cut](../development/configuration_inventory.md). Keep regression protection for safety, assignment, resume, workload completion and failure paths. Prefer committed offline fixtures and proportionate physical proof over another harness. Preserve historical report meanings.
 
+#### Where checks belong
+
+- The framework validates inputs, enforces safe execution and verifies ownership, final outcomes and cleanup. Preserve the evidence that distinguishes success from failure.
+- Each research project checks whether saved observations support its scientific claims. Benchmarks collect what must be observed during execution.
+- Functional and regression tests exercise current behavior and failure paths outside normal execution.
+- Temporary diagnostics help explain a failure or choose a deployment. Keep them outside normal execution where possible. Retire them when the question is settled, subject to the agreed removal approvals.
+
+For each substantial check, identify the failure it detects, whether that failure can still occur and what already detects it reliably at the same boundary. Keep the check where its result matters. For example, deleting a VM cannot establish that the workload cleaned up inside it.
+
 ## Broad and release checks
 
 The [static audit](../../scripts/test/run_cloud_static_audit.sh) runs combined discovery once, including [runner suite selections](../../tests/unit/test_suite_inventory.py). It checks compilation, shell syntax, whitespace, [paths, links and headings](../../scripts/test/check_docs_paths.py) and suite listing. The [runner](../../scripts/test/static_audit.py) prints progress and saves a JSON report in ignored `logs/cloud_static_audit/`. Use `--extended` for informational YAML and Ansible lint. Select the Python 3.12 environment with [development dependencies](../../requirements-dev.txt) and the [required collections](../../collections/requirements.yml). The audit reports missing or mismatched lint tools. Check host prerequisites when preparing the actual run.
