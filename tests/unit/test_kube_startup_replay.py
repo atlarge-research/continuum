@@ -1,0 +1,171 @@
+"""Verify moved startup measurements against native commands and owner clock boundaries."""
+
+# pylint: disable=missing-function-docstring
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from input.configuration.runtime_receipt import canonical_json, decode_json
+from modules.benchmarks import execution, kube_sleep, result_bundle
+from modules.benchmarks.empty import trace
+from modules.benchmarks.kube_sleep_replay import StoredWorkerMixin
+from modules.benchmarks.kube_startup import workload
+from modules.benchmarks.kube_startup.replay import replay
+from tests.unit.test_kube_startup_runtime import StartupWire
+from tests.unit.test_mem_usage_replay import MovedResult
+from tests.unit.test_stress_inputs import RUN_ID
+
+
+class PagedWire(StartupWire):
+    """Return the last measured Pod on a continuation page of the first complete poll."""
+
+    remainder = None
+
+    def _read_api(self, args):
+        if self.remainder:
+            assert args[:2] == ('get', '--raw') and args[2].endswith('&continue=next')
+            reply, self.remainder = self.remainder, None
+            return reply
+        reply = super()._read_api(args)
+        if self.active == self.group.job and self.lists == 2 and reply['kind'] == 'PodList':
+            self.remainder = {**reply, 'items': reply['items'][99:]}
+            reply['items'] = reply['items'][:99]
+            reply['metadata'] = {**reply['metadata'], 'continue': 'next'}
+        return reply
+
+
+class StartupReplayTests(MovedResult):
+    """Keep the original timing proof and use the startup reader for every substitution."""
+
+    reader = staticmethod(replay)
+
+    def setUp(self):
+        # pylint: disable-next=consider-using-with
+        home = self.enterContext(TemporaryDirectory())
+        self.move(PagedWire(Path(home), shared=True))
+        self.clock = decode_json(self.raw('owner-clock.json'))
+        report = self.reader(self.root)
+        self.assertEqual(report['status'], 'startup_observation_verified', report)
+        self.assertEqual(report['native_commands'], len(self.commands))
+        self.assertEqual(canonical_json(report['measurement']), self.raw('startup.json'))
+
+    def test_exact_paged_poll_and_both_registry_modes_without_transport_or_writes(self):
+        last = self.clock['intervals'][-1]
+        self.assertEqual(last['last_command'], last['first_command']+1)
+        self.assertEqual(self.result['metrics']['startup.observed_ns'], 10**9)
+        self.assertEqual(self.result['metrics']['startup.poll_width_ns'], 875000000)
+        with TemporaryDirectory() as home:
+            wire = StartupWire(Path(home))
+            wire.publish()
+            root = wire.root.rename(Path(home)/'renamed')
+            with (patch.object(execution, 'capture', side_effect=AssertionError),
+                  patch.object(kube_sleep.time, 'sleep', side_effect=AssertionError),
+                  patch.object(workload.StartupRun, 'stamp', side_effect=AssertionError),
+                  patch.object(workload.StartupRun, 'save', side_effect=AssertionError)):
+                for directory in (root, self.root):
+                    report = replay(directory)
+                    self.assertEqual(report['status'], 'startup_observation_verified', report)
+                    self.assertFalse(report['scientific_qualified'])
+                    self.assertEqual(report['run_id'], RUN_ID)
+                    self.assertEqual(len(report['measurement']['pairs']), 100)
+                    self.assertEqual(canonical_json(report['measurement']),
+                                     (directory/'benchmark/startup.json').read_bytes())
+
+    def test_clock_must_match_submission_and_every_complete_list(self):
+        rows = self.clock['intervals']
+        for change in ({'clock': 'CLOCK_REALTIME'}, {'intervals': rows[:-1]},
+                       {'intervals': rows+[rows[-1]]}, {'intervals': rows*61}):
+            with self.subTest(change=list(change)):
+                self.reject('owner-clock.json', canonical_json({**self.clock, **change}))
+        for index, key, value in ((0, 'first_command', rows[0]['first_command']-1),
+                                  (2, 'last_command', rows[-1]['first_command']),
+                                  (0, 'before_ns', True), (2, 'before_ns', 1.0),
+                                  (1, 'after_ns', rows[1]['after_ns']+1),
+                                  (2, 'after_ns', rows[0]['before_ns']+180*10**9)):
+            with self.subTest(index=index, key=key):
+                altered = deepcopy(self.clock)
+                altered['intervals'][index][key] = value
+                self.reject('owner-clock.json', canonical_json(altered))
+
+    def test_workload_and_timer_are_replayed_from_native_replies(self):
+        first, incomplete, complete = self.clock['intervals']
+        role = f"command-{first['first_command']:04d}.stdin"
+        request = decode_json(self.raw(role))
+        app, = request['spec']['template']['spec']['containers']
+        app['resources']['requests']['cpu'] = '40m'
+        self.reject(role, canonical_json(request))
+        role = f"command-{incomplete['first_command']:04d}.stdout"
+        rows = decode_json(self.raw(role))
+        rows['items'].pop()
+        self.reject(role, canonical_json(rows))
+        role = f"command-{complete['last_command']:04d}.stdout"
+        reply = decode_json(self.raw(role))
+        changed = deepcopy(reply)
+        changed['metadata']['resourceVersion'] = 'other'
+        self.reject(role, canonical_json(changed))
+        pod, = reply['items']
+        app, = pod['status']['containerStatuses']
+        app['state']['running']['startedAt'] = '2026-01-01T10:00:01Z'
+        self.reject(role, canonical_json(reply))
+
+    def test_ready_records_processes_and_removal_must_support_the_observation(self):
+        role = self.stream('get', '--raw', index=-3)
+        reply = decode_json(self.raw(role))
+        self.assertEqual(len(reply['items']), 100)
+        reply['items'][0]['status']['containerStatuses'][0]['ready'] = False
+        self.reject(role, canonical_json(reply))
+        process = next(row for row in self.commands if row['argv'][-1] == trace.NATIVE
+                       and decode_json(self.raw(row['receipt']+'.stdin'))['action'] == 'process')
+        role = process['receipt']+'.stdout'
+        native = decode_json(self.raw(role))
+        native['executable_sha256'] = '1'*64
+        self.reject(role, canonical_json(native))
+        role = self.stream('delete', '--raw', index=-1, suffix='stdin')
+        removal = decode_json(self.raw(role))
+        removal['preconditions']['uid'] = RUN_ID
+        self.reject(role, canonical_json(removal))
+        role = self.commands[-1]['receipt']+'.stdout'
+        self.reject(role, canonical_json({**decode_json(self.raw(role)), 'alive': [900]}))
+
+    def test_derived_results_and_summary_are_recomputed(self):
+        for role in ('protocol.json', 'startup.json', 'process-cleanup.json'):
+            with self.subTest(role=role):
+                doc = decode_json(self.raw(role))
+                key = {'protocol.json': 'poll_seconds', 'startup.json': 'observed_ns',
+                       'process-cleanup.json': 'generations'}[role]
+                doc[key] += 1
+                self.reject(role, canonical_json(doc))
+        for field, key in (('metrics', 'startup.poll_width_ns'), ('counts', 'pods.running'),
+                           ('resolved_inputs', 'sleep_time')):
+            changed = deepcopy(self.result)
+            changed[field][key] += 1
+            (self.root/'result.json').write_bytes(canonical_json(changed)+b'\n')
+            with self.subTest(field=field):
+                self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+                self.assertEqual(replay(self.root)['status'], 'held')
+
+    def test_preloading_clock_data_does_not_count_as_regenerating_it(self):
+        save = StoredWorkerMixin.save
+
+        def skip_clock(run, name, raw):
+            if name == 'owner-clock.json':
+                return raw
+            return save(run, name, raw)
+
+        with patch.object(StoredWorkerMixin, 'save', skip_clock):
+            report = replay(self.root)
+        self.assertEqual(report['status'], 'held')
+        self.assertIn('regeneration', report['reason'])
+        self.assertNotIn('measurement', report)
+
+    def test_cleanup_failure_with_full_clock_evidence_provides_no_measurement(self):
+        changed = deepcopy(self.result)
+        changed['workload_cleanup'] = {'status': 'failed', 'detail': 'failed'}
+        changed['acceptance']['passed'] = False
+        (self.root/'result.json').write_bytes(canonical_json(changed))
+        self.assertFalse(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+        with patch.object(workload.StartupRun, 'create', side_effect=AssertionError):
+            report = replay(self.root)
+        self.assertEqual(report['status'], 'held')
+        self.assertNotIn('measurement', report)

@@ -26,7 +26,13 @@ python3 continuum.py projects/kata-isolation/r07-start-strong-runc-w1.yaml --out
 
 The [procedure](../../modules/benchmarks/kube_startup/runtime.py) allows 30 seconds for the same Pods and their Job to report Ready after the timed observation. All checks through the final worker read must finish within 180 seconds of starting verification. Keep the same initial applications Running with unchanged start times through every check. Compare their Ready objects, assignments and 100 native pairs before and after the task checks. Verify the same worker boot, process identities, runtime and effective resource settings.
 
-Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command replies and the cleanup records. Check both foreground Job deletions by UID and the absence of all 300 measured process generations. A successful measurement can survive a cleanup failure in the result. Require successful workload cleanup, VM teardown and overall acceptance before using it. Portable replay and physical validation remain open.
+Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command replies and the cleanup records. Check both foreground Job deletions by UID and the absence of all 300 measured process generations. A successful measurement can survive a cleanup failure in the result. Require successful workload cleanup, VM teardown and overall acceptance before using it. Physical validation remains open.
+
+### Check a moved startup result
+
+Keep the directory containing `result.json` intact. From a matching checkout call [`replay(directory)`](../../modules/benchmarks/kube_startup/replay.py) offline. Use `measurement` only with `startup_observation_verified`. A `held` result supplies no measurement. The reader has the same command and byte limits as the [memory reader](#check-a-moved-memory-result).
+
+Replay checks the lock and staged references, both Jobs and the full sequence of native replies. It reconstructs the command range of every timed interval from the create and paged lists, checks the recorded monotonic values and regenerates all nine procedure documents and both summary fields for elapsed time and poll width. It also checks the active tasks and their removal. The result cannot independently authenticate the owner clock or establish durations outside the timed interval. Check physical placement, VM identities and teardown separately.
 
 ## Memory comparison
 

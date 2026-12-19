@@ -52,16 +52,20 @@ class DelayedWire(Wire):
 class MovedResult(unittest.TestCase):
     """Keep the original native files intact between independent rehashed substitutions."""
 
-    wire: DelayedWire
+    reader = staticmethod(replay)
+    wire: Wire
     result: dict
     root: Path
     commands: list
 
     def publish(self, arm='runc', *, shared=True):
         tmp = self.enterContext(TemporaryDirectory())  # pylint: disable=consider-using-with
-        self.wire = DelayedWire(Path(tmp), shared=shared, arm=arm)
-        self.result = self.wire.publish()
-        self.root = self.wire.root.rename(Path(tmp)/'moved')
+        self.move(DelayedWire(Path(tmp), shared=shared, arm=arm))
+
+    def move(self, wire):
+        self.wire = wire
+        self.result = wire.publish()
+        self.root = wire.root.rename(wire.root.parent/'moved')
         self.commands = [decode_json(row) for row in self.raw('commands.jsonl').splitlines()]
 
     def raw(self, role):
@@ -79,7 +83,7 @@ class MovedResult(unittest.TestCase):
             replace_artifact(self.root, changed, role, raw)
             manifest.write_bytes(canonical_json(changed)+b'\n')
             self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
-            report = replay(self.root)
+            report = self.reader(self.root)
             self.assertEqual(report['status'], 'held', role)
             self.assertFalse(report['scientific_qualified'])
             self.assertNotIn('measurement', report)
