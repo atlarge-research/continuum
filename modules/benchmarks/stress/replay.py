@@ -5,11 +5,14 @@
 from collections import defaultdict, deque
 from pathlib import Path
 import re
+from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.analysis import decode, integer, require, timestamp
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.inputs import Inputs
+from modules.benchmarks.stress.kata import KataRuntime
+from modules.software.kube_kata import artifact
 
 
 def _ledger(raw):
@@ -37,9 +40,15 @@ class _StoredRun(runtime._Run):
 
     def __init__(self, inputs):
         options = inputs.result['resolved_inputs']
-        require(options['runtime'] == 'runc', 'stress replay requires runc')
         super().__init__(Path(inputs.token), None, inputs.controller, inputs.workers,
                          inputs.reference, inputs.config_digest, options['pods'], deadline=420)
+        if options['runtime'] != 'runc':
+            hashes = {runtime.kata.QEMU: artifact.QEMU_SHA256,
+                      runtime.kata.SHIM: artifact.SHIM_SHA256}
+            if options['runtime'] == 'kata-fc':
+                hashes[runtime.kata.FC_EXECUTABLE] = runtime.kata.FIRECRACKER_SHA256
+            owner, reference = inputs.collector()
+            self.kata = KataRuntime(hashes, owner, reference, options['runtime'])
         self.inputs = inputs
         self.commands = _ledger(inputs.read('commands.jsonl'))
         self.expected_line = None
@@ -139,9 +148,34 @@ class _StoredRun(runtime._Run):
         require(runtime.job_complete({**record, 'metadata': metadata}, self.count),
                 'stress terminal Job changed during cleanup')
 
+    def _guest_ids(self, record):
+        """Keep node UUIDs stable and bind each Kata collector and pool to its guest."""
+        require(record['kind'] == 'List' and record['apiVersion'] == 'v1'
+                and isinstance(record['items'], list), 'stress Node list differs')
+        guests = {runtime.shared._hostname(g): g for g in (self.controller, *self.workers)}
+        seen = set()
+        for row in record['items']:
+            guest = guests.pop(row['metadata']['name'])
+            ready = [c['status'] for c in row['status']['conditions'] if c['type'] == 'Ready']
+            require(row['kind'] == 'Node' and row['apiVersion'] == 'v1'
+                    and row['metadata'].get('deletionTimestamp') is None and ready == ['True'],
+                    'stress Node type or readiness differs')
+            value = row['status']['nodeInfo']['systemUUID']
+            require(runtime.shared._uid(value) and UUID(value).int and value not in seen
+                    and getattr(guest, 'uuid', value) == value, 'stress guest UUID differs')
+            guest.uuid = value
+            seen.add(value)
+        require(not guests, 'missing stress guest UUID')
+
     def kube(self, *arguments, **kwargs):
         raw = super().kube(*arguments, **kwargs)
-        if arguments[0] == 'delete':
+        if arguments[:2] == ('get', 'nodes'):
+            self._guest_ids(decode(raw))
+        elif arguments[:2] == ('get', 'runtimeclass'):
+            record = decode(raw)
+            require(record['kind'] == 'RuntimeClass' and record['apiVersion'] == 'node.k8s.io/v1',
+                    'stress RuntimeClass type differs')
+        elif arguments[0] == 'delete':
             self._finished_job(decode(raw), deleting=True)
             self.deleted.add(self.uid)
         return raw
@@ -209,6 +243,9 @@ class _StoredRun(runtime._Run):
         self.warmup()
         self.execute()
         self.save_proof()
+        if self.kata is not None:
+            collectors = {row['collector'] for row in self.kata.workers.values()}
+            require(len(collectors) == len(self.workers), 'stress collector identity reused')
         self.save('cpu-samples.json', canonical_json(runtime.cpu_series(self.samples)))
         self.cleanup()
         expected = self.inputs.result['artifacts'].keys() - {

@@ -97,14 +97,19 @@ def _guests(inputs, worker_ids):
     return controller, workers
 
 
-def _image(inputs, declaration):
+def _registry(inputs, declaration):
     provider = inputs.experiment.provider.config
-    images = inputs.result['observed_images']
     authority = f"127.0.0.1:{provider.get('registry_port', 5000)}"
     namespace = provider.get('registry_namespace')
     phase, = (p for p in inputs.plan.phases if p.phase == 'software')
     mapped = (SharedRegistry(authority, namespace, phase.images).destination(declaration)
               if namespace else None)
+    return authority, mapped
+
+
+def _image(inputs, declaration):
+    authority, mapped = _registry(inputs, declaration)
+    images = inputs.result['observed_images']
     staged = {declaration.local_name: images[0]['staged_ref']}
     reference = verified_image_ref((declaration,), staged, authority, declaration.owner,
                                    'worker', mapped_repository=mapped)
@@ -168,6 +173,19 @@ class Inputs:
                                               'applications.completed': count},
                 'stress procedure or counts differ')
         self.samples, self.timing = _measurements(self)
+
+    def collector(self):
+        """Derive Jaeger's immutable guest reference from the complete software cohort."""
+        software, = self.experiment.software
+        phase, = (p for p in self.plan.phases if p.phase == 'software')
+        owner = 'software.module:'+software.id
+        image, = (d for d in phase.images if d.owner == owner and d.role == 'jaeger')
+        require(image.target_vm_ids == tuple(g.vm_id for g in self.workers)
+                and image.expected_config_digest == runtime.kata.JAEGER_CONFIG
+                and image.source_manifest_digest, 'stress collector declaration differs')
+        authority, mapped = _registry(self, image)
+        repository = (mapped or image.local_name).partition(':')[0]
+        return owner, f'{authority}/{repository}@{image.source_manifest_digest}'
 
     def read(self, role, cap=_NATIVE):
         """Recheck the bytes of each input against the declared role before use."""

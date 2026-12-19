@@ -1,6 +1,7 @@
 """End-to-end native stress replay, independent of the original guests and working tree."""
 
 # pylint: disable=missing-function-docstring,protected-access
+import base64
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +12,7 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.replay import _ledger, replay
+from tests.unit import test_stress_kata
 from tests.unit.stress_replay_fixtures import Native, native_bundle
 from tests.unit.test_stress_inputs import RUN_ID, moved_inputs, replace_artifact
 from tests.unit.test_stress_runtime import pod_reply, run_fixture
@@ -38,6 +40,37 @@ class StressReplayTests(unittest.TestCase):
                 self.assertEqual(sum(report['pod_scrapes']['distinct'].values()), 8)
                 self.assertGreater(report['poll_width_ns'], 0)
                 self.assertFalse(report['continuous_coverage'] or report['scientific_qualified'])
+
+    def test_both_kata_routes_replay_without_the_release_archive_or_original_guests(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            for shared in (False, True):
+                with self.subTest(runtime=arm, shared=shared), TemporaryDirectory() as tmp:
+                    path = native_bundle(Path(tmp), arm=arm, shared=shared)
+                    with (patch.object(runtime.kata_cpu, 'verify_archive',
+                                       side_effect=AssertionError),
+                          patch.object(runtime.kata, 'archive_hashes', side_effect=AssertionError),
+                          patch.object(runtime.execution, 'capture', side_effect=AssertionError),
+                          patch.object(runtime.time, 'sleep', side_effect=AssertionError),
+                          patch.object(runtime._Run, '_write', side_effect=AssertionError)):
+                        report = replay(path)
+                    self.assertEqual(report['status'], 'discrete_samples_verified', report)
+                    self.assertEqual(report['runtime'], arm)
+                    self.assertEqual((report['workers'], report['pods']), (2, 8))
+                    self.assertFalse(report['continuous_coverage']
+                                     or report['scientific_qualified'])
+
+    def test_even_consistent_replies_cannot_share_a_collector_between_workers(self):
+        collector = test_stress_kata.collector
+
+        def reused(run, guest):
+            return dict(collector(run, guest), Id='e'*64)
+
+        with TemporaryDirectory() as tmp:
+            with patch.object(test_stress_kata, 'collector', reused):
+                path = native_bundle(Path(tmp), arm='kata-qemu')
+            report = replay(path)
+            self.assertEqual(report['status'], 'held')
+            self.assertIn('collector identity reused', report['reason'])
 
     def test_retries_charge_mandatory_waits_without_using_replay_speed(self):
         for missing in (19, 20):
@@ -167,8 +200,11 @@ class StressSubstitutionTests(unittest.TestCase):
     """Every mutation has a fresh manifest hash and still passes the generic reader."""
 
     def setUp(self):
+        self._load('runc')
+
+    def _load(self, arm):
         tmp = self.enterContext(TemporaryDirectory())  # pylint: disable=consider-using-with
-        self.root = native_bundle(Path(tmp))
+        self.root = native_bundle(Path(tmp), arm=arm, shared=arm != 'runc')
         self.result = result_bundle.load_result_bundle(self.root)
         self.rows = [analysis.decode(line) for line in self._raw('commands.jsonl').splitlines()]
 
@@ -193,6 +229,109 @@ class StressSubstitutionTests(unittest.TestCase):
             for role, raw in original.items():
                 (self.root/self.result['artifacts'][role]['path']).write_bytes(raw)
             path.write_bytes(canonical_json(self.result)+b'\n')
+
+    def test_match_live_kubernetes_nodes_before_trusting_their_identities(self):
+        key = next(r['receipt']+'.stdout' for r in self.rows
+                   if r['argv'][3:5] == ['get', 'nodes'])
+        for target in ('list', 'node'):
+            for field in ('apiVersion', 'kind'):
+                doc = analysis.decode(self._raw(key))
+                row = doc if target == 'list' else doc['items'][0]
+                row[field] = 'other'
+                with self.subTest(target=target, field=field):
+                    self._reject({key: canonical_json(doc)})
+        doc = analysis.decode(self._raw(key))
+        doc['items'][1]['metadata']['deletionTimestamp'] = '2026-12-18T07:51:14Z'
+        self._reject({key: canonical_json(doc)})
+        doc = analysis.decode(self._raw(key))
+        doc['items'][1]['status']['conditions'].append({'type': 'Ready', 'status': 'False'})
+        self._reject({key: canonical_json(doc)})
+
+    def test_kata_node_identity_and_software_owned_collector_must_agree(self):
+        self._load('kata-qemu')
+        nodes = [r['receipt']+'.stdout' for r in self.rows if r['argv'][3:5] == ['get', 'nodes']]
+        for invalid in (None, '', '00000000-0000-0000-0000-000000000000', RUN_ID):
+            doc = analysis.decode(self._raw(nodes[-1]))
+            doc['items'][1]['status']['nodeInfo']['systemUUID'] = invalid
+            with self.subTest(uuid=invalid):
+                self._reject({nodes[-1]: canonical_json(doc)})
+        changed = {}
+        for role in nodes:
+            doc = analysis.decode(self._raw(role))
+            doc['items'][0]['status']['nodeInfo']['systemUUID'] = RUN_ID[:-1]+'2'
+            changed[role] = canonical_json(doc)
+        self._reject(changed)
+        key = next(r['receipt']+'.stdout' for r in self.rows
+                   if r['argv'][3:5] == ['get', 'runtimeclass'])
+        for field in ('apiVersion', 'kind'):
+            doc = analysis.decode(self._raw(key))
+            doc[field] = 'other'
+            with self.subTest(field=field):
+                self._reject({key: canonical_json(doc)})
+        key = next(r['receipt']+'.stdout' for r in self.rows
+                   if r['argv'][2:4] == ['docker', 'inspect'])
+        for field in ('io.continuum.owner', 'io.continuum.guest_uuid', 'Image', 'Id'):
+            doc = analysis.decode(self._raw(key))
+            config = doc[0]['Config']
+            if field == 'Image':
+                config[field] = '127.0.0.1:5000/jaeger@'+config[field].split('@')[1]
+            elif field == 'Id':
+                doc[0][field] = 'e'*64
+            else:
+                config['Labels'][field] = 'other'
+            with self.subTest(field=field):
+                self._reject({key: canonical_json(doc)})
+
+    def _batch(self, item):
+        for row in self.rows:
+            name = row['receipt']
+            if (name.startswith('command-') and row['vm_id'] == 2
+                    and name+'.stdin' in self.result['artifacts']
+                    and item in analysis.decode(self._raw(name+'.stdin'))):
+                return name+'.stdout'
+        raise AssertionError('missing '+item)
+
+    def test_kata_grouped_reads_require_active_storage_in_the_right_pool(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            self._load(arm)
+            key = self._batch('cids')
+            doc = analysis.decode(self._raw(key))
+            with self.subTest(runtime=arm, change='order'):
+                self._reject({key: canonical_json({**doc, 'containers': doc['containers'][::-1]})})
+            if arm == 'kata-fc':
+                pool = deepcopy(doc)
+                pool['pool'][0]['argv'][-1] = RUN_ID
+                self._reject({key: canonical_json(pool)})
+                device = deepcopy(doc)
+                device['containers'][-1]['commands'][-1]['stdout'] = base64.b64encode(
+                    b'block special file:fd:ffff\n').decode()
+                self._reject({key: canonical_json(device)})
+            command = doc['containers'][0]['commands'][3]
+            snapshot = analysis.decode(base64.b64decode(command['stdout']))
+            snapshot['Kind'] = 'Committed'
+            command['stdout'] = base64.b64encode(canonical_json(snapshot)).decode()
+            with self.subTest(runtime=arm, change='kind'):
+                self._reject({key: canonical_json(doc)})
+
+    def test_kata_hashes_and_kvm_are_checked_even_if_all_derived_records_match(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            self._load(arm)
+            key = self._batch('pids')
+            for role in ('shim', 'vmm', 'kvm_fds'):
+                processes = analysis.decode(self._raw(key))
+                first = processes[0]
+                proof = analysis.decode(self._raw('runtime-proof.json'))
+                uid, = (uid for uid, row in proof['processes'].items() if row == first)
+                name = 'binding-'+uid+'.json'
+                binding = analysis.decode(self._raw(name))
+                if role == 'kvm_fds':
+                    first[role] = ['unrelated']
+                else:
+                    first[role]['executable_sha256'] = 'e'*64
+                proof['processes'][uid] = binding['process'] = first
+                with self.subTest(runtime=arm, role=role):
+                    self._reject({key: canonical_json(processes), name: canonical_json(binding),
+                                  'runtime-proof.json': canonical_json(proof)})
 
     def test_only_exact_commands_and_streams_on_the_declared_worker_are_accepted(self):
         def encode(rows):

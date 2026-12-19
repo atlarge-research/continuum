@@ -49,15 +49,19 @@ def device_reads(pool, cid, number):
 def group(run, indices, *, start=0, worker=None):
     """Model the pool once per worker read and two mounted snapshot sources per Pod."""
     worker = worker or run.workers[0]
-    observed = devmapper_observation(worker.uuid, run.kata.owner)
-    pool = observed['pool_name']
     pods = [pod_reply(run, i) for i in indices]
     run.assigned.update({pod['metadata']['uid']: worker.name for pod in pods})
     data = [replies(run, pod, 500+2*i) for i, pod in zip(indices, pods, strict=True)]
+    return (pods, *firecracker_batch(run, worker, data, start=start))
+
+
+def firecracker_batch(run, worker, data, *, start=0):
+    """Add the worker pool and device reads to one group of CRI replies."""
+    observed = devmapper_observation(worker.uuid, run.kata.owner)
+    pool = observed['pool_name']
     for item in data:
         for snapshot in item[-2:]:
-            snapshot.update(Kind='Active',
-                            Labels={'containerd.io/snapshot/devmapper/fstype': 'ext4'})
+            snapshot['Labels'] = {'containerd.io/snapshot/devmapper/fstype': 'ext4'}
     doc, tasks, native = batch(worker, data)
     doc['configuration'] = encoded(CONFIG)
     doc['pool'] = [
@@ -70,7 +74,7 @@ def group(run, indices, *, start=0, worker=None):
         commands = row['commands']
         commands[4:4] = device_reads(pool, row['sid'], 2*index)
         commands.extend(device_reads(pool, row['cid'], 2*index+1))
-    return pods, doc, tasks, native
+    return doc, tasks, native
 
 
 def route():

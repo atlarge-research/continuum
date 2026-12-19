@@ -8,6 +8,9 @@ import stat
 
 RELEASE_SHA256 = "266c906222c85b67867dea3c9bdb58c6da0b656be3a29f9e0bed227c939f3f26"
 RELEASE_BYTES = 149377196
+# Executables from the pinned release, for replay without the original archive.
+QEMU_SHA256 = "73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92"
+SHIM_SHA256 = "dc3adf69d6e8b9066c49bf0139bb97b64f9908cae96f3d957ed2f52055333e09"
 WITNESS_SHA256 = "bead5855ba3477c460d107bf1c8a85f1fcc7a2af2349df8ac16993924c4a42b2"
 WITNESS_BYTES = 51253928
 WITNESS_EXECUTABLE = "/opt/kata/bin/containerd-shim-kata-v2-r04-clock-witness"

@@ -14,7 +14,7 @@ from modules.benchmarks import analysis
 
 # runtime.archive_hashes on the release pinned by artifact.RELEASE_SHA256.
 HASHES = {
-    runtime.QEMU: '73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92',
+    runtime.QEMU: artifact.QEMU_SHA256,
     artifact.WITNESS_EXECUTABLE: artifact.WITNESS_SHA256,
 }
 
