@@ -1,0 +1,35 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: kata-study-local
+  software: kata-study-kata-fc-local
+run:
+  targets: [infrastructure, software, benchmark]
+infrastructure:
+  clusters:
+    - id: cloud
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 8
+            memory_gb: 64
+            cpu_quota: 1.0
+  network:
+    emulation: false
+benchmark:
+  id: r07-mem-kata-fc-devmapper-w1-p100
+  type: mem_usage
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    runtime: kata-fc
+    pods: 100
+    sleep_time: 6000
+    image_pins:
+      worker:
+        source_ref: docker.io/redplanet00/kubeedge-applications@sha256:a3c8b561386593aa1bb397d1c93285a64bebf64690d76ae6a2fdcac58474c561
+        config_digest: sha256:4e1842b2f7d38714e0fb22fe46918574481329c6a1bc6c5b440ed658defa844a

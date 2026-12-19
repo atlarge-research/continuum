@@ -61,14 +61,18 @@ def preflight(experiment, plan, selection, actions):
         # Keep benchmark imports local to avoid a software/benchmark import cycle.
         # pylint: disable=import-outside-toplevel
         benchmark = experiment.benchmark
-        _require(benchmark is not None and benchmark.descriptor.name in ('empty_kata', 'stress'),
-                 'Firecracker requires software-only or exact empty_kata or stress targets')
-        if benchmark.descriptor.name == 'stress':
+        name = benchmark.descriptor.name if benchmark is not None else None
+        if name == 'stress':
             from modules.benchmarks.stress.runtime import planned_scope as stress_scope
             stress_scope(experiment, plan)
-        else:
+        elif name == 'mem_usage':
+            from modules.benchmarks.mem_usage.runtime import planned_scope as memory_scope
+            memory_scope(experiment, plan)
+        elif name == 'empty_kata':
             from modules.benchmarks.empty_kata.runtime import planned_scope as kata_scope
             kata_scope(experiment, plan)
+        else:
+            raise ValueError('Firecracker requires software-only, empty_kata, stress or mem_usage')
         # pylint: enable=import-outside-toplevel
     if 'clock_witness' in options:
         from modules.benchmarks.empty_kata.runtime import planned_scope  # pylint: disable=import-outside-toplevel

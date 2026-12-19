@@ -43,7 +43,8 @@ class Group:
                          'conditions': [{'type': 'Ready', 'status': 'True'}]}
         self.pods.append(pod)
         labels = {'io.kubernetes.pod.'+key: value for key, value in meta.items()}
-        self.sandboxes.append({'id': sid, 'state': 'SANDBOX_READY', 'runtimeHandler': '',
+        handler = '' if run.runtime == 'runc' else run.runtime
+        self.sandboxes.append({'id': sid, 'state': 'SANDBOX_READY', 'runtimeHandler': handler,
             'metadata': {**meta, 'attempt': 0}, 'labels': {**labels, **pod['metadata']['labels']}})
         self.apps.append({'id': cid, 'state': 'CONTAINER_RUNNING', 'podSandboxId': sid,
             'metadata': {'name': 'empty', 'attempt': 0}, 'imageRef': run.config_digest,

@@ -14,7 +14,9 @@ from input.configuration.resolved_lock import replay_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.analysis import decode, integer, require
+from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
+from modules.software.kube_kata import artifact
 
 
 _ROOT = {'experiment.lock': 'experiment_lock.json',
@@ -138,6 +140,25 @@ class KubeKataInputs:
         mapped = (SharedRegistry(authority, namespace, phase.images).destination(declaration)
                   if namespace else None)
         return authority, mapped
+
+    def kata_inputs(self):
+        """Reconstruct the pinned executables and Jaeger reference without the operator archive."""
+        software, = self.experiment.software
+        runtime = software.config['runtime']
+        if runtime == 'runc':
+            return {}, '', ''
+        hashes = {kata.QEMU: artifact.QEMU_SHA256, kata.SHIM: artifact.SHIM_SHA256}
+        if runtime == 'kata-fc':
+            hashes[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
+        phase, = (p for p in self.plan.phases if p.phase == 'software')
+        owner = 'software.module:'+software.id
+        image, = (d for d in phase.images if d.owner == owner and d.role == 'jaeger')
+        require(image.target_vm_ids == tuple(g.vm_id for g in self.workers)
+                and image.expected_config_digest == kata.JAEGER_CONFIG
+                and image.source_manifest_digest, 'Kata collector declaration differs')
+        authority, mapped = self.registry(image)
+        repository = (mapped or image.local_name).partition(':')[0]
+        return hashes, owner, f'{authority}/{repository}@{image.source_manifest_digest}'
 
     def read(self, role, cap=None):
         """Recheck the bytes of each input against the declared role before use."""

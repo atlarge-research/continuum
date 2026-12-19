@@ -11,8 +11,8 @@ Under [private software profiles](../guides/configuration_reference.md#file-mode
 | `runtime` | `runtime_filesystem` | Additional requirements and current scope |
 | --- | --- | --- |
 | `runc` | `overlayfs` | Omit `kata_artifact` and Jaeger. Supports the selected stress and Wasm routes. The [R07 memory procedure](kata-isolation.md#memory-comparison) passed a 100-Pod development pilot. Qualification remains open. No `empty_kata` workload. |
-| `kata-qemu` | `overlayfs` | Kata archive, nested KVM and Jaeger. `empty_kata` allows one or 100 applications. Supports R07 CPU and capacity. |
-| `kata-qemu` or `kata-fc` | `devmapper` | Same extra inputs and a [guest-owned thin pool](#br23-devmapper-startup-cases). Only one application for `empty_kata`. Firecracker requires devmapper and also supports the [R07 CPU procedure](kata-isolation.md#cpu-pilot). |
+| `kata-qemu` | `overlayfs` | Kata archive, nested KVM and Jaeger. `empty_kata` allows one or 100 applications. Supports R07 CPU and capacity. [Memory](kata-isolation.md#memory-comparison) has offline coverage. |
+| `kata-qemu` or `kata-fc` | `devmapper` | Same extra inputs and a [guest-owned thin pool](#br23-devmapper-startup-cases). Only one application for `empty_kata`. Firecracker requires devmapper and supports the [R07 CPU procedure](kata-isolation.md#cpu-pilot). Only Firecracker has [memory](kata-isolation.md#memory-comparison) coverage on devmapper, currently offline. |
 
 Use the [Kata 3.1.3 x86_64 archive](https://github.com/kata-containers/kata-containers/releases/download/3.1.3/kata-static-3.1.3-x86_64.tar.xz) from the tag resolving to `ee57732fe08504773b1b5474f2248834ae1fbd66`. Verify 149,377,196 bytes and the computed acquisition hash. The upstream release provided no publisher checksum. [SCOPE](../development/rework_release_handoff.md) `kata-3.1.3-jaeger1.47-inputs-20261117/` retains the metadata, archive and Jaeger 1.47 Linux/AMD64 evidence. Merge this fragment into the module’s `config` and keep one complete `image_pins` mapping.
 
@@ -135,6 +135,6 @@ QEMU/devmapper requires `sandbox_cgroup_only=true` and verified QEMU threads in 
 
 ## BR23 memory comparison
 
-Port [`mem_usage`](../../application/mem_usage/mem_usage.py) to one terminating benchmark procedure for all three main arms. Match fresh worker sizing, effective limits, cache state and measurement conditions. Check slots, allocatable resources and overhead. Use one deployment, wait only for owned Pods with a bound, verify runtime, snapshotter and digest, then prove scoped cleanup.
+Use the same [terminating procedure](../../modules/benchmarks/mem_usage/runtime.py) for all three main arms. The [archived implementation](../../application/mem_usage/mem_usage.py) is historical. Match fresh worker sizing, effective limits, cache state and measurement conditions. Check slots, allocatable resources and overhead. Use one deployment, wait only for owned Pods with a bound, verify runtime, snapshotter and digest, then prove scoped cleanup.
 
 Sample whole-worker `MemFree` after settling and for the same window with all 100 owned Pods simultaneously Ready. Preserve raw readings, counts, timing and background differences. Report the decrease per observed Pod as a footprint estimate including runtime effects. Fewer than 100 Ready is incomplete. Follow the [thesis method](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=36) and retain the [50-Pod runc](../../configuration/experiment_kata/3_resource_usage/a_memory/runc.cfg) and [Kata](../../configuration/experiment_kata/3_resource_usage/a_memory/kata_qemu_overlayfs.cfg) discrepancies.

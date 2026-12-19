@@ -43,6 +43,9 @@ class KataWorker(Worker):
                                  Snapshotter=run.snapshotter)
             row[1]['info']['runtimeHandler'] = row[1]['status']['runtimeHandler'] = run.runtime
             row[4:6] = qemu.replies(worker, dict(pod, spec={'nodeName': 'worker'}), pid)[4:6]
+            for role in ('shim', 'vmm'):
+                process = row[5][role]
+                process['executable_sha256'] = run.hashes[process['executable']]
             self.table += row[4].partition(b'\n')[2]
 
     def drift(self, *args, **kwargs):
@@ -88,6 +91,7 @@ def fixture(arm='kata-qemu'):
         cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))},
         hashes=hashes, software_owner='software.module:stock')
     worker = KataWorker(run, pods)
+    run.configuration = kata.configuration_digest(worker.configuration, arm)
     run.command = worker.command
     run.cids = set(worker.rows)
     run.sids = set(worker.shims)

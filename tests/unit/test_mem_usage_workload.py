@@ -10,6 +10,7 @@ from uuid import UUID
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import sha
+from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.workload import MemoryRun
 from tests.unit.test_kata_capacity import admitted_job
 
@@ -23,12 +24,13 @@ LOG = b'2026-01-01T10:00:00Z stdout F Start the application\n' \
 class Cache:
     """One owned initial Pod with a transient uncounted Job success."""
 
-    def __init__(self, run=None):
+    def __init__(self, run=None, *, pause='pause'):
         if run is None:
             guest = SimpleNamespace(vm_id=2, name='cloud2', ip='192.0.2.2')
             run = MemoryRun(SimpleNamespace(name='a'*32), None, None, guest,
                             'ref', 'digest', {}, '', '', runtime='runc', boot='boot')
         self.run = run
+        run.pause = pause
         self.clock = Mock(return_value=10)
         self.run._now = self.clock
         self.run._pause = Mock()
@@ -54,14 +56,20 @@ class Cache:
         self.ended['status']['containerStatuses'][0].update(
             state={'terminated': self.exit}, ready=False)
         self.path = '/var/log/pods/default_'+meta['name']+'_'+POD+'/empty/0.log'
-        info = {'runtimeType': 'io.containerd.runc.v2', 'snapshotter': 'overlayfs'}
-        self.application = {'info': {**info, 'sandboxID': SID, 'snapshotKey': CID}, 'status': {
-            'id': CID, 'metadata': {'name': 'empty', 'attempt': 0}, 'logPath': self.path,
+        handler = '' if run.runtime == 'runc' else run.runtime
+        info = {'runtimeType': f'io.containerd.{run.runtime}.v2', 'snapshotter': run.snapshotter,
+                'runtimeOptions': None if handler else {'systemd_cgroup': True}}
+        process = {'args': bindings.COMMAND.copy(), 'env': ['SLEEP_TIME=30']}
+        self.application = {'info': {**info, 'sandboxID': SID, 'snapshotKey': CID,
+            'config': {'envs': [{'key': 'SLEEP_TIME', 'value': '30'}]},
+            'runtimeSpec': {'process': process}}, 'status': {'id': CID,
+            'metadata': {'name': 'empty', 'attempt': 0}, 'logPath': self.path,
             'labels': {'io.kubernetes.pod.uid': POD}, 'state': 'CONTAINER_RUNNING',
             'imageRef': run.reference, 'image': {'image': run.config_digest},
             'startedAt': START}}
-        self.sandbox = {'info': {**info, 'snapshotKey': SID, 'runtimeHandler': ''},
-                        'status': {'id': SID, 'state': 'SANDBOX_READY', 'runtimeHandler': '',
+        self.sandbox = {'info': {**info, 'snapshotKey': SID, 'runtimeHandler': handler,
+                                 'image': pause},
+                        'status': {'id': SID, 'state': 'SANDBOX_READY', 'runtimeHandler': handler,
                                    'metadata': {**meta, 'attempt': 0}}}
         self.cleanup_pods = []
         self.deleted = deepcopy(self.job)
@@ -133,6 +141,11 @@ class MemoryWarmupTests(unittest.TestCase):
                 ('pod', 'status', 'containerStatuses', 0, 'restartCount', 1),
                 ('application', 'info', 'snapshotter', 'devmapper'),
                 ('application', 'status', 'imageRef', 'other'),
+                ('application', 'status', 'metadata', 'attempt', False),
+                ('application', 'info', 'runtimeSpec', 'process', 'env', ['SLEEP_TIME=0']),
+                ('sandbox', 'info', 'image', 'other'),
+                ('sandbox', 'info', 'runtimeOptions', {'systemd_cgroup': 1}),
+                ('sandbox', 'status', 'metadata', 'attempt', 0.0),
                 ('sandbox', 'status', 'runtimeHandler', 'runc'),
                 ('sandbox', 'status', 'metadata', 'attempt', 1),
                 ('exit', 'exitCode', 1), ('exit', 'finishedAt', '2026-01-01T10:00:29Z'),

@@ -10,14 +10,20 @@ from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.mem_usage.measurement import PODS
 from resource_manager.owned_plan import ModuleInvocation
 
-OPTIONS = {'runtime': 'runc', 'pods': PODS, 'sleep_time': 6000}
+
+def protocol(runtime):
+    """Keep the same workload and observation count across the three supported routes."""
+    if runtime not in ('runc', 'kata-qemu', 'kata-fc'):
+        raise ValueError('mem_usage requires runc, kata-qemu or kata-fc')
+    return {'runtime': runtime, 'pods': PODS, 'sleep_time': 6000}
 
 
 def resolve_options(options, path, key):
-    """Admit one deliberately finite control with the maintained sleep image."""
+    """Admit the matched comparison with the maintained sleep image."""
     values = {name: value for name, value in options.items() if name != 'image_pins'}
-    if values != OPTIONS or not all(isinstance(values[k], int) for k in ('pods', 'sleep_time')):
-        raise ValueError('mem_usage requires 100 runc Pods with a 6000-second sleep')
+    if (values != protocol(values.get('runtime'))
+            or not all(isinstance(values[k], int) for k in ('pods', 'sleep_time'))):
+        raise ValueError('mem_usage requires 100 Pods with a 6000-second sleep')
     pins = options.get('image_pins')
     if isinstance(pins, Mapping):
         pins = {name: dict(pin) if isinstance(pin, Mapping) else pin for name, pin in pins.items()}

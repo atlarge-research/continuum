@@ -7,6 +7,7 @@ from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.measurement import PODS
 
 WARMUP_SECONDS = 30
@@ -56,8 +57,10 @@ def _running(run, pod, cid):
     run.sids.add(sid)
     sandbox = inspect('inspectp', sid)
     proof = kata.cri_identity(record, sandbox, pod, cid, run.reference, run.config_digest)
-    handler = '' if run.runtime == 'runc' else run.runtime
-    require(sandbox['info']['runtimeHandler'] == sandbox['status']['runtimeHandler'] == handler
+    for native in (record, sandbox):
+        bindings.check_attempt(native, run.runtime)
+    require(sandbox['info']['runtimeHandler'] == sandbox['status']['runtimeHandler'] == run.handler
+            and sandbox['info']['image'] == run.pause
             and all(row['info']['runtimeType'] == 'io.containerd.'+run.runtime+'.v2'
                     and row['info']['snapshotter'] == run.snapshotter
                     and row['info']['snapshotKey'] == row['status']['id']
@@ -65,6 +68,7 @@ def _running(run, pod, cid):
             and record['status']['image']['image'] == run.config_digest
             and record['status']['state'] == 'CONTAINER_RUNNING'
             and sandbox['status']['state'] == 'SANDBOX_READY', 'Warmup runtime differs')
+    bindings.check_sleep(record, str(WARMUP_SECONDS))
     return {**proof, 'started_at': record['status']['startedAt'],
             'log': record['status']['logPath']}
 
@@ -106,6 +110,8 @@ class MemoryRun(kube_sleep.SleepRun):
     def __post_init__(self):
         super().__post_init__()
         self.cache = None
+        self.handler = '' if self.runtime == 'runc' else self.runtime
+        self.configuration = None
         self._select_job(request(self, warmup=True), cleanup_role='warmup-cleanup.json')
 
     def _delete_job(self):

@@ -40,13 +40,25 @@ def route(run, pause):
     return handler
 
 
-def _check_sleep(record, seconds):
+def check_sleep(record, seconds):
+    """Match the actual command and both environment sources for either Job."""
     config = record['info']['config']
     process = record['info']['runtimeSpec']['process']
     values = [e for e in process['env'] if e.startswith('SLEEP_TIME=')]
     require(process['args'] == COMMAND and values == ['SLEEP_TIME='+seconds]
             and [e['value'] for e in config['envs'] if e['key'] == 'SLEEP_TIME'] == [seconds],
             'Effective sleep command differs')
+
+
+def check_attempt(native, runtime):
+    """Match the first application or sandbox instance and its effective CRI options."""
+    require(integer(native['status']['metadata']['attempt']) == 0, 'Unexpected CRI attempt')
+    options = native['info']['runtimeOptions']
+    if runtime == 'runc':
+        require(isinstance(options, dict) and set(options) == {'systemd_cgroup'}
+                and options['systemd_cgroup'] is True, 'Memory runc options differ')
+    else:
+        require(options is None, 'Memory Kata options differ')
 
 
 def _check_pair(run, pod, row, pair, pause):
@@ -71,24 +83,22 @@ def _check_pair(run, pod, row, pair, pause):
         current = bindings[key]
         container, snapshot = current['container'], current['snapshot']
         info = native['info']
-        options = info['runtimeOptions']
+        check_attempt(native, run.runtime)
         runtime_options = container['Runtime']['Options']
         if run.runtime == 'runc':
             require(snapshot['Name'] == key and snapshot['Kind'] == 'Active',
                     'Measured runc snapshot differs')
-            require(set(options) == {'systemd_cgroup'} and options['systemd_cgroup'] is True
-                    and runtime_options == {
+            require(runtime_options == {
                         'type_url': 'containerd.runc.v1.Options', 'value': 'SAE='},
                     'Measured runc options differ')
         else:
-            require(options is None and runtime_options is None, 'Measured Kata options differ')
-        require(integer(native['status']['metadata']['attempt']) == 0
-                and info['runtimeSpec']['annotations']['io.kubernetes.cri.container-type'] == kind,
-                'Measured container type or attempt differs')
+            require(runtime_options is None, 'Measured Kata options differ')
+        require(info['runtimeSpec']['annotations']['io.kubernetes.cri.container-type'] == kind,
+                'Measured container type differs')
         containers[key] = container
     kube_best_effort.check_binding(record, sandbox, containers, run.config_digest,
                                    runtime=run.runtime, snapshotter=run.snapshotter)
-    _check_sleep(record, '6000')
+    check_sleep(record, '6000')
 
 
 def check_task_absence(run):
@@ -237,7 +247,9 @@ class KataBindings:
         require(run.runtime in ('kata-qemu', 'kata-fc'), 'Expected a Kata route')
         by_uid = _measured_pods(run, pods, pairs)
         route(run, self.pause)
-        configuration, pool, devices = None, None, set()
+        # All Pods are Ready by this point. Bind every group to one common task table.
+        tasks = run.command(run.worker, kube_kata_bindings.TASKS)
+        pool, devices = None, set()
         uids = sorted(pairs)
         for start in range(0, PODS, 8):
             group = uids[start:start+8]
@@ -247,12 +259,12 @@ class KataBindings:
                 runtime=run.runtime, owner=run.software_owner)
             for uid, row in zip(group, rows, strict=True):
                 _check_pair(run, by_uid[uid], row, pairs[uid], self.pause)
-            pids, native = kube_kata_bindings.read_processes(run.command, run.worker, rows)
+            pids, native = kube_kata_bindings.read_processes(
+                run.command, run.worker, rows, tasks=tasks)
             self._remember(native, len(group))
             kube_kata_bindings.check_active(rows, pids, native, run.boot, run.hashes,
                                             runtime=run.runtime)
-            require(configuration in (None, digest), 'Kata configuration changed')
-            configuration = digest
+            require(run.configuration == digest, 'Kata configuration changed')
             if run.runtime == 'kata-fc':
                 require(pool in (None, observed), 'Kata pool changed')
                 pool = observed

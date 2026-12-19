@@ -3,6 +3,7 @@
 # pylint: disable=missing-function-docstring
 from base64 import b64encode
 from copy import deepcopy
+from dataclasses import replace
 import os
 from pathlib import Path
 import shlex
@@ -24,25 +25,31 @@ from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.mem_usage import admission, bindings, descriptor, measurement, workload
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
+from modules.software.kube_kata import artifact
 from tests.unit.kubernetes_fixtures import kata_options
 from tests.unit.test_mem_usage_bindings import Worker
+from tests.unit.test_mem_usage_kata import KataWorker
 from tests.unit.test_mem_usage_measurement import BOOT, memory_record
 from tests.unit.test_mem_usage_membership import Group
 from tests.unit.test_mem_usage_workload import Cache, END, LOG
 from tests.unit.test_stress_inputs import RUN_ID, write_guest_inputs
+from tests.unit.test_stress_kata import collector
 
 ROOT = Path(__file__).resolve().parents[2]
-CASE = ROOT/'projects/kata-isolation/r07-mem-runc-w1-p100.yaml'
+PROJECT = ROOT/'projects/kata-isolation'
+CASES = {'runc': 'r07-mem-runc-w1-p100', 'kata-qemu': 'r07-mem-kata-qemu-overlayfs-w1-p100',
+         'kata-fc': 'r07-mem-kata-fc-devmapper-w1-p100'}
+HASHES = {kata.QEMU: artifact.QEMU_SHA256, kata.SHIM: artifact.SHIM_SHA256}
 AUTHORITY = '127.0.0.1:5000'
 
 
-def prepared(root, shared=False, **changes):
+def prepared(root, shared=False, *, arm='runc', **changes):
     """Supply private profiles for the unchanged project YAML."""
     config = {'base_path': str(root/'runtime'), 'cpu_pin': True, 'delete_on_exit': True,
               'guest_release': '22.04'}
     if shared:
         config['registry_namespace'] = 'continuum/test'
-    options = kata_options('runc', metrics=True)
+    options = kata_options(arm, metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
     options['node_artifact'].update(sha256=kube_sleep.NODE_PIN,
                                     manifest_sha256=kube_sleep.MANIFEST_PIN)
@@ -52,12 +59,12 @@ def prepared(root, shared=False, **changes):
         'id': 'stock', 'type': 'kube_kata', 'assign_to': {'match': {'tier': 'cloud'}},
         'config': options}]}}
     for key, name, document in (('environment', 'kata-study-local', env),
-                                ('software', 'kata-study-runc-local', software)):
+                                ('software', f'kata-study-{arm}-local', software)):
         path = root/'.continuum/configs/profiles'/key/(name+'.yaml')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({'schema_version': 1, **document}))
     with patch.dict(os.environ, {'HOME': str(root)}):
-        return prepare_lock(resolve_experiment(CASE))
+        return prepare_lock(resolve_experiment(PROJECT/(CASES[arm]+'.yaml')))
 
 
 def _staged(pin, registry):
@@ -89,9 +96,9 @@ def _node(guest):
 class Wire:
     """Replace SSH and waits, preserving complete arguments, payloads and native replies."""
 
-    def __init__(self, parent, *, shared=False):
+    def __init__(self, parent, *, shared=False, arm='runc'):
         with TemporaryDirectory() as source:
-            self.locked = prepared(Path(source), shared)
+            self.locked = prepared(Path(source), shared, arm=arm)
         self.root = parent/UUID(RUN_ID).hex
         self.root.mkdir(mode=0o700)
         self.inputs = write_guest_inputs(self.root, self.locked, 1, shared=shared)
@@ -100,7 +107,7 @@ class Wire:
         registry = (SharedRegistry(AUTHORITY, 'continuum/test', software.images) if shared
                     else OwnedRegistry(AUTHORITY, AUTHORITY, 'a'*64, True, 'b'*32))
         pin, = self.locked.plan.phases[-1].images
-        pause = admission.pause_image(self.locked.experiment, self.locked.plan)
+        pause = admission.software_image(self.locked.experiment, self.locked.plan, 'pause')
         self.staged = _staged(pin, registry), _staged(pause, registry)
         guests = tuple(SimpleNamespace(vm_id=i, name=prefix+'_operator', ip=f'192.168.100.{i+1}',
                        uuid=str(UUID(int=i+30)), owner_id='local', owner_login='operator')
@@ -109,11 +116,23 @@ class Wire:
         self.deployment = SimpleNamespace(bindings=guests, ssh_key=self.root/'unused',
                                           known_hosts=self.root/'guest_known_hosts')
         self.nodes = [_node(g) for g in guests]
+        hashes, ref, owner = {}, '', ''
+        if arm != 'runc':
+            jaeger, = (i for i in software.images if i.role == 'jaeger')
+            self.staged += (_staged(jaeger, registry),)
+            ref, owner = self.staged[-1].immutable_ref, jaeger.owner
+            hashes = {**HASHES, kata.FC_EXECUTABLE: kata.FIRECRACKER_SHA256}
+            target = SimpleNamespace(kata=SimpleNamespace(reference=ref, owner=owner))
+            self.collector = collector(target, guests[1])
+            self.runtime_class = {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
+                'metadata': {'uid': str(UUID(int=88)), 'name': arm}, 'handler': arm}
         self.run = workload.MemoryRun(self.root, None, *guests, self.staged[0].immutable_ref,
-            pin.expected_config_digest, {}, '', '', runtime='runc', boot=BOOT)
-        self.cache = Cache(self.run)
+            pin.expected_config_digest, hashes, ref, owner, runtime=arm, boot=BOOT,
+            snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs')
+        self.cache = Cache(self.run, pause=self.staged[1].immutable_ref)
         self.group = Group(self.run)
-        self.native = Worker(self.run, self.group.pods, self.staged[1].immutable_ref)
+        worker = Worker if arm == 'runc' else KataWorker
+        self.native = worker(self.run, self.group.pods, self.staged[1].immutable_ref)
         self.native.cleaned = True
         self.created, self.deleted, self.windows = [], [], []
         self.active, self.completed = None, False
@@ -136,7 +155,9 @@ class Wire:
             return {**self.active, 'status': status}
         return self.active
 
-    def _api(self, args, data):
+    def _read_api(self, args):
+        if args == ('get', 'runtimeclass', self.run.runtime, '-o', 'json'):
+            return self.runtime_class
         if args[:2] == ('get', 'nodes'):
             return {'kind': 'List', 'apiVersion': 'v1', 'items': self.nodes}
         if args[:2] == ('get', 'job'):
@@ -156,6 +177,11 @@ class Wire:
                 rows = [self.flannel, *rows]
             return {'kind': 'PodList', 'apiVersion': 'v1',
                     'metadata': {'resourceVersion': '806'}, 'items': rows}
+        raise AssertionError(args)
+
+    def _api(self, args, data):
+        if args[0] == 'get':
+            return self._read_api(args)
         if args[0] == 'create':
             phase = decode_json(data)['metadata']['labels']['continuum.io/phase']
             self.created.append(phase)
@@ -198,11 +224,25 @@ class Wire:
             return memory_record(50*10**9, 30102400)
         return memory_record(10**9, 30000000)
 
-    def _worker(self, args, data, timeout):
+    def _system(self, args):
+        if args == ('sudo', '-n', '/usr/bin/test', '-c', '/dev/kvm'):
+            return b''
+        if args == ('sudo', '-n', 'docker', 'inspect', 'continuum-kata-'+self.run.worker.uuid):
+            return [self.collector]
+        if args[:3] == ('sudo', '-n', 'cat'):
+            path = kata.FC_CONFIG if self.run.runtime == 'kata-fc' else kata.CONFIG
+            assert args == ('sudo', '-n', 'cat', path)
+            return self.native.configuration
         if args[-1] == '/proc/sys/kernel/random/boot_id':
             return (BOOT+'\n').encode()
         if args[-1] == '/proc/meminfo':
             return f'MemTotal: {64*1024**2} kB\nMemAvailable: {self.available} kB\n'.encode()
+        raise AssertionError(args)
+
+    def _worker(self, args, data, timeout):
+        if args[0] == '/usr/bin/cat' or args[:3] in (
+                ('sudo', '-n', '/usr/bin/test'), ('sudo', '-n', 'docker'), ('sudo', '-n', 'cat')):
+            return self._system(args)
         if args == measurement.COMMAND:
             return self.window()
         if args[:3] == ('sudo', '-n', 'crictl') and args[3] != 'info':
@@ -230,6 +270,8 @@ class Wire:
         clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep)
         primary, evidence = None, None
         with (patch.object(kube_sleep, 'time', clock), patch.object(kata, 'time', clock),
+              patch.object(kata, 'verify_archive') as archive,
+              patch.object(kata, 'archive_hashes', return_value=dict(HASHES)) as hashes,
               patch.object(execution, 'capture', self.capture)):
             try:
                 evidence = procedure.run_benchmark(locked.experiment, locked.plan, self.deployment,
@@ -238,6 +280,11 @@ class Wire:
                 if not failure:
                     raise
                 primary = error
+        if self.run.runtime == 'runc':
+            archive.assert_not_called()
+        elif not failure:
+            archive.assert_called_once_with(locked.experiment.software[0].config['kata_artifact'])
+            hashes.assert_called_once_with(archive.return_value)
         if failure and primary is None:
             raise AssertionError('invalid memory run succeeded')
         procedure.finalize_result(SimpleNamespace(
@@ -259,7 +306,7 @@ class MemoryRuntimeTests(unittest.TestCase):
         load_software_runtimes(locked.experiment, locked.plan, repo_root=ROOT)
         self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id, 'mem_usage')
         options = locked.experiment.benchmark.config
-        for change in ({'runtime': 'kata-qemu'}, {'pods': 50}, {'sleep_time': 6000.0},
+        for change in ({'runtime': 'other'}, {'pods': 50}, {'sleep_time': 6000.0},
                        {'limits': {}}, {'image_pins': {'worker': {
                             **descriptor.IMAGE_PIN, 'config_digest': 'sha256:'+'1'*64}}}):
             with self.subTest(change=change), self.assertRaises(ValueError):
@@ -390,3 +437,70 @@ class MemoryRuntimeTests(unittest.TestCase):
         self.assertIn('absence', result['workload_cleanup']['detail'])
         self.assertFalse(result['acceptance']['passed'])
         self.assertNotIn('process-cleanup.json', result['artifacts'])
+
+    def test_matched_catalog_inputs_use_both_software_and_benchmark_preflights(self):
+        cases = decode_json((PROJECT/'cases.json').read_bytes())['cases']
+        cases = {row['id']: row for row in cases if row['pass'] == 'mem'}
+        self.assertEqual(set(cases), set(CASES.values()))
+        original = yaml.safe_load((PROJECT/(CASES['runc']+'.yaml')).read_bytes())
+        for arm, name in CASES.items():
+            with self.subTest(runtime=arm):
+                expected = deepcopy(original)
+                expected['use']['software'] = f'kata-study-{arm}-local'
+                expected['benchmark']['id'] = name
+                expected['benchmark']['config']['runtime'] = arm
+                self.assertEqual(yaml.safe_load((PROJECT/(name+'.yaml')).read_bytes()), expected)
+                locked = prepared(self.parent, arm=arm)
+                experiment = locked.experiment
+                config = experiment.software[0].config
+                self.assertEqual((cases[name]['runtime'], cases[name]['runtime_filesystem'],
+                                  cases[name]['workers'], cases[name]['pods_per_worker']),
+                                 (arm, config['runtime_filesystem'], 1, 100))
+                load_software_runtimes(experiment, locked.plan, repo_root=ROOT)
+                load_benchmark_runtime(locked, repo_root=ROOT)
+                other = 'kata-qemu' if arm == 'runc' else 'runc'
+                mismatch = replace(experiment.benchmark, config={
+                    **experiment.benchmark.config, 'runtime': other})
+                changed = replace(experiment, benchmark=mismatch)
+                with self.assertRaises(ValueError):
+                    load_benchmark_runtime(replace(locked, experiment=changed), repo_root=ROOT)
+                if arm == 'kata-fc':
+                    with self.assertRaises(ValueError):
+                        load_software_runtimes(changed, locked.plan, repo_root=ROOT)
+                    unknown = replace(experiment.benchmark, descriptor=replace(
+                        experiment.benchmark.descriptor, name='other'))
+                    with self.assertRaisesRegex(ValueError, 'Firecracker'):
+                        load_software_runtimes(replace(experiment, benchmark=unknown),
+                                               locked.plan, repo_root=ROOT)
+        with self.assertRaises(ValueError):
+            load_benchmark_runtime(prepared(self.parent, arm='kata-qemu',
+                                            runtime_filesystem='devmapper'), repo_root=ROOT)
+
+    def test_wrong_jaeger_stage_rejected_before_launch(self):
+        wire = Wire(self.parent, shared=True, arm='kata-qemu')
+        wire.staged[-1].identity.config_digest = 'sha256:'+'f'*64
+        result = wire.publish(failure=True)
+        self.assertEqual(result['outcome']['status'], 'invalid_input')
+        self.assertEqual(result['workload_cleanup']['status'], 'not_started')
+        self.assertEqual(wire.created, [])
+
+    def test_kata_admission_and_failed_final_binding(self):
+        for fault in ('overhead', 'collector', 'vmm'):
+            with self.subTest(fault=fault), TemporaryDirectory() as tmp:
+                wire = Wire(Path(tmp), arm='kata-fc')
+                if fault == 'overhead':
+                    wire.runtime_class['overhead'] = {'podFixed': {'cpu': '1'}}
+                elif fault == 'collector':
+                    wire.collector['Config']['Labels']['io.continuum.owner'] = 'another'
+                else:
+                    wire.native.rows[f'{99:064x}'][5]['vmm']['pid'] = 2500
+                result = wire.publish(failure=True)
+                self.assertFalse(result['acceptance']['passed'])
+                if fault == 'vmm':
+                    self.assertEqual(len(wire.deleted), 2)
+                    self.assertEqual(len(wire.native.absences), 200)
+                    self.assertEqual(result['workload_cleanup']['status'], 'failed')
+                    self.assertNotIn('process-cleanup.json', result['artifacts'])
+                else:
+                    self.assertFalse(wire.created)
+                    self.assertEqual(result['workload_cleanup']['status'], 'not_started')

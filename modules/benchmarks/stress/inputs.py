@@ -56,16 +56,3 @@ class Inputs(KubeKataInputs):
                                               'applications.completed': count},
                 'stress procedure or counts differ')
         self.samples, self.timing = _measurements(self)
-
-    def collector(self):
-        """Derive Jaeger's immutable guest reference from the complete software cohort."""
-        software, = self.experiment.software
-        phase, = (p for p in self.plan.phases if p.phase == 'software')
-        owner = 'software.module:'+software.id
-        image, = (d for d in phase.images if d.owner == owner and d.role == 'jaeger')
-        require(image.target_vm_ids == tuple(g.vm_id for g in self.workers)
-                and image.expected_config_digest == runtime.kata.JAEGER_CONFIG
-                and image.source_manifest_digest, 'stress collector declaration differs')
-        authority, mapped = self.registry(image)
-        repository = (mapped or image.local_name).partition(':')[0]
-        return owner, f'{authority}/{repository}@{image.source_manifest_digest}'

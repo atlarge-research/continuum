@@ -8,11 +8,12 @@ from modules.benchmarks.empty_kata import trace
 TASKS = ('sudo', '-n', 'ctr', '--address', kata.CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')
 
 
-def read_processes(command, worker, rows):
+def read_processes(command, worker, rows, *, tasks=None):
     """Read each CRI pair's common task PID, then observe all VMMs and their parents."""
     pids = [trace.cri_vmm_pid(record, sandbox) for record, sandbox, _ in rows]
     require(len(set(pids)) == len(rows), 'reused Kata VMM')
-    tasks = command(worker, TASKS)
+    if tasks is None:
+        tasks = command(worker, TASKS)
     for (record, sandbox, _), pid in zip(rows, pids, strict=True):
         observed = trace.task_pid(tasks, record['status']['id'], sandbox['status']['id'])
         require(observed == pid, 'Kata CRI and ctr PID differ')

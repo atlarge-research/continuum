@@ -12,7 +12,6 @@ from modules.benchmarks.analysis import decode, integer, require, timestamp
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.inputs import Inputs
 from modules.benchmarks.stress.kata import KataRuntime
-from modules.software.kube_kata import artifact
 
 
 def _ledger(raw):
@@ -45,11 +44,7 @@ class _StoredRun(runtime._Run):
                          vcpus=inputs.experiment.infrastructure.resources[0].spec.cores,
                          deadline=420)
         if options['runtime'] != 'runc':
-            hashes = {runtime.kata.QEMU: artifact.QEMU_SHA256,
-                      runtime.kata.SHIM: artifact.SHIM_SHA256}
-            if options['runtime'] == 'kata-fc':
-                hashes[runtime.kata.FC_EXECUTABLE] = runtime.kata.FIRECRACKER_SHA256
-            owner, reference = inputs.collector()
+            hashes, owner, reference = inputs.kata_inputs()
             self.kata = KataRuntime(hashes, owner, reference, options['runtime'])
         self.inputs = inputs
         self.commands = _ledger(inputs.read('commands.jsonl'))

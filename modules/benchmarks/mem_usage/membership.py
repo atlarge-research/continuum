@@ -146,7 +146,7 @@ def cri_owner(run, row, *, sandbox):
             and labels['io.kubernetes.pod.namespace'] == 'default'
             and integer(row['metadata']['attempt']) == 0, 'Memory CRI owner or attempt differs')
     if sandbox:
-        require(row['runtimeHandler'] == ''
+        require(row['runtimeHandler'] == run.handler
                 and all(labels.get(k) == v for k, v in run.labels.items()),
                 'Memory sandbox differs')
         kube_sleep.check_controller(row, run.name, run.job_uid)

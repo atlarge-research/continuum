@@ -16,7 +16,15 @@ The [worker probe](../../modules/benchmarks/mem_usage/measurement.py) adds equal
 
 For Table 5.1 subtract mean loaded `MemFree` from mean baseline `MemFree` in KiB and divide by 1,024 and by the observed Pod count. Keep the signed estimate in MiB per Pod, including worker and runtime effects. Use 100 times the unrounded estimate divided by the positive matched runc estimate for [Table 7.1](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=47). The [runc development pilot](../rework_kickoff.md#research-projects) passed on one worker. The matched comparison and scientific qualification remain open.
 
-After admission, run the [runc input](../../projects/kata-isolation/r07-mem-runc-w1-p100.yaml) with the private `kata-study-local` and `kata-study-runc-local` profiles. The [procedure](../../modules/benchmarks/mem_usage/runtime.py) checks for 100 free slots and IPv4 addresses and reserves headroom for 5 CPUs and 50,000 MiB in the admission calculation alone. It includes existing Pod requests, init peaks and overhead. Keep the stock 110 slots and omit the private capture options.
+Use the private `kata-study-local` environment for all three inputs. Keep each runtime in its own fresh allocation. Both Kata inputs have offline coverage.
+
+| CLI input | Private software profile | Storage |
+| --- | --- | --- |
+| [runc](../../projects/kata-isolation/r07-mem-runc-w1-p100.yaml) | `kata-study-runc-local` | overlayfs |
+| [Kata-QEMU](../../projects/kata-isolation/r07-mem-kata-qemu-overlayfs-w1-p100.yaml) | `kata-study-kata-qemu-local` | overlayfs |
+| [Firecracker](../../projects/kata-isolation/r07-mem-kata-fc-devmapper-w1-p100.yaml) | `kata-study-kata-fc-local` | devmapper |
+
+The [procedure](../../modules/benchmarks/mem_usage/runtime.py) checks for 100 free slots and IPv4 addresses and reserves headroom for 5 CPUs and 50,000 MiB in the admission calculation alone. It includes existing Pod requests, init peaks and overhead. Keep the stock 110 slots and omit the private capture options. After admission, run the selected input with a fresh private output directory.
 
 ```sh
 python3 continuum.py projects/kata-isolation/r07-mem-runc-w1-p100.yaml --output-dir /absolute/private/memory-results
@@ -24,11 +32,13 @@ python3 continuum.py projects/kata-isolation/r07-mem-runc-w1-p100.yaml --output-
 
 Allow up to 300 seconds for all 100 Ready Pods. Check `benchmark/memory.json` for the worker boot, signed estimate, readings, Pod UID to container and sandbox pairs, and background snapshots. The procedure compares each owned Pod’s full API object, including its resource version, between the selected and worker-wide reads and across the loaded window. The unchanged objects establish API-level readiness within that bracket. They cannot detect an interruption hidden from Kubernetes. Check the subsequent native task and shim observations in `commands.jsonl` and both UID-scoped deletions.
 
-The Job and Pod lists can empty while containerd still retains stopped containers and sandboxes. Check `warmup-cleanup.json` and `cleanup.json` against the final CRI inventories for each Job. For runc, check `process-cleanup.json` for the absence of all 300 recorded process generations. Confirm VM teardown separately. Treat missing evidence or a failed cleanup as a hold.
+For Kata, check the unchanged RuntimeClass, hypervisor configuration and software module’s Jaeger collector on the worker. A single containerd task list ties all 100 application and sandbox pairs to their VMMs. The [native checks](../../modules/benchmarks/mem_usage/bindings.py) match KVM descriptors and parent shims. Firecracker additionally needs 200 distinct active snapshots on the worker’s owned thin pool. The estimate includes the effects of the installed runtime and services.
+
+The Job and Pod lists can empty while containerd still retains stopped containers and sandboxes. Check `warmup-cleanup.json` and `cleanup.json` against the final CRI inventories for each Job. Check `process-cleanup.json` for the absence of 300 recorded process generations for runc or 200 for Kata. Confirm VM teardown separately. Treat missing evidence or a failed cleanup as a hold.
 
 ### Check a moved memory result
 
-Keep the directory containing `result.json` intact. From a matching checkout run [`replay(directory)`](../../modules/benchmarks/mem_usage/replay.py) offline. The reader needs no guests or original profiles. It rechecks the resolved plan, guest addresses, image references, warmup and both observations against the original commands. It compares all eight regenerated documents, both Jobs’ cleanup and the result summary. The reader accepts up to 4,096 commands and 192 MiB of benchmark evidence. The manifest and each artifact except `commands.jsonl` must fit in 2 MiB.
+Keep the directory containing `result.json` intact. From a matching checkout run [`replay(directory)`](../../modules/benchmarks/mem_usage/replay.py) offline. The reader needs no guests, original profiles or release archive. It rechecks the resolved plan, guest addresses, image references, warmup and both observations against the original commands. It compares all eight regenerated documents, both Jobs’ cleanup and the result summary. The reader accepts up to 4,096 commands and 192 MiB of benchmark evidence. The manifest and each artifact except `commands.jsonl` must fit in 2 MiB.
 
 Use `measurement` only for `worker_memory_verified`. A `held` result supplies no estimate. The reader checks the Nodes’ reported identities and the sample times on the worker. The command log cannot establish SSH durations or owner deadlines. Verify physical pinning, guest UUIDs and VM teardown against the host evidence separately. A verified result alone cannot qualify the scientific comparison.
 

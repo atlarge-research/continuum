@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import execution, kube_sleep, result_bundle
+from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.mem_usage import measurement, workload
 from modules.benchmarks.mem_usage.replay import replay
 from tests.unit.test_empty_runtime import CTR_WARNINGS
@@ -48,12 +49,17 @@ class DelayedWire(Wire):
         return status, out, CTR_WARNINGS if argv[-1].endswith(' tasks list') else error
 
 
-class MemoryReplayTests(unittest.TestCase):
-    """Exercise the reader against a moved directory after its source profiles are gone."""
+class MovedResult(unittest.TestCase):
+    """Keep the original native files intact between independent rehashed substitutions."""
 
-    def setUp(self):
+    wire: DelayedWire
+    result: dict
+    root: Path
+    commands: list
+
+    def publish(self, arm='runc', *, shared=True):
         tmp = self.enterContext(TemporaryDirectory())  # pylint: disable=consider-using-with
-        self.wire = DelayedWire(Path(tmp), shared=True)
+        self.wire = DelayedWire(Path(tmp), shared=shared, arm=arm)
         self.result = self.wire.publish()
         self.root = self.wire.root.rename(Path(tmp)/'moved')
         self.commands = [decode_json(row) for row in self.raw('commands.jsonl').splitlines()]
@@ -81,6 +87,13 @@ class MemoryReplayTests(unittest.TestCase):
             (self.root/self.result['artifacts'][role]['path']).write_bytes(original)
             manifest.write_bytes(canonical_json(self.result)+b'\n')
 
+
+class MemoryReplayTests(MovedResult):
+    """Exercise the reader against a moved directory after its source profiles are gone."""
+
+    def setUp(self):
+        self.publish()
+
     def test_no_transport_waits_or_writes_in_either_registry_mode(self):
         with TemporaryDirectory() as tmp:
             wire = Wire(Path(tmp))
@@ -100,6 +113,12 @@ class MemoryReplayTests(unittest.TestCase):
                     if root == self.root:
                         self.assertEqual(report['native_commands'], len(self.commands))
                         self.assertEqual(report['lock_sha256'], self.result['lock_sha256'])
+
+    def test_missing_warmup_image_is_not_an_observation(self):
+        role = self.stream('inspectp')
+        row = decode_json(self.raw(role))
+        del row['info']['image']
+        self.reject(role, canonical_json(row))
 
     def test_exact_ledger_stdin_status_and_command_scoped_stderr(self):
         for key, value in (('returncode', False), ('vm_id', 1), ('argv', ['true'])):
@@ -280,3 +299,62 @@ class MemoryReplayTests(unittest.TestCase):
         (self.root/'result.json').write_bytes(canonical_json(changed))
         with patch.object(result_bundle, '_validate_receipt', side_effect=AssertionError):
             self.assertEqual(replay(self.root)['status'], 'held')
+
+
+class KataMemoryReplayTests(MovedResult):
+    """Exercise unmodified, relocated evidence and failures specific to Kata."""
+
+    def test_both_kata_arms_with_owned_and_shared_registry(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            for shared in (False, True):
+                with self.subTest(runtime=arm, shared=shared):
+                    self.publish(arm, shared=shared)
+                    self.assertTrue(self.result['acceptance']['passed'])
+                    self.assertEqual(self.result['resolved_inputs'],
+                                     {'runtime': arm, 'pods': 100, 'sleep_time': 6000})
+                    self.assertEqual(self.wire.created, ['warmup', 'measured'])
+                    self.assertEqual(len(self.wire.deleted), 2)
+                    self.assertEqual(len(self.wire.native.absences), 200)
+                    self.assertEqual(len(self.wire.native.batches), 13)
+                    self.assertEqual(sum(r['argv'][-2:] == ['tasks', 'list']
+                                         for r in self.commands), 4)
+                    with (patch.object(execution, 'capture', side_effect=AssertionError),
+                          patch.object(kata, 'verify_archive', side_effect=AssertionError),
+                          patch.object(kube_sleep.time, 'sleep', side_effect=AssertionError)):
+                        report = replay(self.root)
+                    self.assertEqual(report['status'], 'worker_memory_verified', report)
+                    self.assertEqual(report['native_commands'], len(self.commands))
+                    self.assertFalse(report['scientific_qualified'])
+                    self.assertEqual(report['measurement']['mib_per_pod'], -1)
+
+    def test_kata_identity_and_cleanup_changes_withhold_the_estimate(self):
+        for arm in ('kata-qemu', 'kata-fc'):
+            with self.subTest(runtime=arm):
+                self.publish(arm)
+                self.assertEqual(replay(self.root)['status'], 'worker_memory_verified')
+                role = self.stream('inspectp')
+                sandbox = decode_json(self.raw(role))
+                sandbox['info']['runtimeOptions'] = {'path': '/tmp/replacement'}
+                self.reject(role, canonical_json(sandbox))
+                role = self.stream('get', 'runtimeclass', index=-1)
+                row = decode_json(self.raw(role))
+                row['metadata']['uid'] = RUN_ID
+                self.reject(role, canonical_json(row))
+                role = self.stream('inspect', 'continuum-kata-'+self.wire.run.worker.uuid, index=-1)
+                collector, = decode_json(self.raw(role))
+                collector['Config']['Labels']['io.continuum.owner'] = 'another'
+                self.reject(role, canonical_json([collector]))
+                role = self.stream('pods', index=-2)
+                rows = decode_json(self.raw(role))
+                rows['items'][0]['runtimeHandler'] = ''
+                self.reject(role, canonical_json(rows))
+                native = [r for r in self.commands if r['argv'][-1] == kata.trace.NATIVE]
+                role = native[-1]['receipt']+'.stdout'
+                rows = decode_json(self.raw(role))
+                rows[-1]['vmm']['executable_sha256'] = 'e'*64
+                self.reject(role, canonical_json(rows))
+                changed = deepcopy(self.result)
+                changed['resolved_inputs']['runtime'] = 'runc'
+                (self.root/'result.json').write_bytes(canonical_json(changed)+b'\n')
+                self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+                self.assertEqual(replay(self.root)['status'], 'held')

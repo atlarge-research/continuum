@@ -48,7 +48,8 @@ def planned_scope(experiment, plan, *, descriptor, runtime, memory, image_pin):
     participants = {controller.vm_id, worker.vm_id}
     require(software.descriptor.name == 'kube_kata'
             and options.get('runtime') == runtime
-            and options.get('runtime_filesystem') == 'overlayfs'
+            and options.get('runtime_filesystem') == (
+                'devmapper' if runtime == 'kata-fc' else 'overlayfs')
             and options.get('kube_version') == 'v1.27.0' and options.get('cache_worker') is True
             and options.get('resource_metrics') == {'kubelet_insecure_tls': True}
             and 'pod_capacity' not in options and 'clock_witness' not in options
