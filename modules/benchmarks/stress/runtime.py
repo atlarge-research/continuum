@@ -68,9 +68,13 @@ def planned_scope(experiment, plan):
             'requires fresh local pinned Jammy QEMU without emulation/netperf')
     resources = experiment.infrastructure.resources
     workers = worker_ids(selection, resources)
-    require(len(resources) == 1+len(workers) and all(vm.tier == 'cloud' and vm.spec.cores == 2
+    cores = resources[0].spec.cores
+    shape = (selection.config['runtime'], len(workers), selection.config['pods'])
+    require(cores == 2 or (cores == 4 and shape == ('kata-qemu', 2, 8)),
+            'requires two cores or four for Kata QEMU with two workers and eight Pods')
+    require(len(resources) == 1+len(workers) and all(vm.tier == 'cloud' and vm.spec.cores == cores
             and vm.spec.memory_gb == 16 and vm.spec.cpu_quota == 1 for vm in resources),
-            'requires a controller and workers with two cores and 16 GiB each')
+            'requires uniform pinned full-quota guests with 16 GiB each')
     controller, = (vm.vm_id for vm in resources if vm.tags.get('role') == 'controller')
     software, = experiment.software
     require(software.descriptor.name == 'kube_kata'
@@ -231,6 +235,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
     reference: str
     config_digest: str
     total: int
+    vcpus: int
     assigned: dict = field(default_factory=dict)
     lock: Lock = field(default_factory=Lock, repr=False)
     command_limit: int = 1024
@@ -571,6 +576,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes
                      if item['type'] == 'InternalIP'] == [guest.ip]
                 and any(item['type'] == 'Ready' and item['status'] == 'True'
                         for item in row['status']['conditions']), 'node identity/readiness differs')
+            capacity = row['status'].get('capacity')
+            require(isinstance(capacity, dict) and capacity.get('cpu') == str(self.vcpus),
+                    'node CPU capacity differs')
             self.nodes[guest.vm_id] = identity
             if guest in self.workers:
                 require(int(row['status']['allocatable']['pods']) >= self.total//len(self.workers),
@@ -599,7 +607,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
             prior = previous.get(node)
             require(start < end and (not prior or prior['owner_after_ns'] <= start),
                     'worker CPU owner clock changed')
-            counters = worker_counters(raw, self.nodes[worker.vm_id]['boot_id'], prior)
+            counters = worker_counters(raw, self.nodes[worker.vm_id]['boot_id'], prior,
+                                       vcpus=self.vcpus)
             readings[node] = dict(counters, receipt=f'command-{self.serial:04d}',
                                   owner_before_ns=start, owner_after_ns=end)
         return readings
@@ -619,7 +628,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes
         if self.uid:
             self.pods()  # Reconfirm every pre-query UID before accepting the scrape.
         observation = cpu_observation(nodes, pods, names, self.cpu_previous,
-                                      labels=self._job_labels(self.uid), bindings=self.cri)
+                                      labels=self._job_labels(self.uid), bindings=self.cri,
+                                      vcpus=self.vcpus)
         self.cpu_seen.update(names.keys()-set(observation['missing_pods']))
         after = self._stamp('owner_after_ns')
         if terminal_cpu is None:
@@ -1090,7 +1100,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         image = bound['worker'][1]
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, guests[controller], tuple(guests[w] for w in workers),
-                   image.immutable_ref, image.identity.config_digest, options['pods'])
+                   image.immutable_ref, image.identity.config_digest, options['pods'],
+                   vcpus=experiment.infrastructure.resources[0].spec.cores)
         if options['runtime'] != 'runc':
             run.kata = kata_cpu.KataRuntime.from_software(experiment, plan, staged, forwards)
         run.save('protocol.json', canonical_json(protocol(options, len(run.workers))))

@@ -2,6 +2,7 @@
 
 # pylint: disable=missing-function-docstring
 from copy import deepcopy
+from functools import partial
 import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -26,18 +27,20 @@ SPEC.loader.exec_module(results)
 CATALOG = decode_json((PROJECT/'cases.json').read_bytes())
 
 
-def _prepared(root, workers, pods, *, runtime):
+def _prepared(root, workers, pods, *, runtime, archive_cores=False):
     """Feed the native fixture a generated experiment and its two private profiles."""
     prepared(root, workers, pods, runtime=runtime)
     arm = {'runc': 'runc', 'kata-qemu': 'kata-qemu-overlayfs', 'kata-fc': 'kata-fc-devmapper'}
     case = f'r07-cpu-strong-{arm[runtime]}-w{workers}'
     (root/'environment.yaml').rename(root/'kata-study-local.yaml')
     (root/'software.yaml').rename(root/f'kata-study-{runtime}-local.yaml')
-    return prepare_lock(resolve_experiment(results.cpu.generate(case, root)))
+    source = results.cpu.generate(case, root, archive_cores=archive_cores)
+    return prepare_lock(resolve_experiment(source))
 
 
-def _moved(root, arm='runc'):
-    with patch('tests.unit.test_stress_inputs.prepared', _prepared):
+def _moved(root, arm='runc', *, archive_cores=False):
+    prepare = partial(_prepared, archive_cores=archive_cores)
+    with patch('tests.unit.test_stress_inputs.prepared', prepare):
         return native_bundle(root, arm=arm)
 
 
@@ -66,6 +69,28 @@ class MovedCpuTests(unittest.TestCase):
                 self.assertEqual(row['missing_pod_entries'], 8)
                 self.assertEqual(row['worker_scrapes']['repeats'], 4)
                 self.assertEqual(len(row['worker_bounds']), len(baseline['worker_cpu']))
+
+    def test_separate_four_core_input_cannot_replace_the_two_core_measurement(self):
+        with TemporaryDirectory() as tmp:
+            path = _moved(Path(tmp), 'kata-qemu', archive_cores=True)
+            self.assertEqual(replay(path)['status'], 'discrete_samples_verified')
+            with self.assertRaises(ValueError):
+                results.read_case(path, CATALOG['cases'])
+            result = result_bundle.load_result_bundle(path)
+            lock = decode_json((path/'experiment_lock.json').read_bytes())
+            source = lock['payload']['sources'][0]
+            case = 'r07-cpu-strong-kata-qemu-overlayfs-w2'
+            source['path'] = str(Path(source['path']).with_name(case+'.yaml'))
+            document = results.cpu.experiment(case, CATALOG['cases'])
+            source['sha256'] = sha(results.cpu.render(document))
+            lock['payload_sha256'] = sha(canonical_json(lock['payload']))
+            data = canonical_json(lock)+b'\n'
+            replace_artifact(path, result, 'experiment.lock', data)
+            result['lock_sha256'] = 'sha256:'+sha(data)
+            (path/'result.json').write_bytes(canonical_json(result)+b'\n')
+            self.assertEqual(replay(path)['status'], 'discrete_samples_verified')
+            with self.assertRaisesRegex(ValueError, 'resolved settings differ'):
+                results.read_case(path, CATALOG['cases'])
 
     def test_mixed_or_incompatible_guest_builds_can_be_stable_during_both_jobs(self):
         with TemporaryDirectory() as tmp:

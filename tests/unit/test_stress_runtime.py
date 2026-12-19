@@ -83,7 +83,7 @@ def stress_info(cid, timeout, sid, reference, uid):
                 'process': process, 'linux': {'resources': resources, 'cgroupsPath': group}}}
 
 
-def prepared(root, workers=1, pods=8, *, runtime='runc'):
+def prepared(root, workers=1, pods=8, *, runtime='runc', vcpus=2):
     """Resolve real composed documents and the maintained runtime and metrics provider."""
     options = kata_options(runtime, metrics=True)
     options.update(kube_deployment='pod', cache_worker=True)
@@ -99,7 +99,7 @@ def prepared(root, workers=1, pods=8, *, runtime='runc'):
             'run': {'targets': ['infrastructure', 'software', 'benchmark']},
             'infrastructure': {'clusters': [{'id': 'cloud', 'tier': 'cloud',
                 'resources': {'vms': {'count': workers+1, 'spec': {
-                    'cores': 2, 'memory_gb': 16, 'cpu_quota': 1.0}}}}]},
+                    'cores': vcpus, 'memory_gb': 16, 'cpu_quota': 1.0}}}}]},
             'benchmark': {'id': 'cpu', 'type': 'stress',
                 'assign_to': {'match': {'tier': 'cloud'}}, 'config': {
                     'runtime': runtime, 'pods': pods, 'stress_app_timeout': 60,
@@ -122,7 +122,7 @@ def run_fixture(root, workers=1, pods=8):
         SimpleNamespace(vm_id=1, name='controller', ip='192.0.2.1'),
         guests,
         '127.0.0.1:5000/r07-stress@'+PIN['source_ref'].partition('@')[2], PIN['config_digest'],
-        pods)
+        pods, vcpus=2)
 
 
 def pod_reply(run, index, phase='Running'):
@@ -143,7 +143,7 @@ def pod_reply(run, index, phase='Running'):
                 'terminated': {'exitCode': 0}}}]}}
 
 
-def node_list(guests, boots):
+def node_list(guests, boots, *, vcpus=2):
     """Match the Ready controller and workers against their known boot IDs."""
     return json.dumps({'items': [{
         'metadata': {'name': guest.name, 'uid': 'b'+boots[guest.vm_id][1:],
@@ -151,7 +151,7 @@ def node_list(guests, boots):
         'status': {'nodeInfo': {'bootID': boots[guest.vm_id]},
             'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
             'conditions': [{'type': 'Ready', 'status': 'True'}],
-            'allocatable': {'pods': '110'}}}
+            'capacity': {'cpu': str(vcpus)}, 'allocatable': {'pods': '110'}}}
         for guest in guests.values()]}).encode()
 
 
@@ -192,12 +192,13 @@ def metric(name, *, pod=False, timestamp='2026-11-23T12:00:00Z', window='15s'):
     return result
 
 
-def worker_cpu(step=1):
-    """Model the worker kernel's three CPU rows in one boot."""
+def worker_cpu(step=1, *, vcpus=2):
+    """Model the worker kernel's aggregate and per-vCPU rows in one boot."""
+    scales = {'cpu': vcpus, **{f'cpu{i}': 1 for i in range(vcpus)}}
     return {'boot_id': UID, 'boot_id_after': UID, 'ticks_per_second': 100,
             'before_ns': step*100, 'after_ns': step*100+10,
             'rows': [f'{name} {step*scale} 0 1 4 3 2 0 0 0 0'
-                     for name, scale in (('cpu', 2), ('cpu0', 1), ('cpu1', 1))]}
+                     for name, scale in scales.items()]}
 
 
 class WorkerMetricsTests(unittest.TestCase):
@@ -356,6 +357,12 @@ class WorkerCpuTests(unittest.TestCase):
         rows[0] = rows[0].replace(' 3 ', ' 0 ')
         self.assertEqual(worker_counters(json.dumps(current), UID, previous)['ticks']['cpu'][4], 0)
 
+    def test_worker_cpu_rows_must_match_declared_vcpu_count(self):
+        from modules.benchmarks.stress.cpu import worker_counters
+        for expected, actual in ((2, 4), (4, 2), (4, 3), (4, 5)):
+            with self.subTest(expected=expected, actual=actual), self.assertRaises(ValueError):
+                worker_counters(json.dumps(worker_cpu(vcpus=actual)), UID, None, vcpus=expected)
+
     def test_worker_cpu_keeps_native_receipt_even_when_terminal_counters_stall(self):
         from modules.benchmarks.stress import runtime
         with tempfile.TemporaryDirectory() as tmp:
@@ -424,8 +431,8 @@ class WorkerCpuTests(unittest.TestCase):
                 completion_timing(changed, ('worker',), **times)
 
 
-class StressRuntimeTests(unittest.TestCase):
-    """Native effects stay inert while normal resolution and lifecycle code run."""
+class StressAdmissionTests(unittest.TestCase):
+    """Resolve the selected VM shapes and worker requests before running either Job."""
 
     def test_actual_resolver_and_normal_dispatch_check_single_worker_recipe(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -440,6 +447,25 @@ class StressRuntimeTests(unittest.TestCase):
                              {'runtime': 'kata'}, {'runtime': []}, {'limits': {'cpu': 1}}):
                 with self.subTest(mutation=mutation), self.assertRaises(ValueError):
                     resolve_options({**locked.experiment.benchmark.config, **mutation}, 'x', 'y')
+
+    def test_only_the_two_worker_eight_pod_qemu_shape_can_use_four_cores(self):
+        from modules.benchmarks.stress.runtime import planned_scope
+        for arm, workers, pods in [('kata-qemu', 1, 8), ('kata-qemu', 2, 16),
+                                   ('kata-qemu', 4, 8), ('runc', 2, 8), ('kata-fc', 2, 8)]:
+            with (self.subTest(arm=arm, workers=workers, pods=pods),
+                  tempfile.TemporaryDirectory() as t):
+                locked = prepared(Path(t), workers, pods, runtime=arm, vcpus=4)
+                with self.assertRaises(ValueError):
+                    planned_scope(locked.experiment, locked.plan)
+        with tempfile.TemporaryDirectory() as tmp:
+            locked = prepared(Path(tmp), 2, 8, runtime='kata-qemu', vcpus=4)
+            self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id, 'stress')
+            infra = locked.experiment.infrastructure
+            first, *rest = infra.resources
+            changed = replace(first, spec=replace(first.spec, cores=2))
+            mixed = replace(infra, resources=(changed, *rest))
+            with self.assertRaises(ValueError):
+                planned_scope(replace(locked.experiment, infrastructure=mixed), locked.plan)
 
     def test_firecracker_software_admits_only_the_supported_stress_protocol(self):
         from modules.runtime_dispatch import load_software_runtimes
@@ -484,6 +510,10 @@ class StressRuntimeTests(unittest.TestCase):
             (root/'experiment.yaml').write_text(yaml.safe_dump(document))
             locked = prepare_lock(resolve_experiment(root/'experiment.yaml'))
             self.assertEqual(load_benchmark_runtime(locked, repo_root=ROOT).procedure_id, 'stress')
+
+
+class StressRuntimeTests(unittest.TestCase):
+    """Native effects stay inert while normal resolution and lifecycle code run."""
 
     def test_real_jobs_sample_every_worker_through_completion_and_cleanup(self):
         for workers, total in ((1, 8), (2, 8), (4, 32)):

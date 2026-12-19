@@ -41,7 +41,9 @@ class _StoredRun(runtime._Run):
     def __init__(self, inputs):
         options = inputs.result['resolved_inputs']
         super().__init__(Path(inputs.token), None, inputs.controller, inputs.workers,
-                         inputs.reference, inputs.config_digest, options['pods'], deadline=420)
+                         inputs.reference, inputs.config_digest, options['pods'],
+                         vcpus=inputs.experiment.infrastructure.resources[0].spec.cores,
+                         deadline=420)
         if options['runtime'] != 'runc':
             hashes = {runtime.kata.QEMU: artifact.QEMU_SHA256,
                       runtime.kata.SHIM: artifact.SHIM_SHA256}

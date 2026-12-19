@@ -14,7 +14,7 @@ def _producer(row):
                                if k != 'creationTimestamp'}}
 
 
-def _fresh_window(row, origin):
+def _fresh_window(row, origin, vcpus):
     """Match the pinned Metrics Server's first window to a millisecond in this API second."""
     stamp = timestamp_ns(row['timestamp'])
     width = metrics_duration_ns(row['window'])
@@ -28,11 +28,11 @@ def _fresh_window(row, origin):
             and re.fullmatch(r'[0-9]+(?:Ki|Mi|Gi|Ti)?', usage['memory']),
             'unexpected fresh Pod usage')
     nanocores = int(rate[1])*{'n': 1, 'u': 1000, 'm': 10**6, '': 10**9}[rate[2]]
-    require(nanocores <= 2*10**9, 'fresh Pod CPU rate exceeds two vCPUs')
+    require(nanocores <= vcpus*10**9, 'fresh Pod CPU rate exceeds worker capacity')
     return width, nanocores
 
 
-def _window_change(old, current, binding):
+def _window_change(old, current, binding, vcpus):
     """Allow only an advancing fresh-container window for the same bound Pod."""
     require(binding and binding[2] and old['binding'] == binding,
             'changed CPU scrape with duplicate timestamp')
@@ -45,18 +45,18 @@ def _window_change(old, current, binding):
     _, _, created_at = binding
     created = timestamp_ns(created_at)
     origin = int(float(created)/1e9*1e9)
-    first, first_rate = _fresh_window(previous, origin)
-    last, last_rate = _fresh_window(current, origin)
+    first, first_rate = _fresh_window(previous, origin, vcpus)
+    last, last_rate = _fresh_window(current, origin, vcpus)
     require(last > first, 'fresh Pod CPU window did not advance')
     # Metrics Server truncates the average rate to whole nanocores.
     require((last_rate+1)*last > first_rate*first, 'fresh Pod cumulative CPU decreased')
-    # Kubelet sample times are truncated to milliseconds on this two-vCPU worker.
-    require(last_rate*last-(first_rate+1)*first < 2*10**9*(last-first+10**6),
-            'fresh Pod CPU increase exceeds two vCPUs')
+    # Kubelet sample times are truncated to milliseconds.
+    require(last_rate*last-(first_rate+1)*first < vcpus*10**9*(last-first+10**6),
+            'fresh Pod CPU increase exceeds worker capacity')
     return last-first
 
 
-def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None):
+def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None, vcpus=2):
     """Retain scrape windows, missing sets, duplicate scrapes and observed gaps explicitly."""
     require(nodes and not nodes.keys() & current.keys()
             and all(row['metadata']['name'] == name for name, row in nodes.items()),
@@ -98,7 +98,8 @@ def cpu_observation(nodes, pods, current, previous, *, labels, bindings=None):
                 if _producer(row) == _producer(old['raw']):
                     binding = old['binding']
                 else:
-                    record['same_second_window_delta_ns'] = _window_change(old, row, binding)
+                    delta = _window_change(old, row, binding, vcpus)
+                    record['same_second_window_delta_ns'] = delta
                     duplicate = False
             elif stamp-window > old['timestamp_ns']:
                 gaps.append({'name': name, 'after': old['timestamp_ns'] / 10**9,
@@ -124,7 +125,7 @@ print(json.dumps(dict(boot_id=identity, boot_id_after=boot.read_text().strip(), 
 """
 
 
-def worker_counters(raw, boot, previous):
+def worker_counters(raw, boot, previous, *, vcpus=2):
     """Validate consecutive guest reads without comparing guest and owner clock values."""
     read = decode(raw)
     require(read['boot_id'] == read['boot_id_after'] == boot
@@ -146,7 +147,8 @@ def worker_counters(raw, boot, previous):
                 and all(re.fullmatch(r'[0-9]{1,20}', item) for item in fields[1:]),
                 'worker CPU counters malformed')
         ticks[fields[0]] = [int(item) for item in fields[1:]]
-    require(set(ticks) == {'cpu', 'cpu0', 'cpu1'}, 'worker CPU topology differs')
+    expected = {'cpu'} | {f'cpu{i}' for i in range(vcpus)}
+    require(ticks.keys() == expected, 'worker CPU topology differs')
     if previous:
         # iowait can decrease. guest and guest_nice are already included in user and nice.
         for name, row in ticks.items():

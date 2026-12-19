@@ -98,7 +98,7 @@ class Native:
         if args[1] == 'pods':
             return {'items': [self.pod(i) for i in range(run.count)] if self.present else []}
         if args[1] == 'nodes':
-            nodes = analysis.decode(node_list(self.guests, self.boots))
+            nodes = analysis.decode(node_list(self.guests, self.boots, vcpus=run.vcpus))
             nodes.update(kind='List', apiVersion='v1')
             guests = (run.controller, *run.workers)
             for row, guest in zip(nodes['items'], guests, strict=True):
@@ -162,7 +162,8 @@ class Native:
         run = self.run
         boot = self.boots[guest.vm_id]
         if args[-1] == runtime.WORKER_CPU:
-            return dict(worker_cpu(len(run.samples)+1), boot_id=boot, boot_id_after=boot)
+            counters = worker_cpu(len(run.samples)+1, vcpus=run.vcpus)
+            return dict(counters, boot_id=boot, boot_id_after=boot)
         if args[3] == 'pull':
             return f'Image is up to date for {run.config_digest}\n'.encode()
         if args[3] == 'inspecti':
@@ -234,8 +235,9 @@ def native_bundle(root, workers=2, *, missing=0, deletion_polls=1, arm='runc', s
     profile = Inputs(moved_inputs(root, workers, arm=arm, shared=shared))
     directory = root/profile.token
     directory.mkdir(mode=0o700)
+    cores = profile.experiment.infrastructure.resources[0].spec.cores
     run = runtime._Run(directory, None, profile.controller, profile.workers, profile.reference,
-                       profile.config_digest, 8)
+                       profile.config_digest, 8, vcpus=cores)
     native = Native(run, missing, deletion_polls)
     guests = {g.vm_id: g for g in (run.controller, *run.workers)}
     image, = profile.plan.phases[-1].images
@@ -246,7 +248,7 @@ def native_bundle(root, workers=2, *, missing=0, deletion_polls=1, arm='runc', s
         runtime.kata.QEMU: '73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92',
         runtime.kata.SHIM: 'dc3adf69d6e8b9066c49bf0139bb97b64f9908cae96f3d957ed2f52055333e09',
     }
-    with (patch.object(runtime, '_Run', return_value=run),
+    with (patch.object(runtime, '_Run', return_value=run) as constructor,
           patch.object(runtime.kata_cpu, 'verify_archive'),
           patch.object(runtime.kata, 'archive_hashes', return_value=pins),
           patch.object(runtime.shared, '_bound_images',
@@ -256,6 +258,9 @@ def native_bundle(root, workers=2, *, missing=0, deletion_polls=1, arm='runc', s
           patch.object(run, '_pause')):
         evidence = runtime.run_benchmark(profile.experiment, profile.plan, None, None,
                                          collectors, forwards, directory)
+    constructor.assert_called_once()
+    if constructor.call_args.kwargs['vcpus'] != cores:
+        raise AssertionError('resolved CPU count missing at run construction')
     retained = []
     for role in ('experiment.lock', 'infrastructure.invocation',
                  'infrastructure.guest_known_hosts'):

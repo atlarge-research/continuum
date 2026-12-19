@@ -255,6 +255,11 @@ class StressSubstitutionTests(unittest.TestCase):
                 row[field] = 'other'
                 with self.subTest(target=target, field=field):
                     self._reject({key: canonical_json(doc)})
+        for node in (0, 1):
+            doc = analysis.decode(self._raw(key))
+            doc['items'][node]['status']['capacity']['cpu'] = '4'
+            with self.subTest(node=node):
+                self._reject({key: canonical_json(doc)})
         doc = analysis.decode(self._raw(key))
         doc['items'][1]['metadata']['deletionTimestamp'] = '2026-12-18T07:51:14Z'
         self._reject({key: canonical_json(doc)})

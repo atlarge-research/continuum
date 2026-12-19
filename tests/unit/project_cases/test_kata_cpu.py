@@ -58,6 +58,8 @@ class KataCpuTests(unittest.TestCase):
                         self.assertIn(b'  targets:\n    - infrastructure\n', raw)
                         self.assertIn(b'  clusters:\n    - id: cloud\n', raw)
                         self.assertEqual(yaml.safe_load(raw), expected)
+                        vms = expected['infrastructure']['clusters'][0]['resources']['vms']
+                        self.assertEqual(vms['spec']['cores'], 2)
                         self.assertEqual(raw, cpu.render(expected))
                         locked = prepare_lock(resolve_experiment(path))
                         runtimes = load_software_runtimes(locked.experiment, locked.plan,
@@ -69,6 +71,25 @@ class KataCpuTests(unittest.TestCase):
                         self.assertEqual(len(image.target_vm_ids), workers)
             self.assertEqual((root/f'r07-cpu-strong-{arm}-w1.yaml').read_bytes(),
                              (root/f'r07-cpu-weak-{arm}-w1.yaml').read_bytes())
+
+    def test_archive_cores_only_changes_the_one_separate_input(self):
+        """Keep all 18 matched inputs, including two-worker strong QEMU, independent."""
+        case = 'r07-cpu-strong-kata-qemu-overlayfs-w2'
+        cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for row in cases:
+                if row['pass'] == 'cpu' and row['id'] != case:
+                    with self.subTest(case=row['id']), self.assertRaises(ValueError):
+                        cpu.generate(row['id'], root, archive_cores=True)
+            self.assertFalse(list(root.iterdir()))
+            default = cpu.generate(case, root)
+            distinct = cpu.generate(case, root, archive_cores=True)
+            self.assertEqual(distinct.name, case+'-archive-cores.yaml')
+            self.assertEqual(distinct.read_bytes(),
+                             default.read_bytes().replace(b'cores: 2', b'cores: 4'))
+            with self.assertRaises(FileExistsError):
+                cpu.generate(case, root, archive_cores=True)
 
     def test_ambiguous_mislabeled_or_unsupported_selections_never_generate_a_case(self):
         """Both scaling totals are valid framework inputs at two and four workers."""

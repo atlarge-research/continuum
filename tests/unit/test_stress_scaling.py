@@ -12,7 +12,7 @@ from unittest.mock import patch
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.cpu import completion_timing
 from modules.runtime_dispatch import load_benchmark_runtime
-from tests.unit.test_stress_runtime import ROOT, UID, pod_reply, prepared, run_fixture
+from tests.unit.test_stress_runtime import ROOT, UID, node_list, pod_reply, prepared, run_fixture
 
 
 class StressPlacementTests(unittest.TestCase):
@@ -82,14 +82,17 @@ class StressPlacementTests(unittest.TestCase):
     def test_ready_rejects_duplicate_boot_uid_and_wrong_topology_label(self):
         with tempfile.TemporaryDirectory() as tmp:
             run = run_fixture(Path(tmp), 2, 16)
-            rows = [{'metadata': {'name': guest.name, 'uid': 'b'+UID[1:-1]+str(guest.vm_id),
-                                  'labels': {'kubernetes.io/hostname': guest.name}},
-                     'status': {'nodeInfo': {'bootID': UID[:-1]+str(guest.vm_id)},
-                                'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
-                                'conditions': [{'type': 'Ready', 'status': 'True'}],
-                                'allocatable': {'pods': '110'}}}
-                     for guest in (run.controller, *run.workers)]
-            for key in ('boot', 'uid', 'label', 'capacity'):
+            guests = {g.vm_id: g for g in (run.controller, *run.workers)}
+            boots = {vm: UID[:-1]+str(vm) for vm in guests}
+            document = node_list(guests, boots)
+            with patch.object(run, 'kube', return_value=document):
+                run.ready()
+            self.assertEqual(set(run.nodes), set(guests))
+            rows = json.loads(document)['items']
+            for key, reason in [('boot', 'duplicate node UID or boot'),
+                                ('uid', 'duplicate node UID or boot'),
+                                ('label', 'node identity/readiness differs'),
+                                ('slots', 'worker Pod slots too small')]:
                 run.nodes.clear()
                 changed = deepcopy(rows)
                 last = changed[-1]
@@ -103,8 +106,27 @@ class StressPlacementTests(unittest.TestCase):
                     last['status']['allocatable']['pods'] = '7'
                 with (self.subTest(key=key),
                       patch.object(run, 'kube', return_value=json.dumps({'items': changed})),
-                      self.assertRaises(ValueError)):
+                      self.assertRaisesRegex(ValueError, reason)):
                     run.ready()
+
+    def test_ready_requires_explicit_cpu_capacity_on_controller_and_workers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = run_fixture(Path(tmp), 2)
+            guests = {g.vm_id: g for g in (run.controller, *run.workers)}
+            boots = {vm: UID[:-1]+str(vm) for vm in guests}
+            for node in (0, 2):
+                for capacity in (None, {}, [], {'cpu': 2}, {'cpu': '4'}):
+                    run.nodes.clear()
+                    reply = json.loads(node_list(guests, boots))
+                    status = reply['items'][node]['status']
+                    if capacity is None:
+                        del status['capacity']
+                    else:
+                        status['capacity'] = capacity
+                    with (self.subTest(node=node, capacity=capacity),
+                          patch.object(run, 'kube', return_value=json.dumps(reply)),
+                          self.assertRaisesRegex(ValueError, 'node CPU capacity differs')):
+                        run.ready()
 
     def test_cpu_coverage_follows_bound_worker_order_across_all_reads(self):
         # Canonical JSON sorts names independently of numeric VM order.

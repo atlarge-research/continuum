@@ -56,10 +56,20 @@ def render(document):
     return yaml.dump(document, Dumper=_Dumper, explicit_start=True, sort_keys=False).encode()
 
 
-def generate(case_id, output_dir):
+def generate(case_id, output_dir, *, archive_cores=False):
     """Write a private experiment without replacing an earlier selection."""
-    cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
-    document = experiment(case_id, cases)
+    catalog = json.loads((PROJECT/'cases.json').read_bytes())
+    document = experiment(case_id, catalog['cases'])
+    if archive_cores:
+        if (case_id != 'r07-cpu-strong-kata-qemu-overlayfs-w2'
+                or case_id != catalog['cpu_comparison']['archive_exception']):
+            raise ValueError('Only two-worker strong Kata QEMU has a separate CPU allocation')
+        case, = (row for row in catalog['cases'] if row['id'] == case_id)
+        if case['archived_configuration']['vcpus_per_vm'] != 4:
+            raise ValueError('Expected four vCPUs in the archived configuration')
+        cluster, = document['infrastructure']['clusters']
+        cluster['resources']['vms']['spec']['cores'] = 4
+        case_id += '-archive-cores'
     output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     path = output_dir/(case_id+'.yaml')
     with open(path, 'xb',
@@ -73,9 +83,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('case_id', help='r07-cpu-{strong,weak}-{'+','.join(ARMS)+'}-w{1,2,4}')
     parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--archive-cores', action='store_true',
+                        help='Generate the separate four-vCPU two-worker Kata QEMU input')
     args = parser.parse_args()
     try:
-        print(generate(args.case_id, args.output_dir))
+        print(generate(args.case_id, args.output_dir, archive_cores=args.archive_cores))
     except (OSError, ValueError) as error:
         parser.error(str(error))
 

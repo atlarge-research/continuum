@@ -154,6 +154,24 @@ class FreshWindowTests(unittest.TestCase):
         usage['cpu'] = '430m'
         self.assertFalse(self.observe(self.second)['duplicate'])
 
+    def test_same_second_increase_uses_the_workers_declared_cpu_capacity(self):
+        """450m in the second window requires over three vCPUs since the first read."""
+        self.observe(self.first)
+        with self.assertRaises(ValueError):
+            self.observe(reading(self.name, SECOND, '450m'))
+        self.run_state.vcpus = 4
+        with self.assertRaises(ValueError):
+            self.observe(reading(self.name, SECOND, '460m'))
+        self.assertFalse(self.observe(reading(self.name, SECOND, '450m'))['duplicate'])
+
+    def test_four_core_rate_limit_is_exact(self):
+        """Isolate the rate cap from the two-window cumulative bound."""
+        self.run_state.vcpus = 4
+        self.observe(reading(self.name, FIRST, '4'))
+        with self.assertRaises(ValueError):
+            self.observe(reading(self.name, SECOND, '4000000001n'))
+        self.assertFalse(self.observe(reading(self.name, SECOND, '4'))['duplicate'])
+
     def test_reconfirmation_requires_an_unambiguous_container(self):
         """A conflicting container ID cannot be hidden behind the final matching ID."""
         self.observe(self.first)
