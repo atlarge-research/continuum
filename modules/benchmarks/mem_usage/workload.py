@@ -1,6 +1,6 @@
 """Warm one worker before measuring the same cached image with a parallel sleep Job."""
 
-from modules.benchmarks import kube_sleep
+from modules.benchmarks import kube_best_effort, kube_sleep
 from modules.benchmarks.kube_sleep_cache import CachedRun, WARMUP_LIMIT, WARMUP_SECONDS
 from modules.benchmarks.mem_usage.measurement import PODS
 
@@ -21,3 +21,9 @@ class MemoryRun(CachedRun):
 
     def job(self, *, warmup):
         return request(self, warmup=warmup)
+
+    def check_measured(self, record, sandbox, containers):
+        """Require BestEffort settings and the long sleep throughout the memory window."""
+        kube_best_effort.check_binding(record, sandbox, containers, self.config_digest,
+                                       runtime=self.runtime, snapshotter=self.snapshotter)
+        kube_sleep.check_sleep(record, '6000')

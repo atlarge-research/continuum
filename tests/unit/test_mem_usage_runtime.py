@@ -43,7 +43,7 @@ HASHES = {kata.QEMU: artifact.QEMU_SHA256, kata.SHIM: artifact.SHIM_SHA256}
 AUTHORITY = '127.0.0.1:5000'
 
 
-def prepared(root, shared=False, *, arm='runc', **changes):
+def prepared(root, shared=False, *, arm='runc', case=None, **changes):
     """Supply private profiles for the unchanged project YAML."""
     config = {'base_path': str(root/'runtime'), 'cpu_pin': True, 'delete_on_exit': True,
               'guest_release': '22.04'}
@@ -64,7 +64,7 @@ def prepared(root, shared=False, *, arm='runc', **changes):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({'schema_version': 1, **document}))
     with patch.dict(os.environ, {'HOME': str(root)}):
-        return prepare_lock(resolve_experiment(PROJECT/(CASES[arm]+'.yaml')))
+        return prepare_lock(resolve_experiment(PROJECT/((case or CASES[arm])+'.yaml')))
 
 
 def _staged(pin, registry):
@@ -96,9 +96,13 @@ def _node(guest):
 class Wire:
     """Replace SSH and waits, preserving complete arguments, payloads and native replies."""
 
+    case = None
+    run_class = workload.MemoryRun
+    group_class = Group
+
     def __init__(self, parent, *, shared=False, arm='runc'):
         with TemporaryDirectory() as source:
-            self.locked = prepared(Path(source), shared, arm=arm)
+            self.locked = prepared(Path(source), shared, arm=arm, case=self.case)
         self.root = parent/UUID(RUN_ID).hex
         self.root.mkdir(mode=0o700)
         self.inputs = write_guest_inputs(self.root, self.locked, 1, shared=shared)
@@ -126,11 +130,11 @@ class Wire:
             self.collector = collector(target, guests[1])
             self.runtime_class = {'apiVersion': 'node.k8s.io/v1', 'kind': 'RuntimeClass',
                 'metadata': {'uid': str(UUID(int=88)), 'name': arm}, 'handler': arm}
-        self.run = workload.MemoryRun(self.root, None, *guests, self.staged[0].immutable_ref,
+        self.run = self.run_class(self.root, None, *guests, self.staged[0].immutable_ref,
             pin.expected_config_digest, hashes, ref, owner, runtime=arm, boot=BOOT,
             snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs')
         self.cache = Cache(self.run, pause=self.staged[1].immutable_ref)
-        self.group = Group(self.run)
+        self.group = self.group_class(self.run)
         worker = Worker if arm == 'runc' else KataWorker
         self.native = worker(self.run, self.group.pods, self.staged[1].immutable_ref)
         self.native.cleaned = True

@@ -1,0 +1,280 @@
+"""Run the startup case through CLI admission, the normal runtime and result publication."""
+
+# pylint: disable=missing-function-docstring
+from copy import deepcopy
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+from uuid import UUID
+
+import continuum
+from input.configuration.runtime_receipt import decode_json
+from modules import pilot_execution
+from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.kube_startup import workload
+from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
+from tests.unit.test_kube_startup_timing import StartupGroup
+from tests.unit.test_kube_startup_workload import burstable
+from tests.unit.test_mem_usage_bindings import Worker
+from tests.unit.test_mem_usage_runtime import PROJECT, ROOT, Wire, prepared
+
+CASE = 'r07-start-strong-runc-w1'
+
+
+class StartupWire(Wire):
+    """Report 99 Running, 100 Running and then delayed readiness on the same worker."""
+
+    case = CASE
+    run_class = workload.StartupRun
+    group_class = StartupGroup
+
+    def __init__(self, parent, *, shared=False):
+        super().__init__(parent, shared=shared)
+        for pod in (self.cache.pod, self.cache.ended):
+            pod['status']['qosClass'] = 'Burstable'
+        self.warm = Worker(self.run, [self.cache.pod], self.run.pause)
+        for worker in (self.warm, self.native):
+            for row in worker.rows.values():
+                burstable(*row[:2], warmup=worker is self.warm)
+        self.lists = 0
+        self.idle_reads = []
+
+    def _worker(self, args, data, timeout):
+        if self.active == self.cache.job and args[-1] == trace.RUNC_BINDINGS:
+            return self.warm.command(self.run.worker, args, payload=data, timeout=timeout)
+        return super()._worker(args, data, timeout)
+
+    def _get_job(self, name):
+        job = super()._get_job(name)
+        if self.active == self.group.job:
+            return {**job, 'status': {'active': 100, 'ready': 99 if self.lists < 3 else 100}}
+        if not job and self.deleted:
+            self.idle_reads.append(name)
+        return job
+
+    def _read_api(self, args):
+        value = super()._read_api(args)
+        if (self.active == self.group.job and args[:2] == ('get', '--raw')
+                and args[2].startswith('/api/v1/namespaces/default/pods?')):
+            self.lists += 1
+            value['metadata']['resourceVersion'] = str(900+self.lists)
+            if self.lists == 1:
+                value['items'] = self.group.pods[:-1]
+            elif self.lists in (2, 3):
+                pending = deepcopy(self.group.pods[-1])
+                pending['metadata']['resourceVersion'] = 'earlier'
+                pending['status']['conditions'][0]['status'] = 'False'
+                pending['status']['containerStatuses'][0]['ready'] = False
+                value['items'] = [*self.group.pods[:-1], pending]
+        return value
+
+    def capture(self, *args, **kwargs):
+        self.now += 0.125
+        return super().capture(*args, **kwargs)
+
+    def publish(self, *, failure=False):
+        clock = SimpleNamespace(monotonic_ns=lambda: int(self.now*10**9))
+        with patch.object(workload, 'time', clock):
+            return super().publish(failure=failure)
+
+    def document(self, name):
+        return decode_json((self.root/'benchmark'/name).read_bytes())
+
+
+class StartupRuntimeTests(unittest.TestCase):
+    """Only one validated burstable case can export a verified startup observation."""
+
+    def setUp(self):
+        # pylint: disable-next=consider-using-with
+        self.parent = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_exact_published_case_and_instrumented_software(self):
+        locked = prepared(self.parent, case=CASE)
+        case, = (c for c in decode_json((PROJECT/'cases.json').read_bytes())['cases']
+                 if c['id'] == CASE)
+        experiment = locked.experiment
+        load_software_runtimes(experiment, locked.plan, repo_root=ROOT)
+        runtime = load_benchmark_runtime(locked, repo_root=ROOT)
+        self.assertEqual(runtime.procedure_id, 'kube_startup')
+        selection = experiment.benchmark
+        self.assertEqual(selection.id, case['id'])
+        options = selection.config
+        self.assertEqual((options['runtime'], options['pods'], options['sleep_time']),
+                         (case['runtime'], case['pods_per_worker'],
+                          case['archived_configuration']['sleep_time']))
+        for change in ({'runtime': 'kata-qemu'}, {'pods': 25}, {'sleep_time': 180.0},
+                       {'limits': {}}, {'image_pins': {'worker': {
+                        **options['image_pins']['worker'], 'config_digest': 'sha256:'+'1'*64}}}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                selection.descriptor.resolve_options({**options, **change}, 'fixture', 'config')
+
+    def test_cli_rejects_disabled_caching_before_any_invocation(self):
+        prepared(self.parent, case=CASE, cache_worker=False)
+        with (patch.dict(os.environ, {'HOME': str(self.parent)}),
+              patch.object(pilot_execution, 'prepare_invocation') as invoke,
+              self.assertLogs(level='ERROR') as logs):
+            status = continuum.cli([str(PROJECT/(CASE+'.yaml')), '--output-dir',
+                                    str(self.parent/'out')])
+        self.assertEqual(status, 1)
+        self.assertIn('pinned stock', logs.output[-1])
+        invoke.assert_not_called()
+
+    def test_native_verification_and_delayed_ready_are_outside_startup(self):
+        for shared in (False, True):
+            with self.subTest(shared=shared), TemporaryDirectory() as tmp:
+                wire = StartupWire(Path(tmp), shared=shared)
+                result = wire.publish()
+                self.assertTrue(result['acceptance']['passed'])
+                self.assertEqual(wire.created, ['warmup', 'measured'])
+                self.assertEqual(wire.deleted, [str(UUID(int=1)), str(UUID(int=4))])
+                self.assertEqual(wire.windows, [])
+                self.assertEqual(wire.lists, 6)
+                self.assertEqual(len(wire.native.absences), 300)
+                self.assertEqual(wire.document('process-cleanup.json')['generations'], 300)
+                self.assertIn('owner-clock.json', result['expected_artifact_roles'])
+                clock = wire.document('owner-clock.json')
+                self.assertEqual(len(clock['intervals']), 3)
+                startup = wire.document('startup.json')
+                self.assertEqual([p['running'] for p in startup['polls']], [99, 100])
+                self.assertEqual(len(startup['pairs']), 100)
+                self.assertEqual(startup['pods'].keys(), startup['pairs'].keys())
+                self.assertEqual(result['counts'], {'pods.running': 100, 'pods.ready': 100,
+                                                    'startup.polls': 2})
+                self.assertEqual(result['metrics'], {'startup.observed_ns': 875000000,
+                                                     'startup.poll_width_ns': 750000000})
+                self.assertGreater(wire.now, 40)
+
+    def test_idle_check_uses_startup_cache_name_after_failed_admission(self):
+        class Reduced(StartupWire):
+            """Lose headroom before the measured Job."""
+
+            def _system(self, args):
+                if self.deleted:
+                    self.available = 1
+                return super()._system(args)
+
+        wire = Reduced(self.parent)
+        result = wire.publish(failure=True)
+        self.assertIn('headroom', result['outcome']['detail'])
+        self.assertEqual(result['workload_cleanup']['status'], 'succeeded')
+        self.assertEqual(wire.created, ['warmup'])
+        self.assertEqual(wire.idle_reads[-2:], [wire.run.name, wire.group.job['metadata']['name']])
+
+    def test_disappearing_or_changed_start_at_intermediate_ready_poll_is_fatal(self):
+        class Drift(StartupWire):
+            """Change only the intermediate list while the Job status lags."""
+
+            change = None
+
+            def _read_api(self, args):
+                reply = super()._read_api(args)
+                if (self.lists == 3 and self.active == self.group.job
+                        and reply.get('kind') == 'PodList'):
+                    pod = reply['items'][-1]
+                    status = pod['status']
+                    if self.change == 'revision':
+                        pod['metadata']['annotations'] = {'new': 'change'}
+                    elif self.change == 'list':
+                        reply['metadata']['resourceVersion'] = '901'
+                    else:
+                        pod['metadata']['resourceVersion'] = 'new'
+                        if self.change == 'phase':
+                            status['phase'] = 'Pending'
+                            del status['containerStatuses']
+                        if self.change == 'time':
+                            app = status['containerStatuses'][0]
+                            app['state']['running']['startedAt'] = '2026-01-01T10:00:01Z'
+                        if self.change == 'qos':
+                            status['qosClass'] = 'BestEffort'
+                return reply
+
+        for change in ('phase', 'time', 'revision', 'list', 'qos'):
+            with self.subTest(change=change), TemporaryDirectory() as tmp:
+                wire = Drift(Path(tmp))
+                wire.change = change
+                result = wire.publish(failure=True)
+                self.assertEqual(result['outcome']['status'], 'execution_failed')
+                self.assertIn('owner-clock.json', result['artifacts'])
+                self.assertNotIn('startup.json', result['artifacts'])
+                self.assertEqual(wire.lists, 3)
+                self.assertEqual(len(wire.deleted), 2)
+                self.assertEqual(result['metrics'], {})
+
+    def test_measured_binding_rejects_different_effective_shares_and_waits_for_absence(self):
+        wire = StartupWire(self.parent)
+        record = wire.native.rows[f'{10:064x}'][0]
+        record['info']['runtimeSpec']['linux']['resources']['cpu']['shares'] = 2
+        result = wire.publish(failure=True)
+        self.assertEqual(result['outcome']['status'], 'execution_failed')
+        self.assertIn('owner-clock.json', result['artifacts'])
+        self.assertEqual(len(wire.native.absences), 30)
+        self.assertEqual(len(wire.deleted), 2)
+        self.assertEqual(result['workload_cleanup']['status'], 'failed')
+        self.assertEqual(result['metrics'], {})
+
+    def test_cleanup_failure_retains_the_measurement_without_acceptance(self):
+        wire = StartupWire(self.parent)
+        wire.native.live.add(999)
+        result = wire.publish(failure=True)
+        self.assertEqual(result['outcome']['status'], 'succeeded')
+        self.assertEqual(result['workload_cleanup']['status'], 'failed')
+        self.assertIn('absence', result['workload_cleanup']['detail'])
+        self.assertIn('startup.json', result['artifacts'])
+        self.assertFalse(result['acceptance']['passed'])
+
+    def test_unconfirmed_measured_create_never_deletes_by_name(self):
+        class Unconfirmed(StartupWire):
+            """Lose the reply to the measured create."""
+
+            def _api(self, args, data):
+                reply = super()._api(args, data)
+                if args[0] == 'create' and self.active == self.group.job:
+                    return b''
+                return reply
+
+        wire = Unconfirmed(self.parent)
+        result = wire.publish(failure=True)
+        self.assertEqual(wire.created, ['warmup', 'measured'])
+        self.assertEqual(wire.deleted, [str(UUID(int=1))])
+        self.assertIn('unconfirmed', result['workload_cleanup']['detail'])
+        self.assertIn('owner-clock.json', result['artifacts'])
+        self.assertEqual(result['metrics'], {})
+
+    def test_late_final_read_does_not_skip_cleanup_or_export_metrics(self):
+        class Late(StartupWire):
+            """Delay the last native inventory."""
+
+            def _cri(self, operation):
+                if self.lists == 6 and self.active and operation == 'ps':
+                    self.now += 181
+                return super()._cri(operation)
+
+        wire = Late(self.parent)
+        result = wire.publish(failure=True)
+        self.assertIn('late', result['outcome']['detail'])
+        self.assertEqual(result['metrics'], {})
+        self.assertEqual(result['workload_cleanup']['status'], 'succeeded')
+        self.assertEqual(len(wire.native.absences), 300)
+        self.assertEqual(len(wire.deleted), 2)
+
+    def test_controller_readiness_is_bounded_after_all_pods_start(self):
+        class Waiting(StartupWire):
+            """Keep the Job status one Pod behind."""
+
+            def _get_job(self, name):
+                reply = super()._get_job(name)
+                if self.active == self.group.job:
+                    reply['status']['ready'] = 99
+                return reply
+
+        wire = Waiting(self.parent)
+        result = wire.publish(failure=True)
+        self.assertIn('Ready', result['outcome']['detail'])
+        self.assertEqual(len(wire.document('owner-clock.json')['intervals']), 3)
+        self.assertEqual(wire.lists, 8)
+        self.assertEqual(wire.native.batches, [])
+        self.assertEqual(len(wire.deleted), 2)
+        self.assertEqual(result['metrics'], {})

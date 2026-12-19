@@ -5,7 +5,7 @@
 from pathlib import Path
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_sleep, kube_sleep_cache
+from modules.benchmarks import kube_sleep, kube_sleep_cache, kube_sleep_runtime
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_kata_inputs import KubeKataInputs, StoredCommands
@@ -149,11 +149,11 @@ class _StoredRun(workload.MemoryRun):
     def verify(self):
         """Derive both image references from the lock and check every command and artifact."""
         result = self.inputs.result
-        proof, observed = runtime.prepare(self, self.pause)
+        proof, observed = runtime.PROCEDURE.prepare(self, self.pause)
         require(observed == result['observed_images'][0]['observed_image_id'],
                 'Observed memory image differs')
         measured = runtime.measure(self, proof)
-        removed, detail = runtime.cleanup(self, proof)
+        removed, detail = kube_sleep_runtime.cleanup(self, proof)
         require(removed == 'succeeded', detail or 'Memory cleanup is incomplete')
         require(self.deletions.keys() == self.jobs, 'Expected both Job deletions')
         count = self.commands.finish()

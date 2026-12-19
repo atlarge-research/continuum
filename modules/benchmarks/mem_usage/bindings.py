@@ -1,11 +1,11 @@
-"""Bind a measured sleep workload to live task identities after its memory window."""
+"""Bind a measured sleep workload to live task identities on a single worker."""
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import kube_best_effort, kube_kata_bindings
+from modules.benchmarks import kube_kata_bindings
 from modules.benchmarks.analysis import decode, integer, require, sha, timestamp
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty_kata import runtime as kata
-from modules.benchmarks.kube_sleep import COMMAND, check_attempt, check_sleep
+from modules.benchmarks.kube_sleep import COMMAND, check_attempt
 from modules.benchmarks.mem_usage.measurement import PODS
 from modules.benchmarks.wasm_memory import runtime as control
 from modules.software.kube_kata.storage import verify_snapshotters
@@ -21,7 +21,7 @@ def route(run, pause):
     loaded = config['containerd']
     routes = loaded['runtimes']
     require((run.runtime, run.snapshotter) in (('runc', 'overlayfs'), ('kata-qemu', 'overlayfs'),
-            ('kata-fc', 'devmapper')), 'Unsupported memory runtime or snapshotter')
+            ('kata-fc', 'devmapper')), 'Unsupported sleep runtime or snapshotter')
     verify_snapshotters(routes, run.runtime, run.snapshotter, live=True)
     paths = ('runtimePath', 'runtimeEngine', 'runtimeRoot', 'baseRuntimeSpec')
     handler = routes['runc']
@@ -74,9 +74,7 @@ def _check_pair(run, pod, row, pair, pause):
         require(info['runtimeSpec']['annotations']['io.kubernetes.cri.container-type'] == kind,
                 'Measured container type differs')
         containers[key] = container
-    kube_best_effort.check_binding(record, sandbox, containers, run.config_digest,
-                                   runtime=run.runtime, snapshotter=run.snapshotter)
-    check_sleep(record, '6000')
+    run.check_measured(record, sandbox, containers)
 
 
 def check_task_absence(run):

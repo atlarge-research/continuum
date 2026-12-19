@@ -18,7 +18,15 @@ Check the Burstable cgroup, CPU shares and memory-based OOM score against both C
 
 The [timer](../../modules/benchmarks/kube_startup/timing.py) uses `CLOCK_MONOTONIC` on the Continuum owner. The archive used controller timestamps and polled without a fixed pause. Here `owner-clock.json` brackets the create and each complete Pod list, including continuation pages. Elapsed time includes SSH and API overhead. Wait half a second between incomplete observations and stop after 180 polls or 180 seconds, whichever comes first.
 
-The first complete list must contain all 100 original Pods Running with their initial application containers on the worker. A missing Pod after its first appearance, a replacement or a lost assignment invalidates the run. Subtract `poll_width_ns` from `observed_ns` to locate the start of the last incomplete poll relative to submission. Use zero if the first poll was complete. This interval bounds API observation uncertainty. It cannot identify the exact instant of the last container start. CLI integration, portable replay and physical validation remain open.
+The first complete list must contain all 100 original Pods Running with their initial application containers on the worker. A missing Pod after its first appearance, a replacement or a lost assignment invalidates the run. Subtract `poll_width_ns` from `observed_ns` to locate the start of the last incomplete poll relative to submission. Use zero if the first poll was complete. This interval bounds API observation uncertainty. It cannot identify the exact instant of the last container start. After host admission, use the [one-worker input](../../projects/kata-isolation/r07-start-strong-runc-w1.yaml) with the private `kata-study-local` and `kata-study-runc-local` profiles.
+
+```sh
+python3 continuum.py projects/kata-isolation/r07-start-strong-runc-w1.yaml --output-dir /absolute/private/startup-results
+```
+
+The [procedure](../../modules/benchmarks/kube_startup/runtime.py) allows 30 seconds for the same Pods and their Job to report Ready after the timed observation. All checks through the final worker read must finish within 180 seconds of starting verification. Keep the same initial applications Running with unchanged start times through every check. Compare their Ready objects, assignments and 100 native pairs before and after the task checks. Verify the same worker boot, process identities, runtime and effective resource settings.
+
+Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command replies and the cleanup records. Check both foreground Job deletions by UID and the absence of all 300 measured process generations. A successful measurement can survive a cleanup failure in the result. Require successful workload cleanup, VM teardown and overall acceptance before using it. Portable replay and physical validation remain open.
 
 ## Memory comparison
 

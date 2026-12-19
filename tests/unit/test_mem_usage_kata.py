@@ -1,6 +1,7 @@
 """Kata VMM, shim and snapshot evidence for 100 sleeping application Pods."""
 
 # pylint: disable=missing-function-docstring
+from functools import partial
 from types import SimpleNamespace
 import unittest
 from uuid import UUID
@@ -9,6 +10,7 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.empty_kata import devmapper, runtime as kata
 from modules.benchmarks.mem_usage import bindings
+from modules.benchmarks.mem_usage.workload import MemoryRun
 from tests.unit import test_stress_firecracker as fc
 from tests.unit import test_stress_kata as qemu
 from tests.unit.test_mem_usage_bindings import PAUSE, Worker, measured_pods
@@ -92,6 +94,7 @@ def fixture(arm='kata-qemu'):
         hashes=hashes, software_owner='software.module:stock')
     worker = KataWorker(run, pods)
     run.configuration = kata.configuration_digest(worker.configuration, arm)
+    run.check_measured = partial(MemoryRun.check_measured, run)
     run.command = worker.command
     run.cids = set(worker.rows)
     run.sids = set(worker.shims)

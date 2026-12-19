@@ -7,10 +7,8 @@ from modules.benchmarks.analysis import integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_cache import CachedRun, WARMUP_LIMIT, WARMUP_SECONDS
 from modules.benchmarks.kube_startup import timing
+from modules.benchmarks.kube_startup.descriptor import PODS, SLEEP_SECONDS
 
-
-PODS = 100
-SLEEP_SECONDS = 180
 REQUEST_BYTES = 500*1024**2
 
 
@@ -68,6 +66,11 @@ class StartupRun(CachedRun):
                       self.config_digest, warmup=True,
                       memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
         return record, sandbox
+
+    def check_measured(self, record, sandbox, containers):
+        """Check measured shares and sleep against the original worker capacity."""
+        check_binding(record, sandbox, containers, self.config_digest, warmup=False,
+                      memory_bytes=self.node_identities[self.worker.vm_id]['memory_bytes'])
 
     def stamp(self):
         """Use only the owner's monotonic clock for cross-command intervals."""

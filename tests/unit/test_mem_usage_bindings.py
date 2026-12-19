@@ -1,6 +1,7 @@
 """Replay complete containerd, CRI, process and cleanup replies for one memory worker."""
 
 # pylint: disable=missing-function-docstring
+from functools import partial
 from types import SimpleNamespace
 import unittest
 from uuid import UUID
@@ -11,6 +12,7 @@ from modules.benchmarks.empty import trace
 from modules.benchmarks.empty.descriptor import IMAGE_PIN
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.mem_usage import bindings
+from modules.benchmarks.mem_usage.workload import MemoryRun
 from modules.benchmarks.wasm_memory import runtime as control
 from tests.unit.test_stress_kata import batch
 from tests.unit.test_stress_runtime import binding_records
@@ -141,6 +143,7 @@ class MemoryBindingTests(unittest.TestCase):
             boot=str(UUID(int=1)), config_digest=IMAGE_PIN['config_digest'], reference='pinned',
             cache={'container_id': 'a'*64, 'sandbox_id': 'b'*64, 'pod_uid': str(UUID(int=2))})
         self.worker = Worker(self.run_state, self.pods)
+        self.run_state.check_measured = partial(MemoryRun.check_measured, self.run_state)
         self.run_state.command = self.worker.command
         self.run_state.cids = set(self.worker.rows)
         self.run_state.sids = set(self.worker.shims)

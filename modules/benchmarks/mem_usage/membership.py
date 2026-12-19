@@ -1,4 +1,4 @@
-"""Bracket the worker probe with the same Ready Pods and native CRI pairs."""
+"""Require the same Ready sleep Pods and native CRI pairs across worker observations."""
 
 # Keep cumulative Pod custody from the shared sleep Job.
 # pylint: disable=protected-access
@@ -7,7 +7,7 @@ from ipaddress import IPv4Address, IPv4Network
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import integer, require, timestamp
-from modules.benchmarks.mem_usage import bindings, workload
+from modules.benchmarks.mem_usage import bindings
 from modules.benchmarks.mem_usage.measurement import PODS
 
 STARTUP_SECONDS = 300
@@ -18,8 +18,10 @@ def _ready(run, pod):
     run._check_pod(pod)
     status, meta = pod['status'], pod['metadata']
     version = meta['resourceVersion']
+    app, = run.request['spec']['template']['spec']['containers']
+    expected_qos = 'Burstable' if app.get('resources') else 'BestEffort'
     require(isinstance(version, str) and version and status['phase'] in ('Pending', 'Running')
-            and status['qosClass'] == 'BestEffort', 'Unexpected sleep Pod phase or identity')
+            and status['qosClass'] == expected_qos, 'Unexpected sleep Pod phase or identity')
     for row in status.get('containerStatuses', []):
         require(integer(row['restartCount']) == 0 and not row.get('lastState'),
                 'Sleep application restarted')
@@ -35,7 +37,18 @@ def _ready(run, pod):
     return True
 
 
-def _owned(run):
+def remember(run, pods):
+    """Keep all known siblings for cleanup, including on an invalid observation."""
+    failure = None
+    for pod in pods:
+        try:
+            run._remember_pod(pod)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            failure = failure or error
+    return failure
+
+
+def _owned(run, confirm):
     """Allow early controller lag but no losses, replacement, retries or terminal attempts."""
     job = run.get_job()
     require(job, 'Missing measured Job')
@@ -44,19 +57,15 @@ def _owned(run):
     require(ready <= active <= PODS
             and all(integer(status.get(k, 0)) == 0 for k in ('succeeded', 'failed'))
             and not any(c['status'] == 'True' for c in status.get('conditions', [])),
-            'Unexpected memory Job progress')
-    pods, _ = run.pods()
-    # A rejected first Pod must not hide other known task IDs from cleanup.
-    failure = None
-    for pod in pods:
-        try:
-            run._remember_pod(pod)
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            failure = failure or error
+            'Unexpected sleep Job progress')
+    pods, version = run.pods()
+    failure = remember(run, pods)
     if failure:
         raise failure
     require(len(pods) <= PODS and not kube_sleep.route_failures(pods),
             'Measured sleep workload failed or exceeded its count')
+    if confirm:
+        confirm(pods, version)
     running = sum(_ready(run, pod) for pod in pods)
     current = {row['metadata']['uid']: row for row in pods}
     require(current.keys() == run.pod_names.keys()
@@ -66,21 +75,21 @@ def _owned(run):
     return None
 
 
-def wait_ready(run):
+def wait_ready(run, *, timeout=STARTUP_SECONDS, confirm=None):
     """Bound polling and reject even a successful reply that finishes too late."""
-    run.phase_deadline = run._now()+STARTUP_SECONDS
+    run.phase_deadline = run._now()+timeout
     try:
-        for _ in range(STARTUP_SECONDS//POLL_SECONDS):
+        for _ in range(timeout//POLL_SECONDS):
             if run._now() >= run.phase_deadline:
                 break
-            pods = _owned(run)
+            pods = _owned(run, confirm)
             left = run.phase_deadline-run._now()
             if left <= 0:
                 break
             if pods:
                 return pods
             run._pause(min(POLL_SECONDS, left))
-        raise TimeoutError('Expected 100 owned Ready memory Pods')
+        raise TimeoutError('Expected 100 owned Ready sleep Pods')
     finally:
         run.phase_deadline = None
 
@@ -101,7 +110,7 @@ def _background(run, owned):
             ip = IPv4Address(status['podIP'])
             require(status['podIPs'] == [{'ip': str(ip)}]
                     and pool.network_address+1 < ip < pool.broadcast_address
-                    and ip not in addresses, 'Memory Pod IP differs or overlaps')
+                    and ip not in addresses, 'Sleep Pod IP differs or overlaps')
             addresses.add(ip)
             continue
         require(not kube_sleep.candidate_labels(run, meta.get('labels', {}), meta['namespace'])
@@ -117,17 +126,17 @@ def _background(run, owned):
                       'version': meta['resourceVersion'], 'phase': status['phase'],
                       'restarts': {c['name']: integer(c['restartCount'])
                                    for c in status.get('containerStatuses', [])}}
-    require(addresses.isdisjoint(background_ips), 'Memory and background Pod IPs overlap')
+    require(addresses.isdisjoint(background_ips), 'Sleep and background Pod IPs overlap')
     require(canonical_json(matched) == canonical_json(owned), 'Worker and owned Pods differ')
     return other
 
 
 def check_idle(run):
     """Check both Job names, all matching Pods and the worker without adopting leftovers."""
-    warmup = workload.request(run, warmup=True)['metadata']['name']
+    warmup = run.job(warmup=True)['metadata']['name']
     require(not run.kube('get', 'job', warmup, '--ignore-not-found', '-o', 'json').strip()
             and run.get_job() is None and not run.pods()[0] and not any(run.inventory()),
-            'Residual workload in memory baseline')
+            'Residual workload in sleep baseline')
     return _background(run, {})
 
 
@@ -144,43 +153,43 @@ def cri_owner(run, row, *, sandbox):
     uid = labels['io.kubernetes.pod.uid']
     require(uid in run.pod_names and labels['io.kubernetes.pod.name'] == run.pod_names[uid]
             and labels['io.kubernetes.pod.namespace'] == 'default'
-            and integer(row['metadata']['attempt']) == 0, 'Memory CRI owner or attempt differs')
+            and integer(row['metadata']['attempt']) == 0, 'Sleep CRI owner or attempt differs')
     if sandbox:
         require(row['runtimeHandler'] == run.handler
                 and all(labels.get(k) == v for k, v in run.labels.items()),
-                'Memory sandbox differs')
+                'Sleep sandbox differs')
         kube_sleep.check_controller(row, run.name, run.job_uid)
     else:
         require(row['metadata']['name'] == labels['io.kubernetes.container.name'] == 'empty'
                 and row['imageRef'] == row['image']['image'] == run.config_digest
-                and run.app_ids[uid] == 'containerd://'+row['id'], 'Memory application differs')
+                and run.app_ids[uid] == 'containerd://'+row['id'], 'Sleep application differs')
     return uid
 
 
 def _pairs(run, pods):
     """Check all current and cumulative native identities before trusting membership."""
     sandboxes, apps = run.inventory()
-    require(len(sandboxes) == len(apps) == PODS, 'Incomplete memory CRI inventory')
+    require(len(sandboxes) == len(apps) == PODS, 'Incomplete sleep CRI inventory')
     by_uid, pairs = {}, {}
     for row in sandboxes:
         uid = cri_owner(run, row, sandbox=True)
-        require(uid not in by_uid and row['state'] == 'SANDBOX_READY', 'Memory sandbox differs')
+        require(uid not in by_uid and row['state'] == 'SANDBOX_READY', 'Sleep sandbox differs')
         by_uid[uid] = row['id']
     for row in apps:
         uid = cri_owner(run, row, sandbox=False)
         cid, sid = row['id'], row['podSandboxId']
         require(uid not in pairs and by_uid.get(uid) == sid
-                and row['state'] == 'CONTAINER_RUNNING', 'Memory application differs')
+                and row['state'] == 'CONTAINER_RUNNING', 'Sleep application differs')
         pairs[uid] = (cid, sid)
     require(pairs.keys() == pods.keys() and len(run.sids | run.cids) == 2*PODS
-            and len(run.sids) == len(run.cids) == PODS, 'Unexpected memory identities')
+            and len(run.sids) == len(run.cids) == PODS, 'Unexpected sleep identities')
     return pairs
 
 
-def loaded(run, pods):
+def loaded(run, pods, *, confirm=None):
     """Require the same Pod objects, including per-object versions, around the worker read."""
-    current = _owned(run)
+    current = _owned(run, confirm)
     require(current and canonical_json(current) == canonical_json(pods),
-            'Memory Pod state or resourceVersion changed')
+            'Sleep Pod state or resourceVersion changed')
     background = _background(run, current)
     return _pairs(run, current), background

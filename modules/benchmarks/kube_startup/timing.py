@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_sleep
 from modules.benchmarks.analysis import integer, require, sha, timestamp
+from modules.benchmarks.mem_usage import membership
 
 
 DEADLINE_SECONDS = 180
@@ -76,17 +77,6 @@ def _running(run, pod, assigned):
     return {'worker': node, 'container_id': cid, 'started_at': started}
 
 
-def _remember(run, pods):
-    """Keep all known siblings for cleanup, including on an invalid observation."""
-    failure = None
-    for pod in pods:
-        try:
-            run._remember_pod(pod)
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            failure = failure or error
-    return failure
-
-
 def _read_pods(run):
     pods = ()
     try:
@@ -94,7 +84,7 @@ def _read_pods(run):
             pods, version = run.pods()
     finally:
         # Even the final clock read can fail after a complete response.
-        failure = _remember(run, pods)
+        failure = membership.remember(run, pods)
     if failure:
         raise failure
     return pods, version
@@ -115,6 +105,21 @@ def _versions(seen, pods, version):
             'Conflicting startup list resourceVersion')
 
 
+def _check_start(point, old):
+    require(point and old == {**point, 'first_running_poll': old['first_running_poll']},
+            'Running startup application changed or disappeared')
+
+
+def confirm(run, running, pods, version):
+    """Match even transient readiness polls to the original Running applications."""
+    _versions(run.versions, pods, version)
+    require({pod['metadata']['uid'] for pod in pods} == running.keys(),
+            'Startup membership changed after timing')
+    assigned = set(running)
+    for pod in pods:
+        _check_start(_running(run, pod, assigned), running[pod['metadata']['uid']])
+
+
 def _snapshot(run, pods, assigned, running, index):
     require(len(pods) <= run.request['spec']['parallelism'] and not kube_sleep.route_failures(pods)
             and {p['metadata']['uid'] for p in pods} == run.pod_names.keys()
@@ -124,8 +129,7 @@ def _snapshot(run, pods, assigned, running, index):
         point = _running(run, pod, assigned)
         old = running.get(uid)
         if old is not None:
-            require(point and old == {**point, 'first_running_poll': old['first_running_poll']},
-                    'Running startup application changed or disappeared')
+            _check_start(point, old)
         elif point:
             running[uid] = {**point, 'first_running_poll': index}
     require(len(run.cids) == len(running), 'Reused startup container ID')
@@ -134,14 +138,15 @@ def _snapshot(run, pods, assigned, running, index):
 def _poll(run):
     origin = run.intervals[0]['before_ns']
     last_incomplete = origin
-    assigned, running, polls, versions = set(), {}, [], {}
+    assigned, running, polls = set(), {}, []
+    run.versions = {}
     for index in range(1, MAX_POLLS+1):
         if run._now() >= run.phase_deadline:
             break
         pods, version = _read_pods(run)
         _check_interval(run)
         _snapshot(run, pods, assigned, running, index)
-        _versions(versions, pods, version)
+        _versions(run.versions, pods, version)
         polls.append({'version': version, 'observed': len(pods), 'running': len(running)})
         current = run.intervals[-1]
         if len(running) == run.request['spec']['parallelism']:
