@@ -2,7 +2,6 @@
 
 # Reuse the bounded reader and original workload validators.
 # pylint: disable=protected-access
-from ipaddress import IPv4Address
 import os
 from pathlib import Path
 import re
@@ -266,28 +265,8 @@ def _workload(inputs, memory_pass=False):
     invocation = inputs.document('infrastructure.invocation', 16*1024)
     port = provider.get('registry_port', 5000)
     namespace = provider.get('registry_namespace')
-    addresses = provider['ip']
-    prefix = f"{addresses['prefix']}.{addresses['middle']}"
-    controller_ip, worker_ip = (str(IPv4Address(f'{prefix}.{host}')) for host in (2, 3))
-    base = f"{addresses['prefix']}.{addresses['middle_base']}.2"
-    hosts = invocation['owners']
-    require(isinstance(hosts, list) and len(hosts) == 1, 'R12 local owner count differs')
-    local = hosts[0]
-    require(invocation['kind'] == 'ContinuumInvocation'
-            and integer(invocation['schema_version']) == 1
-            and invocation['workspace'] == provider['base_path']
-            and local['owner_id'] == 'local' and local['real_root'] == invocation['workspace']
-            and invocation['bridge'] == provider.get('bridge', 'virbr0')
-            and invocation['gateway'] == provider.get('gateway', prefix+'.1')
-            and integer(invocation['registry_port']) == port
-            and invocation.get('registry_namespace') == namespace
-            and invocation['reserved_ips'] == sorted([controller_ip, worker_ip, base]),
-            'R12 invocation scope differs')
-    trust = inputs.read('infrastructure.guest_known_hosts', 16*1024).decode('ascii').splitlines()
-    require(len(trust) == 2 and all(re.fullmatch(
-        r'\S+ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}', row) for row in trust)
-        and {row.split()[0] for row in trust} == {controller_ip, worker_ip}
-        and len({row.split()[2] for row in trust}) == 2, 'R12 guest host keys differ')
+    trust = inputs.read('infrastructure.guest_known_hosts', 16*1024)
+    controller_ip, worker_ip = analysis.local_cloud_ips(provider, invocation, trust, 2)
     placement, = inputs.result['placements']
     worker_name = placement['guest_name']
     stem, _, user = worker_name.partition('_')

@@ -107,6 +107,25 @@ def preflight(prepared):
     planned_scope(prepared.experiment, prepared.plan)
 
 
+def protocol(options, worker_count):
+    """Describe the exact two Jobs and common settings for execution and offline checks."""
+    return {'options': options,
+            'resources': 'absent requests/limits; baked CMD unchanged; TIMEOUT=60s',
+            'preparation': 'pre-pull and one TIMEOUT=10 cache Pod per worker; delete; settle 10s',
+            'producer_change': 'one Job, completions=parallelism=pods, backoffLimit=0',
+            'pods_per_worker': options['pods']//worker_count,
+            'scope': f"maintained {options['runtime']} development control; "
+                     'no full R07/scientific claim'}
+
+
+def cpu_series(samples):
+    """Keep the interpretation limits with every aggregate, including partial runs."""
+    return {'samples': samples,
+            'scope': 'discrete Metrics API scrapes; no CPU/owner clock equivalence',
+            'worker_cpu': 'whole guest /proc/stat ticks including background and sampling; '
+                          'worker and owner CLOCK_MONOTONIC_RAW brackets'}
+
+
 def _timeout(warmup):
     return '10' if warmup else '60s'
 
@@ -935,13 +954,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    image.immutable_ref, image.identity.config_digest, options['pods'])
         if options['runtime'] != 'runc':
             run.kata = kata_cpu.KataRuntime.from_software(experiment, plan, staged, forwards)
-        run.save('protocol.json', canonical_json({'options': options,
-            'resources': 'absent requests/limits; baked CMD unchanged; TIMEOUT=60s',
-            'preparation': 'pre-pull and one TIMEOUT=10 cache Pod per worker; delete; settle 10s',
-            'producer_change': 'one Job, completions=parallelism=pods, backoffLimit=0',
-            'pods_per_worker': run.per_worker,
-            'scope': f'maintained {run.runtime} development control; '
-                     'no full R07/scientific claim'}))
+        run.save('protocol.json', canonical_json(protocol(options, len(run.workers))))
         status = 'launch_failed'
         for worker in run.workers:
             run.command(worker, ('sudo', '-n', 'crictl', 'pull', run.reference), timeout=120)
@@ -966,10 +979,7 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
     finally:
         if run is not None:
             try:
-                run.save('cpu-samples.json', canonical_json({'samples': run.samples,
-                    'scope': 'discrete Metrics API scrapes; no CPU/owner clock equivalence',
-                    'worker_cpu': 'whole guest /proc/stat ticks including background and sampling; '
-                                  'worker and owner CLOCK_MONOTONIC_RAW brackets'}))
+                run.save('cpu-samples.json', canonical_json(cpu_series(run.samples)))
             except BaseException as error:
                 if cause is None:
                     cause, detail = error, _failure_detail(error)

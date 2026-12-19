@@ -3,6 +3,7 @@
 import calendar
 from datetime import datetime
 import hashlib
+from ipaddress import IPv4Address, IPv4Network
 import json
 import os
 import re
@@ -89,6 +90,36 @@ def read_input(root, row, remaining, cap=TOTAL_CAP):
     if primary is not None:
         raise primary
     return bytes(raw)
+
+
+def local_cloud_ips(provider, invocation, trust, guest_count):
+    """Match a fresh local QEMU cloud and its one base to the recorded public guest pins."""
+    addresses = provider['ip']
+    prefix = f"{addresses['prefix']}.{addresses['middle']}"
+    ips = tuple(str(IPv4Address(f'{prefix}.{host}')) for host in range(2, 2+guest_count))
+    base = f"{addresses['prefix']}.{addresses['middle_base']}.2"
+    reserved = sorted([*ips, base])
+    gateway = provider.get('gateway', prefix+'.1')
+    hosts = invocation['owners']
+    require(isinstance(hosts, list) and len(hosts) == 1, 'local owner count differs')
+    local = hosts[0]
+    require(invocation['kind'] == 'ContinuumInvocation'
+            and integer(invocation['schema_version']) == 1
+            and invocation['workspace'] == provider['base_path']
+            and local['owner_id'] == 'local' and local['real_root'] == invocation['workspace']
+            and invocation['bridge'] == provider.get('bridge', 'virbr0')
+            and invocation['gateway'] == gateway and gateway not in reserved
+            and IPv4Address(gateway) in IPv4Network(f'{prefix}.0/16', strict=False)
+            and integer(invocation['registry_port']) == provider.get('registry_port', 5000)
+            and invocation.get('registry_namespace') == provider.get('registry_namespace')
+            and base not in ips and invocation['reserved_ips'] == reserved,
+            'local cloud invocation scope differs')
+    pins = trust.decode('ascii').removesuffix('\n').split('\n')
+    require(len(pins) == guest_count and all(re.fullmatch(
+        r'\S+ ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}', row) for row in pins)
+        and {row.split()[0] for row in pins} == set(ips)
+        and len({row.split()[2] for row in pins}) == guest_count, 'guest host keys differ')
+    return ips
 
 
 def timestamp(text):
