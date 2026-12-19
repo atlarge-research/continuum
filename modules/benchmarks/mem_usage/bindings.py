@@ -22,7 +22,8 @@ def route(run, pause):
     loaded = config['containerd']
     routes = loaded['runtimes']
     require((run.runtime, run.snapshotter) in (('runc', 'overlayfs'), ('kata-qemu', 'overlayfs'),
-            ('kata-fc', 'devmapper')), 'Unsupported sleep runtime or snapshotter')
+            ('kata-qemu', 'devmapper'), ('kata-fc', 'devmapper')),
+            'Unsupported sleep runtime or snapshotter')
     verify_snapshotters(routes, run.runtime, run.snapshotter, live=True)
     paths = ('runtimePath', 'runtimeEngine', 'runtimeRoot', 'baseRuntimeSpec')
     handler = routes['runc']
@@ -233,13 +234,16 @@ class KataBindings:
         # All Pods are Ready by this point. Bind every group to one common task table.
         tasks = run.command(run.worker, kube_kata_bindings.TASKS)
         pool, devices = run.cache_pool, set()
+        measured, other_members = set(), set()
+        if (run.runtime, run.snapshotter) == ('kata-qemu', 'devmapper'):
+            require(pool is not None, 'Missing QEMU cache pool')
         uids = sorted(pairs)
         for start in range(0, PODS, 8):
             group = uids[start:start+8]
             cids = [pairs[uid][0] for uid in group]
             digest, rows, observed = kata.live_bindings(
                 run.command, run.worker, cids, run.boot, run.reference,
-                runtime=run.runtime, owner=run.software_owner)
+                runtime=run.runtime, owner=run.software_owner, snapshotter=run.snapshotter)
             for uid, row in zip(group, rows, strict=True):
                 _check_pair(run, by_uid[uid], row, pairs[uid], self.pause)
             pids, native = kube_kata_bindings.read_processes(
@@ -248,10 +252,12 @@ class KataBindings:
             kube_kata_bindings.check_active(rows, pids, native, run.boot, run.hashes,
                                             runtime=run.runtime)
             require(run.configuration == digest, 'Kata configuration changed')
-            if run.runtime == 'kata-fc':
-                require(pool in (None, observed), 'Kata pool changed')
+            if run.snapshotter == 'devmapper':
+                require(observed is not None and pool in (None, observed), 'Kata pool changed')
                 pool = observed
                 kube_kata_bindings.record_devices(rows, devices)
+                if run.runtime == 'kata-qemu':
+                    kube_kata_bindings.check_scopes(run, rows, native, measured, other_members)
         self.incomplete = False
 
     def verify_absence(self):

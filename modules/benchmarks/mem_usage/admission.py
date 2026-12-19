@@ -72,7 +72,7 @@ def _check_kata(run):
             'KVM device check differs')
     path = kata.FC_CONFIG if run.runtime == 'kata-fc' else kata.CONFIG
     raw = run.command(run.worker, ('sudo', '-n', 'cat', path))
-    digest = kata.configuration_digest(raw, run.runtime)
+    digest = kata.configuration_digest(raw, run.runtime, snapshotter=run.snapshotter)
     require(run.configuration in (None, digest), 'Kata configuration changed')
     run.configuration = digest
     run.collector()

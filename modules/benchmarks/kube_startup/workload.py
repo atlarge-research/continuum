@@ -21,7 +21,8 @@ def _image(runtime, snapshotter):
     """Select the archived application's cache policy independently of the worker reply."""
     if (runtime, snapshotter) == ('runc', 'overlayfs'):
         return kube_sleep.REDPLANET
-    require((runtime, snapshotter) in (('kata-qemu', 'overlayfs'), ('kata-fc', 'devmapper')),
+    require((runtime, snapshotter) in (('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'),
+                                       ('kata-fc', 'devmapper')),
             'Unsupported startup runtime or snapshotter')
     return ANSK
 
@@ -73,14 +74,15 @@ class StartupRun(CachedRun):
         """Check both active snapshots, the live route and the effective cache requests."""
         digest, rows, pool = kata.live_bindings(
             self.command, self.worker, [cid], self.boot, self.reference,
-            runtime=self.runtime, owner=self.software_owner)
+            runtime=self.runtime, snapshotter=self.snapshotter, owner=self.software_owner)
         (record, sandbox, bindings), = rows
         self.sids.add(sandbox['status']['id'])
         worker_bindings.active_pair(record, sandbox, self.runtime, self.reference)
         if self.runtime != 'runc':
             kata.trace.cri_vmm_pid(record, sandbox)
         require(digest == self.configuration, 'Startup cache configuration changed')
-        if self.runtime == 'kata-fc':
+        if self.snapshotter == 'devmapper':
+            require(pool is not None, 'Startup cache pool missing')
             kube_kata_bindings.record_devices(rows, set())
             self.cache_pool = pool
         require(sandbox['info']['image'] == self.pause

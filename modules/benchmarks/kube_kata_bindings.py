@@ -2,8 +2,7 @@
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.analysis import decode, integer, require
-from modules.benchmarks.empty_kata import runtime as kata
-from modules.benchmarks.empty_kata import trace
+from modules.benchmarks.empty_kata import cgroups, runtime as kata, trace
 
 TASKS = ('sudo', '-n', 'ctr', '--address', kata.CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')
 
@@ -45,6 +44,70 @@ def check_active(rows, pids, native, boot, hashes, *, runtime):
                     and row['snapshot'].get('Kind') == 'Active'
                     for key, row in bindings.items()),
                 'Kata snapshot differs')
+
+
+def _members(raw):
+    lines = raw.splitlines()
+    require(lines and len(set(lines)) == len(lines)
+            and all(line.isascii() and line.isdecimal() and not line.startswith('0')
+                    and len(line) <= 10 and 1 < int(line) < 2**31 for line in lines),
+            'Invalid sandbox membership')
+    return {int(line) for line in lines}
+
+
+def _generations(tasks, native, group):
+    """Match the thread count, parent and leader generation to the earlier KVM observation."""
+    vmm = native['vmm']
+    require(isinstance(tasks, list) and 2 <= len(tasks) <= 128, 'QEMU thread count differs')
+    generations = {}
+    for task in tasks:
+        tid, ticks = integer(task['tid']), integer(task['start_ticks'])
+        require(1 < tid < 2**31 and tid not in generations and task['state'] in ('R', 'S', 'D')
+                and integer(task['num_threads']) == len(tasks)
+                and integer(task['ppid']) == native['shim']['pid']
+                and task['cgroup'] == '0::'+group+'\n' and ticks >= vmm['start_ticks'],
+                'QEMU thread identity or cgroup differs')
+        generations[tid] = ticks
+    require(generations.get(vmm['pid']) == vmm['start_ticks'],
+            'QEMU thread leader changed')
+    return generations
+
+
+def scope_threads(item, native, observed):
+    """Require each QEMU task in the delegated sandbox while allowing other scope members."""
+    unit, parent, group = cgroups.scope(item)
+    properties = [f'Id={unit}', f'Slice={parent}', f'ControlGroup={group}', 'Delegate=yes',
+                  'ActiveState=active', 'SubState=running', 'CPUAccounting=yes',
+                  'MemoryAccounting=yes']
+    require(item['pid'] == native['vmm']['pid'] and observed['type'] == 'domain\n'
+            and sorted(observed['properties'].splitlines()) == sorted(properties),
+            'Delegated QEMU scope differs')
+    before = _generations(observed['before'], native, group)
+    after = _generations(observed['after'], native, group)
+    procs, threads = _members(observed['procs']), _members(observed['threads'])
+    require(before == after and before.keys() <= threads
+            and procs & before.keys() == {item['pid']},
+            'QEMU thread set changed or incomplete')
+    return set(before), (procs | threads) - before.keys()
+
+
+def check_scopes(run, rows, native, seen, other_members):
+    """Read each sandbox only after recording the VMM and shim generations for cleanup."""
+    request = [{'pid': process['vmm']['pid'], 'pod_uid': sandbox['status']['metadata']['uid'],
+                'sandbox_id': sandbox['status']['id']}
+               for (_, sandbox, _), process in zip(rows, native, strict=True)]
+    reply = decode(run.command(run.worker, cgroups.command(), payload=canonical_json(request)))
+    require(set(reply) == {'boot_id', 'scopes', 'boot_after'}
+            and reply['boot_id'] == reply['boot_after'] == run.boot
+            and isinstance(reply['scopes'], list), 'QEMU scope batch or boot differs')
+    for item, process, observed in zip(request, native, reply['scopes'], strict=True):
+        tids, extra = scope_threads(item, process, observed)
+        shim = process['shim']['pid']
+        require(shim not in tids and seen.isdisjoint(tids | {shim}), 'Reused QEMU thread')
+        seen.update(tids, (shim,))
+        other_members.update(extra - {shim})
+    # An extra member in an earlier scope can become a known VMM, shim or thread later.
+    require(seen.isdisjoint(other_members), 'Measured Kata task in a foreign QEMU scope')
 
 
 def record_devices(rows, known):

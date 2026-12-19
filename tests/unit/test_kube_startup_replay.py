@@ -11,13 +11,13 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import execution, kube_sleep, result_bundle
 from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
-from modules.benchmarks.empty_kata import runtime as kata
+from modules.benchmarks.empty_kata import cgroups, devmapper, runtime as kata
 from modules.benchmarks.kube_sleep_replay import StoredWorkerMixin
 from modules.benchmarks.kube_startup import workload
 from modules.benchmarks.kube_startup.replay import replay
 from tests.unit.test_kube_startup_runtime import KATA_LOG, StartupWire
 from tests.unit.test_mem_usage_replay import MovedResult
-from tests.unit.test_stress_inputs import RUN_ID
+from tests.unit.test_stress_inputs import RUN_ID, replace_artifact
 
 
 class PagedWire(StartupWire):
@@ -227,18 +227,95 @@ class KataStartupReplayTests(MovedResult):
                 rows[-1]['shim']['start_ticks'] += 1
                 self.reject(role, canonical_json(rows))
 
-    def test_firecracker_pool_must_survive_cache_retirement(self):
+    def test_qemu_replays_each_scope_and_the_requested_snapshotter(self):
         with TemporaryDirectory() as tmp:
-            self.move(StartupWire(Path(tmp), arm='kata-fc'))
+            self.move(StartupWire(Path(tmp), qemu_devmapper=True, shared=True))
+            with (patch.object(execution, 'capture', side_effect=AssertionError),
+                  patch.object(cgroups, 'observe', side_effect=AssertionError)):
+                report = replay(self.root)
+            self.assertEqual(report['status'], 'startup_observation_verified', report)
+            self.assertEqual(report['native_commands'], len(self.commands))
+            self.assertFalse(report['scientific_qualified'])
+            argv = list(cgroups.command())
+            probes = [row['receipt'] for row in self.commands if row['argv'] == argv]
+            self.assertEqual(len(probes), 13)
+            role = probes[-1]+'.stdout'
+            sample = decode_json(self.raw(role))
+            self.reject(role, canonical_json(dict(sample, boot_after='different')))
+            self.reject(role, canonical_json(dict(sample, scopes=sample['scopes'][:-1])))
+            changed = deepcopy(sample)
+            changed['scopes'][-1]['properties'] = sample['scopes'][0]['properties']
+            self.reject(role, canonical_json(changed))
+            sample['scopes'][-1]['after'][-1]['start_ticks'] += 1
+            self.reject(role, canonical_json(sample))
+            role = 'protocol.json'
+            protocol = decode_json(self.raw(role))
+            del protocol['options']['runtime_filesystem']
+            self.reject(role, canonical_json(protocol))
+            del self.result['resolved_inputs']['runtime_filesystem']
+            (self.root/'result.json').write_bytes(canonical_json(self.result))
+            self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+            self.assertEqual(replay(self.root)['status'], 'held')
+
+    def test_scope_cannot_also_contain_a_task_from_another_batch(self):
+        with TemporaryDirectory() as tmp:
+            self.move(StartupWire(Path(tmp), qemu_devmapper=True))
             self.assertEqual(replay(self.root)['status'], 'startup_observation_verified')
-            role, batch = self.cache_binding()
-            owner = batch['pool'][0]
-            pool = decode_json(b64decode(owner['stdout'], validate=True))
-            pool['status']['metadata']['used_blocks'] += 1
-            owner['stdout'] = b64encode(canonical_json(pool)).decode()
-            self.reject(role, canonical_json(batch))
-            pool['status']['metadata']['used_blocks'] -= 1
-            pool['receipt']['files']['meta']['inode'] = 9999
-            pool['loops']['meta']['backing_inode'] = 9999
-            owner['stdout'] = b64encode(canonical_json(pool)).decode()
-            self.reject(role, canonical_json(batch))
+            argv = list(cgroups.command())
+            probes = [row['receipt']+'.stdout' for row in self.commands if row['argv'] == argv]
+            for target, source in ((0, -1), (-1, 0)):
+                role = probes[target]
+                other = decode_json(self.raw(probes[source]))['scopes'][0]['before']
+                for which, tid in (('procs', other[0]['tid']), ('threads', other[1]['tid'])):
+                    sample = decode_json(self.raw(role))
+                    scope = sample['scopes'][0]
+                    scope[which] += str(tid)+'\n'
+                    if which == 'procs':
+                        scope['threads'] += str(tid)+'\n'
+                    with self.subTest(target=target, which=which):
+                        self.reject(role, canonical_json(sample))
+            sample = decode_json(self.raw(probes[0]))
+            scope = sample['scopes'][0]
+            scope['procs'] += str(scope['before'][-1]['tid'])+'\n'
+            self.reject(probes[0], canonical_json(sample))
+
+    def test_consistently_disabled_sandbox_policy_is_still_held(self):
+        with TemporaryDirectory() as tmp:
+            self.move(StartupWire(Path(tmp), qemu_devmapper=True))
+            self.assertEqual(replay(self.root)['status'], 'startup_observation_verified')
+            disabled = self.wire.native.configuration.replace(
+                b'sandbox_cgroup_only=true', b'sandbox_cgroup_only=false')
+            direct = grouped = 0
+            for row in self.commands:
+                role = row['receipt']+'.stdout'
+                if row['argv'] == ['sudo', '-n', 'cat', kata.CONFIG]:
+                    replace_artifact(self.root, self.result, role, disabled)
+                    direct += 1
+                elif devmapper.QEMU_BINDINGS in row['argv']:
+                    batch = decode_json(self.raw(role))
+                    batch['configuration'] = b64encode(disabled).decode()
+                    replace_artifact(self.root, self.result, role, canonical_json(batch))
+                    grouped += 1
+            self.assertEqual((direct, grouped), (3, 14))
+            (self.root/'result.json').write_bytes(canonical_json(self.result))
+            self.assertTrue(result_bundle.load_result_bundle(self.root)['acceptance']['passed'])
+            report = replay(self.root)
+            self.assertEqual(report['status'], 'held')
+            self.assertIn('sandbox cgroup', report['reason'])
+
+    def test_devmapper_pool_must_survive_cache_retirement(self):
+        for options in ({'arm': 'kata-fc'}, {'qemu_devmapper': True}):
+            with self.subTest(options=options), TemporaryDirectory() as tmp:
+                self.move(StartupWire(Path(tmp), **options))
+                self.assertEqual(replay(self.root)['status'], 'startup_observation_verified')
+                role, batch = self.cache_binding()
+                owner = batch['pool'][0]
+                pool = decode_json(b64decode(owner['stdout'], validate=True))
+                pool['status']['metadata']['used_blocks'] += 1
+                owner['stdout'] = b64encode(canonical_json(pool)).decode()
+                self.reject(role, canonical_json(batch))
+                pool['status']['metadata']['used_blocks'] -= 1
+                pool['receipt']['files']['meta']['inode'] = 9999
+                pool['loops']['meta']['backing_inode'] = 9999
+                owner['stdout'] = b64encode(canonical_json(pool)).decode()
+                self.reject(role, canonical_json(batch))

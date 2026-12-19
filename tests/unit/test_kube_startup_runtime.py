@@ -18,9 +18,11 @@ from modules import pilot_execution
 from modules.benchmarks.analysis import sha
 from modules.benchmarks.empty import trace
 from modules.benchmarks.empty.descriptor import IMAGE_PIN as RUNC_IMAGE
+from modules.benchmarks.empty_kata import cgroups
 from modules.benchmarks.empty_kata.descriptor import IMAGE_PIN as KATA_IMAGE
 from modules.benchmarks.kube_startup import workload
 from modules.runtime_dispatch import load_benchmark_runtime, load_software_runtimes
+from tests.unit.test_empty_kata_cgroups import scope_reply
 from tests.unit.test_kube_startup_timing import StartupGroup
 from tests.unit.test_kube_startup_workload import KATA_COMMAND, burstable
 from tests.unit.test_mem_usage_runtime import PROJECT, ROOT, Wire, prepared
@@ -28,6 +30,9 @@ from tests.unit.test_mem_usage_runtime import PROJECT, ROOT, Wire, prepared
 CASE = 'r07-start-strong-runc-w1'
 CASES = {'runc': CASE, 'kata-qemu': 'r07-start-strong-kata-qemu-overlayfs-w1',
          'kata-fc': 'r07-start-strong-kata-fc-devmapper-w1'}
+QEMU_DEVMAPPER = 'r07-start-strong-kata-qemu-devmapper-w1'
+DEVMAPPER = {'profile': 'kata-study-kata-qemu-devmapper-local', 'runtime_filesystem': 'devmapper'}
+SCOPE_COMMAND = cgroups.command()
 KATA_LOG = (b'2026-01-01T10:00:00Z stdout F Start the application\n'
             b'2026-01-01T10:00:10Z stdout F End the application\n'
             b'2026-01-01T10:00:10.0001Z stdout F (alpine:3.18.4)\n')
@@ -39,9 +44,12 @@ class StartupWire(Wire):
     run_class = workload.StartupRun
     group_class = StartupGroup
 
-    def __init__(self, parent, *, shared=False, arm='runc'):
-        self.case = CASES[arm]
-        super().__init__(parent, shared=shared, arm=arm)
+    def __init__(self, parent, *, shared=False, arm='runc', qemu_devmapper=False):
+        if qemu_devmapper:
+            arm = 'kata-qemu'
+        self.case = QEMU_DEVMAPPER if qemu_devmapper else CASES[arm]
+        options = DEVMAPPER if qemu_devmapper else {}
+        super().__init__(parent, shared=shared, arm=arm, **options)
         self.log = None
         if arm != 'runc':
             self.log = KATA_LOG
@@ -54,6 +62,7 @@ class StartupWire(Wire):
                 burstable(*row[:2], warmup=worker is self.warm, kata=arm != 'runc')
         self.lists = 0
         self.idle_reads = []
+        self.scopes = []
 
     def _cri(self, operation):
         reply = super()._cri(operation)
@@ -62,6 +71,12 @@ class StartupWire(Wire):
         return reply
 
     def _worker(self, args, data, timeout):
+        if args == SCOPE_COMMAND:
+            requested = decode_json(data)
+            self.scopes.append(requested)
+            boot = self.run.boot
+            return {'boot_id': boot, 'boot_after': boot,
+                    'scopes': [scope_reply(item) for item in requested]}
         if self.active == self.cache.job and data and 'cids' in decode_json(data):
             return self.warm.command(self.run.worker, args, payload=data, timeout=timeout)
         reply = super()._worker(args, data, timeout)
@@ -428,3 +443,96 @@ class StartupRuntimeTests(unittest.TestCase):
         self.assertEqual(wire.native.batches, [])
         self.assertEqual(len(wire.deleted), 2)
         self.assertEqual(result['metrics'], {})
+
+
+class QemuDevmapperStartupTests(unittest.TestCase):
+    """Bind the selected storage, measured QEMU tasks and both Job removals."""
+
+    def setUp(self):
+        # pylint: disable-next=consider-using-with
+        self.parent = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_qemu_devmapper_requires_matching_explicit_storage(self):
+        lock = prepared(self.parent, case=QEMU_DEVMAPPER, arm='kata-qemu', **DEVMAPPER)
+        exp = lock.experiment
+        selection = exp.benchmark
+        self.assertEqual(selection.id, QEMU_DEVMAPPER)
+        options = dict(selection.config)
+        self.assertEqual(options, {'runtime': 'kata-qemu', 'runtime_filesystem': 'devmapper',
+                                   'pods': 100, 'sleep_time': 180,
+                                   'image_pins': {'worker': KATA_IMAGE}})
+        load_software_runtimes(exp, lock.plan, repo_root=ROOT)
+        load_benchmark_runtime(lock, repo_root=ROOT)
+        for value in (None, '', True, 'overlayfs', 'other', []):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                selection.descriptor.resolve_options(
+                    dict(options, runtime_filesystem=value), 'fixture', 'config')
+        for other in ('runc', 'kata-fc'):
+            with self.subTest(runtime=other), self.assertRaises(ValueError):
+                selection.descriptor.resolve_options(dict(options, runtime=other),
+                                                     'fixture', 'config')
+        del options['runtime_filesystem']
+        changed = replace(exp, benchmark=replace(selection, config=options))
+        with self.assertRaises(ValueError):
+            load_benchmark_runtime(replace(lock, experiment=changed), repo_root=ROOT)
+        mismatched = prepared(self.parent, case=QEMU_DEVMAPPER, arm='kata-qemu',
+                              profile=DEVMAPPER['profile'])
+        with self.assertRaises(ValueError):
+            load_benchmark_runtime(mismatched, repo_root=ROOT)
+
+    def test_qemu_uses_the_pool_for_both_jobs_and_checks_all_measured_scopes(self):
+        wire = StartupWire(self.parent, qemu_devmapper=True)
+        result = wire.publish()
+        self.assertTrue(result['acceptance']['passed'])
+        self.assertEqual(result['resolved_inputs'], wire.document('protocol.json')['options'])
+        self.assertEqual(result['resolved_inputs']['runtime_filesystem'], 'devmapper')
+        self.assertEqual((wire.warm.devices, wire.native.devices), (1, 100))
+        self.assertEqual(list(map(len, wire.scopes)), [8]*12+[4])
+        self.assertEqual({(item['pod_uid'], item['sandbox_id'])
+                          for batch in wire.scopes for item in batch},
+                         {(uid, sid) for uid, (_, sid) in wire.native.pairs.items()})
+        self.assertEqual(len(wire.native.absences), 200)
+
+    def test_final_scope_rejection_still_checks_all_known_generations(self):
+        class ChangedScope(StartupWire):
+            """Move one thread on the last read."""
+
+            def _worker(self, args, data, timeout):
+                result = super()._worker(args, data, timeout)
+                if args == SCOPE_COMMAND and len(self.scopes) == 13:
+                    result['scopes'][-1]['before'][-1]['cgroup'] = '0::/other\n'
+                return result
+
+        wire = ChangedScope(self.parent, qemu_devmapper=True)
+        result = wire.publish(failure=True)
+        self.assertIn('thread', result['outcome']['detail'])
+        self.assertFalse(result['acceptance']['passed'])
+        self.assertFalse(result['metrics'])
+        self.assertEqual(len(wire.native.absences), 200)
+        self.assertEqual(wire.deleted, [str(UUID(int=1)), str(UUID(int=4))])
+        self.assertNotIn('process-cleanup.json', result['artifacts'])
+
+    def test_reused_thin_mapping_in_later_measured_batch_blocks_acceptance(self):
+        wire = StartupWire(self.parent, qemu_devmapper=True)
+        original = wire.native.command
+
+        def changed(*args, **kwargs):
+            reply = original(*args, **kwargs)
+            if len(wire.native.batches) == 1:
+                wire.native.devices = 0
+            return reply
+
+        wire.native.command = changed
+        result = wire.publish(failure=True)
+        self.assertIn('device reused', result['outcome']['detail'])
+        self.assertEqual(len(wire.native.absences), 32)
+
+    def test_qemu_devmapper_requires_the_sandbox_policy_before_submission(self):
+        for setting in (b'', b'sandbox_cgroup_only=false', b'sandbox_cgroup_only="true"'):
+            with self.subTest(setting=setting), TemporaryDirectory() as tmp:
+                wire = StartupWire(Path(tmp), qemu_devmapper=True)
+                wire.native.configuration = wire.native.configuration.split(
+                    b'sandbox_cgroup_only')[0]+setting
+                result = wire.publish(failure=True)
+                self.assertIn('sandbox cgroup', result['outcome']['detail'])
+                self.assertFalse(wire.created)

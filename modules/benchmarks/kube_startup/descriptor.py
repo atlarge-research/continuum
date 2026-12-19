@@ -25,7 +25,12 @@ def protocol(runtime):
 def resolve_options(options, path, key):
     """Require the fixed sleep interval and the recovered image leaf and configuration."""
     values = {name: value for name, value in options.items() if name != 'image_pins'}
-    if (values != protocol(values.get('runtime'))
+    expected = protocol(values.get('runtime'))
+    if 'runtime_filesystem' in values:
+        if (values['runtime'], values['runtime_filesystem']) != ('kata-qemu', 'devmapper'):
+            raise ValueError('Only QEMU startup can override its snapshotter with devmapper')
+        expected['runtime_filesystem'] = 'devmapper'
+    if (values != expected
             or not all(isinstance(values[k], int) for k in ('pods', 'sleep_time'))):
         raise ValueError('kube_startup requires 100 Pods with a 180-second sleep')
     pins = options.get('image_pins')

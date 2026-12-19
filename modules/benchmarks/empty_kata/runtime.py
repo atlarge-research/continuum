@@ -294,7 +294,7 @@ def process_identity(native, pid, sid, boot, hashes, *, runtime='kata-qemu', shi
     return native
 
 
-def configuration_digest(raw, runtime):
+def configuration_digest(raw, runtime, *, snapshotter=None):
     """Check the selected hypervisor before comparing its digest across reads."""
     trace.require(len(raw) <= 65536, 'Kata configuration exceeds its bound')
     config = tomllib.loads(raw.decode())
@@ -302,6 +302,9 @@ def configuration_digest(raw, runtime):
         runtime]
     trace.require(config['hypervisor'][hypervisor]['path'] == path
                   and config['runtime']['enable_tracing'] is True, 'Kata config differs')
+    if (runtime, snapshotter) == ('kata-qemu', 'devmapper'):
+        trace.require(config['runtime'].get('sandbox_cgroup_only') is True,
+                      'QEMU devmapper sandbox cgroup configuration differs')
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -363,15 +366,18 @@ def _binding(row, reference, runtime, pool):
     return record, sandbox, containers
 
 
-def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu', owner=None):
+def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu', owner=None,
+                  snapshotter=None):
     """Read the exact CRI, container and snapshot commands for one worker in order."""
-    fc = runtime == 'kata-fc'
-    limits = {'kata-fc': 8, 'kata-qemu': 16, 'runc': 10}
-    trace.require(runtime in limits and 1 <= len(cids) <= limits[runtime]
+    if snapshotter is None:
+        snapshotter = 'devmapper' if runtime == 'kata-fc' else 'overlayfs'
+    limits = {('kata-fc', 'devmapper'): 8, ('kata-qemu', 'devmapper'): 8,
+              ('kata-qemu', 'overlayfs'): 16, ('runc', 'overlayfs'): 10}
+    trace.require(1 <= len(cids) <= limits.get((runtime, snapshotter), 0)
                   and len(set(cids)) == len(cids) and all(trace.CID.fullmatch(cid) for cid in cids),
                   'Kata batch IDs differ')
-    if fc:
-        program = devmapper.batch_program(owner, worker.uuid)
+    if snapshotter == 'devmapper':
+        program = devmapper.batch_program(owner, worker.uuid, runtime=runtime)
     else:
         program = (trace.RUNC_BINDINGS if runtime == 'runc' else trace.BINDINGS,)
     document = decode_json(command(worker,
@@ -381,7 +387,9 @@ def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu'
     keys = {'boot_id', 'containers'}
     if runtime != 'runc':
         keys.add('configuration')
-    trace.require(set(document) == (keys | {'pool'} if fc else keys),
+    if snapshotter == 'devmapper':
+        keys.add('pool')
+    trace.require(set(document) == keys,
                   'Native Kata identity batch failed')
     rows = document['containers']
     trace.require([row['cid'] for row in rows] == cids, 'Native container batch differs')
@@ -390,9 +398,9 @@ def live_bindings(command, worker, cids, boot, reference, *, runtime='kata-qemu'
     digest = None
     if runtime != 'runc':
         raw = base64.b64decode(document['configuration'], validate=True)
-        digest = configuration_digest(raw, runtime)
+        digest = configuration_digest(raw, runtime, snapshotter=snapshotter)
     pool = None
-    if fc:
+    if snapshotter == 'devmapper':
         read = _binding_reader(document['pool'], 3, 'devmapper')
         observed, number = devmapper.inspect_pool(read, worker.uuid, owner)
         # Compare stable ownership across reads. Allocation counters change during the Job.

@@ -43,7 +43,7 @@ HASHES = {kata.QEMU: artifact.QEMU_SHA256, kata.SHIM: artifact.SHIM_SHA256}
 AUTHORITY = '127.0.0.1:5000'
 
 
-def prepared(root, shared=False, *, arm='runc', case=None, **changes):
+def prepared(root, shared=False, *, arm='runc', case=None, profile=None, **changes):
     """Supply private profiles for the unchanged project YAML."""
     config = {'base_path': str(root/'runtime'), 'cpu_pin': True, 'delete_on_exit': True,
               'guest_release': '22.04'}
@@ -59,7 +59,7 @@ def prepared(root, shared=False, *, arm='runc', case=None, **changes):
         'id': 'stock', 'type': 'kube_kata', 'assign_to': {'match': {'tier': 'cloud'}},
         'config': options}]}}
     for key, name, document in (('environment', 'kata-study-local', env),
-                                ('software', f'kata-study-{arm}-local', software)):
+                                ('software', profile or f'kata-study-{arm}-local', software)):
         path = root/'.continuum/configs/profiles'/key/(name+'.yaml')
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(yaml.safe_dump({'schema_version': 1, **document}))
@@ -100,9 +100,9 @@ class Wire:
     run_class = workload.MemoryRun
     group_class = Group
 
-    def __init__(self, parent, *, shared=False, arm='runc'):
+    def __init__(self, parent, *, shared=False, arm='runc', **options):
         with TemporaryDirectory() as source:
-            self.locked = prepared(Path(source), shared, arm=arm, case=self.case)
+            self.locked = prepared(Path(source), shared, arm=arm, case=self.case, **options)
         self.root = parent/UUID(RUN_ID).hex
         self.root.mkdir(mode=0o700)
         self.inputs = write_guest_inputs(self.root, self.locked, 1, shared=shared)
@@ -132,7 +132,7 @@ class Wire:
                 'metadata': {'uid': str(UUID(int=88)), 'name': arm}, 'handler': arm}
         self.run = self.run_class(self.root, None, *guests, self.staged[0].immutable_ref,
             pin.expected_config_digest, hashes, ref, owner, runtime=arm, boot=BOOT,
-            snapshotter='devmapper' if arm == 'kata-fc' else 'overlayfs')
+            snapshotter=self.locked.experiment.software[0].config['runtime_filesystem'])
         self.cache = Cache(self.run, pause=self.staged[1].immutable_ref)
         self.group = self.group_class(self.run)
         worker = Worker if arm == 'runc' else KataWorker

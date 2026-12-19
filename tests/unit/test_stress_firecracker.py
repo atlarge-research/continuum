@@ -297,7 +297,7 @@ class FirecrackerBindingTests(unittest.TestCase):
                 self.assertFalse(any('binding-' in k for k in run.artifacts))
 
 
-def guest(doc, owner, guest_uuid):
+def guest(doc, owner, guest_uuid, *, runtime='kata-fc'):
     """Run the actual worker program with inert children supplying both streams."""
     commands = doc['pool']+[item for row in doc['containers'] for item in row['commands']]
     expected = iter(commands)
@@ -314,13 +314,17 @@ def guest(doc, owner, guest_uuid):
 
     payload = {'cids': [row['cid'] for row in doc['containers']]}
     output = io.StringIO()
+    program = devmapper.QEMU_BINDINGS if runtime == 'kata-qemu' else devmapper.BINDINGS
+    config = base64.b64decode(doc['configuration'])
     with (patch.object(sys, 'stdin', io.StringIO(json.dumps(payload))),
           patch.object(sys, 'argv', ['-c', owner, guest_uuid]),
           patch.object(sys, 'stdout', output),
           patch('subprocess.Popen', side_effect=inert_child) as child,
           patch.object(Path, 'read_text', return_value=doc['boot_id']),
-          patch.object(Path, 'open', return_value=io.BytesIO(CONFIG))):
-        exec(compile(devmapper.BINDINGS, '<worker>', 'exec'), {})  # pylint: disable=exec-used
+          patch.object(Path, 'open', autospec=True, return_value=io.BytesIO(config)) as opened):
+        exec(compile(program, '<worker>', 'exec'), {})  # pylint: disable=exec-used
+    path = kata.CONFIG if runtime == 'kata-qemu' else kata.FC_CONFIG
+    opened.assert_called_once_with(Path(path), 'rb')
     return json.loads(output.getvalue()), child.call_count
 
 
@@ -336,6 +340,18 @@ class FirecrackerWorkerTests(unittest.TestCase):
             self.assertEqual(reply, doc)
             self.assertLess(len(wire(reply)), 2*1024**2)
             bind(run, pods, reply, tasks, native)
+
+    def test_qemu_devmapper_reads_the_selected_configuration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = setup_run(Path(tmp), arm='kata-fc')
+            owner, guest_uuid = run.kata.owner, run.workers[0].uuid
+            _, doc, _, _ = group(run, [0])
+            doc['configuration'] = encoded(b'[runtime]\nsandbox_cgroup_only=true\n')
+            reply, count = guest(doc, owner, guest_uuid, runtime='kata-qemu')
+            self.assertEqual((reply, count), (doc, 17))
+            self.assertEqual(devmapper.batch_program(owner, guest_uuid, runtime='kata-qemu'),
+                             (devmapper.QEMU_BINDINGS, owner, guest_uuid))
+            self.assertNotEqual(devmapper.QEMU_BINDINGS, devmapper.BINDINGS)
 
     def test_rejects_bad_batch_and_untrusted_arguments_before_effects(self):
         with tempfile.TemporaryDirectory() as tmp:

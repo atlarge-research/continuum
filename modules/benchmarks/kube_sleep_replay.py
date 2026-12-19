@@ -139,10 +139,10 @@ class StoredWorkerMixin:
         """Also exclude identities reported in later commands, before the live checks bind them."""
         return self.pairs
 
-    def verify(self):
+    def verify(self, options):
         """Derive both image references from the lock and check every command and artifact."""
         result = self.inputs.result
-        proof, observed = self.procedure.prepare(self, self.pause)
+        proof, observed = self.procedure.prepare(self, self.pause, options)
         require(observed == result['observed_images'][0]['observed_image_id'],
                 'Observed sleep image differs')
         measured = self.procedure.measure(self, proof)
@@ -168,13 +168,13 @@ class StoredWorkerMixin:
             roles=procedure.roles, planned_scope=procedure.planned_scope,
             max_bytes=192*1024**2, max_artifacts=cls.max_artifacts)
         result = inputs.result
-        options = procedure.protocol(inputs.experiment.benchmark.config['runtime'])
+        options = procedure.options(inputs.experiment)
         require(result['acceptance']['passed'] is True
                 and result['outcome'] == {'status': 'succeeded', 'detail': None}
                 and canonical_json(result['resolved_inputs']) == canonical_json(options),
                 'Sleep outcome or options differ')
         run = cls(inputs)
-        report = run.verify()
+        report = run.verify(options)
         return inputs, run.node_identities, report
 
     @classmethod

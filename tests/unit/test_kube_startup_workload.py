@@ -69,14 +69,15 @@ class StartupJobTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         kube_sleep.check_pod_spec(admitted, spec)
         self.assertEqual(len(names), 2)
-        for runtime, filesystem in (('kata-qemu', 'devmapper'), ('kata-fc', 'overlayfs'),
+        for runtime, filesystem in (('kata-qemu', 'other'), ('kata-fc', 'overlayfs'),
                                     ('runc', 'devmapper'), ('unknown', 'overlayfs')):
             run.runtime, run.snapshotter = runtime, filesystem
             with self.assertRaises(ValueError):
                 workload.request(run, warmup=False)
 
     def test_kata_uses_the_archived_cache_duration_with_the_same_requests(self):
-        for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('kata-fc', 'devmapper')):
+        for runtime, filesystem in (('kata-qemu', 'overlayfs'), ('kata-qemu', 'devmapper'),
+                                    ('kata-fc', 'devmapper')):
             run = SimpleNamespace(directory=SimpleNamespace(name=TOKEN), reference='pinned',
                 worker_name='cloud2', runtime=runtime, snapshotter=filesystem)
             for warmup, n, cpu, seconds in [(True, 1, '4', '10'), (False, 100, '50m', '180')]:

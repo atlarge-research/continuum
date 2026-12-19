@@ -2,6 +2,7 @@
 
 import re
 import shlex
+from string import Template
 import uuid
 
 from input.configuration.runtime_receipt import decode_json
@@ -14,11 +15,12 @@ MOUNT_TARGET = '/run/continuum-empty-kata-mount'
 _INFO = ('dmsetup', 'info', '-c', '--noheadings', '--separator', '|', '-o')
 
 
-def batch_program(owner, guest_uuid):
+def batch_program(owner, guest_uuid, *, runtime='kata-fc'):
     """Use only the current software module and canonical libvirt guest identity."""
     require(isinstance(owner, str) and re.fullmatch(r'software[.]module:[A-Za-z0-9_-]+', owner)
             and str(uuid.UUID(guest_uuid)) == guest_uuid, 'Invalid devmapper batch identity')
-    return BINDINGS, owner, guest_uuid
+    require(runtime in ('kata-fc', 'kata-qemu'), 'Invalid devmapper handler')
+    return (QEMU_BINDINGS if runtime == 'kata-qemu' else BINDINGS), owner, guest_uuid
 
 
 def mount(raw, pool):
@@ -83,7 +85,7 @@ def mapping(read, device, pool_device):
 
 # The response must fit a 2 MiB CPU receipt including base64, argv and configuration.
 # Only inspect the pool. ctr prints a mount command which must never be executed.
-BINDINGS = trace.BINDING_CAPTURE + r''' return bytes(buffers['stdout'])
+_BATCH = Template(trace.BINDING_CAPTURE + r''' return bytes(buffers['stdout'])
 import shlex,uuid
 owner,guest=sys.argv[1:]
 assert re.fullmatch(r'software[.]module:[A-Za-z0-9_-]+',owner)
@@ -96,7 +98,7 @@ info=['dmsetup','info','-c','--noheadings','--separator','|','-o']
 def query(commands,args):
  record={};commands.append(record);return read(args,record)
 try:
- with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-fc.toml').open('rb') as stream:
+ with pathlib.Path('/opt/kata/share/defaults/kata-containers/configuration-${handler}.toml').open('rb') as stream:
   config=stream.read(65537)
  assert len(config)<=65536, 'Kata configuration cap'
  out['configuration']=base64.b64encode(config).decode()
@@ -129,4 +131,6 @@ except BaseException as error:
  out['error_type']=type(error).__name__
  out['error_detail']=str(error)[:256]
 json.dump(out,sys.stdout,sort_keys=True)
-'''
+''')
+BINDINGS = _BATCH.substitute(handler='fc')
+QEMU_BINDINGS = _BATCH.substitute(handler='qemu')

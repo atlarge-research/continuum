@@ -7,7 +7,7 @@ from modules.benchmarks import execution
 from modules.benchmarks.analysis import require
 from modules.benchmarks.kube_sleep_runtime import WorkerProcedure
 from modules.benchmarks.mem_usage import admission, measurement, membership, workload
-from modules.benchmarks.mem_usage.descriptor import DESCRIPTOR, protocol
+from modules.benchmarks.mem_usage.descriptor import DESCRIPTOR
 from modules.runtime_dispatch import BenchmarkRuntime
 
 ROLES = ('protocol.json', 'initial-capacity.json', 'warmup.json', 'warmup-cleanup.json',
@@ -66,7 +66,7 @@ def finalize_result(completion):
 
 
 PROCEDURE = WorkerProcedure(
-    DESCRIPTOR, workload.MemoryRun, ROLES, protocol,
+    DESCRIPTOR, workload.MemoryRun, ROLES,
     settings={'settle_seconds': measurement.SETTLE_SECONDS, 'samples': measurement.SAMPLES,
               'max_delay_ns': measurement.MAX_DELAY_NS,
               'scope': 'whole-worker MemFree estimate including runtime and background activity'},

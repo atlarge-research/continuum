@@ -9,7 +9,7 @@ from modules.benchmarks import execution
 from modules.benchmarks.analysis import require
 from modules.benchmarks.kube_sleep_runtime import WorkerProcedure
 from modules.benchmarks.kube_startup import timing, workload
-from modules.benchmarks.kube_startup.descriptor import DESCRIPTOR, protocol
+from modules.benchmarks.kube_startup.descriptor import DESCRIPTOR
 from modules.benchmarks.mem_usage import admission, membership
 from modules.runtime_dispatch import BenchmarkRuntime
 
@@ -63,7 +63,7 @@ def finalize_result(completion):
 
 
 PROCEDURE = WorkerProcedure(
-    DESCRIPTOR, workload.StartupRun, ROLES, protocol,
+    DESCRIPTOR, workload.StartupRun, ROLES,
     settings={'settle_seconds': timing.SETTLE_SECONDS, 'max_polls': timing.MAX_POLLS,
               'poll_seconds': timing.POLL_SECONDS, 'deadline_seconds': timing.DEADLINE_SECONDS,
               'ready_seconds': READY_SECONDS, 'verify_seconds': VERIFY_SECONDS,

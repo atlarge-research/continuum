@@ -22,15 +22,17 @@ class KataWorker(Worker):
     def __init__(self, run, pods, pause=PAUSE):
         super().__init__(run, pods, pause)
         self.table = b'TASK PID STATUS\n'
-        self.fc = run.runtime == 'kata-fc'
-        self.configuration = fc.CONFIG if self.fc else qemu.CONFIG
+        self.devmapper = run.snapshotter == 'devmapper'
+        self.configuration = fc.CONFIG if run.runtime == 'kata-fc' else qemu.CONFIG
+        if run.runtime == 'kata-qemu' and self.devmapper:
+            self.configuration += b'sandbox_cgroup_only=true\n'
         self.devices = 0
         self.native = []
         engine = 'io.containerd.'+run.runtime+'.v2'
         routes = self.config['config']['containerd']['runtimes']
         routes['kata-qemu'] = {'runtimeType': qemu.KATA, 'snapshotter': ''}
         routes[run.runtime] = {'runtimeType': engine, 'options': None,
-            'snapshotter': 'devmapper' if self.fc else '', 'runtimePath': '',
+            'snapshotter': 'devmapper' if self.devmapper else '', 'runtimePath': '',
             'runtimeEngine': '', 'runtimeRoot': '', 'baseRuntimeSpec': ''}
         worker = SimpleNamespace(warming=False, runtime=run.runtime, reference=run.reference,
                                  hosts={'worker': SimpleNamespace(uuid=run.boot)})
@@ -53,7 +55,7 @@ class KataWorker(Worker):
     def drift(self, *args, **kwargs):
         response = self.command(*args, **kwargs)
         if len(self.batches) == 1:
-            if self.fc:
+            if self.devmapper:
                 self.devices = 0
             else:
                 self.configuration = qemu.CONFIG+b'\n'
@@ -61,14 +63,16 @@ class KataWorker(Worker):
 
     def command(self, guest, arguments, *, payload=None, timeout=30):
         run = self.run
-        program = (devmapper.batch_program(run.software_owner, run.worker.uuid)
-                   if self.fc else (kata.trace.BINDINGS,))
+        program = (kata.trace.BINDINGS,)
+        if self.devmapper:
+            program = devmapper.batch_program(run.software_owner, run.worker.uuid,
+                                              runtime=run.runtime)
         python = ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c')
         if guest is run.worker and arguments == python+program and timeout == 45:
             cids = decode_json(payload)['cids']
             self.batches.append(cids)
             data = [self.rows[cid] for cid in cids]
-            if self.fc:
+            if self.devmapper:
                 owner = SimpleNamespace(kata=SimpleNamespace(owner=run.software_owner))
                 doc, _, self.native = fc.firecracker_batch(owner, guest, data, start=self.devices)
                 self.devices += len(data)

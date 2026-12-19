@@ -51,7 +51,6 @@ class WorkerProcedure:
     descriptor: ModuleDescriptor
     run_type: type[CachedRun]
     roles: tuple[str, ...]
-    protocol: Callable
     settings: dict
     measure: Callable
     summarize: Callable
@@ -77,11 +76,17 @@ class WorkerProcedure:
         """Reject unsupported shapes before infrastructure effects."""
         self.planned_scope(prepared.experiment, prepared.plan)
 
-    def prepare(self, run, pause):
+    def options(self, experiment):
+        """Use only the workload fields admitted by this benchmark's descriptor."""
+        resolved = self.descriptor.resolve_options(experiment.benchmark.config,
+                                                   self.descriptor.name, 'config')
+        return {key: value for key, value in resolved.items() if key != 'image_pins'}
+
+    def prepare(self, run, pause, options):
         """Retain the original requests and check the worker before submitting either Job."""
         run.pause = pause
         run.save('protocol.json', canonical_json({
-            'options': self.protocol(run.runtime), 'warmup': run.request,
+            'options': options, 'warmup': run.request,
             'measured': run.job(warmup=False),
             'pause': pause, **self.settings}))
         admission.headroom(run, pause, 'initial-capacity.json')
@@ -114,12 +119,12 @@ class WorkerProcedure:
         images, placements, options = (), (), {}
         status, removal, removal_detail = 'invalid_input', 'not_started', None
         try:
-            options = self.protocol(experiment.benchmark.config['runtime'])
+            options = self.options(experiment)
             run, pause, declaration, image = self._worker_run(
                 experiment, plan, deployment, staged, forwards=forwards, directory=directory)
             worker = run.worker
             status = 'launch_failed'
-            proof, observed = self.prepare(run, pause)
+            proof, observed = self.prepare(run, pause, options)
             images = ({'role': 'worker', 'vm_id': worker.vm_id,
                        'source_ref': declaration.source_ref,
                        'manifest_digest': image.identity.manifest_digest,

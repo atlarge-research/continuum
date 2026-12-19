@@ -1,0 +1,36 @@
+---
+schema_version: 1
+kind: ContinuumExperiment
+use:
+  environment: kata-study-local
+  software: kata-study-kata-qemu-devmapper-local
+run:
+  targets: [infrastructure, software, benchmark]
+infrastructure:
+  clusters:
+    - id: cloud
+      tier: cloud
+      resources:
+        vms:
+          count: 2
+          spec:
+            cores: 8
+            memory_gb: 64
+            cpu_quota: 1.0
+  network:
+    emulation: false
+benchmark:
+  id: r07-start-strong-kata-qemu-devmapper-w1
+  type: kube_startup
+  assign_to:
+    match:
+      tier: cloud
+  config:
+    runtime: kata-qemu
+    runtime_filesystem: devmapper
+    pods: 100
+    sleep_time: 180
+    image_pins:
+      worker:
+        source_ref: docker.io/ansk/empty@sha256:6181dfc23f99fb9e93371dc9d0c0b7435fad443841fac0e41015384a0ded2bcd
+        config_digest: sha256:d9869655e7432b103950a9338d47741e998815a6f1b500a7eaca71ae9a559c69
