@@ -4,8 +4,8 @@ import importlib.util
 from io import BytesIO
 from pathlib import Path
 
-from input.configuration.runtime_receipt import canonical_json, decode_json
-from modules.benchmarks.analysis import require, sha
+from input.configuration.runtime_receipt import canonical_json
+from modules.benchmarks.analysis import require
 from modules.benchmarks.wasm_memory import replay
 from projects import kube_results
 
@@ -16,7 +16,7 @@ results = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(results)
 analysis = results.analysis
 FIGURES = {10: '8', 400: '9'}
-LIMITATION = 'r12-shim-wasmer-pods400'
+LIMITATION = results.LIMITATION
 
 
 def read_case(directory):
@@ -35,35 +35,12 @@ def analyze(directories):
     """Select one run per arm. Only the absent 400-Pod shim/Wasmer cell may stay empty."""
     paths = tuple(directories)
     require(len(paths) in (8, 9), 'Expected one R12 startup cohort')
-    raw = (PROJECT/'cases.json').read_bytes()
-    catalog = analysis.load_catalog(decode_json(raw))
     rows = [read_case(path) for path in paths]
     count = rows[0]['pods']
-    labels = [r['id'] for r in catalog['cases'] if r['pods'] == count]
-    by_case = {r['case']: r['run_id'] for r in rows}
-    missing = set(labels)-by_case.keys()
-    require(len(by_case) == len(rows) and by_case.keys() <= set(labels)
-            and missing <= {LIMITATION}, 'Incomplete, mixed or repeated R12 startup cases')
-    for key in ('run_id', 'workspace_sha256'):
-        require(len({r[key] for r in rows}) == len(rows), f'Reused R12 {key}')
-    for key in ('guest_uuids', 'boot_ids', 'node_uids'):
-        require(len({v for r in rows for v in r[key]}) == 2*len(rows), f'Reused R12 {key}')
-    for key in ('host_sha256', 'common_software_sha256', 'guest_versions'):
-        require(all(r[key] == rows[0][key] for r in rows), f'R12 {key} differ')
     return {
+        **results.cohort(rows, pods=count), 'figure': FIGURES[count], 'pods': count,
         'scope': 'Submission to the last original Hello. One observation per available arm.',
-        'scientific_qualified': False, 'continuous_coverage': False,
-        'physical_placement_verified': False, 'teardown_independently_verified': False,
-        'catalog_sha256': sha(raw), 'figure': FIGURES[count], 'pods': count,
-        'cases': [{'case': case, 'run_id': by_case.get(case)} for case in labels],
-        'runs': {r['run_id']: r for r in rows},
     }
-
-
-def _label(arm):
-    runtime, engine = arm.split('-')
-    name = {'wamr': 'WAMR', 'wasmedge': 'WasmEdge'}.get(engine, engine.capitalize())
-    return f'{runtime} / {name}'
 
 
 def _figure(report):
@@ -78,7 +55,7 @@ def _figure(report):
     fig.text(0.055, 0.85, title, size=17, weight='bold', color='#203247')
     fig.text(0.81, 0.794, 'Bounds (s)', size=9, weight='bold', color='#33455b')
     axis = fig.add_axes([0.245, 0.25, 0.54, 0.53])
-    labels = [_label(arm) for arm in analysis.ARMS]
+    labels = [results.label(arm) for arm in analysis.ARMS]
     axis.set_yticks(range(len(labels)), labels, size=9)
     axis.tick_params(axis='both', length=0, pad=6, colors='#33455b')
     axis.tick_params(axis='x', labelsize=9)

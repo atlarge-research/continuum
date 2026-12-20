@@ -14,7 +14,7 @@ import re
 from types import SimpleNamespace
 
 from modules.benchmarks import result_bundle
-from modules.benchmarks.image_classification.resources import _quantity
+from modules.benchmarks.kubernetes_metrics import positive_quantity
 from modules.benchmarks.wasm_memory import (
     memory_clock, memory_membership, memory_operands, metrics_producer,
 )
@@ -122,7 +122,7 @@ def _equivalent_matches(candidates):
 
 
 def _quantity_value(text):
-    return Fraction(0) if text == '0' else _quantity(text)
+    return Fraction(0) if text == '0' else positive_quantity(text)
 
 
 def _selected_points(row, scrapes):

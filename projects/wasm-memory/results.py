@@ -9,7 +9,7 @@ import yaml
 
 from input.configuration.image_requirements import local_oci_archive_path
 from input.configuration.resolved_experiment import SourceIdentity
-from input.configuration.runtime_receipt import canonical_json
+from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.yaml_io import load_yaml_source
 from modules.benchmarks.analysis import require, sha
 from projects import kube_results
@@ -19,6 +19,7 @@ PROJECT = Path(__file__).resolve().parent
 _SPEC = importlib.util.spec_from_file_location('r12_analysis', PROJECT/'analysis.py')
 analysis = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(analysis)
+LIMITATION = 'r12-shim-wasmer-pods400'
 
 def _local_experiment(document, sources, image):
     """Allow the explicit sibling profiles and the Python controls' pinned OCI locator."""
@@ -105,3 +106,34 @@ def verified_case(inputs, nodes):
         'common_software_sha256': sha(canonical_json(kube_results.portable_software(settings))),
         **_guests(inputs, nodes, settings),
     }
+
+
+def cohort(rows, *, pods=None):
+    """Match one setting per available case across the selected densities."""
+    raw = (PROJECT/'cases.json').read_bytes()
+    catalog = analysis.load_catalog(decode_json(raw))
+    labels = [r['id'] for r in catalog['cases'] if pods is None or r['pods'] == pods]
+    by_case = {r['case']: r['run_id'] for r in rows}
+    missing = set(labels)-by_case.keys()
+    require(len(by_case) == len(rows) and by_case.keys() <= set(labels)
+            and missing <= {LIMITATION}, 'Incomplete, mixed or repeated R12 cases')
+    for key in ('run_id', 'workspace_sha256'):
+        require(len({r[key] for r in rows}) == len(rows), f'Reused R12 {key}')
+    for key in ('guest_uuids', 'boot_ids', 'node_uids'):
+        require(len({v for r in rows for v in r[key]}) == 2*len(rows), f'Reused R12 {key}')
+    for key in ('host_sha256', 'common_software_sha256', 'guest_versions'):
+        require(all(r[key] == rows[0][key] for r in rows), f'R12 {key} differ')
+    return {
+        'scientific_qualified': False, 'continuous_coverage': False,
+        'physical_placement_verified': False, 'teardown_independently_verified': False,
+        'catalog_sha256': sha(raw),
+        'cases': [{'case': case, 'run_id': by_case.get(case)} for case in labels],
+        'runs': {r['run_id']: r for r in rows},
+    }
+
+
+def label(arm):
+    """Display the runtime path and its engine or control workload."""
+    runtime, engine = arm.split('-')
+    name = {'wamr': 'WAMR', 'wasmedge': 'WasmEdge'}.get(engine, engine.capitalize())
+    return f'{runtime} / {name}'

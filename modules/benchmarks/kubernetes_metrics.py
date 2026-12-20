@@ -1,9 +1,44 @@
-"""Acquire one complete NodeMetrics response for the requested workers."""
+"""Read Kubernetes worker metrics and decode resource quantities exactly."""
 
+from fractions import Fraction
 import math
+import re
 import time
 
 from input.configuration.runtime_receipt import decode_json
+
+
+_QUANTITY = re.compile(
+    r"([+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,2})?)"
+    r"(Ki|Mi|Gi|Ti|Pi|Ei|n|u|m|k|K|M|G|T|P|E)?"
+)
+_SCALES = {"": Fraction(1), "n": Fraction(1, 10**9), "u": Fraction(1, 10**6),
+           "m": Fraction(1, 1000), "k": Fraction(1000), "K": Fraction(1000)}
+_SCALES.update({suffix: Fraction(1000**power)
+                for power, suffix in enumerate(("M", "G", "T", "P", "E"), 2)})
+_SCALES.update({suffix: Fraction(1024**power)
+                for power, suffix in enumerate(("Ki", "Mi", "Gi", "Ti", "Pi", "Ei"), 1)})
+
+
+def positive_quantity(value):
+    """Read an exact positive core or byte quantity within the supported int64 limit."""
+    if not isinstance(value, str) or len(value) > 128:
+        raise ValueError("resources: expected a bounded Kubernetes quantity string")
+    match = _QUANTITY.fullmatch(value)
+    if match is None:
+        raise ValueError("resources: unsupported Kubernetes quantity representation")
+    number = Fraction(match[1]) * _SCALES[match[2] or ""]
+    if not 0 < number <= 2**63 - 1:
+        raise ValueError("resources: quantity outside the supported positive int64 range")
+    return number
+
+
+def metric_quantity(value):
+    """Also accept zero measurements with native metric units."""
+    if isinstance(value, str) and len(value) <= 128 and re.fullmatch(
+            r'0+(?:\.0+)?(?:n|u|m|Ki|Mi|Gi|Ti|K|M|G|T)?', value):
+        return Fraction(0)
+    return positive_quantity(value)
 
 
 def _remaining(deadline, clock):

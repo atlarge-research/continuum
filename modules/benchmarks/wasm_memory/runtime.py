@@ -21,12 +21,11 @@ from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.runtime_receipt import canonical_json
 from input.configuration.descriptor_discovery import ModuleKind
 from modules.benchmarks import analysis, execution
-from modules.benchmarks.kubernetes_metrics import read_worker_metrics
+from modules.benchmarks.kubernetes_metrics import positive_quantity, read_worker_metrics
 from modules.benchmarks.empty import trace as raw_trace
 from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
-from modules.benchmarks.image_classification.resources import _quantity
 
 from modules.benchmarks.wasm_memory import dense_capacity, memory_clock, memory_membership
 from modules.benchmarks.wasm_memory import metrics_producer, startup_clock
@@ -2124,9 +2123,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     'dense worker does not expose the admitted 500-Pod /22 capacity')
         require(int(allocated['pods'])-len(active) >= self.count,
                 'insufficient current worker Pod slots')
-        totals = {'cpu': _quantity('15m')*self.count, 'memory': _quantity('200Mi')*self.count}
+        totals = {'cpu': positive_quantity('15m')*self.count,
+                  'memory': positive_quantity('200Mi')*self.count}
         def quantity(value):
-            return 0 if str(value) == '0' else _quantity(str(value))
+            return 0 if str(value) == '0' else positive_quantity(str(value))
         for pod in active:
             spec = pod['spec']
             for resource in totals:
@@ -2136,10 +2136,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                     resource, '0')) for container in spec.get('initContainers', [])] or [0])
                 totals[resource] += max(regular, initial)+quantity(
                     spec.get('overhead', {}).get(resource, '0'))
-        require(all(_quantity(allocated[key]) >= value for key, value in totals.items()),
+        require(all(positive_quantity(allocated[key]) >= value for key, value in totals.items()),
                 'insufficient current allocatable CPU/memory request headroom')
         available, = re.findall(r'^MemAvailable:\s+([0-9]+) kB$', memory, re.MULTILINE)
-        require(int(available)*1024 >= _quantity('200Mi')*self.count,
+        require(int(available)*1024 >= positive_quantity('200Mi')*self.count,
                 'insufficient current available memory for dense requests')
         if self.dense_400:
             conditions = {row['type']: row['status'] for row in node['status']['conditions']}

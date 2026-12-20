@@ -1,7 +1,6 @@
 """Authenticate R04 Kubernetes and guest OS resource observations offline."""
 
 import csv
-from fractions import Fraction
 import io
 import re
 from types import SimpleNamespace
@@ -13,7 +12,7 @@ from modules.benchmarks.empty_kata.timing_inputs import (
     RESOURCE_CLOCK_KIND, RESOURCE_CLOCK_ROLE, RESOURCE_CUTOFF_NS, RESOURCE_KINDS,
     RESOURCE_READ_LIMIT, RESOURCE_STREAM_LIMIT, RESOURCE_TIMEOUT_KIND, RESOURCE_TIMEOUT_LIMIT,
     Resources, full_population)
-from modules.benchmarks.image_classification.resources import _quantity
+from modules.benchmarks.kubernetes_metrics import metric_quantity
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.benchmarks import analysis
 
@@ -673,20 +672,12 @@ def os_resource_csv(coverage, artifacts):
     return out.getvalue()
 
 
-def _metric_quantity(value):
-    """Allow the native zero case alongside the existing exact positive parser."""
-    if isinstance(value, str) and len(value) <= 128 and re.fullmatch(
-            r'0+(?:\.0+)?(?:n|u|m|Ki|Mi|Gi|Ti|K|M|G|T)?', value):
-        return Fraction(0)
-    return _quantity(value)
-
-
 def _metrics_export_values(native):
     stamp = native['timestamp_ns']
     start, end = analysis.metrics_interval(native)
     cpu, memory = (native['usage'][key] for key in ('cpu', 'memory'))
-    millicores = _metric_quantity(cpu)*1000
-    mib = _metric_quantity(memory)/1024**2
+    millicores = metric_quantity(cpu)*1000
+    mib = metric_quantity(memory)/1024**2
     return (native['timestamp'], stamp, end, native['window'], start, end, cpu,
             millicores.numerator, millicores.denominator, memory, mib.numerator, mib.denominator,
             'true' if native['advancing'] else 'false')

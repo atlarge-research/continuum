@@ -1,9 +1,11 @@
 """Read the matched inputs to an R12 development memory comparison."""
 
+from fractions import Fraction
 import importlib.util
 from pathlib import Path
 
-from modules.benchmarks.analysis import require
+from modules.benchmarks.analysis import require, timestamp
+from modules.benchmarks.kubernetes_metrics import metric_quantity
 from modules.benchmarks.wasm_memory import dense_memory_replay, memory_operands, runtime
 
 
@@ -72,3 +74,45 @@ def read_case(directory):
         'scientific_qualified': False, 'continuous_coverage': False,
         'producer_clock_qualified': False,
     }
+
+
+def _mean(values):
+    samples = tuple(values)
+    return sum(samples, Fraction())/len(samples)
+
+
+def _metrics(records):
+    # Replay already rejects conflicting source identities and non-advancing series.
+    values = {timestamp(r['timestamp']): r['memory_quantity'] for r in records}
+    return _mean(metric_quantity(value) for value in values.values())
+
+
+def measurements(run):
+    """Use joint attempts only. Return exact signed MiB per application container."""
+    baseline, loaded = (run['phases'][name]['joint'] for name in ('baseline', 'loaded'))
+    free_before, free_after = (_mean(r['free_bytes']['free'] for r in samples)
+                               for samples in (baseline, loaded))
+    idle, busy = (_metrics(r['node'] for r in samples) for samples in (baseline, loaded))
+    pods = _mean(_metrics(r['pods'][name] for r in loaded) for name in run['pod_uids'])
+    scale = run['pods']*1024**2
+    return {'linux': (free_before-free_after)/scale, 'kubernetes': (busy-idle)/scale,
+            'pod_metrics': pods/1024**2}
+
+
+def analyze(directories):
+    """Compare the preselected development observations. Preserve the missing cell."""
+    paths = tuple(directories)
+    require(len(paths) == 26, 'Expected one R12 stock result for each of the 26 available cases')
+    rows = [read_case(path) for path in paths]
+    report = results.cohort(rows)
+    by_arm = {arm: [] for arm in results.analysis.ARMS}
+    for run in rows:
+        values = measurements(run)
+        by_arm[run['arm']].append(values)
+        run['measurements'] = {key: float(value) for key, value in values.items()}
+    means = {arm: {key: float(_mean(row[key] for row in values))
+                   for key in ('linux', 'kubernetes')} if len(values) == 3 else None
+             for arm, values in by_arm.items()}
+    return {**report, 'density_means': means, 'unit': 'MiB per container',
+            'scope': 'Discrete stock readings. One observation per available case.',
+            'producer_clock_qualified': False}

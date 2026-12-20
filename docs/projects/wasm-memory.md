@@ -140,10 +140,18 @@ Use only jointly enclosed attempts under the provisional clock bounds. The [Metr
 
 For Figures 3–7 and 10 use arithmetic means of bytes within each phase. Divide the following signed differences by the number of original bound containers and by 1,048,576 to report MiB per container.
 
-- For Kubernetes subtract the idle mean of worker NodeMetrics memory usage from its loaded mean.
+- For Kubernetes subtract the idle mean of the worker’s [memory working set](https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/#memory) from its loaded mean. Use NodeMetrics for both.
 - For Linux subtract the loaded mean of the worker’s `free --bytes` free column from its idle mean.
 
 Both measures include background activity. Separately average the loaded PodMetrics memory values within each application container, then give each container equal weight. For Figure 10 weight each of the three densities equally. Show an incomplete series as missing and retain the available density values. Never fill gaps with zero.
+
+To generate Figures 3–7 and 10, set the Bash array `runs` to the 26 selected memory result directories. Use a new `output` outside those directories.
+
+```bash
+PYTHONPATH=. python3 projects/wasm-memory/memory_figures.py --output-dir "$output" "${runs[@]}"
+```
+
+Keep the six PDFs with `analysis.json`. The file includes the run and input identities, attempt selections, quantities and signed estimates. The missing case and its incomplete Figure 10 mean are null. Retain the original results and source revisions with the selection.
 
 The [archived collector](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubecontrol/cloud/resource_usage.py#L87-L110) read Node metrics and restricted Pod metrics to `kube-system`. Its [Linux counterpart](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/resource_manager/kubecontrol/cloud/resource_usage_os.py#L122-L156) kept used percentage and free memory. A [separate procedure](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/application/mem_usage/mem_usage.py#L119-L144) divided the change in free memory by replicas. The archived Wasm configurations selected `empty`, so the [separate execution path](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/application/application.py#L294-L295) cannot establish the formula behind the published figures. Historical normalization, timing and repetitions remain uncertain.
 

@@ -4,6 +4,8 @@
 import importlib.util
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.wasm_memory import dense_memory_replay, replay
@@ -15,6 +17,9 @@ PROJECT = Path(__file__).resolve().parents[3]/'projects/wasm-memory'
 SPEC = importlib.util.spec_from_file_location('r12_memory', PROJECT/'memory_results.py')
 study = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(study)
+PLOT = importlib.util.spec_from_file_location('r12_plots', PROJECT/'memory_figures.py')
+figures = importlib.util.module_from_spec(PLOT)
+PLOT.loader.exec_module(figures)
 
 
 def _path(root, mode='local'):
@@ -98,3 +103,159 @@ class MemoryResultTests(native.DenseReplayCase):
                         self.assertEqual(dense_memory_replay.replay(path)['holds'], [])
                         with self.assertRaisesRegex(ValueError, 'object version'):
                             study.read_case(path)
+
+
+_MIB = 1024**2
+
+
+def _reading(second, amount):
+    return {'timestamp': f'2026-11-26T00:00:{second:02d}Z', 'window': '5s',
+            'memory_quantity': amount}
+
+
+def _operands():
+    idle = [{'attempt': i, 'free_bytes': {'free': value*_MIB}, 'node': _reading(i, '6Mi')}
+            for i, value in [(1, 21), (3, 19)]]
+    loaded = []
+    for i, (free, node_time, node, first, second) in enumerate((
+            (22, 3, '0', 0, (1, 1)), (24, 3, '0', 3, (1, 1)), (26, 5, '8Mi', 6, (2, 7))), 1):
+        loaded.append({'attempt': i+1, 'free_bytes': {'free': free*_MIB},
+                       'node': _reading(node_time, node),
+                       'pods': {'a': _reading(i, f'{first*1024}Ki'),
+                                'b': _reading(second[0], f'{second[1]}Mi')}})
+    return {'pods': 2, 'pod_uids': {'a': 'x', 'b': 'y'},
+            'phases': {'baseline': {'joint': idle}, 'loaded': {'joint': loaded}}}
+
+
+def _rows():
+    rows = []
+    for arm in study.results.analysis.ARMS:
+        for count in (10, 100, 400):
+            case = f'r12-{arm}-pods{count:03d}'
+            if case == 'r12-shim-wasmer-pods400':
+                continue
+            row = _operands()
+            row.update(case=case, arm=arm, pods=count, run_id=case+'-run',
+                       workspace_sha256=case+'-path', host_sha256='local',
+                       guest_versions={'kernelVersion': 'same'}, common_software_sha256='stock',
+                       guest_uuids=[case+'-a', case+'-b'], boot_ids=[case+'-c', case+'-d'],
+                       node_uids=[case+'-e', case+'-f'])
+            for i in range(2, count):
+                name = f'pod-{i}'
+                row['pod_uids'][name] = name
+                for sample in row['phases']['loaded']['joint']:
+                    sample['pods'][name] = sample['pods']['a' if i % 2 == 0 else 'b']
+            rows.append(row)
+    return rows
+
+
+class MemoryComparisonTests(unittest.TestCase):
+    """Distinguish measurements, repeated queries and missing cells."""
+
+    def test_signed_means_and_each_pod_receive_equal_weight(self):
+        values = study.measurements(_operands())
+        self.assertEqual(values['kubernetes'], -1)
+        self.assertEqual(values['linux'], -2)
+        self.assertEqual(values['pod_metrics'], 3.5)
+
+    def test_duplicate_timestamps_do_not_discard_a_linux_acquisition(self):
+        run = _operands()
+        loaded = run['phases']['loaded']['joint']
+        loaded[1]['free_bytes']['free'] = 12*_MIB
+        values = study.measurements(run)
+        self.assertEqual(values['linux'], 0)
+        self.assertEqual(values['kubernetes'], -1)
+        loaded[2]['node']['memory_quantity'] = '12Mi'
+        self.assertEqual(study.measurements(run)['kubernetes'], 0)
+
+    def test_replayed_memory_quantities_preserve_fractional_and_zero_units(self):
+        for text, expected in [('1.5Mi', 1572864), ('2K', 2000), ('1.25M', 1250000),
+                               ('0.5', 0.5), ('0.0Mi', 0), ('0Ki', 0)]:
+            with self.subTest(quantity=text):
+                self.assertEqual(study._metrics([_reading(1, text)]), expected)
+        for text in ['1KiB', '0unknown', '0'*129, str(2**63)]:
+            with self.subTest(quantity=text), self.assertRaises(ValueError):
+                study._metrics([_reading(1, text)])
+
+    def test_equal_density_weights_and_missing_cell_in_catalog_order(self):
+        rows = _rows()
+        with patch.object(study, 'read_case', side_effect=lambda r: r):
+            report = study.analyze(rows)
+            self.assertEqual(canonical_json(report), canonical_json(study.analyze(reversed(rows))))
+        self.assertEqual(len(report['runs']), 26)
+        self.assertEqual(len(report['cases']), 27)
+        self.assertFalse(report['scientific_qualified'] or report['continuous_coverage'])
+        self.assertEqual(report['unit'], 'MiB per container')
+        missing = [cell for cell in report['cases'] if cell['run_id'] is None]
+        self.assertEqual(missing, [{'case': 'r12-shim-wasmer-pods400', 'run_id': None}])
+        self.assertIsNone(report['density_means']['shim-wasmer'])
+        for arm, pair in report['density_means'].items():
+            if arm != 'shim-wasmer':
+                self.assertEqual(pair, {'kubernetes': -0.075, 'linux': -0.15})
+        for row in rows:
+            expected = {'kubernetes': -2/row['pods'], 'linux': -4/row['pods'], 'pod_metrics': 3.5}
+            self.assertEqual(report['runs'][row['run_id']]['measurements'], expected)
+
+    def test_incomplete_or_incompatible_matrix_cannot_supply_a_comparison(self):
+        rows = _rows()
+        with patch.object(study, 'read_case', side_effect=lambda r: r):
+            for invalid in [rows[:-1], [rows[1], *rows[1:]], rows+[rows[0]],
+                            [{**rows[0], 'case': 'r12-shim-wasmer-pods400'}, *rows[1:]],
+                            [{**rows[0], 'host_sha256': 'another'}, *rows[1:]],
+                            [{**rows[0], 'boot_ids': rows[1]['boot_ids']}, *rows[1:]]]:
+                with self.assertRaises(ValueError):
+                    study.analyze(invalid)
+
+
+class MemoryFigureTests(unittest.TestCase):
+    """Match the paper's panel assignments and keep absent data out of the plot."""
+
+    def test_exact_arm_and_measure_assignments(self):
+        rows = _rows()
+        with patch.object(study, 'read_case', side_effect=lambda r: r):
+            report = study.analyze(rows)
+        arms = study.results.analysis.ARMS
+        for i, arm in enumerate(arms):
+            for run in report['runs'].values():
+                if run['arm'] == arm:
+                    run['measurements'] = {'linux': i+10, 'kubernetes': i}
+        for number, indices, offset in [('3', (0, 1, 2, 3), 0), ('4', (0, 1, 2, 3), 10),
+                                        ('5', (0, 4, 5, 6), 10), ('6', (0, 7, 8), 0),
+                                        ('7', (0, 7, 8), 10)]:
+            panel = figures.series(report, number)
+            self.assertEqual(list(panel), ['10 Pods', '100 Pods', '400 Pods'])
+            for label, series in panel.items():
+                expected = [None if label == '400 Pods' and i == 5 else i+offset for i in indices]
+                self.assertEqual(series, expected)
+        means = figures.series(report, '10')
+        self.assertEqual(means['Kubernetes'], [-0.075]*5+[None]+[-0.075]*3)
+        self.assertEqual(means['Linux'], [-0.15]*5+[None]+[-0.15]*3)
+        for number, count in [('5', 1), ('10', 2)]:
+            axis, = figures._figure(report, number).axes
+            self.assertEqual(sum(t.get_text() == 'Missing' for t in axis.texts), count)
+
+    def test_all_panels_share_the_same_selection_and_preserve_existing_results(self):
+        with TemporaryDirectory() as tmp:
+            paths = {Path(tmp)/r['case']: r for r in _rows()}
+            for path in paths:
+                path.mkdir()
+            first, second = Path(tmp)/'first', Path(tmp)/'second'
+            with patch.object(figures.memory, 'read_case', side_effect=paths.__getitem__):
+                figures.render(paths, first)
+                figures.render(reversed(paths), second)
+                with self.assertRaises(FileExistsError):
+                    figures.render(paths, first)
+                with self.assertRaises(ValueError):
+                    figures.render(paths, next(iter(paths))/'output')
+            files = {f.name: f.read_bytes() for f in first.iterdir()}
+            pdfs = {f'figure-{i}.pdf' for i in (3, 4, 5, 6, 7, 10)}
+            self.assertEqual(files.keys(), pdfs | {'analysis.json'})
+            self.assertEqual(files, {f.name: f.read_bytes() for f in second.iterdir()})
+            self.assertTrue(all(files[name].startswith(b'%PDF-') for name in pdfs))
+            self.assertEqual(set(decode_json(files['analysis.json'])['runs']),
+                             {r['run_id'] for r in paths.values()})
+            failed = Path(tmp)/'failed'
+            with patch.object(figures.memory, 'read_case', side_effect=ValueError('held')):
+                with self.assertRaisesRegex(ValueError, 'held'):
+                    figures.render(paths, failed)
+            self.assertFalse(failed.exists())
