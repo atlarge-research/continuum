@@ -85,6 +85,12 @@ def _stack(axis, y, durations, labels, units):
     axis.set_xlim(left=0)
 
 
+def _caption(pods):
+    earlier = sum(bool(p['deployment']['earlier_sync_lines']) for p in pods)
+    return ('Rows follow the successful sync start on each worker. '
+            f'Earlier syncs were logged for {earlier} of {len(pods)} Pods.')
+
+
 def _pdf(run, number, title):
     # pylint: disable=import-outside-toplevel
     from matplotlib.figure import Figure
@@ -100,19 +106,18 @@ def _pdf(run, number, title):
              fontsize=9, color=ink, weight='bold')
     fig.text(.073, .899, title+'    ·    100 Pods on two workers', size=16, weight='bold',
              color='#203247')
-    fig.text(.073, .866, 'Each row follows one Pod across panels. Order within each worker '
-                         'follows the first kubelet marker.', fontsize=9, color=ink)
+    fig.text(.073, .866, _caption(pods), fontsize=9, color=ink)
     owner = _axis(fig, .073, .283 if separate else .39, 'Owner  /  since submission')
     owner.set_yticks([1, 25, 50, 55, 79, 104], ['1', '25', '50']*2)
     owner.set_ylabel('Pod rank     ·     worker 1 below, worker 2 above', color=ink, fontsize=9)
-    for key, name, color in [('0500', 'First kubelet marker', '#22688a'),
+    for key, name, color in [('0500', 'Successful sync start', '#22688a'),
                              ('application', 'Application log', '#ad4d25')]:
         bounds = [p['deployment']['elapsed'][key] for p in pods]
         owner.hlines(y, [b['lower_ns']/1e9 for b in bounds], [b['upper_ns']/1e9 for b in bounds],
                      label=name, color=color, lw=2.1, capstyle='round')
     owner.axvline(0, lw=.7, color='#81909e')
     deployment = _axis(fig, .388 if separate else .52, .28 if separate else .44,
-                       'Worker  /  since first marker')
+                       'Worker  /  since sync start')
     intervals = []
     for pod in pods:
         values = [pod['deployment']['wall_ns'][key] for key in _DEPLOYMENT]

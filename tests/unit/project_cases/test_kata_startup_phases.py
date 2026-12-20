@@ -88,6 +88,20 @@ class KubeletStagesTests(unittest.TestCase):
         self.assertEqual(result['one']['lines']['0504'], 11)
         self.assertEqual(result['two']['lines']['container_start_result'], 22)
         self.assertEqual(result['one']['sync_id'], 30)
+        self.assertEqual(result['one']['earlier_sync_lines'], [2])
+        self.assertEqual(result['two']['earlier_sync_lines'], [])
+
+    def test_prior_starts_use_journal_order_and_the_same_uid(self):
+        old = _cycle(sync=26, origin=1)[:2]
+        old[1]['resource_version'] = '69'
+        foreign = dict(_cycle(sync=27, origin=10)[1], pod_uid='previous')
+        prior = _cycle(sync=28, origin=20)[1]
+        unbound = _cycle(sync=29, origin=30)[1]
+        del unbound['pod_uid']
+        rows = old+[foreign, prior, unbound]+_cycle()+_cycle(sync=31, origin=200)[:2]
+        stage = _stages(rows)['one']
+        self.assertEqual(stage['earlier_sync_lines'], [2, 4])
+        self.assertEqual(stage['wall_ns']['0500'], 100)
 
     def test_worker_and_initial_attempt(self):
         for options in ({'boot': '0'*32}, {'pid': 11}, {'klog': 13}):
@@ -222,6 +236,7 @@ class BreakdownTests(unittest.TestCase):
                     for rank, pod in enumerate(worker['pods'].values(), 1):
                         self.assertEqual(rank, pod['worker_rank'])
                         self.assertEqual(rank, pod['deployment']['sync_id'])
+                        self.assertEqual(pod['deployment']['earlier_sync_lines'], [])
                         bounds = pod['deployment']['elapsed']
                         self.assertEqual(bounds['0500'], {'lower_ns': -500000300,
                                                           'upper_ns': 700000100})
@@ -295,7 +310,9 @@ def _series():
                 elapsed = {k: {'lower_ns': ns-150000000, 'upper_ns': ns+150000000}
                            for k, ns in wall.items()}
                 values[f'pod-{vm}-{rank}'] = {
-                    'worker_rank': rank, 'deployment': {'wall_ns': wall, 'elapsed': elapsed},
+                    'worker_rank': rank,
+                    'deployment': {'wall_ns': wall, 'elapsed': elapsed,
+                                   'earlier_sync_lines': [2, 4] if rank == 1 else []},
                     'kata': (None if row['runtime'] == 'runc' else
                              {'deltas_us': [140000, rank*25000, 200000, rank*5000]}),
                 }
@@ -325,6 +342,13 @@ class BreakdownPlotTests(unittest.TestCase):
             with patch.object(figures, 'decode_json', return_value=catalog), self.assertRaises(
                     ValueError):
                 figures.analyze(rows)
+
+    def test_caption_counts_pods_once_across_both_workers(self):
+        workers = _series()[0]['breakdown']['workers']
+        pods = [pod for row in workers for pod in row['pods'].values()]
+        caption = figures._caption(pods)
+        self.assertIn('successful sync', caption)
+        self.assertIn('2 of 100 Pods', caption)
 
     def test_stable_render(self):
         with TemporaryDirectory() as tmp:

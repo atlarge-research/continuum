@@ -87,7 +87,8 @@ def _select(rows, uid, cid, sid, syncs):
     ordered = [*times.values(), end.wall_ns]
     require(times['0500'] == start.wall_ns and times['0514'] == stage.wall_ns
             and all(a < b for a, b in zip(ordered, ordered[1:])), 'Kubelet marker order differs')
-    return {'sync_id': sync, 'resource_version': version,
+    earlier = [r.line for r in rows[:first] if r.code == 'sync' and r.body.get('pod_uid') == uid]
+    return {'sync_id': sync, 'resource_version': version, 'earlier_sync_lines': earlier,
             'lines': {r.code: r.line for r in window}, 'wall_ns': times}
 
 
@@ -212,8 +213,7 @@ def _deployment(stage, log, clock, window):
                 'Worker event outside startup interval')
         bounds[marker] = {'lower_ns': event['lower_ns']-origin['after_ns'],
                           'upper_ns': event['upper_ns']-origin['before_ns']}
-    return {'sync_id': stage['sync_id'], 'resource_version': stage['resource_version'],
-            'lines': stage['lines'], 'cri_log': log, 'wall_ns': values, 'elapsed': bounds}
+    return {**stage, 'cri_log': log, 'wall_ns': values, 'elapsed': bounds}
 
 
 def _worker(inputs, placement, streams, measured, with_traces):
