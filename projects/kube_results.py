@@ -1,6 +1,8 @@
-"""Offline Kubernetes inputs shared by projects comparing local QEMU runs."""
+"""Shared offline analysis for local Kubernetes runs on QEMU."""
 
+import argparse
 from copy import deepcopy
+from pathlib import Path
 import re
 
 from input.configuration.image_requirements import local_oci_archive_path
@@ -62,3 +64,42 @@ def guest_versions(builds, release, kube, label):
                     for field in ('kubeletVersion', 'kubeProxyVersion')),
             f'{label} guest versions conflict with the declared platform')
     return versions
+
+
+def output_directory(paths, output_dir):
+    """Keep the new output directory outside every input, including through symlinks."""
+    output = Path(output_dir)
+    target = output.parent.resolve(strict=True)/output.name
+    require(all(not target.is_relative_to(path.resolve(strict=True)) for path in paths),
+            'Choose an output directory outside every result')
+    return target
+
+
+def write_files(target, files):
+    """Create the entire set in a new private directory or remove partial output on error."""
+    target.mkdir(mode=0o700)
+    created = []
+    try:
+        for name, raw in files.items():
+            path = target/name
+            with path.open('xb') as stream:
+                created.append(path)
+                stream.write(raw)
+    except OSError:
+        for path in created:
+            path.unlink()
+        target.rmdir()
+        raise
+
+
+def run_cli(description, count, render):
+    """Read portable result directories and a new output path for the study."""
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument('directories', nargs=count, type=Path, metavar='RESULT')
+    parser.add_argument('--output-dir', type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        render(args.directories, args.output_dir)
+    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
+            ArithmeticError) as error:
+        parser.error(str(error))

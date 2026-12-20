@@ -1,6 +1,5 @@
-"""Common inputs, cohort checks and private output handling for the R07 analyses."""
+"""Common inputs, cohort checks and plots for the R07 analyses."""
 
-import argparse
 import importlib.util
 from io import BytesIO
 from pathlib import Path
@@ -143,32 +142,6 @@ def match_labels(rows, pairs, expected, study):
     return runs, by_label
 
 
-def output_directory(paths, output_dir):
-    """Keep the new output directory outside every input, including through symlinks."""
-    output = Path(output_dir)
-    target = output.parent.resolve(strict=True)/output.name
-    require(all(not target.is_relative_to(path.resolve(strict=True)) for path in paths),
-            'Choose an output directory outside every result')
-    return target
-
-
-def write_files(target, files):
-    """Create the entire set in a new private directory or remove partial output on error."""
-    target.mkdir(mode=0o700)
-    created = []
-    try:
-        for name, raw in files.items():
-            path = target/name
-            with path.open('xb') as stream:
-                created.append(path)
-                stream.write(raw)
-    except OSError:
-        for path in created:
-            path.unlink()
-        target.rmdir()
-        raise
-
-
 # Markers distinguish runtimes in monochrome as well as in colour.
 _SERIES = {
     'runc': ('runc / overlayfs', '#324967', 's'),
@@ -246,17 +219,4 @@ def write_figures(target, data, titles, *, duration_label, interval_note, ratio_
         note = ratio_note if number in ('7.1', '7.2') else interval_note
         files[f'figure-{number}.pdf'] = _pdf(data, number, title, duration_label=duration_label,
                                             note=note, caveat=caveat)
-    write_files(target, files)
-
-
-def run_cli(description, count, render):
-    """Accept the exact number of moved result directories for this study."""
-    parser = argparse.ArgumentParser(description=description)
-    parser.add_argument('directories', nargs=count, type=Path, metavar='RESULT')
-    parser.add_argument('--output-dir', type=Path, required=True)
-    args = parser.parse_args()
-    try:
-        render(args.directories, args.output_dir)
-    except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
-            ArithmeticError) as error:
-        parser.error(str(error))
+    kube_results.write_files(target, files)

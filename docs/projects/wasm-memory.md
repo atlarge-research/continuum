@@ -77,17 +77,17 @@ Run `from modules.benchmarks.wasm_memory import replay` and call [`replay.startu
 
 Use the [startup reader](../../projects/wasm-memory/startup_results.py) from the repository root with complete portable result directories. For Figure 8 supply all nine arms at ten Pods. For Figure 9 supply at least the eight required arms at 400 Pods. Only shim/Wasmer at 400 may be missing. Select the two [timed crun/WAMR pilots](../rework_kickoff.md#r12-coverage) and the first eligible fresh run in launch order for each remaining arm and density. Record every exclusion.
 
-Both selected pilots use `pod_capacity: {max_pods: 500, node_cidr_prefix: 22}`. Keep this setting at both densities, including ten Pods. Before continuing past the first fresh startup run at each density, compare its `host_sha256`, `common_software_sha256` and `guest_versions` with the corresponding crun/WAMR point.
+Both selected pilots use `pod_capacity: {max_pods: 500, node_cidr_prefix: 22}`. Keep this setting at both densities. Before continuing past the first fresh startup run at each density, compare its `host_sha256`, `common_software_sha256` and `guest_versions` with the corresponding crun/WAMR point. From Python, use `runpy.run_path("projects/wasm-memory/startup_results.py")["read_case"](directory)` after importing `runpy`.
 
-```python
-import runpy
+In Bash, put the selected directories for one density in the array `runs`. Set `output` to a new directory outside the results. Run the command once per density with separate output paths.
 
-startup = runpy.run_path("projects/wasm-memory/startup_results.py")
-point = startup["read_case"](directory)
-comparison = startup["analyze"](directories)
+```bash
+PYTHONPATH=. python3 projects/wasm-memory/startup_results.py --output-dir "$output" "${runs[@]}"
 ```
 
-The reader rebuilds the saved lock from the catalog experiment and recorded profiles. It also accepts the deterministic rendering with sibling `environment.yaml` and `software.yaml` profiles and the Python controls’ local OCI archive with the same pinned content. Match the QEMU host identity from the invocation receipt, common software from the lock and guest builds from the final Ready Node list. Require distinct runs, workspaces, guests, boots and Node UIDs. Report both time bounds per observation. These development comparisons do not verify physical CPU placement, independent teardown, continuous occupancy or scientific qualification.
+Keep `analysis.json` with `figure-8.pdf` or `figure-9.pdf`. Labels round the bounds outward to milliseconds. The JSON retains exact nanoseconds. A missing measurement has no mark. Supplying a held run fails the comparison.
+
+The reader rebuilds the saved lock from the catalog experiment and recorded profiles. It also accepts the deterministic rendering with sibling `environment.yaml` and `software.yaml` profiles and the Python controls’ local OCI archive with the same pinned content. Match the QEMU host identity from the invocation receipt, common software from the lock and guest builds from the final Ready Node list. Require distinct runs, workspaces, guests, boots and Node UIDs. Check physical placement, teardown and scientific validity separately. Startup timing cannot establish continuous occupancy.
 
 At 100 Pods, [crun/WasmEdge](../../projects/wasm-memory/r12-crun-wasmedge-pods100.yaml) and [shim/WasmEdge](../../projects/wasm-memory/r12-shim-wasmedge-pods100.yaml) check the oldest Running applications first. Within each batch of up to eight, crun checks mapped libraries after each four-Pod wave. The shim observer joins each application and host shim to its sandbox by PID, start ticks, executable and namespace before reading the initial logs. Keep the 15-second, 1 MiB decoded batch limit and 32 MiB native budget.
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from input.configuration.runtime_receipt import decode_json
 from modules.benchmarks.analysis import require, sha
 from modules.benchmarks.stress.replay import verified_inputs
+from projects import kube_results
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -132,7 +133,7 @@ def analyze(directories):
 def render(directories, output_dir):
     """Render only complete native sets and keep the plots with their exact input data."""
     paths = tuple(map(Path, directories))
-    target = results.output_directory(paths, output_dir)
+    target = kube_results.output_directory(paths, output_dir)
     results.write_figures(
         target, analyze(paths), _TITLES,
         duration_label='Time to observed completion (s)',
@@ -145,4 +146,4 @@ def render(directories, output_dir):
 
 
 if __name__ == '__main__':
-    results.run_cli(__doc__, 15, render)
+    kube_results.run_cli(__doc__, 15, render)

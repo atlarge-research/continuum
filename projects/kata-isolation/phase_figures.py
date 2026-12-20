@@ -7,6 +7,7 @@ from pathlib import Path
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.analysis import require, sha
 from modules.benchmarks.kube_startup.replay import verified_inputs
+from projects import kube_results
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -145,14 +146,14 @@ def _pdf(run, number, title):
 def render(directories, output_dir):
     """Keep the original UID mapping, exact operands and all plots together."""
     paths = tuple(map(Path, directories))
-    target = results.output_directory(paths, output_dir)
+    target = kube_results.output_directory(paths, output_dir)
     data = analyze(paths)
     files = {'analysis.json': canonical_json(data)+b'\n'}
     for number, (_, title) in _FIGURES.items():
         entry = data['figures']['figure_'+number.replace('.', '_')]
         files[f'figure-{number}.pdf'] = _pdf(data['runs'][entry['run_id']], number, title)
-    results.write_files(target, files)
+    kube_results.write_files(target, files)
 
 
 if __name__ == '__main__':
-    results.run_cli(__doc__, 4, render)
+    kube_results.run_cli(__doc__, 4, render)

@@ -212,3 +212,59 @@ class StartupCohortTests(unittest.TestCase):
         for extra in (rows[1], _points(10)[0]):
             with self.assertRaises(ValueError):
                 _cohort([extra, *rows[1:]])
+
+
+class StartupFigureTests(unittest.TestCase):
+    """Check the rendered bounds and the retained one-observation inputs."""
+
+    def test_intervals_and_labels_use_both_limits_in_catalog_order(self):
+        for count in (10, 400):
+            rows = _points(count)
+            # Exact milliseconds and either side of the display boundaries.
+            rows[1]['startup_interval_ns'] = {'lower_ns': 999999999, 'upper_ns': 1200000001}
+            if count == 400:
+                del rows[5]
+            report = _cohort(reversed(rows))
+            axis, = study._figure(report).axes
+            labels = [text.get_text() for text in axis.texts]
+            self.assertEqual(labels[:2], ['1.000–1.200', '0.999–1.201'])
+            self.assertEqual(len(labels), 9)
+            arms = [tick.get_text().lower().replace(' / ', '-') for tick in axis.get_yticklabels()]
+            self.assertEqual(tuple(arms), study.analysis.ARMS)
+            if count == 400:
+                self.assertEqual(labels[5], 'Missing')
+            else:
+                self.assertNotIn('Missing', labels)
+            for line, row in zip(axis.lines, rows, strict=True):
+                y = study.analysis.ARMS.index(row['arm'])
+                bounds = row['startup_interval_ns']
+                self.assertEqual(list(line.get_ydata()), [y, y])
+                self.assertEqual(list(line.get_xdata()),
+                                 [bounds['lower_ns']/1e9, bounds['upper_ns']/1e9])
+
+    def test_reversed_inputs_reproduce_the_same_private_files(self):
+        with TemporaryDirectory() as root:
+            data = {Path(root)/r['run_id']: r for r in _points(400)
+                    if r['case'] != study.LIMITATION}
+            for path in data:
+                path.mkdir()
+            first, second = Path(root)/'first', Path(root)/'second'
+            with patch.object(study, 'read_case', side_effect=data.__getitem__):
+                study.render(data, first)
+                study.render(reversed(data), second)
+                report = study.analyze(data)
+                with self.assertRaises(ValueError):
+                    study.render(data, next(iter(data))/'output')
+                with self.assertRaises(FileExistsError):
+                    study.render(data, first)
+            files = {f.name: f.read_bytes() for f in first.iterdir()}
+            self.assertEqual(set(files), {'analysis.json', 'figure-9.pdf'})
+            self.assertFalse(first.stat().st_mode & 0o077)
+            self.assertTrue(files['figure-9.pdf'].startswith(b'%PDF-'))
+            self.assertEqual(decode_json(files['analysis.json']), report)
+            self.assertEqual(files, {f.name: f.read_bytes() for f in second.iterdir()})
+            failed = Path(root)/'failed'
+            with patch.object(study, 'read_case', side_effect=ValueError('held')):
+                with self.assertRaisesRegex(ValueError, 'held'):
+                    study.render(data, failed)
+            self.assertFalse(failed.exists())

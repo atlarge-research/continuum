@@ -8,6 +8,7 @@ from input.configuration.runtime_receipt import decode_json
 from input.configuration.yaml_io import load_yaml_source
 from modules.benchmarks.analysis import require, sha
 from modules.benchmarks.kube_startup.replay import verified_inputs
+from projects import kube_results
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -120,7 +121,7 @@ def analyze(directories):
 def render(directories, output_dir):
     """Produce all three PDFs and their exact source data together."""
     paths = tuple(map(Path, directories))
-    target = results.output_directory(paths, output_dir)
+    target = kube_results.output_directory(paths, output_dir)
     results.write_figures(
         target, analyze(paths), _TITLES,
         duration_label='Time to first full Running observation (s)',
@@ -132,4 +133,4 @@ def render(directories, output_dir):
 
 
 if __name__ == '__main__':
-    results.run_cli(__doc__, 17, render)
+    kube_results.run_cli(__doc__, 17, render)

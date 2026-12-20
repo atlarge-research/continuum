@@ -9,6 +9,7 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.validation_utils import is_int
 from modules.benchmarks.analysis import integer, read_input, require, sha
 from modules.infrastructure.qemu.cpu_affinity import bandwidth, masks
+from projects import kube_results
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -121,7 +122,7 @@ def _read(evidence):
 def render(study, directory, topology, affinity, output_dir):
     """Use one full project replay and two explicitly pinned private host files."""
     require(study in _STUDIES, 'Unknown R07 study')
-    target = results.output_directory([directory], output_dir)
+    target = kube_results.output_directory([directory], output_dir)
     reader = results.project_module(study+'_results')
     native = _read(topology), _read(affinity)
     inputs, *details = reader.verified_inputs(directory)
@@ -131,7 +132,7 @@ def render(study, directory, topology, affinity, output_dir):
     report = observations(inputs, *native)
     for key in ('case', 'run_id', 'lock_sha256', 'canonical_result_sha256', 'experiment_sha256'):
         report[key] = row[key]
-    results.write_files(target, {'placement.json': canonical_json(report)+b'\n'})
+    kube_results.write_files(target, {'placement.json': canonical_json(report)+b'\n'})
 
 
 def main():

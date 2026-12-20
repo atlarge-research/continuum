@@ -9,6 +9,7 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.yaml_io import load_yaml_source
 from modules.benchmarks.analysis import require, sha
 from modules.benchmarks.mem_usage.replay import verified_inputs
+from projects import kube_results
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -98,7 +99,7 @@ def analyze(directories):
 def render(directories, output_dir):
     """Write both CSV tables with their complete analysis in a fresh directory."""
     paths = tuple(map(Path, directories))
-    target = results.output_directory(paths, output_dir)
+    target = kube_results.output_directory(paths, output_dir)
     data = analyze(paths)
     files = {'analysis.json': canonical_json(data)+b'\n'}
     for number in ('5.1', '7.1'):
@@ -108,8 +109,8 @@ def render(directories, output_dir):
         writer.writeheader()
         writer.writerows(rows)
         files[f'table-{number}.csv'] = stream.getvalue().encode()
-    results.write_files(target, files)
+    kube_results.write_files(target, files)
 
 
 if __name__ == '__main__':
-    results.run_cli(__doc__, 3, render)
+    kube_results.run_cli(__doc__, 3, render)
