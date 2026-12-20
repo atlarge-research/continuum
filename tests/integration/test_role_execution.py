@@ -153,9 +153,23 @@ lock = ("E: Could not get lock /var/lib/dpkg/lock-frontend. "
         "It is held by process 2513 (unattended-upgr)\n"
         "E: Unable to acquire the dpkg frontend lock (/var/lib/dpkg/lock-frontend), "
         "is another process using it?")
-if scenario == "success" or (scenario == "lock_once" and attempt > 1):
+if scenario == "success" or (scenario in ("lock_once", "split_once") and attempt > 1):
     print("inert installation succeeded")
     raise SystemExit(0)
+owner, frontend = lock.split("\n")
+waiting = "Waiting for cache lock: " + owner.removeprefix("E: ") + "...\n"
+if scenario.startswith("split_"):
+    stdout = {
+        "split_empty": "",
+        "split_other": waiting + waiting.replace("unattended-upgr", "apt-get"),
+        "split_path": waiting.replace("/var/lib/dpkg/lock-frontend", "/var/lib/apt/lists/lock"),
+        "split_mixed": waiting + "E: Permission denied\n",
+    }.get(scenario, waiting * 3)
+    sys.stdout.write(stdout)
+    sys.stderr.write(frontend + "\n")
+    if scenario == "split_stderr":
+        sys.stderr.write("E: Permission denied\n")
+    raise SystemExit(1 if scenario == "split_rc" else 100)
 errors = {
     "lock_once": (100, lock),
     "persistent_lock": (100, lock),
@@ -171,9 +185,10 @@ raise SystemExit(code)
 ''', encoding="utf-8")
         task["ansible.builtin.command"] = {
             "argv": [sys.executable, str(boundary), str(calls), scenario],
+            "strip_empty_ends": False,
         }
         # Accelerate only timing/budget; retain the actual register/until policy.
-        task["retries"] = min(production_retries, 2)
+        task["retries"] = min(production_retries, 5 if scenario.startswith("split_") else 2)
         task["delay"] = 0
         play = root / "play.yml"
         play.write_text(yaml.safe_dump([{
@@ -196,6 +211,7 @@ raise SystemExit(code)
             env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             timeout=60, check=False,
         )
+        self.assertTrue(calls.is_file(), result.stdout)
         return result, int(calls.read_text()), production_retries, production_delay
 
     @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
@@ -210,6 +226,14 @@ raise SystemExit(code)
             self.assertLessEqual(delay, 10)
 
     @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
+    def test_docker_install_retries_when_apt_reports_lock_owner_on_stdout(self):
+        """APT can report the lock holder only in the wait messages on stdout."""
+        with tempfile.TemporaryDirectory() as temporary:
+            result, calls, _, _ = self._run_install_policy(Path(temporary), "split_once")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(calls, 2, result.stdout)
+
+    @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
     def test_docker_install_success_does_not_retry(self):
         with tempfile.TemporaryDirectory() as temporary:
             result, calls, _retries, _delay = self._run_install_policy(Path(temporary), "success")
@@ -218,8 +242,16 @@ raise SystemExit(code)
 
     @unittest.skipUnless(shutil.which("ansible-playbook"), "ansible-playbook is required")
     def test_docker_install_preserves_fatal_errors_and_bounds_lock_retries(self):
+        """Stop on ambiguous diagnostics and bound retries of a persistent updater lock."""
         cases = (
             ("persistent_lock", 3, 100, "Could not get lock"),
+            ("split_persistent", 5, 100, "Unable to acquire"),
+            ("split_empty", 1, 100, "Unable to acquire"),
+            ("split_rc", 1, 1, "Unable to acquire"),
+            ("split_other", 1, 100, "apt-get"),
+            ("split_path", 1, 100, "/var/lib/apt/lists/lock"),
+            ("split_mixed", 1, 100, "Permission denied"),
+            ("split_stderr", 1, 100, "Permission denied"),
             ("unrelated", 1, 100, "Unable to locate package"),
             ("wrong_rc", 1, 1, "Could not get lock"),
             ("mixed_error", 1, 100, "Permission denied"),
