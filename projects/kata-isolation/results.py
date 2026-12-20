@@ -1,17 +1,14 @@
 """Common inputs, cohort checks and private output handling for the R07 analyses."""
 
 import argparse
-from copy import deepcopy
 import importlib.util
 from io import BytesIO
 from pathlib import Path
 import re
 
-from input.configuration.image_requirements import local_oci_archive_path
-from input.configuration.resolve_experiment import resolve_documents
-from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.analysis import require, sha
+from projects import kube_results
 
 
 def project_module(name):
@@ -25,29 +22,19 @@ def project_module(name):
 
 def resolve_settings(inputs, document, study):
     """Rebuild the exact saved lock from a trusted experiment and the recorded settings."""
-    settings = inputs.document('experiment.lock')['payload']['settings']
-    module, = settings['software']['modules']
-    profile = {k: module[k] for k in ('id', 'type', 'assign_to', 'config')}
-    resolved = resolve_documents(document, {'provider': settings['provider']},
-                                 {'software': {'modules': [profile]}}, inputs.experiment.sources)
-    require(prepare_lock(resolved).serialized == inputs.read('experiment.lock'),
-            f'R07 {study} experiment and resolved settings differ')
-    return profile['config']
+    module, = kube_results.verified_modules(inputs, document, inputs.experiment.sources,
+                                            f'R07 {study}')
+    return module['config']
 
 
 def _software(config):
-    """Keep immutable inputs comparable when archive locations move."""
-    common = deepcopy(config)
+    """Keep the original Jaeger pin separate from the common Kubernetes inputs."""
+    common = kube_results.portable_software(config)
     runtime = common.pop('runtime')
     common.pop('runtime_filesystem')
-    node = common['node_artifact']
-    del node['archive'], node['manifest']
     kata = common.pop('kata_artifact', None)
-    collector = common['image_pins'].pop('jaeger', None)
-    for image in common['image_pins'].values():
-        ref = image['source_ref']
-        if local_oci_archive_path(ref):
-            image['source_ref'] = 'oci-archive@'+ref.partition('@')[2]
+    collector = config['image_pins'].get('jaeger')
+    common['image_pins'].pop('jaeger', None)
     if runtime == 'runc':
         require(kata is None and collector is None, 'unexpected runc collector or archive')
         return sha(canonical_json(common)), None
@@ -58,20 +45,8 @@ def _software(config):
 def provenance(inputs, report, config, builds):
     """Keep the original result, effective software and observed guest versions comparable."""
     shared, kata = _software(config)
-    versions = builds[0]
-    require(all(v == versions for v in builds)
-            and all(isinstance(v, str) and v and v == v.strip() and v.isprintable()
-                    for v in versions.values()), 'R07 guest versions differ')
-    release = re.escape(inputs.experiment.provider.config['guest_release'])
-    kube = re.escape(config['kube_version'])
-    suffix = r'[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*'
-    build = rf'{kube}(?:-{suffix})?(?:\+{suffix})?'
-    require(versions['architecture'] == 'amd64' and versions['operatingSystem'] == 'linux'
-            and re.fullmatch(rf'Ubuntu {release}(?:\.[0-9]+)? LTS', versions['osImage'])
-            and versions['containerRuntimeVersion'] == 'containerd://1.7.27'
-            and all(re.fullmatch(build, versions[field])
-                    for field in ('kubeletVersion', 'kubeProxyVersion')),
-            'R07 guest versions conflict with the declared platform')
+    release = inputs.experiment.provider.config['guest_release']
+    versions = kube_results.guest_versions(builds, release, config['kube_version'], 'R07')
     return {
         'run_id': report['run_id'], 'lock_sha256': report['lock_sha256'],
         'canonical_result_sha256': sha(canonical_json(inputs.result)+b'\n'),
@@ -93,7 +68,7 @@ def match_software(rows):
 
 def sleep_settings(inputs, document, digest, expected, study):
     """Match the experiment and both profile selections without opening recorded paths."""
-    experiment, environment, software = inputs.experiment.sources
+    experiment = inputs.experiment.sources[0]
     case = experiment.path.stem
     runtime, storage = expected
     profile = 'kata-qemu-devmapper' if expected == ('kata-qemu', 'devmapper') else runtime
@@ -101,13 +76,7 @@ def sleep_settings(inputs, document, digest, expected, study):
     require(experiment.path.name == case+'.yaml' and experiment.sha256 == digest
             and document['use'] == use and document['benchmark']['id'] == case,
             f'R07 {study} experiment differs')
-    root = environment.path.parent.parent
-    env, sw = use['environment']+'.yaml', use['software']+'.yaml'
-    paths = environment.path, software.path
-    require(paths == (experiment.path.with_name(env), experiment.path.with_name(sw))
-            or (root.parts[-3:] == ('.continuum', 'configs', 'profiles')
-                and paths == (root/'environment'/env, root/'software'/sw)),
-            f'R07 {study} profile paths differ')
+    kube_results.named_profiles(inputs.experiment.sources, use, f'R07 {study}')
     config = resolve_settings(inputs, document, study)
     require(config['runtime'] == runtime and config['runtime_filesystem'] == storage,
             f'R07 {study} runtime or storage differs')

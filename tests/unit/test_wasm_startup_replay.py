@@ -395,6 +395,20 @@ class StartupProfileTests(unittest.TestCase):
         self.assertFalse(result['scientific_qualified'])
         self.assertFalse(result['continuous_coverage'])
 
+    def test_returned_inputs_and_final_nodes_belong_to_the_same_replay(self):
+        path = _native_bundle(self.root)
+        records = (path/'benchmark'/'commands.jsonl').read_bytes().splitlines()
+        last = next(r for r in map(analysis.decode, reversed(records))
+                    if r['argv'][-4:] == ['get', 'nodes', '-o', 'json'])
+        key = last['receipt']+'.stdout'
+        final = analysis.decode((path/'benchmark'/key).read_bytes())
+        final['items'][0]['status']['nodeInfo']['containerRuntimeVersion'] = 'containerd://1.7.27'
+        with _repin(path, {key: canonical_json(final)}):
+            inputs, nodes, report = replay.startup_inputs(path)
+            self.assertEqual(inputs.result['run_id'], report['run_id'])
+            self.assertEqual(report, replay.startup(path))
+            self.assertEqual(nodes, final['items'])
+
     def test_repinned_invocation_must_match_local_owner_and_network(self):
         path = _native_bundle(self.root)
         original = analysis.decode((path/'invocation.json').read_bytes())
@@ -470,7 +484,9 @@ class StartupProfileTests(unittest.TestCase):
             with self.subTest(role=role, change=analysis.sha(changed)):
                 with _repin(path, {role: changed}) as accepted:
                     self.assertTrue(accepted['acceptance']['passed'])
-                    result = replay.startup(path)
+                    inputs, nodes, result = replay.startup_inputs(path)
+                    self.assertIsNone(inputs)
+                    self.assertIsNone(nodes)
                     self.assertTrue(result['holds'])
                     self.assertIsNone(result['startup_interval_ns'])
                     self.assertEqual(result['status'], 'startup_verified'

@@ -65,7 +65,7 @@ The [catalog](../../projects/wasm-memory/cases.json) binds the historical `2e1d6
 
 ## Startup evidence
 
-Use verified pre-pull without the historical ten-second cache workload. The maintained Job fixes parallelism and completions, no retries, 60-second hold, requests of 15m CPU and 200 MiB, no limits. This differs from the historical workqueue. Reject existing labelled objects. Bind the atomic create UID, initial Pod UIDs, worker Node UID and boot, attempt-zero sandbox and container, image, live task, shim, PID and start ticks, executable and applicable library mappings. Preserve the first Running container ID while waiting for the other Pods. A Succeeded Pod seen before native binding fails.
+Use verified pre-pull without the historical ten-second cache workload. The maintained Job fixes parallelism and completions, `backoffLimit: 0`, `restartPolicy: Never`, a 60-second hold and requests of 15m CPU and 200 MiB without limits. Kubelet can still retry sandbox creation. This differs from the historical workqueue. Reject existing labelled objects. Bind the atomic create UID, initial Pod UIDs, worker Node UID and boot, attempt-zero sandbox and container, image, live task, shim, PID and start ticks, executable and applicable library mappings. Preserve the first Running container ID while waiting for the other Pods. A Succeeded Pod seen before native binding fails.
 
 Require two complete stdout frames in the original CRI file for each start. The terminal read must show those exact bytes followed by the single completion frame. A Running Pod phase can lag a clean exit. Count the bound container state separately, check the final Job count and verify zero exits. Require a matching UID in the guarded deletion reply before accepting cleanup. During failure recovery, verify absence even if the Job has already gone.
 
@@ -74,6 +74,20 @@ For startup at 10 and 400 Pods, keep `submission.json` with the create command, 
 For dense startup preserve `submission.json`, `dense-capacity.json`, `dense-concurrency.json` snapshots, the `dense-proofs.json` batch index, `completed.json` and `cleanup.json`. At 400 add `dense-worker-headroom.json`. Check the exact union. Use small Job polls after binding, then a fresh full Pod snapshot. The 100-Pod run records owner brackets only. Dense startup supplies no loaded-memory measurement.
 
 Run `from modules.benchmarks.wasm_memory import replay` and call [`replay.startup(directory)`](../../modules/benchmarks/wasm_memory/replay.py) on the complete portable result. It recomputes the lock and plan, reconstructs the native commands and checks their saved inputs, replies, start and completion records and cleanup without starting a workload. A missing required role or a failed native check yields `held`. For `startup_verified`, inspect `holds` separately. Use `startup_interval_ns` only when both bounds are present and there are no holds. The 100-Pod control has no startup interval. Neither peak count establishes continuous concurrency.
+
+Use the [startup reader](../../projects/wasm-memory/startup_results.py) from the repository root with complete portable result directories. For Figure 8 supply all nine arms at ten Pods. For Figure 9 supply at least the eight required arms at 400 Pods. Only shim/Wasmer at 400 may be missing. Select the two [timed crun/WAMR pilots](../rework_kickoff.md#r12-coverage) and the first eligible fresh run in launch order for each remaining arm and density. Record every exclusion.
+
+Both selected pilots use `pod_capacity: {max_pods: 500, node_cidr_prefix: 22}`. Keep this setting at both densities, including ten Pods. Before continuing past the first fresh startup run at each density, compare its `host_sha256`, `common_software_sha256` and `guest_versions` with the corresponding crun/WAMR point.
+
+```python
+import runpy
+
+startup = runpy.run_path("projects/wasm-memory/startup_results.py")
+point = startup["read_case"](directory)
+comparison = startup["analyze"](directories)
+```
+
+The reader rebuilds the saved lock from the catalog experiment and recorded profiles. It also accepts the deterministic rendering with sibling `environment.yaml` and `software.yaml` profiles and the Python controls’ local OCI archive with the same pinned content. Match the QEMU host identity from the invocation receipt, common software from the lock and guest builds from the final Ready Node list. Require distinct runs, workspaces, guests, boots and Node UIDs. Report both time bounds per observation. These development comparisons do not verify physical CPU placement, independent teardown, continuous occupancy or scientific qualification.
 
 At 100 Pods, [crun/WasmEdge](../../projects/wasm-memory/r12-crun-wasmedge-pods100.yaml) and [shim/WasmEdge](../../projects/wasm-memory/r12-shim-wasmedge-pods100.yaml) check the oldest Running applications first. Within each batch of up to eight, crun checks mapped libraries after each four-Pod wave. The shim observer joins each application and host shim to its sandbox by PID, start ticks, executable and namespace before reading the initial logs. Keep the 15-second, 1 MiB decoded batch limit and 32 MiB native budget.
 

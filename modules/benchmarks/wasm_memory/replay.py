@@ -615,7 +615,7 @@ class _StoredRun(runtime._Run):
             self.dense_idle_empty = self.dense_memory_empty()
         self.snapshot('baseline')
         self.execute()
-        self.node_identities()
+        nodes = self.node_identities()
         if self.membership is not None:
             self.membership.snapshot('final')
         self.cleanup(require_delete=True)
@@ -638,6 +638,7 @@ class _StoredRun(runtime._Run):
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'},
             'R12 unexpected or missing evidence')
         _worker_stamps(self.inputs, self.startup_400_timings)
+        return nodes
 
     def bounds(self):
         """Only native-verified, exact initial worker frames enter the causal calculation."""
@@ -648,15 +649,15 @@ class _StoredRun(runtime._Run):
                                     self.submission, starts)
 
 
-def startup(directory):
-    """Recheck a portable startup result and qualify timing independently where collected."""
+def startup_inputs(directory):
+    """Return checked inputs, the final Node list and the report. Withhold both on any hold."""
     result = {'kind': 'R12StartupReplayV1', 'status': 'held', 'holds': [],
               'continuous_coverage': False, 'scientific_qualified': False,
               'startup_interval_ns': None}
     try:
         inputs = Inputs(directory)
         run = _StoredRun(inputs)
-        run.verify()
+        nodes = run.verify()
         peak = (run.count if run.count == 10 else
                 inputs.document('dense-concurrency.json')['peak_observed_running'])
         result.update(status='startup_verified', run_id=inputs.result['run_id'], arm=run.arm,
@@ -668,7 +669,13 @@ def startup(directory):
     except (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
             OverflowError) as error:
         result['holds'].append((str(error) or type(error).__name__)[:512])
-    return result
+        return None, None, result
+    return inputs, nodes, result
+
+
+def startup(directory):
+    """Recheck a portable startup result and qualify timing independently where collected."""
+    return startup_inputs(directory)[2]
 
 
 def memory(directory):
