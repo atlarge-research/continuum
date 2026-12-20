@@ -6,6 +6,23 @@ The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pin
 
 For each admitted case use one local QEMU owner, fresh exclusive addresses and workspace, pinned full-quota Jammy VMs, no emulation or netperf and deletion on exit. Complete the private [environment and software profiles](kube_kata_on_continuum.md#canonical-maintained-software-inputs) named by `use`. Follow [host admission](../guides/smoke_runner_isolation.md). The commands below illustrate individual cases with separate private results.
 
+## Physical CPU placement
+
+For each CPU, memory or startup run, keep a private snapshot from the admitted QEMU host. Copy the value of `/etc/machine-id` to line one of `host.txt`, then append the unmodified output of `LC_ALL=C lscpu -p=CPU,CORE,SOCKET,ONLINE` with its header. After teardown preserve `<base_path>/.continuum/cpu_affinity.jsonl` from the same fresh workspace. Record the SHA-256 digest of each file with the original evidence. Use regular files no larger than 1 MiB each. The result directory alone lacks these observations.
+
+Run the [placement reader](../../projects/kata-isolation/placement.py) offline with `cpu`, `memory` or `startup`. Set `HOST_SHA` and `AFFINITY_SHA` to the recorded hex digests and choose a new output directory.
+
+```bash
+PYTHONPATH=. python3 projects/kata-isolation/placement.py startup /absolute/private/result \
+  --topology /absolute/private/host.txt "$HOST_SHA" \
+  --affinity /absolute/private/cpu_affinity.jsonl "$AFFINITY_SHA" \
+  --output-dir /absolute/private/placement
+```
+
+Match `placement.json` to the analysis row by run ID and canonical result digest. The reader replays the case and checks both [native observations](../../modules/infrastructure/qemu/cpu_affinity.py) against the guest UUIDs, names, disks and requested core counts. At both checks, each vCPU must be pinned to the same logical CPU with a live period and quota of 100,000 µs. The controller and workers must use distinct online physical cores. Each pin lists a logical CPU in vCPU order with its socket and core in the same position in `socket_core`.
+
+The machine ID ties the supplied topology to the reported host. It cannot date the snapshot or establish the boot or eligible CPU set. The observation intervals use host wall time. They cannot independently bracket monotonic workload timings or establish uninterrupted pinning, exclusive use, ancestor limits or VM teardown.
+
 ## Startup comparison
 
 For [Figures 5.1 and 5.6](kube_kata_on_continuum.md#br23-thesis-reproduction) time workload submission through the first observation of all requested Pods Running. Keep the last incomplete poll and distinguish Running from Ready and successful exit. The [thesis](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=33) uses 100 Pods in total for strong scaling and [25 per worker](https://atlarge-research.com/pdfs/2023-asklavos-msc_thesis.pdf#page=36) for weak scaling. The archived [poller](https://github.com/atlarge-research/continuum/blob/0fae5e5226529f0f1d5323c82de143c55677b4b2/resource_manager/kubernetes/kubernetes.py) counted Succeeded Pods alongside Running ones. Keep all original Pods alive through the observation and verify placement on every worker.

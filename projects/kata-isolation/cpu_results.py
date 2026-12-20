@@ -41,7 +41,11 @@ def _span(reading):
 
 def read_case(directory, cases):
     """Read one complete native result. Retain only the summary once verified."""
-    inputs, report = verified_inputs(directory)
+    return verified_case(*verified_inputs(directory), cases)
+
+
+def verified_case(inputs, report, cases):
+    """Match an already replayed run to the generated CPU experiment."""
     case, config = _inputs(inputs, cases)
     builds = [g.versions for g in (inputs.controller, *inputs.workers)]
     running = inputs.samples[1:-1]

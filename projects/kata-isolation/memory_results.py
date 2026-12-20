@@ -39,7 +39,11 @@ def _catalog():
 
 def read_case(directory):
     """Retain the per-worker readings, reported identities and effective software."""
-    inputs, nodes, report = verified_inputs(directory)
+    return verified_case(*verified_inputs(directory))
+
+
+def verified_case(inputs, nodes, report):
+    """Match an already replayed run to its memory case and software profiles."""
     case = inputs.experiment.sources[0].path.stem
     require(case in CASES, 'R07 memory case differs')
     document, digest = load_yaml_source(PROJECT/(case+'.yaml'))
