@@ -28,7 +28,11 @@ _TITLES = {
 
 def read_case(directory, cases):
     """Match the original experiment and the verified Running list to the selected layout."""
-    inputs, nodes, report = verified_inputs(directory)
+    return verified_case(*verified_inputs(directory), cases)
+
+
+def verified_case(inputs, nodes, report, cases):
+    """Reuse the same checked native inputs when reading per-Pod breakdowns."""
     case = inputs.experiment.sources[0].path.stem
     row, document = startup.select(case, cases)
     if document is None:

@@ -661,7 +661,7 @@ def _r04_causal_report(inputs, pods, nodes, worker, *, submission=None,
     return report
 
 
-def _r04_kata_operands(document, current):
+def kata_startup_operands(document, current):
     """Select historical span operands within one authenticated CID/SID trace."""
     require(isinstance(document, dict), 'R04 exact trace response is not an object')
     selected = anchor(document, current['container_id'], current['sandbox_id'])
@@ -770,7 +770,7 @@ def _r04_phase_export(inputs, pods, worker, causal):
                 uid = by_trace[trace_id]
                 body = base64.b64decode(response['body'], validate=True)
                 require(len(body) <= 1024*1024, 'R04 trace body bound')
-                operands = _r04_kata_operands(analysis.decode(body), proof[uid])
+                operands = kata_startup_operands(analysis.decode(body), proof[uid])
                 rows[trace_id] = {**identities[uid], 'trace_id': trace_id, 'operands': operands,
                     'slots': {name: {'before': 'T'+str(i), 'after': 'T'+str(i+1),
                         'timestamp_us': operands['T'+str(i+1)]['timestamp_us'],

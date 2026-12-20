@@ -82,7 +82,23 @@ PYTHONPATH=. python3 projects/kata-isolation/startup_results.py /absolute/privat
 
 For each main runtime supply both scaling cases at one and two workers and either case at four workers. Supply both strong QEMU/devmapper cases separately. The reader matches the experiment bytes, rebuilds each lock and replays the [measured procedure](#check-a-moved-startup-result). Each four-worker pair must have matching archive pins and identical generated settings apart from the benchmark ID. Both labels then reference one verified run. Use the same [profile layout and software versions](#memory-results) across the set. Require one reported host, 17 separate workspaces and 50 distinct VM, Node and boot identities including the controllers.
 
-Figures 5.1 and 5.6 plot elapsed seconds and the polling interval for strong and weak scaling. Figure 7.1 divides each strong Kata duration by the strong runc duration at the same worker count, using nanoseconds before converting to percent. Join `figures` to `runs` in `analysis.json` by run ID for the source observations. The two `qemu_devmapper_controls` stay outside these series. The plots cannot isolate runtime or storage effects. Check physical placement and teardown separately. The [two-worker phase breakdowns](kube_kata_on_continuum.md#br23-thesis-reproduction) require additional evidence.
+Figures 5.1 and 5.6 plot elapsed seconds and the polling interval for strong and weak scaling. Figure 7.1 divides each strong Kata duration by the strong runc duration at the same worker count, using nanoseconds before converting to percent. Join `figures` to `runs` in `analysis.json` by run ID for the source observations. The two `qemu_devmapper_controls` stay outside these series. The plots cannot isolate runtime or storage effects. Check physical placement and teardown separately. Check the [two-worker startup breakdowns](#two-worker-startup-breakdowns) separately.
+
+### Two-worker startup breakdowns
+
+For [Figures 5.2–5.5](kube_kata_on_continuum.md#br23-thesis-reproduction) use the same four strong two-worker results as in the [startup analysis](#startup-results), including the QEMU/devmapper control. In this example the input directory contains only those four result directories. Use a new private output directory.
+
+```sh
+PYTHONPATH=. python3 projects/kata-isolation/phase_figures.py /absolute/private/two-worker-results/* --output-dir /absolute/private/breakdowns
+```
+
+The [reader](../../projects/kata-isolation/phase_figures.py) maps Figures 5.2, 5.3, 5.4 and 5.5 to QEMU/overlayfs, Firecracker/devmapper, runc and QEMU/devmapper respectively. In `analysis.json` follow the figure’s run ID to `breakdown.workers`. Each plotted row follows one Pod UID across panels. Rank the 50 Pods on each worker by the first kubelet marker, breaking ties by UID.
+
+The [phase join](../../projects/kata-isolation/startup_phases.py) checks the pinned kubelet and one successful initial sync for each Pod, container and sandbox. Match the [archived markers](https://github.com/atlarge-research/continuum/blob/2e1d6ed1022b660beb5b859fb8d21e327d8e97c7/application/empty_kata/empty_kata.py) `0500`, `0504`, `0505`, `0514` and `0517` in journal order and time. Line one follows the saved cursor. The application timestamp comes from the initial CRI stdout record. Missing or ambiguous stages block the figure set.
+
+The owner panel shows elapsed bounds for the first marker and application log. Subtract the latest possible origin from the earliest event time for the lower bound and the earliest origin from the latest event time for the upper bound. The worker panel uses consecutive differences in local nanoseconds. Pod setup ends at `0504`, just before directory creation. Directories and volumes run to `0505`, sandbox setup to `0514`, container creation to `0517` and the last interval to the first application log. These intervals include all work between the markers.
+
+For Kata, read the [T0–T4 operands](kube_kata_on_continuum.md#r04-startup-procedure) in microseconds on the raw trace containing the current container and sandbox. Check that all candidates for these operations share the anchor’s root and Jaeger process, including both `StartVM` spans and both `ttrpc.StartContainer` spans. The third panel uses trace differences alone. Alignment with worker time, placement, teardown and scientific qualification need separate evidence.
 
 ## Memory comparison
 

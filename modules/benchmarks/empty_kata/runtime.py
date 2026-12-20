@@ -1089,7 +1089,7 @@ class _Run:
                                   for key in ('trace_id', 'span_id', 'container_id', 'sandbox_id')),
                               'Current trace identity changed during exact-ID reread')
                 if private:
-                    operands = trace._r04_kata_operands(complete, final)
+                    operands = trace.kata_startup_operands(complete, final)
                     observed = clock_witness.verify(complete, operands, self.proof,
                                                     self.directory.name)
                     observed['trace_receipt'] = self.artifacts[f'command-{self.serial:04d}.stdout']
@@ -1138,7 +1138,7 @@ class _Run:
 
         def observe(uid, document, final):
             try:
-                operands = trace._r04_kata_operands(document, final)
+                operands = trace.kata_startup_operands(document, final)
                 witness = clock_witness.verify(document, operands, self.proofs[uid],
                                                 self.directory.name)
                 shim = witness['shim']

@@ -122,7 +122,7 @@ class ShimClockWitnessTests(unittest.TestCase):
               mock.patch.object(run, 'trace_documents', side_effect=documents),
               mock.patch.object(run, 'save', side_effect=save),
               mock.patch.object(runtime.trace, 'anchor', side_effect=anchor),
-              mock.patch.object(runtime.trace, '_r04_kata_operands', return_value={}),
+              mock.patch.object(runtime.trace, 'kata_startup_operands', return_value={}),
               mock.patch.object(clock_witness, 'verify', side_effect=verify) as witness,
               self.assertRaisesRegex(ValueError, 'Incomplete hundred-Pod')):
             run.traces_hundred()
@@ -158,7 +158,7 @@ class ShimClockWitnessTests(unittest.TestCase):
               mock.patch.object(run, 'save', side_effect=save),
               mock.patch.object(runtime.time, 'sleep'),
               mock.patch.object(runtime.trace, 'anchor', return_value=selected),
-              mock.patch.object(runtime.trace, '_r04_kata_operands', return_value={}),
+              mock.patch.object(runtime.trace, 'kata_startup_operands', return_value={}),
               mock.patch.object(clock_witness, 'verify', return_value=witness),
               self.assertRaisesRegex(TimeoutError, 'raw trace timed out')):
             run.traces_hundred()

@@ -70,7 +70,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
     def test_phase_operands_use_earliest_root_first_vm_and_second_container(self):
         document = self.phase_trace('a'*64, 'b'*64, 'c'*32)
         current = trace.anchor(document, 'a'*64, 'b'*64)
-        operands = trace._r04_kata_operands(document, current)
+        operands = trace.kata_startup_operands(document, current)
         self.assertEqual([row['timestamp_us'] for row in operands.values()],
                          [1000, 1100, 1110, 1310, 1510])
         for change in ('missing', 'duplicate', 'tie', 'wrong-root', 'bool', 'foreign-ref'):
@@ -91,7 +91,7 @@ class KataSuccessorCoverageTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 # Reauthenticate the new trace hash so the semantic check is exercised.
                 proof = trace.anchor(changed, 'a'*64, 'b'*64)
-                trace._r04_kata_operands(changed, proof)
+                trace.kata_startup_operands(changed, proof)
 
     def test_phase_export_replays_exact_trace_custody_after_move_with_separate_cap(self):
         with tempfile.TemporaryDirectory() as temporary:
