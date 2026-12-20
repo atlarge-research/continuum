@@ -2,13 +2,14 @@
 
 # Keep readiness and live checks on the worker run's own deadline clock.
 # pylint: disable=protected-access
+from contextlib import nullcontext
 from functools import partial
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import execution
 from modules.benchmarks.analysis import require
 from modules.benchmarks.kube_sleep_runtime import WorkerProcedure
-from modules.benchmarks.kube_startup import timing, workload
+from modules.benchmarks.kube_startup import phase_capture, timing, workload
 from modules.benchmarks.kube_startup.descriptor import DESCRIPTOR, layout
 from modules.benchmarks.mem_usage import admission, bindings, membership
 from modules.runtime_dispatch import BenchmarkRuntime
@@ -25,15 +26,24 @@ def measure(run, proofs):
     run.warmup()
     membership.baseline(run)
     admission.headroom(run, run.pause, 'worker-capacity.json')
-    result = timing.measure(run)
-    deadline = run._now()+VERIFY_SECONDS
-    confirm = partial(timing.confirm, run, result['pods'])
-    pods = membership.wait_ready(run, timeout=READY_SECONDS, confirm=confirm)
-    run.phase_deadline = deadline
+    phases = run.options.get('phase_capture')
+    starts = phase_capture.begin(run) if phases else None
     try:
-        pairs, before = membership.loaded(run, pods, confirm=confirm)
-        bindings.verify(run, proofs, pods, pairs, observer=run.observe_workers)
+        with run.observe_clocks() if phases else nullcontext() as clocks:
+            run.phase_data = clocks
+            result = timing.measure(run)
+            deadline = run._now()+VERIFY_SECONDS
+            confirm = partial(timing.confirm, run, result['pods'])
+            pods = membership.wait_ready(run, timeout=READY_SECONDS, confirm=confirm)
+            run.phase_deadline = deadline
+            pairs, before = membership.loaded(run, pods, confirm=confirm)
+            bindings.verify(run, proofs, pods, pairs, observer=run.observe_workers)
         admission.nodes(run)
+        if phases:
+            phase_capture.clocks(run, clocks, run.intervals[0]['before_ns'])
+            phase_capture.collect(run, starts, result['pods'])
+            result.update(phase_clocks={'origin': clocks['origin'], 'end_ns': clocks['end_ns']},
+                          pod_names=dict(run.pod_names))
         current, after = membership.loaded(run, pods, confirm=confirm)
         require(current == pairs and run._now() < deadline,
                 'Startup identities changed or verification ended late')
@@ -72,6 +82,6 @@ PROCEDURE = WorkerProcedure(
               'poll_seconds': timing.POLL_SECONDS, 'deadline_seconds': timing.DEADLINE_SECONDS,
               'ready_seconds': READY_SECONDS, 'verify_seconds': VERIFY_SECONDS,
               'scope': 'owner submission through first full Running observation'},
-    layout=layout, measure=measure, summarize=summarize)
+    layout=layout, measure=measure, summarize=summarize, after_cleanup=phase_capture.traces)
 RUNTIME = BenchmarkRuntime('kube_startup', PROCEDURE.preflight, PROCEDURE.run_benchmark,
                            finalize_result)

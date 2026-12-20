@@ -1,6 +1,9 @@
 """Reconstruct the first complete Running observation from a moved startup result."""
 
 from collections import deque
+from contextlib import nullcontext
+from pathlib import Path
+from types import SimpleNamespace
 
 from modules.benchmarks.analysis import integer, require
 from modules.benchmarks.kube_sleep_replay import StoredWorkerMixin
@@ -23,6 +26,17 @@ class _StoredRun(StoredWorkerMixin, workload.StartupRun):
                 'Invalid startup interval count')
         self.readings = deque(integer(row[key]) for row in rows
                               for key in ('before_ns', 'after_ns'))
+
+    def observe_clocks(self):
+        """Rebuild the expected observer arguments and use only recorded handshakes."""
+        invocation = self.inputs.document('infrastructure.invocation')
+        ssh = Path(invocation['workspace'])/'.continuum'/'ssh'
+        self.deployment = SimpleNamespace(known_hosts=ssh/'known_hosts',
+                                          ssh_key=ssh/'id_rsa_continuum')
+        envelope = self.inputs.document('startup.json')['phase_clocks']
+        workers = {key: self.inputs.document(f'clock-node-{state.guest.vm_id}.json')
+                   for key, state in self.workers.items()}
+        return nullcontext({**envelope, 'workers': workers})
 
     def observe_workers(self, pending, observe):
         """Keep all non-binding reads sequential, including the surrounding inventories."""

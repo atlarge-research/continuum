@@ -69,6 +69,8 @@ def select(case_id, cases):
     _check(benchmark['config'], {'runtime': runtime})
     benchmark['id'] = case_id
     benchmark['config'].update(pods=workers*per_worker, sleep_time=seconds)
+    if per_worker == 50:
+        benchmark['config']['phase_capture'] = True
     return case, document
 
 

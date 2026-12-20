@@ -156,6 +156,8 @@ class StoredWorkerMixin:
         require(self.deletions.keys() == self.jobs, 'Expected both Job deletions')
         require(set(self.artifacts) == set(self.procedure.roles)-{'commands.jsonl'},
                 'Incomplete regeneration of sleep procedure documents')
+        if self.procedure.after_cleanup:
+            self.procedure.after_cleanup(self, measured)
         count = self.commands.finish()
         counts, metrics = self.procedure.summarize(measured)
         require(canonical_json(result['counts']) == canonical_json(counts)

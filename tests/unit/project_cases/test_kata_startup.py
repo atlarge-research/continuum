@@ -76,6 +76,8 @@ class KataStartupTests(unittest.TestCase):
                 self.assertEqual(exp.benchmark.id, case['id'])
                 self.assertEqual(exp.benchmark.config['pods'], workers*case['pods_per_worker'])
                 self.assertEqual(exp.benchmark.config['sleep_time'], archive['sleep_time'])
+                expected = workers == 2 and case['scale'] == 'strong'
+                self.assertIs(exp.benchmark.config.get('phase_capture'), True if expected else None)
                 self.assertEqual(len(exp.infrastructure.resources), workers+1)
                 for guest in exp.infrastructure.resources:
                     self.assertEqual((guest.spec.cores, guest.spec.memory_gb, guest.spec.cpu_quota),

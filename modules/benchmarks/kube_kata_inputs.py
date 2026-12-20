@@ -32,6 +32,8 @@ def _manifest(directory, procedure, roles, max_bytes, max_artifacts):
         result = result_bundle._read_manifest(root, directory, max_bytes=_FILE)
         artifacts = result['artifacts']
         require(0 < len(artifacts) <= max_artifacts, 'local QEMU artifact count differs')
+        phases = (procedure == 'kube_startup'
+                  and result['resolved_inputs'].get('phase_capture') is True)
         total = 0
         for role, pin in artifacts.items():
             size = integer(pin['size'])
@@ -39,8 +41,10 @@ def _manifest(directory, procedure, roles, max_bytes, max_artifacts):
                 total += size
             elif role != 'experiment.lock':
                 require(size <= 16*1024, 'local QEMU invocation or guest pins too large')
+            large = phases and re.fullmatch(r'command-[0-9]{4}\.stdout', role)
+            limit = analysis.TOTAL_CAP if large else _FILE
             require(pin['path'] == _ROOT.get(role, 'benchmark/'+role)
-                    and (role == 'commands.jsonl' or size <= _FILE),
+                    and (role == 'commands.jsonl' or size <= limit),
                     'local QEMU artifact path or byte limit differs')
         require(total <= max_bytes, 'local QEMU native byte limit exceeded')
         result_bundle._validate_receipt(root, result)
@@ -243,7 +247,8 @@ class StoredCommands(CommandLedger):
         read = self.inputs.read
         if payload is not None:
             require(read(name+'.stdin') == payload, 'Command payload differs: '+name)
-        return read(name+'.stdout', stream_limit), read(name+'.stderr', stream_limit)
+        cap = _FILE if stream_limit is None else stream_limit
+        return read(name+'.stdout', cap), read(name+'.stderr', min(_FILE, cap))
 
     def finish(self):
         """Refuse extra commands, unrequested stdin and any other unused artifact."""

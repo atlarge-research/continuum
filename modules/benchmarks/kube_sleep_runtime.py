@@ -74,6 +74,7 @@ class WorkerProcedure:
     layout: Callable
     measure: Callable
     summarize: Callable
+    after_cleanup: Callable | None = None
 
     def planned_scope(self, experiment, plan):
         """Require the same VM layout and full experiment for execution and replay."""
@@ -104,7 +105,7 @@ class WorkerProcedure:
 
     def prepare(self, run, pause, options, *, grouped=True):
         """Use grouped runc reads for new runs and reproduce earlier scalar reads on replay."""
-        run.pause = pause
+        run.pause, run.options = pause, options
         protocol = {'options': options, 'warmup': run.request, 'measured': run.job(warmup=False),
                     'pause': pause, **self.settings}
         if run.runtime == 'runc':
@@ -171,6 +172,12 @@ class WorkerProcedure:
         finally:
             if proofs is not None:
                 removal, removal_detail = cleanup(run, proofs)
+        if status == 'succeeded' and removal == 'succeeded' and self.after_cleanup:
+            try:
+                self.after_cleanup(run, result)
+            except BaseException as error:
+                status = 'execution_failed'
+                cause, detail = error, str(error) or type(error).__name__
         counts, metrics = self.summarize(result)
         evidence = execution.BenchmarkExecution(self.descriptor.name, options, self.roles,
             dict(run.artifacts) if run is not None else {}, images, placements,

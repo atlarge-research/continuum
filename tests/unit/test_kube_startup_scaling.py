@@ -14,6 +14,7 @@ from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks import execution, kube_kata_bindings
 from modules.benchmarks.empty import trace
 from modules.benchmarks.kube_startup.replay import replay
+from tests.unit import kube_startup_phase_fixtures as phases
 from tests.unit.test_empty_runtime import CTR_WARNINGS
 from tests.unit.test_kube_startup_runtime import SCOPE_COMMAND, StartupWire
 from tests.unit.test_mem_usage_replay import MovedResult
@@ -29,6 +30,7 @@ class ScaledWire(StartupWire):
         self.cache.waiting['active'] = self.cache.done['succeeded'] = workers
         self.hosts = {}
         self.clock_lock = Lock()
+        self.capture_phases = self.locked.experiment.benchmark.config.get('phase_capture')
         for node, (name, state) in zip(self.nodes[1:], self.run.workers.items(), strict=True):
             node['metadata']['labels'] = {'kubernetes.io/hostname': name}
             boot = str(UUID(int=state.guest.vm_id+60))
@@ -38,6 +40,7 @@ class ScaledWire(StartupWire):
     def _host(self, guest, name, boot):
         host = copy(self)
         host.run = copy(self.run)
+        host.traces = {}
         host.run.worker, host.run.worker_name, host.run.boot = guest, name, boot
         index = guest.vm_id
         if host.run.runtime != 'runc':
@@ -91,12 +94,22 @@ class ScaledWire(StartupWire):
         return {'kind': 'PodList', 'apiVersion': 'v1',
                 'metadata': {'resourceVersion': '806'}, 'items': rows}
 
+    def publish(self, *, failure=False):
+        if self.capture_phases:
+            with phases.clocks(self):
+                return super().publish(failure=failure)
+        return super().publish(failure=failure)
+
     def capture(self, argv, payload, timeout, **kwargs):
         if argv[-2].endswith('@'+self.run.controller.ip):
             return super().capture(argv, payload, timeout, **kwargs)
         with self.clock_lock:
             self.now += 0.125
         host, = (h for h in self.hosts.values() if argv[-2].endswith('@'+h.run.worker.ip))
+        if self.capture_phases:
+            response = phases.reply(host, argv, payload)
+            if response is not None:
+                return 0, response, b''
         host.active = self.active
         host.native.cleaned = self.native.cleaned
         status, out, error = Wire.capture(host, argv, payload, timeout, **kwargs)
@@ -125,6 +138,8 @@ class ScaledStartupTests(MovedResult):
         retired = decode_json(self.raw('process-cleanup.json'))['workers']
         self.assertEqual(retired.keys(), wire.hosts.keys())
         runc = wire.run.runtime == 'runc'
+        self.assertEqual('phase_clocks' in measured, wire.run.size.pods == 50)
+        self.assertEqual('pod_names' in measured, wire.run.size.pods == 50)
         counts = {25: (3, 4), 50: (5, 7)}[wire.run.size.pods]
         for name, host in wire.hosts.items():
             n = (3 if runc else 2)*wire.run.size.pods

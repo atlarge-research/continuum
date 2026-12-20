@@ -39,6 +39,10 @@ def resolve_options(options, path, key):
                 or workers not in (1, 2)):
             raise ValueError('QEMU/devmapper startup requires 100 Pods on one or two workers')
         expected.add('runtime_filesystem')
+    if 'phase_capture' in values:
+        if values['phase_capture'] is not True or (workers, pods) != (2, 100):
+            raise ValueError('Startup phase capture requires 100 Pods on two workers')
+        expected.add('phase_capture')
     if values.keys() != expected:
         raise ValueError('Unexpected kube_startup options')
     pins = options.get('image_pins')

@@ -6,7 +6,7 @@ from modules.benchmarks import kube_kata_bindings, kube_sleep
 from modules.benchmarks.analysis import integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.kube_sleep_cache import CachedRun, WARMUP_LIMIT
-from modules.benchmarks.kube_startup import timing
+from modules.benchmarks.kube_startup import phase_capture, timing
 from modules.benchmarks.kube_startup.descriptor import SLEEP_SECONDS
 from modules.benchmarks.mem_usage import bindings as worker_bindings
 
@@ -65,6 +65,8 @@ class StartupRun(CachedRun):
     """Time the measured create separately from warmup and pre-submission checks."""
 
     observe_workers = staticmethod(kube_kata_bindings.observe_workers)
+    observe_clocks = phase_capture.observe
+    phase_data: dict | None
 
     @property
     def sleep_image(self):
@@ -112,6 +114,12 @@ class StartupRun(CachedRun):
 
     def stamp(self):
         """Use only the owner's monotonic clock for cross-command intervals."""
+        if self.phase_data is not None and 'origin' not in self.phase_data:
+            before = phase_capture.raw_time()
+            stamp = time.monotonic_ns()
+            self.phase_data['origin'] = {'before_ns': before, 'monotonic_ns': stamp,
+                                         'after_ns': phase_capture.raw_time()}
+            return stamp
         return time.monotonic_ns()
 
     def _submit(self):

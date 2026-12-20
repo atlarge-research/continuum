@@ -1102,50 +1102,28 @@ class _Run:
             time.sleep(.5)
         raise TimeoutError('Current Kata trace was not exported after owned agent exit')
 
-    def trace_documents(self, paths):
+    def trace_documents(self, paths, *, guest=None, stream_limit=None):
         """Read a finite set of exact local collector paths with retained raw responses."""
         trace.require(1 <= len(paths) <= 100, 'Current collector path count differs')
         documents = []
         for start in range(0, len(paths), 16):
             batch = paths[start:start+16]
-            value = json.loads(self.command(self.worker,
+            value = decode_json(self.command(guest or self.worker,
                 ('sudo', '-n', '/usr/bin/python3', '-I', '-B', '-c', trace.R04_RAW_TRACES),
-                payload=canonical_json({'paths': batch}), timeout=30))
+                payload=canonical_json({'paths': batch}), timeout=30, stream_limit=stream_limit))
             trace.require('error_type' not in value and len(value['responses']) == len(batch),
                           'Current collector batch failed or is incomplete')
             for expected, row in zip(batch, value['responses']):
                 trace.require(row['path'] == expected, 'Current collector path differs')
-                documents.append(json.loads(base64.b64decode(row['body'], validate=True)))
+                body = base64.b64decode(row['body'], validate=True)
+                trace.require(len(body) <= 1024**2, 'Collector body too large')
+                documents.append(decode_json(body))
         return documents
 
     def _trace_hundred_anchors(self, pending, accepted, observe):
         """Collect exact raw documents and retain each verified current anchor."""
         while pending and time.monotonic() < self.phase_deadline:
-            identities = list(pending.items())
-            paths = ['/api/traces?'+urlencode({'service': 'kata',
-                'operation': 'CreateContainer', 'limit': 100,
-                'tags': json.dumps({'container_id': current['container_id'],
-                                    'sandbox_id': current['sandbox_id']})})
-                for _uid, current in identities]
-            selected = []
-            for (uid, current), document in zip(identities, self.trace_documents(paths)):
-                if document['data']:
-                    selected.append((uid, current, trace.anchor(document,
-                        current['container_id'], current['sandbox_id'])))
-            if selected:
-                documents = self.trace_documents([
-                    '/api/traces/'+anchor['trace_id']+'?raw=true'
-                    for _uid, _current, anchor in selected])
-                for (uid, current, anchor), document in zip(selected, documents):
-                    final = trace.anchor(document, current['container_id'],
-                                         current['sandbox_id'])
-                    trace.require(all(final[key] == anchor[key] for key in (
-                        'trace_id', 'span_id', 'container_id', 'sandbox_id')),
-                        'Current trace identity changed during exact-ID reread')
-                    accepted[uid] = final
-                    del pending[uid]
-                    if observe is not None:
-                        observe(uid, document, final)
+            trace_anchors(self.trace_documents, pending, accepted, observe)
             if pending:
                 time.sleep(.5)
 
@@ -1204,6 +1182,35 @@ class _Run:
             trace.require(not failures, 'Incomplete hundred-Pod private clock witness')
         finally:
             self.phase_deadline = None
+
+
+def trace_anchors(read, pending, accepted, observe=None):
+    """Match one collector search pass to its exact, unadjusted trace documents."""
+    identities = list(pending.items())
+    paths = ['/api/traces?'+urlencode({'service': 'kata',
+        'operation': 'CreateContainer', 'limit': 100,
+        'tags': json.dumps({'container_id': current['container_id'],
+                            'sandbox_id': current['sandbox_id']})})
+        for _uid, current in identities]
+    selected = []
+    for (uid, current), document in zip(identities, read(paths)):
+        if document['data']:
+            selected.append((uid, current, trace.anchor(document,
+                current['container_id'], current['sandbox_id'])))
+    if selected:
+        documents = read([
+            '/api/traces/'+anchor['trace_id']+'?raw=true'
+            for _uid, _current, anchor in selected])
+        for (uid, current, anchor), document in zip(selected, documents):
+            final = trace.anchor(document, current['container_id'],
+                                 current['sandbox_id'])
+            trace.require(all(final[key] == anchor[key] for key in (
+                'trace_id', 'span_id', 'container_id', 'sandbox_id')),
+                'Current trace identity changed during exact-ID reread')
+            accepted[uid] = final
+            del pending[uid]
+            if observe is not None:
+                observe(uid, document, final)
 
 
 def read_collector(run, guest, previous):
