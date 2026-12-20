@@ -31,22 +31,20 @@ def _check(row, expected):
         raise ValueError('Startup case disagrees with its scaling protocol')
 
 
-def experiment(case_id, cases):
-    """Keep the pinned strong input's runtime, image and profiles for the same arm."""
+def select(case_id, cases):
+    """Check one catalog entry. Return a generated document only for untracked inputs."""
     match = re.fullmatch(r'r07-start-(strong|weak)-([a-z-]+)-w([124])', case_id)
     selected = [case for case in cases if case['id'] == case_id]
     if match is None or match[2] not in ARMS or len(selected) != 1:
         raise ValueError(f'Expected one supported startup case: {case_id}')
     scale, arm, count = match.groups()
     workers = int(count)
-    if scale == 'strong' and workers == 1:
-        raise ValueError('Use the checked-in one-worker strong input')
-    if arm == 'kata-qemu-devmapper' and (scale, workers) != ('strong', 2):
-        raise ValueError('Only the two-worker strong QEMU/devmapper case is generated')
+    if arm == 'kata-qemu-devmapper' and (scale != 'strong' or workers == 4):
+        raise ValueError('QEMU/devmapper needs strong scaling with one or two workers')
     case, = selected
     runtime, filesystem = ARMS[arm]
     per_worker = 100//workers if scale == 'strong' else 25
-    cores, memory, seconds = (6, 32, 120) if per_worker == 50 else (4, 16, 60)
+    cores, memory, seconds = {100: (8, 64, 180), 50: (6, 32, 120), 25: (4, 16, 60)}[per_worker]
     _check(case, {'pass': 'start', 'scale': scale, 'workers': workers,
                   'pods_per_worker': per_worker, 'runtime': runtime,
                   'runtime_filesystem': filesystem})
@@ -54,8 +52,12 @@ def experiment(case_id, cases):
     declared = filesystem if runtime == 'kata-qemu' else None
     _check(archive, {'cloud_vms': workers+1, 'vcpus_per_vm': cores, 'memory_gib_per_vm': memory,
                      'cpu_pin': True, 'pods_per_worker': per_worker, 'sleep_time': seconds,
+                     'resource_manager': 'kubecontrol' if runtime == 'runc' else 'kube_kata',
+                     'application': 'empty' if runtime == 'runc' else 'empty_kata',
                      'declared_runtime_filesystem': declared})
     template = f'r07-start-strong-{arm}-w1'
+    if case_id == template:
+        return case, None
     document = yaml.safe_load((PROJECT/(template+'.yaml')).read_bytes())
     cluster, = document['infrastructure']['clusters']
     vms = cluster['resources']['vms']
@@ -67,6 +69,14 @@ def experiment(case_id, cases):
     _check(benchmark['config'], {'runtime': runtime})
     benchmark['id'] = case_id
     benchmark['config'].update(pods=workers*per_worker, sleep_time=seconds)
+    return case, document
+
+
+def experiment(case_id, cases):
+    """Generate only inputs without a checked-in experiment."""
+    _, document = select(case_id, cases)
+    if document is None:
+        raise ValueError('Use the checked-in one-worker strong input')
     return document
 
 

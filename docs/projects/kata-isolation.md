@@ -2,7 +2,7 @@
 
 [Source and YAML](../../projects/kata-isolation) · [Study contract and figure map](kube_kata_on_continuum.md#br23-thesis-reproduction) · [Development results and holds](../development/rework_release_handoff.md#columbo-and-kata)
 
-The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pins 41 archived configurations. Six pairs with identical archived bytes stay distinct until effective inputs and protocols agree. The published memory target is 100 Pods per worker despite 50 in each archived input. Keep the independent [R04 startup](kube_kata_on_continuum.md#r04-startup-procedure) gate separate. Use the [memory tables](#memory-results) and [CPU figures](#cpu-results) for development comparisons. Startup scaling, capacity attribution and scientific qualification stay open.
+The [catalog](../../projects/kata-isolation/cases.json) selects 42 cases and pins 41 archived configurations. Six pairs with identical archived bytes stay distinct until effective inputs and protocols agree. The published memory target is 100 Pods per worker despite 50 in each archived input. Keep the independent [R04 startup](kube_kata_on_continuum.md#r04-startup-procedure) gate separate. Use the [startup figures](#startup-results), [memory tables](#memory-results) and [CPU figures](#cpu-results) for development comparisons. The full startup cohort, capacity attribution and scientific qualification stay open.
 
 For each admitted case use one local QEMU owner, fresh exclusive addresses and workspace, pinned full-quota Jammy VMs, no emulation or netperf and deletion on exit. Complete the private [environment and software profiles](kube_kata_on_continuum.md#canonical-maintained-software-inputs) named by `use`. Follow [host admission](../guides/smoke_runner_isolation.md). The commands below illustrate individual cases with separate private results.
 
@@ -65,6 +65,18 @@ Read `benchmark/startup.json` alongside `owner-clock.json`, the raw command repl
 Keep the directory containing `result.json` intact. From a matching checkout call [`replay(directory)`](../../modules/benchmarks/kube_startup/replay.py) offline. Use `measurement` only with `startup_observation_verified`. A `held` result supplies no measurement. The reader has the same command and byte limits as the [memory reader](#check-a-moved-memory-result).
 
 Replay checks the lock and staged references, both Jobs and the full sequence of native replies. It reconstructs the command range of every timed interval from the create and paged lists, checks the recorded monotonic values and regenerates all nine procedure documents and both summary fields for elapsed time and poll width. It also checks the active tasks and their removal. The result cannot independently authenticate the owner clock or establish durations outside the timed interval. Check physical placement, VM identities and teardown separately.
+
+### Startup results
+
+Run the [startup reader](../../projects/kata-isolation/startup_results.py) offline with 17 complete result directories in any order. In this example `startup-results` contains only those directories.
+
+```sh
+PYTHONPATH=. python3 projects/kata-isolation/startup_results.py /absolute/private/startup-results/* --output-dir /absolute/private/startup-figures
+```
+
+For each main runtime supply both scaling cases at one and two workers and either case at four workers. Supply both strong QEMU/devmapper cases separately. The reader matches the experiment bytes, rebuilds each lock and replays the [measured procedure](#check-a-moved-startup-result). Each four-worker pair must have matching archive pins and identical generated settings apart from the benchmark ID. Both labels then reference one verified run. Use the same [profile layout and software versions](#memory-results) across the set. Require one reported host, 17 separate workspaces and 50 distinct VM, Node and boot identities including the controllers.
+
+Figures 5.1 and 5.6 plot elapsed seconds and the polling interval for strong and weak scaling. Figure 7.1 divides each strong Kata duration by the strong runc duration at the same worker count, using nanoseconds before converting to percent. Join `figures` to `runs` in `analysis.json` by run ID for the source observations. The two `qemu_devmapper_controls` stay outside these series. The plots cannot isolate runtime or storage effects. Check physical placement and teardown separately. The [two-worker phase breakdowns](kube_kata_on_continuum.md#br23-thesis-reproduction) require additional evidence.
 
 ## Memory comparison
 

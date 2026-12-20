@@ -292,7 +292,7 @@ class CpuRenderingTests(unittest.TestCase):
     def test_markers_and_intervals_follow_exact_run_and_weak_ratio_sources(self):
         data = results.analyze(self.rows)
         for number in ('5.8', '5.9', '7.2'):
-            points = list(results._points(data, number))  # pylint: disable=protected-access
+            points = list(results.results.points(data, number))
             selected = data['figures']['figure_'+number.replace('.', '_')]
             for point, (run, value, start) in zip(selected, points, strict=True):
                 self.assertEqual(run['run_id'], point['run_id'])

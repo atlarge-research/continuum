@@ -87,6 +87,18 @@ class KataStartupTests(unittest.TestCase):
                 if arm != 'runc':
                     self.assertEqual(images['jaeger'], targets)
 
+    def test_checked_in_strong_inputs_are_never_generated(self):
+        """Check each tracked shape without serializing its original YAML again."""
+        cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
+        for arm in startup.ARMS:
+            label = f'r07-start-strong-{arm}-w1'
+            with self.subTest(case=label):
+                row, document = startup.select(label, cases)
+                self.assertIsNone(document)
+                self.assertEqual(row['pods_per_worker'], 100)
+                with self.assertRaisesRegex(ValueError, 'checked-in'):
+                    startup.experiment(label, cases)
+
     def test_catalog_disagreements_and_unsupported_labels_are_rejected(self):
         """Reject a label that disagrees with any of its execution inputs."""
         cases = json.loads((PROJECT/'cases.json').read_bytes())['cases']
@@ -102,6 +114,7 @@ class KataStartupTests(unittest.TestCase):
         for key, value in (('workers', True), ('scale', 'strong'), ('runtime', 'runc'),
                            ('runtime_filesystem', 'devmapper'), ('pods_per_worker', 25.0),
                            ('vcpus_per_vm', 8), ('memory_gib_per_vm', 64), ('sleep_time', 180),
+                           ('resource_manager', 'kubecontrol'), ('application', 'empty'),
                            ('cpu_pin', False), ('declared_runtime_filesystem', None)):
             changed = deepcopy(row)
             target = changed if key in row else changed['archived_configuration']

@@ -4,7 +4,6 @@ import csv
 import importlib.util
 from io import StringIO
 from pathlib import Path
-import re
 
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from input.configuration.yaml_io import load_yaml_source
@@ -38,50 +37,17 @@ def _catalog():
     return sha(source)
 
 
-def _inputs(inputs):
-    """Match the tracked YAML without ever opening the original lock's source paths."""
-    experiment, environment, software = inputs.experiment.sources
-    case = experiment.path.stem
-    require(case in CASES and experiment.path.name == case+'.yaml', 'R07 memory case differs')
-    runtime, storage = CASES[case]
-    document, digest = load_yaml_source(PROJECT/(case+'.yaml'))
-    use = {'environment': 'kata-study-local', 'software': f'kata-study-{runtime}-local'}
-    require(experiment.sha256 == digest and document['use'] == use
-            and document['benchmark']['id'] == case, 'R07 memory experiment differs')
-    root = environment.path.parent.parent
-    env, sw = use['environment']+'.yaml', use['software']+'.yaml'
-    paths = environment.path, software.path
-    require(paths == (experiment.path.with_name(env), experiment.path.with_name(sw))
-            or (root.parts[-3:] == ('.continuum', 'configs', 'profiles')
-                and paths == (root/'environment'/env, root/'software'/sw)),
-            'R07 memory profile paths differ')
-    config = results.resolve_settings(inputs, document, 'memory')
-    require(config['runtime'] == runtime and config['runtime_filesystem'] == storage,
-            'R07 memory runtime or storage differs')
-    return case, config
-
-
 def read_case(directory):
     """Retain the per-worker readings, reported identities and effective software."""
     inputs, nodes, report = verified_inputs(directory)
-    case, config = _inputs(inputs)
-    invocation = inputs.document('infrastructure.invocation')
-    machine = invocation['owners'][0].get('machine_id')
-    require(isinstance(machine, str) and re.fullmatch('[0-9a-f]{32}', machine)
-            and machine != '0'*32, 'R07 memory host identity missing or invalid')
-    info = [n['info'] for n in nodes.values()]
-    builds = [{k: node.get(k) for k in (
-        'architecture', 'operatingSystem', 'osImage', 'kernelVersion',
-        'containerRuntimeVersion', 'kubeletVersion', 'kubeProxyVersion')} for node in info]
+    case = inputs.experiment.sources[0].path.stem
+    require(case in CASES, 'R07 memory case differs')
+    document, digest = load_yaml_source(PROJECT/(case+'.yaml'))
+    config = results.sleep_settings(inputs, document, digest, CASES[case], 'memory')
     observed = report['measurement']
     baseline, loaded = observed['baseline'], observed['loaded']
     return {
-        'case': case, **results.provenance(inputs, report, config, builds),
-        'runtime': config['runtime'], 'runtime_filesystem': config['runtime_filesystem'],
-        'host_sha256': sha(machine.encode()),
-        'workspace_sha256': sha(invocation['workspace'].encode()),
-        'node_uids': [n['uid'] for n in nodes.values()],
-        'guest_uuids': [n['systemUUID'] for n in info], 'boot_ids': [n['bootID'] for n in info],
+        **results.sleep_provenance(inputs, nodes, report, config, 'memory'),
         'worker': observed['worker'], 'job_uid': observed['job_uid'],
         'baseline': baseline, 'loaded': loaded, 'background': observed['background'],
         'free_delta_sum_kib': sum(baseline['free_kib'])-sum(loaded['free_kib']),
@@ -92,13 +58,8 @@ def read_case(directory):
 def _match(rows):
     by_case = {row['case']: row for row in rows}
     require(by_case.keys() == CASES.keys(), 'Expected each R07 memory case once')
-    require(len({row['host_sha256'] for row in rows}) == 1, 'R07 memory hosts differ')
-    for field in ('run_id', 'workspace_sha256'):
-        require(len({row[field] for row in rows}) == len(rows), f'Reused R07 {field}')
-    for field in ('node_uids', 'guest_uuids', 'boot_ids'):
-        require(len({v for row in rows for v in row[field]}) == 2*len(rows),
-                f'Reused R07 {field}')
-    results.match_software(rows)
+    require(len({r['run_id'] for r in rows}) == len(rows), 'Reused R07 run_id')
+    results.match_guests(rows, 'memory')
     return [by_case[case] for case in CASES]
 
 
