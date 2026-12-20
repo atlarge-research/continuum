@@ -500,11 +500,14 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         with self.assertRaises(ValueError):
                             replay._resolve(dense_inputs, True)
             module, addon = lock.experiment.software
-            private = replace(module, config={**module.config, 'resource_metrics': {
-                'kubelet_insecure_tls': True, 'r12_dense_400_selection_capture': True}})
-            with self.assertRaisesRegex(ValueError, 'WAMR memory requires stock Metrics Server'):
-                runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
-                                      lock.plan)
+            for option in ('r12_selection_capture', 'r12_dense_400_selection_capture',
+                           'r04_selection_capture'):
+                private = replace(module, config={**module.config, 'resource_metrics': {
+                    'kubelet_insecure_tls': True, option: True}})
+                with self.subTest(option=option), self.assertRaisesRegex(
+                        ValueError, 'requires stock or exact private'):
+                    runtime.planned_scope(replace(lock.experiment, software=(private, addon)),
+                                          lock.plan)
             lock_path = root/'experiment_lock.json'
             lock_path.write_bytes(lock.serialized)
             fingerprint = 'sha256:'+hashlib.sha256(lock.serialized).hexdigest()

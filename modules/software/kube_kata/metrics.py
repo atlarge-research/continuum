@@ -114,7 +114,7 @@ def r12_capture_pods(option):
 def r12_capture_supported(arm, pods):
     """Match private Metrics acquisition to the admitted exact memory cohorts."""
     return (arm == 'runc-python' and pods in (10, 100, 400)
-            or arm == 'crun-wamr' and pods == 400)
+            or arm == 'crun-wamr' and pods in (100, 400))
 
 
 def validate_pin(source, config, option):

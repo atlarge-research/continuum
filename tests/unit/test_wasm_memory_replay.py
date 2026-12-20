@@ -537,6 +537,25 @@ class DenseMemoryReplayTests(DenseReplayCase):
                     expected = [2, 3] if name == 'loaded' else [1, 2]
                     self.assertEqual(phase['joint_attempts'], expected)
 
+    def test_original_private_hundred_window_only_applies_to_runc(self):
+        for arm in ('runc-python', 'crun-wamr'):
+            with self.subTest(arm=arm):
+                path = self._fixture(arm)
+                inputs, run, ledger, phases, _, _, submission, _ = (
+                    dense_memory_replay._authenticate(path))
+                self.assertEqual(run.memory_sample_contract('loaded'), (110, 16))
+                run.dense_producer = True
+                if arm == 'crun-wamr':
+                    self.assertEqual(run.memory_sample_contract('loaded'), (160, 19))
+                    with self.assertRaisesRegex(ValueError, 'dense phase scope'):
+                        dense_memory_replay._phase(
+                            inputs, ledger, run, 'loaded', submission=submission)
+                else:
+                    self.assertEqual(run.memory_sample_contract('loaded'), (110, 16))
+                    loaded = dense_memory_replay._phase(
+                        inputs, ledger, run, 'loaded', submission=submission)
+                    self.assertEqual(loaded, phases['loaded'])
+
     def test_verified_private_producer_route_stays_outside_stock_inputs(self):
         path = self._fixture('runc-python')
         scope = replay._workload(replay.Inputs(path), memory_pass=True)

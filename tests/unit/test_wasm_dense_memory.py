@@ -344,71 +344,101 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             with self.assertRaisesRegex(ValueError, 'proof changed'):
                 run.dense_alternate_absence()
 
-    def test_private_wamr_producer_admits_exact_400_memory_only(self):
-        from modules.benchmarks.wasm_memory import dense_producer_replay, descriptor, runtime
-        from modules.runtime_dispatch import software_action_groups
+    def test_private_wamr_producer_requires_matching_dense_memory(self):
+        from modules.benchmarks.wasm_memory import metrics_producer
         from modules.software.kube_kata import metrics
-        from modules.software.kube_kata import runtime as kube_kata
 
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            prepared(root, arm='crun-wamr')
-            case_path, software_path = root/'experiment.yaml', root/'software.yaml'
-            env_path = root/'environment.yaml'
-            environment = yaml.safe_load(env_path.read_bytes())
-            environment['provider']['config']['registry_port'] = 15300
-            env_path.write_text(yaml.safe_dump(environment))
-            case = yaml.safe_load(case_path.read_bytes())
-            case['benchmark']['config'] = {
-                **descriptor.MEMORY_OPTIONS, 'arm': 'crun-wamr', 'pods': 400,
-                'image_pins': {'worker': descriptor.WAMR_PIN}}
-            software = yaml.safe_load(software_path.read_bytes())
-            config = software['software']['modules'][0]['config']
-            config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
-            config['resource_metrics'][metrics.R12_DENSE_400_OPTION] = True
-            config['image_pins']['metrics-server'] = {
-                'source_ref': 'oci-archive:/tmp/private-400.oci.tar@'
-                              +metrics.R12_DENSE_400_CAPTURE_LEAF,
-                'config_digest': metrics.R12_DENSE_400_CAPTURE_CONFIG}
+        hundred = (100, metrics_producer.DENSE_OPTION, metrics.R12_DENSE_CAPTURE_LEAF,
+                   metrics.R12_DENSE_CAPTURE_CONFIG)
+        four_hundred = (400, metrics.R12_DENSE_400_OPTION, metrics.R12_DENSE_400_CAPTURE_LEAF,
+                        metrics.R12_DENSE_400_CAPTURE_CONFIG)
+        for count, option, leaf, digest in (hundred, four_hundred):
+            with self.subTest(pods=count), tempfile.TemporaryDirectory() as temporary:
+                self._check_wamr_capture(Path(temporary), count, option, leaf, digest=digest)
+
+    def _check_wamr_capture(self, root, count, option, leaf, *, digest):
+        from modules.benchmarks.wasm_memory import descriptor, runtime
+        from modules.runtime_dispatch import software_action_groups
+        from modules.software.kube_kata import metrics, runtime as kube_kata
+
+        prepared(root, arm='crun-wamr')
+        case_path, software_path = root/'experiment.yaml', root/'software.yaml'
+        env_path = root/'environment.yaml'
+        environment = yaml.safe_load(env_path.read_bytes())
+        environment['provider']['config']['registry_port'] = 15300
+        env_path.write_text(yaml.safe_dump(environment))
+        case = yaml.safe_load(case_path.read_bytes())
+        options = {**descriptor.MEMORY_OPTIONS, 'arm': 'crun-wamr', 'pods': count,
+                   'image_pins': {'worker': descriptor.WAMR_PIN}}
+        case['benchmark']['config'] = options
+        software = yaml.safe_load(software_path.read_bytes())
+        config = software['software']['modules'][0]['config']
+        config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
+        config['resource_metrics'][option] = True
+        config['image_pins']['metrics-server'] = {
+            'source_ref': f'oci-archive:/tmp/private-{count}.oci.tar@'+leaf,
+            'config_digest': digest}
+
+        def lock():
             case_path.write_text(yaml.safe_dump(case))
             software_path.write_text(yaml.safe_dump(software))
-            current = prepare_lock(resolve_experiment(case_path))
-            self.assertEqual(load_benchmark_runtime(current, repo_root=ROOT).procedure_id,
-                             'wasm_memory')
-            group = software_action_groups(current.experiment, current.plan)
-            module, addon = current.experiment.software
-            actions, = (entries for owner, entries in group.items() if owner.id == module.id)
-            kube_kata.preflight(current.experiment, current.plan, module, actions)
-            executable = json.loads(current.serialized)
-            provider = current.experiment.provider.config
-            port = provider['registry_port']
-            binding = SimpleNamespace(arm='crun-wamr', count=400, nodes={1: {}, 2: {}},
-                controller=SimpleNamespace(ip='192.168.190.2'),
-                worker=SimpleNamespace(ip='192.168.190.3'))
-            invocation = {'kind': 'ContinuumInvocation', 'registry_port': port,
-                          'workspace': provider['base_path'],
-                          'reserved_ips': ['192.168.190.2', '192.168.190.3']}
-            inputs = SimpleNamespace(document=lambda role, *_args:
-                executable if role == 'experiment.lock' else invocation,
-                read=lambda *_args: b'192.168.190.2 ssh-ed25519 key\n'
-                                    b'192.168.190.3 ssh-ed25519 key\n')
-            reference, capture = dense_producer_replay._scope(inputs, binding)
-            self.assertEqual(reference, f'127.0.0.1:{port}/metrics-server@'
-                             +metrics.R12_DENSE_400_CAPTURE_LEAF)
-            self.assertTrue(capture[metrics.R12_DENSE_400_OPTION])
-            binding.count = 100
-            with self.assertRaisesRegex(ValueError, 'arm or density'):
-                dense_producer_replay._scope(inputs, binding)
-            forbidden = replace(module, config={**module.config, 'resource_metrics': {
-                'kubelet_insecure_tls': True, 'r12_dense_selection_capture': True}})
-            with self.assertRaisesRegex(ValueError, 'WAMR memory requires stock Metrics Server'):
-                runtime.planned_scope(replace(current.experiment, software=(forbidden, addon)),
-                                      current.plan)
-            case['benchmark']['config']['pods'] = 100
-            case_path.write_text(yaml.safe_dump(case))
-            wrong_count = prepare_lock(resolve_experiment(case_path))
-            with self.assertRaisesRegex(ValueError, '400-Pod'):
-                load_software_runtimes(wrong_count.experiment, wrong_count.plan, repo_root=ROOT)
+            return prepare_lock(resolve_experiment(case_path))
+
+        current = lock()
+        groups = software_action_groups(current.experiment, current.plan)
+        module, _ = current.experiment.software
+        actions, = (entries for owner, entries in groups.items() if owner.id == module.id)
+        kube_kata.preflight(current.experiment, current.plan, module, actions)
+        self.assertEqual(load_benchmark_runtime(current, repo_root=ROOT).procedure_id,
+                         'wasm_memory')
+        self._check_wamr_replay(current, option, leaf)
+        with patch.dict(config['image_pins']['metrics-server'], config_digest=metrics.CONFIG):
+            with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
+                lock()
+        with patch.dict(config):
+            config.pop('pod_capacity')
+            with self.assertRaisesRegex(ValueError, '500-Pod /22'):
+                load_benchmark_runtime(lock(), repo_root=ROOT)
+        with patch.dict(options, {'pass': 'startup', 'sleep_time': 60}):
+            with self.assertRaisesRegex(ValueError, 'stock|capture'):
+                load_benchmark_runtime(lock(), repo_root=ROOT)
+        options['pods'] = 400 if count == 100 else 100
+        wrong = lock()
+        with self.assertRaisesRegex(ValueError, 'requires the .* R12 memory'):
+            load_software_runtimes(wrong.experiment, wrong.plan, repo_root=ROOT)
+        with self.assertRaisesRegex(ValueError, 'requires stock or exact private'):
+            runtime.planned_scope(wrong.experiment, wrong.plan)
+
+    def _check_wamr_replay(self, current, option, leaf):
+        from modules.benchmarks.wasm_memory import dense_producer_replay, descriptor, replay
+
+        options = current.experiment.benchmark.config
+        count = options['pods']
+        provider = current.experiment.provider.config
+        port = provider['registry_port']
+        binding = SimpleNamespace(arm='crun-wamr', count=count, nodes={1: {}, 2: {}},
+            controller=SimpleNamespace(ip='192.168.190.2'),
+            worker=SimpleNamespace(ip='192.168.190.3'))
+        invocation = {'kind': 'ContinuumInvocation', 'registry_port': port,
+                      'workspace': provider['base_path'],
+                      'reserved_ips': ['192.168.190.2', '192.168.190.3']}
+        trust = b'192.168.190.2 ssh-ed25519 key\n192.168.190.3 ssh-ed25519 key\n'
+        raw = current.serialized
+        result = {'resolved_inputs': {k: options[k] for k in descriptor.OPTIONS},
+                  'lock_sha256': 'sha256:'+hashlib.sha256(raw).hexdigest()}
+        inputs = SimpleNamespace(count=count, result=result, private_400=count == 400,
+            document=lambda role, *_: json.loads(raw) if role == 'experiment.lock' else invocation,
+            read=lambda role, *_: raw if role == 'experiment.lock' else trust)
+        self.assertEqual(replay._resolve(inputs, True)[-2:], ('software.module:wamr', True))
+        reference, capture = dense_producer_replay._scope(inputs, binding)
+        self.assertEqual(reference, f'127.0.0.1:{port}/metrics-server@'+leaf)
+        self.assertTrue(capture[option])
+        binding.count = 400 if count == 100 else 100
+        with self.assertRaisesRegex(ValueError, 'private producer absent'):
+            dense_producer_replay._scope(inputs, binding)
+        inputs.private_400 = not inputs.private_400
+        with self.assertRaisesRegex(ValueError, 'capacity/metrics'):
+            replay._resolve(inputs, True)
 
     def test_stock_400_hint_and_owned_podlist_have_distinct_bounds(self):
         from modules.benchmarks.wasm_memory import dense_memory_replay, runtime

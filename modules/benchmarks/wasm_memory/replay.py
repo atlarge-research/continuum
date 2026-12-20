@@ -475,8 +475,9 @@ class _StoredRun(runtime._Run):
         return rows
 
     def memory_sample_contract(self, phase):
-        """Keep the original private 100-Pod loaded interval replayable."""
+        """Keep the first private runc/Python pilot replayable at its original duration."""
         if (phase == 'loaded' and self.dense_producer and self.count == 100
+                and self.arm == 'runc-python'
                 and self.memory_phase('loaded')['requested_duration_seconds']
                 == memory_clock.LOADED_WINDOW_SECONDS):
             return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS

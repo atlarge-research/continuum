@@ -1027,21 +1027,15 @@ def planned_scope(experiment, plan):
     dense_memory = memory and count in (100, 400)
     scoped_startup_100 = not memory and count == 100 and arm in DENSE_STARTUP_100_ARMS
     capture_count = r12_capture_pods(metrics_option)
-    if memory and arm == 'crun-wamr':
-        require(capture_path(metrics_option) is None or count == capture_count == 400,
-                'WAMR memory requires stock Metrics Server or the exact private 400-Pod producer')
     if memory and arm in STOCK_MEMORY_ARMS:
         require(canonical_json(metrics_option) == canonical_json({'kubelet_insecure_tls': True}),
                 arm+' memory requires the exact stock Metrics Server scope')
     if not memory and (count == 400 or scoped_startup_100):
         require(metrics_option == {'kubelet_insecure_tls': True},
                 f'{count}-Pod startup requires the exact stock Metrics Server scope')
-    if capture_count is not None:
+    if capture_path(metrics_option) is not None:
         require(memory and count == capture_count and r12_capture_supported(arm, count),
-                f'capture requires the {capture_count}-Pod R12 memory pilot')
-    if memory and count == 400:
-        require(capture_path(metrics_option) is None or capture_count == 400,
-                '400-Pod memory requires stock or exact private 400-Pod Metrics Server')
+                'requires stock or exact private Metrics Server for this R12 memory case')
     if dense_memory or count == 400 or scoped_startup_100:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
                 and not metrics_option.get('r12_selection_capture'),
