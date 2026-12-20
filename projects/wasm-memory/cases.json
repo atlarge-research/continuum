@@ -136,12 +136,11 @@
       "pods": 400
     }
   ],
-  "figures": "Preserve Figures3\u201310 mappings from inventory. Figures3\u20134 embedded-engine memory,5 shim comparison,6\u20137 Python comparison,8\u20139 submission-to-last-start at10/400,10 both memory sources at all densities. No plotting or aggregation in this packet.",
+  "figures": "Figures 3 and 4 compare embedded engines, 5 compares shims, and 6 and 7 compare Python controls with WAMR. Figures 8 and 9 cover startup at 10 and 400 Pods. Figure 10 summarizes both memory measures across densities.",
   "open_gates": [
-    "The published plotting code and aggregate data are recovered. Per-run CSVs, repetition counts and current measurement coverage remain open. Review the prospective run-level aggregation before statistics or figures. Historical zero placeholders cannot substitute for required current observations.",
-    "WASM-RT input composition/provider CRI handoff, actual native/shim library selection, WAMRwamr_support-versus-wamr2 discrepancy, WasmEdge shim native version, workload original build/license closure remain independent open gates.",
-    "Root-owned cpu_pin support and actual placement proof, current managed guest/interpreter/package qualification and exact stock/control-plane/WASI pull execution precede normal runs. No falsecpu_pin workaround.",
-    "First normal slice precedes expanded live study. Nine ten-Pod pilots prove selected engines and hold behavior, followed by400worker memory/podslots/CNI/cache isolation qualification. Require full27cases and fresh Figures3\u201310 beforemerge or bring blocked cases to release decision."
+    "Follow the development method in docs/projects/wasm-memory.md. Historical CSV normalization and repetition counts remain unknown.",
+    "Verify native runtime, engine and workload provenance, build and redistribution rights, guest compatibility and physical placement independently.",
+    "Preserve all 27 cases. Require verified concurrency, memory sources and applicable startup evidence. Only shim/Wasmer at 400 Pods may remain an explicit unqualified gap for 1.0."
   ],
   "plan_review_sha256": "4c6207c64a2a077b50846ed2b50092c02380cc18788760925e3e98e0f9a4add8",
   "plan_sha256": "af455d4cbab4cbae9f76c6c2cc884a0a0445450481154fb6a595fa7063d51bc7",
