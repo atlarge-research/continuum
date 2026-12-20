@@ -250,6 +250,8 @@ python3 continuum.py projects/kata-isolation/kata-fc-devmapper-one.yaml --output
 
 ## Capacity observation
 
+**1.0 limitation.** In [four attempts](../rework_kickoff.md#r07-capacity-pilots), three system Pods occupied three of the worker’s 110 slots. At most 107 workload Pods reached Running with CRI confirmation. Each final poll showed 893 unassigned Pods with scheduler slot events. Sandbox setup warnings disqualified all four attempts. Workload cleanup failed on the first two. VM teardown succeeded in all four. Keep these results as evidence of the limitation. No timeout experiment is required.
+
 [`r07-capacity-w1-p1000`](../../projects/kata-isolation/r07-capacity-w1-p1000.yaml) selects `kata-study-local` and `kata-study-capacity-local`. Use eight vCPUs per guest, 16 GiB controller and 128 GiB worker, Kata-QEMU/overlayfs, [R03 node and manifest pins](columbo_on_continuum.md#provenance-and-retrieval), stock Metrics Server and `kubelet_insecure_tls: true`. Omit `pod_capacity`. The [collector](../../modules/benchmarks/kata_capacity/runtime.py) requires stock slot policy. It requests 1,000 replicas with a 6,000-second sleep, 420-second Job deadline and 240-second observation window.
 
 ```sh

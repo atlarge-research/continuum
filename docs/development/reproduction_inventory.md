@@ -92,7 +92,7 @@ Confirm an exclusive allocation and run the normal-user preflight before each pi
 | Case | Reservation and pilot |
 | --- | --- |
 | R02 Figure 6 cloud and edge-large | Each shape plans 51 guests, 84 nominal vCPUs, 64 quota-equivalent CPUs and 84 GiB. See [capacity constraints](rework_release_handoff.md#fast-and-ccgrid). Reconcile controller count, CPU pinning and guest memory with the source before fixing the effective plan. Reserve hosts for that plan with host overhead and verify placement and the guest address budget before all three repetitions. |
-| R07 capacity | Reserve a 128-GiB guest worker plus its control plane and host overhead. Verify nested KVM and the actual pod-slot limit before the bounded 1,000-replica attempt. Record scheduler limits and the achieved count. |
+| R07 capacity | The [four rejected attempts](../rework_kickoff.md#r07-capacity-pilots) cover the bounded investigation for 1.0. Report the limitation with no qualified capacity value. For a future repetition reserve a 128-GiB worker plus control plane and host overhead. Check nested KVM and stock slots before requesting 1,000 replicas. Record scheduler limits and observed counts. |
 | R12 dense Wasm | Reserve one worker that can host 400 concurrently Running workload pods. After the ten-pod pilots, check available memory, Kubernetes pod slots, CNI address capacity and cache isolation before the dense runs. |
 | Retained serverless | Reserve the exact seven-VM, 26-vCPU node4 → node3 allocation after backend qualification. Verify both hosts and protect the resulting guests by running this case after fresh workloads sharing those accounts. |
 
