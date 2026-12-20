@@ -128,7 +128,7 @@ class MovedCpuTests(unittest.TestCase):
         with (TemporaryDirectory() as tmp,
               patch('tests.unit.test_stress_inputs.prepared', _prepared)):
             path = moved_inputs(Path(tmp))
-            with self.assertRaisesRegex(ValueError, 'stress command'):
+            with self.assertRaisesRegex(ValueError, '^Command count or framing differs$'):
                 results.read_case(path, CATALOG['cases'])
 
     def test_accepted_result_with_failed_command_cannot_supply_a_series(self):

@@ -32,7 +32,7 @@ def measure(run, proofs):
     run.phase_deadline = deadline
     try:
         pairs, before = membership.loaded(run, pods, confirm=confirm)
-        bindings.verify(run, proofs, pods, pairs)
+        bindings.verify(run, proofs, pods, pairs, observer=run.observe_workers)
         admission.nodes(run)
         current, after = membership.loaded(run, pods, confirm=confirm)
         require(current == pairs and run._now() < deadline,

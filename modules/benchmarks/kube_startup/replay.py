@@ -24,6 +24,14 @@ class _StoredRun(StoredWorkerMixin, workload.StartupRun):
         self.readings = deque(integer(row[key]) for row in rows
                               for key in ('before_ns', 'after_ns'))
 
+    def observe_workers(self, pending, observe):
+        """Keep all non-binding reads sequential, including the surrounding inventories."""
+        if len(pending) == 1:
+            observe(*next(iter(pending.items())))
+            return
+        guests = {name: worker.guest for name, worker in self.workers.items()}
+        self.commands.observe_workers(pending, observe, guests, self.controller)
+
     def stamp(self):
         """Keep the original interval and spacing checks on the saved monotonic clock."""
         require(self.readings, 'Incomplete startup clock')

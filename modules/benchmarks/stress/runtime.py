@@ -4,7 +4,6 @@
 # pylint: disable=protected-access
 import base64
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 import hashlib
 from pathlib import Path
@@ -17,7 +16,7 @@ from infrastructure.ansible import scoped_ssh_options
 from infrastructure.orchestration_schema import guest_login_name
 from input.configuration.descriptor_discovery import ModuleKind
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks import execution, kube_job
+from modules.benchmarks import execution, kube_job, kube_kata_bindings
 from modules.benchmarks.analysis import decode
 from modules.benchmarks.kube_kata_bindings import generation as kata_generation
 from modules.benchmarks.kubernetes_metrics import read_worker_metrics
@@ -773,16 +772,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes
 
         self._observe_workers(pending, observe)
 
-    def _observe_workers(self, pending, observe):
-        if len(pending) == 1:
-            node, pods = pending.popitem()
-            observe(node, pods)
-            return
-        # Exit the pool before propagating a failure. No worker may race cleanup.
-        with ThreadPoolExecutor(max_workers=len(pending)) as pool:
-            reads = [pool.submit(observe, node, pods) for node, pods in pending.items()]
-        for read in reads:
-            read.result()
+    _observe_workers = staticmethod(kube_kata_bindings.observe_workers)
 
     def _collect_log(self, pod):
         """Read only the current initial container's bounded, unrotated CRI log."""

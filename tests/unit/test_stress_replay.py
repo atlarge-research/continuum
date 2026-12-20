@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, kube_job, result_bundle
+from modules.benchmarks.kube_kata_inputs import CommandLedger
 from modules.benchmarks.stress import runtime
-from modules.benchmarks.stress.replay import _ledger, replay, verified_inputs
+from modules.benchmarks.stress.replay import replay, verified_inputs
 from tests.unit import test_stress_kata
 from tests.unit.stress_replay_fixtures import Native, native_bundle
 from tests.unit.test_stress_inputs import RUN_ID, moved_inputs, replace_artifact
@@ -199,14 +200,17 @@ class StressReplayTests(unittest.TestCase):
         def row(index, vm):
             return canonical_json({'receipt': f'command-{index:04d}', 'vm_id': vm})+b'\n'
 
-        self.assertEqual(len(_ledger(row(2, 3)+row(1, 2)+row(3, 2))), 3)
+        def ledger(raw):
+            return CommandLedger(raw, 1536).rows
+
+        self.assertEqual(len(ledger(row(2, 3)+row(1, 2)+row(3, 2))), 3)
         # Worker 3 reserved number 3 before worker 2 finished number 1.
         # Number 2 therefore cannot also belong to worker 2.
         with self.assertRaisesRegex(ValueError, 'overlapping'):
-            _ledger(row(3, 3)+row(1, 2)+row(2, 2))
+            ledger(row(3, 3)+row(1, 2)+row(2, 2))
         for raw in (b'\n'*1537, row(1, 2).rstrip(), row(2, 2)+row(1, 2)):
             with self.subTest(prefix=raw[:64]), self.assertRaises(ValueError):
-                _ledger(raw)
+                ledger(raw)
 
 
 class StressSubstitutionTests(unittest.TestCase):

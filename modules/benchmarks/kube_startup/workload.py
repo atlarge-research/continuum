@@ -64,6 +64,8 @@ def check_binding(record, sandbox, containers, config_digest, *, runtime, snapsh
 class StartupRun(CachedRun):
     """Time the measured create separately from warmup and pre-submission checks."""
 
+    observe_workers = staticmethod(kube_kata_bindings.observe_workers)
+
     @property
     def sleep_image(self):
         """Use the same image policy for admission, warmup and the measured Job."""

@@ -2,37 +2,16 @@
 
 # Share the live procedure's checks, replacing only transport, storage, waits and clock readings.
 # pylint: disable=protected-access
-from collections import defaultdict, deque
 from pathlib import Path
-import re
 from uuid import UUID
 
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import kube_job
-from modules.benchmarks.analysis import decode, integer, require, timestamp
+from modules.benchmarks.analysis import decode, require, timestamp
+from modules.benchmarks.kube_kata_inputs import CommandLedger
 from modules.benchmarks.stress import runtime
 from modules.benchmarks.stress.inputs import Inputs
 from modules.benchmarks.stress.kata import KataRuntime
-
-
-def _ledger(raw):
-    """Match reservation numbers to a feasible completion order before reading streams."""
-    require(raw.endswith(b'\n') and 1 <= raw.count(b'\n') <= 1536,
-            'stress command count or framing differs')
-    rows, prior = [], {}
-    issued = 0
-    for line in raw[:-1].split(b'\n'):
-        record = decode(line)
-        match = re.fullmatch(r'(?:warmup-)?command-([0-9]{4})', record['receipt'])
-        require(match, 'stress command name differs')
-        number, vm_id = int(match[1]), integer(record['vm_id'])
-        # One binding thread per worker. By this completion all earlier reservations
-        # exist, so the same VM's next command must be numbered above that prefix.
-        require(number > prior.get(vm_id, 0), 'overlapping commands on one VM')
-        issued = max(issued, number)
-        prior[vm_id] = issued
-        rows.append((number, vm_id, line+b'\n'))
-    return rows
 
 
 class _StoredRun(runtime._Run):
@@ -48,9 +27,8 @@ class _StoredRun(runtime._Run):
             hashes, owner, reference = inputs.kata_inputs()
             self.kata = KataRuntime(hashes, owner, reference, options['runtime'])
         self.inputs = inputs
-        self.commands = _ledger(inputs.read('commands.jsonl'))
+        self.commands = CommandLedger(inputs.read('commands.jsonl'), 1536)
         self.expected_line = None
-        self.batch = None
         self.waited = 0
         self.deleted = set()
         self.identities = set()
@@ -88,13 +66,7 @@ class _StoredRun(runtime._Run):
         self.artifacts[name] = 'benchmark/'+name
 
     def _command_name(self, guest):
-        if self.batch is None:
-            number, vm_id, line = self.commands[self.serial-1]
-            require(number == self.serial, 'stress sequential command order differs')
-        else:
-            number, vm_id, line = self.batch.popleft()
-        require(vm_id == guest.vm_id, 'stress command VM differs')
-        self.expected_line = line
+        number, self.expected_line = self.commands.take(guest)
         return f'command-{number:04d}'
 
     def _capture(self, name, guest, arguments, *, payload, timeout):
@@ -109,23 +81,7 @@ class _StoredRun(runtime._Run):
         return 0, output, error
 
     def _observe_workers(self, pending, observe):
-        """Replay a concurrent binding block serially, never crossing a controller poll."""
-        groups = defaultdict(deque)
-        numbers = []
-        for row in self.commands[self.serial:]:
-            number, vm_id, _ = row
-            if vm_id == self.controller.vm_id:
-                break
-            groups[vm_id].append(row)
-            numbers.append(number)
-        require(sorted(numbers) == list(range(self.serial+1, self.serial+len(numbers)+1)),
-                'stress binding command range differs')
-        for node, pods in pending.items():
-            self.batch = groups.pop(self.hosts[node].vm_id)
-            observe(node, pods)
-            require(not self.batch, 'extra stress worker commands')
-        self.batch = None
-        require(not groups, 'unexpected stress binding worker')
+        self.commands.observe_workers(pending, observe, self.hosts, self.controller)
 
     def check_job(self, record):
         super().check_job(record)
@@ -257,7 +213,7 @@ class _StoredRun(runtime._Run):
         self.cleanup()
         expected = self.inputs.result['artifacts'].keys() - {
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'}
-        require(self.serial == len(self.commands) and self.artifacts.keys() == expected,
+        require(self.serial == len(self.commands.rows) and self.artifacts.keys() == expected,
                 'unconsumed stress commands or artifacts')
 
 

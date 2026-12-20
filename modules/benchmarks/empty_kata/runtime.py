@@ -13,6 +13,7 @@ from pathlib import Path
 import re
 import shlex
 import tarfile
+from threading import Lock
 import time
 import tomllib
 from urllib.parse import urlencode
@@ -447,6 +448,7 @@ class _Run:
     shim_path: str = SHIM
     node_artifact: NodeArtifact | None = None
     causal_capture: object | None = None
+    command_lock: Lock = field(default_factory=Lock, init=False, repr=False, compare=False)
 
     def save(self, name, raw, *, artifact_role=None):
         """Retain every receipt before interpreting it."""
@@ -461,15 +463,17 @@ class _Run:
 
     def command(self, guest, arguments, *, payload=None, timeout=30, stream_limit=None):
         """Existing bounded transport and strict status/stderr policy, with raw receipts."""
-        if self.phase_deadline is not None:
-            timeout = min(timeout, self.phase_deadline-time.monotonic())
-            if timeout <= 0:
-                raise TimeoutError('Kata measured operation deadline exhausted')
-        self.serial += 1
-        trace.require(self.serial <= 4096, 'One-pod command bound exceeded')
-        name = f'command-{self.serial:04d}'
-        if payload is not None:
-            self.save(name+'.stdin', payload)
+        # Workers reserve their names in issue order and append replies in completion order.
+        with self.command_lock:
+            if self.phase_deadline is not None:
+                timeout = min(timeout, self.phase_deadline-time.monotonic())
+                if timeout <= 0:
+                    raise TimeoutError('Kata measured operation deadline exhausted')
+            self.serial += 1
+            trace.require(self.serial <= 4096, 'One-pod command bound exceeded')
+            name = f'command-{self.serial:04d}'
+            if payload is not None:
+                self.save(name+'.stdin', payload)
         argv = ['/usr/bin/ssh', *scoped_ssh_options(self.deployment.known_hosts), '-T', '-i',
                 str(self.deployment.ssh_key), '--',
                 guest_login_name(guest.name)+'@'+guest.ip, shlex.join(arguments)]
@@ -480,15 +484,17 @@ class _Run:
                 status, output, error = execution.capture(argv, payload, timeout,
                                                           stream_limit=stream_limit)
         except execution.CaptureFailure as failure:
-            self.save(name+'.stdout', failure.stdout)
-            self.save(name+'.stderr', failure.stderr)
+            with self.command_lock:
+                self.save(name+'.stdout', failure.stdout)
+                self.save(name+'.stderr', failure.stderr)
             raise
-        self.save(name+'.stdout', output)
-        self.save(name+'.stderr', error)
-        with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
-            stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
-                                         'argv': list(arguments), 'returncode': status})+b'\n')
-        self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
+        with self.command_lock:
+            self.save(name+'.stdout', output)
+            self.save(name+'.stderr', error)
+            with (self.directory/'benchmark/commands.jsonl').open('ab') as stream:
+                stream.write(canonical_json({'receipt': name, 'vm_id': guest.vm_id,
+                                             'argv': list(arguments), 'returncode': status})+b'\n')
+            self.artifacts['commands.jsonl'] = 'benchmark/commands.jsonl'
         trace.require(status == 0, 'One-pod native command failed')
         successor_create = (timing_inputs.successor_source(self.node_artifact)
                             and arguments == ('/usr/bin/kubectl', '--namespace=default',

@@ -63,7 +63,7 @@ def check_task_absence(run, guest):
             'Missing task list or workload task still present')
 
 
-def verify(run, proofs, pods, pairs):
+def verify(run, proofs, pods, pairs, *, observer=kube_kata_bindings.observe_workers):
     """Partition the measured identities by their confirmed API and CRI placement."""
     count = run.request['spec']['parallelism']
     identifiers = {key for pair in pairs.values() for key in pair}
@@ -74,11 +74,13 @@ def verify(run, proofs, pods, pairs):
             and run.cache.pairs.keys().isdisjoint(pairs),
             'Incomplete measured identity set')
     require(proofs.keys() == run.workers.keys(), 'Expected binding for each sleep worker')
+    pending = {}
     for name, proof in proofs.items():
         local = {uid: pair for uid, pair in pairs.items() if run.placements[uid] == name}
         require(proof.worker is run.workers[name] and len(local) == run.size.pods,
                 'Sleep worker placement differs')
-        proof.verify(pods, local)
+        pending[name] = local
+    observer(pending, lambda name, local: proofs[name].verify(pods, local))
 
 
 class _WorkerBindings:

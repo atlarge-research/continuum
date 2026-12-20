@@ -1,10 +1,25 @@
 """Match kube_kata CRI and containerd records, VMMs, parent shims and snapshots."""
 
+from concurrent.futures import ThreadPoolExecutor, wait
+
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import cgroups, runtime as kata, trace
 
 TASKS = ('sudo', '-n', 'ctr', '--address', kata.CONTAINERD, '-n', 'k8s.io', 'tasks', 'list')
+
+
+def observe_workers(pending, observe):
+    """Run one ordered set of reads per worker and join every reader before cleanup."""
+    if len(pending) == 1:
+        observe(*next(iter(pending.items())))
+        return
+    with ThreadPoolExecutor(max_workers=len(pending)) as pool:
+        reads = [pool.submit(observe, node, pods) for node, pods in pending.items()]
+        # A first interrupt here still unwinds through the pool's blocking shutdown.
+        wait(reads)
+    for read in reads:
+        read.result()
 
 
 def read_processes(command, worker, rows, *, tasks=None):

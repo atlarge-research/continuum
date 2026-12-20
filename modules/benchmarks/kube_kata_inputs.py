@@ -2,6 +2,7 @@
 
 # Use the common receipt reader with procedure-specific limits before hashing.
 # pylint: disable=protected-access
+from collections import defaultdict, deque
 import os
 from pathlib import Path
 import re
@@ -174,25 +175,71 @@ class KubeKataInputs:
         return decode(self.read(role, cap))
 
 
-class StoredCommands:
-    """Read the exact sequential command receipts of one local sleep Job procedure."""
+class CommandLedger:
+    """Replay reservations in issue order except during independent reads on distinct VMs."""
+
+    def __init__(self, raw, limit):
+        require(raw.endswith(b'\n') and 1 <= raw.count(b'\n') <= limit,
+                'Command count or framing differs')
+        self.rows, self.count, self.batch = [], 0, None
+        issued, prior = 0, {}
+        for line in raw[:-1].split(b'\n'):
+            record = decode(line)
+            match = re.fullmatch(r'(?:warmup-)?command-([0-9]{4})', record['receipt'])
+            require(match, 'Command name differs')
+            number, vm_id = int(match[1]), integer(record['vm_id'])
+            # All earlier reservations exist by this completion. A worker cannot
+            # have issued its next command until the current one has finished.
+            require(number > prior.get(vm_id, 0), 'overlapping commands on one VM')
+            issued = max(issued, number)
+            prior[vm_id] = issued
+            self.rows.append((number, vm_id, line+b'\n'))
+
+    def take(self, guest):
+        """Return the original receipt number and the exact line to regenerate."""
+        self.count += 1
+        require(self.count <= len(self.rows), 'Missing command')
+        if self.batch is None:
+            number, vm_id, line = self.rows[self.count-1]
+            require(number == self.count, 'Sequential command order differs')
+        else:
+            require(self.batch, 'Missing worker command')
+            number, vm_id, line = self.batch.popleft()
+        require(vm_id == guest.vm_id, 'Command VM differs')
+        return number, line
+
+    def observe_workers(self, pending, observe, guests, controller):
+        """Replay each worker serially up to the next controller request."""
+        groups, numbers = defaultdict(deque), []
+        for row in self.rows[self.count:]:
+            number, vm_id, _ = row
+            if vm_id == controller.vm_id:
+                break
+            groups[vm_id].append(row)
+            numbers.append(number)
+        require(sorted(numbers) == list(range(self.count+1, self.count+len(numbers)+1)),
+                'Worker command range differs')
+        for node, pods in pending.items():
+            self.batch = groups.pop(guests[node].vm_id)
+            observe(node, pods)
+            require(not self.batch, 'Extra worker commands')
+        self.batch = None
+        require(not groups, 'Unexpected binding worker')
+
+
+class StoredCommands(CommandLedger):
+    """Match successful native commands to the original input and both streams."""
 
     def __init__(self, inputs):
+        super().__init__(inputs.read('commands.jsonl'), 4096)
         self.inputs = inputs
-        ledger = inputs.read('commands.jsonl')
-        require(ledger.endswith(b'\n') and 1 <= ledger.count(b'\n') <= 4096,
-                'Command count or framing differs')
-        self.rows = ledger[:-1].split(b'\n')
-        self.count = 0
 
     def read(self, guest, arguments, payload, stream_limit):
-        """Require one canonical successful command, its input and both bounded streams."""
-        self.count += 1
-        name = f'command-{self.count:04d}'
+        """Verify the exact command line before consuming any associated streams."""
+        number, line = self.take(guest)
+        name = f'command-{number:04d}'
         expected = {'receipt': name, 'vm_id': guest.vm_id, 'argv': list(arguments), 'returncode': 0}
-        require(self.count <= len(self.rows)
-                and self.rows[self.count-1] == canonical_json(expected),
-                'Command differs: '+name)
+        require(line == canonical_json(expected)+b'\n', 'Command differs: '+name)
         read = self.inputs.read
         if payload is not None:
             require(read(name+'.stdin') == payload, 'Command payload differs: '+name)

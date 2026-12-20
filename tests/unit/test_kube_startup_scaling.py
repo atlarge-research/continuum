@@ -4,6 +4,7 @@
 from copy import copy, deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier, Event, Lock
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
@@ -27,6 +28,7 @@ class ScaledWire(StartupWire):
         super().__init__(parent, workers=workers, **options)
         self.cache.waiting['active'] = self.cache.done['succeeded'] = workers
         self.hosts = {}
+        self.clock_lock = Lock()
         for node, (name, state) in zip(self.nodes[1:], self.run.workers.items(), strict=True):
             node['metadata']['labels'] = {'kubernetes.io/hostname': name}
             boot = str(UUID(int=state.guest.vm_id+60))
@@ -92,7 +94,8 @@ class ScaledWire(StartupWire):
     def capture(self, argv, payload, timeout, **kwargs):
         if argv[-2].endswith('@'+self.run.controller.ip):
             return super().capture(argv, payload, timeout, **kwargs)
-        self.now += 0.125
+        with self.clock_lock:
+            self.now += 0.125
         host, = (h for h in self.hosts.values() if argv[-2].endswith('@'+h.run.worker.ip))
         host.active = self.active
         host.native.cleaned = self.native.cleaned
@@ -143,11 +146,12 @@ class ScaledStartupTests(MovedResult):
                     self.check_run(ScaledWire(Path(tmp), 2, arm=arm, small=small, shared=True))
         with TemporaryDirectory() as tmp:
             self.check_run(ScaledWire(Path(tmp), 2, qemu_devmapper=True))
-            scopes = [r for r in self.commands if r['argv'] == list(SCOPE_COMMAND)]
-            self.assertEqual([r['vm_id'] for r in scopes], [2]*7+[3]*7)
-            role = scopes[-1]['receipt']+'.stdout'
+            scopes = [[r for r in self.commands if r['argv'] == list(SCOPE_COMMAND)
+                       and r['vm_id'] == vm] for vm in (2, 3)]
+            self.assertEqual(list(map(len, scopes)), [7, 7])
+            role = scopes[1][-1]['receipt']+'.stdout'
             sample = decode_json(self.raw(role))
-            other = decode_json(self.raw(scopes[6]['receipt']+'.stdout'))
+            other = decode_json(self.raw(scopes[0][-1]['receipt']+'.stdout'))
             sample['scopes'] = other['scopes']
             self.reject(role, canonical_json(sample))
 
@@ -172,17 +176,90 @@ class ScaledStartupTests(MovedResult):
             del protocol['runc_tasks_per_read']
             self.reject('protocol.json', canonical_json(protocol))
             ledger = deepcopy(self.commands)
-            reads = [r for r in ledger if r['argv'][-1] == trace.PROCESSES]
-            self.assertEqual([r['vm_id'] for r in reads], [2]*3+[3]*3)
-            reads[-1]['vm_id'] = 2
+            reads = [[r for r in ledger if r['argv'][-1] == trace.PROCESSES and r['vm_id'] == vm]
+                     for vm in (2, 3)]
+            self.assertEqual(list(map(len, reads)), [3, 3])
+            first, last = (group[-1]['receipt'] for group in reads)
+            reads[1][-1]['vm_id'] = 2
             self.reject('commands.jsonl', b''.join(canonical_json(r)+b'\n' for r in ledger))
             # The same numerical PIDs were used on both machines.
-            self.reject(reads[-1]['receipt']+'.stdout', self.raw(reads[2]['receipt']+'.stdout'))
+            self.reject(last+'.stdout', self.raw(first+'.stdout'))
+            self.reject(first+'.stdin', self.raw(reads[0][0]['receipt']+'.stdin'))
             hosts = list(self.wire.hosts.values())
             role, = (r['receipt']+'.stdout' for r in self.commands
                      if r['vm_id'] == 3 and r['argv'] == list(kube_kata_bindings.TASKS)
                      and self.raw(r['receipt']+'.stdout') == hosts[1].native.table)
             self.reject(role, self.raw(role)+hosts[0].native.table.splitlines(keepends=True)[1])
+
+    def test_interrupted_wait_joins_every_worker_before_propagating(self):
+        started, release = Barrier(3, timeout=5), Event()
+        pending = {'first': 1, 'second': 2}
+        submitted = []
+
+        def observe(name, value):
+            started.wait()
+            self.assertTrue(release.wait(5))
+            return name, value
+
+        def interrupt(reads):
+            submitted.extend(reads)
+            started.wait()
+            release.set()
+            raise KeyboardInterrupt
+
+        with patch.object(kube_kata_bindings, 'wait', interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                kube_kata_bindings.observe_workers(pending, observe)
+        self.assertTrue(all(read.done() for read in submitted))
+        self.assertEqual(dict(read.result() for read in submitted), pending)
+
+    def _overlap(self, wire, *, fail=False):
+        """Hold one live task table until a later binding on the other guest has completed."""
+        both, advanced = Barrier(2, timeout=5), Event()
+        delayed = wire.hosts['cloud2operator'].run.worker
+        capture = wire.capture
+
+        def interleaved(argv, data, timeout, **kwargs):
+            if wire.active == wire.group.job:
+                if argv[-1].endswith(' tasks list'):
+                    both.wait()
+                    if argv[-2].endswith('@'+delayed.ip):
+                        self.assertTrue(advanced.wait(5))
+                        if fail:
+                            return 1, b'', b'unavailable'
+                elif data and b'"pids":' in data:
+                    advanced.set()
+            return capture(argv, data, timeout, **kwargs)
+
+        return patch.object(wire, 'capture', interleaved)
+
+    def test_interleaved_binding_receipts_replay_only_inside_the_worker_window(self):
+        with TemporaryDirectory() as tmp:
+            wire = ScaledWire(Path(tmp), 2, small=True, arm='kata-qemu')
+            with self._overlap(wire):
+                self.check_run(wire)
+            names = [row['receipt'] for row in self.commands]
+            self.assertNotEqual(names, sorted(names))
+            # A different VM cannot reuse an ordinal or finish beyond re-admission.
+            after = next(i for i, row in reversed(list(enumerate(self.commands)))
+                         if row['argv'][3:5] == ['get', 'nodes'])
+            for duplicate in (False, True):
+                ledger = deepcopy(self.commands)
+                if duplicate:
+                    ledger[after-1]['receipt'] = ledger[after-2]['receipt']
+                else:
+                    ledger[after-1], ledger[after] = ledger[after], ledger[after-1]
+                self.reject('commands.jsonl', b''.join(canonical_json(r)+b'\n' for r in ledger))
+
+    def test_failed_worker_waits_for_peer_process_checks_before_cleanup(self):
+        with TemporaryDirectory() as tmp:
+            wire = ScaledWire(Path(tmp), 2, small=True, arm='kata-qemu')
+            with self._overlap(wire, fail=True):
+                result = wire.publish(failure=True)
+            self.assertIn('native command failed', result['outcome']['detail'])
+            self.assertIn('Incomplete Kata process coverage', result['workload_cleanup']['detail'])
+            self.assertEqual([len(h.native.absences) for h in wire.hosts.values()], [0, 50])
+            self.assertEqual(len(wire.deleted), 2)
 
     def test_one_failed_guest_still_checks_every_generation_and_collector(self):
         with TemporaryDirectory() as tmp:
