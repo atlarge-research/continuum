@@ -678,6 +678,16 @@ def startup(directory):
     return startup_inputs(directory)[2]
 
 
+def _stock_phases(run, result):
+    """Preserve each completed phase and any holds if a later check fails."""
+    for phase in memory_clock.PHASES:
+        report = memory_clock.phase_report(phase)
+        result['phases'][phase] = report
+        memory_clock._replay_phase(run.memory_input, run.inputs.result, phase, report,
+                                   command_limit=run.native_command_limit)
+        result['holds'].extend(report['holds'])
+
+
 def memory(directory):
     """Verify one stock memory result. Clock reports remain separate and provisional."""
     result = {'kind': 'R12MemoryReplayV1', 'status': 'held', 'holds': [], 'phases': {},
@@ -689,12 +699,7 @@ def memory(directory):
         require(inputs.count == 10 or stock, 'R12 stock memory replay scope differs')
         run = _StoredRun(inputs, memory_pass=True)
         run.verify()
-        for phase in memory_clock.PHASES:
-            report = memory_clock.phase_report(phase)
-            result['phases'][phase] = report
-            memory_clock._replay_phase(run.memory_input, inputs.result, phase, report,
-                                       command_limit=run.native_command_limit)
-            result['holds'].extend(report['holds'])
+        _stock_phases(run, result)
         result.update(run_id=inputs.result['run_id'], arm=run.arm, started=run.started,
                       native_commands=run.serial)
         if not result['holds']:

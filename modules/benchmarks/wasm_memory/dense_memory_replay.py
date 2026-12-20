@@ -7,33 +7,38 @@ from pathlib import Path
 
 from modules.benchmarks import analysis
 from modules.benchmarks.wasm_memory import memory_clock, runtime
-from modules.benchmarks.wasm_memory.replay import Inputs, _StoredRun
+from modules.benchmarks.wasm_memory.replay import Inputs, _StoredRun, _stock_phases
 
 _FAILURES = (OSError, KeyError, TypeError, ValueError, AttributeError, IndexError, RecursionError,
              OverflowError)
 
 
+def _inspection(records, operation, identifier):
+    path = ['sudo', '-n', 'crictl', operation, '-o', 'json', identifier]
+    row, = (entry for entry in records if entry['argv'] == path)
+    return analysis.decode(base64.b64decode(row['stdout'], validate=True))
+
+
 def _created(inputs, run):
-    """Read the exact CRI creation times from both verified command sequences."""
+    """Check both CRI lifetimes and retain the original creation-time projection."""
+    # These two routes bind one application, pause and runc shim per Pod.
+    analysis.require(len({pid for pid, _ in run.dense_processes}) == 3*run.count,
+                     'R12 dense live PID reused')
     index = inputs.document('dense-proofs.json')
     result = {}
     for before, after in zip(index['batches'], index['repeated'], strict=True):
         labels = [Path(row['native']['file']).stem for row in (before, after)]
         batches = [inputs.document(label+'.stdout')['records'] for label in labels]
+        proof = inputs.document(Path(before['proof']['file']).name)
+        handler = proof['runtime_class']['handler'] if run.arm != 'runc-python' else ''
         for uid in before['pod_uids']:
             container = run.cri[uid]['container_id']
-            path = ['sudo', '-n', 'crictl', 'inspect', '-o', 'json', container]
-            observed = set()
-            for records in batches:
-                inspection, = (row for row in records if row['argv'] == path)
-                raw = base64.b64decode(inspection['stdout'], validate=True)
-                status = analysis.decode(raw)['status']
-                created = analysis.timestamp(status['createdAt'])
-                analysis.require(status['id'] == container and created > 0,
-                                 'R12 dense CRI creation identity differs')
-                observed.add(created)
-            analysis.require(len(observed) == 1, 'R12 dense CRI creation changed')
-            result[uid] = {'container_id': container, 'created_ns': observed.pop(),
+            sandbox = run.cri[uid]['sandbox_id']
+            first, last = (runtime.cri_lifetime(
+                _inspection(records, 'inspect', container),
+                _inspection(records, 'inspectp', sandbox), handler) for records in batches)
+            analysis.require(first == last, 'R12 dense CRI lifetime changed')
+            result[uid] = {'container_id': container, 'created_ns': first['created_ns'],
                            'before_batch': labels[0], 'after_batch': labels[1]}
     return result
 
@@ -112,6 +117,11 @@ def _authenticate(directory, *, allow_private_400=False):
                      'R12 dense memory scope differs')
     run = _StoredRun(inputs, memory_pass=True)
     run.verify()
+    return inputs, run, *_dense_phases(inputs, run)
+
+
+def _dense_phases(inputs, run):
+    """Authenticate dense groups and both phases after the common native replay."""
     rows = (analysis.decode(line) for line in run.ledger.splitlines())
     ledger = {row['receipt']: row for row in rows}
     if inputs.dense_400:
@@ -127,7 +137,28 @@ def _authenticate(directory, *, allow_private_400=False):
     idle, loaded = phases['baseline'], phases['loaded']
     analysis.require(idle['owner'] == loaded['owner'] and idle['bounds'][1] < loaded['bounds'][0],
                      'R12 dense idle/loaded owner clock differs')
-    return inputs, run, ledger, phases, checks, created, submission, deletion
+    return ledger, phases, checks, created, submission, deletion
+
+
+def stock_inputs(directory):
+    """Return one checked stock result, final Nodes and both complete sampling phases."""
+    inputs = Inputs(directory)
+    run = _StoredRun(inputs, memory_pass=True)
+    analysis.require(not run.dense_producer, 'R12 private producer is outside stock sampling')
+    nodes = run.verify()
+    if run.dense_memory and run.arm in runtime.DENSE_ARMS:
+        _, dense, *_ = _dense_phases(inputs, run)
+        phases = {name: (row['data'], row['provisional']) for name, row in dense.items()}
+    else:
+        result = {'phases': {}, 'holds': []}
+        _stock_phases(run, result)
+        phases = {name: (run.memory_phase(name), report)
+                  for name, report in result['phases'].items()}
+    for data, report in phases.values():
+        analysis.require(not report['holds'] and data.get('sample_stop_reason') is None
+                         and report['status'] == 'provisional_enclosures_observed',
+                         'R12 stock memory phase held or incomplete')
+    return inputs, nodes, phases
 
 
 def replay(directory, *, allow_private_400=False):

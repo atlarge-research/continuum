@@ -1,4 +1,4 @@
-"""Project discrete memory operands from an authenticated private R12 producer replay."""
+"""Read R12 Linux memory fields and project authenticated private producer operands."""
 
 import re
 
@@ -8,7 +8,7 @@ _LIMIT = 32 * 1024**2
 _COLUMNS = ('total', 'used', 'free', 'shared', 'buff/cache', 'available')
 
 
-def _linux(observation):
+def linux_memory(observation):
     """Preserve native units and reject a different or ambiguous Linux field layout."""
     lines = observation['free_raw'].splitlines()
     memory, = (line.split()[1:] for line in lines if line.startswith('Mem:'))
@@ -58,7 +58,7 @@ def _sample(common, artifacts, pods, observation, verified):
         'node/'+worker, *('pod/'+name for name in pods)}, 'R12 joint memory scope differs')
     pins = {key: _response(artifacts, command)
             for key, command in observation['raw_commands'].items()}
-    yield {**common, 'kind': 'linux-worker', 'node': worker, **_linux(observation),
+    yield {**common, 'kind': 'linux-worker', 'node': worker, **linux_memory(observation),
            'free_response': pins['free'], 'meminfo_response': pins['meminfo']}
     node = observation['node_metrics']
     yield {**common, 'kind': 'kubernetes-worker', 'node': worker,

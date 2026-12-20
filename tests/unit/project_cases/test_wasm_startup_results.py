@@ -26,15 +26,15 @@ SPEC.loader.exec_module(study)
 PUBLIC = PROJECT/'r12-runc-python-pods010.yaml'
 
 
-def _selected(path, mode):
+def _selected(path, mode, public=PUBLIC):
     """Use the tracked experiment with the private fixture's real resolver and profiles."""
-    document = yaml.safe_load(PUBLIC.read_bytes())
+    document = yaml.safe_load(public.read_bytes())
     if mode == 'public':
         for key, name in document['use'].items():
             folder = Path.home()/'.continuum/configs/profiles'/key
             folder.mkdir(parents=True)
             (path.parent/(key+'.yaml')).rename(folder/(name+'.yaml'))
-        path.write_bytes(PUBLIC.read_bytes())
+        path.write_bytes(public.read_bytes())
     else:
         document['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
         if mode == 'archive':
@@ -43,12 +43,12 @@ def _selected(path, mode):
             worker['source_ref'] = 'oci-archive:/owner/python.tar@'+digest
         if mode == 'different':
             document['benchmark']['id'] = 'another-run'
-        path.write_text(yaml.safe_dump(document, sort_keys=False))
+        path.write_text(yaml.safe_dump(document, sort_keys=mode == 'sorted'))
     return resolve_experiment(path)
 
 
-def _moved(root, mode='local'):
-    original = native._nodes
+def _moved(root, mode='local', *, public=PUBLIC, owner=native, build=native._native_bundle):
+    original = owner._nodes
 
     def versioned(run):
         response = original(run)
@@ -63,9 +63,9 @@ def _moved(root, mode='local'):
         return response
 
     with (TemporaryDirectory(dir=root) as tmp, patch.dict(os.environ, HOME=tmp),
-          patch.object(native, '_nodes', versioned),
-          patch.object(native, 'resolve_experiment', lambda path: _selected(path, mode))):
-        path = native._native_bundle(Path(tmp)).rename(root/'moved')
+          patch.object(owner, '_nodes', versioned),
+          patch.object(native, 'resolve_experiment', lambda path: _selected(path, mode, public))):
+        path = build(Path(tmp)).rename(root/'moved')
     receipt = decode_json((path/'result.json').read_bytes())
     invocation = decode_json((path/'invocation.json').read_bytes())
     invocation['owners'][0]['machine_id'] = 'a'*32
@@ -90,6 +90,13 @@ class StartupResultTests(unittest.TestCase):
                                  mode == 'public')
                 self.assertEqual(point['startup_interval_ns'],
                                  {'lower_ns': 2400000100, 'upper_ns': 2700000100})
+
+    def test_sorted_profile_variant_is_limited_to_memory(self):
+        with TemporaryDirectory() as tmp:
+            path = _moved(Path(tmp), 'sorted')
+            self.assertEqual(replay.startup(path)['holds'], [])
+            with self.assertRaisesRegex(ValueError, 'experiment bytes'):
+                study.read_case(path)
 
     def test_alternate_experiment_with_identical_workload_is_rejected(self):
         with TemporaryDirectory() as tmp:

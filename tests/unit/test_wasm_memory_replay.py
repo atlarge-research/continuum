@@ -56,7 +56,7 @@ def _sample_inputs(run, pods, second):
     yield {'items': [{**metric, 'metadata': {'name': pod['metadata']['name'],
                                              'namespace': 'default'},
                       'containers': [{'name': 'empty', 'usage': usage}]} for pod in pods]}
-    yield b'Mem: 1000 200 500 0 300 700\n'
+    yield b'total used free shared buff/cache available\nMem: 1000 200 500 0 300 700\n'
     yield b'MemTotal: 1000 kB\nMemFree: 500 kB\nMemAvailable: 700 kB\n'
 
 
@@ -190,6 +190,18 @@ class MemoryReplayTests(unittest.TestCase):
         self.assertEqual(result['phases']['loaded']['joint_attempts'], [2, 3])
         self.assertFalse(result['scientific_qualified'] or result['continuous_coverage'])
         self.assertEqual(replay.startup(self.directory)['status'], 'held')
+
+    def test_return_stock_samples_from_the_verified_bundle(self):
+        inputs, nodes, phases = dense_memory_replay.stock_inputs(self.directory)
+        self.assertEqual(inputs.result['run_id'], UID)
+        self.assertEqual(len(nodes), 2)
+        for name, attempts in [('baseline', [1, 2]), ('loaded', [2, 3])]:
+            data, report = phases[name]
+            self.assertEqual(data, inputs.document(name+'.json'))
+            self.assertEqual(report['joint_attempts'], attempts)
+        with _repin(self.directory, {'cleanup.json': b'{}'}):
+            with self.assertRaises(ValueError):
+                dense_memory_replay.stock_inputs(self.directory)
 
     def _held(self, changes, *, reason=None):
         with _repin(self.directory, changes) as accepted:
@@ -384,7 +396,9 @@ class MemoryReplayTests(unittest.TestCase):
                     'after.runtime-proof.json': canonical_json(proof)}, reason='identity changed')
 
 
-class DenseMemoryReplayTests(WasmRuntimeCase):
+class DenseReplayCase(WasmRuntimeCase):
+    """Build portable dense captures for native replay and project readers."""
+
     def _responses(self, run, retained_polls, warmup_retries, baseline_retries):
         """Recreate delayed readiness, paired native batches and a cleanup retry."""
         worker = runtime.shared._hostname(run.worker)
@@ -403,7 +417,8 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         job['metadata'].update(namespace='default', resourceVersion='created')
         active = {**job, 'status': {'active': run.count}}
         pods = [pod_reply(run, index, prefix=run.name) for index in range(run.count)]
-        for pod in pods:
+        for i, pod in enumerate(pods):
+            pod['metadata']['resourceVersion'] = f'pod-{i}'
             pod['spec']['nodeName'] = worker
         empty, ready = {'items': []}, {'items': pods}
         pending = {'items': [pod_reply(run, phase='Pending', prefix=run.name)]}
@@ -509,6 +524,40 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
             if reason:
                 self.assertIn(reason, report['holds'][0])
 
+
+class DenseMemoryReplayTests(DenseReplayCase):
+    def test_stock_inputs_keep_both_dense_sampling_protocols(self):
+        for arm in ('runc-python', 'crun-wasmtime'):
+            with self.subTest(arm=arm):
+                path = self._fixture(arm)
+                inputs, _nodes_list, phases = dense_memory_replay.stock_inputs(path)
+                self.assertEqual(inputs.result['resolved_inputs']['arm'], arm)
+                for name, (data, phase) in phases.items():
+                    self.assertEqual(data, inputs.document(name+'.json'))
+                    expected = [2, 3] if name == 'loaded' else [1, 2]
+                    self.assertEqual(phase['joint_attempts'], expected)
+
+    def test_verified_private_producer_route_stays_outside_stock_inputs(self):
+        path = self._fixture('runc-python')
+        scope = replay._workload(replay.Inputs(path), memory_pass=True)
+        with (patch.object(replay, '_workload', return_value={**scope, 'dense_producer': True}),
+              self.assertRaisesRegex(ValueError, 'private producer')):
+            dense_memory_replay.stock_inputs(path)
+
+    def test_native_scope_alone_cannot_admit_a_held_phase(self):
+        path = self._fixture('runc-python')
+        phase = analysis.decode((path/'benchmark/loaded.json').read_bytes())
+        row = phase['observations'][0]
+        row['node_metrics']['timestamp'] = '2026-11-26T00:04:00Z'
+        name = row['raw_commands']['node']['receipt']+'.stdout'
+        with _repin(path, {'loaded.json': canonical_json(phase),
+                           name: canonical_json({'items': [row['node_metrics']]})}):
+            report = self._checked(path)
+            self.assertEqual(report['status'], 'discrete_native_scope_verified')
+            self.assertTrue(report['phases']['loaded']['provisional_metrics_enclosures']['holds'])
+            with self.assertRaisesRegex(ValueError, 'phase held'):
+                dense_memory_replay.stock_inputs(path)
+
     def test_dense_clock_pin_and_error_list_have_exact_types(self):
         path = self._fixture('runc-python')
         data = analysis.decode((path/'benchmark/baseline.json').read_bytes())
@@ -585,7 +634,7 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
                            reason='process absence')
         self._held(path, {'commands.jsonl': b''.join(lines[:-1])}, reason='command')
 
-    def test_dense_replay_checks_repeated_cri_creation_and_worker_capacity(self):
+    def test_dense_replay_compares_application_and_sandbox_lifetimes(self):
         path = self._fixture('runc-python')
         root = path/'benchmark'
         report = self._checked(path)
@@ -594,16 +643,40 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         index = json.loads((root/'dense-proofs.json').read_bytes())
         batch = index['repeated'][0]['native']
         role = Path(batch['file']).name
-        native = json.loads((root/role).read_bytes())
-        inspect = next(row for row in native['records']
-                       if row['argv'][2:4] == ['crictl', 'inspect'])
-        inspection = json.loads(b64decode(inspect['stdout']))
-        inspection['status']['createdAt'] = '2026-11-23T11:00:00.4Z'
-        inspect['stdout'] = b64encode(canonical_json(inspection)).decode()
-        raw = canonical_json(native)
-        batch['sha256'] = analysis.sha(raw)
-        self._held(path, {role: raw, 'dense-proofs.json': canonical_json(index)},
-                   reason='CRI creation changed')
+        for command, field, value, reason in (
+                ('inspect', 'createdAt', '2026-11-23T11:00:00.009Z', 'CRI lifetime changed'),
+                ('inspect', 'startedAt', '2026-11-23T11:00:00.02Z', 'CRI lifetime changed'),
+                ('inspect', 'finishedAt', '2026-11-23T11:00:01Z', 'application lifetime'),
+                ('inspectp', 'createdAt', '2026-11-23T11:00:00.001Z', 'CRI lifetime changed'),
+                ('inspectp', 'runtimeHandler', 'other', 'sandbox runtime handler')):
+            with self.subTest(command=command, field=field):
+                native = json.loads((root/role).read_bytes())
+                row = next(item for item in native['records']
+                           if item['argv'][2:4] == ['crictl', command])
+                inspection = json.loads(b64decode(row['stdout']))
+                inspection['status'][field] = value
+                if field == 'runtimeHandler':
+                    inspection['info'][field] = value
+                row['stdout'] = b64encode(canonical_json(inspection)).decode()
+                raw = canonical_json(native)
+                batch['sha256'] = analysis.sha(raw)
+                self._held(path, {role: raw, 'dense-proofs.json': canonical_json(index)},
+                           reason=reason)
+
+    def test_dense_cohort_rejects_reuse_of_a_pid_with_another_start_tick(self):
+        inputs = replay.Inputs(self._fixture('crun-wamr'))
+        run = replay._StoredRun(inputs, memory_pass=True)
+        run.verify()
+        self.assertEqual(len(run.dense_processes), 3*run.count)
+        run.dense_processes.remove(next(pair for pair in run.dense_processes if pair[0] == 1008))
+        run.dense_processes.add((1000, 99999))
+        self.assertEqual(len(run.dense_processes), 3*run.count)
+        with self.assertRaisesRegex(ValueError, 'dense live PID reused'):
+            dense_memory_replay._created(inputs, run)
+
+    def test_dense_replay_checks_worker_capacity(self):
+        path = self._fixture('runc-python')
+        root = path/'benchmark'
         lines = (root/'commands.jsonl').read_bytes().splitlines()
         nodes = [row['receipt']+'.stdout' for row in map(json.loads, lines)
                  if row['argv'] == [*memory_clock.KUBE, 'get', 'nodes', '-o', 'json']]
@@ -651,6 +724,8 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
         self.assertTrue(replay.Inputs(path).result['acceptance']['passed'])
         self.assertIn('unexpected or missing evidence', self._checked(path)['holds'][0])
 
+
+class DenseStockReplayTests(DenseReplayCase):
     def test_replay_the_paired_hundred_pod_runs_without_live_operations(self):
         for arm in ('crun-wasmtime', 'crun-wasmer', 'crun-wasmedge', 'crun-python',
                     'shim-wasmtime', 'shim-wasmer', 'shim-wasmedge'):
@@ -844,6 +919,10 @@ class DenseMemoryReplayTests(WasmRuntimeCase):
                     self.assertIn('attempt spacing', ' '.join(result['holds']))
                 else:
                     self.assertEqual(result['status'], 'discrete_native_scope_verified', result)
+                    with (patch.object(replay._StoredRun, 'loaded_reserve',
+                                       side_effect=[None, None, None, reason]),
+                          self.assertRaisesRegex(ValueError, 'phase held')):
+                        dense_memory_replay.stock_inputs(path)
 
     def test_dense_loaded_attempt_preserves_bytes_and_command_reserves(self):
         run = binding_fixture(_replay_root(self),
