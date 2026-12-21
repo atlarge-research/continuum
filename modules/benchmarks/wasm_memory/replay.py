@@ -409,6 +409,11 @@ class _StoredRun(runtime._Run):
         self.warmup_wait = 0
         self.readiness_wait = 0
         self.cleanup_wait = 0
+        # Earlier dense controls have neither the inventory command nor its receipt.
+        # Replaying the whole ledger and cleanup.json must corroborate this choice.
+        self.legacy_cleanup = (self.dense_memory and self.count == 100
+                               and self.arm in runtime.DENSE_ARMS
+                               and 'native_absence' not in inputs.document('cleanup.json'))
         self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
         self.ledger = inputs.read('commands.jsonl', runtime.DENSE_400_LEDGER_LIMIT
                                   if self.dense_400 else runtime.NATIVE_STREAM_LIMIT)
@@ -416,17 +421,21 @@ class _StoredRun(runtime._Run):
 
     def _pause(self, seconds):
         """Check mandatory waits without sleeping during replay."""
-        if self.memory and self.arm in runtime.STOCK_MEMORY_ARMS and not self.last_phase_end:
+        if self.memory and self.arm in runtime.WARMUP_MEMORY_ARMS and not self.last_phase_end:
             # A clipped wait can only be the last one before a timeout.
             self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
             require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
                     'R12 worker metrics warmup waits exhaust the deadline')
-        if self.dense_stock_memory and self.writes == ['create']:
+        if self.dense_with_warmup and self.writes == ['create']:
             self.readiness_wait += seconds
+
+    @property
+    def paced_dense_cleanup(self):
+        return not self.legacy_cleanup and super().paced_dense_cleanup
 
     def _wait_cleanup(self, delay):
         """A clipped last wait cannot precede another successful poll."""
-        if self.dense_stock_memory:
+        if self.paced_dense_cleanup or self.legacy_cleanup:
             self.cleanup_wait += delay
             limit = (runtime.ADDON_400_CLEANUP_SECONDS if self.dense_400
                      else runtime.CLEANUP_SECONDS)
@@ -479,9 +488,12 @@ class _StoredRun(runtime._Run):
         return rows
 
     def memory_sample_contract(self, phase):
-        """Replay the original ten-Pod loads and first private runc/Python pilot at 100."""
-        original_dense = self.dense_producer and self.count == 100 and self.arm == 'runc-python'
-        if self.memory and phase == 'loaded' and (self.count == 10 or original_dense):
+        """Retain the original stock windows and the first private runc/Python pilot."""
+        if phase == 'loaded' and self.legacy_cleanup and not self.dense_producer:
+            return memory_clock.STANDARD_LOADED
+        prior_stock = self.count == 100 and self.dense_with_warmup and not self.dense_producer
+        prior_runc = self.legacy_cleanup and self.arm == 'runc-python'
+        if self.memory and phase == 'loaded' and (self.count == 10 or prior_stock or prior_runc):
             data = self.memory_phase(phase)
             contract = (integer(data['requested_duration_seconds']), integer(data['max_attempts']))
             if contract == memory_clock.STANDARD_LOADED:
@@ -511,7 +523,7 @@ class _StoredRun(runtime._Run):
         boot = data['capture_bounds']['owner_boot_id']
         require(baseline['capture_bounds']['owner_boot_id'] == boot
                 and raw_gap > 0, 'R12 memory owner clock changed')
-        if self.dense_stock_memory:
+        if self.dense_with_warmup:
             # The two clocks have independent epochs. Allow one second of rate difference.
             require(self.readiness_wait*10**9 < start-self.last_phase_end
                     and (self.readiness_wait-1)*10**9 <= raw_gap,
@@ -701,9 +713,10 @@ def memory(directory):
     try:
         inputs = Inputs(directory)
         arm = inputs.result['resolved_inputs']['arm']
-        stock = arm in runtime.STOCK_MEMORY_ARMS and inputs.count in runtime.memory_densities(arm)
+        stock = arm in runtime.WARMUP_MEMORY_ARMS and inputs.count in runtime.memory_densities(arm)
         require(inputs.count == 10 or stock, 'R12 stock memory replay scope differs')
         run = _StoredRun(inputs, memory_pass=True)
+        require(not run.dense_producer, 'R12 private producer is outside stock sampling')
         run.verify()
         _stock_phases(run, result)
         result.update(run_id=inputs.result['run_id'], arm=run.arm, started=run.started,

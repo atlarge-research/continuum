@@ -21,8 +21,8 @@ def _inspection(records, operation, identifier):
 
 def _created(inputs, run):
     """Check both CRI lifetimes and retain the original creation-time projection."""
-    # These two routes bind one application, pause and runc shim per Pod.
-    analysis.require(len({pid for pid, _ in run.dense_processes}) == 3*run.count,
+    per_pod = 2 if run.arm in runtime.SHIM_ARMS else 3
+    analysis.require(len({pid for pid, _ in run.dense_processes}) == per_pod*run.count,
                      'R12 dense live PID reused')
     index = inputs.document('dense-proofs.json')
     result = {}
@@ -104,7 +104,8 @@ def _phase(inputs, ledger, run, phase, *, submission):
     report = {'samples': [], 'holds': [], 'joint_attempts': []}
     memory_clock._replay_observations(inputs.read, ledger, observations, routes,
         (start, end, worker, identity['node_uid'], pods, observer),
-        report=report, submission=submission, max_attempts=contract[1])
+        report=report, submission=submission, max_attempts=contract[1],
+        quarantine=data.get('metrics_quarantine', ()))
     # The provisional wire-second test is distinct from exact future producer operands.
     return {'data': data, 'observer': observer, 'owner': owner, 'bounds': [start, end],
             'provisional': report, 'sample_stop_reason': stop}
@@ -112,10 +113,9 @@ def _phase(inputs, ledger, run, phase, *, submission):
 
 def _authenticate(directory, *, allow_private_400=False):
     inputs = Inputs(directory, allow_private_400=allow_private_400)
-    analysis.require(inputs.count in (100, 400)
-                     and inputs.result['resolved_inputs']['arm'] in runtime.DENSE_ARMS,
-                     'R12 dense memory scope differs')
     run = _StoredRun(inputs, memory_pass=True)
+    analysis.require(run.dense_memory and (run.count == 100 or run.arm in runtime.DENSE_ARMS),
+                     'R12 dense memory scope differs')
     nodes = run.verify()
     return inputs, run, nodes, _dense_phases(inputs, run)
 

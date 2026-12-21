@@ -40,15 +40,16 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
             document['benchmark']['config']['pods'] = count
             if memory:
                 document['benchmark']['config'].update({'pass': 'memory', 'sleep_time': 6000})
-        elif name == 'software' and count > 10:
-            document['software']['modules'][0]['config']['pod_capacity'] = {
-                'max_pods': 500, 'node_cidr_prefix': 22}
-        elif name == 'software' and producer:
+        elif name == 'software':
             config = document['software']['modules'][0]['config']
-            config['resource_metrics']['r12_selection_capture'] = True
-            config['image_pins']['metrics-server'] = {
-                'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+metrics.CAPTURE_LEAF,
-                'config_digest': metrics.CAPTURE_CONFIG}
+            if count > 10:
+                config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
+            if producer:
+                key = {10: 'r12_selection_capture', 100: 'r12_dense_selection_capture'}[count]
+                config['resource_metrics'][key] = True
+                leaf, digest = metrics.image_identity(config['resource_metrics'])
+                config['image_pins']['metrics-server'] = {
+                    'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+leaf, 'config_digest': digest}
         elif name == 'environment' and producer:
             document['provider']['config']['registry_port'] = 5000
         elif name == 'environment' and shared:
@@ -97,7 +98,7 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
     if memory:
         roles = runtime.MEMORY_ROLES_BY_COUNT[count]
         if producer:
-            roles = (*roles, *metrics_producer.ROLES)
+            roles += metrics_producer.ROLES if count == 10 else (metrics_producer.DENSE_ROLE,)
         result['counts'].update({'applications.started': count, 'applications.completed': 0})
     (root/'benchmark').mkdir()
     for role in roles:

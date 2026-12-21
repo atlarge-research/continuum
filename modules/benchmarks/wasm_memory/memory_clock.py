@@ -6,7 +6,7 @@ import time
 
 from modules.benchmarks import result_bundle
 from modules.benchmarks.empty import clock
-from modules.benchmarks.wasm_memory.descriptor import STOCK_MEMORY_ARMS, memory_densities
+from modules.benchmarks.wasm_memory.descriptor import WARMUP_MEMORY_ARMS, memory_densities
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.benchmarks import analysis
 
@@ -22,8 +22,8 @@ ROLE_CAP = 2*1024*1024
 BASELINE = (80, 16)
 STANDARD_LOADED = (110, 16)
 TEN_LOADED = (150, 12)
-DENSE_PRIVATE_LOADED = (160, 19)
-SAMPLE_PAUSE_SECONDS = {BASELINE: 5, STANDARD_LOADED: 7, TEN_LOADED: 11, DENSE_PRIVATE_LOADED: 7}
+DENSE_LOADED = (160, 19)
+SAMPLE_PAUSE_SECONDS = {BASELINE: 5, STANDARD_LOADED: 7, TEN_LOADED: 11, DENSE_LOADED: 7}
 LOADED_RESERVE_STOP = 'loaded_command_reserve'
 
 
@@ -183,14 +183,15 @@ def _running_population(read, proof, job, worker, pods):
                      'R12 loaded Running population differs')
 
 
-def _phase_contract(data, phase, report, *, stock, count):
+def _phase_contract(data, phase, report, *, warmup, count):
     """Return the validated duration and attempt limit, preserving any reserve stop."""
     contract = (analysis.integer(data.get('requested_duration_seconds', 40)),
                 analysis.integer(data.get('max_attempts', 9)))
     extended = phase == 'loaded' and (contract == STANDARD_LOADED
-                                      or count == 10 and contract == TEN_LOADED)
+                                      or count == 10 and contract == TEN_LOADED
+                                      or count == 100 and contract == DENSE_LOADED)
     current = extended if phase == 'loaded' else contract == BASELINE
-    analysis.require(current or not stock and contract in ((40, 9), BASELINE),
+    analysis.require(current or not warmup and contract in ((40, 9), BASELINE),
                      'R12 memory phase duration or attempt limit differs')
     if 'sample_stop_reason' in data:
         analysis.require(extended and data['sample_stop_reason'] == LOADED_RESERVE_STOP,
@@ -254,9 +255,9 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
     capture = data['clock_capture']
     analysis.require(data['phase'] == phase and capture['reference'] == RAW_CLOCK
                      and capture['errors'] == [], 'R12 phase clock unavailable')
-    stock = result['resolved_inputs']['arm'] in STOCK_MEMORY_ARMS
+    warmup = result['resolved_inputs']['arm'] in WARMUP_MEMORY_ARMS
     count = analysis.integer(result['resolved_inputs']['pods'])
-    contract = _phase_contract(data, phase, report, stock=stock, count=count)
+    contract = _phase_contract(data, phase, report, warmup=warmup, count=count)
     placement, = [row for row in result['placements'] if row['role'] == 'worker']
     worker, name = placement['vm_id'], placement['runtime_node']
     proof = analysis.decode(read('runtime-proof.json'))
@@ -274,7 +275,7 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
     observer, start, end = _phase_observer(read, data, result['run_id'], worker, identity)
     # Scheduling uses MONOTONIC, while portable bounds use MONOTONIC_RAW.
     # Allow one second for clock rate differences and the phase-start read.
-    if ((stock or contract in (STANDARD_LOADED, TEN_LOADED))
+    if ((warmup or contract in (STANDARD_LOADED, TEN_LOADED, DENSE_LOADED))
             and end-start < (contract[0]-1)*10**9):
         report['holds'].append('R12 '+phase+' memory phase ended before the requested duration')
     log = {}
@@ -296,18 +297,15 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
     routes = {'node': (controller, KUBE+['get', '--raw', METRICS_NODE]),
               'pods': (controller, KUBE+['get', '--raw', METRICS_PODS]),
               'free': (worker, list(FREE)), 'meminfo': (worker, list(MEMINFO))}
-    excluded = set()
-    if phase == 'loaded' and stock:
+    conflicts = ()
+    if phase == 'loaded' and warmup:
         conflicts = conflicting_metric_attempts(data['observations'], pods)
         analysis.require(analysis.encode(data.get('metrics_quarantine', []))
                          == analysis.encode(conflicts), 'R12 Metrics quarantine differs')
-        if conflicts:
-            report['metrics_quarantine'] = conflicts
-            excluded = {attempt for group in conflicts for attempt in group['attempts']}
     _replay_observations(read, log, data['observations'], routes,
                          (start, end, name, identity['node_uid'], pods, observer),
                          report=report, submission=job, max_attempts=contract[1],
-                         excluded_attempts=excluded)
+                         quarantine=conflicts)
 
 
 def _sample_enclosures(row, context):
@@ -327,14 +325,16 @@ def _sample_enclosures(row, context):
 
 
 def _replay_observations(read, log, observations, routes, context, *, report, submission,
-                         max_attempts, excluded_attempts=frozenset()):
+                         max_attempts, quarantine=()):
     start, end, worker, _, pods, _ = context
     previous = start, submission if pods else ''
     counts = {'node/'+worker: set(), **{'pod/'+name: set() for name in pods}}
     joint = {name: set() for name in counts}
     analysis.require(0 < len(observations) <= max_attempts, 'R12 memory observation cap differs')
     report['distinct_joint_metrics'] = dict.fromkeys(joint, 0)
+    excluded_attempts = {n for group in quarantine for n in group['attempts']}
     if excluded_attempts:
+        report['metrics_quarantine'] = quarantine
         report['distinct_enclosed_metrics'] = dict.fromkeys(counts, 0)
     last_attempt = 0
     for row in observations:

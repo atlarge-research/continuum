@@ -139,15 +139,26 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertLessEqual(observed['records'], 64)
         self.assertLess(observed['decoded_bytes'], 1024**2)
 
-    def test_private_dense_loaded_phase_uses_its_bounded_extended_contract(self):
+    def test_hundred_pod_controls_share_the_private_window_and_reserve(self):
+        from modules.benchmarks.wasm_memory import runtime
+
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
-            dense = replace(run, count=100, memory=True)
-            private = replace(dense, dense_producer=True)
-            for ordinary in (run, dense, replace(run, dense_producer=True)):
-                self.assertEqual(ordinary.memory_sample_contract('loaded'), (110, 16))
-            self.assertEqual(private.memory_sample_contract('baseline'), (80, 16))
-            self.assertEqual(private.memory_sample_contract('loaded'), (160, 19))
+            for arm in ('runc-python', *ADDON_ARMS):
+                for private in (False, True):
+                    with self.subTest(arm=arm, private=private):
+                        dense = replace(run, count=100, arm=arm, memory=True,
+                                        dense_producer=private)
+                        self.assertEqual(dense.memory_sample_contract('baseline'), (80, 16))
+                        duration, cap = dense.memory_sample_contract('loaded')
+                        self.assertEqual((duration, cap), (160, 19))
+                        reserve = dense.dense_recheck_seconds + dense.dense_close_reserve()
+                        self.assertEqual(dense.dense_recheck_seconds, 150)
+                        self.assertGreaterEqual(runtime.DENSE_MEMORY_JOB_SECONDS-duration-reserve,
+                                                120)
+                        with patch.object(dense, '_wait_cleanup') as pause:
+                            dense._pause_cleanup(.5)
+                            pause.assert_called_once_with(12)
 
     def test_held_dense_producer_can_stop_before_writing_either_prefix(self):
         from modules.benchmarks.wasm_memory import metrics_producer, replay
@@ -245,7 +256,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             module, = admitted.experiment.software
             private_module = replace(module, config={**module.config, 'resource_metrics': {
                 'kubelet_insecure_tls': True, 'r04_selection_capture': True}})
-            with self.assertRaisesRegex(ValueError, 'requires stock or exact private'):
+            with self.assertRaisesRegex(ValueError, 'stock Metrics Server or exact private'):
                 runtime.planned_scope(replace(admitted.experiment, software=(private_module,)),
                                       admitted.plan)
             config['resource_metrics'][metrics.R12_DENSE_400_OPTION] = True
@@ -309,6 +320,23 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         self.assertFalse(runtime.dense_owned_containers(
             [unrelated, {**scoped, 'labels': {**scoped['labels'],
               'io.kubernetes.pod.namespace': 'foreign'}}], name, set(), set(), set()))
+
+    def test_hundred_memory_cleanup_retries_share_one_deadline(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        with tempfile.TemporaryDirectory() as temporary:
+            base = run_fixture(Path(temporary))
+            for arm in ('runc-python', 'shim-wasmer'):
+                run = replace(base, arm=arm, count=100, memory=True, uid=UID)
+                with (self.subTest(arm=arm), patch.object(runtime.time, 'monotonic') as clock,
+                      patch.object(run, '_delete_job', side_effect=TimeoutError('delete')) as call):
+                    for now in (10, 129, 130):
+                        clock.return_value = now
+                        with self.assertRaisesRegex(TimeoutError,
+                                                    'delete' if now < 130 else 'deadline'):
+                            run.cleanup_dense(require_delete=True)
+                        self.assertEqual(run.deadline, 130)
+                    self.assertEqual(call.call_count, 2)
 
     def test_wamr_four_hundred_does_not_reset_cleanup_deadline_on_retry(self):
         from modules.benchmarks.wasm_memory import runtime
@@ -410,7 +438,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         wrong = lock()
         with self.assertRaisesRegex(ValueError, 'requires the .* R12 memory'):
             load_software_runtimes(wrong.experiment, wrong.plan, repo_root=ROOT)
-        with self.assertRaisesRegex(ValueError, 'requires stock or exact private'):
+        with self.assertRaisesRegex(ValueError, 'stock Metrics Server or exact private'):
             runtime.planned_scope(wrong.experiment, wrong.plan)
 
     def _check_wamr_replay(self, current, option, leaf):
@@ -567,10 +595,12 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 with (patch.object(run, 'get_job', return_value=None),
                       patch.object(run, 'pods', return_value=[]),
                       patch.object(run, '_worker_sandboxes', side_effect=sandboxes),
+                      patch.object(run, '_active_containers', return_value=False) as inventory,
                       patch.object(run, '_pause') as delay,
                       patch.object(run, '_capture', return_value=(0, gone, b''))):
                     run.cleanup_dense()
                     self.assertEqual(delay.call_count, 2)
+                    self.assertEqual(inventory.call_count, int(count == 100))
                 self.assertEqual(run.serial, len(run.dense_batches)+1)
                 last = f'command-{run.serial:04d}'
                 def pids(key):
@@ -620,6 +650,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                 with (patch.object(run, 'get_job', return_value=None),
                       patch.object(run, 'pods', return_value=[]),
                       patch.object(run, '_worker_sandboxes', return_value=[]),
+                      patch.object(run, '_active_containers', return_value=False),
                       patch.object(run, '_processes_gone', return_value=True) as verify):
                     for _ in range(2):
                         with self.assertRaisesRegex(ValueError, 'process generations'):

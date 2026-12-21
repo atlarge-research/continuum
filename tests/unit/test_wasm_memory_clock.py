@@ -256,6 +256,7 @@ class WasmMemoryClockTests(unittest.TestCase):
             for phase, contract, fault, success in (
                 ('loaded', (110, 16), 'quarantine_valid', True),
                 ('loaded', (150, 12), 'quarantine_valid', True),
+                ('loaded', (160, 19), 'quarantine_valid', False),
                 ('baseline', (80, 16), None, True),
                 ('loaded', (80, 16), None, False),
                 ('baseline', None, None, False),
@@ -271,6 +272,9 @@ class WasmMemoryClockTests(unittest.TestCase):
                                      if success else 'held', report)
                     if success and phase == 'loaded':
                         self.assertEqual(report['joint_attempts'], [3, 4])
+                    if contract == (160, 19):
+                        self.assertIn('R12 memory phase duration or attempt limit differs',
+                                      report['holds'])
 
     def test_wasmtime_loaded_quarantine_preserves_native_rows_and_excludes_both_pairs(self):
         """Keep the conflicting rows out of every joint source on the longer schedule."""

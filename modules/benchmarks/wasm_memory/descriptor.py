@@ -16,9 +16,9 @@ SHIM_ARMS = ('shim-wasmtime', 'shim-wasmer', 'shim-wasmedge')
 DENSE_STARTUP_100_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
                           *SHIM_ARMS)
 STARTUP_ARMS = (*DENSE_ARMS, *DENSE_STARTUP_100_ARMS)
-# These arms still require stock metrics at 100 and 400 Pods.
-STOCK_MEMORY_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
-                     *SHIM_ARMS)
+# These arms warm up worker metrics and retain conflicting timestamp groups separately.
+WARMUP_MEMORY_ARMS = ('crun-python', 'crun-wasmedge', 'crun-wasmtime', 'crun-wasmer',
+                      *SHIM_ARMS)
 IMAGE_PIN = {'source_ref': 'docker.io/macko99vu/pythonbase@sha256:'
              'fd610b24a34f7d30d573840fb513f320215ca57d4e75d52bc5abb537a7ef570f',
              'config_digest': 'sha256:'
@@ -45,14 +45,14 @@ def addon_keys(arm):
 
 def memory_densities(arm):
     """Keep each admitted memory density bound to its runtime arm."""
-    if arm not in DENSE_ARMS and arm not in STOCK_MEMORY_ARMS:
+    if arm not in DENSE_ARMS and arm not in WARMUP_MEMORY_ARMS:
         return ()
     return (10, 100) if arm == 'shim-wasmer' else (10, 100, 400)
 
 
 def private_memory_supported(arm, pods):
     """Keep the private producer within the admitted arm and density."""
-    return pods in memory_densities(arm) and (pods == 10 or arm in DENSE_ARMS)
+    return pods in memory_densities(arm) and (pods in (10, 100) or arm in DENSE_ARMS)
 
 
 def startup_densities(arm):

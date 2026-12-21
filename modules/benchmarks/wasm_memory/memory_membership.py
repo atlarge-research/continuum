@@ -13,7 +13,7 @@ from modules.benchmarks.empty.clock import owner_boot
 from modules.benchmarks.image_classification.runtime import _uid
 from modules.benchmarks.wasm_memory import memory_clock
 from modules.benchmarks.wasm_memory.descriptor import (
-    SHIM_ARMS, STOCK_MEMORY_ARMS, addon_keys, memory_densities,
+    SHIM_ARMS, WARMUP_MEMORY_ARMS, addon_keys, memory_densities,
 )
 from modules.software.kube_kata import metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
@@ -347,7 +347,7 @@ def _locked_owner(read, result):
     software, = (row for row in modules if row['type'] == 'kube_kata')
     require(len(modules) == 2 and set(addon['config']) == addon_keys(scope['arm']),
             'R12 locked runtime addon differs')
-    if scope['arm'] in STOCK_MEMORY_ARMS:
+    if scope['arm'] in WARMUP_MEMORY_ARMS:
         config = software['config']
         option = config['resource_metrics']
         expected = {'kubelet_insecure_tls': True}

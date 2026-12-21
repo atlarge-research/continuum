@@ -43,6 +43,9 @@ def producer_inputs(directory, *, include_operands=False):
             directory, allow_private_400=True)
         ledger, phases, _, created, _, _ = dense
         report.update(run_id=inputs.result['run_id'], native_bound_pods=len(created))
+        analysis.require(not any(p['provisional'].get('metrics_quarantine')
+                                 for p in phases.values()),
+                         'R12 private capture contains quarantined Metrics samples')
         reference, option = producer_replay._scope(inputs, run)
         capture = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
         report['capture'] = {'status': capture['capture_status'], 'errors': capture['errors']}
