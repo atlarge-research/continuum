@@ -32,14 +32,14 @@ from modules.benchmarks.wasm_memory import metrics_producer, startup_clock
 from modules.benchmarks.wasm_memory.descriptor import (
     DENSE_ARMS, DENSE_STARTUP_100_ARMS, MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS,
     STARTUP_ARMS, STOCK_MEMORY_ARMS,
-    addon_keys, memory_densities, resolve_options, startup_densities,
+    addon_keys, memory_densities, private_memory_supported, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.kube_kata.metrics import (
-    R12_DENSE_400_OPTION, capture_path, r12_capture_pods, r12_capture_supported,
+    R12_DENSE_400_OPTION, capture_path, r12_capture_pods,
 )
 from modules.software.kubernetes.runtime_assets import check_cri_image
 from modules.software.wasm_runtime import runtime as wamr
@@ -1028,13 +1028,16 @@ def planned_scope(experiment, plan):
     scoped_startup_100 = not memory and count == 100 and arm in DENSE_STARTUP_100_ARMS
     capture_count = r12_capture_pods(metrics_option)
     if memory and arm in STOCK_MEMORY_ARMS:
-        require(canonical_json(metrics_option) == canonical_json({'kubelet_insecure_tls': True}),
-                arm+' memory requires the exact stock Metrics Server scope')
+        expected_metrics = {'kubelet_insecure_tls': True}
+        if count == 10 and capture_count == 10:
+            expected_metrics['r12_selection_capture'] = True
+        require(canonical_json(metrics_option) == canonical_json(expected_metrics),
+                arm+' memory requires exact stock Metrics Server or ten-Pod capture')
     if not memory and (count == 400 or scoped_startup_100):
         require(metrics_option == {'kubelet_insecure_tls': True},
                 f'{count}-Pod startup requires the exact stock Metrics Server scope')
     if capture_path(metrics_option) is not None:
-        require(memory and count == capture_count and r12_capture_supported(arm, count),
+        require(memory and count == capture_count and private_memory_supported(arm, count),
                 'requires stock or exact private Metrics Server for this R12 memory case')
     if dense_memory or count == 400 or scoped_startup_100:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}

@@ -19,6 +19,7 @@ from modules.benchmarks.kubernetes_metrics import positive_quantity
 from modules.benchmarks.wasm_memory import (
     memory_clock, memory_operands, metrics_producer, replay as native_replay,
 )
+from modules.benchmarks.wasm_memory.descriptor import private_memory_supported
 from modules.software.kube_kata import metrics
 from modules.benchmarks import analysis
 
@@ -175,7 +176,7 @@ def _selected_points(row, scrapes):
 
 def _scope(inputs, run):
     """Reconstruct the exact selected software image and normal registry mapping."""
-    analysis.require(metrics.r12_capture_supported(run.arm, run.count),
+    analysis.require(private_memory_supported(run.arm, run.count),
                      'R12 private producer arm or density differs')
     lock = inputs.document('experiment.lock')['payload']
     settings, plan = lock['settings'], lock['plan']
@@ -591,6 +592,8 @@ def producer_inputs(directory, *, include_operands=False):
         ledger = {row['receipt']: row for row in map(analysis.decode, run.ledger.splitlines())}
         clocks = {'phases': {}, 'holds': []}
         native_replay._stock_phases(run, clocks)
+        analysis.require(not any(p.get('metrics_quarantine') for p in clocks['phases'].values()),
+                         'R12 private capture contains quarantined Metrics samples')
         analysis.require(not clocks['holds'] and all(
             phase['status'] == 'provisional_enclosures_observed'
             for phase in clocks['phases'].values()), 'R12 original Linux/clock replay is held')

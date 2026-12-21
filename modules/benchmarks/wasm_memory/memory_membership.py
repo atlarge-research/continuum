@@ -15,6 +15,7 @@ from modules.benchmarks.wasm_memory import memory_clock
 from modules.benchmarks.wasm_memory.descriptor import (
     SHIM_ARMS, STOCK_MEMORY_ARMS, addon_keys, memory_densities,
 )
+from modules.software.kube_kata import metrics
 from modules.software.kubecontrol.runtime import accept_kubectl_trace_stderr
 from modules.software.wasm_runtime import check_runtime, runtime as wasm_runtime
 from modules.benchmarks import analysis
@@ -347,9 +348,17 @@ def _locked_owner(read, result):
     require(len(modules) == 2 and set(addon['config']) == addon_keys(scope['arm']),
             'R12 locked runtime addon differs')
     if scope['arm'] in STOCK_MEMORY_ARMS:
-        require(canonical_json(software['config']['resource_metrics'])
-                == canonical_json({'kubelet_insecure_tls': True}),
+        config = software['config']
+        option = config['resource_metrics']
+        expected = {'kubelet_insecure_tls': True}
+        if 'r12_selection_capture' in option:
+            require(scope['pods'] == 10 and scope['pass'] == 'memory',
+                    'R12 locked Metrics Server scope differs')
+            expected['r12_selection_capture'] = True
+        require(canonical_json(option) == canonical_json(expected),
                 'R12 locked Metrics Server differs')
+        pin = config['image_pins']['metrics-server']
+        metrics.validate_pin(pin['source_ref'], pin['config_digest'], expected)
     return 'software.module:'+addon['id']
 
 

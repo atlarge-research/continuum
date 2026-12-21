@@ -93,8 +93,7 @@ def preflight(experiment, plan, selection, actions):
         cohort = {10: 'ten-Pod', 100: 'hundred-Pod', 400: '400-Pod'}[pods]
         _require('benchmark' in plan.targets and benchmark is not None
                  and benchmark.descriptor.name == 'wasm_memory'
-                 and (benchmark.config['pods'], benchmark.config['pass']) == (pods, 'memory')
-                 and metrics.r12_capture_supported(benchmark.config['arm'], pods),
+                 and (benchmark.config['pods'], benchmark.config['pass']) == (pods, 'memory'),
                  f'capture requires the {cohort} R12 memory pilot')
         r12_scope(experiment, plan)
     if metrics_option.get('r04_selection_capture'):

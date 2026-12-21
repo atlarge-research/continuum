@@ -17,6 +17,7 @@ from modules.benchmarks.wasm_memory import (
     replay, runtime,
 )
 from tests.unit.empty_clock_fixtures import observation
+from tests.unit.test_wasm_memory_clock import sealed_memory_bundle
 from tests.unit.test_wasm_memory_membership import frames
 from tests.unit.wasm_memory_fixtures import (
     UID, WasmRuntimeCase, binding_fixture, job_reply, pod_reply,
@@ -238,6 +239,29 @@ class PrivateMemoryReplayTests(unittest.TestCase):
         self.assertEqual(report['status'], 'held')
         self.assertNotIn('operands', report)
         self.assertIn(reason, str(report['holds']))
+
+    def test_quarantined_stock_samples_cannot_enter_the_private_projection(self):
+        root = _replay_root(self)
+        sealed_memory_bundle(root, 'loaded', 'quarantine_valid', (110, 16), arm='crun-wasmtime')
+        loaded = memory_clock.replay(root, 'loaded')
+        self.assertEqual(loaded['holds'], [])
+        self.assertEqual(loaded['joint_attempts'], [3, 4])
+        self.assertTrue(loaded['metrics_quarantine'])
+        original = replay._stock_phases
+
+        def phases(run, report):
+            original(run, report)
+            report['phases']['loaded'] = loaded
+
+        with (patch.object(replay, '_stock_phases', phases),
+              patch.object(producer_replay, '_phase',
+                           return_value={'distinct_joint_points': {'worker': 2}}) as projection):
+            inputs, nodes, report = producer_replay.producer_inputs(self.directory)
+        self.assertEqual(report['status'], 'held')
+        projection.assert_not_called()
+        self.assertIsNone(inputs)
+        self.assertIsNone(nodes)
+        self.assertIn('quarantined', str(report['holds']))
 
     def test_both_prefixes_precede_membership_lists(self):
         role = metrics_producer.DENSE_ROLE

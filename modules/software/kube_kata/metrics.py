@@ -111,11 +111,6 @@ def r12_capture_pods(option):
     return 10 if option.get('r12_selection_capture') else None
 
 
-def r12_capture_supported(arm, pods):
-    """Match private Metrics acquisition to the admitted exact memory cohorts."""
-    return arm in ('runc-python', 'crun-wamr') and pods in (10, 100, 400)
-
-
 def validate_pin(source, config, option):
     """Keep the stock and exact private OCI sources mutually exclusive."""
     leaf, expected_config = image_identity(option, source)

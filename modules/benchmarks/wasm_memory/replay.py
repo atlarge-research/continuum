@@ -214,11 +214,7 @@ def _resolve(inputs, memory_pass=False):
             'R12 options differ')
     option = software.config['resource_metrics']
     producer = metrics.capture_path(option) is not None
-    if producer:
-        require(memory_pass and metrics.r12_capture_pods(option) == inputs.count
-                and metrics.r12_capture_supported(selected['arm'], inputs.count),
-                'R12 producer mode differs')
-    else:
+    if not producer:
         require(option == {'kubelet_insecure_tls': True}, 'R12 stock metrics differ')
     require(inputs.private_400 == (producer and inputs.count == 400)
             and (inputs.count == 10 or software.config['pod_capacity'] ==
