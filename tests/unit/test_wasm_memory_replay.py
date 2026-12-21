@@ -35,11 +35,11 @@ def _observer(run, phase, base):
     peer.update(run_id=run.directory.name, argv=clock.observer_argv(run.deployment, run.worker),
                 stderr_encoding='base64')
     for index, row in enumerate(peer['samples']):
-        elapsed = (140 if index == 9 else 10*index)*SECOND
+        elapsed = (160 if phase == 'loaded' and index == 9 else 10*index)*SECOND
         row.update(before_ns=base+elapsed+100, after_ns=base+elapsed+200)
         reply = json.loads(row['response'])
         row['response'] = json.dumps({**reply, 'wall_ns': EPOCH+base+elapsed})+'\n'
-    peer['final']['wall_ns'] = EPOCH+base+150*SECOND
+    peer['final']['wall_ns'] = EPOCH+base+(165 if phase == 'loaded' else 100)*SECOND
     peer['final_raw'] = json.dumps(peer['final'])+'\n'
     role = phase+'-clock-node-2.json'
     raw = run.save(role, canonical_json(peer))
@@ -149,8 +149,8 @@ def _bundle(root, *, producer=False, corrupt=False):
     run.directory.mkdir(mode=0o700)
     (run.directory/'benchmark').mkdir(mode=0o700)
     run.membership = memory_membership.Capture(run)
-    stamps = (sec*SECOND+offset for sec in (1, 2, 90, 100, 101, 238, 239, 360, 361, 370, 380, 381)
-              for offset in range(2))
+    times = (1, 2, 205, 228, 229, 238, 239, 420, 421, 425, 435, 436)
+    stamps = (sec*SECOND+offset for sec in times for offset in range(2))
     responses = ((0, row if isinstance(row, bytes) else canonical_json(row), b'')
                  for row in _responses(run))
     with (patch.object(run, '_capture', side_effect=responses),
@@ -191,7 +191,7 @@ def _producer_reads(run, *, corrupt):
               'decoder_input_gzip': b64encode(compressed).decode(), 'status': 'decoder_input'}
     prefix = b''
     snapshots = []
-    for ordinal, start in ((1, 100), (2, 356*SECOND)):
+    for ordinal, start in ((1, 100), (2, 418*SECOND)):
         prefix += canonical_json(dict(source, ordinal=ordinal))+b'\n'
         frame = {'boot_id': identity['boot_id'], 'pid': 12, 'start_ticks': 1, 'writer_fd': 3,
                  'device': 4, 'inode': 5, 'prefix_bytes': len(prefix), 'size_after': len(prefix),
@@ -266,7 +266,7 @@ class PrivateMemoryReplayTests(unittest.TestCase):
     def test_both_prefixes_precede_membership_lists(self):
         role = metrics_producer.DENSE_ROLE
         summary = replay.Inputs(self.directory).document(role)
-        for key, late in [('before', 2*SECOND), ('after', 361*SECOND)]:
+        for key, late in [('before', 2*SECOND), ('after', 421*SECOND)]:
             changed = deepcopy(summary)
             changed[key]['owner_raw_ns'] = [late, late+1]
             self._held({role: canonical_json(changed)}, 'membership lists')
@@ -360,10 +360,29 @@ class MemoryReplayTests(unittest.TestCase):
             if reason:
                 self.assertIn(reason, result['holds'][0])
 
+    def test_archived_ten_load_requires_the_original_wait_and_both_limits(self):
+        role = 'loaded.json'
+        data = replay.Inputs(self.directory).document(role)
+        data.update(requested_duration_seconds=110, max_attempts=16)
+        for key, start, end in (('clock_capture', 'before_ns', 'after_ns'),
+                                ('capture_bounds', 'monotonic_start_ns', 'monotonic_end_ns'),
+                                ('capture_bounds', 'wall_start_ns', 'wall_end_ns')):
+            data[key][end] = data[key][start]+110*SECOND
+        first, last = data['observations']
+        before = first['capture_after']['monotonic_ns']+7*SECOND
+        last['capture_before']['monotonic_ns'] = before
+        with _repin(self.directory, {role: canonical_json(data)}):
+            self.assertEqual(replay.memory(self.directory)['status'], 'discrete_samples_verified')
+        last['capture_before']['monotonic_ns'] -= 1
+        self._held({role: canonical_json(data)}, reason='attempt spacing')
+        last['capture_before']['monotonic_ns'] = before
+        self._held({role: canonical_json({**data, 'max_attempts': 12})})
+
+
     def test_both_owner_clocks_must_cover_each_current_memory_window(self):
         clocks = (('clock_capture', 'before_ns', 'after_ns'),
                   ('capture_bounds', 'monotonic_start_ns', 'monotonic_end_ns'))
-        for phase, seconds in (('baseline', 80), ('loaded', 110)):
+        for phase, seconds in (('baseline', 80), ('loaded', 150)):
             role = phase+'.json'
             data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
             for key, start, end in clocks:
@@ -409,7 +428,7 @@ class MemoryReplayTests(unittest.TestCase):
         self._held({'loaded.json': canonical_json(data)}, reason='phase order')
 
     def test_attempt_spacing_counts_lagging_metrics_reads(self):
-        for phase, pause in (('baseline', 5), ('loaded', 7)):
+        for phase, pause in (('baseline', 5), ('loaded', 11)):
             role = phase+'.json'
             data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
             first, second = data['observations']
@@ -430,7 +449,7 @@ class MemoryReplayTests(unittest.TestCase):
                     stamp['monotonic_ns'] += 1
 
     def test_attempt_must_still_fit_before_the_last_five_seconds(self):
-        for phase, pause in (('baseline', 5), ('loaded', 7)):
+        for phase, pause in (('baseline', 5), ('loaded', 11)):
             role = phase+'.json'
             data = analysis.decode((self.directory/'benchmark'/role).read_bytes())
             first, last = data['observations']

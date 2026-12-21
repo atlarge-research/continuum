@@ -2430,11 +2430,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     def memory_sample_contract(self, phase):
         """Return the phase duration and attempt cap for this admitted memory route."""
-        if phase == 'loaded':
-            if self.dense_memory and self.dense_producer:
-                return memory_clock.DENSE_PRIVATE_LOADED
-            return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
-        return memory_clock.WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
+        if phase != 'loaded':
+            return memory_clock.BASELINE
+        if self.memory and self.count == 10:
+            return memory_clock.TEN_LOADED
+        if self.dense_memory and self.dense_producer:
+            return memory_clock.DENSE_PRIVATE_LOADED
+        return memory_clock.STANDARD_LOADED
 
     def dense_400_running_args(self, created):
         """Bind the compact hint to the exact Job controller selector."""
@@ -3144,8 +3146,9 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
     def memory_samples(self, phase):
         """Pace idle and loaded readbacks within their separate finite intervals."""
         loaded = phase == 'loaded'
-        duration, max_attempts = self.memory_sample_contract(phase)
-        pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]
+        contract = self.memory_sample_contract(phase)
+        duration, max_attempts = contract
+        pause = memory_clock.SAMPLE_PAUSE_SECONDS[contract]
         nodes = self.node_identities()
         names = set(self.pod_uids) if loaded else set()
         worker = shared._hostname(self.worker)
@@ -3217,7 +3220,8 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         self.memory_running()
         if self.membership is not None:
             # Preserve the loaded phase, clock setup and required native readbacks.
-            self.membership.watch('baseline', reserve=memory_clock.LOADED_WINDOW_SECONDS+50)
+            duration, _ = self.memory_sample_contract('loaded')
+            self.membership.watch('baseline', reserve=duration+50)
         self.snapshot('loaded')
         rows = self.memory_running()
         self.node_identities()

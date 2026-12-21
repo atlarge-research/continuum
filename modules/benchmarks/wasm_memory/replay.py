@@ -479,12 +479,13 @@ class _StoredRun(runtime._Run):
         return rows
 
     def memory_sample_contract(self, phase):
-        """Keep the first private runc/Python pilot replayable at its original duration."""
-        if (phase == 'loaded' and self.dense_producer and self.count == 100
-                and self.arm == 'runc-python'
-                and self.memory_phase('loaded')['requested_duration_seconds']
-                == memory_clock.LOADED_WINDOW_SECONDS):
-            return memory_clock.LOADED_WINDOW_SECONDS, memory_clock.MAX_ATTEMPTS
+        """Replay the original ten-Pod loads and first private runc/Python pilot at 100."""
+        original_dense = self.dense_producer and self.count == 100 and self.arm == 'runc-python'
+        if self.memory and phase == 'loaded' and (self.count == 10 or original_dense):
+            data = self.memory_phase(phase)
+            contract = (integer(data['requested_duration_seconds']), integer(data['max_attempts']))
+            if contract == memory_clock.STANDARD_LOADED:
+                return memory_clock.STANDARD_LOADED
         return super().memory_sample_contract(phase)
 
     def memory_input(self, role):
@@ -533,7 +534,7 @@ class _StoredRun(runtime._Run):
         self.last_phase_end = phase_end
         # The live deadline starts just before the saved start. Closing can finish later.
         deadline = last+contract[0]*10**9
-        pause = memory_clock.SAMPLE_PAUSE_SECONDS[phase]*10**9
+        pause = memory_clock.SAMPLE_PAUSE_SECONDS[contract]*10**9
         observations, labels = [], {}
 
         def measure(key, command, *args, **kwargs):

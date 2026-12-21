@@ -39,6 +39,8 @@ class MemoryResultTests(native.DenseReplayCase):
                 self.assertFalse(result['scientific_qualified'] or result['continuous_coverage']
                                  or result['producer_clock_qualified'])
                 loaded = result['phases']['loaded']
+                self.assertEqual(loaded['requested_duration_seconds'], 150)
+                self.assertEqual(loaded['max_attempts'], 12)
                 self.assertEqual([r['attempt'] for r in loaded['joint']], [2, 3])
                 self.assertEqual([r['attempt'] for r in loaded['samples']], [2, 3])
                 for row in loaded['joint']:
@@ -184,6 +186,8 @@ def _rows():
             if case == 'r12-shim-wasmer-pods400':
                 continue
             row = _operands()
+            row['phases']['baseline'].update(requested_duration_seconds=80, max_attempts=16)
+            row['phases']['loaded'].update(requested_duration_seconds=110, max_attempts=16)
             row.update(case=case, arm=arm, pods=count, run_id=case+'-run',
                        workspace_sha256=case+'-path', host_sha256='local',
                        guest_versions={'kernelVersion': 'same'}, common_software_sha256='stock',
@@ -269,6 +273,18 @@ class MemoryComparisonTests(unittest.TestCase):
         for row in rows:
             expected = {'kubernetes': -2/row['pods'], 'linux': -4/row['pods'], 'pod_metrics': 3.5}
             self.assertEqual(report['runs'][row['run_id']]['measurements'], expected)
+
+    def test_acquisition_contract_must_match_within_each_density(self):
+        rows = _rows()
+        ten = [row['phases']['loaded'] for row in rows if row['pods'] == 10]
+        with patch.object(study, 'read_case', side_effect=lambda r: r):
+            ten[0].update(requested_duration_seconds=150, max_attempts=12)
+            with self.assertRaisesRegex(ValueError, 'acquisition'):
+                study.analyze(rows)
+            for phase in ten[1:]:
+                phase.update(requested_duration_seconds=150, max_attempts=12)
+            self.assertEqual(len(study.analyze(rows)['runs']), 26)
+
 
     def test_incomplete_or_incompatible_matrix_cannot_supply_a_comparison(self):
         rows = _rows()

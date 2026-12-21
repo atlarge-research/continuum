@@ -32,13 +32,13 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
     epoch = analysis.timestamp('2026-11-26T00:00:00Z')
     observer = observation('node-2', NODE['node_uid'], NODE['boot_id'])
     observer['run_id'] = RUN
-    long_phase = contract in ((80, 16), (110, 16)) and fault != 'short'
+    long_phase = contract in ((80, 16), (110, 16), (150, 12)) and fault != 'short'
     for i, row in enumerate(observer['samples']):
-        elapsed = 140*SECOND if long_phase and i == 9 else i*10*SECOND
+        elapsed = 175*SECOND if long_phase and i == 9 else i*10*SECOND
         row.update(before_ns=elapsed+100, after_ns=elapsed+200)
         record = json.loads(row['response'])
         row['response'] = json.dumps({**record, 'wall_ns': epoch+elapsed})+'\n'
-    observer['final']['wall_ns'] = epoch+(150 if long_phase else 100)*SECOND
+    observer['final']['wall_ns'] = epoch+(178 if long_phase else 100)*SECOND
     observer['final_raw'] = json.dumps(observer['final'])+'\n'
     if fault == 'boot':
         observer['owner_boot_id_after'] = 'other-boot'
@@ -129,6 +129,8 @@ def sealed_memory_bundle(root, phase, fault, contract=None, *, arm='runc-python'
         observations.append({'attempt': index, 'raw_commands': raw_commands,
             'node_metrics': node, 'pod_metrics': pod_rows, 'free_raw': free,
             'meminfo_raw': meminfo, 'free_memory_bytes': 500})
+    if fault == 'excess_attempt':
+        observations[-1]['attempt'] = 13
     commands.sort(key=lambda row: row['receipt'])
     save('commands.jsonl', b''.join(json.dumps(row).encode()+b'\n' for row in commands))
     groups = []
@@ -193,23 +195,38 @@ class WasmMemoryClockTests(unittest.TestCase):
             self.assertEqual(report['joint_attempts'], [3])
             self.assertEqual(set(report['distinct_joint_metrics'].values()), {1})
 
-    def test_extended_contract_is_limited_to_loaded_phase(self):
-        """Reserve the longer acquisition for the exact loaded phase."""
-        for phase, fault, expected in (('loaded', None, 'provisional_enclosures_observed'),
-                                      ('baseline', None, 'held'), ('loaded', 'budget', 'held'),
-                                      ('loaded', 'budget_missing_window', 'held'),
-                                      ('loaded', 'short', 'held')):
-            with self.subTest(phase=phase, fault=fault), tempfile.TemporaryDirectory() as temporary:
+    def test_loaded_duration_and_attempt_cap_travel_together(self):
+        """Keep reserve stops and short spans visible on both ten-Pod schedules."""
+        for contract in ((110, 16), (150, 12)):
+            for phase, fault, expected in (
+                ('loaded', None, 'provisional_enclosures_observed'),
+                ('baseline', None, 'held'), ('loaded', 'budget', 'held'),
+                ('loaded', 'budget_missing_window', 'held'), ('loaded', 'short', 'held'),
+            ):
+                with (self.subTest(phase=phase, contract=contract, fault=fault),
+                      tempfile.TemporaryDirectory() as temporary):
+                    root = Path(temporary)
+                    sealed_memory_bundle(root, phase, fault, contract)
+                    report = mc.replay(root, phase)
+                    self.assertEqual(report['status'], expected, report)
+                    if fault in ('budget', 'budget_missing_window'):
+                        self.assertIn('R12 loaded sampling stopped to reserve native commands',
+                                      report['holds'])
+                    if fault == 'short':
+                        self.assertIn('R12 loaded memory phase ended before the requested duration',
+                                      report['holds'])
+
+    def test_mixed_limits_and_thirteenth_attempt_are_held(self):
+        """Require the complete recorded pair and enforce the lower attempt cap."""
+        for contract, fault in (((150, 16), None), ((110, 12), None),
+                                ((150, 12), 'excess_attempt')):
+            with self.subTest(contract=contract), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                sealed_memory_bundle(root, phase, fault, contract=(110, 16))
-                report = mc.replay(root, phase)
-                self.assertEqual(report['status'], expected)
-                if fault in ('budget', 'budget_missing_window'):
-                    self.assertIn('R12 loaded sampling stopped to reserve native commands',
-                                  report['holds'])
-                if fault == 'short':
-                    self.assertIn('R12 loaded memory phase ended before the requested duration',
-                                  report['holds'])
+                sealed_memory_bundle(root, 'loaded', fault, contract)
+                report = mc.replay(root, 'loaded')
+                self.assertEqual(report['status'], 'held')
+                expected = 'observation order' if fault else 'phase duration or attempt limit'
+                self.assertIn(expected, str(report['holds']))
 
     def test_clock_identity_copied_rows_and_post_manifest_change_hold(self):
         """Reject changed clocks, copied values, and corrupted native files."""
@@ -238,6 +255,7 @@ class WasmMemoryClockTests(unittest.TestCase):
         for arm in ('shim-wasmer', 'shim-wasmtime', 'shim-wasmedge', 'crun-wasmer', 'crun-python'):
             for phase, contract, fault, success in (
                 ('loaded', (110, 16), 'quarantine_valid', True),
+                ('loaded', (150, 12), 'quarantine_valid', True),
                 ('baseline', (80, 16), None, True),
                 ('loaded', (80, 16), None, False),
                 ('baseline', None, None, False),
@@ -255,9 +273,10 @@ class WasmMemoryClockTests(unittest.TestCase):
                         self.assertEqual(report['joint_attempts'], [3, 4])
 
     def test_wasmtime_loaded_quarantine_preserves_native_rows_and_excludes_both_pairs(self):
+        """Keep the conflicting rows out of every joint source on the longer schedule."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            sealed_memory_bundle(root, 'loaded', 'quarantine_valid', (110, 16), arm='crun-wasmtime')
+            sealed_memory_bundle(root, 'loaded', 'quarantine_valid', (150, 12), arm='crun-wasmtime')
             report = mc.replay(root, 'loaded')
             self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
             self.assertEqual([row['attempt'] for row in report['samples']], [1, 2, 3, 4])
@@ -269,6 +288,7 @@ class WasmMemoryClockTests(unittest.TestCase):
             self.assertFalse(report['scientific_qualified'])
 
     def test_wasmtime_loaded_quarantine_holds_on_bad_custody_and_insufficient_pairs(self):
+        """Reject unverified exclusions and insufficient remaining coverage."""
         faults = {
             'quarantine_missing': 'quarantine differs',
             'quarantine_forged': 'quarantine differs',
@@ -281,7 +301,7 @@ class WasmMemoryClockTests(unittest.TestCase):
         for fault, reason in faults.items():
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
-                sealed_memory_bundle(root, 'loaded', fault, (110, 16), arm='crun-wasmtime')
+                sealed_memory_bundle(root, 'loaded', fault, (150, 12), arm='crun-wasmtime')
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'held', report)
                 self.assertTrue(any(reason in issue for issue in report['holds']), report)
@@ -299,7 +319,7 @@ class WasmMemoryClockTests(unittest.TestCase):
                 report = mc.replay(root, 'loaded')
                 self.assertEqual(report['status'], 'provisional_enclosures_observed', report)
                 self.assertEqual(report['joint_attempts'], expected)
-                self.assertFalse(any(row.get('qualification_excluded') for row in report['samples']))
+                self.assertFalse(any(r.get('qualification_excluded') for r in report['samples']))
 
     def test_partial_observer_start_retires_once_and_keeps_phase_receipt(self):
         """A partially started clock must close while leaving its hold accessible."""

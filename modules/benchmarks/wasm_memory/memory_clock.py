@@ -12,17 +12,18 @@ from modules.benchmarks import analysis
 
 RAW_CLOCK = 'CLOCK_MONOTONIC_RAW'
 PHASES = ('baseline', 'loaded')
-SAMPLE_PAUSE_SECONDS = {'baseline': 5, 'loaded': 7}
 KUBE = ['/usr/bin/kubectl', '--namespace=default', '--request-timeout=10s']
 METRICS_NODE = '/apis/metrics.k8s.io/v1beta1/nodes'
 METRICS_PODS = '/apis/metrics.k8s.io/v1beta1/namespaces/default/pods'
 FREE = ('/usr/bin/env', 'LC_ALL=C', '/usr/bin/free', '--bytes')
 MEMINFO = ('/usr/bin/cat', '/proc/meminfo')
 ROLE_CAP = 2*1024*1024
-WINDOW_SECONDS = 80
-LOADED_WINDOW_SECONDS = 110
-MAX_ATTEMPTS = 16
+# The requested duration and attempt cap in the phase receipt identify one wait policy.
+BASELINE = (80, 16)
+STANDARD_LOADED = (110, 16)
+TEN_LOADED = (150, 12)
 DENSE_PRIVATE_LOADED = (160, 19)
+SAMPLE_PAUSE_SECONDS = {BASELINE: 5, STANDARD_LOADED: 7, TEN_LOADED: 11, DENSE_PRIVATE_LOADED: 7}
 LOADED_RESERVE_STOP = 'loaded_command_reserve'
 
 
@@ -182,19 +183,20 @@ def _running_population(read, proof, job, worker, pods):
                      'R12 loaded Running population differs')
 
 
-def _phase_attempt_limit(data, phase, report, *, stock):
-    """Validate the encoded acquisition contract and preserve a reserve stop."""
+def _phase_contract(data, phase, report, *, stock, count):
+    """Return the validated duration and attempt limit, preserving any reserve stop."""
     contract = (analysis.integer(data.get('requested_duration_seconds', 40)),
                 analysis.integer(data.get('max_attempts', 9)))
-    extended = phase == 'loaded' and contract == (LOADED_WINDOW_SECONDS, MAX_ATTEMPTS)
-    current = extended if phase == 'loaded' else contract == (WINDOW_SECONDS, MAX_ATTEMPTS)
-    analysis.require(current or not stock and contract in ((40, 9), (WINDOW_SECONDS, MAX_ATTEMPTS)),
+    extended = phase == 'loaded' and (contract == STANDARD_LOADED
+                                      or count == 10 and contract == TEN_LOADED)
+    current = extended if phase == 'loaded' else contract == BASELINE
+    analysis.require(current or not stock and contract in ((40, 9), BASELINE),
                      'R12 memory phase duration or attempt limit differs')
     if 'sample_stop_reason' in data:
         analysis.require(extended and data['sample_stop_reason'] == LOADED_RESERVE_STOP,
                          'R12 memory sample stop reason differs')
         report['holds'].append('R12 loaded sampling stopped to reserve native commands')
-    return contract[1]
+    return contract
 
 
 def metric_identity(record):
@@ -253,7 +255,8 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
     analysis.require(data['phase'] == phase and capture['reference'] == RAW_CLOCK
                      and capture['errors'] == [], 'R12 phase clock unavailable')
     stock = result['resolved_inputs']['arm'] in STOCK_MEMORY_ARMS
-    max_attempts = _phase_attempt_limit(data, phase, report, stock=stock)
+    count = analysis.integer(result['resolved_inputs']['pods'])
+    contract = _phase_contract(data, phase, report, stock=stock, count=count)
     placement, = [row for row in result['placements'] if row['role'] == 'worker']
     worker, name = placement['vm_id'], placement['runtime_node']
     proof = analysis.decode(read('runtime-proof.json'))
@@ -264,16 +267,15 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
     if phase == 'loaded':
         window = analysis.decode(read('memory-window.json'))
         analysis.require(pods == window['pod_uids'] and proof['job_uid'] == window['job_uid']
-                         and len(pods) == len(set(pods.values()))
-                         == analysis.integer(result['resolved_inputs']['pods']),
+                         and len(pods) == len(set(pods.values())) == count,
                          'R12 loaded population differs')
     else:
         analysis.require(not pods, 'R12 idle phase contains workload Pods')
     observer, start, end = _phase_observer(read, data, result['run_id'], worker, identity)
     # Scheduling uses MONOTONIC, while portable bounds use MONOTONIC_RAW.
     # Allow one second for clock rate differences and the phase-start read.
-    duration = data.get('requested_duration_seconds', 40)
-    if (stock or duration == LOADED_WINDOW_SECONDS) and end-start < (duration-1)*10**9:
+    if ((stock or contract in (STANDARD_LOADED, TEN_LOADED))
+            and end-start < (contract[0]-1)*10**9):
         report['holds'].append('R12 '+phase+' memory phase ended before the requested duration')
     log = {}
     for line in read('commands.jsonl').splitlines():
@@ -304,7 +306,7 @@ def _replay_phase(read, result, phase, report, *, command_limit=512):
             excluded = {attempt for group in conflicts for attempt in group['attempts']}
     _replay_observations(read, log, data['observations'], routes,
                          (start, end, name, identity['node_uid'], pods, observer),
-                         report=report, submission=job, max_attempts=max_attempts,
+                         report=report, submission=job, max_attempts=contract[1],
                          excluded_attempts=excluded)
 
 

@@ -794,23 +794,23 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 if fault == 'budget':
                     self.assertEqual(saved['sample_stop_reason'], 'loaded_command_reserve')
                     self.assertEqual(saved['observations'], [])
-                    self.assertEqual(clock[0], 110)
+                    self.assertEqual(clock[0], 150)
                 if fault in ('quarantine', 'quarantine_all'):
-                    self.assertEqual(len(saved['observations']), 16)
+                    self.assertEqual(len(saved['observations']), 12)
                     source = 'pod/pod-0' if fault == 'quarantine' else 'node'
-                    attempts = [1, 2, 3] if fault == 'quarantine' else list(range(1, 17))
+                    attempts = [1, 2, 3] if fault == 'quarantine' else list(range(1, 13))
                     self.assertEqual(saved['metrics_quarantine'], [
                         {'source': source, 'attempts': attempts, 'timestamp_ns':
                          runtime.analysis.timestamp('2026-11-23T12:00:00Z')}])
                 if fault is None:
                     self.assertNotIn('metrics_quarantine', saved)
-                    self.assertEqual(len(saved['observations']), 16)
-                    self.assertEqual(clock[0], 110)
-                    self.assertEqual(saved['requested_duration_seconds'], 110)
-                    self.assertEqual(saved['max_attempts'], 16)
+                    self.assertEqual(len(saved['observations']), 12)
+                    self.assertEqual(clock[0], 150)
+                    self.assertEqual(saved['requested_duration_seconds'], 150)
+                    self.assertEqual(saved['max_attempts'], 12)
                     first_read, second_read = saved['observations'][:2]
                     self.assertEqual(second_read['capture_before']['monotonic_ns']
-                                     - first_read['capture_before']['monotonic_ns'], 7 * 10**9)
+                                     - first_read['capture_before']['monotonic_ns'], 11 * 10**9)
                     self.assertEqual(saved['pod_uids'], run.pod_uids)
                     self.assertIn('meminfo_raw', saved['observations'][0])
                     first, second = (row['node_metrics'] for row in saved['observations'][:2])
@@ -832,8 +832,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         run.proof['application_processes']['cid']['start_ticks'] += 1
                 def snapshot_after_idle(phase):
                     self.assertEqual(phase, 'loaded')
-                    run.membership.watch.assert_called_once()
-                    self.assertEqual(run.membership.watch.call_args.args, ('baseline',))
+                    run.membership.watch.assert_called_once_with('baseline', reserve=200)
                 with patch.object(run, 'memory_running', return_value=[{}]*10), \
                         patch.object(run, 'snapshot', side_effect=snapshot_after_idle), \
                         patch.object(run, 'node_identities'), \

@@ -51,6 +51,8 @@ def _observation(row):
 def _phase(data, report):
     joint = set(report['joint_attempts'])
     return {
+        'requested_duration_seconds': data['requested_duration_seconds'],
+        'max_attempts': data['max_attempts'],
         'owner_bounds': data['capture_bounds'],
         'owner_raw_ns': [data['clock_capture'][key] for key in ('before_ns', 'after_ns')],
         'samples': report['samples'], 'quarantine': report.get('metrics_quarantine', []),
@@ -146,7 +148,13 @@ def analyze(directories):
     rows = [read_case(path) for path in paths]
     report = results.cohort(rows)
     by_arm = {arm: [] for arm in results.analysis.ARMS}
+    contracts = {}
     for run in rows:
+        for name, phase in run['phases'].items():
+            key = run['pods'], name
+            contract = phase['requested_duration_seconds'], phase['max_attempts']
+            require(contracts.setdefault(key, contract) == contract,
+                    f"R12 {name} acquisition differs at {run['pods']} Pods")
         values = measurements(run)
         by_arm[run['arm']].append(values)
         run['measurements'] = {key: float(value) for key, value in values.items()}
