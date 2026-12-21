@@ -541,8 +541,8 @@ class DenseMemoryReplayTests(DenseReplayCase):
         for arm in ('runc-python', 'crun-wamr'):
             with self.subTest(arm=arm):
                 path = self._fixture(arm)
-                inputs, run, ledger, phases, _, _, submission, _ = (
-                    dense_memory_replay._authenticate(path))
+                inputs, run, _, dense = dense_memory_replay._authenticate(path)
+                ledger, phases, _, _, submission, _ = dense
                 self.assertEqual(run.memory_sample_contract('loaded'), (110, 16))
                 run.dense_producer = True
                 if arm == 'crun-wamr':

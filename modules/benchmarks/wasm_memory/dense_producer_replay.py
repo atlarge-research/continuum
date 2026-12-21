@@ -238,15 +238,16 @@ def _decode_ledger(after, endpoint, *, dense_400=False):
     return normal, selections, report
 
 
-def replay(directory, *, include_operands=False):
-    """Reproduce the exact private values, retaining scoped holds and discrete windows."""
+def producer_inputs(directory, *, include_operands=False):
+    """Return checked inputs and final Nodes only for a complete producer replay."""
     # Keep the raw custody and scientific limitations explicit in this diagnostic.
     report = {'kind': 'R12DenseProducerReplayV1', 'status': 'held', 'holds': [], 'phases': {},
               'continuous_coverage': False, 'http_request_identity_qualified': False,
               'scientific_qualified': False}
     try:
-        inputs, run, ledger, phases, _checks, created, _submission, _deletion = (
-            dense_memory_replay._authenticate(directory, allow_private_400=True))
+        inputs, run, nodes, dense = dense_memory_replay._authenticate(
+            directory, allow_private_400=True)
+        ledger, phases, _, created, _, _ = dense
         report.update(run_id=inputs.result['run_id'], native_bound_pods=len(created))
         reference, option = _scope(inputs, run)
         capture = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
@@ -277,6 +278,12 @@ def replay(directory, *, include_operands=False):
                     {name: phase['data'] for name, phase in phases.items()},
                     report['phases'], run.uid)
             report['status'] = 'discrete_windows_matched'
+            return inputs, nodes, report
     except _FAILURES as error:
         report['holds'].append((str(error) or type(error).__name__)[:512])
-    return report
+    return None, None, report
+
+
+def replay(directory, *, include_operands=False):
+    """Reproduce the exact private values, retaining scoped holds and discrete windows."""
+    return producer_inputs(directory, include_operands=include_operands)[2]

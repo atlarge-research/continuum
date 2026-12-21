@@ -6,7 +6,9 @@ from pathlib import Path
 
 from modules.benchmarks.analysis import require, timestamp
 from modules.benchmarks.kubernetes_metrics import metric_quantity
-from modules.benchmarks.wasm_memory import dense_memory_replay, memory_operands, runtime
+from modules.benchmarks.wasm_memory import (
+    dense_memory_replay, dense_producer_replay, memory_operands, runtime,
+)
 
 
 PROJECT = Path(__file__).resolve().parent
@@ -56,9 +58,8 @@ def _phase(data, report):
     }
 
 
-def read_case(directory):
-    """Return only discrete stock observations from the original held-open workload."""
-    inputs, nodes, phases = dense_memory_replay.stock_inputs(directory)
+def _case(inputs, nodes):
+    """Match the experiment and the original population for either measurement source."""
     source = results.verified_case(inputs, nodes)
     window = inputs.document('memory-window.json')
     versions = None
@@ -70,10 +71,23 @@ def read_case(directory):
     return {
         **source, 'job_uid': window['job_uid'], 'pod_uids': window['pod_uids'],
         'checkpoint_versions': versions,
-        'phases': {name: _phase(*pair) for name, pair in phases.items()},
         'scientific_qualified': False, 'continuous_coverage': False,
         'producer_clock_qualified': False,
     }
+
+
+def read_case(directory):
+    """Return only discrete stock observations from the original held-open workload."""
+    inputs, nodes, phases = dense_memory_replay.stock_inputs(directory)
+    return {**_case(inputs, nodes),
+            'phases': {name: _phase(*pair) for name, pair in phases.items()}}
+
+
+def read_producer_case(directory):
+    """Keep the private dense producer report with its operands and excluded attempts."""
+    inputs, nodes, report = dense_producer_replay.producer_inputs(directory, include_operands=True)
+    require(inputs is not None, 'R12 private producer held. '+', '.join(report['holds']))
+    return {**_case(inputs, nodes), 'producer_replay': report}
 
 
 def _mean(values):
@@ -81,22 +95,45 @@ def _mean(values):
     return sum(samples, Fraction())/len(samples)
 
 
-def _metrics(records):
-    # Replay already rejects conflicting source identities and non-advancing series.
-    values = {timestamp(r['timestamp']): r['memory_quantity'] for r in records}
+def _metrics(records, *, producer=False):
+    # Replay rejects conflicting measurements at one timestamp within a source.
+    if producer:
+        values = {r['producer_latest_timestamp_ns']: r['memory_quantity'] for r in records}
+    else:
+        values = {timestamp(r['timestamp']): r['memory_quantity'] for r in records}
     return _mean(metric_quantity(value) for value in values.values())
+
+
+def _producer_series(run):
+    free = {'baseline': [], 'loaded': []}
+    worker = {phase: [] for phase in free}
+    pods = {uid: [] for uid in run['pod_uids'].values()}
+    for row in run['producer_replay']['operands']:
+        if row['kind'] == 'linux-worker':
+            free[row['phase']].append(row['free_bytes']['free'])
+        elif row['kind'] == 'kubernetes-worker':
+            worker[row['phase']].append(row)
+        else:
+            require(row['kind'] == 'kubernetes-pod-container', 'Unexpected R12 operand')
+            pods[row['pod_uid']].append(row)
+    return free, worker, pods
 
 
 def measurements(run):
     """Use joint attempts only. Return exact signed MiB per application container."""
-    baseline, loaded = (run['phases'][name]['joint'] for name in ('baseline', 'loaded'))
-    free_before, free_after = (_mean(r['free_bytes']['free'] for r in samples)
-                               for samples in (baseline, loaded))
-    idle, busy = (_metrics(r['node'] for r in samples) for samples in (baseline, loaded))
-    pods = _mean(_metrics(r['pods'][name] for r in loaded) for name in run['pod_uids'])
+    producer = 'producer_replay' in run
+    if producer:
+        free, worker, pods = _producer_series(run)
+    else:
+        phases = {name: phase['joint'] for name, phase in run['phases'].items()}
+        free = {name: [r['free_bytes']['free'] for r in rows] for name, rows in phases.items()}
+        worker = {name: [r['node'] for r in rows] for name, rows in phases.items()}
+        pods = {name: [r['pods'][name] for r in phases['loaded']] for name in run['pod_uids']}
+    idle, busy = (_metrics(worker[name], producer=producer) for name in ('baseline', 'loaded'))
+    containers = _mean(_metrics(rows, producer=producer) for rows in pods.values())
     scale = run['pods']*1024**2
-    return {'linux': (free_before-free_after)/scale, 'kubernetes': (busy-idle)/scale,
-            'pod_metrics': pods/1024**2}
+    return {'linux': (_mean(free['baseline'])-_mean(free['loaded']))/scale,
+            'kubernetes': (busy-idle)/scale, 'pod_metrics': containers/1024**2}
 
 
 def analyze(directories):

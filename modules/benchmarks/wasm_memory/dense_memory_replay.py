@@ -116,8 +116,8 @@ def _authenticate(directory, *, allow_private_400=False):
                      and inputs.result['resolved_inputs']['arm'] in runtime.DENSE_ARMS,
                      'R12 dense memory scope differs')
     run = _StoredRun(inputs, memory_pass=True)
-    run.verify()
-    return inputs, run, *_dense_phases(inputs, run)
+    nodes = run.verify()
+    return inputs, run, nodes, _dense_phases(inputs, run)
 
 
 def _dense_phases(inputs, run):
@@ -166,8 +166,8 @@ def replay(directory, *, allow_private_400=False):
     result = {'kind': 'R12DenseNativeReplayV1', 'status': 'held', 'holds': [],
               'continuous_coverage': False, 'scientific_qualified': False}
     try:
-        inputs, run, _ledger_rows, phases, checks, created, submission, deletion = _authenticate(
-            directory, allow_private_400=allow_private_400)
+        inputs, run, _, dense = _authenticate(directory, allow_private_400=allow_private_400)
+        _, phases, checks, created, submission, deletion = dense
         result.update(status='discrete_native_scope_verified', run_id=inputs.result['run_id'],
             worker=run.worker.name.replace('_', ''), create_command=submission,
             delete_command=deletion, checkpoints=checks, bound_pods=len(created),
