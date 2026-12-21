@@ -3321,10 +3321,10 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         return match_name and bool(re.fullmatch(re.escape(self.name)+r'-[a-z0-9]{1,16}', name))
 
     def _pause_cleanup(self, delay):
-        """Bound full Pod lists and process sweeps to four polls at 400 and ten at 100."""
+        """Keep cleanup polls within the remaining command budget."""
         if self.dense_stock_memory:
             delay = 60 if self.dense_400 else 12
-        elif self.memory and self.count == 10 and self.arm in STOCK_MEMORY_ARMS:
+        elif self.memory and self.count == 10:
             delay = 5
         self._wait_cleanup(delay)
 

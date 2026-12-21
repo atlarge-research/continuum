@@ -365,7 +365,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
 
     def test_ten_memory_requires_verified_initial_process_cleanup(self):
         for arm, memory, delay in (('crun-wasmtime', True, 5), ('crun-wasmtime', False, .5),
-                                   ('crun-wamr', True, .5), ('runc-python', True, .5)):
+                                   ('crun-wamr', True, 5), ('runc-python', True, 5)):
             with (self.subTest(arm=arm, memory=memory), tempfile.TemporaryDirectory() as temporary):
                 run = replace(run_fixture(Path(temporary)), arm=arm, memory=memory,
                               uid=UID, attempted=True)
@@ -393,15 +393,20 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                                  ('sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'))
                 self.assertNotIn('cleanup.json', run.artifacts)
 
-    def test_stock_ten_cleanup_keeps_commands_for_loaded_watches(self):
+    def test_ten_memory_cleanup_keeps_commands_for_loaded_watches(self):
+        for arm in ('crun-python', 'crun-wamr', 'runc-python'):
+            with self.subTest(arm=arm):
+                self._check_memory_cleanup(arm)
+
+    def _check_memory_cleanup(self, arm):
         from modules.benchmarks.wasm_memory import memory_membership, runtime
 
-        proof, _ = self._bind_ten('crun-python', memory=True)
+        proof, _ = self._bind_ten(arm, memory=True)
         for delete_seconds, stuck in ((0, False), (4, False), (1, True)):
             with self.subTest(delete=delete_seconds), tempfile.TemporaryDirectory() as temp:
-                run = binding_fixture(Path(temp), 'crun-python', 10, True)
+                run = binding_fixture(Path(temp), arm, 10, True)
                 run.attempted, run.proof, run.cri = True, proof, proof['pods']
-                # The crun/Python repeat spent 87 commands from the last sample to delete prep.
+                # Allow 87 calls from the last sample to delete prep, as on crun/Python.
                 run.serial = run.native_command_limit - runtime.LOADED_COMMAND_RESERVE + 87
                 run.membership = memory_membership.Capture(run)
                 resources = ('jobs', 'pods')
