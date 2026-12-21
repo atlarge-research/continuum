@@ -576,7 +576,7 @@ def _inspect_workspace(launch, libvirt_uid):
     _inspect_workspace_root(launch)
     base = Path(launch.config["infrastructure"]["base_path"])
     for path in (base, *base.parents):
-        if not path.stat().st_mode & stat.S_IXOTH:
+        if not host_workspace.traversable(path, path.stat(), libvirt_uid):
             raise RuntimeError(f"QEMU traversal must be pre-authorized on {path}")
     inspect_workspace_cache(launch, libvirt_uid)
 

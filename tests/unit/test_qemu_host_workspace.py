@@ -33,6 +33,11 @@ def workspace():
             yield root, alias, request
 
 
+def service_acl(uid):
+    """Exact access entries in numeric getfacl output order, with no inherited grants."""
+    return ('user::rwx', f'user:{uid}:--x', 'group::---', 'mask::--x', 'other::---')
+
+
 class QemuHostWorkspaceTests(unittest.TestCase):
     """Validate real roots on their actual owner and never repair existing directories."""
 
@@ -46,6 +51,80 @@ class QemuHostWorkspaceTests(unittest.TestCase):
             request['real_root'] = str(root.parent)
             with self.assertRaisesRegex(ValueError, 'resolved root'):
                 host_workspace.inspect(request, fresh=True)
+
+    def test_traversal_acl_on_dedicated_storage_and_run_through_alias(self):
+        """Check the grant on each private component of both admitted paths."""
+        with workspace() as (root, alias, request):
+            root.chmod(0o710)
+            run = root / 'run'
+            run.mkdir()
+            run.chmod(0o710)
+            request.update(root=str(alias / 'run'), real_root=str(run))
+            acl = service_acl(request['libvirt_uid'])
+            with patch.object(host_workspace, '_acl', return_value=acl) as read:
+                host_workspace.inspect(request, fresh=True)
+            self.assertEqual({call.args[0] for call in read.call_args_list},
+                             {root, alias, run, alias / 'run'})
+            self.assertFalse(list(run.iterdir()))
+
+    def test_traversal_requires_only_the_expected_service_and_no_defaults(self):
+        """The mode alone cannot identify the service or inherited access."""
+        with workspace() as (root, _alias, request):
+            uid = request['libvirt_uid']
+            root.chmod(0o710)
+            acl = service_acl(uid)
+            for entries in (
+                ('user::rwx', 'group::--x', 'other::---'),
+                service_acl(uid + 1),
+                (*acl[:1], f'user:{uid}:r-x', *acl[2:]),
+                (*acl[:2], 'group::--x', *acl[3:]),
+                (*acl[:3], 'mask::r-x', acl[4]),
+                (*acl, 'default:user::rwx'),
+                (*acl[:2], f'user:{uid + 1}:--x', *acl[2:]),
+            ):
+                with self.subTest(entries=entries), patch.object(
+                    host_workspace, '_acl', return_value=entries
+                ), self.assertRaisesRegex(ValueError, 'untraversable'):
+                    host_workspace.inspect(request, fresh=False)
+
+    def test_traversal_acl_does_not_authorize_an_account_home(self):
+        """Keep the exception for dedicated storage outside the login home."""
+        with workspace() as (root, _alias, request):
+            root.parent.chmod(0o710)
+            account = SimpleNamespace(pw_name=request['login'], pw_dir=str(root.parent))
+            acl = service_acl(request['libvirt_uid'])
+            with patch.object(pwd, 'getpwuid', return_value=account), patch.object(
+                host_workspace, '_acl', return_value=acl
+            ), self.assertRaisesRegex(ValueError, 'untraversable'):
+                host_workspace.inspect(request, fresh=True)
+
+    def test_indirect_alias_cannot_hide_a_replaceable_path(self):
+        """Both endpoints can look trusted when a writable hop lies between them."""
+        with workspace() as (root, alias, request):
+            shared = root.parent / 'shared'
+            shared.mkdir()
+            shared.chmod(0o777)
+            (shared / 'link').symlink_to(root)
+            alias.unlink()
+            alias.symlink_to(shared / 'link')
+            self.assertEqual(alias.resolve(), root)
+            with self.assertRaisesRegex(ValueError, 'alias'):
+                host_workspace.inspect(request, fresh=True)
+
+    def test_native_acl_reader_keeps_default_entries_under_posix_environment(self):
+        """Read the complete ACL without changing the caller's environment."""
+        with workspace() as (root, _alias, request):
+            root.parent.chmod(0o710)
+            entries = (*service_acl(request['libvirt_uid']), 'default:user::rwx')
+            reply = SimpleNamespace(stdout='\n'.join(entries))
+            with patch.dict(os.environ, POSIXLY_CORRECT='1'), patch.object(
+                host_workspace.subprocess, 'run', return_value=reply
+            ) as command:
+                with self.assertRaisesRegex(ValueError, 'untraversable'):
+                    host_workspace.inspect(request, fresh=True)
+                self.assertEqual(command.call_args.args[0][0], 'getfacl')
+                self.assertNotIn('POSIXLY_CORRECT', command.call_args.kwargs['env'])
+                self.assertIn('POSIXLY_CORRECT', os.environ)
 
     def test_wrong_uid_machine_login_nonempty_and_writable_root_fail(self):
         """Each physical owner's identity and untouched allocation are independently checked."""
@@ -97,7 +176,7 @@ class QemuHostWorkspaceTests(unittest.TestCase):
             target = Path(argv[-1])
             if argv[0] == 'getfacl':
                 if target.name == '.continuum':
-                    entries = host_workspace._workspace_acl(request['libvirt_uid'])
+                    entries = service_acl(request['libvirt_uid'])
                 elif target.name == 'images':
                     entries = ('user::rwx', 'group::r-x', 'other::r-x')
                 else:

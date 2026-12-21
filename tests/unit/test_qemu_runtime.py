@@ -1736,6 +1736,34 @@ class QemuRuntimeTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "untrusted.*ancestor"):
                     runtime._inspect_workspace(launch, os.geteuid() + 1)
 
+    def test_workspace_checks_the_actual_service_on_a_private_parent(self):
+        """A supplied UID and matching ACL must also name the local QEMU service."""
+        with tempfile.TemporaryDirectory() as directory:
+            parent = Path(directory)
+            base = parent / "run"
+            base.mkdir()
+            base.chmod(0o711)
+            launch = runtime.plan(_experiment(base), (HostCapacity("local", (3, 11)),),
+                                  repo_root=Path(__file__).resolve().parents[2],
+                                  username=pwd.getpwuid(os.geteuid()).pw_name)
+            uid = os.geteuid() + 1
+            with patch.object(pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=uid)), \
+                    patch.object(runtime.host_workspace, "_acl") as read:
+                parent.chmod(0o711)
+                runtime._inspect_workspace(launch, uid)
+                read.assert_not_called()
+                parent.chmod(0o710)
+                acl = ("user::rwx", f"user:{uid}:--x", "group::---", "mask::--x", "other::---")
+                read.return_value = acl
+                runtime._inspect_workspace(launch, uid)
+                read.assert_called_once_with(parent)
+                read.return_value = (acl[0], f"user:{uid + 1}:--x", *acl[2:])
+                for supplied in (uid, uid + 1):
+                    with self.subTest(supplied=supplied), self.assertRaisesRegex(
+                        RuntimeError, "traversal"
+                    ):
+                        runtime._inspect_workspace(launch, supplied)
+
     def test_workspace_grants_traversal_only_to_configured_libvirt_uid(self):
         """Scope the ACL to the newly created private workspace."""
         with tempfile.TemporaryDirectory() as directory:

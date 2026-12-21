@@ -110,4 +110,4 @@ On failure stop and preserve the workspace. Check the last successful `deploymen
 
 ## Diagnose a runtime directory refusal
 
-For `Untrusted or untraversable QEMU owner parent`, use `namei -l /path/to/runtime` on `base_path` to locate the component blocking libvirt. Check ownership and traversal up the entire path. Mode `0711` can admit a new, empty, owner-controlled runtime root when its parents satisfy the host requirements. Keep results private and leave unrelated directories unchanged. [Worked example](../development/rework_release_handoff.md#provisioning-and-teardown)
+For a QEMU parent or traversal refusal use `namei -l /path/to/runtime` on the actual owner. Check each component with `env -u POSIXLY_CORRECT getfacl -cnp -- /path/to/component`. The user must own the runtime root. Check the [QEMU service ACL](smoke_runner_isolation.md#canonical-multi-host-admission) as well as the mode bits. Use separate VM storage if a private home blocks traversal. Keep source files, personal keys and results outside the VM path. [Worked example](../development/rework_release_handoff.md#provisioning-and-teardown)

@@ -8,6 +8,8 @@ Run from the live reviewed checkout as a normal user. The operator provides syst
 
 The defaults are `$HOME/continuum_smoke` and `$HOME/venvs/continuum/bin/python3`. Use canonical absolute HOME and runtime paths. Set `CONTINUUM_SMOKE_BASE_ROOT` and `CONTINUUM_SMOKE_PYTHON` explicitly when using a nondefault root or launcher. Preserve those values for inspection. Historical node4 evidence used `/mnt/sdc/continuum_smoke` and `/home/matthijs/venvs/continuum/bin/python3`. The node3 retained root was `/mnt/sdb/continuum_smoke`. Those are evidence locators, never default allocations for new work.
 
+A private home can prevent the system QEMU service from opening a disk under the default root. Use an explicit runtime root on dedicated local storage outside that home. Leave the home closed and keep the launcher and results private. If the login supplies a trailing slash in `HOME`, remove it in the launch environment only.
+
 ```sh
 sh scripts/test/setup_agent_host.sh show-config
 ```
@@ -29,6 +31,16 @@ The runner sanitizes the environment and pins Core’s default stdout callback w
 ### Canonical multi-host admission
 
 For remote workers verify each physical host key fingerprint through the console or administrator. Enroll the verified key under the exact configured hostname or IP in the operator’s OpenSSH known-hosts file (normally `~/.ssh/known_hosts`). Reverify after a rebuild or rotation. [Worker connections](../../infrastructure/machine.py) require strict checking and fresh sessions. File transfers need an OpenSSH SFTP client on the coordinator and an SFTP subsystem on each worker. Keep physical trust separate from the invocation’s guest keys.
+
+For each owner, the runtime root and its parents must be trusted directories owned by root or the operator. Require exclusive operator control of the root. A direct, trusted disk alias on a worker must also pass the checks along the resolved path. The ordinary path check accepts traversal for others. That mode alone neither protects files at known paths nor proves effective service access under an ACL.
+
+For private VM storage the operator can preauthorize traversal on dedicated directories with mode `0710` and exactly `user::rwx,user:<uid>:--x,group::---,mask::--x,other::---`, without default entries. Use the local numeric UID from `id -u libvirt-qemu`. For example, on a newly allocated empty directory with no inherited ACL, use the following command only when authorized.
+
+```sh
+uid=$(id -u libvirt-qemu) && setfacl --set "u::rwx,u:$uid:--x,g::---,m::--x,o::---" -- "$runtime"
+```
+
+Never use this grant on a personal home. The service needs the VM disks, backing files and cloud-init media, which can contain guest credentials. Keep unrelated data outside its reach and protect other children of the storage directory. Continuum checks existing parents without changing their permissions. It applies the service ACL to a fresh `.continuum` directory.
 
 1. Record the full source revision and clean status, physical hosts, exclusive roots, live inventory, protected guest identities and coordinator-assigned workload and base ranges. Check inventory, ARP and ping across the shared network. Silent addresses still need clearance. See [network checks](NETWORK.md). Run one invocation per Unix account per host across **all** workspaces. Fresh admission refuses same-account reclaim candidates and protected name or disk collisions. Preserve retained guests before new work.
 2. Use `provider.config.external_physical_machines` for ordered authenticated worker logins. Optional `placement` maps every VM ID string to `local` or an exact worker entry. Every configured owner must receive guests. Use the same login and configured absolute workspace spelling across owners. Numeric UIDs may differ. Resolve storage aliases on their actual owners. Never change shared mounts to force identical physical paths.

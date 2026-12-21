@@ -60,6 +60,27 @@ def observe(root):
     return request
 
 
+def traversable(path, info, libvirt_uid):
+    """Allow ordinary traversal or a dedicated directory with only QEMU traversal."""
+    if info.st_mode & stat.S_IXOTH:
+        return True
+    return (stat.S_IMODE(info.st_mode) == 0o710
+            and libvirt_uid == pwd.getpwnam('libvirt-qemu').pw_uid
+            and path.resolve(strict=True) != Path(pwd.getpwuid(os.geteuid()).pw_dir).resolve()
+            and _acl(path) == _workspace_acl(libvirt_uid))
+
+
+def _check_alias(root, real):
+    # Check every parent on both sides below. A chain can hide an unchecked directory.
+    links = [path for path in (root, *root.parents) if path.is_symlink()]
+    if len(links) != 1:
+        raise ValueError('QEMU owner requires a direct disk alias')
+    link = links[0]
+    if (link.lstat().st_uid not in {0, os.geteuid()}
+        or link.parent / os.readlink(link) / root.relative_to(link) != real):
+        raise ValueError('Untrusted or indirect QEMU owner disk alias')
+
+
 def inspect(request, *, fresh):
     """Verify a private root and its admitted disk alias on this physical host."""
     observed = identity(request)
@@ -67,6 +88,8 @@ def inspect(request, *, fresh):
     real = root.resolve(strict=True)
     if real != Path(request['real_root']):
         raise ValueError('QEMU owner resolved root differs from admission')
+    if root != real:
+        _check_alias(root, real)
     account = pwd.getpwuid(os.geteuid())
     info = root.stat()
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
@@ -79,7 +102,7 @@ def inspect(request, *, fresh):
         metadata = parent.stat()
         if (metadata.st_uid not in {0, os.geteuid()}
             or metadata.st_mode & 0o022 and not metadata.st_mode & stat.S_ISVTX
-            or not metadata.st_mode & stat.S_IXOTH):
+            or not traversable(parent, metadata, request['libvirt_uid'])):
             raise ValueError(f'Untrusted or untraversable QEMU owner parent: {parent}')
     if fresh:
         if 'cache' in request:
@@ -118,8 +141,10 @@ def _cache_directory(path, mode):
 
 
 def _acl(path):
+    env = os.environ.copy()
+    env.pop('POSIXLY_CORRECT', None)
     result = subprocess.run(['getfacl', '-c', '-n', '-p', '--', str(path)],
-                            check=True, capture_output=True, text=True, timeout=10)
+                            check=True, capture_output=True, text=True, timeout=10, env=env)
     return tuple(line for line in result.stdout.splitlines() if line)
 
 
