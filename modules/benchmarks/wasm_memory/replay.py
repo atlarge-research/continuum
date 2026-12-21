@@ -113,12 +113,12 @@ def producer_ledger(inputs):
     """Read the bounded, sequential command records for a private capture."""
     lines = inputs.read('producer-commands.jsonl').splitlines()
     require(0 < len(lines) <= metrics_producer.COMMAND_LIMIT,
-            'R12 dense producer command count differs')
+            'R12 producer command count differs')
     ledger = {}
     for number, line in enumerate(lines, 1):
         key = f'producer-command-{number:04d}'
         row = analysis.decode(line)
-        require(row['receipt'] == key, 'R12 dense producer command ledger differs')
+        require(row['receipt'] == key, 'R12 producer command ledger differs')
         ledger[key] = row
     return ledger
 
@@ -127,7 +127,7 @@ def _producer_roles(inputs, worker_id):
     """Separate producer artifacts without requiring a held capture to have both reads."""
     artifacts = inputs.result['artifacts']
     summary = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
-    if summary['capture_status'] == 'held':
+    if inputs.count != 10 and summary['capture_status'] == 'held':
         # The producer may fail before its first ledger entry or between stream writes.
         prefix = (metrics_producer.DENSE_400_PREFIX_LIMIT if inputs.dense_400
                   else metrics_producer.DENSE_PREFIX_LIMIT)
@@ -141,7 +141,11 @@ def _producer_roles(inputs, worker_id):
                  or ((match := _PRODUCER_FILE.fullmatch(role))
                      and 1 <= int(match[1]) <= metrics_producer.COMMAND_LIMIT)}
     else:
-        require(summary['capture_status'] == 'captured', 'R12 producer capture status differs')
+        if inputs.count == 10:
+            require(summary['kind'] == 'R12MetricsProducerSelectionV1',
+                    'R12 ten-Pod producer capture differs')
+        else:
+            require(summary['capture_status'] == 'captured', 'R12 producer capture status differs')
         roles = set(metrics_producer.ROLES)
         mounted = 0
         for label, row in producer_ledger(inputs).items():
@@ -150,12 +154,12 @@ def _producer_roles(inputs, worker_id):
                 require(integer(row['vm_id']) == worker_id, 'R12 private prefix outside worker')
                 roles.add(label+'.stdin')
                 mounted += 1
-        require(mounted == 2, 'R12 dense producer prefix count differs')
-    limit = (metrics_producer.DENSE_400_BYTE_LIMIT if inputs.dense_400
-             else metrics_producer.DENSE_BYTE_LIMIT)
+        require(mounted == 2, 'R12 producer prefix count differs')
+    limit = {10: metrics_producer.BYTE_LIMIT, 100: metrics_producer.DENSE_BYTE_LIMIT,
+             400: metrics_producer.DENSE_400_BYTE_LIMIT}[inputs.count]
     require(all(artifacts[k]['path'] == 'benchmark/'+k for k in roles)
             and sum(artifacts[k]['size'] for k in roles) <= limit,
-            'R12 dense producer role differs')
+            'R12 producer role differs')
     return roles
 
 
@@ -211,10 +215,9 @@ def _resolve(inputs, memory_pass=False):
     option = software.config['resource_metrics']
     producer = metrics.capture_path(option) is not None
     if producer:
-        require(memory_pass and inputs.count in (100, 400)
-                and metrics.r12_capture_pods(option) == inputs.count
+        require(memory_pass and metrics.r12_capture_pods(option) == inputs.count
                 and metrics.r12_capture_supported(selected['arm'], inputs.count),
-                'R12 dense producer mode differs')
+                'R12 producer mode differs')
     else:
         require(option == {'kubelet_insecure_tls': True}, 'R12 stock metrics differ')
     require(inputs.private_400 == (producer and inputs.count == 400)
@@ -236,7 +239,8 @@ def _result(inputs, memory_pass, producer):
     if memory_pass:
         roles = runtime.MEMORY_ROLES_BY_COUNT[count]
         if producer:
-            roles = (*roles, metrics_producer.DENSE_ROLE)
+            extra = metrics_producer.ROLES if count == 10 else (metrics_producer.DENSE_ROLE,)
+            roles = (*roles, *extra)
         counts.update({'applications.started': count, 'applications.completed': 0})
     else:
         roles = runtime.STARTUP_ROLES_BY_COUNT[count]
@@ -257,10 +261,12 @@ def _result(inputs, memory_pass, producer):
     return identifier.hex
 
 
-def _workload(inputs, memory_pass=False):
+def _workload(inputs, memory_pass=False, *, ten_producer=False):
     """Reconstruct the owner request, guest names and pinned image from authenticated inputs."""
     provider, software, owner, image, addon, producer = (
         inputs.private_scope or _resolve(inputs, memory_pass))
+    require(ten_producer == (inputs.count == 10 and producer),
+            'R12 ten-Pod private producer scope differs')
     token = _result(inputs, memory_pass, producer)
     invocation = inputs.document('infrastructure.invocation', 16*1024)
     port = provider.get('registry_port', 5000)
@@ -292,7 +298,7 @@ def _workload(inputs, memory_pass=False):
             'controller': SimpleNamespace(vm_id=1, name='cloud_controller_'+user, ip=controller_ip),
             'worker': SimpleNamespace(vm_id=2, name=worker_name, ip=worker_ip),
             'config_digest': image.expected_config_digest, 'runtime_owner': addon,
-            'dense_producer': producer,
+            'dense_producer': producer and inputs.count != 10,
             'arm': inputs.result['resolved_inputs']['arm'], 'count': inputs.count}
 
 
@@ -391,8 +397,10 @@ class _Membership:
 class _StoredRun(runtime._Run):
     """Drive the same validator with bounded saved responses and compare every emitted byte."""
 
-    def __init__(self, inputs, *, memory_pass=False):
-        super().__init__(**_workload(inputs, memory_pass), memory=memory_pass)
+    def __init__(self, inputs, *, memory_pass=False, ten_producer=False):
+        scope = _workload(inputs, memory_pass, ten_producer=ten_producer)
+        super().__init__(**scope, memory=memory_pass)
+        self.producer = ten_producer or self.dense_producer
         if self.dense_400:
             self.deadline = time.monotonic()+runtime.DENSE_400_EXECUTION_SECONDS
         self.inputs = inputs
@@ -634,7 +642,7 @@ class _StoredRun(runtime._Run):
         else:
             require(self.completed == self.count and set(self.cri) == set(self.startup_logs),
                     'R12 completed membership differs')
-        producer = _producer_roles(self.inputs, self.worker.vm_id) if self.dense_producer else set()
+        producer = _producer_roles(self.inputs, self.worker.vm_id) if self.producer else set()
         require(set(self.inputs.result['artifacts']) == set(self.artifacts) | producer | {
             'experiment.lock', 'infrastructure.invocation', 'infrastructure.guest_known_hosts'},
             'R12 unexpected or missing evidence')

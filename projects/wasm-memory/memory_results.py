@@ -7,7 +7,7 @@ from pathlib import Path
 from modules.benchmarks.analysis import require, timestamp
 from modules.benchmarks.kubernetes_metrics import metric_quantity
 from modules.benchmarks.wasm_memory import (
-    dense_memory_replay, dense_producer_replay, memory_operands, runtime,
+    dense_memory_replay, dense_producer_replay, memory_operands, producer_replay, runtime,
 )
 
 
@@ -83,10 +83,13 @@ def read_case(directory):
             'phases': {name: _phase(*pair) for name, pair in phases.items()}}
 
 
-def read_producer_case(directory):
-    """Keep the private dense producer report with its operands and excluded attempts."""
-    inputs, nodes, report = dense_producer_replay.producer_inputs(directory, include_operands=True)
+def read_producer_case(directory, *, pods):
+    """Require the selected density and keep every producer attempt, including exclusions."""
+    require(isinstance(pods, int) and pods in (10, 100, 400), 'Invalid R12 producer density')
+    reader = producer_replay if pods == 10 else dense_producer_replay
+    inputs, nodes, report = reader.producer_inputs(directory, include_operands=True)
     require(inputs is not None, 'R12 private producer held. '+', '.join(report['holds']))
+    require(inputs.count == pods, 'R12 producer density differs')
     return {**_case(inputs, nodes), 'producer_replay': report}
 
 

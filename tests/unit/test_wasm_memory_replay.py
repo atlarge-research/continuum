@@ -1,11 +1,11 @@
-"""Exercise stock memory replay with independently sealed response sequences."""
+"""Exercise stock and private memory replay with independently sealed response sequences."""
 
 # pylint: disable=missing-class-docstring,missing-function-docstring,protected-access
 from base64 import b64decode, b64encode
 from copy import deepcopy
+import gzip
 import json
 from pathlib import Path
-import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -13,22 +13,20 @@ from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis
 from modules.benchmarks.empty import clock
 from modules.benchmarks.wasm_memory import (
-    dense_memory_replay, memory_clock, memory_membership, replay, runtime,
+    dense_memory_replay, memory_clock, memory_membership, metrics_producer, producer_replay,
+    replay, runtime,
 )
 from tests.unit.empty_clock_fixtures import observation
 from tests.unit.test_wasm_memory_membership import frames
 from tests.unit.wasm_memory_fixtures import (
     UID, WasmRuntimeCase, binding_fixture, job_reply, pod_reply,
 )
-from tests.unit.test_wasm_startup_replay import _bindings, _nodes, _profile, _repin, _seal
+from tests.unit.test_wasm_startup_replay import (
+    _bindings, _nodes, _profile, _repin, _replay_root, _seal,
+)
 
 SECOND = 10**9
 EPOCH = analysis.timestamp('2026-11-26T00:00:00Z')
-
-
-def _replay_root(test):
-    """Keep both the original and the relocated bundle until test cleanup."""
-    return Path(test.enterContext(tempfile.TemporaryDirectory()))
 
 
 def _observer(run, phase, base):
@@ -142,9 +140,10 @@ def _responses(run):
     yield frames(*[('DELETED', pod) for pod in pods])
 
 
-def _bundle(root):
-    source = _profile(root/'profile', memory=True)
-    run = runtime._Run(**replay._workload(source, memory_pass=True), memory=True)
+def _bundle(root, *, producer=False, corrupt=False):
+    source = _profile(root/'profile', memory=True, producer=producer)
+    scope = replay._workload(source, memory_pass=True, ten_producer=producer)
+    run = runtime._Run(**scope, memory=True)
     run.directory = root/run.directory
     run.directory.mkdir(mode=0o700)
     (run.directory/'benchmark').mkdir(mode=0o700)
@@ -167,7 +166,132 @@ def _bundle(root):
         run.membership.snapshot('final')
         run.cleanup(require_delete=True)
         run.membership.finish()
+    if producer:
+        _producer_reads(run, corrupt=corrupt)
     return _seal(run, source)
+
+
+def _inspect(_call, _controller, worker, _reference, _option):
+    return worker, {'container_id': 'c'*64, 'node': worker.name.replace('_', ''),
+                    'pid': 12, 'mount': '/mount', 'path': '/tmp/selection'}
+
+
+def _producer_reads(run, *, corrupt):
+    """Emit the two framed mounted reads separately from the native ledger."""
+    identity = run.nodes[run.worker.vm_id]
+    body = b'node_memory_working_set_bytes 7 11\n'
+    compressed = gzip.compress(body)
+    if corrupt:
+        compressed = compressed[:10]+b'\x07'+compressed[11:]
+    source = {'node': run.worker.name.replace('_', ''), 'node_uid': identity['node_uid'],
+              'endpoint': f'https://{run.worker.ip}:10250/metrics/resource',
+              'http_status': 200, 'request_time_ns': 1, 'observed_time_ns': 2,
+              'decoder_input_bytes': len(body), 'decoder_input_sha256': analysis.sha(body),
+              'decoder_input_gzip': b64encode(compressed).decode(), 'status': 'decoder_input'}
+    prefix = b''
+    snapshots = []
+    for ordinal, start in ((1, 100), (2, 356*SECOND)):
+        prefix += canonical_json(dict(source, ordinal=ordinal))+b'\n'
+        frame = {'boot_id': identity['boot_id'], 'pid': 12, 'start_ticks': 1, 'writer_fd': 3,
+                 'device': 4, 'inode': 5, 'prefix_bytes': len(prefix), 'size_after': len(prefix),
+                 'sha256': analysis.sha(prefix), 'raw_ns': [start, start+1],
+                 'realtime_ns': [EPOCH+start, EPOCH+start+1]}
+        raw = canonical_json(frame)+b'\n'+prefix
+        with (patch.object(run, '_capture', return_value=(0, raw, b'')),
+              patch.object(metrics_producer, 'inspect_producer', _inspect),
+              patch.object(metrics_producer, 'owner_boot', return_value='owner-boot'),
+              patch.object(metrics_producer.time, 'clock_gettime_ns',
+                           side_effect=[start, start+2])):
+            snapshots.append(metrics_producer.capture(run, '', {}))
+    summary = metrics_producer.reconcile(snapshots[0], snapshots[1])
+    run.save(metrics_producer.DENSE_ROLE, canonical_json(summary), producer=True)
+
+
+class PrivateMemoryReplayTests(unittest.TestCase):
+    def setUp(self):
+        root = _replay_root(self)
+        self.directory = _bundle(root, producer=True).rename(root/'relocated')
+        self.enterContext(patch.object(metrics_producer, 'inspect_producer', _inspect))
+
+    def test_only_the_private_reader_can_use_the_native_history(self):
+        self.assertEqual(replay.memory(self.directory)['status'], 'held')
+        with self.assertRaisesRegex(ValueError, 'private producer'):
+            dense_memory_replay.stock_inputs(self.directory)
+        # Isolate native and producer custody. The fixture records no actual selections.
+        report = producer_replay.replay(self.directory, include_operands=True)
+        self.assertIn('fewer than two distinct', str(report['holds']))
+        self.assertNotIn('operands', report)
+        self.assertEqual(report['membership']['loaded_running'], 10)
+        self.assertEqual(report['decoder_inputs'], 2)
+        with patch.object(producer_replay, '_phase',
+                          return_value={'distinct_joint_points': {'worker': 2}}):
+            inputs, nodes, report = producer_replay.producer_inputs(self.directory)
+        self.assertEqual(report['holds'], [])
+        self.assertEqual((inputs.count, len(nodes), report['run_id']), (10, 2, UID))
+
+    def _held(self, changes, reason):
+        with _repin(self.directory, changes):
+            inputs, nodes, report = producer_replay.producer_inputs(
+                self.directory, include_operands=True)
+        self.assertIsNone(inputs)
+        self.assertIsNone(nodes)
+        self.assertEqual(report['status'], 'held')
+        self.assertNotIn('operands', report)
+        self.assertIn(reason, str(report['holds']))
+
+    def test_both_prefixes_precede_membership_lists(self):
+        role = metrics_producer.DENSE_ROLE
+        summary = replay.Inputs(self.directory).document(role)
+        for key, late in [('before', 2*SECOND), ('after', 361*SECOND)]:
+            changed = deepcopy(summary)
+            changed[key]['owner_raw_ns'] = [late, late+1]
+            self._held({role: canonical_json(changed)}, 'membership lists')
+
+    def test_the_second_read_includes_bytes_seen_during_the_first_read(self):
+        inputs = replay.Inputs(self.directory)
+        role = metrics_producer.DENSE_ROLE
+        summary = inputs.document(role)
+        first = summary['before']['command']+'.stdout'
+        raw, body = inputs.read(first).split(b'\n', 1)
+        header = analysis.decode(raw)
+        size = summary['after']['prefix_bytes']
+        # A writer can append during the first read. A smaller later file loses that tail.
+        for observed, reason in [(size, 'fewer than two distinct'), (size+1, 'producer shrank')]:
+            header['size_after'] = summary['before']['size_after'] = observed
+            with self.subTest(observed=observed):
+                self._held({first: canonical_json(header)+b'\n'+body,
+                            role: canonical_json(summary)}, reason)
+
+    def test_copied_producer_identity_must_match_the_native_inspection(self):
+        role = metrics_producer.DENSE_ROLE
+        summary = replay.Inputs(self.directory).document(role)
+        summary['producer']['container_id'] = 'e'*64
+        self._held({role: canonical_json(summary)}, 'producer snapshot differs')
+
+    def test_corrupt_deflate_stream_holds_the_entire_result(self):
+        path = _bundle(_replay_root(self), producer=True, corrupt=True)
+        report = producer_replay.replay(path, include_operands=True)
+        self.assertEqual(report['status'], 'held')
+        self.assertIn('invalid block type', str(report['holds']))
+        self.assertNotIn('operands', report)
+
+    def test_native_application_worker_and_teardown_must_survive_replay(self):
+        inputs = replay.Inputs(self.directory)
+        rows = [analysis.decode(line) for line in inputs.read('commands.jsonl').splitlines()]
+        app, *_ = [row for row in rows if row['argv'][:4] == ['sudo', '-n', 'crictl', 'inspect']]
+        role = app['receipt']+'.stdout'
+        raw = inputs.document(role)
+        raw['status']['labels']['io.kubernetes.pod.name'] = 'another'
+        self._held({role: canonical_json(raw)}, 'application labels')
+        role = 'command-0001.stdout'
+        raw = inputs.document(role)
+        raw['items'][1]['status']['daemonEndpoints']['kubeletEndpoint']['Port'] = 10251
+        self._held({role: canonical_json(raw)}, 'kubelet port')
+        inventory, = (row for row in rows
+                      if row['argv'] == ['sudo', '-n', 'crictl', 'ps', '-a', '-o', 'json'])
+        self._held({inventory['receipt']+'.stdout': b'{"containers":null}'},
+                   'invalid worker CRI container inventory')
+        self._held({'cleanup.json': b'{}'}, 'artifact differs: benchmark/cleanup.json')
 
 
 class MemoryReplayTests(unittest.TestCase):

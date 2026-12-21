@@ -1,11 +1,9 @@
 """Pure R12 decoder operands and lossless aggregate-value matching."""
 
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from modules.benchmarks.wasm_memory import metrics_producer, producer_replay as replay
-from modules.software.kube_kata import metrics
+from modules.benchmarks.wasm_memory import producer_replay as replay
 from modules.benchmarks import analysis
 
 
@@ -170,19 +168,3 @@ class WasmProducerReplayTests(unittest.TestCase):
         self.assertTrue(result['value_attributed'])
         self.assertEqual((result['status'], result['hold']),
                          ('held', 'R12 synthetic previous point'))
-
-    def test_copied_producer_identity_must_match_the_native_inspection(self):
-        """Changing the summary CID cannot relabel an independently inspected process."""
-        worker = SimpleNamespace(vm_id=2, name='worker')
-        pod = '00000000-0000-4000-8000-000000000001'
-        proof = {'kind': 'R12MetricsProducerSelectionV1', 'producer': {
-            'vm_id': 2, 'node': 'worker', 'pod_uid': pod, 'container_id': 'e'*64,
-            'reference': '127.0.0.1:15300/metrics-server@'+metrics.CAPTURE_LEAF,
-            'config_digest': metrics.CAPTURE_CONFIG, 'path': metrics.CAPTURE_PATH,
-            'mount': f'/var/lib/kubelet/pods/{pod}/volumes/kubernetes.io~empty-dir/tmp-dir'}}
-        raw = b'{"receipt":"producer-command-0001"}\n'
-        with patch.object(metrics_producer, 'inspect_producer',
-                          return_value=(worker, {'container_id': 'c'*64})), \
-                self.assertRaisesRegex(ValueError, 'retained native producer identity differs'):
-            replay._producer_prefixes(  # pylint: disable=protected-access
-                {'producer-commands.jsonl': raw}.__getitem__, proof, None, worker, {})

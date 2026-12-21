@@ -18,12 +18,18 @@ from input.configuration.resolved_lock import prepare_lock
 from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.empty import clock
-from modules.benchmarks.wasm_memory import dense_memory_replay, replay, runtime
+from modules.benchmarks.wasm_memory import dense_memory_replay, metrics_producer, replay, runtime
+from modules.software.kube_kata import metrics
 from tests.unit.empty_clock_fixtures import observation
 from tests.unit.wasm_memory_fixtures import UID, job_reply, pod_reply, prepared
 
 
-def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
+def _replay_root(test):
+    """Keep both the original and the relocated bundle until test cleanup."""
+    return Path(test.enterContext(tempfile.TemporaryDirectory()))
+
+
+def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, producer=False):
     """Build just the authenticated profile. Native records are a separate replay gate."""
     root.mkdir(mode=0o700)
     prepared(root, arm=arm)
@@ -37,6 +43,14 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
         elif name == 'software' and count > 10:
             document['software']['modules'][0]['config']['pod_capacity'] = {
                 'max_pods': 500, 'node_cidr_prefix': 22}
+        elif name == 'software' and producer:
+            config = document['software']['modules'][0]['config']
+            config['resource_metrics']['r12_selection_capture'] = True
+            config['image_pins']['metrics-server'] = {
+                'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+metrics.CAPTURE_LEAF,
+                'config_digest': metrics.CAPTURE_CONFIG}
+        elif name == 'environment' and producer:
+            document['provider']['config']['registry_port'] = 5000
         elif name == 'environment' and shared:
             document['provider']['config']['registry_namespace'] = 'continuum/test'
         path.write_text(yaml.safe_dump(document))
@@ -82,6 +96,8 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False):
              400: runtime.DENSE_400_STARTUP_ROLES}[count]
     if memory:
         roles = runtime.MEMORY_ROLES_BY_COUNT[count]
+        if producer:
+            roles = (*roles, *metrics_producer.ROLES)
         result['counts'].update({'applications.started': count, 'applications.completed': 0})
     (root/'benchmark').mkdir()
     for role in roles:
@@ -126,7 +142,10 @@ def _bindings(run, pods):
                           'createdAt': '1970-01-01T00:00:02Z', 'exitCode': 0,
                           'startedAt': '1970-01-01T00:00:02.1Z',
                           'finishedAt': '0001-01-01T00:00:00Z',
-                          'labels': {'io.kubernetes.pod.uid': meta['uid']},
+                          'labels': {'io.kubernetes.pod.uid': meta['uid'],
+                                     'io.kubernetes.pod.name': meta['name'],
+                                     'io.kubernetes.pod.namespace': 'default',
+                                     'io.kubernetes.container.name': 'empty'},
                           'logPath': _log(pod)['path']},
                'info': {'sandboxID': sid, 'pid': pid}}
         yield {'info': {'pid': pid+200, 'runtimeHandler': ''},
@@ -168,6 +187,7 @@ def _nodes(run):
     return {'items': [{'metadata': {'name': runtime.shared._hostname(guest),
                                      'uid': UID[:-1]+str(guest.vm_id)},
                         'status': {'addresses': [{'type': 'InternalIP', 'address': guest.ip}],
+                                   'daemonEndpoints': {'kubeletEndpoint': {'Port': 10250}},
                                    'conditions': [{'type': 'Ready', 'status': 'True'}],
                                    'nodeInfo': {'bootID': UID}, 'allocatable': {'pods': '110'}}}
                        for guest in (run.controller, run.worker)]}
@@ -292,7 +312,7 @@ def _repin(path, changes):
 
 class StartupProfileTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = _replay_root(self)
 
     def test_exact_moved_worker_identity_and_both_registry_modes(self):
         for arm, count, shared in (('crun-wamr', 10, True), ('runc-python', 100, False),

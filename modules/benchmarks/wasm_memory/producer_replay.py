@@ -1,4 +1,4 @@
-"""Replay the exact private ten-Pod Metrics producer and its discrete phase windows."""
+"""Verify private R12 producer captures and replay ten-Pod memory results."""
 
 # The other Wasm readers provide the same bounded artifact/command primitives.
 # pylint: disable=protected-access,unidiomatic-typecheck
@@ -7,25 +7,33 @@ from collections import defaultdict
 from fractions import Fraction
 import gzip
 from io import BytesIO
-from ipaddress import IPv4Address
 import math
-from pathlib import Path
+from pathlib import PurePosixPath
 import re
-from types import SimpleNamespace
+import zlib
 
-from modules.benchmarks import result_bundle
+from infrastructure.pinned_image_registry import SharedRegistry
+from input.configuration.image_requirements import ImageDeclaration
+from input.configuration.runtime_receipt import canonical_json
 from modules.benchmarks.kubernetes_metrics import positive_quantity
 from modules.benchmarks.wasm_memory import (
-    memory_clock, memory_membership, memory_operands, metrics_producer,
+    memory_clock, memory_operands, metrics_producer, replay as native_replay,
 )
 from modules.software.kube_kata import metrics
 from modules.benchmarks import analysis
 
+_FAILURES = (AttributeError, EOFError, IndexError, KeyError, OSError, OverflowError, TypeError,
+             ValueError, RecursionError, StopIteration, zlib.error)
+_MAX_SELECTIONS = {10: 1024, 100: 2048, 400: 8192}
+_MAX_SCRAPES = 64
+_MAX_400_BODY = 512 * 1024
+_SCRAPE_HOLDS = {
+    'transport_error', 'response_status', 'body_read_error', 'body_limit',
+    'compression_error', 'unbound_target', 'redirect_or_route_mismatch',
+}
 _SECOND = 10**9
 _MILLISECOND = 10**6
 _BODY_LIMIT = 128*1024
-_MAX_SELECTIONS = 1024
-_MAX_SCRAPES = 64
 _SELECTION_FIELDS = {'kind', 'selection_ordinal', 'selection'}
 _SELECTION_STATES = {
     'recorded_pair', 'synthetic_previous', 'previous_unbound', 'point_scope_differs',
@@ -165,92 +173,155 @@ def _selected_points(row, scrapes):
     return observed
 
 
-def _producer_options(directory, result, reference):
-    """Read the exact portable lock's producer options and registry authority."""
-    lock = result['artifacts']['experiment.lock']
-    analysis.require(lock['path'] == 'experiment_lock.json'
-                     and lock['sha256'] == result['lock_sha256'], 'R12 portable lock pin differs')
-    raw = analysis.read_input(directory, {'path': lock['path'], 'bytes': lock['size'],
-        'sha256': lock['sha256'][7:]}, memory_clock.ROLE_CAP, memory_clock.ROLE_CAP)
-    settings = analysis.decode(raw)['payload']['settings']
-    module, = (row for row in settings['software']['modules'] if row['type'] == 'kube_kata')
-    option = metrics.resolve_option(module['config']['resource_metrics'])
-    pin = module['config']['image_pins']['metrics-server']
-    analysis.require(option.get('r12_selection_capture') is True, 'R12 private capture absent')
+def _scope(inputs, run):
+    """Reconstruct the exact selected software image and normal registry mapping."""
+    analysis.require(metrics.r12_capture_supported(run.arm, run.count),
+                     'R12 private producer arm or density differs')
+    lock = inputs.document('experiment.lock')['payload']
+    settings, plan = lock['settings'], lock['plan']
+    software, = (entry for entry in settings['software']['modules'] if entry['type'] == 'kube_kata')
+    config = software['config']
+    option = metrics.resolve_option(config['resource_metrics'])
+    require = analysis.require
+    require(metrics.r12_capture_pods(option) == run.count, 'R12 private producer absent')
+    pin = config['image_pins']['metrics-server']
     metrics.validate_pin(pin['source_ref'], pin['config_digest'], option)
+    phase, = (row for row in plan['phases'] if row['phase'] == 'software')
+    declarations = tuple(ImageDeclaration(**{**row, 'target_vm_ids': tuple(row['target_vm_ids'])})
+                         for row in phase['images'])
+    declaration, = (row for row in declarations if row.role == 'metrics-server'
+                    and row.owner == 'software.module:'+software['id'])
+    require((declaration.source_ref, declaration.expected_config_digest, declaration.platform,
+             set(declaration.target_vm_ids), declaration.local_name)
+            == (pin['source_ref'], pin['config_digest'], 'linux/amd64', set(run.nodes),
+                'metrics-server:v0.7.2'), 'R12 private declaration differs')
     provider = settings['provider']['config']
-    authority = f"127.0.0.1:{provider['registry_port']}"
+    port = analysis.integer(provider.get('registry_port', 5000))
     namespace = provider.get('registry_namespace')
-    repository = (f'{authority}/{namespace}/software/' if namespace else
-                  f'{authority}/metrics-server@')
-    analysis.require(reference.startswith(repository), 'R12 private registry mapping differs')
-    return option
+    invocation = inputs.document('infrastructure.invocation', 16*1024)
+    require(invocation['kind'] == 'ContinuumInvocation' and 0 < port < 65536
+            and invocation['registry_port'] == port
+            and invocation['workspace'] == provider['base_path']
+            and invocation.get('registry_namespace') == namespace,
+            'R12 registry authority differs')
+    trust = inputs.read('infrastructure.guest_known_hosts', 16*1024).decode('ascii').splitlines()
+    ips = {run.controller.ip, run.worker.ip}
+    require(len(trust) == 2 and {line.split()[0] for line in trust} == ips
+            and ips <= set(invocation['reserved_ips']), 'R12 guest SSH pins differ')
+    authority = f'127.0.0.1:{port}'
+    destination = (SharedRegistry(authority, namespace, declarations).destination(declaration)
+                   if namespace else declaration.local_name)
+    leaf, _config = metrics.image_identity(option)
+    reference = f"{authority}/{destination.rsplit(':', 1)[0]}@{leaf}"
+    return reference, option
 
 
-def _producer_prefixes(read, proof, controller, worker, option):
-    """Rebind the durable live frames to the exact private producer stream receipts."""
-    identity = proof['producer']
-    analysis.require(proof['kind'] == 'R12MetricsProducerSelectionV1'
-                     and identity['vm_id'] == worker.vm_id
-                     and identity['node'] == worker.name
-                     and identity['reference'].rpartition('@')[2] == metrics.CAPTURE_LEAF
-                     and identity['config_digest'] == metrics.CAPTURE_CONFIG
-                     and identity['path'] == metrics.CAPTURE_PATH
-                     and identity['mount'] == metrics_producer._MOUNT_PREFIX+identity['pod_uid']
-                                              +metrics_producer._MOUNT_SUFFIX,
-                     'R12 capture is outside the private worker producer scope')
-    rows = [analysis.decode(line) for line in read('producer-commands.jsonl').splitlines()]
-    names = [f'producer-command-{index:04d}' for index in range(1, len(rows)+1)]
-    analysis.require(0 < len(rows) <= metrics_producer.COMMAND_LIMIT
-                     and [row['receipt'] for row in rows] == names,
-                     'R12 private command ledger differs')
-    ledger = iter(rows)
+def _endpoint(inputs, ledger, run):
+    """Require every authenticated Node list to retain the same worker endpoint."""
+    args = [*memory_clock.KUBE, 'get', 'nodes', '-o', 'json']
+    worker_name = run.worker.name.replace('_', '')
+    ports = set()
+    for label, row in ledger.items():
+        if row['argv'] != args:
+            continue
+        rows = analysis.decode(inputs.native(ledger, label, run.controller, args))['items']
+        worker, = (row for row in rows if row['metadata']['name'] == worker_name)
+        ports.add(analysis.integer(worker['status']['daemonEndpoints']['kubeletEndpoint']['Port']))
+    analysis.require(len(ports) == 1, 'R12 worker kubelet port changed')
+    port = next(iter(ports))
+    analysis.require(0 < port < 65536, 'R12 worker kubelet port differs')
+    return f'https://{run.worker.ip}:{port}/metrics/resource'
 
-    def command(guest, arguments):
-        observed = next(ledger, {})
-        analysis.require(observed.get('vm_id') == guest.vm_id
-                         and observed.get('returncode') == 0
-                         and observed.get('argv') == list(arguments),
-                         'R12 private native identity command differs')
-        label = observed['receipt']
-        error = read(label+'.stderr')
-        analysis.require(not error or (arguments[0] == memory_clock.KUBE[0]
-                        and memory_clock.accept_kubectl_trace_stderr(error)),
-                        'R12 private native identity stderr differs')
-        return read(label+'.stdout')
 
-    prefixes = []
-    for name in ('before', 'after'):
-        guest, observed = metrics_producer.inspect_producer(
-            command, controller, worker, identity['reference'], option)
-        analysis.require(guest.vm_id == worker.vm_id
-                         and all(identity[key] == value for key, value in observed.items()),
-                         'R12 retained native producer identity differs')
-        captured = proof[name]
-        label = captured['command']
-        capture = next(ledger, {})
-        analysis.require(capture.get('receipt') == label and capture.get('vm_id') == worker.vm_id
-                         and capture.get('returncode') == 0
-                         and capture.get('argv') == ['sudo', '-n', '/usr/bin/python3', '-I', '-B',
-                                                     '-c', metrics_producer.READ_PREFIX]
-                         and not read(label+'.stderr'), 'R12 private capture command differs')
-        request = analysis.decode(read(label+'.stdin'))
-        analysis.require(request == {'boot_id': identity['boot_id'], 'pid': identity['pid'],
-            'mount': identity['mount'], 'filename': Path(metrics.CAPTURE_PATH).name,
-            'limit': metrics_producer.PREFIX_LIMIT}, 'R12 private capture request differs')
-        frame, body = metrics_producer.decode_prefix(
-            read(label+'.stdout'), identity['boot_id'], identity['pid'])
-        analysis.require(all(captured[key] == value for key, value in frame.items())
-            and all(identity[key] == frame[key] for key in (
-                'pid', 'start_ticks', 'writer_fd', 'device', 'inode')),
-            'R12 private frame proof differs')
-        prefixes.append(body)
-    first, final = prefixes[0], prefixes[1]
-    analysis.require(next(ledger, None) is None
-                     and proof['before']['command'] < proof['after']['command']
-                     and len(final) > len(first) and final.startswith(first),
-                     'R12 private prefix continuity differs')
-    return final
+def _snapshot(call, run, reference, option, snapshot):
+    """Authenticate one process-mounted reader and its exact original command."""
+    source, observed = metrics_producer.inspect_producer(
+        call, run.controller, run.worker, reference, option)
+    require = analysis.require
+    require(source == run.worker, 'R12 private producer is outside the worker')
+    identity = {**observed, **run.nodes[source.vm_id]}
+    limit = call.prefix_limit
+    request = canonical_json({'boot_id': identity['boot_id'], 'pid': identity['pid'],
+        'mount': identity['mount'], 'filename': PurePosixPath(identity['path']).name,
+        'limit': limit})
+    raw = call(source, metrics_producer.PREFIX_COMMAND, payload=request)
+    header, body = metrics_producer.decode_prefix(
+        raw, identity['boot_id'], identity['pid'], limit=limit)
+    frame = snapshot['frame']
+    start, stop = (analysis.integer(value) for value in frame['owner_raw_ns'])
+    merged = {**identity, **{key: header[key] for key in ('start_ticks', 'writer_fd',
+                                                         'device', 'inode')}}
+    expected = {**header, 'command': call.last, 'owner_boot_id': frame['owner_boot_id'],
+                'owner_raw_ns': [start, stop]}
+    require(0 < start <= stop and frame['owner_boot_id']
+            and canonical_json(frame) == canonical_json(expected)
+            and canonical_json(snapshot['producer']) == canonical_json(merged),
+            'R12 producer snapshot differs')
+    return metrics_producer.Snapshot(merged, frame, body)
+
+
+class _ProducerCommands:
+    """Consume the private command ledger in native execution order."""
+
+    def __init__(self, inputs, prefix_limit):
+        self.inputs = inputs
+        self.prefix_limit = prefix_limit
+        self.ledger = native_replay.producer_ledger(inputs)
+        self.remaining = iter(self.ledger)
+        self.last = None
+
+    def __call__(self, guest, args, *, payload=None):
+        self.last = next(self.remaining)
+        analysis.require(set(self.ledger[self.last]) == {'receipt', 'vm_id', 'argv', 'returncode'},
+                         'R12 producer command reported a capture failure')
+        if payload is None:
+            return self.inputs.native(self.ledger, self.last, guest, args)
+        analysis.require(tuple(args) == metrics_producer.PREFIX_COMMAND,
+                         'R12 larger stream used outside its mounted read')
+        return self.inputs.native(self.ledger, self.last, guest, args, payload=payload,
+                                  cap=self.prefix_limit+4097)
+
+    def verify_consumed(self):
+        """Require the whole captured command ledger to have been replayed."""
+        analysis.require(next(self.remaining, None) is None,
+                         'R12 producer command ledger has unconsumed rows')
+
+
+def _snapshots(inputs, run, snapshots, *, limit, reference, option):
+    """Match both live producer inspections and the full command ledger."""
+    command = _ProducerCommands(inputs, limit)
+    before, after = (_snapshot(command, run, reference, option, snapshots[stage])
+                     for stage in ('before', 'after'))
+    command.verify_consumed()
+    # The writer may have appended between the first pread and its closing fstat.
+    analysis.require(before.evidence['size_after'] <= len(after.body),
+                     'R12 producer shrank between reads')
+    return before, after
+
+
+def _producer_prefixes(inputs, run, data):
+    """Enclose both ten-Pod phases and finish each read before the next API list."""
+    capture = inputs.document(metrics_producer.DENSE_ROLE, metrics_producer.DENSE_RESERVE)
+    reference, option = _scope(inputs, run)
+    snapshots = {key: {'producer': capture['producer'], 'frame': capture[key]}
+                 for key in ('before', 'after')}
+    before, after = _snapshots(inputs, run, snapshots, limit=metrics_producer.PREFIX_LIMIT,
+                               reference=reference, option=option)
+    expected = metrics_producer.reconcile(before, after)
+    analysis.require(canonical_json(capture) == canonical_json(expected),
+                     'R12 producer capture differs')
+    lists = run.membership.receipt['lists']
+    left, right = before.evidence, after.evidence
+    analysis.require(left['owner_boot_id'] == right['owner_boot_id']
+                     == run.membership.receipt['owner_boot']
+                     and left['raw_ns'][1] <= right['raw_ns'][0]
+                     and left['owner_raw_ns'][1] <= min(
+                         item['before_ns'] for item in lists['baseline'].values())
+                     and data['loaded']['clock_capture']['after_ns'] <= right['owner_raw_ns'][0]
+                     and right['owner_raw_ns'][1] <= min(
+                         item['before_ns'] for item in lists['final'].values()),
+                     'R12 producer reads do not bracket sampling before the membership lists')
+    return after
 
 
 def _decode_input(row, endpoint, *, body_limit=_BODY_LIMIT):
@@ -295,86 +366,101 @@ def _selection(event, scrapes, identity):
     return _selection_key(row), row
 
 
-def _inputs_and_selections(body, identity, endpoint):
-    scrapes, selected = {}, defaultdict(list)
-    series_count = selection_count = 0
-    for line in body.splitlines():
+def _scrape(row, identity, endpoint, ordinal, *, dense_400=False):
+    """Verify phase-independent scrape custody and retain observed failures."""
+    require = analysis.require
+    status = row['status']
+    start, end = (analysis.integer(row[key]) for key in ('request_time_ns', 'observed_time_ns'))
+    marker = ordinal == _MAX_SCRAPES+1
+    bound_uid = row['node_uid'] == identity['node_uid']
+    unbound_uid = row['node_uid'] == '' and status in ('unbound_target', 'record_limit')
+    require(ordinal <= _MAX_SCRAPES+1 and analysis.integer(row['ordinal']) == ordinal
+            and row['node'] == identity['node'] and (bound_uid or unbound_uid)
+            and 0 < start <= end and (marker == (status == 'record_limit')),
+            'R12 scrape ledger identity, limit or order differs')
+    route = row.get('endpoint')
+    if status in ('record_limit', 'unbound_target'):
+        require(route is None, 'R12 unbound scrape reports an endpoint')
+    else:
+        require(route == endpoint, 'R12 scrape route differs')
+    if status == 'decoder_input':
+        if dense_400:
+            return _decode_input(row, endpoint, body_limit=_MAX_400_BODY)
+        return _decode_input(row, endpoint)
+    require((marker or status in _SCRAPE_HOLDS) and row['decoder_input_bytes'] == 0
+            and not ({'decoder_input_gzip', 'decoder_input_sha256'} & row.keys()),
+            'R12 failed scrape shape differs')
+    return None
+
+
+def _decode_ledger(after, endpoint, *, count):
+    """Decode the independent bounded scrape and selection streams in one writer."""
+    identity = after.identity
+    normal, selections, gaps = {}, defaultdict(list), []
+    scrape_count, selection_count = 0, 0
+    maximum_selections = _MAX_SELECTIONS[count]
+    dense_400 = count == 400
+    selection_marker, file_marker = False, False
+    lines = after.body.splitlines()
+    for index, line in enumerate(lines, 1):
         row = analysis.decode(line)
-        if row.get('kind') == 'metrics_selection':
+        kind = row.get('kind')
+        if kind == 'metrics_selection':
             selection_count += 1
-            analysis.require(selection_count <= _MAX_SELECTIONS
+            analysis.require(not selection_marker and selection_count <= maximum_selections
                              and analysis.integer(row['selection_ordinal']) == selection_count,
-                             'R12 selection ledger order differs')
-            key, selection = _selection(row, scrapes, identity)
-            selected[key].append((selection_count, selection))
+                             'R12 storage selection order differs')
+            key, item = _selection(row, normal, identity)
+            selections[key].append((selection_count, item))
             continue
-        analysis.require(_SELECTION_FIELDS.isdisjoint(row), 'R12 scrape record fields differ')
-        series_count += 1
-        analysis.require(series_count <= _MAX_SCRAPES
-                         and analysis.integer(row['ordinal']) == series_count
-                         and row['node_uid'] == identity['node_uid']
-                         and row['node'] == identity['node'],
-                         'R12 scrape ledger identity, limit or order differs')
-        if row['status'] != 'decoder_input':
+        if kind == 'metrics_selection_limit':
+            analysis.require(not selection_marker and selection_count == maximum_selections
+                             and set(row) == {'kind'}, 'R12 selection limit misplaced')
+            selection_marker = True
             continue
-        scrapes[series_count] = _decode_input(row, endpoint)
-    analysis.require(scrapes and selected, 'R12 decoder or storage evidence unavailable')
-    return scrapes, selected
+        if kind == 'metrics_capture_limit':
+            analysis.require(dense_400 and index == len(lines) and set(row) == {'kind'},
+                             'R12 capture file limit misplaced')
+            file_marker = True
+            continue
+        analysis.require(_SELECTION_FIELDS.isdisjoint(row),
+                         'R12 scrape record fields differ')
+        scrape_count += 1
+        decoded = _scrape(row, identity, endpoint, scrape_count, dense_400=dense_400)
+        if decoded is not None:
+            normal[scrape_count] = decoded
+        else:
+            gaps.append(row)
+    report = {
+        'decoder_inputs': len(normal), 'selections': selection_count,
+        'selection_limit': selection_marker, 'scrape_gaps': gaps,
+    }
+    if dense_400:
+        report['file_limit'] = file_marker
+    return normal, selections, report
 
 
-def _worker_endpoint(read, log, worker, controller, identities):
-    """Bind the decoder route to the native worker InternalIP and kubelet status port."""
-    expected = memory_clock.KUBE+['get', 'nodes', '-o', 'json']
-    candidates = [row['receipt'] for row in log if row['vm_id'] == controller
-                  and row['argv'] == expected and row['returncode'] == 0]
-    analysis.require(len(candidates) >= 2, 'R12 worker Node brackets unavailable')
-    routes = []
-    for receipt in (candidates[0], candidates[-1]):
-        nodes = analysis.decode(read(receipt+'.stdout'))['items']
-        node, = (row for row in nodes if row['metadata']['name'] == worker['runtime_node'])
-        other, = (row for row in nodes if row is not node)
-        for vm_id, native in ((worker['vm_id'], node), (controller, other)):
-            identity = identities[str(vm_id)]
-            analysis.require(native['metadata']['uid'] == identity['node_uid']
-                             and native['status']['nodeInfo']['bootID'] == identity['boot_id'],
-                             'R12 capture Node/boot differs')
-        address, = [row['address'] for row in node['status']['addresses']
-                    if row['type'] == 'InternalIP']
-        address = str(IPv4Address(address))
-        port = analysis.integer(node['status']['daemonEndpoints']['kubeletEndpoint']['Port'])
-        analysis.require(0 < port < 65536, 'R12 worker kubelet port differs')
-        routes.append((f'https://{address}:{port}/metrics/resource', other['metadata']['name']))
-    analysis.require(routes[0] == routes[1], 'R12 worker capture route differs')
-    return routes[0]
-
-
-def _created_times(read, log, loaded, worker, proof, left, right):
-    """Bind exact CRI creation clocks to the two native inspections per admitted Pod."""
-    after = max(binding['receipt'] for observation in loaded['observations']
-                for binding in observation['raw_commands'].values())
-    native = {}
-    for pod, uid in loaded['pod_uids'].items():
-        identity = proof['pods'][uid]
+def _created_times(inputs, run, ledger):
+    """Retain the two original inspection receipts and their application labels."""
+    inspected = defaultdict(list)
+    for label, row in ledger.items():
+        args = row['argv']
+        if args[:-1] == list(_NATIVE_ROUTE) and row['vm_id'] == run.worker.vm_id:
+            inspected[args[-1]].append(label)
+    native_pods = {}
+    for pod, uid in run.pod_uids.items():
+        identity = run.cri[uid]
         cid = identity['container_id']
         labels = {'io.kubernetes.pod.name': pod, 'io.kubernetes.pod.namespace': 'default',
                   'io.kubernetes.pod.uid': uid, 'io.kubernetes.container.name': 'empty'}
-        exact = list(_NATIVE_ROUTE)+[cid]
-        before, final = [row['receipt'] for row in log if row['argv'] == exact
-                         and row['vm_id'] == worker and row['returncode'] == 0]
-        analysis.require(before < left <= after < final < right,
-                         'R12 container inspections do not bracket loaded collection')
-        created = []
-        for receipt in (before, final):
-            record = analysis.decode(read(receipt+'.stdout'))['status']
-            analysis.require(not read(receipt+'.stderr') and record['id'] == cid
-                and record['state'] == 'CONTAINER_RUNNING'
-                and record['metadata'] == {'name': 'empty', 'attempt': 0}
-                and all(record['labels'][key] == value for key, value in labels.items()),
-                'R12 current CRI createdAt identity differs')
-            created.append(analysis.timestamp(record['createdAt']))
-        analysis.require(created[0] == created[1] > 0, 'R12 current CRI creation clock differs')
-        native[uid] = {'container_id': cid, 'created_ns': created[0], 'inspection': [before, final]}
-    return native
+        first, last = inspected[cid]
+        for receipt in (first, last):
+            status = inputs.document(receipt+'.stdout')['status']
+            analysis.require(all(status['labels'][key] == value for key, value in labels.items()),
+                             'R12 inspected application labels differ')
+        native_pods[uid] = {'container_id': cid, 'created_ns': identity['created_ns'],
+                            'inspection': [first, last]}
+    return native_pods
 
 
 def _clock_range(observer, start, end):
@@ -494,68 +580,49 @@ def _phase(read, result, worker, phase, *, data, clock_report, inputs, selected,
     return report
 
 
-def replay(directory, *, include_operands=False):
-    """Authenticate and match this private pilot's discrete native memory observations."""
-    # pylint: disable=too-many-locals
+def producer_inputs(directory, *, include_operands=False):
+    """Return one ten-Pod result and its Nodes only after full native and producer replay."""
     report = {'status': 'held', 'phases': {}, 'holds': [], 'scientific_qualified': False,
               'continuous_coverage': False, 'http_request_identity_qualified': False}
     try:
-        directory = Path(directory).absolute()
-        result = result_bundle.load_result_bundle(directory)
-        analysis.require(result['procedure_id'] == 'wasm_memory' and result['resolved_inputs'] == {
-            'arm': 'runc-python', 'pods': 10, 'pass': 'memory', 'sleep_time': 6000}
-            and all(result[key]['status'] == 'succeeded' for key in (
-                'outcome', 'workload_cleanup', 'deployment_teardown')),
-            'R12 private pilot outcome or scope differs')
-        membership = memory_membership.replay(directory)
-        analysis.require(membership['status'] == 'api_membership_verified'
-                         and membership['idle_absence'] is True
-                         and membership['loaded_running'] == 10,
-                         'R12 native membership is held')
-        clocks = {phase: memory_clock.replay(directory, phase) for phase in memory_clock.PHASES}
-        analysis.require(all(row['status'] == 'provisional_enclosures_observed'
-                             for row in clocks.values()), 'R12 original Linux/clock replay is held')
-        read = memory_clock._artifact_reader(directory, result)
-        data = {phase: analysis.decode(read(phase+'.json')) for phase in clocks}
-        worker, = [row for row in result['placements'] if row['role'] == 'worker']
-        native = analysis.decode(read('runtime-proof.json'))
-        controller, = (int(vm) for vm in native['nodes'] if vm != str(worker['vm_id']))
-        proof = analysis.decode(read('producer-selection.json'))
-        owner = data['baseline']['capture_bounds']['owner_boot_id']
-        analysis.require(proof['before']['owner_boot_id'] == proof['after']['owner_boot_id']
-                         == data['loaded']['capture_bounds']['owner_boot_id'] == owner
-                         and proof['before']['owner_raw_ns'][1]
-                             <= data['baseline']['clock_capture']['before_ns']
-                         and data['loaded']['clock_capture']['after_ns']
-                             <= proof['after']['owner_raw_ns'][0]
-                         and all(proof['producer'][key] == value for key, value
-                                 in native['nodes'][str(worker['vm_id'])].items()),
-                         'R12 producer custody or clock scope differs')
-        log = [analysis.decode(line) for line in read('commands.jsonl').splitlines()]
-        endpoint, controller_name = _worker_endpoint(
-            read, log, worker, controller, native['nodes'])
-        option = _producer_options(directory, result, proof['producer']['reference'])
-        body = _producer_prefixes(read, proof, SimpleNamespace(vm_id=controller,
-            name=controller_name), SimpleNamespace(vm_id=worker['vm_id'],
-            name=worker['runtime_node']), option)
-        inputs, selected = _inputs_and_selections(body, proof['producer'], endpoint)
-        membership_receipt = analysis.decode(read(memory_membership.ROLE))
-        lists = membership_receipt['lists']
-        created = _created_times(read, log, data['loaded'], worker['vm_id'], native,
-            lists['loaded']['pods']['receipt'], lists['final']['pods']['receipt'])
-        report.update(run_id=result['run_id'], producer=proof['producer'], membership=membership,
-                      decoder_inputs=len(inputs))
-        for phase, clock in clocks.items():
-            report['phases'][phase] = _phase(read, result, worker, phase, data=data[phase],
-                clock_report=clock, inputs=inputs, selected=selected, created=created)
+        inputs = native_replay.Inputs(directory)
+        run = native_replay._StoredRun(inputs, memory_pass=True, ten_producer=True)
+        nodes = run.verify()
+        ledger = {row['receipt']: row for row in map(analysis.decode, run.ledger.splitlines())}
+        clocks = {'phases': {}, 'holds': []}
+        native_replay._stock_phases(run, clocks)
+        analysis.require(not clocks['holds'] and all(
+            phase['status'] == 'provisional_enclosures_observed'
+            for phase in clocks['phases'].values()), 'R12 original Linux/clock replay is held')
+        data = {phase: run.memory_phase(phase) for phase in clocks['phases']}
+        endpoint = _endpoint(inputs, ledger, run)
+        after = _producer_prefixes(inputs, run, data)
+        scrapes, selected, evidence = _decode_ledger(after, endpoint, count=run.count)
+        created = _created_times(inputs, run, ledger)
+        membership = {'status': 'api_membership_verified', 'idle_absence': True,
+                      'loaded_running': run.started, 'holds': []}
+        report.update(run_id=inputs.result['run_id'], producer=after.identity,
+                      membership=membership, decoder_inputs=len(scrapes), ledger=evidence)
+        worker, = inputs.result['placements']
+        for phase, clock in clocks['phases'].items():
+            report['phases'][phase] = _phase(inputs.read, inputs.result, worker, phase,
+                data=data[phase], clock_report=clock, inputs=scrapes, selected=selected,
+                created=created)
+        analysis.require(not evidence['selection_limit'] and not evidence['scrape_gaps'],
+                         'R12 producer ledger retains capture gaps')
         analysis.require(all(min(row['distinct_joint_points'].values()) >= 2
                              for row in report['phases'].values()),
                          'R12 fewer than two distinct jointly enclosed points for a source')
         if include_operands:
             report['operands'] = memory_operands._rows(
-                result, data, report['phases'], native['job_uid'])
+                inputs.result, data, report['phases'], run.uid)
         report['status'] = 'discrete_windows_matched'
-    except (AttributeError, EOFError, IndexError, KeyError, OSError, OverflowError, TypeError,
-            UnicodeError, ValueError) as error:
+        return inputs, nodes, report
+    except _FAILURES as error:
         report['holds'].append((str(error) or type(error).__name__)[:512])
-    return report
+    return None, None, report
+
+
+def replay(directory, *, include_operands=False):
+    """Match the current private ten-Pod producer and its discrete phase windows."""
+    return producer_inputs(directory, include_operands=include_operands)[2]

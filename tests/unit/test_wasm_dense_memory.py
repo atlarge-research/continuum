@@ -157,7 +157,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         summary = capture.receipt()
         roles = {metrics_producer.DENSE_ROLE: {'path': 'benchmark/'+metrics_producer.DENSE_ROLE,
                                                 'size': len(json.dumps(summary))}}
-        inputs = SimpleNamespace(result={'artifacts': roles}, dense_400=False,
+        inputs = SimpleNamespace(result={'artifacts': roles}, count=100, dense_400=False,
                                  document=lambda *_: summary)
         self.assertEqual(replay._producer_roles(inputs, 2), set(roles))
         for key in ('producer-commands.jsonl', 'producer-command-0001.stderr'):
@@ -260,7 +260,8 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             private = prepare_lock(resolve_experiment(case_path))
             self.assertEqual(load_benchmark_runtime(private, repo_root=ROOT).procedure_id,
                              'wasm_memory')
-            self.assertTrue(load_software_runtimes(private.experiment, private.plan, repo_root=ROOT))
+            self.assertTrue(load_software_runtimes(
+                private.experiment, private.plan, repo_root=ROOT))
             case['benchmark']['config']['pods'] = 100
             case_path.write_text(yaml.safe_dump(case))
             wrong = prepare_lock(resolve_experiment(case_path))
@@ -344,15 +345,16 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             with self.assertRaisesRegex(ValueError, 'proof changed'):
                 run.dense_alternate_absence()
 
-    def test_private_wamr_producer_requires_matching_dense_memory(self):
+    def test_private_wamr_producer_requires_matching_memory(self):
         from modules.benchmarks.wasm_memory import metrics_producer
         from modules.software.kube_kata import metrics
 
+        ten = (10, 'r12_selection_capture', metrics.CAPTURE_LEAF, metrics.CAPTURE_CONFIG)
         hundred = (100, metrics_producer.DENSE_OPTION, metrics.R12_DENSE_CAPTURE_LEAF,
                    metrics.R12_DENSE_CAPTURE_CONFIG)
         four_hundred = (400, metrics.R12_DENSE_400_OPTION, metrics.R12_DENSE_400_CAPTURE_LEAF,
                         metrics.R12_DENSE_400_CAPTURE_CONFIG)
-        for count, option, leaf, digest in (hundred, four_hundred):
+        for count, option, leaf, digest in (ten, hundred, four_hundred):
             with self.subTest(pods=count), tempfile.TemporaryDirectory() as temporary:
                 self._check_wamr_capture(Path(temporary), count, option, leaf, digest=digest)
 
@@ -373,7 +375,8 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         case['benchmark']['config'] = options
         software = yaml.safe_load(software_path.read_bytes())
         config = software['software']['modules'][0]['config']
-        config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
+        if count > 10:
+            config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
         config['resource_metrics'][option] = True
         config['image_pins']['metrics-server'] = {
             'source_ref': f'oci-archive:/tmp/private-{count}.oci.tar@'+leaf,
@@ -395,10 +398,11 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         with patch.dict(config['image_pins']['metrics-server'], config_digest=metrics.CONFIG):
             with self.assertRaisesRegex(ValueError, 'pinned Metrics'):
                 lock()
-        with patch.dict(config):
-            config.pop('pod_capacity')
-            with self.assertRaisesRegex(ValueError, '500-Pod /22'):
-                load_benchmark_runtime(lock(), repo_root=ROOT)
+        if count > 10:
+            with patch.dict(config):
+                config.pop('pod_capacity')
+                with self.assertRaisesRegex(ValueError, '500-Pod /22'):
+                    load_benchmark_runtime(lock(), repo_root=ROOT)
         with patch.dict(options, {'pass': 'startup', 'sleep_time': 60}):
             with self.assertRaisesRegex(ValueError, 'stock|capture'):
                 load_benchmark_runtime(lock(), repo_root=ROOT)
@@ -410,7 +414,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             runtime.planned_scope(wrong.experiment, wrong.plan)
 
     def _check_wamr_replay(self, current, option, leaf):
-        from modules.benchmarks.wasm_memory import dense_producer_replay, descriptor, replay
+        from modules.benchmarks.wasm_memory import descriptor, producer_replay, replay
 
         options = current.experiment.benchmark.config
         count = options['pods']
@@ -430,12 +434,12 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             document=lambda role, *_: json.loads(raw) if role == 'experiment.lock' else invocation,
             read=lambda role, *_: raw if role == 'experiment.lock' else trust)
         self.assertEqual(replay._resolve(inputs, True)[-2:], ('software.module:wamr', True))
-        reference, capture = dense_producer_replay._scope(inputs, binding)
+        reference, capture = producer_replay._scope(inputs, binding)
         self.assertEqual(reference, f'127.0.0.1:{port}/metrics-server@'+leaf)
         self.assertTrue(capture[option])
         binding.count = 400 if count == 100 else 100
         with self.assertRaisesRegex(ValueError, 'private producer absent'):
-            dense_producer_replay._scope(inputs, binding)
+            producer_replay._scope(inputs, binding)
         inputs.private_400 = not inputs.private_400
         with self.assertRaisesRegex(ValueError, 'capacity/metrics'):
             replay._resolve(inputs, True)
@@ -744,11 +748,12 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             with patch.object(runtime.execution, 'capture', return_value=(0, saved, b'')) as call:
                 self.assertEqual(run.command(run.worker, named, payload=b'{}', producer=True),
                                  saved)
-                self.assertEqual(call.call_args.kwargs, {'stream_limit': runtime.NATIVE_STREAM_LIMIT,
-                                                         'stdout_limit': limit})
+                self.assertEqual(call.call_args.kwargs, {
+                    'stream_limit': runtime.NATIVE_STREAM_LIMIT, 'stdout_limit': limit})
                 with self.assertRaisesRegex(ValueError, 'native receipt bound'):
                     run.command(run.worker, ('other',), producer=True)
-                self.assertEqual(call.call_args.kwargs, {'stream_limit': runtime.NATIVE_STREAM_LIMIT})
+                self.assertEqual(call.call_args.kwargs, {
+                    'stream_limit': runtime.NATIVE_STREAM_LIMIT})
             self.assertEqual(run.dense_close_reserve(), runtime.DENSE_MEMORY_PHASE_CLOSE_SECONDS+20)
             run.producer_bytes = metrics_producer.DENSE_BYTE_LIMIT-metrics_producer.DENSE_RESERVE
             with self.assertRaisesRegex(ValueError, 'producer receipt bound'):
@@ -793,28 +798,29 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             with self.assertRaisesRegex(ValueError, 'producer artifact path differs'):
                 binding(inputs, {role: wide}, run.worker.vm_id)
             native_bytes = run.native_bytes
-            run.producer_bytes = metrics_producer.DENSE_400_BYTE_LIMIT-metrics_producer.DENSE_RESERVE
+            run.producer_bytes = (metrics_producer.DENSE_400_BYTE_LIMIT
+                                  - metrics_producer.DENSE_RESERVE)
             with self.assertRaisesRegex(ValueError, 'producer receipt bound'):
                 run.save('overflow.json', b'{}', producer=True)
             run.save(metrics_producer.DENSE_ROLE, b'{"capture_status":"held"}', producer=True)
             self.assertEqual(run.native_bytes, native_bytes)
 
     def test_private_400_only_accepts_a_final_exact_file_limit_marker(self):
-        from modules.benchmarks.wasm_memory import dense_producer_replay
+        from modules.benchmarks.wasm_memory import producer_replay
         row = b'{"kind":"metrics_capture_limit"}\n'
         after = SimpleNamespace(identity={}, body=row)
-        *_, report = dense_producer_replay._decode_ledger(after, '', dense_400=True)
+        *_, report = producer_replay._decode_ledger(after, '', count=400)
         self.assertTrue(report['file_limit'])
         extra = b'{"kind":"metrics_capture_limit","extra":0}\n'
         for raw, dense in ((row, False), (row+row, True), (extra, True)):
             after.body = raw
             with self.subTest(raw=raw, dense=dense), self.assertRaisesRegex(
                     ValueError, 'capture file limit misplaced'):
-                dense_producer_replay._decode_ledger(after, '', dense_400=dense)
+                producer_replay._decode_ledger(after, '', count=400 if dense else 100)
 
     def test_private_400_scrape_preserves_a_larger_decoder_body(self):
         import gzip
-        from modules.benchmarks.wasm_memory import dense_producer_replay
+        from modules.benchmarks.wasm_memory import producer_replay
 
         endpoint = 'https://192.0.2.2:10250/metrics/resource'
         body = b'# ' + b'x'*(128*1024) + b'\nnode_memory_working_set_bytes 8\n'
@@ -824,10 +830,10 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
                'decoder_input_sha256': hashlib.sha256(body).hexdigest(),
                'decoder_input_gzip': base64.b64encode(gzip.compress(body)).decode()}
         identity = {'node': 'worker', 'node_uid': UID}
-        large = dense_producer_replay._scrape(row, identity, endpoint, 1, dense_400=True)
+        large = producer_replay._scrape(row, identity, endpoint, 1, dense_400=True)
         self.assertIn(('node_memory_working_set_bytes', '', '', ''), large['series'])
         with self.assertRaisesRegex(ValueError, 'decoder input bytes differ'):
-            dense_producer_replay._scrape(row, identity, endpoint, 1)
+            producer_replay._scrape(row, identity, endpoint, 1)
 
     def test_dense_capacity_checks_remaining_slots_requests_available_memory_and_cni(self):
         cases = [('runc-python', 100, fault) for fault in (

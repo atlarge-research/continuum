@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from input.configuration.runtime_receipt import canonical_json
-from modules.benchmarks.wasm_memory import dense_producer_replay as replay, producer_replay
+from modules.benchmarks.wasm_memory import producer_replay as replay
 from modules.benchmarks.analysis import sha
 
 _IDENTITY = {'node': 'worker', 'node_uid': 'bound-node'}
@@ -36,29 +36,41 @@ def _selection(ref):
                           'output_window_ns': 1, 'cpu': '0', 'memory': '1Ki'}}
 
 
+def _decode(*records, count=100):
+    body = b''.join(canonical_json(row)+b'\n' for row in records)
+    snapshot = SimpleNamespace(identity=_IDENTITY, body=body)
+    return replay._decode_ledger(snapshot, _ENDPOINT, count=count)
+
+
 def _ten(*records):
-    body = b'\n'.join(canonical_json(row) for row in records)
-    return producer_replay._inputs_and_selections(body, _IDENTITY, _ENDPOINT)
+    return _decode(*records, count=10)
 
 
-class DenseProducerLedgerTests(unittest.TestCase):
+class ProducerLedgerTests(unittest.TestCase):
     """Check the native interleaving and source references of bounded capture."""
 
-    def decode(self, *records):
-        """Feed a complete original JSON Lines prefix into the bounded decoder."""
-        snapshot = SimpleNamespace(identity=_IDENTITY,
-            body=b''.join(canonical_json(row)+b'\n' for row in records))
-        return replay._decode_ledger(snapshot, _ENDPOINT)
+    def test_ten_selection_limit_belongs_to_the_pinned_writer(self):
+        """A ten-Pod writer reaches its own quota before the dense one."""
+        first = _source(1)
+        entries = [dict(_selection(_REF), selection_ordinal=i) for i in range(1, 1026)]
+        marker = {'kind': 'metrics_selection_limit'}
+        *_, report = _ten(first, *entries[:-1], marker)
+        self.assertTrue(report['selection_limit'])
+        self.assertEqual(report['selections'], 1024)
+        with self.assertRaisesRegex(ValueError, 'selection order'):
+            _ten(first, *entries)
+        with self.assertRaisesRegex(ValueError, 'selection limit misplaced'):
+            _decode(first, *entries[:-1], marker)
 
     def test_independent_quota_markers_keep_the_other_stream(self):
         """A quota ends its own stream and leaves the other stream available."""
         marker = {'kind': 'metrics_selection_limit'}
         record_limit = _source(3, 'record_limit')
         selection = _selection(_REF)
-        with patch.object(replay, '_MAX_SELECTIONS', 1), patch.object(replay, '_MAX_SCRAPES', 2):
+        with patch.dict(replay._MAX_SELECTIONS, {100: 1}), patch.object(replay, '_MAX_SCRAPES', 2):
             for order in ((selection, marker, _source(2), record_limit),
                           (_source(2), record_limit, selection, marker)):
-                inputs, _values, receipt = self.decode(_source(1), *order)
+                inputs, _values, receipt = _decode(_source(1), *order)
                 self.assertEqual(set(inputs), {1, 2})
                 self.assertEqual(receipt, {'decoder_inputs': 2, 'selections': 1,
                     'selection_limit': True, 'scrape_gaps': [record_limit]})
@@ -66,11 +78,11 @@ class DenseProducerLedgerTests(unittest.TestCase):
     def test_early_selection_limit_is_held(self):
         """A marker cannot announce the limit before all permitted selections."""
         with self.assertRaisesRegex(ValueError, 'selection limit misplaced'):
-            self.decode(_source(1), {'kind': 'metrics_selection_limit'})
+            _decode(_source(1), {'kind': 'metrics_selection_limit'})
 
     def test_private_ledger_kinds_do_not_confuse_scrapes_and_selections(self):
         """Only untagged scrapes can supply an input to a later selection."""
-        for decode in (_ten, self.decode):
+        for decode in (_ten, _decode):
             for kind in (None, 'metrics_selection_typo', 'metrics_selection_limit'):
                 with self.subTest(reader=decode.__name__, kind=kind), self.assertRaises(ValueError):
                     decode({**_source(1), 'kind': kind}, _selection(_REF))
@@ -85,7 +97,7 @@ class DenseProducerLedgerTests(unittest.TestCase):
 
     def test_private_selections_require_both_prior_references(self):
         """Each decoder reference must be present in the prefix at selection time."""
-        for decode in (_ten, self.decode):
+        for decode in (_ten, _decode):
             with self.subTest(reader=decode.__name__):
                 decode(_source(1), _selection(_REF))
                 for status in ('previous_unbound', 'query_uid_differs'):
@@ -103,11 +115,11 @@ class DenseProducerLedgerTests(unittest.TestCase):
     def test_scrape_limit_uses_exact_next_scrape_ordinal(self):
         """The record-limit marker belongs at the first excluded scrape ordinal."""
         with self.assertRaisesRegex(ValueError, 'scrape ledger identity, limit or order'):
-            self.decode(_source(1), _source(2, 'record_limit'))
+            _decode(_source(1), _source(2, 'record_limit'))
 
     def test_empty_uid_unbound_capture_preserves_other_input(self):
         """The pinned scraper can record an unbound target without decoder bytes."""
         unbound = {**_source(2, 'unbound_target'), 'node_uid': ''}
-        inputs, _values, receipt = self.decode(_source(1), unbound)
+        inputs, _values, receipt = _decode(_source(1), unbound)
         self.assertEqual(set(inputs), {1})
         self.assertEqual(receipt['scrape_gaps'], [unbound])

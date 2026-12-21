@@ -56,7 +56,7 @@ class MemoryResultTests(native.DenseReplayCase):
                 self.assertEqual(len(nodes), 2)
                 self.assertTrue(all(report['joint_attempts'] for _, report in phases.values()))
                 with self.assertRaisesRegex(ValueError, 'private producer held'):
-                    study.read_producer_case(path)
+                    study.read_producer_case(path, pods=size)
 
     def test_private_reader_keeps_the_complete_verified_report(self):
         experiment = PROJECT/'r12-runc-python-memory-pods100.yaml'
@@ -71,14 +71,30 @@ class MemoryResultTests(native.DenseReplayCase):
                                              'joint_attempts': [2, 3]}}}
             with patch.object(study.dense_producer_replay, 'producer_inputs',
                               return_value=(inputs, nodes, report)) as replayed:
-                case = study.read_producer_case(path)
-            replayed.assert_called_once_with(path, include_operands=True)
+                case = study.read_producer_case(path, pods=100)
+                replayed.assert_called_once_with(path, include_operands=True)
+                with self.assertRaisesRegex(ValueError, 'density differs'):
+                    study.read_producer_case(path, pods=400)
             self.assertEqual(case['producer_replay'], report)
             self.assertEqual(case['case'], 'r12-runc-python-pods100')
             self.assertEqual(len(case['checkpoint_versions']), 101)
             self.assertFalse(case['scientific_qualified'] or case['continuous_coverage']
                              or case['producer_clock_qualified'])
             self.assertNotIn('phases', case)
+
+    def test_ten_uses_the_private_membership_reader(self):
+        with TemporaryDirectory() as tmp:
+            path = _path(Path(tmp))
+            inputs, nodes, _ = dense_memory_replay.stock_inputs(path)
+            report = {'membership': {'loaded_running': 10}, 'holds': []}
+            with patch.object(study.producer_replay, 'producer_inputs',
+                              return_value=(inputs, nodes, report)) as replayed:
+                case = study.read_producer_case(path, pods=10)
+                replayed.assert_called_once_with(path, include_operands=True)
+            self.assertEqual(case['producer_replay'], report)
+            self.assertIsNone(case['checkpoint_versions'])
+            with self.assertRaisesRegex(ValueError, 'Invalid R12 producer density'):
+                study.read_producer_case(path, pods=10.0)
 
     def test_retained_attempt_outside_the_joint_window_does_not_contribute(self):
         with TemporaryDirectory() as tmp:

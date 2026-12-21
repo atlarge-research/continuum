@@ -188,12 +188,15 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 after = deepcopy(before)
                 engine = after['application_processes'][cid][key]
                 engine['maps'] += '9000-a000 rw-p 00000000 00:00 0 [stack]\n'
-                self.assertTrue(memory_membership.binding_matches(arm, before, after, runtime_owner=owner))
+                self.assertTrue(memory_membership.binding_matches(
+                    arm, before, after, runtime_owner=owner))
+                foreign = f'2000-3000 r--p 00000000 00:08 100 /foreign/{spec["library"]}\n'
                 for raw in ('no library', f'1000-2000 r-xp 00000000 00:09 100 {library}\n',
-                            engine['maps']+f'2000-3000 r--p 00000000 00:08 100 /foreign/{spec["library"]}\n'):
+                            engine['maps']+foreign):
                     bad = deepcopy(after)
                     bad['application_processes'][cid][key]['maps'] = raw
-                    with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, label+' mapping'):
+                    with (self.subTest(raw=raw),
+                          self.assertRaisesRegex(ValueError, label+' mapping')):
                         memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
                 changes = [('start_ticks', 31)]
                 if key == 'wasmedge':
@@ -204,7 +207,8 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     with self.subTest(field=field), self.assertRaises(ValueError):
                         memory_membership.binding_matches(arm, before, bad, runtime_owner=owner)
                 changed_class = deepcopy(after)
-                changed_class['runtime_class']['metadata']['uid'] = 'f0000000-0000-0000-0000-000000000001'
+                meta = changed_class['runtime_class']['metadata']
+                meta['uid'] = 'f0000000-0000-0000-0000-000000000001'
                 self.assertFalse(memory_membership.binding_matches(
                     arm, before, changed_class, runtime_owner=owner))
                 with self.assertRaisesRegex(ValueError, 'native process batch size'):
@@ -500,7 +504,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                         with self.assertRaises(ValueError):
                             replay._resolve(dense_inputs, True)
             module, addon = lock.experiment.software
-            for option in ('r12_selection_capture', 'r12_dense_400_selection_capture',
+            for option in ('r12_dense_selection_capture', 'r12_dense_400_selection_capture',
                            'r04_selection_capture'):
                 private = replace(module, config={**module.config, 'resource_metrics': {
                     'kubelet_insecure_tls': True, option: True}})
@@ -566,10 +570,11 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     'window': '15s', 'usage': {'cpu': '1m', 'memory': '200Ki'}}
             present = json.dumps({'items': [node]}).encode()
             run.nodes = {run.worker.vm_id: {'name': worker}}
-            with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep') as sleep, \
-                    patch.object(runtime.execution, 'capture', side_effect=[
-                        (0, empty, b''), (0, present, b''), (0, empty, b''),
-                        (0, b'Mem: 1000 200 500 0 300 700\n', b''), (0, b'', b'')]) as capture:
+            with (patch.object(run, 'node_identities'),
+                  patch.object(runtime.time, 'sleep') as sleep,
+                  patch.object(runtime.execution, 'capture', side_effect=[
+                      (0, empty, b''), (0, present, b''), (0, empty, b''),
+                      (0, b'Mem: 1000 200 500 0 300 700\n', b''), (0, b'', b'')]) as capture):
                 run.snapshot('baseline')
             sleep.assert_called_once()
             self.assertLessEqual(capture.call_args_list[0].args[2], 20)
@@ -599,10 +604,11 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
         with tempfile.TemporaryDirectory() as temporary:
             run = run_fixture(Path(temporary))
             run.deadline = 103
-            with patch.object(run, 'node_identities'), patch.object(runtime.time, 'sleep') as sleep, \
-                    patch.object(runtime.time, 'monotonic', side_effect=[100, 100, 102.5, 103]), \
-                    patch.object(run, 'kube', return_value=b'{"items":[]}') as query, \
-                    self.assertRaisesRegex(ValueError, 'acquisition deadline exceeded'):
+            with (patch.object(run, 'node_identities'),
+                  patch.object(runtime.time, 'sleep') as sleep,
+                  patch.object(runtime.time, 'monotonic', side_effect=[100, 100, 102.5, 103]),
+                  patch.object(run, 'kube', return_value=b'{"items":[]}') as query,
+                  self.assertRaisesRegex(ValueError, 'acquisition deadline exceeded')):
                 run.snapshot('baseline')
             query.assert_called_once_with('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes',
                                           timeout=3)
