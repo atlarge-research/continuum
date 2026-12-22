@@ -409,9 +409,9 @@ class _StoredRun(runtime._Run):
         self.warmup_wait = 0
         self.readiness_wait = 0
         self.cleanup_wait = 0
-        # Earlier dense controls have neither the inventory command nor its receipt.
-        # Replaying the whole ledger and cleanup.json must corroborate this choice.
-        self.legacy_cleanup = (self.dense_memory and self.count == 100
+        # Earlier WAMR and runc controls lack both the warmup and the cleanup inventory.
+        # Replaying the entire ledger and cleanup.json must corroborate both choices.
+        self.legacy_hundred = (self.dense_memory and self.count == 100
                                and self.arm in runtime.DENSE_ARMS
                                and 'native_absence' not in inputs.document('cleanup.json'))
         self.stamps = [] if self.memory else _owner_stamps(inputs, self.arm)
@@ -421,7 +421,7 @@ class _StoredRun(runtime._Run):
 
     def _pause(self, seconds):
         """Check mandatory waits without sleeping during replay."""
-        if self.memory and self.arm in runtime.WARMUP_MEMORY_ARMS and not self.last_phase_end:
+        if self.worker_metrics_warmup and not self.last_phase_end:
             # A clipped wait can only be the last one before a timeout.
             self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
             require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
@@ -430,12 +430,16 @@ class _StoredRun(runtime._Run):
             self.readiness_wait += seconds
 
     @property
+    def worker_metrics_warmup(self):
+        return not self.legacy_hundred and super().worker_metrics_warmup
+
+    @property
     def paced_dense_cleanup(self):
-        return not self.legacy_cleanup and super().paced_dense_cleanup
+        return not self.legacy_hundred and super().paced_dense_cleanup
 
     def _wait_cleanup(self, delay):
         """A clipped last wait cannot precede another successful poll."""
-        if self.paced_dense_cleanup or self.legacy_cleanup:
+        if self.paced_dense_cleanup or self.legacy_hundred:
             self.cleanup_wait += delay
             limit = (runtime.ADDON_400_CLEANUP_SECONDS if self.dense_400
                      else runtime.CLEANUP_SECONDS)
@@ -489,10 +493,10 @@ class _StoredRun(runtime._Run):
 
     def memory_sample_contract(self, phase):
         """Retain the original stock windows and the first private runc/Python pilot."""
-        if phase == 'loaded' and self.legacy_cleanup and not self.dense_producer:
+        if phase == 'loaded' and self.legacy_hundred and not self.dense_producer:
             return memory_clock.STANDARD_LOADED
         prior_stock = self.count == 100 and self.dense_with_warmup and not self.dense_producer
-        prior_runc = self.legacy_cleanup and self.arm == 'runc-python'
+        prior_runc = self.legacy_hundred and self.arm == 'runc-python'
         if self.memory and phase == 'loaded' and (self.count == 10 or prior_stock or prior_runc):
             data = self.memory_phase(phase)
             contract = (integer(data['requested_duration_seconds']), integer(data['max_attempts']))

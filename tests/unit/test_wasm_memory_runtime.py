@@ -90,6 +90,43 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
             sleep.assert_called_once_with(1)
             measured.assert_not_called()
 
+    def test_hundred_pod_controls_wait_for_worker_outside_the_idle_clock(self):
+        from modules.benchmarks.wasm_memory import runtime
+
+        missing = b'{"items":[{"metadata":{"name":"controller"}}]}'
+        ready = b'{"items":[{"metadata":{"name":"worker"}}]}'
+        for arm in ('crun-wamr', 'runc-python'):
+            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
+                run = replace(run_fixture(Path(temporary)), arm=arm, memory=True, count=100)
+                run.deadline = 180
+                events = []
+
+                def respond(*args, timeout):
+                    self.assertEqual(args, ('get', '--raw', '/apis/metrics.k8s.io/v1beta1/nodes'))
+                    events.append(timeout)
+                    return missing if len(events) <= 10 else ready
+
+                with (patch.object(runtime.time, 'monotonic', return_value=100),
+                      patch.object(run, '_pause') as wait,
+                      patch.object(run, 'kube', side_effect=respond),
+                      patch.object(run, 'memory_samples', side_effect=events.append)):
+                    run.snapshot('baseline')
+                    run.snapshot('loaded')
+                    for count in (10, 400):
+                        run.count = count
+                        run.snapshot('baseline')
+                self.assertEqual(events, [45]*11+['baseline', 'loaded', 'baseline', 'baseline'])
+                self.assertEqual([call.args for call in wait.call_args_list], [(3,)]*10)
+
+    def test_malformed_hundred_pod_readiness_cannot_start_the_baseline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            run = replace(run_fixture(Path(temporary)), arm='crun-wamr', memory=True, count=100)
+            with (patch.object(run, 'kube', return_value=b'{"items":{}}'),
+                  patch.object(run, 'memory_samples') as measured,
+                  self.assertRaisesRegex(ValueError, 'Invalid Node metrics list')):
+                run.snapshot('baseline')
+            measured.assert_not_called()
+
     def test_wamr_memory_membership_preserves_runtime_identity_across_map_changes(self):
         from modules.benchmarks.wasm_memory import memory_membership, runtime
 

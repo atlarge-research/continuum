@@ -1482,8 +1482,13 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
 
     @property
     def dense_with_warmup(self):
-        """Select dense routes with worker metrics warmup and complete native checks."""
+        """Select the seven arms with the original warmup and native binding protocol."""
         return self.dense_memory and self.arm in WARMUP_MEMORY_ARMS
+
+    @property
+    def worker_metrics_warmup(self):
+        """Require worker presence before starting the idle clock."""
+        return self.memory and (self.count == 100 or self.arm in WARMUP_MEMORY_ARMS)
 
     @property
     def paced_dense_cleanup(self):
@@ -3028,7 +3033,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
         """Capture native resource responses between exact current-set readbacks."""
         require(phase in ('baseline', 'loaded'), 'unknown resource phase')
         if self.memory:
-            if phase == 'baseline' and self.arm in WARMUP_MEMORY_ARMS:
+            if phase == 'baseline' and self.worker_metrics_warmup:
                 # Keep worker scrape reappearance outside the measured idle phase and
                 # leave the ordinary attempt cadence and cleanup ledger reserve intact.
                 deadline = min(self.deadline, time.monotonic()+WORKER_METRICS_WARMUP_SECONDS)

@@ -612,7 +612,7 @@ class DenseReplayCase(WasmRuntimeCase):
         yield b'Pulled'
         yield {'status': {'id': run.config_digest, 'repoDigests': [run.reference]}}
         yield from (b'', empty)
-        if run.dense_with_warmup:
+        if run.worker_metrics_warmup:
             worker_metrics, *_ = _sample_inputs(run, [], 10)
             yield from [empty]*warmup_retries
             yield worker_metrics
@@ -733,7 +733,8 @@ class DenseMemoryReplayTests(DenseReplayCase):
     def test_prior_private_hundred_cleanup_uses_its_original_poll_interval(self):
         for arm in ('runc-python', 'crun-wamr'):
             with self.subTest(arm=arm):
-                with patch.object(runtime._Run, 'paced_dense_cleanup', False):
+                with patch.multiple(runtime._Run, paced_dense_cleanup=False,
+                                    worker_metrics_warmup=False):
                     path = self._fixture(arm, retained_polls=10, producer=True)
                 self.assertNotIn('native_absence', replay.Inputs(path).document('cleanup.json'))
                 self.assertEqual(self._checked(path)['holds'], [])
@@ -754,7 +755,8 @@ class DenseMemoryReplayTests(DenseReplayCase):
                              ('runc-python', True), ('crun-wamr', True), ('crun-python', True)):
             with self.subTest(arm=arm, private=private):
                 paced = arm not in runtime.DENSE_ARMS
-                with patch.object(runtime._Run, 'paced_dense_cleanup', paced):
+                with patch.multiple(runtime._Run, paced_dense_cleanup=paced,
+                                    worker_metrics_warmup=paced):
                     path = self._fixture(arm, producer=private)
                 data = replay.Inputs(path).document('loaded.json')
                 _original_loaded(data)
@@ -1103,8 +1105,26 @@ class DenseStockReplayTests(DenseReplayCase):
                 else:
                     self.assertEqual(report['status'], 'discrete_samples_verified', report)
 
+    def test_hundred_controls_require_time_for_worker_metrics_before_baseline(self):
+        for arm, private in (('crun-wamr', False), ('runc-python', True)):
+            with self.subTest(arm=arm):
+                ready = self._fixture(arm, producer=private, warmup_retries=14)
+                self.assertEqual(self._checked(ready)['holds'], [])
+                late = self._fixture(arm, producer=private, warmup_retries=15)
+                self.assertIn('warmup', ' '.join(self._checked(late)['holds']))
+
+    def test_hundred_controls_reject_mixed_readiness_and_cleanup_protocols(self):
+        for warmup in (False, True):
+            with self.subTest(warmup=warmup):
+                with patch.multiple(runtime._Run, worker_metrics_warmup=warmup,
+                                    paced_dense_cleanup=not warmup):
+                    path = self._fixture('crun-wamr', producer=True)
+                report = self._checked(path)
+                self.assertEqual(report['status'], 'held')
+                self.assertEqual(report['holds'], ['R12 command 6 differs'])
+
     def test_clipped_warmup_wait_cannot_allow_an_extra_success(self):
-        path = self._fixture('crun-wasmer')
+        path = self._fixture('crun-wamr')
         run = replay._StoredRun(replay.Inputs(path), memory_pass=True)
         for _ in range(14):
             run._pause(3)
