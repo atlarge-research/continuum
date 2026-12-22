@@ -145,6 +145,33 @@ Run the following Python APIs offline under [`modules.benchmarks.wasm_memory`](.
 
 For each qualifying private attempt, the operand export contains whole-worker Linux and Kubernetes rows, plus one Kubernetes row per measured container under load. Preserve the 32 MiB compact bound, original `free` layout and meminfo kB, quantities, clocks, hashes, source references and enclosing report with the bundle. This is discrete evidence. Establish continuous membership, clock provenance and scientific comparability independently.
 
+### Rebuild the private producer
+
+Continuum’s [instrument patches](../../projects/wasm-memory/instrumentation/) record the decoder input and the storage selections made by Kubernetes Metrics Server v0.7.2. The [builder](../../projects/wasm-memory/instrumentation/build.py) applies the ten-Pod patch and then the 100- and 400-Pod changes in sequence. Keep the upstream [Apache 2.0 license](../../modules/software/kube_kata/metrics-server-v0.7.2.LICENSE) with these modifications.
+
+Use Linux amd64, Python 3.12 and GNU patch. Set `metrics_repo` to a local [Metrics Server](https://github.com/kubernetes-sigs/metrics-server) repository containing the commit below. Set `go_tar` to [Go 1.22.5](https://go.dev/dl/go1.22.5.linux-amd64.tar.gz). Prepare dependencies once on an approved connected machine by running `GOTOOLCHAIN=local GOWORK=off go mod download` with that Go version in the unmodified source at the pinned commit. Use its `$(go env GOMODCACHE)/cache/download` directory as `go_proxy`. Preserve the stock Docker manifest and compressed layers when exporting the Linux amd64 image. The example uses regctl v0.11.6.
+
+```sh
+umask 077
+inputs=$(mktemp -d)
+git -C "$metrics_repo" -c tar.umask=0002 archive --format=tar --output="$inputs/source.tar" 096960107da4a1b2e2ec83b2ac3424248cfc0ad5
+regctl image export --platform linux/amd64 registry.k8s.io/metrics-server/metrics-server@sha256:78e46b57096ec75e302fbc853e36359555df5c827bb009ecfe66f97474cc2a5a "$inputs/stock.tar"
+PYTHONPATH=. python3 projects/wasm-memory/instrumentation/build.py \
+    --source "$inputs/source.tar" --compiler "$go_tar" --modules "$go_proxy" \
+    --base "$inputs/stock.tar" --output "$inputs/instruments"
+```
+
+The last command uses only local inputs. It checks the source and compiler archives before extraction, populates a fresh module cache and verifies the dependencies. Each variant runs the uncached resource and storage tests. The build uses `CGO_ENABLED=0 GOAMD64=v1 GOTOOLCHAIN=local GOPROXY=off go build -p 4 -trimpath -buildvcs=false ./cmd/metrics-server`. Keep the three output tars private. The printed SHA-256 covers the complete tar. In the local software profile, update `image_pins.metrics-server` with the matching pair from [metrics.py](../../modules/software/kube_kata/metrics.py). Set `source_ref` to `oci-archive:/absolute/path/to/archive.tar@sha256:<manifest hex>` and `config_digest` to `sha256:<config hex>`. Select the corresponding capture option in [`resource_metrics`](#memory-windows-and-replay).
+
+| Pods | OCI archive | Decoder body limit | Selection limit |
+| --- | --- | --- | --- |
+| 10 | `r12-private-selection-observer.oci.tar` | 128 KiB | 1,024 |
+| 100 | `r12-private-dense-selection-observer.oci.tar` | 128 KiB | 2,048 |
+| 400 | `r12-private-dense400-selection-observer.oci.tar` | 512 KiB | 8,192 |
+
+Each writer limits decoder records to 64. Apply the separate [read budgets](#memory-windows-and-replay) as well. Byte identity alone establishes neither the cost of instrumentation nor the validity of any measurement.
+
+
 ### Development memory comparisons
 
 Use the [preselected stock pilots](../rework_kickoff.md#r12-coverage) for one observation per arm and density. For each of the four held ten-Pod inputs take the first eligible fresh run in launch order. Keep the 400-Pod shim/Wasmer case missing. Keep failed attempts, repeated measurements and private producer variants separate. Record the run IDs, source revisions, exclusions, raw quantities and units, service timestamps, windows and identities. This retrospective selection supports development comparisons only. Specify fresh runs, repetitions and exclusions before qualification.

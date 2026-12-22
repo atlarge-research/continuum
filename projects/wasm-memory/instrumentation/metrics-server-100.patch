@@ -1,0 +1,113 @@
+--- a/pkg/scraper/client/resource/capture.go
++++ b/pkg/scraper/client/resource/capture.go
+@@ -26,6 +26,8 @@
+ const (
+ 	maxCaptureBody    = 128 * 1024
+ 	maxCaptureRecords = 64
++	// Bound the private dense sink independently of per-call storage selection.
++	maxCaptureSelections = 2048
+ )
+ 
+ // scrapeCapture is a private, opt-in record of the existing client's decoder inputs.
+@@ -130,11 +132,11 @@
+ func (c *scrapeCapture) recordSelection(row storage.SelectionReceipt) {
+ 	c.mu.Lock()
+ 	defer c.mu.Unlock()
+-	if c.failed || c.selections > storage.MaxSelectionReceipts {
++	if c.failed || c.selections > maxCaptureSelections {
+ 		return
+ 	}
+ 	c.selections++
+-	if c.selections > storage.MaxSelectionReceipts {
++	if c.selections > maxCaptureSelections {
+ 		c.write(struct {
+ 			Kind string `json:"kind"`
+ 		}{Kind: "metrics_selection_limit"})
+--- a/pkg/scraper/client/resource/capture_test.go
++++ b/pkg/scraper/client/resource/capture_test.go
+@@ -10,6 +10,7 @@
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"net/http"
+@@ -177,22 +178,69 @@
+ func TestSelectionExhaustionPreservesBodyQuota(t *testing.T) {
+ 	var output bytes.Buffer
+ 	c := &scrapeCapture{node: "worker", output: &output}
+-	for i := 0; i < storage.MaxSelectionReceipts+3; i++ {
++	const denseSelections = 2048
++	for i := 0; i < denseSelections+3; i++ {
+ 		c.recordSelection(storage.SelectionReceipt{Kind: "NodeMetrics", Name: "worker"})
+ 	}
+ 	target, err := url.Parse("https://192.0.2.2:10250/metrics/resource")
+ 	if err != nil {
+ 		t.Fatal(err)
+ 	}
+-	if source := c.record("worker", "expected-uid", target,
+-		&http.Response{Request: &http.Request{URL: target}}, 1, 2, "decoder_input", nil); source == nil {
++	var dense bytes.Buffer
++	for i := 0; i < 100; i++ {
++		labels := fmt.Sprintf("{container=\"app\",namespace=\"default\",pod=\"r12-scope-%03d\"}", i)
++		fmt.Fprintf(&dense, "container_cpu_usage_seconds_total%s %d.%06d %d\n",
++			labels, i%3+1, (i*91231)%1000000, 1700000000000+i*271)
++		fmt.Fprintf(&dense, "container_memory_working_set_bytes%s %d %d\n",
++			labels, 4096000+i*16377, 1700000000000+i*271)
++		fmt.Fprintf(&dense, "container_start_time_seconds%s 1699999900.%06d\n",
++			labels, (i*19231)%1000000)
++	}
++	fmt.Fprintln(&dense, "node_cpu_usage_seconds_total 321.1123 1700000000123")
++	fmt.Fprintln(&dense, "node_memory_working_set_bytes 43216384 1700000000123")
++	response := &http.Response{StatusCode: http.StatusOK, Request: &http.Request{URL: target}}
++	if source := c.record("worker", "expected-uid", target, response, 1, 2,
++		"decoder_input", dense.Bytes()); source == nil {
+ 		t.Fatal("selection quota consumed the decoder-input quota")
+ 	}
+-	lines := bytes.Split(bytes.TrimSpace(output.Bytes()), []byte("\n"))
+-	if len(lines) != storage.MaxSelectionReceipts+2 ||
+-		!bytes.Contains(lines[len(lines)-2], []byte("metrics_selection_limit")) {
+-		t.Fatal("selection stream did not preserve finite exhaustion")
+-	}
++	decoder := json.NewDecoder(&output)
++	for i := 1; i <= denseSelections; i++ {
++		var receipt struct {
++			Kind    string `json:"kind"`
++			Ordinal int    `json:"selection_ordinal"`
++		}
++		if err := decoder.Decode(&receipt); err != nil ||
++			receipt.Kind != "metrics_selection" || receipt.Ordinal != i {
++			t.Fatalf("selection %d differs: %#v / %v", i, receipt, err)
++		}
++	}
++	var marker map[string]string
++	if err := decoder.Decode(&marker); err != nil || len(marker) != 1 ||
++		marker["kind"] != "metrics_selection_limit" {
++		t.Fatalf("missing exact selection quota marker: %#v / %v", marker, err)
++	}
++	var captured captureRecord
++	if err := decoder.Decode(&captured); err != nil || captured.Status != "decoder_input" ||
++		captured.Ordinal != 1 || captured.BodyBytes != dense.Len() {
++		t.Fatalf("independent decoder input differing after quota: %v", err)
++	}
++	gz, err := gzip.NewReader(bytes.NewReader(captured.BodyGzip))
++	if err != nil {
++		t.Fatal(err)
++	}
++	decoded, readErr := io.ReadAll(gz)
++	if err := gz.Close(); err != nil {
++		t.Fatal(err)
++	}
++	digest := sha256.Sum256(decoded)
++	if readErr != nil || !bytes.Equal(decoded, dense.Bytes()) ||
++		captured.BodySHA256 != hex.EncodeToString(digest[:]) {
++		t.Fatal("bounded hundred-Pod body changed after storage selection quota")
++	}
++	if err := decoder.Decode(&marker); err != io.EOF {
++		t.Fatalf("unexpected ledger remainder: %v", err)
++	}
++	t.Logf("modeled Go dense decoder: raw=%d compressed=%d", len(decoded), len(captured.BodyGzip))
+ }
+ 
+ func TestCaptureHoldsRedirectsAndOversize(t *testing.T) {
