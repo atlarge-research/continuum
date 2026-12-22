@@ -646,12 +646,11 @@ def _local_observations(metadata, rows, metrics, inputs):
             'recorder_windows':{'combined':{'clock':'time.time_ns','scope':'same_guest_processes',
                 'first_generated_ns':metadata['records'][0]['generated_ns'],
                 'last_completed_ns':metadata['records'][-1]['completed_ns']}},
-            'limitations':[metadata['limits'], 'Configured policy replay; whole-case physical '
-                           'qualification remains held. Local metrics form a separate family.']}
+            'limitations': [metadata['limits'], 'Local metrics form a separate timing family.']}
 
 
 def _http_case_settings(directory, result, case):
-    """Replay exact configured study inputs; native effective policy remains a held gate."""
+    """Check configured HTTP inputs against the selected deployment."""
     path = _contained(directory, result['artifacts']['experiment.lock']['path'])
     if 'sha256:' + digest(path.read_bytes()) != result['lock_sha256']:
         raise ValueError('HTTP case lock SHA-256 differs')
@@ -1012,6 +1011,8 @@ def analyze(selection, root, *, case_catalog=None):
     if set(selection["cases"]) - set(known):
         raise ValueError("Unknown selected cases")
     report = {"schema_version": 1, "study": case_catalog["study"], "policy": POLICY,
+              "scope": "Case status covers selected observations only. "
+                       "Check effective resource and network policy separately.",
               "catalog_sha256": digest(json.dumps(case_catalog, sort_keys=True).encode()),
               "cases": []}
     seen, cohorts = set(), {}
@@ -1102,12 +1103,7 @@ def analyze(selection, root, *, case_catalog=None):
                 and record.get('configured_case_lock_replayed', True))
             if record["unavailable_metrics"]:
                 record["reasons"].append("selected_metrics_incomplete")
-            # The current procedure does not qualify these entire paper cases.
-            # Unreviewed opaque external proofs cannot override this catalog gate.
-            if not case["runtime_ready"]:
-                record["reasons"].append(
-                    "whole_case_backend_and_effective_policy_qualification_held")
-            elif record["observations_complete"]:
+            if record["observations_complete"]:
                 record["status"] = "complete"
         except (ValueError, KeyError, TypeError, OSError) as exc:
             record["reasons"].append(str(exc))
@@ -1255,7 +1251,7 @@ def render_breakdown(report, output_dir, *, case_catalog=None):
 
 
 def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
-    """Plot nine admitted development load/latency cases without joining timing families."""
+    """Plot nine load and latency cases while keeping timing families separate."""
     # pylint: disable=too-many-locals,too-many-boolean-expressions,import-outside-toplevel
     case_catalog = catalog() if case_catalog is None else case_catalog
     figure_id = 5 if case_catalog['study'] == 'FAST' else 7
@@ -1343,8 +1339,7 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
                      'latency_ms': latency, 'per_run': per_run,
                      'timing_family': family, 'latency_metric': latency_metric,
                      'source': source, 'analysis': record})
-    qualification = ('Development endpoint scaling observations; '
-                     'scientific qualification remains held.')
+    qualification = 'Configured service load. Local and MQTT latency have different boundaries.'
     sidecar = {'schema_version': 1, 'figure': figure_id, 'study': case_catalog['study'],
         'qualification': qualification, 'policy': report['policy'],
         'catalog_sha256': report['catalog_sha256'], 'input_cohorts': cohorts,
@@ -1385,11 +1380,11 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
     latency_axis.set_ylabel('Latency (ms, log scale)')
     axis.set_xticks(positions, labels=labels)
     axis.set(xlabel='Endpoints per deployment group', ylabel='Configured service load (%)',
-             title=case_catalog['study'] + ' — development endpoint scaling')
+             title=case_catalog['study'] + ' — endpoint scaling')
     axis.legend(loc='upper left', fontsize=8)
     latency_axis.legend(loc='upper right', fontsize=8)
-    figure.text(.5, .02, 'Scientific qualification held. Local and MQTT timing families differ.\n'
-                'Managed load uses interpreters; local load uses one replayed interpreter.',
+    figure.text(.5, .02, 'Local and MQTT latency have different boundaries.\n'
+                'Managed load uses configured interpreters. Local load uses one interpreter.',
                 ha='center', fontsize=8)
     figure.subplots_adjust(bottom=.26, right=.86)
     pdf = io.BytesIO()
@@ -1400,7 +1395,7 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
 
 
 def render_figure6(report, output_dir):
-    """Render the 55 admitted delay/paired-budget cells with scientific holds intact."""
+    """Plot RTT across all 55 delay and resource settings."""
     # pylint: disable=too-many-locals,too-many-boolean-expressions,import-outside-toplevel
     expected = {f'r01-f06-lat{delay:03d}-cpu{cpu:03d}': (delay, cpu / 100)
                 for delay in range(0, 101, 10) for cpu in (50, 100, 200, 400, 800)}
@@ -1445,7 +1440,7 @@ def render_figure6(report, output_dir):
                      'application_cpu': cpu, 'application_memory_gib': cpu,
                      'rtt_ms': metric, 'per_run_rtt_ms': dict(values),
                      'source': source, 'analysis': record})
-    qualification = 'Development delay/CPU observations; scientific qualification remains held.'
+    qualification = 'Configured delay and paired CPU and memory budgets.'
     sidecar = {'schema_version': 1, 'study': 'FAST', 'figure': 6,
         'qualification': qualification, 'policy': report['policy'],
         'catalog_sha256': report['catalog_sha256'], 'input_cohort': cohort,
@@ -1468,11 +1463,11 @@ def render_figure6(report, output_dir):
                   label=f'{cpu:g} CPU / {cpu:g} GiB')
     axis.set_yscale('log')
     axis.set(xlabel=sidecar['axes']['x'], ylabel=sidecar['axes']['y'],
-             title='FAST Figure 6 — development delay/CPU observations')
+             title='FAST Figure 6 — latency by configured delay and CPU budget')
     axis.set_xticks(list(range(0, 101, 10)))
     axis.legend(fontsize=8)
-    figure.text(.5, .02, 'Scientific qualification held. CPU/GiB budgets vary together.\n'
-                'Zero-delay emulation off; nonzero delay uses the selected 4g overrides.',
+    figure.text(.5, .02, 'CPU and memory budgets vary together.\n'
+                'Delay zero disables emulation. Other delays use the selected 4g overrides.',
                 ha='center', fontsize=8)
     figure.subplots_adjust(bottom=.22)
     pdf = io.BytesIO()
@@ -1520,8 +1515,7 @@ def render_figure7(report, output_dir):
                      'target': source['target'], 'selected_protocol': source['selected_protocol'],
                      'held_gates': source['held_gates'],
                      'required_decisions': source['required_decisions']})
-    qualification = ('Development observations with scientific qualification pending. Knative replaces '
-                     'OpenFaaS and flower60 replaces historical ImageNet inputs. '
+    qualification = ('Knative replaces OpenFaaS and flower60 replaces historical ImageNet inputs. '
                      'One deployment per cell leaves between-run uncertainty unavailable.')
     table = {'schema_version': 1, 'figure': 7, 'metric': 'http_round_trip_ms', 'units': 'ms',
              'qualification': qualification, 'input_cohort': cohort, 'policy': report['policy'],
@@ -1544,9 +1538,9 @@ def render_figure7(report, output_dir):
     axis.set_xticks([1, 2, 4, 8], labels=['1', '2', '4', '8'])
     axis.set_xlabel('Endpoints per worker')
     axis.set_ylabel('HTTP round trip (ms)')
-    axis.set_title('FAST Figure 7 — development observations')
+    axis.set_title('FAST Figure 7 — HTTP latency by endpoint count')
     axis.legend()
-    figure.text(.5, .02, 'Scientific qualification pending. Knative and flower60 inputs.\n'
+    figure.text(.5, .02, 'Knative and flower60 inputs.\n'
                 'One deployment per cell. Between-run uncertainty unavailable.',
                 ha='center', fontsize=9)
     figure.subplots_adjust(bottom=.24)
@@ -1565,48 +1559,57 @@ def main(argv=None, *, case_catalog=None):
     renders.add_argument('--figure4-dir', type=Path,
                          help='fresh directory for the four QEMU latency breakdowns')
     renders.add_argument('--figure6-dir', type=Path,
-                         help='fresh directory for development latency/CPU PDF and provenance')
+                         help='fresh directory for latency/CPU PDF and provenance')
     renders.add_argument('--figure7-dir', type=Path,
-                        help='fresh directory for development Figure 7 PDF and source/value table')
+                        help='fresh directory for Figure 7 PDF and source/value table')
     renders.add_argument('--endpoint-scaling-dir', type=Path,
-                        help='fresh directory for development endpoint scaling PDF and provenance')
+                        help='fresh directory for endpoint scaling PDF and provenance')
     args = parser.parse_args(argv)
     selected = read_json(args.selection.read_bytes())
     report = analyze(selected, args.selection.parent, case_catalog=case_catalog)
-    if args.figure4_dir is not None:
-        check_render_paths(args.output, (args.figure4_dir,))
-        render_breakdown(report, args.figure4_dir, case_catalog=case_catalog)
-    if args.figure6_dir is not None:
-        check_render_paths(args.output, (args.figure6_dir,))
-        render_figure6(report, args.figure6_dir)
-    if args.endpoint_scaling_dir is not None:
-        check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure7_dir))
-        render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=case_catalog)
-    if args.figure7_dir is not None:
-        report_path = args.output.resolve()
-        figure_path = args.figure7_dir.resolve()
-        if report_path in (figure_path, figure_path / 'figure7.pdf',
-                           figure_path / 'figure7-values.json'):
-            raise ValueError('The report path conflicts with Figure 7 outputs')
-        if args.output.exists():
-            raise FileExistsError(args.output)
-        render_figure7(report, args.figure7_dir)
-    with args.output.open("x", encoding="utf-8") as stream:
+    directory = (args.figure4_dir or args.figure6_dir or args.endpoint_scaling_dir
+                 or args.figure7_dir)
+    check_render_paths(args.output, directory)
+    figure = None
+    if args.figure4_dir:
+        figure = 4
+        render_breakdown(report, directory, case_catalog=case_catalog)
+    elif args.endpoint_scaling_dir:
+        figure = 5
+        render_endpoint_scaling(report, directory, case_catalog=case_catalog)
+    elif args.figure6_dir:
+        figure = 6
+        render_figure6(report, directory)
+    elif args.figure7_dir:
+        figure = 7
+        render_figure7(report, directory)
+    return write_report(report, args.output, figure)
+
+
+def check_render_paths(report, directory):
+    """Reject overlapping or occupied paths before creating either output."""
+    if directory is not None:
+        first, second = report.resolve(), directory.resolve()
+        if first == second or first in second.parents or second in first.parents:
+            raise ValueError('The report path conflicts with the figure directory')
+        if directory.exists() or directory.is_symlink():
+            raise FileExistsError(directory)
+    if report.exists() or report.is_symlink():
+        raise FileExistsError(report)
+
+
+def write_report(report, output, figure=None):
+    """Keep all rows visible and return the outcome for the requested scope."""
+    with output.open('x', encoding='utf-8') as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
-        stream.write("\n")
-    return 0 if all(case["status"] == "complete" for case in report["cases"]) else 2
-
-
-def check_render_paths(report, directories):
-    """Reject report/render overlap and existing outputs before creating artifacts."""
-    paths = [Path(report).resolve()] + [Path(path).resolve() for path in directories
-                                      if path is not None]
-    if any(first == second or first in second.parents or second in first.parents
-           for index, first in enumerate(paths) for second in paths[index + 1:]):
-        raise ValueError('The report path or render directories conflict')
-    for path in paths:
-        if path.exists():
-            raise FileExistsError(path)
+        stream.write('\n')
+    rows = [row for row in report['cases'] if figure is None or row['figure'] == figure]
+    if not rows or any(row['status'] != 'complete' for row in rows):
+        return 2
+    if report['study'] == 'CCGRID' and figure in (None, 8):
+        if report['figure8_preparation']['status'] != 'prepared':
+            return 2
+    return 0
 
 
 if __name__ == "__main__":

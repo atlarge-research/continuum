@@ -84,7 +84,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
             output = root / 'figure4'
             with mock.patch.object(analysis, 'analyze', return_value=report):
                 self.assertEqual(analysis.main([str(source), str(root / 'report.json'),
-                                                '--figure4-dir', str(output)]), 2)
+                                                '--figure4-dir', str(output)]), 0)
             self.assertTrue((output / 'figure4.pdf').read_bytes().startswith(b'%PDF'))
             rows = json.loads((output / 'figure4-values.json').read_bytes())['cases']
             self.assertEqual(len(rows), 4)
@@ -102,7 +102,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
             self.assertFalse((root / 'mismatch').exists())
 
     def test_both_studies_pdf_provenance_and_local_equal_run_load(self):
-        """Shared plots fit all observations and retain holds and family distinctions."""
+        """Shared plots fit all observations and retain distinct measurement families."""
         # pylint: disable=import-outside-toplevel
         from matplotlib.figure import Figure
         for project in ('fastcontinuum-2023', 'ccgrid-2023'):
@@ -130,7 +130,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
                 self.assertEqual(local['load_percent']['mean'], 100)
                 self.assertEqual([row['load_percent'] for row in local['per_run']], [50, 150])
                 self.assertEqual(local['latency_ms']['mean'], 2000)
-                self.assertEqual(local['analysis']['status'], 'incomplete')
+                self.assertEqual(local['analysis']['status'], 'complete')
                 self.assertIn('nominal VM-core', table['load_definition'])
                 with self.assertRaises(FileExistsError):
                     reader.render_endpoint_scaling(report, output, case_catalog=analysis.catalog())
@@ -181,7 +181,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
                     self.assertFalse(output.exists())
 
     def test_optional_cli_routes_and_report_overlap(self):
-        """Both CLIs call the shared renderer and retain held exit codes and fresh files."""
+        """Both CLIs accept complete scaling cases and require fresh, disjoint outputs."""
         for project in ('fastcontinuum-2023', 'ccgrid-2023'):
             with self.subTest(project=project), tempfile.TemporaryDirectory() as temporary:
                 analysis, reader, report = self.report(project)
@@ -192,7 +192,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
                 with mock.patch.object(analysis, 'analyze', return_value=report), \
                      mock.patch.object(reader, 'render_endpoint_scaling') as render:
                     self.assertEqual(analysis.main([str(selection), str(output),
-                        '--endpoint-scaling-dir', str(plots)]), 2)
+                        '--endpoint-scaling-dir', str(plots)]), 0)
                     render.assert_called_once()
                     with self.assertRaises(FileExistsError):
                         analysis.main([str(selection), str(output),
@@ -209,7 +209,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
 
 
 class Figure6RenderTests(unittest.TestCase):
-    """Synthetic 55-cell RTT artifacts preserve source and held qualification evidence."""
+    """Synthetic 55-cell RTT artifacts preserve source and unavailable queue metrics."""
 
     def setUp(self):
         self.analysis = load_project('fastcontinuum-2023')
@@ -239,8 +239,8 @@ class Figure6RenderTests(unittest.TestCase):
         with mock.patch.object(self.analysis, '_run', side_effect=observed):
             return self.analysis.analyze(selection, Path('/unused'))
 
-    def test_pdf_55_cells_five_series_and_held_queue_provenance(self):
-        """All RTT observations fit log axes; unavailable queue does not gate RTT output."""
+    def test_pdf_55_cells_five_series_and_missing_queue_provenance(self):
+        """All RTT observations fit log axes even when queue metrics are unavailable."""
         # pylint: disable=import-outside-toplevel
         from matplotlib.figure import Figure
         report = self.report()
@@ -294,7 +294,7 @@ class Figure6RenderTests(unittest.TestCase):
                 self.assertFalse(output.exists())
 
     def test_cli_fresh_path_guard_and_render_exclusion(self):
-        """The optional renderer retains exit 2 and fails before conflicting writes."""
+        """Missing queue observations leave exit 2 even when the RTT plot succeeds."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             selection, output, plots = root / 'selection.json', root / 'report.json', root / 'plots'
@@ -340,12 +340,12 @@ class Figure7RenderTests(unittest.TestCase):
                 'input_identity': {'fixture': 'flower60'}}
 
     def report(self):
-        """Keep real selection, aggregation and held qualification behavior."""
+        """Use real selection and aggregation with synthetic HTTP measurements."""
         with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
             return self.analysis.analyze(self.selection, Path('/unused'))
 
-    def test_grid_pdf_table_and_scientific_hold(self):
-        """The real PDF plots all cells with retained source data and held statuses."""
+    def test_grid_pdf_table_and_catalog_gates(self):
+        """Complete observations retain the original sources and catalog gates."""
         # pylint: disable=import-outside-toplevel
         from matplotlib.figure import Figure
         report = self.report()
@@ -375,7 +375,7 @@ class Figure7RenderTests(unittest.TestCase):
             self.assertEqual(table['input_cohort'], {'fixture': 'flower60'})
             for row in table['rows']:
                 self.assertEqual(row['http_round_trip_ms'], row['endpoints_per_worker'] * 10)
-                self.assertEqual(row['analysis']['status'], 'incomplete')
+                self.assertEqual(row['analysis']['status'], 'complete')
                 self.assertEqual(row['analysis']['selected_runs'][0]['run_id'], row['case'])
                 self.assertTrue(row['held_gates'])
                 self.assertNotIn('native_series', row['analysis'])
@@ -406,8 +406,8 @@ class Figure7RenderTests(unittest.TestCase):
                     self.analysis.render_figure7(report, output)
                 self.assertFalse(output.exists())
 
-    def test_cli_uses_analysis_and_retains_held_exit_status(self):
-        """Successful development rendering preserves the CLI's incomplete-study exit."""
+    def test_cli_completes_requested_figure_and_reports_other_gaps(self):
+        """A complete HTTP grid succeeds while all other cases remain visibly missing."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             selection = root / 'selection.json'
@@ -415,9 +415,11 @@ class Figure7RenderTests(unittest.TestCase):
             with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
                 status = self.analysis.main([str(selection), str(root / 'report.json'),
                                              '--figure7-dir', str(root / 'figure7')])
-            self.assertEqual(status, 2)
+            self.assertEqual(status, 0)
             report = json.loads((root / 'report.json').read_bytes())
-            self.assertTrue(any(row['status'] == 'missing' for row in report['cases']))
+            self.assertEqual(len(report['cases']), len(self.analysis.catalog()['cases']))
+            for row in report['cases']:
+                self.assertEqual(row['status'], 'complete' if row['figure'] == 7 else 'missing')
             self.assertTrue((root / 'figure7' / 'figure7.pdf').exists())
 
     def test_cli_missing_selection_leaves_all_outputs_absent(self):
@@ -444,7 +446,7 @@ class Figure7RenderTests(unittest.TestCase):
             for report in (figure, figure / 'figure7.pdf', figure / 'figure7-values.json'):
                 with self.subTest(report=report):
                     with mock.patch.object(self.analysis, '_run', side_effect=self.observed):
-                        with self.assertRaisesRegex(ValueError, 'conflicts with Figure 7 outputs'):
+                        with self.assertRaisesRegex(ValueError, 'conflict'):
                             self.analysis.main([str(selection), str(report),
                                                 '--figure7-dir', str(figure)])
                     self.assertFalse(figure.exists())

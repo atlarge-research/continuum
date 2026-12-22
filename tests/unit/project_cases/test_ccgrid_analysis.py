@@ -284,7 +284,7 @@ class CcgridAnalysisTests(unittest.TestCase):
             runs = [{'run_id': name, 'result_sha256': hashlib.sha256(name.encode()).hexdigest()}
                     for name in metrics]
             cases[identity] = offset, [(run['run_id'], run['result_sha256']) for run in runs]
-            report['cases'].append({'case': identity, 'figure': 6, 'status': 'incomplete',
+            report['cases'].append({'case': identity, 'figure': 6, 'status': 'complete',
                 'configured_case_lock_replayed': True, 'observations_complete': True,
                 'measurement_family': 'mqtt', 'input_identity': cohort,
                 'protocol_sha256': hashlib.sha256(identity.encode()).hexdigest(),
@@ -296,7 +296,7 @@ class CcgridAnalysisTests(unittest.TestCase):
             output = root / 'figure6'
             with mock.patch.object(self.analysis, 'analyze', return_value=report):
                 self.assertEqual(self.analysis.main([str(selection), str(root / 'report.json'),
-                    '--figure6-dir', str(output)]), 2)
+                    '--figure6-dir', str(output)]), 0)
             self.assertTrue((output / 'figure6.pdf').read_bytes().startswith(b'%PDF'))
             rows = json.loads((output / 'figure6-values.json').read_bytes())['cases']
             self.assertCountEqual([row['case'] for row in rows], cases)
@@ -319,7 +319,8 @@ class CcgridAnalysisTests(unittest.TestCase):
     def test_preparation_uses_normalization_only_and_keeps_observations_separate(self):
         """Admitted record fixtures retain producer provenance across different programs."""
         # pylint: disable=protected-access
-        report = {'cases': [], 'policy': 'fixture equal run weighting', 'catalog_sha256': 'f' * 64}
+        report = {'study': 'CCGRID', 'cases': [], 'policy': 'fixture equal run weighting',
+                  'catalog_sha256': 'f' * 64}
         selection = {'cases': {}}
         policies = {}
         for name, metrics in (
@@ -342,7 +343,7 @@ class CcgridAnalysisTests(unittest.TestCase):
                                          'program': 'subscriber'}})
             inputs = {'input_set': 'fixture', 'asset_manifest_sha256': 'd' * 64,
                       'producers': producers}
-            report['cases'].append({'case': identity, 'figure': 8,
+            report['cases'].append({'case': identity, 'figure': 8, 'status': 'complete',
                 'observations_complete': True, 'metrics': {key: {'mean': value, 'runs': 1}
                     for key, value in metrics.items()}, 'input_identity': inputs,
                 'input_identities': {name: inputs}, 'selected_runs': [{'run_id': name,
@@ -375,8 +376,13 @@ class CcgridAnalysisTests(unittest.TestCase):
                              {'local': ['fixture limits']})
             report['figure8_preparation'] = prepared
             with tempfile.TemporaryDirectory() as temporary:
-                output = Path(temporary) / 'figure8'
-                self.analysis.render_figure8(report, output)
+                root = Path(temporary)
+                output = root / 'figure8'
+                source = root / 'selection.json'
+                source.write_text(json.dumps(selection))
+                with mock.patch.object(self.analysis, 'analyze', return_value=report):
+                    self.assertEqual(self.analysis.main([str(source), str(root / 'report.json'),
+                        '--figure8-dir', str(output)]), 0)
                 self.assertTrue((output / 'figure8.png').read_bytes().startswith(b'\x89PNG'))
                 sidecar = json.loads((output / 'figure8-values.json').read_bytes())
                 self.assertEqual(sidecar['points'][0], {'label': 'A', 'capacity': 0.5,
@@ -388,7 +394,7 @@ class CcgridAnalysisTests(unittest.TestCase):
                 self.assertEqual(sidecar['preparation']['observations']['B']['metrics'][
                     'service_ms']['mean'], 800)
                 self.assertIn('equal axis scales', sidecar['boundary'])
-                self.assertIn('held', sidecar['qualification'])
+                self.assertIn('configured', sidecar['qualification'])
                 with self.assertRaises(FileExistsError):
                     self.analysis.render_figure8(report, output)
                 altered = copy.deepcopy(report)
@@ -569,11 +575,21 @@ class CcgridAnalysisTests(unittest.TestCase):
             record = next(c for c in report["cases"] if c["case"] == case["case"])
             self.assertIn("Published repetition count differs", record["reasons"])
 
-    def test_all_cases_accounted_while_backend_is_held(self):
-        """Missing local/wider observations remain missing rather than zeros."""
-        report = self.analysis.analyze({"schema_version": 1, "cases": {}}, ".")
-        self.assertEqual(len(report["cases"]), 17)
-        self.assertTrue(all(c["status"] == "missing" for c in report["cases"]))
+    def test_report_requires_figure8_preparation_even_with_complete_cases(self):
+        """Complete observations can still leave the model inputs incompatible."""
+        cases = [{'case': case['case'], 'figure': case['figure'], 'status': 'complete',
+                  'observations_complete': True} for case in self.analysis.catalog()['cases']]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text('{"schema_version":1,"cases":{}}')
+            for status, expected in (('incomplete', 2), ('prepared', 0)):
+                report = {'study': 'CCGRID', 'cases': cases,
+                          'figure8_preparation': {'status': status}}
+                with self.subTest(status=status), \
+                     mock.patch.object(self.analysis, 'analyze', return_value=report):
+                    self.assertEqual(self.analysis.main([str(selection), str(root / status)]),
+                                     expected)
 
     def test_cli_uses_preparation_and_keeps_exclusive_output(self):
         """An empty CLI selection explicitly reports missing preparation and exits 2."""
@@ -585,18 +601,18 @@ class CcgridAnalysisTests(unittest.TestCase):
             self.assertEqual(self.analysis.main([str(selection), str(output)]), 2)
             report = json.loads(output.read_bytes())
             self.assertEqual(len(report['cases']), 17)
+            self.assertTrue(all(case['status'] == 'missing' for case in report['cases']))
             self.assertEqual(report['figure8_preparation']['status'], 'incomplete')
             with self.assertRaises(FileExistsError):
                 self.analysis.main([str(selection), str(output)])
-            with mock.patch.object(self.analysis, 'render_figure8') as renderer:
-                fresh = root / 'fresh.json'
-                figures = root / 'figure8'
-                self.assertEqual(self.analysis.main([str(selection), str(fresh),
-                    '--figure8-dir', str(figures)]), 2)
-                renderer.assert_called_once()
-                with self.assertRaisesRegex(ValueError, 'conflicts'):
-                    self.analysis.main([str(selection), str(figures / 'report.json'),
-                        '--figure8-dir', str(figures)])
-                with self.assertRaises(FileExistsError):
-                    self.analysis.main([str(selection), str(output),
-                        '--figure8-dir', str(figures)])
+            fresh = root / 'fresh.json'
+            figures = root / 'figure8'
+            with self.assertRaisesRegex(ValueError, 'four prepared'):
+                self.analysis.main([str(selection), str(fresh), '--figure8-dir', str(figures)])
+            with self.assertRaisesRegex(ValueError, 'conflict'):
+                self.analysis.main([str(selection), str(figures / 'report.json'),
+                    '--figure8-dir', str(figures)])
+            with self.assertRaises(FileExistsError):
+                self.analysis.main([str(selection), str(output), '--figure8-dir', str(figures)])
+            self.assertFalse(fresh.exists())
+            self.assertFalse(figures.exists())

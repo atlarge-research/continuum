@@ -2,11 +2,13 @@
 
 [Source and YAML](../../projects/fastcontinuum-2023) · [Paper](https://atlarge-research.com/pdfs/2023-fastcontinuum-continuum.pdf) · [Citation](README.md#citation) · [Study requirements](../development/reproduction_inventory.md) · [Progress](../rework_kickoff.md) · [Development evidence](../development/rework_release_handoff.md#fast-and-ccgrid)
 
-The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF, measurement plan, source catalog and 80 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained configuration bytes. Recover a literal input with `git show 6879a42630a9f1d4ea6904c3236d93b5febb3e9f:configuration/experiment_provider/qemu_cloud.cfg`, substituting the case’s `source`. Original 2023 binary, image and output provenance remains open. All entries keep `runtime_ready: false`. The YAML files are operator templates.
+The [catalog](../../projects/fastcontinuum-2023/cases.json) binds the paper PDF, measurement plan, source catalog and 80 workflows to historical (`6879a42630a9f1d4ea6904c3236d93b5febb3e9f`) and maintained configuration bytes. Recover a literal input with `git show 6879a42630a9f1d4ea6904c3236d93b5febb3e9f:configuration/experiment_provider/qemu_cloud.cfg`, substituting the case’s `source`. Original 2023 binary, image and output provenance remains open. The YAML files are operator templates. The catalog’s `runtime_ready: false` and `held_gates` record limits on physical qualification.
 
 ## Run the offline reader
 
-From the repository root, use a fresh report path. An empty selection `{"schema_version": 1, "cases": {}}` reports 80 missing cases. Exit 2 means missing or held cases, even after a successful development render. Choose at most one render option below, with a fresh directory under an existing parent separate from the report. [CCGRID](ccgrid-2023.md) imports the same reader.
+From the repository root, choose a fresh report path. For a plot, choose one render option below and a fresh directory under an existing parent separate from the report. [CCGRID](ccgrid-2023.md) uses the same reader.
+
+The report lists every case. `complete` means the selected observations are available and passed the reader’s checks. Check physical placement, applied limits and links separately. The CLI returns 0 for a successfully rendered figure with complete observations for its cases. Without a figure it checks the full catalog. Missing or incomplete cases in scope give exit 2 on a written report. For example, `{"schema_version": 1, "cases": {}}` reports 80 missing cases. Each renderer also requires the specific metrics listed below. If a render fails before writing the report, rerun without the render option to inspect the reasons.
 
 ```sh
 PYTHONPATH=. python3 -B projects/fastcontinuum-2023/analysis.py selection.json report.json
@@ -148,7 +150,7 @@ The 55 `r01-f06-lat{000,010,…,100}-cpu{050,100,200,400,800}.yaml` cases use a 
 
 Select a [generated input](#prepare-a-private-deployment) with zero delay for the unshaped case. Disable both emulation and netperf for that case. At positive delay, enable netperf and 4g with cloud–endpoint one-way delay in both directions, jitter one tenth of delay and 7.21 Mbit/s. Verify routing even without shaping. Check the [inventory](../development/rework_release_handoff.md#fast-and-ccgrid) before selecting more cells.
 
-Use `--figure6-dir /path/to/fresh/figure6` for `LatencyCPUVariation_development.pdf` and JSON provenance. Require all 55, one MQTT cohort, authenticated lock replay including topology, process count and assignments, and complete positive finite `rtt_ms`. Keep load and selected queue measurements. Missing queue data leaves RTT renderable. Plot delay against log RTT for the paired budgets. CPU and memory vary together.
+Use `--figure6-dir /path/to/fresh/figure6` for `LatencyCPUVariation_development.pdf` and JSON provenance. Require all 55, one MQTT cohort, authenticated lock replay including topology, process count and assignments, and complete positive finite `rtt_ms`. Keep load and selected queue measurements. If selected queue data is missing, the CLI still writes the RTT plot and returns 2. Plot delay against log RTT for the paired budgets. CPU and memory vary together.
 
 ## Figure 7 prospective protocol
 

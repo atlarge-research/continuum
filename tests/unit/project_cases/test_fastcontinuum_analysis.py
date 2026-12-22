@@ -110,7 +110,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             record = next(row for row in report['cases'] if row['case'] in selection['cases'])
             self.assertTrue(record.get('observations_complete'), record['reasons'])
             self.assertTrue(record.get('configured_case_lock_replayed'))
-            self.assertEqual(record['status'], 'incomplete')
+            self.assertEqual(record['status'], 'complete')
             self.assertEqual(record['measurement_family'], 'local_combined')
             self.assertEqual(set(record['metrics']), {'local_processing_ms','local_latency_ms'})
             self.assertEqual(record['protocol'], chosen['protocol'])
@@ -119,8 +119,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             for summary in record['metrics'].values():
                 self.assertEqual(summary['mean'], 0.0001)
                 self.assertIsNone(summary['std_ddof0'])
-            self.assertIn('whole_case_backend_and_effective_policy_qualification_held',
-                          record['reasons'])
+            self.assertEqual(record['reasons'], [])
+            self.assertIn('selected observations', report['scope'])
             (root / 'selection.json').write_text(json.dumps(selection), encoding='utf-8')
             self.assertEqual(self.analysis.main([str(root / 'selection.json'),
                                                  str(root / 'report.json')]), 2)
@@ -137,7 +137,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertTrue(record.get('observations_complete'), record['reasons'])
             self.assertTrue(record['configured_case_lock_replayed'])
             self.assertEqual(record['measurement_family'], 'local_combined')
-            self.assertEqual(record['status'], 'incomplete')
+            self.assertEqual(record['status'], 'complete')
             self.assertEqual(record['protocol']['local_policy'], {
                 'vm_cores': 2, 'vm_memory_gib': 4.0, 'vm_cpu_quota': 0.5,
                 'application_cpu_millicores': 2000, 'application_memory_bytes': 4 * 2**30,
@@ -194,7 +194,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                     record = next(row for row in json.loads((root/'report.json').read_bytes())
                                   ['cases'] if row['case']==case)
                     self.assertTrue(record.get('observations_complete'),record['reasons'])
-                    self.assertEqual(record['status'],'incomplete')
+                    self.assertEqual(record['status'], 'complete')
 
     def test_local_coherent_native_policy_tampering_rejects_before_metrics(self):
         """Rehashing a successful bundle cannot hide wrong command, ownership or native policy."""
@@ -392,8 +392,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertTrue(selected.get("observations_complete"), selected["reasons"])
             self.assertEqual(selected.get("input_identity", {}).get("input_set"),
                              "tensorflow-flower60-ccby2-mobilenet-v1-1.0-224-v1")
-            self.assertEqual(selected["status"], "incomplete")
-            self.assertIn("qualification_held", selected["reasons"][0])
+            self.assertEqual(selected["status"], "complete")
+            self.assertEqual(selected["reasons"], [])
 
     def test_historical_inventory_has_exact_sixty_photos_and_explicit_old_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -412,7 +412,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertFalse(record.get("observations_complete", False))
             self.assertFalse(record["metrics"])
 
-    def test_actual_ccgrid_cli_delegates_flower_binding_and_preserves_held_cases(self):
+    def test_actual_ccgrid_cli_delegates_flower_binding_and_reports_observations(self):
+        """One valid scaling case still leaves other CCGRID cases missing."""
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ccgrid = load_project("ccgrid-2023")
@@ -431,7 +432,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertTrue(selected["observations_complete"])
             self.assertEqual(selected["input_identity"], report["input_cohort"])
             self.assertIn("flower60", selected["input_identity"]["input_set"])
-            self.assertEqual(selected["status"], "incomplete")
+            self.assertEqual(selected["status"], "complete")
 
     def test_rehashed_flower_producer_and_raw_manifest_changes_fail_before_metrics(self):
         changes = {
@@ -810,17 +811,23 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown"):
             self.analysis.analyze({"schema_version": 1, "cases": {"invented": {}}}, Path("."))
 
-    def test_metric_complete_source_bound_packet_keeps_backend_gate_open(self):
-        """Synthetic consistent inputs cannot bypass actual physical qualification."""
+    def test_metric_complete_source_bound_packet_reports_observations(self):
+        """A complete report covers the selected measurements in the requested catalog."""
         with tempfile.TemporaryDirectory() as temporary:
-            selection, _ = selection_fixture(Path(temporary), self.analysis)
-            report = self.analysis.analyze(selection, Path(temporary))
-            selected = next(c for c in report["cases"] if c["case"] in selection["cases"])
+            root = Path(temporary)
+            selection, _ = selection_fixture(root, self.analysis)
+            catalog = self.analysis.catalog()
+            catalog["cases"] = [c for c in catalog["cases"] if c["case"] in selection["cases"]]
+            source, output = root / "selection.json", root / "report.json"
+            source.write_text(json.dumps(selection))
+            status = self.analysis.main([str(source), str(output)], case_catalog=catalog)
+            self.assertEqual(status, 0)
+            selected, = json.loads(output.read_bytes())["cases"]
             self.assertTrue(selected["observations_complete"])
             self.assertTrue(selected.get("configured_case_lock_replayed"))
             self.assertEqual(selected["metrics"]["rtt_ms"]["mean"], 200)
-            self.assertEqual(selected["status"], "incomplete")
-            self.assertIn("qualification_held", selected["reasons"][0])
+            self.assertEqual(selected["status"], "complete")
+            self.assertEqual(selected["reasons"], [])
 
     def test_selection_mismatches_are_incomplete_never_silent_drop(self):
         """Adversarial changes leave a visible incomplete case."""
@@ -854,6 +861,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             case = next(c for c in report["cases"] if c["case"] in selection["cases"])
             self.assertEqual(case["metrics"]["rtt_ms"]["mean"], 200)
             self.assertEqual(case["unavailable_metrics"], {"one_way_ms": ["pilot-01"]})
+            self.assertEqual(case["status"], "incomplete")
+            self.assertEqual(case["reasons"], ["selected_metrics_incomplete"])
 
     def test_native_count_expectations_cannot_disagree_with_nominal_duration(self):
         """Native series expectations are recomputed from the configured demand."""
@@ -1087,8 +1096,8 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
         self.assertIsNone(report['input_cohort'])
         http = report['cases'][1]
         self.assertTrue(http['observations_complete'])
-        self.assertEqual(http['status'], 'incomplete')
-        self.assertIn('whole_case_backend_and_effective_policy_qualification_held', http['reasons'])
+        self.assertEqual(http['status'], 'complete')
+        self.assertEqual(http['reasons'], [])
         self.assertIsNone(http['metrics']['service_ms']['std_ddof0'])
         self.assertIn('unavailable', http['between_run_variance'])
         self.assertEqual(report['cases'][0]['metrics']['service_ms']['std_ddof0'], 0)

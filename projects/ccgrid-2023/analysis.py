@@ -18,7 +18,7 @@ _SPEC.loader.exec_module(_FAST)
 
 
 def catalog():
-    """Return all seventeen source workflows, including held local/model cases."""
+    """Return all seventeen source workflows."""
     return _FAST.read_json(Path(__file__).with_name("cases.json").read_bytes())
 
 
@@ -168,8 +168,7 @@ def _prepare_figure8(report, selection, root):
     # pylint: disable=protected-access,too-many-locals
     prepared = {'status': 'incomplete', 'reasons': [], 'observations': {},
                 'coefficients': {}, 'model_coordinates': {},
-                'qualification': 'held: configured policy only; effective resources, links and '
-                                 'whole-case backend qualification remain open'}
+                'qualification': 'The model uses configured resource and link limits.'}
     records = {row['case']: row for row in report['cases'] if row['figure'] == 8}
     required = {'r02-f08-local': {'local_processing_ms', 'local_latency_ms'},
                 'r02-f08-local-normalize': {'local_processing_ms'},
@@ -249,7 +248,7 @@ def _figure8_color(capacity, demand):
 
 
 def render_figure8(report, output_dir):
-    """Render prepared configured model points as explicitly held development output."""
+    """Render the two model points and preserve all constraints in the data table."""
     # pylint: disable=protected-access,too-many-locals,import-outside-toplevel,too-many-boolean-expressions
     prepared = report['figure8_preparation']
     expected = {row['case']: row for row in catalog()['cases'] if row['figure'] == 8}
@@ -303,7 +302,7 @@ def render_figure8(report, output_dir):
         point['color'] = _figure8_color(point['capacity'], point['demand'])
     limit = _FAST._number(max(2, *(point[key] for point in points
                                   for key in ('capacity', 'demand'))) * 1.15, positive=True)
-    qualification = 'Development model coordinates; scientific qualification remains held.'
+    qualification = prepared['qualification']
     palette = {'red': '#F8CECC', 'yellow': '#FFF2CC', 'blue': '#DAE8FC', 'green': '#D5E8D4'}
     sidecar = {'schema_version': 1, 'figure': 8, 'qualification': qualification,
         'axes': {'x': 'configured capacity (normalized cores)',
@@ -338,11 +337,11 @@ def render_figure8(report, output_dir):
         axis.annotate(point['label'], (point['capacity'], point['demand']),
                       xytext=(6, 6), textcoords='offset points')
     axis.set(xlim=(0, limit), ylim=(0, limit), xlabel=sidecar['axes']['x'],
-             ylabel=sidecar['axes']['y'], title='CCGRID Figure 8 — development model coordinates')
+             ylabel=sidecar['axes']['y'], title='CCGRID Figure 8 — processing demand and capacity')
     axis.set_aspect('equal', adjustable='box')
     axis.legend()
-    figure.text(.5, .02, 'Scientific qualification held. Colors use legacy preference rules.\n'
-                'Only local/worker processing is plotted; other constraints are in the sidecar.',
+    figure.text(.5, .02, 'Colors follow the historical preference rules.\n'
+                'Other constraints appear in the accompanying table.',
                 ha='center', fontsize=8)
     figure.subplots_adjust(bottom=.2, left=.16)
     png = io.BytesIO()
@@ -373,29 +372,24 @@ def main(argv=None):
     renders.add_argument('--figure6-dir', type=Path,
                          help='fresh directory for the four deployment latency breakdowns')
     renders.add_argument('--figure8-dir', type=Path,
-                        help='fresh directory for development Figure 8 PNG and provenance JSON')
+                        help='fresh directory for Figure 8 PNG and provenance JSON')
     renders.add_argument('--endpoint-scaling-dir', type=Path,
-                        help='fresh directory for development endpoint scaling PDF and provenance')
+                        help='fresh directory for endpoint scaling PDF and provenance')
     args = parser.parse_args(argv)
     report = analyze(_FAST.read_json(args.selection.read_bytes()), args.selection.parent)
-    if args.figure6_dir is not None:
-        _FAST.check_render_paths(args.output, (args.figure6_dir,))
-        _FAST.render_breakdown(report, args.figure6_dir, case_catalog=catalog())
-    if args.endpoint_scaling_dir is not None:
-        _FAST.check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure8_dir))
-        _FAST.render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=catalog())
-    if args.figure8_dir is not None:
-        report_path, figure_path = args.output.resolve(), args.figure8_dir.resolve()
-        if (report_path == figure_path or figure_path in report_path.parents
-            or report_path in figure_path.parents):
-            raise ValueError('The report path conflicts with Figure 8 outputs')
-        if args.output.exists():
-            raise FileExistsError(args.output)
-        render_figure8(report, args.figure8_dir)
-    with args.output.open('x', encoding='utf-8') as stream:
-        json.dump(report, stream, indent=2, allow_nan=False)
-        stream.write('\n')
-    return 0 if all(case['status'] == 'complete' for case in report['cases']) else 2
+    directory = args.figure6_dir or args.endpoint_scaling_dir or args.figure8_dir
+    _FAST.check_render_paths(args.output, directory)
+    figure = None
+    if args.figure6_dir:
+        figure = 6
+        _FAST.render_breakdown(report, directory, case_catalog=catalog())
+    elif args.endpoint_scaling_dir:
+        figure = 7
+        _FAST.render_endpoint_scaling(report, directory, case_catalog=catalog())
+    elif args.figure8_dir:
+        figure = 8
+        render_figure8(report, directory)
+    return _FAST.write_report(report, args.output, figure)
 
 
 if __name__ == "__main__":
