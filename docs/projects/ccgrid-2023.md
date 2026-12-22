@@ -51,7 +51,7 @@ PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.j
 
 ## Figure 8 model inputs
 
-Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs, disable netperf and verify the loaded 8 Mbit/s policy before any comparison with Figure 7. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../development/rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Effective policy, clocks, coefficients, backend and scientific qualification remain open.
+Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs, disable netperf and verify the loaded 8 Mbit/s policy before any comparison with Figure 7. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../development/rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Verify the effective policy, coefficients and backend. Figure 8 uses no one-way timing.
 
 | Input | Archived source | Selected VM and workload policy |
 | --- | --- | --- |

@@ -4,6 +4,14 @@ Continuum provisions cloud, edge and endpoint resources, installs software and b
 
 [Documentation index](docs/README.md) · [Current work](docs/rework_kickoff.md#current-position)
 
+## Continuum 1.0
+
+Build a simple, maintainable framework that researchers and students can use independently. Keep reusable execution, project-specific analysis and development tooling separate. Use the original methods and standard tools to run the [selected cases](docs/development/reproduction_inventory.md) and regenerate outputs from new data. Explain differences and limitations. Matching published values, trends or conclusions and improving the methods are outside scope.
+
+Use representative development runs and reuse applicable evidence. Preserve agreed coverage, explicit repetitions, safety, cleanup, regressions and formal release acceptance. Require explicit maintainer approval for substantial new criteria, research goals or qualification work. A plan, test or review cannot create these obligations. Apply the [engineering principles](docs/development/rework_plan_stack.md#locked-boundaries) to reviews as well as implementation.
+
+Move on when the feature works for the agreed purpose, relevant tests pass and evidence and documentation support the claim. Reopen it only for an actual defect, regression, changed dependency, integration problem or explicit scope change.
+
 ## Start with the rework plan
 
 Resume from this checkout’s tracked [rework plan](docs/rework_kickoff.md). Old session notes and dated receipts provide historical evidence only. They cannot assign work or renew approvals.
@@ -21,7 +29,7 @@ In the feature commit, replace the matching plan row’s result with the check, 
 
 ## MCS physical validation
 
-The user grants standing approval to run task-relevant physical validation on the group's MCS cluster whenever the user has authorized a time budget for the task. A general task time budget qualifies. Within that budget, proceed with normal-user preflights, test workloads and cleanup of guests created by those tests without asking again. Record the hosts, source revision, exclusive runtime roots, address allocation and ownership checks before launch. Preserve unrelated workloads and evidence. Honor any narrower task constraint and any required platform approval. Operations outside the test allocation, privilege changes, shared service changes, cloud spending, publication and merging require separate authority. Follow the [physical-host runner guide](docs/guides/smoke_runner_isolation.md).
+The user grants standing approval to run task-relevant physical validation on the group's MCS cluster whenever the user has authorized a time budget for the task. A general task time budget qualifies. Within that budget, proceed with normal-user preflights, test workloads and cleanup of guests created by those tests without asking again. Record the hosts, source revision, exclusive runtime roots, address allocation and ownership checks before launch. Preserve unrelated workloads and evidence. Honor any narrower task constraint and any required platform approval. Operations outside the test allocation, privilege changes, shared service changes, cloud spending, publication and merging require separate authority. Plan [host selection and setup](docs/guides/smoke_runner_isolation.md#planning-physical-runs-on-mcs) proactively. Run independent work across projects in parallel by default when safe and useful. Keep physical coordination, integration, quality checks and commits with the coordinating agent.
 
 For this merge, the coordinating agent assigns and records non-overlapping static MCS guest and base address blocks across the shared network using the existing allocation records, configurations and admission receipts. Check inventory, ARP and ping proportionally and fail on detected conflicts. Missing ping responses alone provide insufficient availability evidence. Continuum consumes explicit configuration and preserves deterministic mapping. Keep address discovery, pool searching and distributed allocation outside Continuum. Cloud addresses come from the provider.
 
