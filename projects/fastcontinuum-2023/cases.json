@@ -154,6 +154,7 @@
     },
     {
       "case": "r01-f04-qemu-endpoint",
+      "backend": "local_combined",
       "source": "configuration/experiment_provider/qemu_endpoint.cfg",
       "study": "FAST",
       "figure": 4,

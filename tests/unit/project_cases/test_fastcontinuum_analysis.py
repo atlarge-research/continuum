@@ -125,9 +125,39 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
             self.assertEqual(self.analysis.main([str(root / 'selection.json'),
                                                  str(root / 'report.json')]), 2)
 
+    def test_figure4_endpoint_replays_combined_measurements(self):
+        """One unpinned endpoint supplies distinct local series, with qualification held."""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            identity = 'r01-f04-qemu-endpoint'
+            selection, chosen, _directory = local_selection_fixture(
+                root, self.analysis, case_id=identity)
+            report = self.analysis.analyze(selection, root)
+            record = next(row for row in report['cases'] if row['case'] == identity)
+            self.assertTrue(record.get('observations_complete'), record['reasons'])
+            self.assertTrue(record['configured_case_lock_replayed'])
+            self.assertEqual(record['measurement_family'], 'local_combined')
+            self.assertEqual(record['status'], 'incomplete')
+            self.assertEqual(record['protocol']['local_policy'], {
+                'vm_cores': 2, 'vm_memory_gib': 4.0, 'vm_cpu_quota': 0.5,
+                'application_cpu_millicores': 2000, 'application_memory_bytes': 4 * 2**30,
+                'cpu_pin': False, 'guest_release': '22.04', 'network_emulation': False,
+                'wireless_preset': '4g', 'netperf': False, 'frequency_hz': 3,
+                'duration_seconds': 300})
+            run_id = chosen['runs'][0]['run_id']
+            self.assertEqual(set(record['metrics']), {'local_processing_ms', 'local_latency_ms'})
+            for metric, summary in record['metrics'].items():
+                series = record['native_series'][run_id]['combined'][metric]
+                self.assertEqual((series['raw_count'], series['retained_count']), (900, 765))
+                self.assertEqual(summary['mean'], 0.0001)
+                self.assertIsNone(summary['std_ddof0'])
+
     def test_local_source_policy_differences_cannot_inherit_development_acceptance(self):
-        """The f05 source requires pinning, emulation and its exact VM budget."""
-        changes = ({'pin':False}, {'emulation':False}, {'memory':2.0}, {'quota':1.0})
+        """Figures 4 and 5 require their own case, pinning, emulation and VM budgets."""
+        endpoint = 'r01-f04-qemu-endpoint'
+        changes = ({'pin':False}, {'emulation':False}, {'memory':2.0}, {'quota':1.0},
+                   {'case_id': endpoint, 'pin': True}, {'case_id': endpoint, 'emulation': True},
+                   {'case_id': endpoint, 'benchmark_id': 'r01-f05-endpoint-local'})
         with tempfile.TemporaryDirectory() as temporary:
             for index, options in enumerate(changes):
                 with self.subTest(options=options):
@@ -138,6 +168,7 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                     report = self.analysis.analyze(selected, root)
                     record = next(row for row in report['cases'] if row['case'] in selected['cases'])
                     self.assertFalse(record.get('observations_complete', False))
+                    self.assertFalse(record['metrics'])
                     self.assertTrue(any('source' in reason for reason in record['reasons']),
                                     record['reasons'])
 

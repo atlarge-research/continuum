@@ -95,6 +95,8 @@ Disable CPU pinning. Use 300 seconds, one application per worker and 2-vCPU/4-Gi
 | [Mist](../../projects/fastcontinuum-2023/r01-f04-qemu-mist.yaml) | 4, 8, 24 | Two 2-vCPU/8-GiB processing endpoints, explicit pairs 1→3 and 2→4. Docker 1.5 CPUs/7.5 GiB. Keep `application_worker_processes: 2` per worker for historical `CPU_THREADS` and `worker_processes: 4` in the protocol. 900 per pair at 3 Hz. |
 | [Local](../../projects/fastcontinuum-2023/r01-f04-qemu-endpoint.yaml) | 1, 2, 4 | One combined container, `CPU_THREADS=2`, network mode `none`, emulation disabled. 900 local records at 3 Hz. |
 
+For local select `local_processing_ms` and `local_latency_ms` with the `combined` image. Use the [local policy](#figure-5-endpoint-scaling-inputs) format with 2 vCPUs, 4.0 GiB, 2,000 millicores, 4,294,967,296 application bytes and 3 Hz. Set `cpu_pin`, `network_emulation` and `netperf` to false. The reader checks the Figure 4 input and trims each series independently. Report the observed rate separately from the requested 3 Hz.
+
 Edge and Mist use the paper’s two senders despite four archived. Keep cloud–endpoint 45 ±5 ms at 7.5 Mbit/s, edge–endpoint and both directions of Mist pairs 7.5 ±2.5 ms at 7.21 Mbit/s. Other directed profiles follow 4g. Preserve differences between Docker GiB and Job MiB. For grouped stock MQTT retain `worker.<vm_id>` evidence, `subscriber.<vm_id>` components, `groups.json`, per-worker counts and original CSV block order. Legacy single-worker results use `subscriber`. Brokers precede all publisher starts. Sequential starts under a shared deadline establish no synchronized load.
 
 ## Figure 5 endpoint scaling inputs

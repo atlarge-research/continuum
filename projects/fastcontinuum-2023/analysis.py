@@ -546,7 +546,7 @@ def _local_case_settings(directory, result, case, selected):
     """Replay declared local policy and each literal source setting without physical promotion."""
     # Keep the complete fixed ownership/policy predicates visible, as in the native executor.
     # pylint: disable=too-many-locals,too-many-boolean-expressions
-    if _endpoint_scaling(case):
+    if _uses_configured_lock(case):
         experiment, plan = _configured_case_lock(directory, result, case, None)
     else:
         experiment, plan = _case_lock(directory, result)
@@ -744,6 +744,11 @@ def _endpoint_scaling(case):
     return (case.get('study'), case.get('figure')) in {('FAST', 5), ('CCGRID', 7)}
 
 
+def _uses_configured_lock(case):
+    return (_endpoint_scaling(case) or case['case'] == 'r01-f04-qemu-endpoint'
+            or (case['study'] == 'FAST' and case['figure'] == 6))
+
+
 def _processes_match(protocol, options):
     processes = protocol.get('worker_processes')
     return type(processes) is int and processes == max(1, int(options['application_worker_cpu']))
@@ -754,7 +759,7 @@ def _configured_case_lock(directory, result, case, protocol):
     # pylint: disable=too-many-locals,too-many-boolean-expressions,protected-access
     scaling = _endpoint_scaling(case)
     local = case.get('backend') == 'local_combined'
-    label = 'Endpoint scaling' if scaling else 'Figure 6'
+    label = 'Endpoint scaling' if scaling else f"Figure {case['figure']}"
     identity = case['case'].replace('r02-f07-', 'r01-f05-')
     experiment, plan = _case_lock(directory, result)
     selected = yaml.safe_load(experiment_bytes(identity))
@@ -762,14 +767,14 @@ def _configured_case_lock(directory, result, case, protocol):
     wanted = selected['infrastructure']['network']
     if (provider.descriptor.name != 'qemu'
         or any(provider.config.get(key) != value for key, value in {
-            'guest_release': '22.04', 'cpu_pin': True, 'delete_on_exit': True,
+            'guest_release': '22.04', 'cpu_pin': case['figure'] != 4, 'delete_on_exit': True,
             'netperf': wanted['emulation'] and not local}.items())
         or run.targets != ('infrastructure', 'software', 'benchmark')
         or run.prepare_for_resume or run.required_prior_phase is not None
         or run.registry_refresh != selected['run']['registry_refresh']
         or experiment.benchmark is None or experiment.benchmark.id != identity
         or result['procedure_id'] != 'image_classification'):
-        raise ValueError(f'{label} source requires its pinned fresh Jammy QEMU case')
+        raise ValueError(f'{label} source requires its configured fresh Jammy QEMU case')
     target = selected['benchmark']['assign_to']['match']['cluster']
     storage = {'storage_read_mbps': 0, 'storage_write_mbps': 0}
     expected = [(cluster['id'] == target, cluster['tier'], {**storage, **vms['spec']})
@@ -838,8 +843,7 @@ def _run(root, selection, protocol, metrics, case):
     for key in ("resolved_inputs", "placements", "observed_images"):
         if canonical_json(result[key]) != canonical_json(protocol[key]):
             raise ValueError(f"Selected protocol differs: {key}")
-    configured = _endpoint_scaling(case) or (
-        case.get('study') == 'FAST' and case.get('figure') == 6)
+    configured = _uses_configured_lock(case)
     if configured:
         placements = result["placements"]
         if (len({row["runtime_node"] for row in placements}) != len(placements)
@@ -1030,7 +1034,7 @@ def analyze(selection, root, *, case_catalog=None):
                 record['configured_case_lock_replayed'] = matched
                 if not matched:
                     record['reasons'].append('scaling_interpreter_count_differs')
-            elif case['study'] == 'FAST' and case['figure'] == 6:
+            elif _uses_configured_lock(case):
                 record['configured_case_lock_replayed'] = True
             record["selected_runs"] = [{key: run[key] for key in
                                         ("run_id", "directory", "result_sha256", "evidence")}

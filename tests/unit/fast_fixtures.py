@@ -38,11 +38,12 @@ def scaling_documents(case_id):
     name = case_id.replace('r02-f07-', 'r01-f05-')
     experiment = yaml.safe_load(load_project('fastcontinuum-2023').experiment_bytes(name))
     experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
-    local = name.endswith('-local')
+    local = name.endswith('-local') or name == 'r01-f04-qemu-endpoint'
     edge = '-edge-' in name
     environment.update(schema_version=1, kind='ContinuumEnvironment')
     environment['provider']['config'].update(
-        cpu_pin=True, guest_release='22.04', delete_on_exit=True, netperf=not local)
+        cpu_pin=name != 'r01-f04-qemu-endpoint', guest_release='22.04',
+        delete_on_exit=True, netperf=not local)
     software.update(schema_version=1, kind='ContinuumSoftware')
     modules = software['software']['modules']
     modules[-1]['assign_to'] = {'match': {'cluster': 'endpoint-1'}}
@@ -356,7 +357,8 @@ def combined_producer_fixture(root):
 
 
 def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
-                            pin=True, emulation=True, memory=1.0, quota=0.5, token='b' * 32):
+                            pin=None, emulation=None, memory=None, quota=0.5, token='b' * 32,
+                            benchmark_id=None):
     """Create a real owned lifecycle bundle over fake transport, without host or binary inputs."""
     # Reuse the existing transport fixtures without coupling collection-time module imports.
     # pylint: disable=too-many-locals,import-outside-toplevel
@@ -364,7 +366,7 @@ def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
     from tests.unit import test_paired_image_classification as paired_fixture
     from tests.unit.test_local_image_classification import LocalDockerTranscript
     run, _images = combined_producer_fixture(root)
-    if case_id.endswith('-endpoint-local'):
+    if case_id.endswith('-endpoint-local') or case_id == 'r01-f04-qemu-endpoint':
         documents = scaling_documents(case_id)
     else:
         prepared = paired_fixture.prepared_pair(local=True)
@@ -374,11 +376,21 @@ def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
         documents[0]['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
         documents[0]['benchmark']['config'].update(
             application_endpoint_cpu=quota, application_endpoint_memory=quota)
+        documents[1]['provider']['config']['cpu_pin'] = True
     experiment, environment, _software = documents
-    environment['provider']['config'].update(cpu_pin=pin, guest_release='22.04', netperf=False)
-    experiment['infrastructure']['network']['emulation'] = emulation
-    experiment['infrastructure']['clusters'][0]['resources']['vms']['spec'].update(
-        memory_gb=memory, cpu_quota=quota)
+    provider = environment['provider']['config']
+    network = experiment['infrastructure']['network']
+    spec = experiment['infrastructure']['clusters'][0]['resources']['vms']['spec']
+    provider.update(guest_release='22.04', netperf=False)
+    if pin is not None:
+        provider['cpu_pin'] = pin
+    if emulation is not None:
+        network['emulation'] = emulation
+    if memory is not None:
+        spec['memory_gb'] = memory
+    spec['cpu_quota'] = quota
+    if benchmark_id is not None:
+        experiment['benchmark']['id'] = benchmark_id
     config = experiment['benchmark']['config']
     prepared = prepare_documents(root, documents)
     deployment, staged, forwards = paired_fixture.deployment_inputs(prepared)
@@ -400,11 +412,13 @@ def local_selection_fixture(root, analysis, *, case_id='r01-f05-endpoint-local',
         lambda observed: observed.update(image={key:image[key] for key in
                                                 ('manifest_digest', 'config_digest')}))
     case = next(value for value in analysis.catalog()['cases'] if value['case'] == case_id)
-    policy = {'vm_cores':1, 'vm_memory_gib':memory, 'vm_cpu_quota':quota,
+    policy = {'vm_cores':spec['cores'], 'vm_memory_gib':float(spec['memory_gb']),
+              'vm_cpu_quota':quota,
               'application_cpu_millicores':int(config['application_endpoint_cpu'] * 1000),
               'application_memory_bytes':int(config['application_endpoint_memory'] * 2**30),
-              'cpu_pin':pin,
-              'guest_release':'22.04', 'network_emulation':emulation, 'wireless_preset':'4g',
+              'cpu_pin':provider['cpu_pin'],
+              'guest_release':'22.04', 'network_emulation':network['emulation'],
+              'wireless_preset':network['wireless_preset'],
               'netperf':False, 'frequency_hz':config['frequency'],
               'duration_seconds':config['duration']}
     protocol = {'case':case_id, 'source_sha256':case['current_source_SHA256'],
