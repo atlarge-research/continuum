@@ -1,0 +1,544 @@
+--- a/src/libcrun/handlers/wamr.c
++++ b/src/libcrun/handlers/wamr.c
+@@ -32,7 +32,9 @@
+ #include <assert.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <time.h>
++#include <pthread.h>
+ 
+ #ifdef HAVE_DLOPEN
+ #  include <dlfcn.h>
+@@ -83,297 +85,243 @@
+   return 0;
+ }
+ 
+-// Function to read a WebAssembly binary file into a buffer
+-char *read_wasm_binary_to_buffer(const char *pathname, uint32_t *size) {
++static uint8_t *
++read_wasm_binary_to_buffer (const char *pathname, uint32_t *size)
++{
+   struct timespec ts;
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0005 read_wasm_binary_to_buffer:start pathname=", pathname, ts);
+-
+-    FILE *file;
+-    char *buffer;
+-    size_t file_size;
+-
+-    // Open the file in binary mode
+-    file = fopen(pathname, "rb");
+-    if (!file) {
+-        error (EXIT_FAILURE, 0, "Failed to open file");
+-        return NULL;
+-    }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0006 read_wasm_binary_to_buffer:fopen:done id=", "a", ts);
+-
+-    // Seek to the end of the file to determine the size
+-    fseek(file, 0, SEEK_END);
+-    file_size = ftell(file);
+-    fseek(file, 0, SEEK_SET);
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  char str[500];
+-  sprintf(str, "%ld", file_size);
+-  log_message("[CONTINUUM]2 0007 read_wasm_binary_to_buffer:fseek:done size=", str, ts);
+-
+-    // Allocate memory for the buffer
+-    buffer = (char *)malloc(file_size);
+-    if (!buffer) {
+-        error (EXIT_FAILURE, 0, "Failed to allocate memory");
+-        fclose(file);
+-        return NULL;
+-    }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0008 read_wasm_binary_to_buffer:malloc:done id=", "a", ts);
+-
+-    // Read the file into the buffer
+-    if (fread(buffer, 1, file_size, file) != file_size) {
+-        error (EXIT_FAILURE, 0, "Failed to read file");
+-        free(buffer);
+-        fclose(file);
+-        return NULL;
+-    }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  //get size of the full buffer
+-  log_message("[CONTINUUM]2 0009 read_wasm_binary_to_buffer:fread:done id=", "a", ts);
+-
+-    // Close the file
+-    fclose(file);
+-
+-    // Set the size output parameter
+-    *size = file_size;
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0010 read_wasm_binary_to_buffer:done id=", "a", ts);
+-
+-    // Return the buffer
+-    return buffer;
+-}
+-
+-static int
+-libwamr_exec (void *cookie, __attribute__ ((unused)) libcrun_container_t *container, const char *pathname, char *const argv[])
++  FILE *file;
++  long file_size;
++  uint8_t *buffer;
++  char size_text[32];
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0005 read_wasm_binary_to_buffer:start pathname=",
++               (char *) pathname, ts);
++  file = fopen (pathname, "rb");
++  if (file == NULL)
++    {
++      error (0, errno, "Failed to open WebAssembly input");
++      return NULL;
++    }
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0006 read_wasm_binary_to_buffer:fopen:done id=", "a", ts);
++  if (fseek (file, 0, SEEK_END) != 0 || (file_size = ftell (file)) <= 0
++      || (uint64_t) file_size > UINT32_MAX || fseek (file, 0, SEEK_SET) != 0)
++    {
++      error (0, 0, "Invalid WebAssembly input length");
++      fclose (file);
++      return NULL;
++    }
++
++  snprintf (size_text, sizeof (size_text), "%ld", file_size);
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0007 read_wasm_binary_to_buffer:fseek:done size=", size_text, ts);
++  buffer = malloc ((size_t) file_size);
++  if (buffer == NULL)
++    {
++      error (0, errno, "Failed to allocate WebAssembly input buffer");
++      fclose (file);
++      return NULL;
++    }
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0008 read_wasm_binary_to_buffer:malloc:done id=", "a", ts);
++  if (fread (buffer, 1, (size_t) file_size, file) != (size_t) file_size)
++    {
++      error (0, 0, "Failed to read WebAssembly input");
++      free (buffer);
++      fclose (file);
++      return NULL;
++    }
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0009 read_wasm_binary_to_buffer:fread:done id=", "a", ts);
++  fclose (file);
++  *size = (uint32_t) file_size;
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0010 read_wasm_binary_to_buffer:done id=", "a", ts);
++  return buffer;
++}
++
++static int
++libwamr_exec_inner (void *cookie, libcrun_container_t *container, const char *pathname,
++              __attribute__ ((unused)) char *const argv[])
+ {
+   struct timespec ts;
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0011 libwamr_exec:start id=", "a", ts);
+-
+-  // load symbols from the shared library libiwasm.so
+-  bool (*wasm_runtime_init) ();
+-  RuntimeInitArgs init_args;
+-  bool (*wasm_runtime_full_init)(RuntimeInitArgs *init_args);
+-  wasm_module_t module;
+-  wasm_module_t (*wasm_runtime_load) (uint8_t *buf, uint32_t size, char *error_buf, uint32_t error_buf_size);
+-  wasm_module_inst_t module_inst;
+-  wasm_module_inst_t (*wasm_runtime_instantiate) (const wasm_module_t module, uint32_t default_stack_size, uint32_t host_managed_heap_size, char *error_buf, uint32_t error_buf_size);
+-  wasm_function_inst_t func;
+-  wasm_function_inst_t (*wasm_runtime_lookup_function) (wasm_module_inst_t const module_inst, const char *name);
+-  wasm_exec_env_t exec_env;
+-  wasm_exec_env_t (*wasm_runtime_create_exec_env) (wasm_module_inst_t module_inst, uint32_t stack_size);
+-  bool (*wasm_runtime_call_wasm) (wasm_exec_env_t exec_env, wasm_function_inst_t function, uint32_t argc, uint32_t argv[]);
+-  const char *(*wasm_runtime_get_exception)(wasm_module_inst_t module_inst);
+-  void (*wasm_runtime_destroy_exec_env) (wasm_exec_env_t exec_env);
+-  void (*wasm_runtime_deinstantiate) (wasm_module_inst_t module_inst);
+-  void (*wasm_runtime_unload) (wasm_module_t module);
+-  void (*wasm_runtime_destroy) ();
+-  uint32_t (*wasm_runtime_get_wasi_exit_code)(wasm_module_inst_t module_inst);
+-  bool (*wasm_application_execute_main)(wasm_module_inst_t module_inst, int32_t argc, char *argv[]);
+-  void (*wasm_runtime_set_wasi_args) (wasm_module_t module, const char *dir_list[], uint32_t dir_count, const char *map_dir_list[], uint32_t map_dir_count, const char *env[], uint32_t env_count, char *argv[], int argc);
+-
+-  wasm_runtime_init = dlsym (cookie, "wasm_runtime_init");
+-  wasm_runtime_full_init = dlsym (cookie, "wasm_runtime_full_init");
+-  wasm_runtime_load = dlsym (cookie, "wasm_runtime_load");
+-  wasm_runtime_instantiate = dlsym (cookie, "wasm_runtime_instantiate");
+-  wasm_runtime_lookup_function = dlsym (cookie, "wasm_runtime_lookup_function");
+-  wasm_runtime_create_exec_env = dlsym (cookie, "wasm_runtime_create_exec_env");
+-  wasm_runtime_call_wasm = dlsym (cookie, "wasm_runtime_call_wasm");
+-  wasm_runtime_get_exception = dlsym (cookie, "wasm_runtime_get_exception");
+-  wasm_runtime_destroy_exec_env = dlsym (cookie, "wasm_runtime_destroy_exec_env");
+-  wasm_runtime_deinstantiate = dlsym (cookie, "wasm_runtime_deinstantiate");
+-  wasm_runtime_unload = dlsym (cookie, "wasm_runtime_unload");
+-  wasm_runtime_destroy = dlsym (cookie, "wasm_runtime_destroy");
+-  wasm_runtime_get_wasi_exit_code = dlsym (cookie, "wasm_runtime_get_wasi_exit_code");
+-  wasm_application_execute_main = dlsym (cookie, "wasm_application_execute_main");
+-  wasm_runtime_set_wasi_args = dlsym (cookie, "wasm_runtime_set_wasi_args");
+-
+-  if (wasm_runtime_init == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_init symbol in `libiwasm.so`");
+-  if(wasm_runtime_full_init == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_full_init symbol in `libiwasm.so`");
+-  if (wasm_runtime_load == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_load symbol in `libiwasm.so`");
+-  if (wasm_runtime_instantiate == NULL) 
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_instantiate symbol in `libiwasm.so`");
+-  if (wasm_runtime_lookup_function == NULL)
+-    error (EXIT_FAILURE, 0, "could not find  wasm_runtime_lookup_functionsymbol in `libiwasm.so`");
+-  if (wasm_runtime_create_exec_env == NULL)
+-    error (EXIT_FAILURE, 0, "could not find  wasm_runtime_create_exec_env symbol in `libiwasm.so`");
+-  if (wasm_runtime_call_wasm == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_call_wasm symbol in `libiwasm.so`");
+-  if (wasm_runtime_get_exception == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_get_exception symbol in `libiwasm.so`");
+-  if (wasm_runtime_destroy_exec_env == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_destroy_exec_env symbol in `libiwasm.so`");
+-  if (wasm_runtime_deinstantiate == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_deinstantiate symbol in `libiwasm.so`");
+-  if (wasm_runtime_unload == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_unload symbol in `libiwasm.so`");
+-  if (wasm_runtime_destroy == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_destroy symbol in `libiwasm.so`");
+-  if (wasm_runtime_get_wasi_exit_code == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_get_wasi_exit_code symbol in `libiwasm.so`");
+-  if (wasm_application_execute_main == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_application_execute_main symbol in `libiwasm.so`");
+-  if (wasm_runtime_set_wasi_args == NULL)
+-    error (EXIT_FAILURE, 0, "could not find wasm_runtime_set_wasi_args symbol in `libiwasm.so`");
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0012 libwamr_exec:so:load:done id=", "a", ts);
+-
+-  // static char global_heap_buf[256 * 1024];
+-  // int ret;
+-  char *buffer, error_buf[128];
+-  uint32_t size, stack_size = 8096, heap_size = 8096;
+-
+-  // memset(&init_args, 0, sizeof(RuntimeInitArgs));
+-  /* initialize the wasm runtime by default configurations */
+-  if(!wasm_runtime_init()) {
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    log_message("[CONTINUUM]2 0013 libwamr_exec:wasm_runtime_init:error id=", "error", ts);
+-  }
+-
+-  // init_args.mem_alloc_type = Alloc_With_Allocator;
+-  // init_args.mem_alloc_option.allocator.malloc_func = malloc;
+-  // init_args.mem_alloc_option.allocator.realloc_func = realloc;
+-  // init_args.mem_alloc_option.allocator.free_func = free;
+-
+-  // init_args.mem_alloc_type = Alloc_With_Pool;
+-  // init_args.mem_alloc_option.pool.heap_buf = global_heap_buf;
+-  // init_args.mem_alloc_option.pool.heap_size = sizeof(global_heap_buf);
+-
+-  // // /* initialize runtime environment */
+-  // if (!wasm_runtime_full_init(&init_args)) {
+-  //   clock_gettime(CLOCK_REALTIME, &ts);
+-  //   log_message("[CONTINUUM]2 0013 libwamr_exec:wasm_runtime_init:error id=", "error", ts);
+-  // }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0013 libwamr_exec:wasm_runtime_init:done id=", "none", ts);
+-  // printf("libwamr_exec:wasm_runtime_init:done");
+-
+-  /* read WASM file into a memory buffer */
+-  buffer = read_wasm_binary_to_buffer(pathname, &size);
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0014 libwamr_exec:read_wasm_binary_to_buffer:done id=", "none", ts);
+-  // printf("libwamr_exec:read_wasm_binary_to_buffer:done");
+-
+-  /* add line below if we want to export native functions to WASM app */
+-  // wasm_runtime_register_natives(...);
+-
+-  /* parse the WASM file from buffer and create a WASM module */
+-  module = wasm_runtime_load(buffer, size, error_buf, sizeof(error_buf));
+-
+-  if (!module) {
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    log_message("[CONTINUUM]2 0025 libwamr_exec:wasm_runtime_load:error id=", error_buf, ts);
+-  }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0015 libwamr_exec:wasm_runtime_load:done id=", "none", ts);
+-  // printf("libwamr_exec:wasm_runtime_load:done");
+-
+-  const char *dirs[2] = { "/", "." };
+-
+-  char **container_env = container->container_def->process->env;
+-  size_t env_count = container->container_def->process->env_len;
+-
+-  wasm_runtime_set_wasi_args(module, dirs, 1, NULL, 0, container_env, env_count, NULL, 0);
+-
+-  log_message("[CONTINUUM]2 0028 libwamr_exec:wasm_runtime_set_wasi_args:done id=", "none", ts);
+-  // printf("libwamr_exec:wasm_runtime_set_wasi_args:done");
+-
+-  /* create an instance of the WASM module (WASM linear memory is ready) */
+-  module_inst = wasm_runtime_instantiate(module, stack_size, heap_size,
+-                                         error_buf, sizeof(error_buf));
+-
+-  if (!module_inst) {
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    log_message("[CONTINUUM]2 0026 libwamr_exec:wasm_runtime_instantiate:error id=", error_buf, ts);
+-  }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0016 libwamr_exec:wasm_runtime_instantiate:done id=", "none", ts);
+-  // printf("libwamr_exec:wasm_runtime_instantiate:done");
+-
+-  /* lookup a WASM function by its name The function signature can NULL here */
+-  func = wasm_runtime_lookup_function(module_inst, "_start");
+-
+-  if (!func || func == NULL) {
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    log_message("[CONTINUUM]2 0027 libwamr_exec:wasm_runtime_lookup_function:error id=", "error", ts);
+-  }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0017 libwamr_exec:wasm_runtime_lookup_function:done id=", func, ts);
+-  // printf("ibwamr_exec:wasm_runtime_lookup_function:done");
+-
+-  /* creat an execution environment to execute the WASM functions */
+-  exec_env = wasm_runtime_create_exec_env(module_inst, stack_size);
+-  if (!exec_env) {
+-    clock_gettime(CLOCK_REALTIME, &ts);
+-    log_message("[CONTINUUM]2 0033 libwamr_exec:exec_env:error id=", error_buf, ts);
+-  }
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0018 libwamr_exec:wasm_runtime_create_exec_env:done id=", "a", ts);
+-  // printf("libwamr_exec:wasm_runtime_create_exec_env:done");
+-
+-  // uint32_t num_args = 1, num_results = 1;
+-  // wasm_val_t results[1];
+-
+-  // uint32_t argv2[2];
+-  uint32_t result;
+-
+-  /* arguments are always transferred in 32-bit element */
+-  // argv2[0] = 8;
+-
+-  /* call the WASM function */
+-  // if (wasm_application_execute_main(module_inst, 0, NULL) ) {
+-  if (wasm_runtime_call_wasm(exec_env, func, 0, NULL) ) {
+-      /* the return value is stored in argv[0] */
+-      // result = wasm_runtime_get_wasi_exit_code(module_inst);
+-      // printf("fib function return: %d\n", result);
+-      clock_gettime(CLOCK_REALTIME, &ts);
+-      log_message("[CONTINUUM]2 0019 libwamr_exec:wasm_runtime_call_wasm:done id=", result, ts);
+-      // printf("libwamr_exec:wasm_runtime_call_wasm:done");
+-  }
+-  else {
+-      /* exception is thrown if call fails */
+-      clock_gettime(CLOCK_REALTIME, &ts);
+-      log_message("[CONTINUUM]2 0019 libwamr_exec:wasm_runtime_call_wasm:error id=", wasm_runtime_get_exception(module_inst), ts);
+-      // printf("libwamr_exec:wasm_runtime_call_wasm:error");
+-  }
+-
+-  wasm_runtime_destroy_exec_env(exec_env);
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0020 libwamr_exec:wasm_runtime_destroy_exec_env:done id=", "a", ts);
+-
+-  wasm_runtime_deinstantiate(module_inst);
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0021 libwamr_exec:wasm_runtime_deinstantiate:done id=", "a", ts);
+-
+-  wasm_runtime_unload(module);
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0022 libwamr_exec:wasm_runtime_unload:done id=", "a", ts);
+-
+-  wasm_runtime_destroy();
+-
+-  clock_gettime(CLOCK_REALTIME, &ts);
+-  log_message("[CONTINUUM]2 0023 libwamr_exec:done id=", "a", ts);
+-
+-  exit (EXIT_SUCCESS);
++  bool initialized = false;
++  uint8_t *buffer = NULL;
++  wasm_module_t module = NULL;
++  wasm_module_inst_t instance = NULL;
++  wasm_exec_env_t exec_env = NULL;
++  wasm_function_inst_t entry;
++  uint32_t input_size;
++  uint32_t exit_code = EXIT_FAILURE;
++  const uint32_t stack_size = 8096;
++  const uint32_t heap_size = 8096;
++  char error_buf[128] = {0};
++  const size_t env_count = container->container_def->process->env_len;
++  const char **env = (const char **) container->container_def->process->env;
++
++#define LOAD_WAMR_API(name) \
++  __typeof__ (&name) call_##name = dlsym (cookie, #name); \
++  if (call_##name == NULL) \
++    error (EXIT_FAILURE, 0, "Missing WAMR API symbol %s", #name)
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0011 libwamr_exec:start id=", "a", ts);
++  LOAD_WAMR_API (wasm_runtime_init);
++  LOAD_WAMR_API (wasm_runtime_load);
++  LOAD_WAMR_API (wasm_runtime_set_wasi_args);
++  LOAD_WAMR_API (wasm_runtime_instantiate);
++  LOAD_WAMR_API (wasm_runtime_lookup_function);
++  LOAD_WAMR_API (wasm_runtime_create_exec_env);
++  LOAD_WAMR_API (wasm_runtime_call_wasm);
++  LOAD_WAMR_API (wasm_runtime_get_exception);
++  LOAD_WAMR_API (wasm_runtime_get_wasi_exit_code);
++  LOAD_WAMR_API (wasm_runtime_destroy_exec_env);
++  LOAD_WAMR_API (wasm_runtime_deinstantiate);
++  LOAD_WAMR_API (wasm_runtime_unload);
++  LOAD_WAMR_API (wasm_runtime_destroy);
++#undef LOAD_WAMR_API
++
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0012 libwamr_exec:so:load:done id=", "a", ts);
++  if (env_count > UINT32_MAX)
++    {
++      error (0, 0, "WAMR environment count exceeds the WASI ABI");
++      goto cleanup;
++    }
++  initialized = call_wasm_runtime_init ();
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (! initialized)
++    {
++      log_message ("[CONTINUUM]2 0013 libwamr_exec:wasm_runtime_init:error id=", "error", ts);
++      goto cleanup;
++    }
++  log_message ("[CONTINUUM]2 0013 libwamr_exec:wasm_runtime_init:done id=", "none", ts);
++
++  buffer = read_wasm_binary_to_buffer (pathname, &input_size);
++  if (buffer == NULL)
++    goto cleanup;
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0014 libwamr_exec:read_wasm_binary_to_buffer:done id=", "none", ts);
++  module = call_wasm_runtime_load (buffer, input_size, error_buf, sizeof (error_buf));
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (module == NULL)
++    {
++      log_message ("[CONTINUUM]2 0025 libwamr_exec:wasm_runtime_load:error id=", error_buf, ts);
++      goto cleanup;
++    }
++  log_message ("[CONTINUUM]2 0015 libwamr_exec:wasm_runtime_load:done id=", "none", ts);
++
++  /* The selected workload needs no argument vector or filesystem preopens. */
++  call_wasm_runtime_set_wasi_args (module, NULL, 0, NULL, 0, env, (uint32_t) env_count, NULL, 0);
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0028 libwamr_exec:wasm_runtime_set_wasi_args:done id=", "none", ts);
++  instance = call_wasm_runtime_instantiate (module, stack_size, heap_size, error_buf,
++                                           sizeof (error_buf));
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (instance == NULL)
++    {
++      log_message ("[CONTINUUM]2 0026 libwamr_exec:wasm_runtime_instantiate:error id=", error_buf, ts);
++      goto cleanup;
++    }
++  log_message ("[CONTINUUM]2 0016 libwamr_exec:wasm_runtime_instantiate:done id=", "none", ts);
++
++  entry = call_wasm_runtime_lookup_function (instance, "_start");
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (entry == NULL)
++    {
++      log_message ("[CONTINUUM]2 0027 libwamr_exec:wasm_runtime_lookup_function:error id=", "error", ts);
++      goto cleanup;
++    }
++  log_message ("[CONTINUUM]2 0017 libwamr_exec:wasm_runtime_lookup_function:done id=", "_start", ts);
++
++  exec_env = call_wasm_runtime_create_exec_env (instance, stack_size);
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (exec_env == NULL)
++    {
++      log_message ("[CONTINUUM]2 0033 libwamr_exec:exec_env:error id=", "error", ts);
++      goto cleanup;
++    }
++  log_message ("[CONTINUUM]2 0018 libwamr_exec:wasm_runtime_create_exec_env:done id=", "a", ts);
++
++  bool completed = call_wasm_runtime_call_wasm (exec_env, entry, 0, NULL);
++  const char *exception = call_wasm_runtime_get_exception (instance);
++  clock_gettime (CLOCK_REALTIME, &ts);
++  if (completed || (exception != NULL && strcmp (exception, "Exception: wasi proc exit") == 0))
++    {
++      char status_text[16];
++      exit_code = call_wasm_runtime_get_wasi_exit_code (instance);
++      snprintf (status_text, sizeof (status_text), "%u", exit_code);
++      log_message ("[CONTINUUM]2 0019 libwamr_exec:wasm_runtime_call_wasm:done id=", status_text, ts);
++    }
++  else
++    {
++      snprintf (error_buf, sizeof (error_buf), "%s", exception ? exception : "unknown WAMR error");
++      log_message ("[CONTINUUM]2 0019 libwamr_exec:wasm_runtime_call_wasm:error id=", error_buf, ts);
++    }
++
++cleanup:
++  if (exec_env != NULL)
++    {
++      call_wasm_runtime_destroy_exec_env (exec_env);
++      clock_gettime (CLOCK_REALTIME, &ts);
++      log_message ("[CONTINUUM]2 0020 libwamr_exec:wasm_runtime_destroy_exec_env:done id=", "a", ts);
++    }
++  if (instance != NULL)
++    {
++      call_wasm_runtime_deinstantiate (instance);
++      clock_gettime (CLOCK_REALTIME, &ts);
++      log_message ("[CONTINUUM]2 0021 libwamr_exec:wasm_runtime_deinstantiate:done id=", "a", ts);
++    }
++  if (module != NULL)
++    {
++      call_wasm_runtime_unload (module);
++      clock_gettime (CLOCK_REALTIME, &ts);
++      log_message ("[CONTINUUM]2 0022 libwamr_exec:wasm_runtime_unload:done id=", "a", ts);
++    }
++  free (buffer);
++  if (initialized)
++    call_wasm_runtime_destroy ();
++  clock_gettime (CLOCK_REALTIME, &ts);
++  log_message ("[CONTINUUM]2 0023 libwamr_exec:done id=", "a", ts);
++  return exit_code <= 255 ? (int) exit_code : EXIT_FAILURE;
++}
++
++/* Run the complete unchanged WAMR lifecycle
++   on a libc-created thread after crun has entered the container. */
++struct wamr_thread_args {
++  void *cookie;
++  libcrun_container_t *container;
++  const char *pathname;
++  char *const *argv;
++  int status;
++};
++
++static void *
++wamr_thread_main (void *opaque)
++{
++  struct wamr_thread_args *args = opaque;
++  args->status = libwamr_exec_inner (args->cookie, args->container,
++                                    args->pathname, args->argv);
++  return NULL;
++}
++
++static int
++libwamr_exec (void *cookie, libcrun_container_t *container, const char *pathname,
++              char *const argv[])
++{
++  pthread_t thread;
++  struct wamr_thread_args args = { cookie, container, pathname, argv, EXIT_FAILURE };
++  int result = pthread_create (&thread, NULL, wamr_thread_main, &args);
++  if (result != 0)
++    error (EXIT_FAILURE, result, "Failed to create WAMR worker thread");
++  result = pthread_join (thread, NULL);
++  if (result != 0)
++    error (EXIT_FAILURE, result, "Failed to join WAMR worker thread");
++  exit (args.status);
+ }
+ 
+ static int

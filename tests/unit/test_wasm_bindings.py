@@ -124,7 +124,8 @@ class WasmBindingTests(WasmRuntimeCase):
             for action, expected in (('bind', program), ('logs', old)):
                 with (
                     self.subTest(action=action),
-                    patch.object(runtime._Run, 'command', return_value=b'{"records":[]}') as command,
+                    patch.object(runtime._Run, 'command',
+                                 return_value=b'{"records":[]}') as command,
                     self.assertRaisesRegex(ValueError, 'dense native batch incomplete'),
                 ):
                     run.dense_capture([pod_reply(run)], action)
@@ -287,7 +288,7 @@ class WasmBindingTests(WasmRuntimeCase):
 
     def test_wamr_executable_requires_stable_exact_installed_inode_for_both_paths(self):
         from modules.benchmarks.wasm_memory import runtime
-        metadata = {'device': 64768, 'inode': 6981769, 'bytes': 3503016,
+        metadata = {'device': 64768, 'inode': 6981769, 'bytes': wamr_descriptor.CRUN_BYTES,
                     'mode': 0o100755, 'mtime_ns': 100, 'ctime_ns': 100}
         for path in (runtime.wamr.PREFIX+'/bin/crun', '/'):
             record = {'boot_id': UID, 'host_pid': 1000, 'namespace_pid': 1,
@@ -339,7 +340,6 @@ class WasmBindingTests(WasmRuntimeCase):
                     runtime.check_wamr_executable(changed)
 
     def test_wamr_native_executable_probe_keeps_actual_fd_metadata_and_observed_root(self):
-        import io
         from modules.benchmarks.wasm_memory import runtime
         path_type = type(Path('/'))
         with tempfile.TemporaryDirectory() as tmp:
@@ -593,6 +593,7 @@ class WasmBindingTests(WasmRuntimeCase):
                     with (patch.object(sys, 'stdin', io.StringIO(json.dumps(request))),
                           patch.object(sys, 'stdout', output)):
                         compiled = compile(source, '<dense shim census>', 'exec')
+                        # pylint: disable-next=exec-used
                         exec(compiled, {'group_digest': digest})
                     proof = json.loads(output.getvalue())
                     census = proof['shim_census']
@@ -628,7 +629,9 @@ class WasmBindingTests(WasmRuntimeCase):
                     continue
                 source = runtime.NATIVE.replace("'/proc", repr(str(proc))[:-1])
                 with patch.object(sys, 'stdin', io.StringIO(json.dumps(request))), \
-                        patch.object(sys, 'stdout', output), self.assertRaises(SystemExit) as exited:
+                        patch.object(sys, 'stdout', output), \
+                        self.assertRaises(SystemExit) as exited:
+                    # pylint: disable-next=exec-used
                     exec(compile(source, '<shim census>', 'exec'), {})
                 self.assertEqual(exited.exception.code, 0)
                 proof = json.loads(output.getvalue())

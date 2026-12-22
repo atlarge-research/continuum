@@ -1,0 +1,102 @@
+{
+  "crun-installer.tar.gz": {
+    "sha256": "496e2d2f87c28bf54cc7a8215115e68eb6bc94051656c5dd731a16fa1c0072fe",
+    "url": "https://codeload.github.com/macko99/crun/tar.gz/bd480d8e2415102292a6484f76b6ed17e744d683",
+    "bytes": 360251
+  },
+  "libocispec.tar.gz": {
+    "sha256": "45562d4650b509e97d145a90a7fda07c9855f79ee96190cfd4181ae619fcc037",
+    "url": "https://codeload.github.com/containers/libocispec/tar.gz/7b27d0a0bb87fdd7ee46365994e450a58405004f",
+    "bytes": 92041
+  },
+  "runtime-spec.tar.gz": {
+    "sha256": "30d7043e0faaf7af5b0903adf416a52aa5ae1927fb915767e45a35618e3672c1",
+    "url": "https://codeload.github.com/opencontainers/runtime-spec/tar.gz/cb7ae92f1f5c64a38f67387af2e636e93c8af15e",
+    "bytes": 90609
+  },
+  "image-spec.tar.gz": {
+    "sha256": "98be569d80734465317304f00e3ebed0a6797fec4fb90d97e58e8c90e1a5b341",
+    "url": "https://codeload.github.com/opencontainers/image-spec/tar.gz/f5f87016de46439ccf91b5381cf76faaae2bc28f",
+    "bytes": 161460
+  },
+  "yajl.tar.gz": {
+    "sha256": "96bd2d7f61273670cb5f1e7503c53448fb7cf0d9c66f1e35c39db52ef7477a2b",
+    "url": "https://codeload.github.com/containers/yajl/tar.gz/6bc5219389fd2752631682b0a8368e6d8218a8c5",
+    "bytes": 85914
+  },
+  "libcap-dev_2.32-1ubuntu0.2_amd64.deb": {
+    "sha256": "639eee294eb7c8fdd27fde353e23f745450446e45730ad212eb64294cd8d5d66",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/libc/libcap2/libcap-dev_2.32-1ubuntu0.2_amd64.deb",
+    "bytes": 33180
+  },
+  "libcap2_2.32-1ubuntu0.2_amd64.deb": {
+    "sha256": "ab20658e605b6262bada21926d5ef942b01d1d198069793f1fbfc031d3ee3a1a",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/libc/libcap2/libcap2_2.32-1ubuntu0.2_amd64.deb",
+    "bytes": 15716
+  },
+  "libyajl-dev_2.1.0-3ubuntu0.20.04.1_amd64.deb": {
+    "sha256": "ed4b314128f5641594b993596702f1c2579e2d59995cfcae1de64a13c36ae672",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/y/yajl/libyajl-dev_2.1.0-3ubuntu0.20.04.1_amd64.deb",
+    "bytes": 26188
+  },
+  "libyajl2_2.1.0-3ubuntu0.20.04.1_amd64.deb": {
+    "sha256": "4851e77ae06f472224e71256a7a458be924acf60936f3018f17ffd5bf9a39005",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/y/yajl/libyajl2_2.1.0-3ubuntu0.20.04.1_amd64.deb",
+    "bytes": 20720
+  },
+  "libsystemd-dev_245.4-4ubuntu3.24_amd64.deb": {
+    "sha256": "236388fa580200628347295a5d1b6e0a1c052d0c4de4b34b78acea51b1327db4",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/systemd/libsystemd-dev_245.4-4ubuntu3.24_amd64.deb",
+    "bytes": 246056
+  },
+  "libsystemd0_245.4-4ubuntu3.24_amd64.deb": {
+    "sha256": "5b510f79d65149f9952220ad9f74c1d6c8d48e3086a688a8c58d0b6ff57f9ee2",
+    "url": "https://archive.ubuntu.com/ubuntu/pool/main/s/systemd/libsystemd0_245.4-4ubuntu3.24_amd64.deb",
+    "bytes": 267456
+  },
+  "wasmtime-v23.0.1-x86_64-linux-c-api.tar.xz": {
+    "sha256": "3b9e34e074123383cc9598eee52ef1fa4ee2401733276262ba172bcf964173de",
+    "url": "https://github.com/bytecodealliance/wasmtime/releases/download/v23.0.1/wasmtime-v23.0.1-x86_64-linux-c-api.tar.xz",
+    "bytes": 15161968
+  },
+  "wasmer-4.3.5-linux-amd64.tar.gz": {
+    "sha256": "156858f5b535c0b0cb8eff1a5b28ebff3d350237693847433d14afa3ecddf779",
+    "url": "https://github.com/wasmerio/wasmer/releases/download/v4.3.5/wasmer-linux-amd64.tar.gz",
+    "bytes": 107018156
+  },
+  "WasmEdge-0.14.0-ubuntu20.04_x86_64.tar.gz": {
+    "sha256": "06581fab7fbb7e8f07b5f867adadafbe6e33fa6d5f44d0ed23d52cd8aa83d559",
+    "url": "https://github.com/WasmEdge/WasmEdge/releases/download/0.14.0/WasmEdge-0.14.0-ubuntu20.04_x86_64.tar.gz",
+    "bytes": 26741531
+  },
+  "wasm_export.h": {
+    "sha256": "eeb2b2e00fce5a3388548583d2faa828e2dfd5bd87b34cdc89ef73b6ad1d5fc7",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/wasm_export.h",
+    "bytes": 69199
+  },
+  "aot_export.h": {
+    "sha256": "9ce6c41506f0169e8547eb6974237932eb21cfb7562b43fe96428a10bf7391ed",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/aot_export.h",
+    "bytes": 2386
+  },
+  "gc_export.h": {
+    "sha256": "bec764173d7c7b8dc03e53e51160f7442d58c591c693b9ca011f564ea7a7a7f1",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/gc_export.h",
+    "bytes": 28317
+  },
+  "wasm_c_api.h": {
+    "sha256": "c4f19a90c1a2ca0313231531ec08088d48a9ef1a10e56be69671896a8c62fa73",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/wasm_c_api.h",
+    "bytes": 29457
+  },
+  "aot_comp_option.h": {
+    "sha256": "c2e6bd7076ca0f70f526c88cc8098974f2aaef15a87ab114219663ec37c9d2d6",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/aot_comp_option.h",
+    "bytes": 1227
+  },
+  "lib_export.h": {
+    "sha256": "19c182c07246c971eee6c54ddf5bd552fcb5fee91be6970681815c0d19ea1264",
+    "url": "https://raw.githubusercontent.com/macko99/wasm-micro-runtime/d27d6d8d058d6f201e90af6df90a95e7453d532e/core/iwasm/include/lib_export.h",
+    "bytes": 1515
+  }
+}

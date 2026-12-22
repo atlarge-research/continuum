@@ -1,0 +1,30 @@
+--- a/src/libcrun/handlers/wasmer.c
++++ b/src/libcrun/handlers/wasmer.c
+@@ -70,7 +70,7 @@
+   wasm_val_vec_t args = WASM_EMPTY_VEC;
+   wasm_val_vec_t res = WASM_EMPTY_VEC;
+ 
+-  wasm_engine_t *(*wasm_engine_new) ();
++  wasm_engine_t *(*wasm_engine_new) (void);
+   void (*wat2wasm) (const wasm_byte_vec_t *wat, wasm_byte_vec_t *out);
+   wasm_module_t *(*wasm_module_new) (wasm_store_t *, const wasm_byte_vec_t *binary);
+   wasm_store_t *(*wasm_store_new) (wasm_engine_t *);
+@@ -94,7 +94,7 @@
+   wasm_trap_t *(*wasm_func_call) (const wasm_func_t *, const wasm_val_vec_t *args, wasm_val_vec_t *results);
+   wasi_config_t *(*wasi_config_new) (const char *);
+   wasi_env_t *(*wasi_env_new) (wasm_store_t *, struct wasi_config_t *);
+-  bool (*wasi_get_imports) (const wasm_store_t *, const struct wasi_env_t *, const wasm_module_t *, wasm_extern_vec_t *);
++  bool (*wasi_get_imports) (const wasm_store_t *, struct wasi_env_t *, const wasm_module_t *, wasm_extern_vec_t *);
+   wasm_func_t *(*wasi_get_start_function) (wasm_instance_t *);
+   intptr_t (*wasi_env_read_stdout) (struct wasi_env_t *, char *, uintptr_t);
+   void (*wasi_env_delete) (struct wasi_env_t *);
+@@ -141,7 +141,8 @@
+       || wasi_config_capture_stdout == NULL || wasi_env_new == NULL || wasm_module_imports == NULL
+       || wasi_env_read_stdout == NULL || wasi_env_delete == NULL || wasm_func_delete == NULL
+       || wasm_importtype_vec_delete == NULL || wasm_extern_vec_new_uninitialized == NULL
+-      || wasi_get_imports == NULL || wasi_get_start_function == NULL || wasi_config_inherit_stdout == NULL)
++      || wasi_get_imports == NULL || wasi_get_start_function == NULL || wasi_config_inherit_stdout == NULL
++      || wasi_config_arg == NULL || wasi_env_initialize_instance == NULL)
+     error (EXIT_FAILURE, 0, "could not find symbol in `libwasmer.so`");
+ 
+   wat_wasm_file = fopen (pathname, "rbe");

@@ -213,6 +213,11 @@ class WasmRuntimeTests(unittest.TestCase):
             config.write_bytes(before)
             original_stat = Path.lstat
             def metadata(path):
+                handlers = Path('/usr/local/lib/crun/handlers')
+                if path in handlers.parents:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
+                if path == handlers:
+                    raise FileNotFoundError(path)
                 info = original_stat(path)
                 if path == config or path in prefix.parents:
                     return SimpleNamespace(st_mode=info.st_mode & ~0o022,
@@ -482,7 +487,7 @@ class WasmRuntimeTests(unittest.TestCase):
                                            st_nlink=info.st_nlink, st_uid=0)
                 return info
             selected_symbols, missing, calls = [], [True], []
-            class Library:
+            class Library:  # pylint: disable=too-few-public-methods
                 def __getattr__(self, symbol):
                     selected_symbols.append(symbol)
                     if missing[0] and symbol == 'wasmtime_store_context':
@@ -596,8 +601,8 @@ class WasmRuntimeTests(unittest.TestCase):
     def test_final_wamr_pin_has_one_versioned_scope_and_rejects_prior_derivative(self):
         from modules.software.wasm_runtime import descriptor, runtime, check_runtime
         self.assertEqual(descriptor.CRUN_SHA256,
-                         'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb')
-        self.assertEqual(descriptor.CRUN_BYTES, 3503016)
+                         'c5d174c56019c73ba32dfedb6b7d6219ac7fdaeefa35f89fd8d43c7cc0c4e3ae')
+        self.assertEqual(descriptor.CRUN_BYTES, 3501848)
         self.assertEqual(descriptor.PATCH,
                          '0375d5e169e7f15cd686300a3a3068f9e52044d189eb0c16060075b2cdae5830')
         self.assertEqual(runtime.PREFIX, '/opt/continuum/wamr-0375d5e169e7')
@@ -608,6 +613,74 @@ class WasmRuntimeTests(unittest.TestCase):
                    'libyajl': {'path': '/private/yajl', 'sha256': descriptor.YAJL_SHA256}}
         with self.assertRaises(ValueError):
             descriptor.resolve_options(options, 'fixture', 'config')
+
+    def test_embedded_crun_pins_match_guest_and_exclude_temporary_handler_builds(self):
+        from modules.software.wasm_runtime import check_runtime, descriptor
+        previous = {
+            'wamr': 'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb',
+            'wasmedge': 'db430d8c47100120afea7cf787673e9ad1233591e1c857471e90a0b08f65049d',
+            'wasmer': 'd7ad7c918776eb8d01726c0fb83abbff044350c8a55b565016ec2c43c8fff697',
+            'wasmtime': '74f78585adc09c7dfe0e00fe9280ef94052e931e3c7dcc0dc5d87be9c2cf851a',
+        }
+        for engine, old in previous.items():
+            with self.subTest(engine=engine):
+                spec = check_runtime.crun_spec('crun-'+engine)
+                prefix = '' if engine == 'wamr' else engine.upper()+'_'
+                self.assertEqual(spec['sha256'], getattr(descriptor, prefix+'CRUN_SHA256'))
+                self.assertEqual(spec['bytes'], getattr(descriptor, prefix+'CRUN_BYTES'))
+                program = 'crun' if engine == 'wamr' else 'crun_'+engine
+                library = spec['library'].split('.')[0]
+                pins = {program: spec['sha256'], library: spec['library_sha256'],
+                        'libyajl': descriptor.YAJL_SHA256}
+                options = {k: {'path': '/private/'+k, 'sha256': v} for k, v in pins.items()}
+                self.assertEqual(descriptor.resolve_options(options, '', ''), options)
+                options[program]['sha256'] = old
+                with self.assertRaisesRegex(ValueError, 'exact pinned'):
+                    descriptor.resolve_options(options, '', '')
+
+    def test_guest_rejects_untrusted_paths_before_native_probes(self):
+        from modules.software.wasm_runtime import check_runtime as checker
+        cases = (('crun-wamr', checker.install, Path(checker.PREFIX)),
+                 ('crun-python', checker.install, Path('/usr/local/lib/crun/handlers')),
+                 ('shim-wasmtime', checker.install_shim, Path(checker.SHIM_PREFIX)))
+        directory = stat.S_IFDIR | 0o755
+        for arm, install, target in cases:
+            parent = target.parents[1]
+            for fault in ('owner', 'writable', 'symlink', 'denied', 'exists'):
+                def metadata(path, parent=parent, fault=fault, target=target):
+                    if path == Path(checker.PYTHON_PREFIX):
+                        raise FileNotFoundError(path)
+                    self.assertTrue(path in target.parents or path == target
+                                    or path in Path(checker.PYTHON_PREFIX).parents)
+                    if path == parent:
+                        if fault == 'denied':
+                            raise PermissionError(path)
+                        if fault == 'owner':
+                            return SimpleNamespace(st_mode=directory, st_uid=1000)
+                        if fault == 'writable':
+                            return SimpleNamespace(st_mode=directory | 0o020, st_uid=0)
+                        if fault == 'symlink':
+                            return SimpleNamespace(st_mode=stat.S_IFLNK | 0o755, st_uid=0)
+                    if path == target:
+                        self.assertEqual(fault, 'exists')
+                        return SimpleNamespace(st_mode=stat.S_IFLNK | 0o777, st_uid=0)
+                    return SimpleNamespace(st_mode=directory, st_uid=0)
+
+                with (self.subTest(arm=arm, fault=fault),
+                      patch.object(Path, 'lstat', metadata),
+                      patch.object(checker, 'checked') as probe,
+                      patch.object(checker.ctypes, 'CDLL') as engine,
+                      patch.object(checker, 'binary') as binary):
+                    if fault == 'denied':
+                        with self.assertRaises(PermissionError):
+                            install(Path('/stage'), arm=arm)
+                    else:
+                        reason = 'already exists' if fault == 'exists' else 'untrusted'
+                        with self.assertRaisesRegex(ValueError, reason):
+                            install(Path('/stage'), arm=arm)
+                    binary.assert_not_called()
+                    probe.assert_not_called()
+                    engine.assert_not_called()
 
     def test_guest_requires_final_package_and_full_source_patch_identity_before_activation(self):
         from modules.software.wasm_runtime import check_runtime as checker
@@ -633,9 +706,12 @@ class WasmRuntimeTests(unittest.TestCase):
                 elif fault == 'feature':
                     version = version.replace('+WASM:wamr', '+WASM:other')
                 original_stat = Path.lstat
-                def metadata(path, config=config, original_stat=original_stat):
+                def metadata(path, config=config, prefix=prefix,
+                             original_stat=original_stat):
                     if path == config:
                         return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_uid=0)
+                    if path in prefix.parents:
+                        return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
                     return original_stat(path)
                 def probe(argv, _environment, version=version, root=root):
                     return {'stdout': version if argv[-1] == '--version' else
@@ -1038,6 +1114,8 @@ class WasmRuntimeTests(unittest.TestCase):
             def metadata(path):
                 if path == config:
                     return SimpleNamespace(st_mode=stat.S_IFREG | 0o600, st_nlink=1, st_uid=0)
+                if path in prefix.parents:
+                    return SimpleNamespace(st_mode=stat.S_IFDIR | 0o755, st_uid=0)
                 return original_stat(path)
             with patch.object(checker, 'PREFIX', str(prefix)), \
                     patch.object(checker.Path, 'lstat', metadata), \

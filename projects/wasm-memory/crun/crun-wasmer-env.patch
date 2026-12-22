@@ -1,0 +1,60 @@
+--- a/src/libcrun/handlers/wasmer.c
++++ b/src/libcrun/handlers/wasmer.c
+@@ -99,6 +99,7 @@
+   intptr_t (*wasi_env_read_stdout) (struct wasi_env_t *, char *, uintptr_t);
+   void (*wasi_env_delete) (struct wasi_env_t *);
+   void (*wasi_config_arg) (struct wasi_config_t *config, const char *arg);
++  void (*wasi_config_env) (struct wasi_config_t *, const char *, const char *);
+   bool (*wasi_env_initialize_instance) (struct wasi_env_t *, wasm_store_t *, wasm_instance_t *);
+ 
+   wat2wasm = dlsym (cookie, "wat2wasm");
+@@ -120,6 +121,7 @@
+   wasm_byte_vec_new_uninitialized = dlsym (cookie, "wasm_byte_vec_new_uninitialized");
+   wasi_config_new = dlsym (cookie, "wasi_config_new");
+   wasi_config_arg = dlsym (cookie, "wasi_config_arg");
++  wasi_config_env = dlsym (cookie, "wasi_config_env");
+   wasi_config_capture_stdout = dlsym (cookie, "wasi_config_capture_stdout");
+   wasi_config_inherit_stdout = dlsym (cookie, "wasi_config_inherit_stdout");
+   wasi_env_new = dlsym (cookie, "wasi_env_new");
+@@ -142,7 +144,7 @@
+       || wasi_env_read_stdout == NULL || wasi_env_delete == NULL || wasm_func_delete == NULL
+       || wasm_importtype_vec_delete == NULL || wasm_extern_vec_new_uninitialized == NULL
+       || wasi_get_imports == NULL || wasi_get_start_function == NULL || wasi_config_inherit_stdout == NULL
+-      || wasi_config_arg == NULL || wasi_env_initialize_instance == NULL)
++      || wasi_config_arg == NULL || wasi_env_initialize_instance == NULL || wasi_config_env == NULL)
+     error (EXIT_FAILURE, 0, "could not find symbol in `libwasmer.so`");
+ 
+   wat_wasm_file = fopen (pathname, "rbe");
+@@ -178,6 +180,8 @@
+     error (EXIT_FAILURE, 0, "error compiling wasm module");
+ 
+   config = wasi_config_new ("crun_wasi_program");
++  if (! config)
++    error (EXIT_FAILURE, 0, "error creating wasi config");
+ 
+   /* Count number of external arguments given.  */
+   for (arg = argv; *arg != NULL; ++arg)
+@@ -187,6 +191,23 @@
+     {
+       wasi_args = str_join_array (1, args_size, argv, " ");
+       wasi_config_arg (config, wasi_args);
++    }
++
++  extern char **environ;
++  for (char *const *env = environ; *env != NULL; ++env)
++    {
++      const char *separator = strchr (*env, '=');
++      cleanup_free char *key = NULL;
++      size_t key_length;
++
++      if (separator == NULL || separator == *env)
++        error (EXIT_FAILURE, 0, "invalid wasi environment entry");
++
++      key_length = separator - *env;
++      key = xmalloc (key_length + 1);
++      memcpy (key, *env, key_length);
++      key[key_length] = '\0';
++      wasi_config_env (config, key, separator + 1);
+     }
+ 
+   wasi_config_inherit_stdout (config);

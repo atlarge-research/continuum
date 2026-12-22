@@ -1,0 +1,22 @@
+--- a/src/libcrun/handlers/wasmedge.c
++++ b/src/libcrun/handlers/wasmedge.c
+@@ -89,8 +89,8 @@
+   WasmEdge_Result result;
+ 
+   WasmEdge_ModuleInstanceContext *wasi_module;
+-  WasmEdge_ModuleInstanceContext *(*WasmEdge_VMGetImportModuleContext) (WasmEdge_VMContext *Cxt, const enum WasmEdge_HostRegistration Reg);
+-  void (*WasmEdge_ModuleInstanceInitWASI) (WasmEdge_ModuleInstanceContext *Cxt, const char *const *Args, const uint32_t ArgLen, const char *const *Envs, const uint32_t EnvLen, const char *const *Dirs, const uint32_t DirLen, const char *const *Preopens, const uint32_t PreopenLen);
++  WasmEdge_ModuleInstanceContext *(*WasmEdge_VMGetImportModuleContext) (const WasmEdge_VMContext *Cxt, const enum WasmEdge_HostRegistration Reg);
++  void (*WasmEdge_ModuleInstanceInitWASI) (WasmEdge_ModuleInstanceContext *Cxt, const char *const *Args, const uint32_t ArgLen, const char *const *Envs, const uint32_t EnvLen, const char *const *Preopens, const uint32_t PreopenLen);
+   WasmEdge_ModuleInstanceInitWASI = dlsym (cookie, "WasmEdge_ModuleInstanceInitWASI");
+ 
+   WasmEdge_ConfigureCreate = dlsym (cookie, "WasmEdge_ConfigureCreate");
+@@ -152,7 +152,7 @@
+   for (char *const *env = environ; *env != NULL; ++env, ++envn)
+     ;
+ 
+-  WasmEdge_ModuleInstanceInitWASI (wasi_module, (const char *const *) &argv[0], argn, (const char *const *) &environ[0], envn, dirs, 1, NULL, 0);
++  WasmEdge_ModuleInstanceInitWASI (wasi_module, (const char *const *) &argv[0], argn, (const char *const *) &environ[0], envn, dirs, 1);
+ 
+   result = WasmEdge_VMRunWasmFromFile (vm, pathname, WasmEdge_StringCreateByCString ("_start"), NULL, 0, NULL, 0);
+ 

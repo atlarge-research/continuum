@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tomllib
 
-CRUN_SHA256 = 'df652f9185eac00f8875977c0976e491e8c71cf222759b8be5a24d4e5c83eadb'
+CRUN_SHA256 = 'c5d174c56019c73ba32dfedb6b7d6219ac7fdaeefa35f89fd8d43c7cc0c4e3ae'
 LIBRARY_SHA256 = 'd74d00cdbf76c5f523f97b435d88c772631c34f619446b26102c5620fb262fe6'
 YAJL_SHA256 = 'dd69b14cd9f751d7ef2ee97c19cf7ca02a1ac16c752d4c3d108b709979d2c88e'
 YAJL_NOTICE_SHA256 = 'b0a3a849e4055062939df1de9d957c639a6171188b70b511a76b661771c76775'
@@ -53,16 +53,16 @@ WASMEDGE_SHIM_BYTES = 108898368
 WASMEDGE_SHIM_NAME = 'containerd-shim-wasmedge-v1'
 WASMEDGE_SHIM_PREFIX = '/opt/continuum/wasmedge-shim-5e488477e058'
 WASMEDGE_SHIM_PATH = WASMEDGE_SHIM_PREFIX+'/bin/'+WASMEDGE_SHIM_NAME
-WASMTIME_CRUN_SHA256 = '74f78585adc09c7dfe0e00fe9280ef94052e931e3c7dcc0dc5d87be9c2cf851a'
-WASMTIME_CRUN_BYTES = 3496432
+WASMTIME_CRUN_SHA256 = '1df6dda45ce0aa86e4365b69b4676365df5584e3e4f5ae9e72967c55ff8bad32'
+WASMTIME_CRUN_BYTES = 3494896
 WASMTIME_LIBRARY_SHA256 = 'e33478ae0c3d40da767db5e76b69ccff4085a6e29509c2efddf3dd1300126045'
 WASMTIME_LIBRARY_BYTES = 15371208
 WASMTIME_PREFIX = '/opt/continuum/wasmtime23-4ed3258eefd2'
 WASMTIME_PATCH = '4ed3258eefd216a69daed3c9549476be8daff78440a6f6a2535d02d3b700d2a8'
 WASMTIME_ARCHIVE_SHA256 = '3b9e34e074123383cc9598eee52ef1fa4ee2401733276262ba172bcf964173de'
 WASMTIME_NOTICE_SHA256 = '268872b9816f90fd8e85db5a28d33f8150ebb8dd016653fb39ef1f94f2686bc5'
-WASMER_CRUN_SHA256 = 'd7ad7c918776eb8d01726c0fb83abbff044350c8a55b565016ec2c43c8fff697'
-WASMER_CRUN_BYTES = 3499096
+WASMER_CRUN_SHA256 = '3a2aea333fb7bb8e97a25ba7ad37b2846748d410e792e2d6b16b8c9794c282da'
+WASMER_CRUN_BYTES = 3497360
 WASMER_LIBRARY_SHA256 = '38505b46260c049065e4dc2d4fe7caca15702b5ed7b26618ebc9cd5849da8da3'
 WASMER_LIBRARY_BYTES = 42564312
 WASMER_PREFIX = '/opt/continuum/wasmer435-a49e78a68512'
@@ -70,8 +70,8 @@ WASMER_PATCH = 'f04aafc91f1372f0698c7a6ba93cb7f925bf62d61b698b7c1101429730aa4536
 WASMER_ENV_PATCH = 'a49e78a6851228aa6633bb8aa7547ba9a336ea41b76b913ba4b866215c65d04f'
 WASMER_ARCHIVE_SHA256 = '156858f5b535c0b0cb8eff1a5b28ebff3d350237693847433d14afa3ecddf779'
 WASMER_NOTICE_SHA256 = '76dc7d305458d07478bc62669fe53dbfd3b94b95c5e00fbb45af1f492cbd7284'
-WASMEDGE_CRUN_SHA256 = 'db430d8c47100120afea7cf787673e9ad1233591e1c857471e90a0b08f65049d'
-WASMEDGE_CRUN_BYTES = 3487824
+WASMEDGE_CRUN_SHA256 = 'b593680c50db476ab808d77c164c2e227bc9926619a2748697bbe4ce0ec62fe9'
+WASMEDGE_CRUN_BYTES = 3486248
 WASMEDGE_LIBRARY_SHA256 = 'a4c384231f42795b8dfb475f553fc23f7a63db664fca7d6a13f649f2a8d2f7a7'
 WASMEDGE_LIBRARY_BYTES = 85256016
 WASMEDGE_PREFIX = '/opt/continuum/wasmedge014-0c3665aadcc7'
@@ -121,7 +121,7 @@ def crun_spec(arm):
                 'sha256': PYTHON_CRUN_SHA256, 'bytes': PYTHON_CRUN_BYTES,
                 'version': PYTHON_VERSION, 'commit': PYTHON_COMMIT, 'feature': 'wamr'}
     if arm == 'crun-wamr':
-        return {'prefix': PREFIX, 'wrapper': WRAPPER, 'sha256': CRUN_SHA256, 'bytes': 3503016,
+        return {'prefix': PREFIX, 'wrapper': WRAPPER, 'sha256': CRUN_SHA256, 'bytes': 3501848,
                 'library': 'libiwasm.so', 'library_sha256': LIBRARY_SHA256,
                 'library_bytes': 599896, 'patch': '0375d5e169e7',
                 'version': '0+candidate.wamr2.1.0.bd480d8e2415.p0375d5e169e7', 'feature': 'wamr'}
@@ -284,13 +284,28 @@ def render(raw, *, arm='crun-wamr'):
     return after_raw
 
 
+def require_new_directory(path, label):
+    """Check trusted ancestors from the root before probing a runtime or publishing files."""
+    try:
+        for parent in reversed(path.parents):
+            info = parent.lstat()
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
+                    and not info.st_mode & 0o022, f'untrusted {label} parent')
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise ValueError(f'{label} already exists')
+
+
 def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr'):
     """Validate native closure first; publish only new files and the additive stanza."""
     # Keep the closed native-only branch beside the existing publication guards.
     # pylint: disable=too-many-locals
     selected = crun_spec(arm)
     prefix = Path(selected['prefix'])
-    require(not os.path.lexists(prefix), 'WAMR prefix already exists')
+    require_new_directory(prefix, 'crun prefix')
+    if arm == 'crun-python':
+        require_new_directory(Path('/usr/local/lib/crun/handlers'), 'crun handler directory')
     metadata = config.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
             and metadata.st_uid == 0 and not metadata.st_mode & 0o022,
@@ -354,13 +369,7 @@ def install(stage, config=Path('/etc/containerd/config.toml'), *, arm='crun-wamr
         for symbol in symbols:
             getattr(library, symbol)
     require(config.read_bytes() == raw, 'containerd config changed during WAMR admission')
-    for parent in (prefix.parent, *prefix.parent.parents):
-        if not os.path.lexists(parent):
-            continue
-        metadata_parent = parent.lstat()
-        require(stat.S_ISDIR(metadata_parent.st_mode) and metadata_parent.st_uid == 0
-                and not metadata_parent.st_mode & 0o022, 'untrusted WAMR prefix parent')
-    prefix.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    prefix.parent.mkdir(mode=0o755, exist_ok=True)
     prefix.mkdir(mode=0o755)
     for directory in ('bin', 'lib'):
         (prefix/directory).mkdir(mode=0o755)
@@ -459,7 +468,7 @@ def install_shim(stage, config=Path('/etc/containerd/config.toml'), *, arm='shim
     """Publish the recovered static shim at its fixed private path without executing it."""
     shim = shim_spec(arm)
     prefix = Path(shim['prefix'])
-    require(not os.path.lexists(prefix), 'Wasm shim prefix already exists')
+    require_new_directory(prefix, 'Wasm shim prefix')
     metadata = config.lstat()
     require(stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
             and metadata.st_uid == 0 and not metadata.st_mode & 0o022,
@@ -468,14 +477,8 @@ def install_shim(stage, config=Path('/etc/containerd/config.toml'), *, arm='shim
     rendered = render(raw, arm=arm)
     artifact = binary(stage/shim['name'], shim['sha256'], exact_size=shim['bytes'], static=True)
     require(artifact['mode'] == 0o755, 'shim artifact mode differs from 0755')
-    for parent in (prefix.parent, *prefix.parent.parents):
-        if not os.path.lexists(parent):
-            continue
-        info = parent.lstat()
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0
-                and not info.st_mode & 0o022, 'untrusted Wasm shim prefix parent')
     require(config.read_bytes() == raw, 'containerd config changed during shim admission')
-    prefix.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    prefix.parent.mkdir(mode=0o755, exist_ok=True)
     prefix.mkdir(mode=0o755)
     (prefix/'bin').mkdir(mode=0o755)
     target = prefix/'bin'/shim['name']
