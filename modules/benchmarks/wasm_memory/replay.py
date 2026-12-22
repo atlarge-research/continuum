@@ -426,7 +426,7 @@ class _StoredRun(runtime._Run):
             self.warmup_wait += runtime.WORKER_METRICS_POLL_SECONDS
             require(self.warmup_wait < runtime.WORKER_METRICS_WARMUP_SECONDS,
                     'R12 worker metrics warmup waits exhaust the deadline')
-        if self.dense_with_warmup and self.writes == ['create']:
+        if self.dense_memory and self.writes == ['create']:
             self.readiness_wait += seconds
 
     @property
@@ -527,7 +527,7 @@ class _StoredRun(runtime._Run):
         boot = data['capture_bounds']['owner_boot_id']
         require(baseline['capture_bounds']['owner_boot_id'] == boot
                 and raw_gap > 0, 'R12 memory owner clock changed')
-        if self.dense_with_warmup:
+        if self.dense_memory:
             # The two clocks have independent epochs. Allow one second of rate difference.
             require(self.readiness_wait*10**9 < start-self.last_phase_end
                     and (self.readiness_wait-1)*10**9 <= raw_gap,

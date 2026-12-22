@@ -628,7 +628,7 @@ class DenseReplayCase(WasmRuntimeCase):
             job['spec']['selector'] = {'matchLabels': {'batch.kubernetes.io/controller-uid': UID}}
             names = ('\n'.join('pod/'+row['metadata']['name'] for row in pods)+'\n').encode()
             yield from (headroom, b'', empty, job)
-            for _ in range(52 if run.dense_with_warmup else 2):
+            for _ in range(52):
                 yield from (job, b'')
             yield from (active, names)
         else:
@@ -709,6 +709,28 @@ class DenseReplayCase(WasmRuntimeCase):
 
 
 class DenseMemoryReplayTests(DenseReplayCase):
+    def test_hundred_pending_poll_must_leave_time_for_the_next_request(self):
+        path = self._fixture('runc-python')
+        inputs = replay.Inputs(path)
+        baseline = inputs.document('baseline.json')
+        loaded = inputs.document('loaded.json')
+        # One Pending response requires a one-second wait and another successful read.
+        baseline['capture_bounds']['monotonic_end_ns'] = (
+            loaded['capture_bounds']['monotonic_start_ns']-SECOND)
+        self._held(path, {'baseline.json': canonical_json(baseline)}, reason='readiness waits')
+
+    def test_four_hundred_readiness_gap_allows_one_second_of_clock_drift(self):
+        path = self._fixture('crun-wamr', 400)
+        inputs = replay.Inputs(path)
+        baseline = inputs.document('baseline.json')
+        loaded = inputs.document('loaded.json')
+        # Each of the 52 incomplete Running lists costs a three-second wait.
+        baseline['clock_capture']['after_ns'] = loaded['clock_capture']['before_ns']-155*SECOND
+        with _repin(path, {'baseline.json': canonical_json(baseline)}):
+            self.assertEqual(self._checked(path)['holds'], [])
+        baseline['clock_capture']['after_ns'] += 1
+        self._held(path, {'baseline.json': canonical_json(baseline)}, reason='readiness waits')
+
     def test_hundred_cleanup_must_leave_time_for_the_successful_poll(self):
         for arm, private in (('crun-wamr', False), ('runc-python', True)):
             with self.subTest(arm=arm):
