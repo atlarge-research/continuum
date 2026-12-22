@@ -127,6 +127,18 @@ class ExampleConfigTests(unittest.TestCase):
         self._plan_unreferenced_profiles(covered)
 
     def _plan_unreferenced_profiles(self, covered):
+        templates = {role: PROFILES / role / 'template.yaml'
+                     for role in ('environment', 'software')}
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            document, _ = yaml_io.load_yaml_source(CASES / 'template.yaml')
+            document['use'] = {role: str(path) for role, path in templates.items()}
+            case = home / 'experiment.yaml'
+            case.write_text(yaml.safe_dump(document))
+            example = _prepare(case, home).experiment
+            paths = [source.path for source in example.sources[1:]]
+            self.assertCountEqual(paths, templates.values())
+            covered.update(paths)
         for profile in sorted(set(_yaml_paths(PROFILES)) - covered):
             with self.subTest(profile=profile.name), tempfile.TemporaryDirectory() as directory:
                 home = Path(directory)

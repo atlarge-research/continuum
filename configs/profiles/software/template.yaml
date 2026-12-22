@@ -23,9 +23,5 @@ software:
           cluster: endpoint-1
       config: {}
 
-    - id: observability-main
-      type: observability
-      assign_to:
-        match:
-          cluster: cloud-1
-      config: {}
+# Monitoring needs a cloud worker in addition to the controller.
+# See configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml.

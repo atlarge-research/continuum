@@ -36,6 +36,8 @@ infrastructure software
 2 endpoint-1 1 2.0
 ```
 
+To edit all three templates together, copy the experiment and the [environment](../../configs/profiles/environment/template.yaml) and [software](../../configs/profiles/software/template.yaml) templates into a private directory as `experiment.yaml`, `environment.yaml` and `software.yaml`. Under `use`, set `environment: ./environment.yaml` and `software: ./software.yaml`. A bare `template` can select the experiment itself. The [four-guest monitoring example](../../configs/experiments/parity/qemu_k8s_nobench/09_kubernetes_nobench.yaml) includes the extra worker needed for observability.
+
 Use the template for offline planning. A live run requires host admission, a supported topology and pinned artifacts. See the [YAML reference](configuration_reference.md) for phase and module requirements.
 
 ## Run one QEMU guest

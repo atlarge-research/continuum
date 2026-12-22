@@ -107,17 +107,17 @@ The plot shows measured end-to-end, processing and MQTT queue times. Communicati
 
 Share this mapping with [CCGRID Figure 7](ccgrid-2023.md#figure-7-endpoint-scaling-inputs). Keep CPU pinning and unmodified 4g on. Enable netperf except for the single local guest with zero directed links. Use a full-quota 4-vCPU/4-GiB controller, one cloud worker of that size or one 2-vCPU/2-GiB edge worker at 0.75 quota. Jobs request and limit 3.5 CPUs/3,500 MiB or 1.5 CPUs/1,500 MiB respectively. Each endpoint has 1 vCPU/1 GiB at half quota and a 1-CPU/1-GiB application. At 5 Hz over 300 seconds expect 1,500 images per endpoint and up to 12,000 per worker.
 
-| FAST canonical input | CCGRID case | Archived source |
+| FAST canonical input | CCGRID case | [Archived source](https://github.com/atlarge-research/continuum/tree/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/configuration/experiment_endpoint_scaling) |
 | --- | --- | --- |
-| [r01-f05-cloud-ep1](../../projects/fastcontinuum-2023/r01-f05-cloud-ep1.yaml) | `r02-f07-cloud-ep1` | `configuration/experiment_endpoint_scaling/cloud_endpoint1.cfg` |
-| [r01-f05-cloud-ep2](../../projects/fastcontinuum-2023/r01-f05-cloud-ep2.yaml) | `r02-f07-cloud-ep2` | `configuration/experiment_endpoint_scaling/cloud_endpoint2.cfg` |
-| [r01-f05-cloud-ep4](../../projects/fastcontinuum-2023/r01-f05-cloud-ep4.yaml) | `r02-f07-cloud-ep4` | `configuration/experiment_endpoint_scaling/cloud_endpoint4.cfg` |
-| [r01-f05-cloud-ep8](../../projects/fastcontinuum-2023/r01-f05-cloud-ep8.yaml) | `r02-f07-cloud-ep8` | `configuration/experiment_endpoint_scaling/cloud_endpoint8.cfg` |
-| [r01-f05-edge-ep1](../../projects/fastcontinuum-2023/r01-f05-edge-ep1.yaml) | `r02-f07-edge-ep1` | `configuration/experiment_endpoint_scaling/edge_endpoint1.cfg` |
-| [r01-f05-edge-ep2](../../projects/fastcontinuum-2023/r01-f05-edge-ep2.yaml) | `r02-f07-edge-ep2` | `configuration/experiment_endpoint_scaling/edge_endpoint2.cfg` |
-| [r01-f05-edge-ep4](../../projects/fastcontinuum-2023/r01-f05-edge-ep4.yaml) | `r02-f07-edge-ep4` | `configuration/experiment_endpoint_scaling/edge_endpoint4.cfg` |
-| [r01-f05-edge-ep8](../../projects/fastcontinuum-2023/r01-f05-edge-ep8.yaml) | `r02-f07-edge-ep8` | `configuration/experiment_endpoint_scaling/edge_endpoint8.cfg` |
-| [r01-f05-endpoint-local](../../projects/fastcontinuum-2023/r01-f05-endpoint-local.yaml) | `r02-f07-endpoint-local` | `configuration/experiment_endpoint_scaling/endpoint1.cfg` |
+| [r01-f05-cloud-ep1](../../projects/fastcontinuum-2023/r01-f05-cloud-ep1.yaml) | `r02-f07-cloud-ep1` | `cloud_endpoint1.cfg` |
+| [r01-f05-cloud-ep2](../../projects/fastcontinuum-2023/r01-f05-cloud-ep2.yaml) | `r02-f07-cloud-ep2` | `cloud_endpoint2.cfg` |
+| [r01-f05-cloud-ep4](../../projects/fastcontinuum-2023/r01-f05-cloud-ep4.yaml) | `r02-f07-cloud-ep4` | `cloud_endpoint4.cfg` |
+| [r01-f05-cloud-ep8](../../projects/fastcontinuum-2023/r01-f05-cloud-ep8.yaml) | `r02-f07-cloud-ep8` | `cloud_endpoint8.cfg` |
+| [r01-f05-edge-ep1](../../projects/fastcontinuum-2023/r01-f05-edge-ep1.yaml) | `r02-f07-edge-ep1` | `edge_endpoint1.cfg` |
+| [r01-f05-edge-ep2](../../projects/fastcontinuum-2023/r01-f05-edge-ep2.yaml) | `r02-f07-edge-ep2` | `edge_endpoint2.cfg` |
+| [r01-f05-edge-ep4](../../projects/fastcontinuum-2023/r01-f05-edge-ep4.yaml) | `r02-f07-edge-ep4` | `edge_endpoint4.cfg` |
+| [r01-f05-edge-ep8](../../projects/fastcontinuum-2023/r01-f05-edge-ep8.yaml) | `r02-f07-edge-ep8` | `edge_endpoint8.cfg` |
+| [r01-f05-endpoint-local](../../projects/fastcontinuum-2023/r01-f05-endpoint-local.yaml) | `r02-f07-endpoint-local` | `endpoint1.cfg` |
 
 For every repetition include the portable `experiment.lock` artifact. Both studies use the FAST benchmark ID in the lock. Keep the selected study ID in the protocol and its evidence. The reader checks the configured VM sizes, placement, network, application, image references and digests before marking the lock replayed. A wrong interpreter count withholds load and the plot. Independent RTT and service measurements can remain available. Verify effective resources and links separately.
 

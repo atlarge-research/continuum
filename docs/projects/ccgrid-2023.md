@@ -16,12 +16,12 @@ Before collection, declare metrics, decisions and repetitions. Only Figure 6 has
 
 Use **three distinct complete deployments per case**. Allocate each deployment simultaneously. Disable both CPU pinning and netperf, use 4g and delete on exit. Select `rtt_ms` and `service_ms`. To vary registry paths or ports across runs, retain just `role`, `vm_id`, `manifest_digest` and `config_digest` for each entry of `protocol.observed_images` in result order. Keep all original image fields in each result. The reader checks the participants and image pins against each deployment’s lock.
 
-| Input | Archived source | Selected deployment |
+| Input | [Archived source](https://github.com/atlarge-research/continuum/tree/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/configuration/experiment_large_deployments) | Selected deployment |
 | --- | --- | --- |
-| [r02-f06-cloud](../../projects/ccgrid-2023/r02-f06-cloud.yaml) | `configuration/experiment_large_deployments/cloud.cfg` | Eleven 4-vCPU cloud VMs at full quota, comprising one controller and ten workers. Forty 1-vCPU endpoints at quota 0.5. |
-| [r02-f06-edge-large](../../projects/ccgrid-2023/r02-f06-edge-large.yaml) | `configuration/experiment_large_deployments/edge_large.cfg` | One 4-vCPU controller and ten 4-vCPU edge workers at full quota. Forty 1-vCPU endpoints at quota 0.5. |
-| [r02-f06-edge-small](../../projects/ccgrid-2023/r02-f06-edge-small.yaml) | `configuration/experiment_large_deployments/edge_small.cfg` | One 4-vCPU full-quota controller, ten 2-vCPU edge workers at quota 0.75 and twenty 1-vCPU endpoints at quota 0.5. |
-| [r02-f06-mist](../../projects/ccgrid-2023/r02-f06-mist.yaml) | `configuration/experiment_large_deployments/mist.cfg` | Ten direct 2-vCPU endpoint workers and ten 1-vCPU endpoint senders, all at quota 0.5, paired one to one without a resource manager. |
+| [r02-f06-cloud](../../projects/ccgrid-2023/r02-f06-cloud.yaml) | `cloud.cfg` | Eleven 4-vCPU cloud VMs at full quota, comprising one controller and ten workers. Forty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-edge-large](../../projects/ccgrid-2023/r02-f06-edge-large.yaml) | `edge_large.cfg` | One 4-vCPU controller and ten 4-vCPU edge workers at full quota. Forty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-edge-small](../../projects/ccgrid-2023/r02-f06-edge-small.yaml) | `edge_small.cfg` | One 4-vCPU full-quota controller, ten 2-vCPU edge workers at quota 0.75 and twenty 1-vCPU endpoints at quota 0.5. |
+| [r02-f06-mist](../../projects/ccgrid-2023/r02-f06-mist.yaml) | `mist.cfg` | Ten direct 2-vCPU endpoint workers and ten 1-vCPU endpoint senders, all at quota 0.5, paired one to one without a resource manager. |
 
 | Case | Nominal vCPUs | Guests | Base addresses on four / three hosts | Directed policies | Application CPU, memory, processes per worker |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -54,14 +54,14 @@ PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.j
 
 ## Figure 8 model inputs
 
-Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs, disable netperf and verify the loaded 8 Mbit/s policy before any comparison with Figure 7. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../development/rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Verify the effective policy, coefficients and backend. Figure 8 uses no one-way timing.
+Keep loaded observations A (local) and B (edge with two senders) separate from their full-quota normalization runs. Pin CPUs and disable netperf. B overrides the Figure 7 edge–endpoint preset of 7.21 Mbit/s with 8 Mbit/s. Use distinct measurements. Local and loaded offload use one interpreter each. Offload normalization uses three. The [retained development figure](../development/rework_release_handoff.md#fast-and-ccgrid) used one repetition per input. Verify the effective policy, coefficients and backend. Figure 8 uses no one-way timing.
 
-| Input | Archived source | Selected VM and workload policy |
+| Input | [Archived source](https://github.com/atlarge-research/continuum/tree/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/configuration/model) | Selected VM and workload policy |
 | --- | --- | --- |
-| [r02-f08-local](../../projects/ccgrid-2023/r02-f08-local.yaml) | `configuration/model/local.cfg` | One 1-vCPU endpoint at quota 0.5. Combined container uses 1 CPU/1 GiB. Emulation is off. |
-| [r02-f08-local-normalize](../../projects/ccgrid-2023/r02-f08-local-normalize.yaml) | `configuration/model/local_normalize.cfg` | One 1-vCPU endpoint at full quota. Combined container uses 1 CPU/1 GiB. Emulation is off. |
-| [r02-f08-offload](../../projects/ccgrid-2023/r02-f08-offload.yaml) | `configuration/model/offload.cfg` | One 4-vCPU full-quota controller, one 2-vCPU edge worker at quota 0.75 and two 1-vCPU endpoints at quota 0.5. Worker uses 1.5 CPUs/1,500 MiB. 4g limits edge–endpoint throughput to 8 decimal Mbps. |
-| [r02-f08-offload-normalize](../../projects/ccgrid-2023/r02-f08-offload-normalize.yaml) | `configuration/model/offload_normalize.cfg` | One 4-vCPU controller, one 4-vCPU edge worker and one 1-vCPU endpoint, all full quota. Worker uses 3.5 CPUs/3,500 MiB. Emulation is off. |
+| [r02-f08-local](../../projects/ccgrid-2023/r02-f08-local.yaml) | `local.cfg` | One 1-vCPU endpoint at quota 0.5. Combined container uses 1 CPU/1 GiB. Emulation is off. |
+| [r02-f08-local-normalize](../../projects/ccgrid-2023/r02-f08-local-normalize.yaml) | `local_normalize.cfg` | One 1-vCPU endpoint at full quota. Combined container uses 1 CPU/1 GiB. Emulation is off. |
+| [r02-f08-offload](../../projects/ccgrid-2023/r02-f08-offload.yaml) | `offload.cfg` | One 4-vCPU full-quota controller, one 2-vCPU edge worker at quota 0.75 and two 1-vCPU endpoints at quota 0.5. Worker uses 1.5 CPUs/1,500 MiB. 4g limits edge–endpoint throughput to 8 decimal Mbps. |
+| [r02-f08-offload-normalize](../../projects/ccgrid-2023/r02-f08-offload-normalize.yaml) | `offload_normalize.cfg` | One 4-vCPU controller, one 4-vCPU edge worker and one 1-vCPU endpoint, all full quota. Worker uses 3.5 CPUs/3,500 MiB. Emulation is off. |
 
 ```sh
 python3 continuum.py /path/to/private/r02-f08-offload.yaml --output-dir /path/to/private/ccgrid-model-results
