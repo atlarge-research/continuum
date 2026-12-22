@@ -51,7 +51,10 @@ def experiment_bytes(identity):
     """Use the same canonical input for operator exports and lock verification."""
     if identity.startswith(('r01-f06-', 'r01-f07-')):
         return _INPUTS.render(identity)
-    return Path(__file__).with_name(identity + '.yaml').read_bytes()
+    path = Path(__file__).with_name(identity + '.yaml')
+    if identity.startswith('r02-f06-'):
+        path = path.parents[1] / 'ccgrid-2023' / path.name
+    return path.read_bytes()
 
 
 def _unique(pairs):
@@ -745,8 +748,8 @@ def _endpoint_scaling(case):
 
 
 def _uses_configured_lock(case):
-    return (_endpoint_scaling(case) or case['case'] == 'r01-f04-qemu-endpoint'
-            or (case['study'] == 'FAST' and case['figure'] == 6))
+    return _endpoint_scaling(case) or (case.get('study'), case.get('figure')) in {
+        ('FAST', 4), ('FAST', 6), ('CCGRID', 6)}
 
 
 def _processes_match(protocol, options):
@@ -759,6 +762,7 @@ def _configured_case_lock(directory, result, case, protocol):
     # pylint: disable=too-many-locals,too-many-boolean-expressions,protected-access
     scaling = _endpoint_scaling(case)
     local = case.get('backend') == 'local_combined'
+    deployment = case['study'] == 'CCGRID' and case['figure'] == 6
     label = 'Endpoint scaling' if scaling else f"Figure {case['figure']}"
     identity = case['case'].replace('r02-f07-', 'r01-f05-')
     experiment, plan = _case_lock(directory, result)
@@ -767,8 +771,9 @@ def _configured_case_lock(directory, result, case, protocol):
     wanted = selected['infrastructure']['network']
     if (provider.descriptor.name != 'qemu'
         or any(provider.config.get(key) != value for key, value in {
-            'guest_release': '22.04', 'cpu_pin': case['figure'] != 4, 'delete_on_exit': True,
-            'netperf': wanted['emulation'] and not local}.items())
+            'guest_release': '22.04', 'delete_on_exit': True,
+            'cpu_pin': scaling or (case['study'] == 'FAST' and case['figure'] == 6),
+            'netperf': wanted['emulation'] and not (local or deployment)}.items())
         or run.targets != ('infrastructure', 'software', 'benchmark')
         or run.prepare_for_resume or run.required_prior_phase is not None
         or run.registry_refresh != selected['run']['registry_refresh']
@@ -790,13 +795,20 @@ def _configured_case_lock(directory, result, case, protocol):
         or canonical_json(result['resolved_inputs']) != canonical_json(options)
         or network.emulation != wanted['emulation']
         or network.wireless_preset != wanted['wireless_preset']
-        or dict(network.overrides) != wanted['overrides'] or network.endpoint_pairs):
+        or dict(network.overrides) != wanted['overrides']
+        or [asdict(pair) for pair in network.endpoint_pairs] != wanted.get('endpoint_pairs', [])):
         raise ValueError(f'{label} source VM, application or network policy differs')
     if local:
         return experiment, plan
-    _, _, _, _, declarations, _ = runtime._planned_scope(experiment, plan)
-    if not scaling and not _processes_match(protocol, options):
-        raise ValueError('Figure 6 configured interpreter count differs')
+    if network.endpoint_pairs:
+        _, groups, declarations, _ = paired_runtime.planned_pairs(experiment, plan)
+        processes = paired_runtime.worker_processes(options)
+    else:
+        _, _, groups, declarations, _ = runtime._planned_groups(experiment, plan)
+        processes = max(1, int(options['application_worker_cpu']))
+    if not scaling and (type(protocol.get('worker_processes')) is not int
+                        or protocol['worker_processes'] != len(groups) * processes):
+        raise ValueError(f'{label} configured interpreter count differs')
     images = result['observed_images']
     if (len(images) != sum(len(image.target_vm_ids) for image in declarations.values())
         or {image['role'] for image in images} != set(declarations)):
@@ -811,6 +823,20 @@ def _configured_case_lock(directory, result, case, protocol):
                or image['config_digest'] != declared.expected_config_digest for image in observed):
             raise ValueError(f'{label} native image declaration differs')
     return experiment, plan
+
+
+def _check_run_inputs(result, protocol, case):
+    """Keep deployment-dependent registry paths and ports out of the three-run protocol."""
+    for key in ('resolved_inputs', 'placements', 'observed_images'):
+        selected = canonical_json(protocol[key])
+        if canonical_json(result[key]) == selected:
+            continue
+        if key == 'observed_images' and (case.get('study'), case.get('figure')) == ('CCGRID', 6):
+            fields = ('role', 'vm_id', 'manifest_digest', 'config_digest')
+            images = [{field: image[field] for field in fields} for image in result[key]]
+            if canonical_json(images) == selected:
+                continue
+        raise ValueError(f'Selected protocol differs: {key}')
 
 
 def _run(root, selection, protocol, metrics, case):
@@ -840,9 +866,7 @@ def _run(root, selection, protocol, metrics, case):
         or evidence["lock_sha256"] != result["lock_sha256"]
         or canonical_json(evidence["protocol"]) != canonical_json(protocol)):
         raise ValueError("Case/protocol/run/lock evidence differs")
-    for key in ("resolved_inputs", "placements", "observed_images"):
-        if canonical_json(result[key]) != canonical_json(protocol[key]):
-            raise ValueError(f"Selected protocol differs: {key}")
+    _check_run_inputs(result, protocol, case)
     configured = _uses_configured_lock(case)
     if configured:
         placements = result["placements"]
@@ -888,7 +912,7 @@ def _run(root, selection, protocol, metrics, case):
         authenticated = _configured_case_lock(directory, result, case, protocol)
     elif 'experiment.lock' in result['artifacts']:
         authenticated = _case_lock(directory, result)
-    if authenticated is not None:
+    if authenticated is not None and not configured:
         experiment, plan = authenticated
         options = experiment.benchmark.config
         field = 'application_worker_processes'
@@ -900,7 +924,7 @@ def _run(root, selection, protocol, metrics, case):
                 or protocol['worker_processes'] != len(pairs) *
                     paired_runtime.worker_processes(options)):
                 raise ValueError('Explicit paired worker process total differs from closed lock')
-    elif 'application_worker_processes' in result['resolved_inputs']:
+    elif authenticated is None and 'application_worker_processes' in result['resolved_inputs']:
         raise ValueError('Explicit paired worker processes require an authenticated closed lock')
     count = frequency * duration
     worker_counts = {'subscriber': count * len(publishers)}
@@ -1125,6 +1149,109 @@ def _write_artifact_pair(output_dir, artifacts):
             path.unlink()
         output_dir.rmdir()
         raise
+
+
+def _latency_components(metrics, *, local, separate_queue):
+    """Derive signed residuals from the available marginal means in one deployment."""
+    try:
+        if local:
+            total = _number(metrics['local_latency_ms'])
+            processing = _number(metrics['local_processing_ms'])
+            return {'communication': 0, 'queue': total - processing, 'processing': processing,
+                    'end_to_end': total}
+        total, processing = _number(metrics['rtt_ms']), _number(metrics['service_ms'])
+        components = {'communication': total - processing, 'processing': processing,
+                      'end_to_end': total}
+        if separate_queue:
+            components['queue'] = _number(metrics['queue_ms'])
+            components['communication'] -= components['queue']
+        return components
+    except KeyError as error:
+        raise ValueError(f'Missing latency component {error}') from error
+
+
+def _breakdown_rows(report, case_catalog):
+    """Use one estimate per run, with each paper's selected components and repetition rule."""
+    fast = case_catalog['study'] == 'FAST'
+    number = 4 if fast else 6
+    records = {row['case']: row for row in report['cases'] if row['figure'] == number}
+    sources = [case for case in case_catalog['cases'] if case['figure'] == number]
+    if report['study'] != case_catalog['study'] or len(sources) != 4 or (
+            set(records) != {source['case'] for source in sources}):
+        raise ValueError('Latency breakdown requires the four selected QEMU cases')
+    cohorts = report['input_cohorts']
+    rows = []
+    for source in sources:
+        row = records[source['case']]
+        family = source.get('backend', 'mqtt')
+        cohort = cohorts.get(family)
+        if not cohort or cohort.get('status') == 'incompatible':
+            raise ValueError(f"Missing or incompatible {family} inputs")
+        if (not row.get('observations_complete') or not row.get('configured_case_lock_replayed')
+            or row['measurement_family'] != family or row['input_identity'] != cohort):
+            raise ValueError(f"Incomplete latency observations for {source['case']}")
+        runs = []
+        for selected in row['selected_runs']:
+            run_id = selected['run_id']
+            values = _latency_components(row['run_metrics'][run_id],
+                                         local=family == 'local_combined', separate_queue=fast)
+            runs.append({'run_id': run_id, 'result_sha256': selected['result_sha256'],
+                         'ms': values})
+        if not runs or len(runs) != source.get('published_runs', len(runs)):
+            raise ValueError(f"Incomplete repetitions for {source['case']}")
+        series = {key: [run['ms'][key] for run in runs] for key in runs[0]['ms']}
+        rows.append({
+            'case': source['case'], 'protocol_sha256': row['protocol_sha256'], 'runs': runs,
+            'mean_ms': {key: statistics.mean(v) for key, v in series.items()},
+            'std_ms': {key: statistics.pstdev(v) if len(v) > 1 else None
+                       for key, v in series.items()}})
+    if fast and workload_data(cohorts['mqtt']) != workload_data(cohorts['local_combined']):
+        raise ValueError('Latency breakdown photo/model fingerprints differ')
+    return rows
+
+
+def render_breakdown(report, output_dir, *, case_catalog=None):
+    """Render the QEMU latency breakdown for FAST Figure 4 or CCGRID Figure 6."""
+    # pylint: disable=import-outside-toplevel,too-many-locals
+    from matplotlib.backends.backend_pdf import FigureCanvasPdf
+    from matplotlib.figure import Figure
+    rows = _breakdown_rows(report, catalog() if case_catalog is None else case_catalog)
+    fast = report['study'] == 'FAST'
+    number = 4 if fast else 6
+    prefix = 'r01-f04-qemu-' if fast else 'r02-f06-'
+    labels = [r['case'].removeprefix(prefix).capitalize() for r in rows]
+    components = ['processing', 'communication']
+    if fast:
+        components.append('queue')
+    note = ('Communication is an RTT residual including reply overhead'
+            + ('. Local queue is a residual.' if fast else ' and queueing.'))
+    figure = Figure(figsize=(8, 4.8))
+    FigureCanvasPdf(figure)
+    axis = figure.add_subplot(111)
+    colors = ['#26547c', '#d58322', '#298477']
+    for index, key in enumerate([*components, 'end_to_end']):
+        x = [i + (index - len(components) / 2) * 0.21 for i in range(len(rows))]
+        means = [row['mean_ms'][key] for row in rows]
+        errors = None if fast else [row['std_ms'][key] for row in rows]
+        if key == 'end_to_end':
+            axis.errorbar(x, means, yerr=errors, fmt='D', color='#252525', capsize=3,
+                          label='End-to-end')
+        else:
+            axis.bar(x, means, width=0.2, color=colors[index], label=key.capitalize(),
+                     yerr=errors, capsize=3)
+    axis.set_xticks(range(len(labels)), labels)
+    axis.set_ylabel('Time (ms)')
+    axis.axhline(0, color='#666666', linewidth=0.6)
+    axis.set_title('Image classification on QEMU' + ('' if fast else ' · Mean ± SD of three runs'))
+    axis.legend(loc='lower center', bbox_to_anchor=(0.5, 1.08), ncol=4, frameon=False)
+    figure.text(0.5, 0.025, note, ha='center', fontsize=9)
+    figure.tight_layout(rect=(0, 0.06, 1, 1))
+    pdf = io.BytesIO()
+    figure.savefig(pdf, format='pdf')
+    data = {'study': report['study'], 'figure': number, 'cases': rows, 'method': note, 'ddof': 0}
+    _write_artifact_pair(output_dir, [
+        (f'figure{number}.pdf', pdf.getvalue()),
+        (f'figure{number}-values.json', json.dumps(data, indent=2, allow_nan=False).encode())])
 
 
 def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
@@ -1435,6 +1562,8 @@ def main(argv=None, *, case_catalog=None):
     parser.add_argument("selection", type=Path)
     parser.add_argument("output", type=Path)
     renders = parser.add_mutually_exclusive_group()
+    renders.add_argument('--figure4-dir', type=Path,
+                         help='fresh directory for the four QEMU latency breakdowns')
     renders.add_argument('--figure6-dir', type=Path,
                          help='fresh directory for development latency/CPU PDF and provenance')
     renders.add_argument('--figure7-dir', type=Path,
@@ -1444,6 +1573,9 @@ def main(argv=None, *, case_catalog=None):
     args = parser.parse_args(argv)
     selected = read_json(args.selection.read_bytes())
     report = analyze(selected, args.selection.parent, case_catalog=case_catalog)
+    if args.figure4_dir is not None:
+        check_render_paths(args.output, (args.figure4_dir,))
+        render_breakdown(report, args.figure4_dir, case_catalog=case_catalog)
     if args.figure6_dir is not None:
         check_render_paths(args.output, (args.figure6_dir,))
         render_figure6(report, args.figure6_dir)

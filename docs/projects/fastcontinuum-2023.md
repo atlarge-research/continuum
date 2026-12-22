@@ -99,6 +99,10 @@ For local select `local_processing_ms` and `local_latency_ms` with the `combined
 
 Edge and Mist use the paper’s two senders despite four archived. Keep cloud–endpoint 45 ±5 ms at 7.5 Mbit/s, edge–endpoint and both directions of Mist pairs 7.5 ±2.5 ms at 7.21 Mbit/s. Other directed profiles follow 4g. Preserve differences between Docker GiB and Job MiB. For grouped stock MQTT retain `worker.<vm_id>` evidence, `subscriber.<vm_id>` components, `groups.json`, per-worker counts and original CSV block order. Legacy single-worker results use `subscriber`. Brokers precede all publisher starts. Sequential starts under a shared deadline establish no synchronized load.
 
+Select `rtt_ms`, `service_ms` and `queue_ms` for MQTT with 6, 2 and 4 total worker processes for cloud, edge and Mist respectively. Use matching photo and model inputs for all four cases. For the QEMU subset of Figure 4, append `--figure4-dir /path/to/fresh/breakdown` to the [reader command](#run-the-offline-reader) to write `figure4.pdf` and the run values in `figure4-values.json`.
+
+The plot shows measured end-to-end, processing and MQTT queue times. Communication is the signed remainder of mean RTT after service and queue, including reply overhead. Preparation overlaps RTT and cannot be subtracted in full. Local has no network and its queue estimate includes all time outside processing, including file access and IPC. These differences of trimmed means replace the historical independent minima and one-way estimates. They can be negative and cannot isolate network transit.
+
 ## Figure 5 endpoint scaling inputs
 
 Share this mapping with [CCGRID Figure 7](ccgrid-2023.md#figure-7-endpoint-scaling-inputs). Keep CPU pinning and unmodified 4g on. Enable netperf except for the single local guest with zero directed links. Use a full-quota 4-vCPU/4-GiB controller, one cloud worker of that size or one 2-vCPU/2-GiB edge worker at 0.75 quota. Jobs request and limit 3.5 CPUs/3,500 MiB or 1.5 CPUs/1,500 MiB respectively. Each endpoint has 1 vCPU/1 GiB at half quota and a 1-CPU/1-GiB application. At 5 Hz over 300 seconds expect 1,500 images per endpoint and up to 12,000 per worker.

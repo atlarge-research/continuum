@@ -39,10 +39,10 @@ def scaling_documents(case_id):
     experiment = yaml.safe_load(load_project('fastcontinuum-2023').experiment_bytes(name))
     experiment['use'] = {'environment': './environment.yaml', 'software': './software.yaml'}
     local = name.endswith('-local') or name == 'r01-f04-qemu-endpoint'
-    edge = '-edge-' in name
+    edge = '-edge-' in name or name.endswith('-edge')
     environment.update(schema_version=1, kind='ContinuumEnvironment')
     environment['provider']['config'].update(
-        cpu_pin=name != 'r01-f04-qemu-endpoint', guest_release='22.04',
+        cpu_pin=not name.startswith('r01-f04-'), guest_release='22.04',
         delete_on_exit=True, netperf=not local)
     software.update(schema_version=1, kind='ContinuumSoftware')
     modules = software['software']['modules']
@@ -51,6 +51,9 @@ def scaling_documents(case_id):
     if local:
         software['software']['modules'] = [modules[-1]]
         pins = {'combined': pins['subscriber']}
+    elif name.endswith('-mist'):
+        modules[-1]['assign_to'] = {'match': {'tier': 'endpoint'}}
+        software['software']['modules'] = [modules[-1]]
     else:
         modules[0]['type'] = 'kubeedge' if edge else 'kubernetes'
         modules[0]['assign_to'] = (

@@ -22,6 +22,13 @@ def _vm_shape(cluster):
     return cluster['tier'], vms['count'], spec['cores'], spec['memory_gb'], spec['cpu_quota']
 
 
+def _observed_images(images):
+    """Represent each declared participant once in the synthetic result."""
+    return [{'role': role, 'vm_id': vm_id, 'source_ref': image.source_ref,
+             'manifest_digest': image.source_digest, 'config_digest': image.expected_config_digest}
+            for role, image in images.items() for vm_id in image.target_vm_ids]
+
+
 class DeploymentInputTests(unittest.TestCase):
     """Keep complete deployment plans separate from their held physical qualification."""
 
@@ -30,8 +37,8 @@ class DeploymentInputTests(unittest.TestCase):
         # pylint: disable=import-outside-toplevel,protected-access,too-many-locals
         from modules.benchmarks.image_classification import paired_runtime, runtime
         from tests.unit.test_distributed_classification import prepared_case as stock_case
-        catalog = json.loads((ROOT / 'projects/ccgrid-2023/cases.json').read_bytes())
-        cases = [case for case in catalog['cases'] if case['figure'] == 6]
+        analysis = load_project('ccgrid-2023')
+        cases = [case for case in analysis.catalog()['cases'] if case['figure'] == 6]
         shapes = {
             'r02-f06-cloud': [('cloud', 11, 4, 4, 1.0), ('endpoint', 40, 1, 1, 0.5)],
             'r02-f06-edge-large': [('cloud', 1, 4, 4, 1.0), ('edge', 10, 4, 4, 1.0),
@@ -116,6 +123,15 @@ class DeploymentInputTests(unittest.TestCase):
                     workers, endpoints = tuple(range(2, 12)), tuple(range(12, 32 if small else 52))
                 self.assertEqual(images['subscriber'].target_vm_ids, workers)
                 self.assertEqual(images['publisher'].target_vm_ids, endpoints)
+                result = {'procedure_id': 'image_classification', 'resolved_inputs': expected,
+                          'observed_images': _observed_images(images)}
+                protocol = {'worker_processes': 20 if mist else 10 if small else 30}
+                with mock.patch.object(analysis._FAST, '_case_lock',
+                                       return_value=(prepared.experiment, prepared.plan)):
+                    analysis._FAST._configured_case_lock(root, result, case, protocol)
+                    with self.assertRaisesRegex(ValueError, 'interpreter count'):
+                        analysis._FAST._configured_case_lock(root, result, case,
+                                                            {'worker_processes': 1})
 
 
 class ModelInputTests(unittest.TestCase):
@@ -198,13 +214,7 @@ class ModelInputTests(unittest.TestCase):
 
                 lock = root / 'experiment.lock'
                 lock.write_bytes(prepared.serialized)
-                declarations = images
-                native = [{'role': role, 'vm_id': vm_id,
-                           'source_ref': image.source_ref,
-                           'manifest_digest': image.source_digest,
-                           'config_digest': image.expected_config_digest}
-                          for role, image in declarations.items()
-                          for vm_id in image.target_vm_ids]
+                native = _observed_images(images)
                 result = {'artifacts': {'experiment.lock': {'path': lock.name}},
                           'lock_sha256': 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest(),
                           'resolved_inputs': {key: value for key, value in config.items()
@@ -243,6 +253,68 @@ class CcgridAnalysisTests(unittest.TestCase):
 
     def setUp(self):
         self.analysis = load_project("ccgrid-2023")
+
+    def test_figure6_repetitions_match_images_across_registry_ports(self):
+        """A changed config digest still invalidates the shared selection."""
+        # pylint: disable=protected-access
+        image = {'role': 'publisher', 'vm_id': 12, 'manifest_digest': 'sha256:' + '1' * 64,
+                 'config_digest': 'sha256:' + '2' * 64}
+        protocol = {'observed_images': [image], 'resolved_inputs': {}, 'placements': []}
+        case = {'study': 'CCGRID', 'figure': 6}
+        for port in (5001, 5002, 5003):
+            staged = {**image, 'staged_ref': f'127.0.0.1:{port}/publisher'}
+            result = {**protocol, 'observed_images': [staged]}
+            self.analysis._FAST._check_run_inputs(result, protocol, case)
+            staged['config_digest'] = 'sha256:' + '3' * 64
+            with self.assertRaisesRegex(ValueError, 'observed_images'):
+                self.analysis._FAST._check_run_inputs(result, protocol, case)
+
+    def test_figure6_cli_keeps_three_paired_runs_per_deployment(self):
+        """Communication includes queueing and uses the spread of within-run differences."""
+        # pylint: disable=protected-access
+        cohort = {'input_set': 'fixture'}
+        report = {'study': 'CCGRID', 'input_cohorts': {'mqtt': cohort}, 'cases': []}
+        cases = {}
+        for offset, shape in enumerate(('cloud', 'edge-large', 'edge-small', 'mist')):
+            identity = 'r02-f06-' + shape
+            # RTT minus service gives 9, 12, 12 ms plus the deployment offset.
+            metrics = {f'{identity}-{index}': {'rtt_ms': rtt + offset, 'service_ms': service,
+                                               'queue_ms': 1}
+                       for index, (rtt, service) in enumerate(((11, 2), (16, 4), (18, 6)))}
+            runs = [{'run_id': name, 'result_sha256': hashlib.sha256(name.encode()).hexdigest()}
+                    for name in metrics]
+            cases[identity] = offset, [(run['run_id'], run['result_sha256']) for run in runs]
+            report['cases'].append({'case': identity, 'figure': 6, 'status': 'incomplete',
+                'configured_case_lock_replayed': True, 'observations_complete': True,
+                'measurement_family': 'mqtt', 'input_identity': cohort,
+                'protocol_sha256': hashlib.sha256(identity.encode()).hexdigest(),
+                'selected_runs': runs, 'run_metrics': metrics})
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selection = root / 'selection.json'
+            selection.write_text('{"schema_version":1,"cases":{}}')
+            output = root / 'figure6'
+            with mock.patch.object(self.analysis, 'analyze', return_value=report):
+                self.assertEqual(self.analysis.main([str(selection), str(root / 'report.json'),
+                    '--figure6-dir', str(output)]), 2)
+            self.assertTrue((output / 'figure6.pdf').read_bytes().startswith(b'%PDF'))
+            rows = json.loads((output / 'figure6-values.json').read_bytes())['cases']
+            self.assertCountEqual([row['case'] for row in rows], cases)
+            for row in rows:
+                offset, bindings = cases[row['case']]
+                self.assertCountEqual(
+                    [(run['run_id'], run['result_sha256']) for run in row['runs']], bindings)
+                self.assertEqual(row['mean_ms'], {'communication': 11 + offset, 'processing': 4,
+                                                  'end_to_end': 15 + offset})
+                for metric, variance in (('communication', 2), ('processing', 8 / 3),
+                                         ('end_to_end', 26 / 3)):
+                    self.assertAlmostEqual(row['std_ms'][metric], variance ** 0.5)
+            missing = report['cases'][-1]
+            del missing['run_metrics'][missing['selected_runs'].pop()['run_id']]
+            with self.assertRaises(ValueError):
+                self.analysis._FAST.render_breakdown(report, root / 'missing',
+                                                     case_catalog=self.analysis.catalog())
+            self.assertFalse((root / 'missing').exists())
 
     def test_preparation_uses_normalization_only_and_keeps_observations_separate(self):
         """Admitted record fixtures retain producer provenance across different programs."""

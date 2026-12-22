@@ -365,17 +365,22 @@ def render_figure8(report, output_dir):
 
 
 def main(argv=None):
-    """Write the existing analysis report with offline Figure 8 preparation."""
+    """Write the analysis report and optionally render one selected figure."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('selection', type=Path)
     parser.add_argument('output', type=Path)
     renders = parser.add_mutually_exclusive_group()
+    renders.add_argument('--figure6-dir', type=Path,
+                         help='fresh directory for the four deployment latency breakdowns')
     renders.add_argument('--figure8-dir', type=Path,
                         help='fresh directory for development Figure 8 PNG and provenance JSON')
     renders.add_argument('--endpoint-scaling-dir', type=Path,
                         help='fresh directory for development endpoint scaling PDF and provenance')
     args = parser.parse_args(argv)
     report = analyze(_FAST.read_json(args.selection.read_bytes()), args.selection.parent)
+    if args.figure6_dir is not None:
+        _FAST.check_render_paths(args.output, (args.figure6_dir,))
+        _FAST.render_breakdown(report, args.figure6_dir, case_catalog=catalog())
     if args.endpoint_scaling_dir is not None:
         _FAST.check_render_paths(args.output, (args.endpoint_scaling_dir, args.figure8_dir))
         _FAST.render_endpoint_scaling(report, args.endpoint_scaling_dir, case_catalog=catalog())

@@ -19,7 +19,7 @@ from tests.unit.fast_fixtures import ROOT, load_project, prepare_documents, scal
 class EndpointScalingRenderTests(unittest.TestCase):
     """Synthetic observations exercise shared plots, never scientific qualification."""
 
-    def report(self, project):
+    def report(self, project, *, breakdown=False):
         """Use normal selection validation and equal-run aggregation at the native seam."""
         # pylint: disable=protected-access
         analysis = load_project(project)
@@ -34,7 +34,7 @@ class EndpointScalingRenderTests(unittest.TestCase):
                                         'program': 'publisher'},
                           'subscriber': {'data': {'src/model.tflite': data['src/model.tflite']},
                                          'program': 'subscriber'}}}
-        figure_id = 5 if project == 'fastcontinuum-2023' else 7
+        figure_id = 4 if breakdown else 5 if project == 'fastcontinuum-2023' else 7
         for case in analysis.catalog()['cases']:
             if case['figure'] != figure_id or case.get('backend') == 'knative':
                 continue
@@ -43,11 +43,16 @@ class EndpointScalingRenderTests(unittest.TestCase):
                 'resolved_inputs': {'application_worker_cpu': 3.5},
                 'local_policy': {'application_cpu_millicores': 500, 'frequency_hz': 5,
                                  'vm_cores': 1, 'vm_cpu_quota': 0.5}}
+            metrics = (['local_latency_ms'] if case.get('backend') == 'local_combined'
+                       else ['rtt_ms', 'load_percent'])
+            if breakdown:
+                metrics = (['local_latency_ms', 'local_processing_ms']
+                           if case.get('backend') == 'local_combined'
+                           else ['rtt_ms', 'service_ms', 'queue_ms'])
             selection['cases'][case['case']] = {'protocol': protocol,
                 'protocol_sha256': reader.digest(json.dumps(protocol, sort_keys=True,
                     separators=(',', ':')).encode()), 'repetitions': 2,
-                'metrics': ['local_latency_ms'] if case.get('backend') == 'local_combined' else
-                           ['rtt_ms', 'load_percent'],
+                'metrics': metrics,
                 'runs': [{'run_id': case['case'] + str(index), 'directory': case['case'],
                           'result_sha256': 'd' * 64,
                           'evidence': {'path': 'proof', 'sha256': 'e' * 64}}
@@ -58,6 +63,9 @@ class EndpointScalingRenderTests(unittest.TestCase):
             metrics = ({'local_latency_ms': processing * 10} if local else
                        {'load_percent': case['target']['publishers'] * 70,
                         'rtt_ms': case['target']['publishers'] * 10000})
+            if breakdown:
+                metrics = ({'local_latency_ms': 52, 'local_processing_ms': 40} if local else
+                           {'rtt_ms': 43, 'service_ms': 40, 'queue_ms': 5})
             return {'metrics': metrics, 'unavailable': {},
                 'series': {'combined': {'local_processing_ms': {'mean': processing}}},
                 'recorder_windows': {}, 'limitations': ['synthetic native seam'],
@@ -65,6 +73,33 @@ class EndpointScalingRenderTests(unittest.TestCase):
         with mock.patch.object(reader, '_run', side_effect=observed):
             report = analysis.analyze(selection, Path('/unused'))
         return analysis, reader, report
+
+    def test_figure4_signed_communication_and_local_queue(self):
+        """Signed unpaired residuals stay visible, and the local case has no network."""
+        analysis, _, report = self.report('fastcontinuum-2023', breakdown=True)
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / 'selection.json'
+            source.write_text('{}')
+            output = root / 'figure4'
+            with mock.patch.object(analysis, 'analyze', return_value=report):
+                self.assertEqual(analysis.main([str(source), str(root / 'report.json'),
+                                                '--figure4-dir', str(output)]), 2)
+            self.assertTrue((output / 'figure4.pdf').read_bytes().startswith(b'%PDF'))
+            rows = json.loads((output / 'figure4-values.json').read_bytes())['cases']
+            self.assertEqual(len(rows), 4)
+            for row in rows:
+                local = row['case'].endswith('-endpoint')
+                self.assertEqual(row['mean_ms'], {
+                    'processing': 40, 'communication': 0 if local else -2,
+                    'queue': 12 if local else 5, 'end_to_end': 52 if local else 43})
+            with self.assertRaises(ValueError):
+                analysis.render_breakdown(analysis.analyze({'schema_version': 1, 'cases': {}},
+                                                           root), root / 'empty')
+            report['input_cohorts']['mqtt']['input_set'] = 'mismatched'
+            with self.assertRaises(ValueError):
+                analysis.render_breakdown(report, root / 'mismatch')
+            self.assertFalse((root / 'mismatch').exists())
 
     def test_both_studies_pdf_provenance_and_local_equal_run_load(self):
         """Shared plots fit all observations and retain holds and family distinctions."""
@@ -454,6 +489,27 @@ class ScalingInputTests(unittest.TestCase):
                 'config_digest': image.expected_config_digest}
                 for role, image in images.items() for vm_id in image.target_vm_ids]}
         return lock, result
+
+    def test_figure4_grouped_locks(self):
+        """Read the selected two-worker deployments, including Mist's explicit pair links."""
+        # pylint: disable=protected-access
+        analysis = load_project('fastcontinuum-2023')
+        counts = {'cloud': 6, 'edge': 2, 'mist': 4}
+        cases = {case['case']: case for case in analysis.catalog()['cases']}
+        for shape, processes in counts.items():
+            with self.subTest(shape=shape), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                case = cases['r01-f04-qemu-' + shape]
+                docs = scaling_documents(case['case'])
+                prepared = prepare_documents(root, docs)
+                images = {image.role: image for image in prepared.plan.phases[-1].images}
+                _, result = self.locked_result(
+                    root, prepared, docs[0]['benchmark']['config'], images)
+                policy = {'worker_processes': processes}
+                analysis._configured_case_lock(root, result, case, policy)
+                result['observed_images'][0]['vm_id'] = 999
+                with self.assertRaisesRegex(ValueError, 'participants'):
+                    analysis._configured_case_lock(root, result, case, policy)
 
     def test_figure6_grid_resources_and_owned_plans(self):
         """Check all 55 CPU and delay combinations through the benchmark plan."""

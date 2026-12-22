@@ -14,7 +14,7 @@ Before collection, declare metrics, decisions and repetitions. Only Figure 6 has
 
 ## Figure 6 deployment inputs
 
-Use **three distinct complete deployments per case**. Weight components equally per run and runs equally per case. Report mean and population standard deviation. Preserve the difference from the retained driver’s independent minima per invocation. In each deployment use a complete simultaneous allocation, CPU pinning and netperf off, 4g on and deletion on exit.
+Use **three distinct complete deployments per case**. Allocate each deployment simultaneously. Disable both CPU pinning and netperf, use 4g and delete on exit. Select `rtt_ms` and `service_ms`. To vary registry paths or ports across runs, retain just `role`, `vm_id`, `manifest_digest` and `config_digest` for each entry of `protocol.observed_images` in result order. Keep all original image fields in each result. The reader checks the participants and image pins against each deployment’s lock.
 
 | Input | Archived source | Selected deployment |
 | --- | --- | --- |
@@ -38,7 +38,10 @@ For Mist apply Table III, despite the paper prose and archived edge workers at q
 
 ```sh
 python3 continuum.py /path/to/private/r02-f06-edge-small.yaml --output-dir /path/to/private/ccgrid-deployment-results
+PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.json --figure6-dir /path/to/fresh/breakdown
 ```
+
+`figure6.pdf` and `figure6-values.json` report mean and population standard deviation across three runs per shape. Weight components equally within a run. Compute communication as the signed difference between that run’s mean RTT and service time, including queueing and reply overhead. The retained driver used independent minima and subtracted preparation. In the current workload preparation overlaps RTT, so subtracting it in full would misstate the residual. This estimate cannot isolate network transit.
 
 ## Figure 7 endpoint scaling inputs
 
