@@ -1357,8 +1357,8 @@ def render_endpoint_scaling(report, output_dir, *, case_catalog=None):
             'Neither is measured CPU utilization.',
         'timing_limit': 'Managed MQTT round trip and local combined latency are distinct timing '
             'families; no timing equivalence is asserted.',
-        'selection_limit': 'CCGRID archived driver plotted seven cases; this explicitly selected '
-            'development view includes all nine cloud/edge 1/2/4/8 and endpoint-local cases.',
+        'selection_limit': 'The driver at 6879a426 covers all nine selected cases. '
+            'The smaller GCP driver at 269e6483 omits both eight-publisher cases.',
         'saturation_references_percent': [100, 200, 300], 'rows': rows}
     serialized = json.dumps(sidecar, indent=2, allow_nan=False) + '\n'
     from matplotlib.backends.backend_pdf import FigureCanvasPdf

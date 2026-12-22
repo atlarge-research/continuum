@@ -51,6 +51,26 @@ assert not retired.intersection(sys.modules), retired.intersection(sys.modules)
         self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
         self.assertIn("domains", completed.stderr)
 
+    def test_ini_sections_cannot_trigger_invocation_or_fallback(self):
+        """Historical configurations are data, even when renamed to YAML."""
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("local.cfg", "local.yaml"):
+                source = Path(directory) / name
+                source.write_text("[infrastructure]\nprovider = qemu\n"
+                                  "[benchmark]\nresource_manager = mist\n"
+                                  "[execution_model]\nmodel = openfaas\n", encoding="utf-8")
+                with (
+                    self.subTest(name=name),
+                    patch.dict(os.environ, {}, clear=True),
+                    patch("modules.pilot_execution.prepare_invocation") as prepare,
+                    patch.object(legacy_input, "start") as legacy,
+                    self.assertLogs(level="ERROR") as logs,
+                ):
+                    self.assertEqual(continuum.cli([str(source)]), 1)
+                    self.assertIn("invalid YAML", logs.output[0])
+                    prepare.assert_not_called()
+                    legacy.assert_not_called()
+
     def test_canonical_cli_refuses_retired_run_flags_before_invocation(self):
 
         fixture = pilot_case(self)

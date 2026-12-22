@@ -17,13 +17,17 @@ CUT is open. The [release policy](rework_milestone_release_plan.md#2-approved-co
 
 The 419 paths include 293 absent and 126 still tracked. The 31 exact OpenFaaS paths and 62 historical classification assets (60 ImageNet images, model and labels) are absent. All 11 separate addendum paths are absent. The November 24 OpenFaaS decision included the active consumer cutover. Retain the old identities, historical receipts, acquisition recipes, manifests, checksums and notices. No decision extends to unlisted descendants.
 
-| Remaining v2 rows | What blocks removal |
+| Tracked v2 rows at that revision | Disposition |
 | --- | --- |
 | 119 original port paths | Verify each selected replacement against its historical settings and evidence requirements. Recheck even the 14 v2 ports already absent. |
 | `input/configuration/legacy_projection.py`, `resource_manager/legacy_execution.py` and both corresponding unit tests | Preserve projection, assignment, phase and authorization envelope behavior and negative coverage until every consumer uses the supported path. |
-| `legacy/input/configuration/ini_parser.py`, `scripts/replicate_model.py` and `scripts/replicate_paper.py` | Follow parser imports and test coverage. Verify equivalent measurements, model analysis and research attribution before retirement. The INI reader, paper driver and `tests/unit/test_legacy_execution.py` already differ from approved blobs. Reconcile actual changes explicitly. |
+| Archived INI reader and two replication drivers | Retired after checking callers, active refusals and the [project replacements](reproduction_inventory.md#legacy-workflow-crosswalk). |
 
 The `pending-257.json` population is different. It maps 131 ports (118 still at their original paths and 13 absent) and 126 archives (all absent). `matrix-crosswalk.json` maps 11 of 35 historical rows to selected gates and 24 to historical dispositions. `shipped-yaml.json` and `metadata.json` preserve the original treatments on `862b421`. Of 46 tracked experiment and profile YAMLs, 43 carry proposed treatments. The later additions are the [retained seed](../../configs/experiments/ops-serverless-retained-knative-seed.yaml), [benchmark continuation](../../configs/experiments/ops-serverless-retained-knative.yaml) and [Kubernetes 1.35 Knative profile](../../configs/profiles/software/k8s-knative135.yaml). The first two are operator templates. Count project cases and native manifests separately.
+
+### Driver cut
+
+The three approved archive paths bring the v2 split to 296 absent and 123 tracked (119 ports and four projection/execution paths). The archived [model driver](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/scripts/replicate_model.py), [paper driver](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/scripts/replicate_paper.py) and [INI parser](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/legacy/input/configuration/ini_parser.py) match the approved source blobs. By `a3b27729` the paper driver refused OpenFaaS and the parser enforced QEMU and rejected standalone Mist and OpenFaaS. The model driver was unchanged. The YAML CLI rejects INI content before provisioning. The [FAST](../projects/fastcontinuum-2023.md) and [CCGRID](../projects/ccgrid-2023.md) readers cover the selected plots and model from saved measurements.
 
 ### Refresh for CUT and freeze
 

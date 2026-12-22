@@ -45,7 +45,7 @@ PYTHONPATH=. python3 -B projects/ccgrid-2023/analysis.py selection.json report.j
 
 ## Figure 7 endpoint scaling inputs
 
-Use the [FAST Figure 5 mapping and renderer](fastcontinuum-2023.md#figure-5-endpoint-scaling-inputs). Keep the `r01-f05-*` experiment identity in the lock and the corresponding `r02-f07-*` identity in the protocol. Retain all nine cases including both eight-publisher cases omitted by the seven-case driver. Enable pinning and 4g, with netperf off for local only. Share runs between studies only when source, protocol, repetitions, timing definitions, images, data, effective settings and links match. Within each report require distinct run IDs.
+Use the [FAST Figure 5 mapping and renderer](fastcontinuum-2023.md#figure-5-endpoint-scaling-inputs). Keep the `r01-f05-*` experiment identity in the lock and the corresponding `r02-f07-*` identity in the protocol. Retain all nine cases from the [main driver](https://github.com/atlarge-research/continuum/blob/6879a42630a9f1d4ea6904c3236d93b5febb3e9f/scripts/replicate_paper.py#L157-L159). Only the [smaller GCP driver](https://github.com/atlarge-research/continuum/blob/269e64834c93883127afc071a21220066ed4c445/scripts/replicate_paper.py#L141-L143) omitted the two eight-publisher cases. Enable pinning and 4g, with netperf off for local only. Share runs between studies only when source, protocol, repetitions, timing definitions, images, data, effective settings and links match. Within each report require distinct run IDs.
 
 ```sh
 python3 continuum.py /path/to/private/r01-f05-edge-ep2.yaml --output-dir /path/to/private/ccgrid-results

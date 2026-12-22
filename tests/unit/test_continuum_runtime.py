@@ -1043,70 +1043,23 @@ class ContinuumMainApplicationPhaseTests(unittest.TestCase):
 
 
 class AddonCompatibilityTests(unittest.TestCase):
-    def test_both_dispatchers_reject_standalone_mist_before_effects(self):
-        from legacy.input.configuration import ini_parser
-
-        for loader in (runtime_module_loader, ini_parser):
-            with self.subTest(loader=loader.__name__):
-                config = {"infrastructure": {"provider": "qemu", "infra_only": True},
-                          "benchmark": {"resource_manager": "mist"},
-                          "domains": {"run": {"targets": ["infrastructure"],
-                                              "prepare_for_resume": False},
-                                      "software": {"modules": [
-                                          {"id": "old", "type": "mist", "config": {}}]}}}
-                with (mock.patch.object(loader.importlib, "import_module") as load,
-                      mock.patch.object(ini_parser.config_access, "workload_name", create=True)):
-                    with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                        with self.assertRaises(SystemExit):
-                            loader.dynamic_import(argparse.ArgumentParser(), config)
-                self.assertIn("Standalone edge-tier Mist execution is retired", stderr.getvalue())
-                load.assert_not_called()
-                self.assertNotIn("module", config)
-
-    def test_legacy_ini_rejects_standalone_mist_before_bootstrap(self):
-        from legacy.input.configuration import ini_parser
-
-        with tempfile.TemporaryDirectory() as temporary:
-            source = pathlib.Path(temporary) / "historical.cfg"
-            source.write_text("[benchmark]\nresource_manager = mist\n", encoding="utf-8")
-            with mock.patch.object(ini_parser, "parse_infrastructure") as parse:
-                with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                    with self.assertRaises(SystemExit):
-                        ini_parser.start(argparse.ArgumentParser(), str(source))
-            self.assertIn("Standalone edge-tier Mist execution is retired", stderr.getvalue())
-            parse.assert_not_called()
-
-    def test_legacy_ini_rejects_deferred_provider_before_runtime_bootstrap(self):
-        from legacy.input.configuration import ini_parser
-
-        for provider in ("aws", "gcp", "baremetal"):
-            with self.subTest(provider=provider):
-                config = {"infrastructure": {"provider": provider, "infra_only": True}}
-                parser = argparse.ArgumentParser()
+    def test_dispatcher_rejects_standalone_mist_before_effects(self):
+        """Either retired Mist selector must stop before any runtime import."""
+        for selection in (
+            {"benchmark": {"resource_manager": "mist"}},
+            {"domains": {"software": {"modules": [{"type": "mist"}]}}},
+        ):
+            with self.subTest(selection=selection):
+                config = {"infrastructure": {"provider": "qemu", "infra_only": True}, **selection}
                 with (
-                    mock.patch.object(ini_parser.importlib, "import_module") as load,
-                    mock.patch.object(ini_parser.config_access, "orchestrator_name") as orchestrator,
-                    mock.patch.object(ini_parser.config_access, "workload_name", create=True),
+                    mock.patch.object(runtime_module_loader.importlib, "import_module") as load,
                     contextlib.redirect_stderr(io.StringIO()) as stderr,
                     self.assertRaises(SystemExit),
                 ):
-                    ini_parser.dynamic_import(parser, config)
-                self.assertIn(f"Provider {provider} is deferred; use qemu", stderr.getvalue())
+                    runtime_module_loader.dynamic_import(argparse.ArgumentParser(), config)
+                self.assertIn("Standalone edge-tier Mist execution is retired", stderr.getvalue())
                 load.assert_not_called()
-                orchestrator.assert_not_called()
                 self.assertNotIn("module", config)
-
-    def test_legacy_ini_rejects_openfaas_before_loading_runtime(self):
-        from legacy.input.configuration import ini_parser
-
-        with tempfile.TemporaryDirectory() as temporary:
-            source = pathlib.Path(temporary) / "retired.cfg"
-            source.write_text("[execution_model]\nmodel = openfaas\n", encoding="utf-8")
-            parser = argparse.ArgumentParser()
-            with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                with self.assertRaises(SystemExit):
-                    ini_parser.start(parser, str(source))
-            self.assertIn("OpenFaaS execution is retired", stderr.getvalue())
 
     def _compat_error(self, config):
         parser = argparse.ArgumentParser(prog="addon-compat-test")
