@@ -302,6 +302,11 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
         with tempfile.TemporaryDirectory() as temporary:
             run = replace(run_fixture(Path(temporary)), arm='crun-wamr', count=400, memory=True)
             self.assertTrue(run.dense_400)
+            for private, margin in ((False, 350), (True, 330)):
+                run.dense_producer = private
+                self.assertEqual(run.memory_sample_contract('loaded'), (160, 19))
+                reserve = 160 + run.dense_recheck_seconds + run.dense_close_reserve()
+                self.assertEqual(spec['activeDeadlineSeconds']-reserve, margin)
             self.assertEqual(run.native_command_limit, 640)
             run.dense_cleanup_started = True
             self.assertEqual(run.native_command_limit, 1024)
@@ -801,7 +806,7 @@ class WasmDenseMemoryTests(WasmRuntimeCase):
             wide = metrics_producer.DENSE_400_PREFIX_LIMIT + 4097
             self.assertEqual(run.memory_sample_contract('loaded'), (160, 19))
             self.assertEqual(replace(run, dense_producer=False).memory_sample_contract('loaded'),
-                             (110, 16))
+                             (160, 19))
             with patch.object(runtime.execution, 'capture', return_value=(0, b'body', b'')) as call:
                 run.command(run.worker, named, payload=b'{}', producer=True)
                 self.assertEqual(call.call_args.kwargs, {'stream_limit': ordinary,

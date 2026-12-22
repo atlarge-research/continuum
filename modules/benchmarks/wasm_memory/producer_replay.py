@@ -19,7 +19,7 @@ from modules.benchmarks.kubernetes_metrics import positive_quantity
 from modules.benchmarks.wasm_memory import (
     memory_clock, memory_operands, metrics_producer, replay as native_replay,
 )
-from modules.benchmarks.wasm_memory.descriptor import private_memory_supported
+from modules.benchmarks.wasm_memory.descriptor import memory_densities
 from modules.software.kube_kata import metrics
 from modules.benchmarks import analysis
 
@@ -176,7 +176,7 @@ def _selected_points(row, scrapes):
 
 def _scope(inputs, run):
     """Reconstruct the exact selected software image and normal registry mapping."""
-    analysis.require(private_memory_supported(run.arm, run.count),
+    analysis.require(run.count in memory_densities(run.arm),
                      'R12 private producer arm or density differs')
     lock = inputs.document('experiment.lock')['payload']
     settings, plan = lock['settings'], lock['plan']

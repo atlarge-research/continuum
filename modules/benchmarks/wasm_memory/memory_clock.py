@@ -189,7 +189,7 @@ def _phase_contract(data, phase, report, *, warmup, count):
                 analysis.integer(data.get('max_attempts', 9)))
     extended = phase == 'loaded' and (contract == STANDARD_LOADED
                                       or count == 10 and contract == TEN_LOADED
-                                      or count == 100 and contract == DENSE_LOADED)
+                                      or count in (100, 400) and contract == DENSE_LOADED)
     current = extended if phase == 'loaded' else contract == BASELINE
     analysis.require(current or not warmup and contract in ((40, 9), BASELINE),
                      'R12 memory phase duration or attempt limit differs')

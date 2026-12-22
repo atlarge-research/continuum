@@ -495,7 +495,8 @@ class _StoredRun(runtime._Run):
         """Retain the original stock windows and the first private runc/Python pilot."""
         if phase == 'loaded' and self.legacy_hundred and not self.dense_producer:
             return memory_clock.STANDARD_LOADED
-        prior_stock = self.count == 100 and self.dense_with_warmup and not self.dense_producer
+        prior_stock = (self.dense_memory and not self.dense_producer
+                       and (self.count == 400 or self.dense_with_warmup))
         prior_runc = self.legacy_hundred and self.arm == 'runc-python'
         if self.memory and phase == 'loaded' and (self.count == 10 or prior_stock or prior_runc):
             data = self.memory_phase(phase)

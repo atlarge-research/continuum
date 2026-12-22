@@ -45,7 +45,8 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
             if count > 10:
                 config['pod_capacity'] = {'max_pods': 500, 'node_cidr_prefix': 22}
             if producer:
-                key = {10: 'r12_selection_capture', 100: 'r12_dense_selection_capture'}[count]
+                key = {10: 'r12_selection_capture', 100: 'r12_dense_selection_capture',
+                       400: metrics.R12_DENSE_400_OPTION}[count]
                 config['resource_metrics'][key] = True
                 leaf, digest = metrics.image_identity(config['resource_metrics'])
                 config['image_pins']['metrics-server'] = {
@@ -108,7 +109,7 @@ def _profile(root, arm='runc-python', count=10, *, shared=False, memory=False, p
                 'infrastructure.guest_known_hosts')
     result_bundle.write_result_bundle(root, result=result, artifact_paths=files,
                                       expected_artifact_roles=expected)
-    return dense_memory_replay.Inputs(root)
+    return dense_memory_replay.Inputs(root, allow_private_400=producer and count == 400)
 
 
 def _log(pod, *, done=False, memory=False):
@@ -288,7 +289,7 @@ def _seal(run, source):
 
 
 @contextmanager
-def _repin(path, changes):
+def _repin(path, changes, *, private_400=False):
     """Rehash each substituted operand, then restore the original complete fixture."""
     receipt = path/'result.json'
     original = receipt.read_bytes()
@@ -304,7 +305,7 @@ def _repin(path, changes):
             file.write_bytes(changed)
             pin.update(size=len(changed), sha256='sha256:'+analysis.sha(changed))
         receipt.write_bytes(canonical_json(record)+b'\n')
-        yield dense_memory_replay.Inputs(path).result
+        yield dense_memory_replay.Inputs(path, allow_private_400=private_400).result
     finally:
         for file, raw in undo.items():
             file.write_bytes(raw)

@@ -114,8 +114,7 @@ def _phase(inputs, ledger, run, phase, *, submission):
 def _authenticate(directory, *, allow_private_400=False):
     inputs = Inputs(directory, allow_private_400=allow_private_400)
     run = _StoredRun(inputs, memory_pass=True)
-    analysis.require(run.dense_memory and (run.count == 100 or run.arm in runtime.DENSE_ARMS),
-                     'R12 dense memory scope differs')
+    analysis.require(run.dense_memory, 'R12 dense memory scope differs')
     nodes = run.verify()
     return inputs, run, nodes, _dense_phases(inputs, run)
 

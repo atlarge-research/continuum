@@ -50,11 +50,6 @@ def memory_densities(arm):
     return (10, 100) if arm == 'shim-wasmer' else (10, 100, 400)
 
 
-def private_memory_supported(arm, pods):
-    """Keep the private producer within the admitted arm and density."""
-    return pods in memory_densities(arm) and (pods in (10, 100) or arm in DENSE_ARMS)
-
-
 def startup_densities(arm):
     """Admit the startup densities proved or prepared for this runtime arm."""
     return (10, 100, 400) if arm in STARTUP_ARMS else ()

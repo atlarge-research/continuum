@@ -32,7 +32,7 @@ from modules.benchmarks.wasm_memory import metrics_producer, startup_clock
 from modules.benchmarks.wasm_memory.descriptor import (
     DENSE_ARMS, DENSE_STARTUP_100_ARMS, MAPPED_CRUN_ARMS, OPTIONS, SHIM_ARMS,
     STARTUP_ARMS, WARMUP_MEMORY_ARMS,
-    addon_keys, memory_densities, private_memory_supported, resolve_options, startup_densities,
+    addon_keys, memory_densities, resolve_options, startup_densities,
 )
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.runtime import Deployment
@@ -65,6 +65,8 @@ NATIVE_STREAM_LIMIT = 2 * 1024 * 1024
 DENSE_MEMORY_BYTE_LIMIT = 96 * 1024 * 1024
 DENSE_MEMORY_CLEANUP_RESERVE = 12 * 1024 * 1024
 DENSE_MEMORY_SAMPLE_LIMIT = 64 * 1024 * 1024
+CAPTURE_OPTIONS = {10: 'r12_selection_capture', 100: metrics_producer.DENSE_OPTION,
+                   400: R12_DENSE_400_OPTION}
 DENSE_MEMORY_JOB_SECONDS = 480
 # At 100 Pods reserve 150 s for the second binding. A 160 s private load and
 # 50 s to close the phase leave up to 120 s for readiness and the first binding.
@@ -958,7 +960,8 @@ DENSE_SHIM_WASMER_BIND_NATIVE = (
     .replace("q['action'] in ('bind','logs')", "q['action']=='bind'")
     .replace(_DENSE_CRI_LOG, '')
     .replace("except BaseException as error:out['error_type']",
-             " for p in q['pods']:\n"+_DENSE_CRI_LOG+"except BaseException as error:out['error_type']")
+             " for p in q['pods']:\n" + _DENSE_CRI_LOG
+             + "except BaseException as error:out['error_type']")
 )
 # Only the first memory binding can wait for output. The post-window check
 # must find the original file and both frames immediately.
@@ -1030,18 +1033,16 @@ def planned_scope(experiment, plan):
     scoped_startup_100 = not memory and count == 100 and arm in DENSE_STARTUP_100_ARMS
     capture_count = r12_capture_pods(metrics_option)
     metrics_error = f'{arm} requires stock Metrics Server or exact private capture for this case'
-    if memory and (count == 100 or arm in WARMUP_MEMORY_ARMS):
+    if memory and (dense_memory or arm in WARMUP_MEMORY_ARMS):
         expected_metrics = {'kubelet_insecure_tls': True}
-        if count == 10 and capture_count == 10:
-            expected_metrics['r12_selection_capture'] = True
-        if count == 100 and capture_count == 100:
-            expected_metrics[metrics_producer.DENSE_OPTION] = True
+        if count == capture_count:
+            expected_metrics[CAPTURE_OPTIONS[count]] = True
         require(canonical_json(metrics_option) == canonical_json(expected_metrics), metrics_error)
     if not memory and (count == 400 or scoped_startup_100):
         require(metrics_option == {'kubelet_insecure_tls': True},
                 f'{count}-Pod startup requires the exact stock Metrics Server scope')
     if capture_path(metrics_option) is not None:
-        require(memory and count == capture_count and private_memory_supported(arm, count),
+        require(memory and count == capture_count and count in memory_densities(arm),
                 metrics_error)
     if dense_memory or count == 400 or scoped_startup_100:
         require(software.config.get('pod_capacity') == {'max_pods': 500, 'node_cidr_prefix': 22}
@@ -2448,7 +2449,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
             return memory_clock.BASELINE
         if self.memory and self.count == 10:
             return memory_clock.TEN_LOADED
-        if self.dense_memory and (self.count == 100 or self.dense_producer):
+        if self.dense_memory:
             return memory_clock.DENSE_LOADED
         return memory_clock.STANDARD_LOADED
 
@@ -2581,6 +2582,7 @@ class _Run:  # pylint: disable=too-many-instance-attributes,too-many-public-meth
                 return {'native': native, 'logs': completed_logs}
         finally:
             self.command = original
+        return None
 
     def timed_startup_bind(self, rows, pod_list):
         """Retain the owner bracket for an attempted Python400 binding."""
@@ -3539,9 +3541,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         controller, worker, declaration, image = _workload_images(
             experiment, plan, deployment, staged, forwards)
         count = experiment.benchmark.config['pods']
-        producer_image = metrics_producer.bind_image(experiment, plan, staged, forwards,
-            capture_option={100: metrics_producer.DENSE_OPTION, 400: R12_DENSE_400_OPTION}.get(
-                count, 'r12_selection_capture'))
+        producer_image = metrics_producer.bind_image(
+            experiment, plan, staged, forwards, capture_option=CAPTURE_OPTIONS[count])
         (directory/'benchmark').mkdir(mode=0o700)
         run = _Run(directory, deployment, controller, worker,
                    image.immutable_ref, image.identity.config_digest,

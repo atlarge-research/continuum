@@ -366,12 +366,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                                 'source_ref': 'oci-archive:/tmp/metrics.oci.tar@'+leaf,
                                 'config_digest': digest}
                             profile.write_text(yaml.safe_dump(software))
-                            if count == 100:
-                                self.assertEqual(benchmark_runtime(dense).procedure_id,
-                                                 'wasm_memory')
-                            else:
-                                with self.assertRaisesRegex(ValueError, 'stock Metrics'):
-                                    benchmark_runtime(dense)
+                            self.assertEqual(benchmark_runtime(dense).procedure_id, 'wasm_memory')
                         cohort['resource_metrics']['kubelet_insecure_tls'] = False
                         profile.write_text(yaml.safe_dump(software))
                         for path in (case, dense):
@@ -417,14 +412,16 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                     self._changed_metrics_owner(lock, inputs.result, 'image_pins',
                                                 {'metrics-server': pin})
 
-    def test_hundred_memory_admits_only_the_matching_private_capture_and_tls(self):
+    def test_dense_memory_admits_only_the_matching_private_capture_and_tls(self):
         from modules.benchmarks.wasm_memory import replay, runtime
         from tests.unit.test_wasm_startup_replay import _profile
 
-        for arm in ('runc-python', *ADDON_ARMS):
-            with self.subTest(arm=arm), tempfile.TemporaryDirectory() as temporary:
+        cases = [(arm, count) for arm in ('runc-python', *ADDON_ARMS) for count in (100, 400)
+                 if (arm, count) != ('shim-wasmer', 400)]
+        for arm, count in cases:
+            with self.subTest(arm=arm, count=count), tempfile.TemporaryDirectory() as temporary:
                 profile = Path(temporary)/'profile'
-                inputs = _profile(profile, arm, 100, memory=True, producer=True)
+                inputs = _profile(profile, arm, count, memory=True, producer=True)
                 lock = prepare_lock(resolve_experiment(profile/'experiment.yaml'))
                 self._preflight_metrics(lock)
                 self.assertTrue(replay._workload(inputs, memory_pass=True)['dense_producer'])
@@ -432,7 +429,7 @@ class WasmMemoryRuntimeTests(WasmRuntimeCase):
                 for key in ('r12_selection_capture', 'r12_dense_400_selection_capture',
                             'r04_selection_capture', 'r12_dense_selection_capture',
                             'kubelet_insecure_tls'):
-                    option = {'kubelet_insecure_tls': True, 'r12_dense_selection_capture': True}
+                    option = dict(module.config['resource_metrics'])
                     option[key] = 1 if key in option else True
                     bad = replace(module, config={**module.config, 'resource_metrics': option})
                     with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'stock Metrics'):
