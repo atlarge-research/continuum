@@ -47,10 +47,7 @@ class StressReplayTests(unittest.TestCase):
             for shared in (False, True):
                 with self.subTest(runtime=arm, shared=shared), TemporaryDirectory() as tmp:
                     path = native_bundle(Path(tmp), arm=arm, shared=shared)
-                    with (patch.object(runtime.kata_cpu, 'verify_archive',
-                                       side_effect=AssertionError),
-                          patch.object(runtime.kata, 'archive_hashes', side_effect=AssertionError),
-                          patch.object(runtime.execution, 'capture', side_effect=AssertionError),
+                    with (patch.object(runtime.execution, 'capture', side_effect=AssertionError),
                           patch.object(runtime.time, 'sleep', side_effect=AssertionError),
                           patch.object(runtime._Run, '_write', side_effect=AssertionError)):
                         report = replay(path)

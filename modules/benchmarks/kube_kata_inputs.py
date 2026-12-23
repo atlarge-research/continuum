@@ -17,7 +17,6 @@ from modules.benchmarks import analysis, result_bundle
 from modules.benchmarks.analysis import decode, integer, require
 from modules.benchmarks.empty_kata import runtime as kata
 from modules.benchmarks.image_classification import runtime as shared
-from modules.software.kube_kata import artifact
 
 
 _ROOT = {'experiment.lock': 'experiment_lock.json',
@@ -150,9 +149,7 @@ class KubeKataInputs:
         runtime = software.config['runtime']
         if runtime == 'runc':
             return {}, '', ''
-        hashes = {kata.QEMU: artifact.QEMU_SHA256, kata.SHIM: artifact.SHIM_SHA256}
-        if runtime == 'kata-fc':
-            hashes[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
+        hashes = kata.executable_hashes(runtime)
         phase, = (p for p in self.plan.phases if p.phase == 'software')
         owner = 'software.module:'+software.id
         image, = (d for d in phase.images if d.owner == owner and d.role == 'jaeger')

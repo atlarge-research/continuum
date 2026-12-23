@@ -21,7 +21,10 @@ from tests.unit.test_stress_runtime import (
 
 
 KATA = 'io.containerd.kata-qemu.v2'
-HASHES = {kata.QEMU: '1'*64, kata.SHIM: '2'*64}
+HASHES = {
+    kata.QEMU: '73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92',
+    kata.SHIM: 'dc3adf69d6e8b9066c49bf0139bb97b64f9908cae96f3d957ed2f52055333e09',
+}
 
 
 def wire(value):
@@ -56,12 +59,12 @@ class StressKataInputTests(unittest.TestCase):
                 with self.subTest(change=change), self.assertRaises(ValueError):
                     runtime.planned_scope(replace(experiment, software=(bad,)), locked.plan)
 
-    def test_pinned_collector_with_both_registry_modes_and_verified_archive(self):
+    def test_pinned_collector_and_executables_without_reopening_the_archive(self):
         for arm in ('kata-qemu', 'kata-fc'):
             with self.subTest(arm=arm):
-                self._check_archive(arm)
+                self._check_pins(arm)
 
-    def _check_archive(self, arm):
+    def _check_pins(self, arm):
         with tempfile.TemporaryDirectory() as tmp:
             locked = prepared(Path(tmp), runtime=arm)
             phase, = (p for p in locked.plan.phases if p.phase == 'software')
@@ -73,19 +76,13 @@ class StressKataInputTests(unittest.TestCase):
                 reference = host+'/'+alias.split(':')[0]+'@'+image.source_manifest_digest
                 staged = [SimpleNamespace(local_name=image.local_name, immutable_ref=reference)]
                 forward = SimpleNamespace(registry=registry)
-                with patch('modules.benchmarks.stress.kata.verify_archive') as archive, \
-                        patch.object(kata, 'archive_hashes', return_value=dict(HASHES)) as hashes:
-                    proof = KataRuntime.from_software(
-                        locked.experiment, locked.plan, staged, forward)
-                    archive.assert_called_once_with(
-                        locked.experiment.software[0].config['kata_artifact'])
-                    hashes.assert_called_once_with(archive.return_value)
-                    self.assertEqual((proof.owner, proof.reference), (image.owner, reference))
-                    self.assertEqual(proof.runtime, arm)
-                    expected = dict(HASHES)
-                    if arm == 'kata-fc':
-                        expected[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
-                    self.assertEqual(proof.hashes, expected)
+                proof = KataRuntime.from_software(locked.experiment, locked.plan, staged, forward)
+                self.assertEqual((proof.owner, proof.reference), (image.owner, reference))
+                self.assertEqual(proof.runtime, arm)
+                expected = dict(HASHES)
+                if arm == 'kata-fc':
+                    expected[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
+                self.assertEqual(proof.hashes, expected)
                 staged[0].immutable_ref = reference.split('@')[0]+'@sha256:'+'f'*64
                 with self.assertRaises(ValueError):
                     kata.jaeger_reference(phase.images, staged, forward, image.owner)

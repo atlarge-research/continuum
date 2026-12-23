@@ -266,8 +266,7 @@ class KataStartupReplayTests(MovedResult):
         for arm in ('kata-qemu', 'kata-fc'):
             with self.subTest(runtime=arm), TemporaryDirectory() as tmp:
                 self.move(StartupWire(Path(tmp), arm=arm, shared=True))
-                with (patch.object(execution, 'capture', side_effect=AssertionError),
-                      patch.object(kata, 'verify_archive', side_effect=AssertionError)):
+                with patch.object(execution, 'capture', side_effect=AssertionError):
                     report = replay(self.root)
                 self.assertEqual(report['status'], 'startup_observation_verified', report)
                 self.assertEqual(report['native_commands'], len(self.commands))

@@ -166,6 +166,9 @@ class KataRuntimeRoleTests(unittest.TestCase):
             shutil.copytree(role.parent.parent, role_root)
             canonical = role_root / "tasks/canonical.yml"
             tasks = yaml.safe_load(canonical.read_text())
+            stage_parent = root / "staging"
+            stage_parent.mkdir()
+            tasks[1]["ansible.builtin.tempfile"]["path"] = str(stage_parent)
             marker = root / "EXTRACTION-WAS-REACHED"
             for task in tasks[2]["block"]:
                 if "ansible.builtin.unarchive" in task:
@@ -203,7 +206,7 @@ class KataRuntimeRoleTests(unittest.TestCase):
                                     check=False, timeout=60)
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Refuse changed release bytes", result.stdout, result.stderr)
-            self.assertIn("Remove only this invocation private Kata archive staging", result.stdout)
+            self.assertEqual(list(stage_parent.iterdir()), [])
             self.assertNotIn("Download Kata static release archive", result.stdout)
             self.assertNotIn("TASK [kata_containers : Extract", result.stdout)
             self.assertFalse(marker.exists())

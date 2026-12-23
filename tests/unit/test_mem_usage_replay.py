@@ -354,7 +354,6 @@ class KataMemoryReplayTests(MovedResult):
                     self.assertEqual(sum(r['argv'][-2:] == ['tasks', 'list']
                                          for r in self.commands), 4)
                     with (patch.object(execution, 'capture', side_effect=AssertionError),
-                          patch.object(kata, 'verify_archive', side_effect=AssertionError),
                           patch.object(kube_sleep.time, 'sleep', side_effect=AssertionError)):
                         report = replay(self.root)
                     self.assertEqual(report['status'], 'worker_memory_verified', report)

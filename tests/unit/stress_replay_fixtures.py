@@ -244,13 +244,7 @@ def native_bundle(root, workers=2, *, missing=0, deletion_polls=1, arm='runc', s
     staged = SimpleNamespace(immutable_ref=profile.reference, identity=SimpleNamespace(
         config_digest=profile.config_digest, manifest_digest=image.source_manifest_digest))
     collectors, forwards = _collector(profile, shared) if arm != 'runc' else ((), None)
-    pins = {
-        runtime.kata.QEMU: '73cf9c4aa2dfa23be14ce4e1c3eaa01b31fe1db719e2e8ce67736450dfc3fc92',
-        runtime.kata.SHIM: 'dc3adf69d6e8b9066c49bf0139bb97b64f9908cae96f3d957ed2f52055333e09',
-    }
     with (patch.object(runtime, '_Run', return_value=run) as constructor,
-          patch.object(runtime.kata_cpu, 'verify_archive'),
-          patch.object(runtime.kata, 'archive_hashes', return_value=pins),
           patch.object(runtime.shared, '_bound_images',
                        return_value=(guests, {'worker': (image, staged)})),
           patch.object(runtime.execution, 'capture', side_effect=AssertionError),

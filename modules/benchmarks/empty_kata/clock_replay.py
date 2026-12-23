@@ -12,7 +12,7 @@ from modules.benchmarks.empty_kata.trace import require
 from modules.software.kube_kata import artifact
 from modules.benchmarks import analysis
 
-# runtime.archive_hashes on the release pinned by artifact.RELEASE_SHA256.
+# The private run uses the public QEMU binary with a separate witness shim.
 HASHES = {
     runtime.QEMU: artifact.QEMU_SHA256,
     artifact.WITNESS_EXECUTABLE: artifact.WITNESS_SHA256,

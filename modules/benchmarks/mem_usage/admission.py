@@ -54,10 +54,7 @@ def kata_inputs(experiment, plan, staged, registry):
         return {}, '', ''
     image = software_image(experiment, plan, 'jaeger')
     reference = staged_image(image, staged, registry)
-    hashes = kata.archive_hashes(kata.verify_archive(software.config['kata_artifact']))
-    if software.config['runtime'] == 'kata-fc':
-        hashes[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
-    return hashes, image.owner, reference
+    return kata.executable_hashes(software.config['runtime']), image.owner, reference
 
 
 def _runtime_class(run):

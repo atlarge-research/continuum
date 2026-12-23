@@ -5,7 +5,6 @@ from dataclasses import dataclass, field
 from modules.benchmarks import kube_kata_bindings as bindings
 from modules.benchmarks.analysis import require
 from modules.benchmarks.empty_kata import runtime as kata
-from modules.software.kube_kata.artifact import verify_archive
 
 
 @dataclass
@@ -23,16 +22,13 @@ class KataRuntime:
 
     @classmethod
     def from_software(cls, experiment, plan, staged, forwards):
-        """Use the verified release archive and the software owner's staged collector."""
+        """Use the pinned executables and the software owner's staged collector."""
         software, = experiment.software
         phase, = (phase for phase in plan.phases if phase.phase == 'software')
         owner = 'software.module:'+software.id
-        hashes = kata.archive_hashes(verify_archive(software.config['kata_artifact']))
         runtime = software.config['runtime']
-        if runtime == 'kata-fc':
-            hashes[kata.FC_EXECUTABLE] = kata.FIRECRACKER_SHA256
         reference = kata.jaeger_reference(phase.images, staged, forwards, owner)
-        return cls(hashes, owner, reference, runtime)
+        return cls(kata.executable_hashes(runtime), owner, reference, runtime)
 
     def observe(self, run, worker, route):
         """Check the selected handler, configuration and collector during and after each Job."""

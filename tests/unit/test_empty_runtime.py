@@ -1147,8 +1147,6 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     {'worker': declaration})),
                   patch.object(kata_runtime.shared, '_bound_images', return_value=(
                       {1: worker, 2: worker}, {'worker': (declaration, image)})),
-                  patch.object(kata_runtime, 'verify_archive'),
-                  patch.object(kata_runtime, 'archive_hashes', return_value={}),
                   patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
                   patch.object(kata_runtime, '_Run', return_value=run),
                   patch.object(kata_runtime.time, 'sleep',
@@ -1546,8 +1544,6 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                     'owner', 1, 2, SimpleNamespace(id='kata', config={'kata_artifact': {}}), {})),
                   patch.object(kata_runtime.shared, '_bound_images', return_value=(
                       {1: object(), 2: object()}, {'worker': (None, image)})),
-                  patch.object(kata_runtime, 'verify_archive'),
-                  patch.object(kata_runtime, 'archive_hashes', return_value={}),
                   patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
                   patch.object(kata_runtime, '_Run', return_value=run)):
                 run.save = lambda *_args: None
@@ -1707,8 +1703,6 @@ class EmptyRuntimeTests(unittest.TestCase):  # pylint: disable=too-many-public-m
                             source_ref=PIN['source_ref'])})),
                       patch.object(kata_runtime.shared, '_bound_images', return_value=(
                           {1: object(), 2: guest}, {'worker': (None, image)})),
-                      patch.object(kata_runtime, 'verify_archive'),
-                      patch.object(kata_runtime, 'archive_hashes', return_value={}),
                       patch.object(kata_runtime, 'verified_image_ref', return_value=REF),
                       patch.object(kata_runtime, 'check_cri_image'),
                       patch.object(kata_runtime, '_Run', return_value=run),

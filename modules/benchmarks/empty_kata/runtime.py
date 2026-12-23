@@ -12,7 +12,6 @@ import logging
 from pathlib import Path
 import re
 import shlex
-import tarfile
 from threading import Lock
 import time
 import tomllib
@@ -37,7 +36,9 @@ from modules.benchmarks.wasm_memory import metrics_producer
 from modules.runtime_dispatch import BenchmarkRuntime
 from modules.infrastructure.qemu.deployment_state import GuestBinding
 from modules.infrastructure.qemu.runtime import Deployment
-from modules.software.kube_kata.artifact import WITNESS_EXECUTABLE, WITNESS_SHA256, verify_archive
+from modules.software.kube_kata.artifact import (
+    QEMU_SHA256, SHIM_SHA256, WITNESS_EXECUTABLE, WITNESS_SHA256,
+)
 from modules.software.kube_kata.descriptor import JAEGER_CONFIG
 from modules.software.kube_kata import metrics as kata_metrics
 from modules.software.kube_kata.runtime import FIRECRACKER_SHA256
@@ -1248,17 +1249,11 @@ def jaeger_reference(images, staged, forwards, software_owner):
             if isinstance(forwards.registry, SharedRegistry) else None)
 
 
-def archive_hashes(path):
-    """Hash the two actual executables from the already verified pinned release archive."""
-    hashes = {}
-    with tarfile.open(path) as archive:
-        for name in (QEMU, SHIM):
-            member = archive.getmember('.'+name)
-            trace.require(member.isfile() and 0 < member.size <= 256*1024*1024,
-                          'Pinned Kata executable archive member differs')
-            stream = archive.extractfile(member)
-            with stream:
-                hashes[name] = hashlib.file_digest(stream, 'sha256').hexdigest()
+def executable_hashes(runtime):
+    """Match running processes against the same release pins during collection and replay."""
+    hashes = {QEMU: QEMU_SHA256, SHIM: SHIM_SHA256}
+    if runtime == 'kata-fc':
+        hashes[FC_EXECUTABLE] = FIRECRACKER_SHA256
     return hashes
 
 
@@ -1276,17 +1271,15 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
         trace.require(re.fullmatch('[0-9a-f]{32}', directory.name), 'Invalid invocation token')
         owner, controller, worker, software, declarations = planned_scope(experiment, plan)
         options = {key: experiment.benchmark.config[key] for key in OPTIONS}
+        runtime = software.config.get('runtime', 'kata-qemu')
+        snapshotter = software.config.get('runtime_filesystem', 'overlayfs')
         if options['applications_per_worker'] == 1:
-            options.update(runtime=software.config.get('runtime', 'kata-qemu'),
-                           runtime_filesystem=software.config.get(
-                               'runtime_filesystem', 'overlayfs'))
+            options.update(runtime=runtime, runtime_filesystem=snapshotter)
             if (options['runtime'], options['runtime_filesystem']) == ('kata-qemu', 'devmapper'):
                 options['sandbox_cgroup_only'] = True
         guests, bound = shared._bound_images(experiment, plan, deployment, staged, forwards,
                                              owner, declarations)
-        hashes = archive_hashes(verify_archive(software.config['kata_artifact']))
-        if options.get('runtime') == 'kata-fc':
-            hashes[FC_EXECUTABLE] = FIRECRACKER_SHA256
+        hashes = executable_hashes(runtime)
         if 'clock_witness' in software.config:
             trace.require(guests[controller].owner_id == guests[worker].owner_id == 'local',
                           'Private Kata clock witness requires one local deployment owner')
@@ -1301,8 +1294,8 @@ def run_benchmark(experiment, plan, deployment, runner, staged, forwards, direct
                    image.immutable_ref, image.identity.config_digest, hashes,
                    jaeger, software_owner)
         run.applications = options['applications_per_worker']
-        run.runtime = software.config.get('runtime', 'kata-qemu')
-        run.snapshotter = software.config.get('runtime_filesystem', 'overlayfs')
+        run.runtime = runtime
+        run.snapshotter = snapshotter
         if 'clock_witness_sha256' in options:
             run.shim_path = WITNESS_EXECUTABLE
         run.save('protocol.json', canonical_json({

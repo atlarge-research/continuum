@@ -988,8 +988,6 @@ class KataTimingInputTests(KataTimingCase):
                         {'worker': SimpleNamespace(source_ref='source')})),
                       patch.object(runtime.shared, '_bound_images', return_value=(
                         {1: run.controller, 2: run.worker}, {'worker': (None, image)})),
-                      patch.object(runtime, 'verify_archive'),
-                      patch.object(runtime, 'archive_hashes', return_value={}),
                       patch.object(runtime, 'verified_image_ref', return_value='jaeger'),
                       patch.object(runtime, '_Run', return_value=run),
                       patch.object(runtime.timing_inputs, 'Capture', return_value=collector),

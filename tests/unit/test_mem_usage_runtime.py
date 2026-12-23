@@ -283,8 +283,6 @@ class Wire:
         clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self.sleep)
         primary, evidence = None, None
         with (patch.object(kube_sleep, 'time', clock), patch.object(kata, 'time', clock),
-              patch.object(kata, 'verify_archive') as archive,
-              patch.object(kata, 'archive_hashes', return_value=dict(HASHES)) as hashes,
               patch.object(execution, 'capture', self.capture)):
             try:
                 evidence = procedure.run_benchmark(locked.experiment, locked.plan, self.deployment,
@@ -293,11 +291,6 @@ class Wire:
                 if not failure:
                     raise
                 primary = error
-        if self.run.runtime == 'runc':
-            archive.assert_not_called()
-        elif not failure:
-            archive.assert_called_once_with(locked.experiment.software[0].config['kata_artifact'])
-            hashes.assert_called_once_with(archive.return_value)
         if failure and primary is None:
             raise AssertionError('invalid memory run succeeded')
         procedure.finalize_result(SimpleNamespace(
