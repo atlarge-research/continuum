@@ -471,9 +471,8 @@ def _case_protocol(source):
     return document
 
 
-def _software_roster(experiment, case):
-    # The monitoring case already specifies the complete stock and Flannel identities.
-    varying = () if case == MONITORING_CASE else ('image_pins', 'flannel_manifest_sha256')
+def _software_roster(experiment, fixed_pins):
+    varying = () if fixed_pins else ('image_pins', 'flannel_manifest_sha256')
     return [(item.id, item.descriptor.name, item.assigned_vm_ids,
              {key: value for key, value in item.config.items() if key not in varying})
             for item in experiment.software]
@@ -510,8 +509,9 @@ def resolve_canonical_case(selection, manifest, *, historical=False, for_launch=
     if case == MONITORING_CASE and actual.provider.config['delete_on_exit']:
         raise ValueError('monitoring requires retained guests')
 
+    fixed_pins = case == MONITORING_CASE or (operational and case is not None)
     if (selected.provider.descriptor.name != actual.provider.descriptor.name
-        or _software_roster(selected, case) != _software_roster(actual, case)):
+        or _software_roster(selected, fixed_pins) != _software_roster(actual, fixed_pins)):
         raise ValueError('operator profiles change the selected software protocol or placement')
     locators = {'base_path', 'ip', 'external_physical_machines', 'placement'}
     if (selected.run.required_prior_phase is None and not selected.run.prepare_for_resume):

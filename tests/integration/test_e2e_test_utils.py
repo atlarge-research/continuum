@@ -208,6 +208,24 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'software protocol'):
                     test_utils.resolve_canonical_case(selection, manifest)
 
+    def _reject_altered_operational_images(self, selection, manifest, profile):
+        original = profile.read_bytes()
+        software = yaml.safe_load(original)
+        options = software['software']['modules'][0]['config']
+        options['image_pins']['pause'] = pilot_pin_fixture()[0]['pause']
+        profile.write_text(yaml.safe_dump(software))
+        for launch in (True, False):
+            with (self.subTest(launch=launch),
+                  self.assertRaisesRegex(ValueError, 'software protocol')):
+                test_utils.resolve_canonical_case(selection, manifest, for_launch=launch)
+        del options['image_pins'], options['flannel_manifest_sha256']
+        profile.write_text(yaml.safe_dump(software))
+        with self.assertRaisesRegex(ValueError, 'software protocol'):
+            test_utils.resolve_canonical_case(selection, manifest)
+        with self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
+            test_utils.resolve_canonical_case(selection, manifest, historical=True)
+        profile.write_bytes(original)
+
     def test_six_operator_copies_preserve_selected_protocol_and_load_actual_runtimes(self):
         from modules.runtime_dispatch import load_benchmark_runtime
         root = Path(__file__).resolve().parents[2]
@@ -236,9 +254,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     environment['provider']['config']['tools'] = authority.tools(*tool_names)
                     source = root / 'configs/profiles/software' / (software_name+'.yaml')
                     software = yaml.safe_load(source.read_bytes())
-                    if software_name != 'none':
-                        options = software['software']['modules'][0]['config']
-                        options['image_pins'] = pilot_pin_fixture()[0]
                     for name, data in (('environment', environment), ('software', software)):
                         path = private / f'{index}-{name}.yaml'
                         path.write_text(yaml.safe_dump(data))
@@ -255,7 +270,6 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                     copy = private / case.name
                     copy.write_text(yaml.safe_dump(document))
                     original_copy = copy.read_bytes()
-                    original_software = (private / f'{index}-software.yaml').read_bytes()
                     manifest = {'experiments': {str(case): {'experiment': str(copy),
                                                           }}}
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private):
@@ -273,6 +287,10 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                                 test_utils.resolve_canonical_case(str(case), manifest)
                             del environment['provider']['config']['registry_port']
                             profile.write_text(yaml.safe_dump(environment))
+                        else:
+                            self._reject_altered_operational_images(
+                                str(case), manifest, private / f'{index}-software.yaml'
+                            )
                     self.assertEqual(binding['selection_sha256'],
                                      'sha256:'+hashlib.sha256(case.read_bytes()).hexdigest())
                     self.assertEqual(prepared.serialized,
@@ -292,19 +310,12 @@ class CanonicalRunnerEvidenceTests(unittest.TestCase):
                                 self.assertRaisesRegex(ValueError, 'accepted immutable A3 pair'):
                             test_utils.resolve_canonical_case(str(case), manifest)
                         publisher['config_digest'] = original
-                    elif software_name != 'none':
-                        del options['image_pins'], options['flannel_manifest_sha256']
-                        (private / f'{index}-software.yaml').write_text(yaml.safe_dump(software))
-                        with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
-                                self.assertRaisesRegex(ValueError, 'stock and two Flannel pins'):
-                            test_utils.resolve_canonical_case(str(case), manifest)
                     document['infrastructure']['clusters'][0]['resources']['vms']['spec']['cores'] += 1
                     copy.write_text(yaml.safe_dump(document))
                     with mock.patch.object(yaml_io.Path, 'home', return_value=private), \
                             self.assertRaisesRegex(ValueError, 'protocol or resources'):
                         test_utils.resolve_canonical_case(str(case), manifest)
                     copy.write_bytes(original_copy)
-                    (private / f'{index}-software.yaml').write_bytes(original_software)
             self.assertEqual(policies, [False, False, True])
             self.assertEqual(len(set(fingerprints)), 1)
             test_utils.validate_canonical_admissions(list(chain), {'experiments': chain})
