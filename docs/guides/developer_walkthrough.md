@@ -124,34 +124,38 @@ For a new measurement procedure, follow the [module contract](../architecture/so
 
 ## Resume image classification
 
-Use a new allocation. The development runner calls `continuum.py` three times. It retains the guests after infrastructure and software, then runs the benchmark and requests teardown.
+Keep the same checkout revision, account, SSH keys, host, runtime and private results root through three CLI invocations. Each creates its own result directory. Use a fresh allocation and complete [host setup and admission](smoke_runner_isolation.md#setup-and-verification), including local Docker access, the [pinned registry image](../../infrastructure/owned_registry.py) and the software sources.
 
-Complete [host setup and admission](smoke_runner_isolation.md#setup-and-verification) first. Use an authorized account with local Docker access, the [pinned Distribution image](../../infrastructure/owned_registry.py) already cached and access to the pinned software sources. Export `CONTINUUM_SMOKE_PYTHON` and `CONTINUUM_SMOKE_BASE_ROOT` as in the host guide. Keep both values for inspection.
-
-1. Copy the three [benchmark experiments](../../configs/experiments/benchmark_smoke/) into one private directory. In a private copy of the [manifest](../../scripts/test/test_manifest.json.example), keep only the three corresponding entries under `experiments`. Set each `experiment` to its absolute private path. Save the file as `manifest.json`.
-2. Copy the [retained](../../configs/profiles/environment/local-qemu.yaml) and [teardown](../../configs/profiles/environment/local-qemu-delete-on-exit.yaml) profiles there. Keep the default Ubuntu 20.04 guests. In both profiles set `base_path` to the expanded absolute path of `$CONTINUUM_SMOKE_BASE_ROOT/benchmark_k8s_resume`. Use identical values for `bridge`, `gateway`, an available `registry_port` and the [address blocks](configuration_reference.md#configure-the-qemu-environment). Reserve workload suffixes 2 through 4 and base suffixes 2 and 3. Supply the guest Python pair, `regctl` and `flannel_manifest` under `provider.config.tools`.
+1. Copy the three [experiment files](../../configs/experiments/benchmark_smoke/) to a private directory. Keep their names and requested phases.
+2. Copy the [retained](../../configs/profiles/environment/local-qemu.yaml) and [teardown](../../configs/profiles/environment/local-qemu-delete-on-exit.yaml) profiles there. Keep the default Ubuntu 20.04 guests. Set the same absolute `base_path`, `bridge`, `gateway`, free `registry_port` and [address blocks](configuration_reference.md#configure-the-qemu-environment) in both. Reserve workload suffixes 2 through 4 and base suffixes 2 and 3. Supply the guest Python pair, `regctl` and `flannel_manifest` under `provider.config.tools`.
 3. Copy the [software profile](../../configs/profiles/software/k8s-endpoint-runtime.yaml) as `software.yaml`. Copy only `image_pins` and `flannel_manifest_sha256` from the [pinned profile](../../configs/profiles/software/k8s-observability-endpoint-runtime.yaml) into the matching `k8s-main` config. Set `use.software` to `./software.yaml` in all three experiments. Set `use.environment` to `./local-qemu.yaml` in 01 and 02 and `./local-qemu-delete-on-exit.yaml` in 03.
-4. In 03 set `benchmark.config.image_pins` for `publisher` and `subscriber`. Each needs `source_ref` in the form `oci-archive:/absolute/private/image.tar@sha256:<leaf-hex>` and the matching `config_digest`. Use canonical absolute paths to regular files you own. You must also own each archive’s immediate parent directory and set its mode to `0700`. Verify both archives against the [A3 pins](smoke_runner_isolation.md#scenarios-and-retained-results).
+4. In 03 set `benchmark.config.image_pins` for `publisher` and `subscriber`. For each compatible Linux/amd64 [MQTT export](../applications/image_classification.md#build-and-verify) supply `source_ref: oci-archive:/absolute/private/image.tar@sha256:<leaf-hex>` and the matching `config_digest` including `sha256:`. Use canonical absolute paths to regular files you own. You must also own each archive’s immediate parent directory and set its mode to `0700`.
 
-Repeat the [offline check](#plan-two-vms-offline) for each private experiment. Expect targets `infrastructure`, `software`, `benchmark` in order with the same three VM specifications and fingerprint. Run the suite only after the [workspace, address and input checks](smoke_runner_isolation.md#scenarios-and-retained-results).
-
-```sh
-sh scripts/test/run_smoke_host.sh check-prereqs --suite benchmark_smoke &&
-sh scripts/test/run_smoke_host.sh benchmark_k8s_resume --manifest /absolute/private/manifest.json
-```
-
-On success use the printed absolute summary path for the audit. Keep the inputs and results in place.
+[Plan each file](#plan-two-vms-offline). Expect phases `infrastructure`, `software` and `benchmark` in order with the same fingerprint. Each plan has two cloud VMs with four vCPUs and 4 GiB each and one endpoint with one vCPU and 1 GiB. Keep a single fresh `results` path outside the VM workspace. After the [allocation checks](smoke_runner_isolation.md#canonical-multi-host-admission), start the infrastructure.
 
 ```sh
-sh scripts/test/run_smoke_host.sh latest-result-summary benchmark_k8s_resume
-sh scripts/test/run_smoke_host.sh release-artifact-audit /absolute/test_results_TIMESTAMP.json
+inputs=/absolute/private/inputs
+results=/absolute/private/results
+python3 continuum.py "$inputs/01_infra_k8s_three_vm.yaml" --output-dir "$results"
 ```
 
-Require three passing entries in one summary. Open `results[].invocation_directory` for each entry under `$CONTINUUM_SMOKE_BASE_ROOT/benchmark_k8s_resume-results/`. The first two produce `retained_leg.json` with `guests: intentionally-retained`. The last produces `result.json`.
+Before proceeding after 01 and 02, require exit zero and open the printed `retained_leg.json`. Check the completed phase, `guests: intentionally-retained` and `temporary_resource_cleanup: verified`. Match its sibling `deployment_state.json` and `experiment_lock.json` to the current `state.json` and `experiment_lock.json` under `<base_path>/.continuum/`. Check the live guest names, UUIDs and addresses. Keep the same deployment ID through both phases. Each invocation has its own run ID and lock.
 
-Check `counts` for 30 images sent, received and processed. Inspect `benchmark/measurement.json` and `benchmark/samples.csv` for exclusions. The historical trim retains 26 of 30 valid publisher round trips. Check `workload_cleanup` and `deployment_teardown` separately. Review the [recorded handoffs](smoke_runner_isolation.md#inspect-a-result), Ansible recaps and live inventory. Verify the three UUIDs are gone and protected domains remain.
+After `infrastructure`, install Kubernetes and the endpoint software.
 
-On failure stop and preserve the workspace. Check the last successful `deployment_state.json` against `.continuum/state.json` and inspect the [guarded attempts](../architecture/runtime_execution_pipeline.md#continuation-and-cleanup). A failed continuation may retain guests. Leave attempt markers intact.
+```sh
+python3 continuum.py "$inputs/02_software_k8s_three_vm.yaml" --output-dir "$results"
+```
+
+After `software`, run the benchmark. Leave all earlier results in place so the CLI can find the matching software receipt.
+
+```sh
+python3 continuum.py "$inputs/03_application_k8s_image_classification.yaml" --output-dir "$results"
+```
+
+Require exit zero and check the printed `result.json`. Expect 30 images sent, processed and received. Inspect `benchmark/measurement.json` and `benchmark/samples.csv` for exclusions. Check `workload_cleanup` and `deployment_teardown` separately. Verify all three UUIDs are gone and protected domains remain.
+
+On failure stop and preserve the workspace. Check the last successful state and [attempt markers](../architecture/runtime_execution_pipeline.md#continuation-and-cleanup). A failed continuation may retain guests. Leave the markers intact. For the separate development suite, use the [runner manifest and A3 pins](smoke_runner_isolation.md#scenarios-and-retained-results).
 
 ## Extend the example
 
