@@ -86,6 +86,14 @@ class ResolvedLockTests(LockSourceCase):
         with self.assertRaisesRegex(ValueError, "portable.*recomputed"):
             replay_lock(document, label="portable")
 
+    def test_offline_lock_replay_allows_equivalent_json_formatting(self):
+        """Exact wire bytes are required for live continuation only."""
+        prepared = write_lock(self.lock_path, self.resolve())
+        self.lock_path.write_bytes(prepared.serialized + b" ")
+        experiment, plan = load_lock(self.lock_path)
+        self.assertEqual(prepare_lock(experiment).serialized, prepared.serialized)
+        self.assertEqual(plan_snapshot(plan), plan_snapshot(prepared.plan))
+
     def test_explicit_qemu_placement_survives_lock_replay_and_binds_resume_identity(self):
         """Changing an admitted owner cannot silently resume a different deployment."""
         config = self.environment['provider']['config']

@@ -22,13 +22,15 @@ from infrastructure import ansible, orchestration_schema
 from infrastructure.directed_links import DirectedLink, plan_static_links
 from infrastructure.machine import Machine
 from infrastructure.qemu import qemu
-from input.configuration.resolved_lock import load_lock, prepare_lock
+from input.configuration.resolved_lock import PreparedLock, replay_prepared_lock
+from input.configuration.runtime_receipt import decode_json
 from input.configuration.validation_utils import is_int
 from modules.infrastructure.qemu.directed_links import apply as apply_directed_links
 from modules.infrastructure.qemu.deployment_state import (
     GuestAllocation, GuestBinding, OwnerWorkspace, load_resume_state, state_file_path,
 )
 from modules.infrastructure.qemu.host_inventory import admit_hosts
+from modules.infrastructure.qemu.phase_attempt import _private_bytes
 from modules.infrastructure.qemu.placement import place_resources
 from modules.infrastructure.qemu.python_bootstrap import cache_identity
 from modules.infrastructure.qemu.guest_images import guest_image
@@ -761,12 +763,16 @@ def _verify_retained_ssh_files(launch, workload_ips):
         raise RuntimeError(f"Invalid retained QEMU known_hosts: {trust}") from None
 
 
-def _load_retained_state(experiment, workspaces, allocations):
+def _load_retained_state(prepared, workspaces, allocations):
+    experiment = prepared.experiment
     directory = workspaces[0].workspace / ".continuum"
     _require_retained_directory(directory)
     prior_path = directory / "experiment_lock.json"
-    _require_retained_file(prior_path)
-    prior, _ = load_lock(prior_path)
+    raw = _private_bytes(prior_path)
+    predecessor = replay_prepared_lock(decode_json(raw), label=str(prior_path))
+    if raw != predecessor.serialized:
+        raise ValueError("QEMU prior lock differs from the canonical predecessor bytes")
+    prior = predecessor.experiment
     required = experiment.run.required_prior_phase
     if (
         prior.run.targets[-1:] != (required,)
@@ -777,8 +783,6 @@ def _load_retained_state(experiment, workspaces, allocations):
         or prior.provider.config.get("delete_on_exit") is not False
     ):
         raise ValueError("QEMU prior lock does not describe an intentionally retained prior leg")
-    prepared = prepare_lock(experiment)
-    predecessor = prepare_lock(prior)
     if predecessor.resume_fingerprint != prepared.resume_fingerprint:
         raise ValueError("QEMU prior lock is incompatible with the requested resume")
     _require_retained_file(state_file_path(experiment))
@@ -786,8 +790,9 @@ def _load_retained_state(experiment, workspaces, allocations):
 
 
 @contextmanager
-def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verified_exit=None,
-                   on_guarded_exit=None, owner_admissions=(), local_admission=None):
+def admit_retained(prepared: PreparedLock, capacities, *, repo_root, reserved_ips,
+                   on_verified_exit=None, on_guarded_exit=None, owner_admissions=(),
+                   local_admission=None):
     """Yield the admitted state, deployment and predecessor lock under the UID guard.
 
     The caller must use the same source revision and establish separate authority
@@ -797,6 +802,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
     Shaped software-to-benchmark callers must authenticate and verify retained
     network observations inside this identity guard before any phase effects.
     """
+    experiment = prepared.experiment
     _validate_local_scope(experiment)
     validate_owner_admissions(owner_admissions,
                               experiment.provider.config['external_physical_machines'])
@@ -819,7 +825,7 @@ def admit_retained(experiment, capacities, *, repo_root, reserved_ips, on_verifi
         _inspect_workspace_root(launch)
         for owner in launch.workers:
             host_transport.query(owner, launch.config, 'retained', _owner_request(launch, owner))
-        state, predecessor = _load_retained_state(experiment, workspaces, allocations)
+        state, predecessor = _load_retained_state(prepared, workspaces, allocations)
         _verify_retained_ssh_files(launch, workload_ips)
         domains = tuple(qemu.BoundDomain(
             row.owner_id, row.uuid, row.name, (str(row.overlay_path), str(row.cloud_init_path)),

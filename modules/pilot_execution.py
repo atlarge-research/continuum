@@ -1362,7 +1362,7 @@ def _run_retained_experiment(experiment, prepared, admission, *, repo_root, atte
                     complete_attempt(attempt, prepared, completed_state)
 
                 with qemu_runtime.admit_retained(
-                    experiment, capacities, repo_root=repo_root,
+                    prepared, capacities, repo_root=repo_root,
                     reserved_ips=admission.reserved_ips, on_verified_exit=finish,
                     **_owner_options(admission),
                 ) as (state, deployment, predecessor):
@@ -1668,7 +1668,7 @@ def _run_retained_benchmark(experiment, prepared, admission, *, repo_root, attes
             _validate_host(admission)
             capacities = _admitted_capacities(experiment, admission)
             with qemu_runtime.admit_retained(
-                experiment, capacities, repo_root=repo_root, reserved_ips=admission.reserved_ips,
+                prepared, capacities, repo_root=repo_root, reserved_ips=admission.reserved_ips,
                 on_guarded_exit=guarded_exit,
                 **_owner_options(admission),
             ) as (state, deployment, predecessor):

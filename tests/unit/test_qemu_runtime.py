@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 
 import yaml
 
+from input.configuration import resolved_lock
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.descriptor_discovery import ModuleKind, discover_modules
 from input.configuration.resolved_experiment import (
@@ -220,7 +221,9 @@ class QemuRuntimeTests(unittest.TestCase):
                 experiment.run, required_prior_phase=prior, targets=targets,
             ))
             with self.subTest(prior=prior), self.assertRaisesRegex(ValueError, "retained.*network"):
-                with runtime.admit_retained(retained, (), repo_root="/tmp", reserved_ips=()):
+                with runtime.admit_retained(
+                    SimpleNamespace(experiment=retained), (), repo_root="/tmp", reserved_ips=(),
+                ):
                     self.fail("unsupported shaped admission must fail before host inspection")
 
     def test_cri_profile_fingerprint_uses_existing_base_contract_without_activation(self):
@@ -2273,6 +2276,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
     def setUp(self):
         self.enterContext(patch.object(runtime.ansible, 'admit_physical_python', return_value={}))
         super().setUp()
+        self.prepared = prepare_lock(self.experiment)
         qemu = runtime.qemu
         key, trust = self.deployment.ssh_key, self.deployment.known_hosts
         key.parent.mkdir(mode=0o755)
@@ -2329,9 +2333,11 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         if self.ssh_error:
             raise self.ssh_error
 
-    def admit(self):
+    def admit(self, **callbacks):
+        """Use the same prepared intent with optional exit callbacks."""
         return runtime.admit_retained(
-            self.experiment, self.capacities, repo_root=self.repo, reserved_ips=self.reserved,
+            self.prepared, self.capacities, repo_root=self.repo, reserved_ips=self.reserved,
+            **callbacks,
         )
 
     def test_guarded_exit_runs_after_final_checks_and_can_teardown_once(self):
@@ -2343,10 +2349,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
             with self.assertRaisesRegex(RuntimeError, "once"):
                 teardown()
         with patch.object(runtime.qemu, "scrub_unattached_seeds"):
-            with runtime.admit_retained(
-                self.experiment, self.capacities, repo_root=self.repo,
-                reserved_ips=self.reserved, on_guarded_exit=finish,
-            ):
+            with self.admit(on_guarded_exit=finish):
                 self.events.append("body")
         self.destroy.assert_called_once()
 
@@ -2356,10 +2359,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         def finish(verified, failure, _teardown):
             observed.append((verified, failure, self.events[-1]))
         with self.assertRaises(KeyboardInterrupt) as caught:
-            with runtime.admit_retained(
-                self.experiment, self.capacities, repo_root=self.repo,
-                reserved_ips=self.reserved, on_guarded_exit=finish,
-            ):
+            with self.admit(on_guarded_exit=finish):
                 raise original
         self.assertIs(caught.exception, original)
         self.assertIs(observed[0][1], original)
@@ -2367,7 +2367,12 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         self.destroy.assert_not_called()
 
     def test_replays_receipts_and_checks_exact_domains_under_guard(self):
-        with self.admit() as (state, deployment, predecessor):
+        """Only the saved predecessor needs a plan during admission."""
+        with (
+            patch.object(resolved_lock, "build_plan", wraps=resolved_lock.build_plan) as build,
+            self.admit() as (state, deployment, predecessor),
+        ):
+            build.assert_called_once_with(predecessor.experiment)
             self.assertEqual(predecessor.serialized, self.lock_path.read_bytes())
             self.assertEqual(state, self.state)
             self.assertEqual(deployment, self.deployment)
@@ -2380,10 +2385,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
     def test_verified_exit_callback_runs_after_final_ssh_only_on_normal_body(self):
         completed = Mock(side_effect=lambda: self.events.append("complete"))
         with patch.object(runtime, "_inspect_workspace_root"):
-            with runtime.admit_retained(
-                self.experiment, self.capacities, repo_root=self.repo,
-                reserved_ips=self.reserved, on_verified_exit=completed,
-            ):
+            with self.admit(on_verified_exit=completed):
                 self.events.append("body")
         self.assertLess(self.events.index("body"), self.events.index("complete"))
         self.assertEqual(self.events[-2:], ["complete", "unlock"])
@@ -2391,10 +2393,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         completed.reset_mock()
         with patch.object(runtime, "_inspect_workspace_root"):
             with self.assertRaisesRegex(RuntimeError, "phase failed"):
-                with runtime.admit_retained(
-                    self.experiment, self.capacities, repo_root=self.repo,
-                    reserved_ips=self.reserved, on_verified_exit=completed,
-                ):
+                with self.admit(on_verified_exit=completed):
                     raise RuntimeError("phase failed")
         completed.assert_not_called()
 
@@ -2402,10 +2401,7 @@ class RetainedAdmissionTests(RetainedPhaseCase):
         completed = Mock()
         with patch.object(runtime, "_inspect_workspace_root"):
             with self.assertRaises(RuntimeError):
-                with runtime.admit_retained(
-                    self.experiment, self.capacities, repo_root=self.repo,
-                    reserved_ips=self.reserved, on_verified_exit=completed,
-                ):
+                with self.admit(on_verified_exit=completed):
                     self.disk_drift = True
         completed.assert_not_called()
 
@@ -2435,6 +2431,18 @@ class RetainedAdmissionTests(RetainedPhaseCase):
                     with self.admit():
                         self.fail("wrong prior leg admitted")
         self.assertNotIn("virsh", self.events)
+
+    def test_changed_predecessor_bytes_stop_before_guest_verification(self):
+        """Refuse a lock that could never start a retained attempt."""
+        changed = self.lock_path.read_bytes() + b" "
+        self.lock_path.write_bytes(changed)
+        with self.assertRaisesRegex(ValueError, "prior lock"):
+            with self.admit():
+                self.fail("noncanonical prior lock admitted")
+        self.assertNotIn("virsh", self.events)
+        self.assertNotIn("ssh", self.events)
+        self.assertEqual(self.lock_path.read_bytes(), changed)
+        self.destroy.assert_not_called()
 
     def test_prior_teardown_intent_rejects_leftover_guests(self):
         self.environment["provider"]["config"]["delete_on_exit"] = True

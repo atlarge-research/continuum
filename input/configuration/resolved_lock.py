@@ -252,6 +252,14 @@ def replay_lock(
     document: dict, *, label: str = "lock", descriptors: DescriptorRegistry | None = None
 ) -> tuple[ResolvedExperiment, ExecutionPlan]:
     """Recompute an already decoded lock without opening its original path."""
+    prepared = replay_prepared_lock(document, label=label, descriptors=descriptors)
+    return prepared.experiment, prepared.plan
+
+
+def replay_prepared_lock(
+    document: dict, *, label: str = "lock", descriptors: DescriptorRegistry | None = None
+) -> PreparedLock:
+    """Return the checked plan, fingerprint and canonical bytes together for resume."""
     if not isinstance(document, dict):
         raise ValueError(f"{label}: lock must be a mapping")
     if document.get("kind") != _KIND:
@@ -276,4 +284,4 @@ def replay_lock(
     recomputed = prepare_lock(resolved)
     if _canonical(document) + b"\n" != recomputed.serialized:
         raise ValueError(f"{label}: lock differs from recomputed settings or plan")
-    return resolved, recomputed.plan
+    return recomputed

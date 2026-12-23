@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -98,7 +99,8 @@ class PhysicalWorkerTests(unittest.TestCase):
             self.assertRaisesRegex(RuntimeError, "Host key verification failed"),
         ):
             with runtime.admit_retained(
-                experiment, capacities, repo_root=repo, reserved_ips=launch.workload_addresses,
+                SimpleNamespace(experiment=experiment), capacities, repo_root=repo,
+                reserved_ips=launch.workload_addresses,
                 owner_admissions=(admission,),
             ):
                 phase_and_images()

@@ -1,5 +1,6 @@
 """Exercise admitted workload pins and native effective affinity without host effects."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 from decimal import Decimal
 import json
@@ -285,22 +286,22 @@ class QemuCpuAffinityTests(unittest.TestCase):
                     guards.return_value.__enter__.return_value = launch.config['_qemu_guard_check']
                     admission = runtime.OwnerAdmission('alice@worker', 1004, 'b' * 32,
                                                         Path('/actual/root'), 64055)
-                    def execute():
-                        with runtime.admit_retained(experiment, (), repo_root=root,
-                            reserved_ips={guest.ip for guest in launch.guests},
-                            on_verified_exit=finish, owner_admissions=(admission,)):
-                            if drift == 'affinity':
-                                outputs[domains[0].uuid] = 'VCPU: 0\nCPU Affinity: yyyyyyyy\n'
-                            elif drift == 'bandwidth':
-                                key = 'scheduler:' + domains[0].uuid
-                                outputs[key] = outputs[key].replace('vcpu_quota : 100000',
-                                                                   'vcpu_quota : 50000')
+                    expected = (self.assertRaisesRegex(RuntimeError, 'differs')
+                                if drift else nullcontext())
+                    with expected, runtime.admit_retained(
+                        SimpleNamespace(experiment=experiment), (), repo_root=root,
+                        reserved_ips={guest.ip for guest in launch.guests},
+                        on_verified_exit=finish, owner_admissions=(admission,),
+                    ):
+                        if drift == 'affinity':
+                            outputs[domains[0].uuid] = 'VCPU: 0\nCPU Affinity: yyyyyyyy\n'
+                        elif drift == 'bandwidth':
+                            key = 'scheduler:' + domains[0].uuid
+                            outputs[key] = outputs[key].replace('vcpu_quota : 100000',
+                                                               'vcpu_quota : 50000')
                     if drift:
-                        with self.assertRaisesRegex(RuntimeError, 'differs'):
-                            execute()
                         finish.assert_not_called()
                     else:
-                        execute()
                         finish.assert_called_once()
                 rows = (Path(launch.config['tmp_dir']).parent /
                         'cpu_affinity.jsonl').read_text().splitlines()
