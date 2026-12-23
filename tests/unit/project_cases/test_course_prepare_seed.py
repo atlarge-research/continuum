@@ -68,18 +68,13 @@ class CoursePrepareSeedTests(unittest.TestCase):
             path.write_bytes(raw)
             path.chmod(0o600)
             self.paths[role] = path
-        self.original = {**seed.ORIGINAL, 'os_sha256': _hash(payloads['os']),
-                         'ready_marker_sha256': _hash(payloads['marker'])}
+        self.pins = {role: _hash(raw) for role, raw in payloads.items()}
         self.document = {
-            'kind': 'ContinuumCoursePortableSeed', 'schema_version': 1,
-            'original': self.original,
+            'kind': 'ContinuumCoursePortableSeed', 'schema_version': 2,
+            'source_revision': seed.SOURCE_REVISION,
+            'sealing_proof_sha256': seed.SEALING_PROOF_SHA256,
             'files': {role: {'name': self.paths[role].name, 'bytes': len(raw),
                              'sha256': _hash(raw)} for role, raw in payloads.items()},
-            'backing': 'ubuntu2004.qcow2', 'sealing_proof_sha256': seed.SEALING_PROOF_SHA256,
-            'comparison': {'tool': 'qemu-img compare',
-                           'original_sha256': self.original['base_sha256'],
-                           'portable_sha256': _hash(payloads['base']), 'returncode': 0,
-                           'stdout': 'Images are identical.\n', 'stderr': ''},
         }
         self.receipt = self.donor/'course-donor.json'
         self._receipt()
@@ -98,19 +93,14 @@ class CoursePrepareSeedTests(unittest.TestCase):
     def _native(self, arguments, **_kwargs):
         self.commands.append(arguments)
         stdout = ''
-        if arguments[0] == 'qemu-img':
-            if arguments[1] == 'info':
-                info = {'format': 'qcow2', 'format-specific': {'data': {}}}
-                if Path(arguments[-1]).name != 'ubuntu2004.qcow2':
-                    info.update({'backing-filename': self.backing,
-                                 'backing-filename-format': 'qcow2'})
-                if self.extra_data:
-                    info['format-specific']['data']['data-file'] = 'foreign'
-                stdout = json.dumps(info)
-            else:
-                self.assertEqual(Path(arguments[-1]).read_bytes(),
-                                 Path(arguments[-2]).read_bytes())
-                stdout = 'Images are identical.\n'
+        if arguments[:2] == ['qemu-img', 'info']:
+            info = {'format': 'qcow2', 'format-specific': {'data': {}}}
+            if Path(arguments[-1]).name != 'ubuntu2004.qcow2':
+                info.update({'backing-filename': self.backing,
+                             'backing-filename-format': 'qcow2'})
+            if self.extra_data:
+                info['format-specific']['data']['data-file'] = 'foreign'
+            stdout = json.dumps(info)
         elif arguments[0] == 'setfacl':
             if '--set' in arguments:
                 Path(arguments[-1]).chmod(0o710)
@@ -128,7 +118,7 @@ class CoursePrepareSeedTests(unittest.TestCase):
     @contextmanager
     def _patches(self):
         with ExitStack() as stack:
-            stack.enter_context(patch.object(seed, 'ORIGINAL', self.original))
+            stack.enter_context(patch.object(seed, 'DONOR_SHA256', self.pins))
             stack.enter_context(patch.object(seed, '_source_digest',
                                              return_value=seed.STOCK_SOURCE_SHA256))
             stack.enter_context(patch.object(seed.subprocess, 'run', side_effect=self._native))
@@ -182,10 +172,13 @@ class CoursePrepareSeedTests(unittest.TestCase):
         """Caller hash, original provenance and exact receipt shape are required."""
         with self._patches():
             self._admit()
+            with self.assertRaisesRegex(ValueError, 'receipt pin'):
+                seed.donor_inputs(**{**self.options, 'receipt_sha256': '0'*64})
             for mutate in (lambda d: d.update(extra=1),
                            lambda d: d.update(schema_version=True),
                            lambda d: d.update(sealing_proof_sha256='0'*64),
-                           lambda d: d['comparison'].update(returncode=False),
+                           lambda d: d.update(schema_version=1),
+                           lambda d: d.update(source_revision='0'*40),
                            lambda d: d['files']['base'].update(bytes=True)):
                 before = deepcopy(self.document)
                 mutate(self.document)
@@ -225,6 +218,7 @@ class CoursePrepareSeedTests(unittest.TestCase):
         with self._import():
             result_path = seed.import_seed('fixture', **self.options)
         result = json.loads(result_path.read_bytes())
+        self.assertEqual(result['schema_version'], 2)
         self.assertEqual(result['status'], 'cache_published')
         self.assertFalse(result['deployment_completed'])
         self.assertFalse(result['guest_login_verified'])
@@ -246,18 +240,43 @@ class CoursePrepareSeedTests(unittest.TestCase):
         failure = json.loads(next(self.evidence.rglob('course-import-failure.json')).read_bytes())
         self.assertFalse(failure['cache_published'])
 
-    def test_comparison_failure_and_unexpected_stderr_never_publish(self):
-        """Only the exact successful native comparison admits the staged copy."""
-        native = self._native
+    def test_rehashed_base_cannot_replace_the_sealed_original(self):
+        """A consistent local receipt still has to match the reviewed disk bytes."""
+        raw = b'unreviewed base'
+        self.paths['base'].write_bytes(raw)
+        self.document['files']['base'].update(bytes=len(raw), sha256=_hash(raw))
+        self._receipt()
+        self.options['receipt_sha256'] = self.receipt_sha
+        with self._patches(), self.assertRaisesRegex(ValueError, 'base bytes differ'):
+            self._admit()
 
-        def fail_compare(arguments, **kwargs):
-            if arguments[:2] == ['qemu-img', 'compare']:
-                return SimpleNamespace(returncode=0, stdout='Images are identical.\n',
-                                       stderr='unexpected warning')
-            return native(arguments, **kwargs)
-
-        with self._import(), patch.object(seed.subprocess, 'run', side_effect=fail_compare):
+    def test_inspection_warning_stops_import(self):
+        """Never publish after a warning from qemu-img."""
+        warned = SimpleNamespace(returncode=0, stdout='{}', stderr='unexpected warning')
+        with self._import(), patch.object(seed.subprocess, 'run', return_value=warned):
             with self.assertRaisesRegex(ValueError, 'command failed'):
+                seed.import_seed('fixture', **self.options)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+    def test_corrupt_copy_and_late_donor_drift_prevent_publication(self):
+        """Cover both the staged bytes and the original files at the end of preparation."""
+        def corrupt(_source, target, _length):
+            target.write(b'corrupt')
+
+        with self._import(), patch.object(seed.shutil, 'copyfileobj', side_effect=corrupt):
+            with self.assertRaisesRegex(ValueError, 'Staged course copy changed'):
+                seed.import_seed('fixture', **self.options)
+        self.assertFalse(list(self.workspace.iterdir()))
+
+        inspect = seed.host_workspace.inspect_cache
+
+        def change_donor(*args, **kwargs):
+            inspect(*args, **kwargs)
+            self.paths['marker'].write_bytes(b'changed')
+
+        with self._import(), patch.object(seed.host_workspace, 'inspect_cache',
+                                          side_effect=change_donor):
+            with self.assertRaisesRegex(ValueError, 'marker bytes differ'):
                 seed.import_seed('fixture', **self.options)
         self.assertFalse(list(self.workspace.iterdir()))
 

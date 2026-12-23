@@ -17,7 +17,6 @@ import json
 import os
 from pathlib import Path
 import pwd
-import re
 import shutil
 import stat
 import subprocess
@@ -33,13 +32,13 @@ from modules.infrastructure.qemu import host_workspace, runtime
 
 
 STOCK_SOURCE_SHA256 = 'c27a4c593e42a741b87f12f0430ade47c9ecaac1ac77f16bd403b1d47c514ff2'
-ORIGINAL = {
-    'source_revision': '8d19e4a62db64d9fdda8d1ee7eaf1a2d4fc282d7',
-    'os_sha256': '6bcc82f93e12e1307022ad876bb254e529c8e5df52ab08ea0cc02f113c8579ea',
-    'base_sha256': 'abd405863e01635642dd195ed7585b7a55b60de11b9606151789910c5820c58b',
-    'ready_marker_sha256': '719b67d47034aab5ad5985074f15e9c6b289fd461bbb3178d77b253ba313260f',
+SOURCE_REVISION = '360b2dca2912723fffcddc1454edd13b2a0bda81'
+SEALING_PROOF_SHA256 = '422c6fb29f9e20d98cdf514f36af93540f46f8221490446cd573d75d5e4b4487'
+DONOR_SHA256 = {
+    'os': '6bcc82f93e12e1307022ad876bb254e529c8e5df52ab08ea0cc02f113c8579ea',
+    'base': '4576a74e884d37f9fb2d84deba99f9f27e5e101b27e45ce6c93e6a7beba0cbe5',
+    'marker': 'fe23bfa7497574ef779e1d9415ba701e85a3dcfc107742796a20e4ddd398fc00',
 }
-SEALING_PROOF_SHA256 = '92af82cf4d507b70ee84eeb85f03f0b25521a5129686660a55ffaff13895b99e'
 _NAMES = {'os': 'ubuntu2004.qcow2', 'base': 'course-base.qcow2',
           'marker': 'original-ready.meta.json'}
 _LIMIT = 65536
@@ -96,54 +95,33 @@ def _keys(value, keys):
         raise ValueError('Unexpected course donor fields')
 
 
-def _digest(value):
-    if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value):
-        raise ValueError('Expected lowercase SHA-256')
-
-
 def donor_inputs(receipt, receipt_sha256, *, os_image, base_image, ready_marker):
-    """Validate the closed, explicitly pinned donor without changing its files."""
-    _digest(receipt_sha256)
+    """Admit only byte-for-byte copies of the reviewed, sealed base and its inputs."""
     receipt = _absolute(receipt)
     receipt_pin, raw = _file(receipt, limit=_LIMIT)
     if receipt.name != 'course-donor.json' or receipt_pin['sha256'] != receipt_sha256:
         raise ValueError('Course donor receipt pin differs')
-    document = _json(raw)
-    _keys(document, ('kind', 'schema_version', 'original', 'files', 'backing',
-                     'sealing_proof_sha256', 'comparison'))
-    # pylint: disable-next=too-many-boolean-expressions
-    if (document['kind'] != 'ContinuumCoursePortableSeed'
-        or type(document['schema_version']) is not int or document['schema_version'] != 1
-        or canonical_json(document['original']) != canonical_json(ORIGINAL)
-        or document['sealing_proof_sha256'] != SEALING_PROOF_SHA256
-        or document['backing'] != _NAMES['os']):
-        raise ValueError('Donor does not describe the reviewed sealed stock cohort')
-    _keys(document['files'], _NAMES)
     paths = {'os': _absolute(os_image), 'base': _absolute(base_image),
              'marker': _absolute(ready_marker)}
+    files = {}
+    marker = None
     for role, path in paths.items():
-        row = document['files'][role]
-        _keys(row, ('name', 'bytes', 'sha256'))
-        _digest(row['sha256'])
-        if (path.parent != receipt.parent or path.name != _NAMES[role]
-            or row['name'] != path.name or type(row['bytes']) is not int or row['bytes'] <= 0):
+        if path.parent != receipt.parent or path.name != _NAMES[role]:
             raise ValueError('Donor files must share the fixed portable directory')
-        pin, _raw = _file(path, limit=_LIMIT if role == 'marker' else None)
-        if pin != {key: row[key] for key in ('bytes', 'sha256')}:
-            raise ValueError(f'Donor {role} bytes differ from receipt')
-    if (document['files']['os']['sha256'] != ORIGINAL['os_sha256']
-        or document['files']['marker']['sha256'] != ORIGINAL['ready_marker_sha256']):
-        raise ValueError('Original OS or ready marker differs')
-    expected_comparison = {
-        'tool': 'qemu-img compare', 'original_sha256': ORIGINAL['base_sha256'],
-        'portable_sha256': document['files']['base']['sha256'], 'returncode': 0,
-        'stdout': 'Images are identical.\n', 'stderr': '',
-    }
-    if canonical_json(document['comparison']) != canonical_json(expected_comparison):
-        raise ValueError('Portable donor lacks the exact original equivalence record')
+        pin, content = _file(path, limit=_LIMIT if role == 'marker' else None)
+        if pin['sha256'] != DONOR_SHA256[role]:
+            raise ValueError(f'Donor {role} bytes differ from the sealed source')
+        files[role] = {'name': path.name, **pin}
+        if role == 'marker':
+            marker = _json(content)
+    expected = {'kind': 'ContinuumCoursePortableSeed', 'schema_version': 2,
+                'source_revision': SOURCE_REVISION, 'sealing_proof_sha256': SEALING_PROOF_SHA256,
+                'files': files}
+    if canonical_json(_json(raw)) != canonical_json(expected):
+        raise ValueError('Donor does not describe the reviewed sealed stock cohort')
     _disk_info(paths['os'], None)
     _disk_info(paths['base'], paths['os'])
-    return document, paths, raw
+    return files, paths, raw, marker
 
 
 def _source_digest(metadata):
@@ -237,8 +215,8 @@ def _copy(source, destination, pin):
         outgoing.flush()
         os.fsync(outgoing.fileno())
     destination.chmod(0o644)
-    if _file(destination)[0] != pin or _file(source)[0] != pin:
-        raise ValueError('Course donor or staged copy changed')
+    if _file(destination)[0] != pin:
+        raise ValueError('Staged course copy changed')
 
 
 def _publish(source, destination):
@@ -256,12 +234,11 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
                 output_dir=None, repo_root=None):
     """Verify, copy and publish one private cache under the normal owner guard."""
     # pylint: disable=too-many-locals
-    document, paths, receipt_raw = donor_inputs(
+    files, paths, receipt_raw, original = donor_inputs(
         receipt, receipt_sha256, os_image=os_image, base_image=base_image,
         ready_marker=ready_marker)
     repo_root = Path(repo_root or Path(__file__).resolve().parents[2])
     prepared, admission, launch, name, expected = _destination(config, output_dir, repo_root)
-    original = _json(_file(paths['marker'], limit=_LIMIT)[1])
     compatible_metadata(original, expected)
     base = admission.base_path
     with runtime._owner_guards(launch) as check:
@@ -275,7 +252,7 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
         write_private_receipt(directory/'course-donor.json', receipt_raw, 'course donor')
         required = max(guest.placement.resource.spec.cores for guest in launch.guests)
         before = qemu.inspect_fresh_start(launch.config, launch.owner, required_vcpus=required)
-        total = sum(document['files'][role]['bytes'] for role in ('os', 'base'))
+        total = sum(files[role]['bytes'] for role in ('os', 'base'))
         if shutil.disk_usage(base).free < total + 1024 ** 3:
             raise ValueError('Insufficient free space for the private course cache')
         published = False
@@ -288,13 +265,7 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
                 images = staging/'.continuum/images'
                 for role, target in (('os', _NAMES['os']), ('base', name+'.qcow2')):
                     _copy(paths[role], images/target,
-                          {key: document['files'][role][key] for key in ('bytes', 'sha256')})
-                _disk_info(images/_NAMES['os'], None)
-                _disk_info(images/(name+'.qcow2'), images/_NAMES['os'])
-                compared = _command(['qemu-img', 'compare', '-f', 'qcow2', '-F', 'qcow2',
-                                     str(paths['base']), str(images/(name+'.qcow2'))])
-                if compared != 'Images are identical.\n':
-                    raise ValueError('Course copy equivalence was not confirmed')
+                          {key: files[role][key] for key in ('bytes', 'sha256')})
                 (images/('.'+_NAMES['os']+'_resized')).touch(mode=0o644)
                 payload = qemu._canonical_base_image_metadata(
                     launch.config, [launch.owner], name, expected=expected)
@@ -318,13 +289,12 @@ def import_seed(config, *, receipt, receipt_sha256, os_image, base_image, ready_
                 _publish(staging/'.continuum', base/'.continuum')
                 published = True
                 host_cache_helper._fsync_parent(str(base/'.continuum'))
-            result = {'kind': 'ContinuumCourseSeedImport', 'schema_version': 1,
+            result = {'kind': 'ContinuumCourseSeedImport', 'schema_version': 2,
                       'status': 'cache_published', 'workspace': str(base), 'base_name': name,
                       'donor_receipt_sha256': receipt_sha256,
                       'lock_sha256': _sha(prepared.serialized),
                       'ready_marker_sha256': _sha(payload),
                       'guest_user': expected['guest_user'], 'protected_uuids': sorted(before),
-                      'comparison': {'returncode': 0, 'stdout': compared, 'stderr': ''},
                       'deployment_completed': False, 'guest_login_verified': False}
             write_private_receipt(directory/'course-import.json', canonical_json(result)+b'\n',
                                   'course import')

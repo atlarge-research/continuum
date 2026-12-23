@@ -30,9 +30,9 @@ For the reviewed common-only, stock Kubernetes 1.27 and stock Kubernetes 1.35 so
 
 ## Prepared classroom seed
 
-**Import on hold.** The pinned Focal donor uses policy 1 and fails the destination recipe check. Rebuild and verify a donor under policy 3 and review its new pins before using this procedure.
+The [course importer](../../projects/course/prepare_seed.py) accepts the private schema 2 donor built at `360b2dca` under seed policy 3. Use a two-cloud stock Focal Kubernetes 1.27.0 configuration matching the baked registry `127.0.0.1:5000` and timezone `/usr/share/zoneinfo/Etc/UTC`. Use a matching host or build cold if those inputs differ. Obtain `COURSE_DONOR_SHA256` through a trusted channel independent of the copy. Keep the four donor files together in a private directory, the owner’s runtime workspace empty and the private output separate.
 
-Use the [course import command](../../projects/course/prepare_seed.py) with the ordinary composed two-cloud, stock Kubernetes 1.27 Focal course configuration, an empty owner-local workspace and separate private output. Supply the verified donor receipt and exact file paths. The selected seed comes from the sealed stock base. The importer verifies the portable backing relationship and disk contents and compares the destination’s effective recipe before writing its ready marker. The normal CLI subsequently creates the workload overlays and keys. Keep the import result, student login and Kubernetes readiness as separate observations. [Selected source evidence](../development/rework_release_handoff.md#classroom-and-monitoring)
+The importer checks the receipt, original file hashes, relative backing filename and destination recipe. It copies the disks without rebasing, checks the copies and publishes the cache. The normal CLI creates fresh workload overlays and keys. Check cache use, login and Kubernetes readiness separately. [Selected source evidence](../development/rework_release_handoff.md#classroom-and-monitoring)
 
 ```bash
 python3 -m projects.course.prepare_seed /absolute/private/experiment.yaml \
