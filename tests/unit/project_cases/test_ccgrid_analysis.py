@@ -12,7 +12,7 @@ import yaml
 
 from input.configuration.resolve_experiment import resolve_experiment
 from input.configuration.resolved_lock import _intent, prepare_lock
-from tests.unit.fast_fixtures import ROOT, load_project, selection_fixture
+from tests.unit.fast_fixtures import ROOT, load_project, selection_fixture, substitute_lock_on_hash
 
 
 def _vm_shape(cluster):
@@ -244,8 +244,10 @@ class ModelInputTests(unittest.TestCase):
                 altered = prepare_lock(resolve_experiment(root / 'experiment.yaml'))
                 lock.write_bytes(altered.serialized)
                 result['lock_sha256'] = 'sha256:' + hashlib.sha256(lock.read_bytes()).hexdigest()
-                with self.assertRaisesRegex(ValueError, 'configured VM'):
-                    analysis._model_settings(root, result, case['case'], protocol)
+                with substitute_lock_on_hash(analysis._FAST, lock, prepared.serialized):
+                    with self.assertRaisesRegex(ValueError, 'configured VM'):
+                        analysis._model_settings(root, result, case['case'], protocol)
+                    self.assertEqual(lock.read_bytes(), prepared.serialized)
 
 
 class CcgridAnalysisTests(unittest.TestCase):

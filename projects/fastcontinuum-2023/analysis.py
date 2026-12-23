@@ -20,7 +20,7 @@ from uuid import UUID
 import yaml
 
 from application.image_classification.src import knative_protocol as http_protocol
-from input.configuration.resolved_lock import load_lock, replay_lock
+from input.configuration.resolved_lock import replay_lock
 from input.configuration.runtime_receipt import canonical_json, decode_json
 from modules.benchmarks.execution import docker_image_matches, owned_docker_container_matches
 from modules.benchmarks.image_classification.measurements import extract
@@ -430,10 +430,7 @@ def _local_observations(metadata, rows, metrics, inputs):
 
 def _http_case_settings(directory, result, case):
     """Check configured HTTP inputs against the selected deployment."""
-    path = _contained(directory, result['artifacts']['experiment.lock']['path'])
-    if 'sha256:' + digest(path.read_bytes()) != result['lock_sha256']:
-        raise ValueError('HTTP case lock SHA-256 differs')
-    experiment, plan = load_lock(path)
+    experiment, plan = _case_lock(directory, result)
     run, provider = experiment.run, experiment.provider
     if (run.targets != ('infrastructure', 'software', 'benchmark')
         or run.prepare_for_resume or run.required_prior_phase is not None):
@@ -587,7 +584,12 @@ def _configured_case_lock(directory, result, case, protocol):
     if not scaling and (type(protocol.get('worker_processes')) is not int
                         or protocol['worker_processes'] != len(groups) * processes):
         raise ValueError(f'{label} configured interpreter count differs')
-    images = result['observed_images']
+    _check_declared_images(result['observed_images'], declarations, label)
+    return experiment, plan
+
+
+def _check_declared_images(images, declarations, label):
+    """Match each observed role, participant and pinned image to the selected plan."""
     if (len(images) != sum(len(image.target_vm_ids) for image in declarations.values())
         or {image['role'] for image in images} != set(declarations)):
         raise ValueError(f'{label} native image roles/counts differ')
@@ -600,7 +602,6 @@ def _configured_case_lock(directory, result, case, protocol):
                or image['manifest_digest'] != declared.source_digest
                or image['config_digest'] != declared.expected_config_digest for image in observed):
             raise ValueError(f'{label} native image declaration differs')
-    return experiment, plan
 
 
 def _stable_images(images):

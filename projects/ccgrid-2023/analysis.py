@@ -95,10 +95,7 @@ def _model_settings(directory, result, identity, protocol):
     """Replay shipped configured capacities; this supplies no effective-policy proof."""
     # Exact numeric types exclude booleans from configured interpreter counts.
     # pylint: disable=protected-access,too-many-locals,too-many-boolean-expressions,unidiomatic-typecheck
-    path = _FAST._contained(directory, result['artifacts']['experiment.lock']['path'])
-    if 'sha256:' + _FAST.digest(path.read_bytes()) != result['lock_sha256']:
-        raise ValueError('Figure 8 lock SHA-256 differs')
-    experiment, plan = _FAST.load_lock(path)
+    experiment, plan = _FAST._case_lock(directory, result)
     canonical = yaml.safe_load(Path(__file__).with_name(identity + '.yaml').read_bytes())
     provider, run = experiment.provider, experiment.run
     if (provider.descriptor.name != 'qemu'
@@ -134,20 +131,7 @@ def _model_settings(directory, result, identity, protocol):
         if (len(groups) != 1 or type(protocol.get('worker_processes')) is not int
             or protocol['worker_processes'] != processes):
             raise ValueError('Figure 8 configured interpreter count differs')
-    if (len(result['observed_images']) != sum(len(image.target_vm_ids)
-                                             for image in declarations.values())
-        or {image['role'] for image in result['observed_images']} != set(declarations)):
-        raise ValueError('Figure 8 native image roles/counts differ')
-    for role, declared in declarations.items():
-        images = [image for image in result['observed_images'] if image['role'] == role]
-        if (len(images) != len(declared.target_vm_ids)
-            or {image['vm_id'] for image in images} != set(declared.target_vm_ids)):
-            raise ValueError('Figure 8 native image participants differ')
-        for image in images:
-            if (image['source_ref'] != declared.source_ref
-                or image['manifest_digest'] != declared.source_digest
-                or image['config_digest'] != declared.expected_config_digest):
-                raise ValueError('Figure 8 native image declaration differs')
+    _FAST._check_declared_images(result['observed_images'], declarations, 'Figure 8')
     return {'frequency_hz': options['frequency'],
             'endpoint_cores': 1, 'endpoint_quota': actual[-1][3],
             'worker_cores': None if local else actual[1][1],

@@ -18,7 +18,7 @@ from input.configuration.resolved_lock import _intent, prepare_lock
 from tests.unit.fast_fixtures import (
     ROOT, combined_producer_fixture, fixture, http_fixture, http_producer_fixture, load_project,
     local_selection_fixture, prefix_run, prepare_documents, repin_producer, scaling_documents,
-    selection_fixture,
+    selection_fixture, substitute_lock_on_hash,
 )
 from tests.unit.test_knative_classification_contract import prepared_case
 
@@ -1104,13 +1104,19 @@ class FastcontinuumAnalysisTests(unittest.TestCase):
                     self.assertEqual(row['metrics']['http_round_trip_ms']['mean'], 2)
                     self.assertIn('publisher', row['selected_runs'][0]['evidence']['producers'])
             check(reporting=True)
+            path = root / 'experiment_lock.json'
+            original_lock = path.read_bytes()
+
             spec = experiment['infrastructure']['clusters'][1]['resources']['vms']['spec']
             for field, wrong in (('cores', 4), ('memory_gb', 4), ('cpu_quota', .5)):
                 original = spec[field]
                 spec[field] = wrong
                 (root / 'experiment.yaml').write_text(yaml.safe_dump(experiment))
-                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'budget'):
-                    check()
+                with self.subTest(field=field), substitute_lock_on_hash(
+                        self.analysis, path, original_lock):
+                    with self.assertRaisesRegex(ValueError, 'budget'):
+                        check()
+                    self.assertEqual(path.read_bytes(), original_lock)
                 spec[field] = original
             config = experiment['benchmark']['config']
             for key, wrong in (('count', 149), ('frequency_hz', 4), ('threads', 2),

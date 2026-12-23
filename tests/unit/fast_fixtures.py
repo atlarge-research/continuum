@@ -31,6 +31,18 @@ def load_project(name):
     return module
 
 
+def substitute_lock_on_hash(reader, path, replacement):
+    """Replace the file after its digest is computed to expose a second, unbound read."""
+    digest = reader.digest
+
+    def substitute(raw):
+        checksum = digest(raw)
+        path.write_bytes(replacement)
+        return checksum
+
+    return mock.patch.object(reader, "digest", side_effect=substitute)
+
+
 def scaling_documents(case_id):
     """Combine the shared FAST input with synthetic stock profiles and pinned images."""
     settings = json.loads(prepare_lock(pinned_classification()).serialized)['payload']['settings']
