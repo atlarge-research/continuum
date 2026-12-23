@@ -19,7 +19,7 @@ The VM shapes, quotas, preset and frequency come from the historical example. Wo
 
 ## Local toolchain
 
-Use the repository's Python environment with PyYAML and Python 3.10 or later. Python 3.12 is used for this project's offline verification. Install the authoring tools only inside this project. The exact versions are Node 24.22.2, its bundled npm 11.19.1, TypeScript 5.9.3, Node types 24.10.1 and YAML 2.9.1. The dependency lock records package integrity values, including the Node types dependency.
+Use the repository’s [Python 3.12 environment](../guides/developer_walkthrough.md#prepare-python). Install the authoring tools only inside this project. The exact versions are Node 24.22.2, its bundled npm 11.19.1, TypeScript 5.9.3, Node types 24.10.1 and YAML 2.9.1. The dependency lock records package integrity values, including the Node types dependency.
 
 From `projects/typed-dsl/`, acquire the Linux/x64 Node archive and verify its SHA-256 before extraction.
 
@@ -57,9 +57,13 @@ The type-error fixture puts a string in `frequency`. Verification requires TS232
 
 ## Runtime qualification
 
-Default output preserves the historical authoring inputs and uses the Kubernetes 1.27 profile. For the [development workflow](../applications/image_classification.md) use `--runtime-inputs` with a private JSON file. Select the Kubernetes 1.35/Jammy profiles and both image identities. Keep the listed VM specs, quotas, preset, demand and allocations fixed. Record the stack change and licensed flower inputs.
+The default emitter uses Kubernetes 1.27 for the offline comparison. To repeat the CLI pilot, use Ubuntu 22.04 guests, Kubernetes 1.35 and the licensed flower fixture. Keep the VM sizes, quotas, `4g` preset, workload and allocations above.
 
-Supply exactly `environment`, `software` and `image_pins`. Each of `publisher` and `subscriber` requires nonempty `source_ref` and `config_digest` strings. Unknown arguments or fields and incomplete families fail before YAML emission. Continuum validates profile contents and image semantics. Replace the placeholders with verified identities.
+Set `PRIVATE` to a fresh absolute directory outside the checkout with mode `0700`. Prepare three files there.
+
+1. Copy the [Jammy profile](../../configs/profiles/environment/local-qemu-22.04.yaml) as `environment.yaml`. Under `provider.config` set `delete_on_exit: true`, `netperf: true` and `cpu_pin: false`. Configure the [workspace, bridge, gateway and addresses](../guides/configuration_reference.md#configure-the-qemu-environment) for three guests and two bases. Choose a free `registry_port` and cache the [pinned Distribution image](../../infrastructure/owned_registry.py) in Docker. Under `tools` supply absolute paths for `guest_python_bundle`, `guest_python_manifest`, `regctl` and `flannel_manifest`.
+2. Copy the [Kubernetes 1.35 profile](../../configs/profiles/software/k8s-knative135.yaml) as `software.yaml`. Remove the entire `serving` entry from `software.modules`. Keep `stock135` and `endpoints` unchanged, including the Kubernetes pins and Flannel manifest hash.
+3. Verify both [A3 MQTT exports](fastcontinuum-2023.md#private-cached-classification-inputs) or [build the publisher and subscriber](../applications/image_classification.md#prepare-private-inputs). Save `runtime-inputs.json` as shown below. Supply each role’s verified archive path, runnable manifest digest and config digest.
 
 ```json
 {
@@ -78,12 +82,34 @@ Supply exactly `environment`, `software` and `image_pins`. Each of `publisher` a
 }
 ```
 
-Resolve relative profiles from the emitted YAML. For this example place both beside `r05-emitted.yaml`. Absolute private profile paths also work. Run the emitter from `projects/typed-dsl/`.
+From the repository root, use the local Node executable to emit the experiment beside its profiles. Relative paths resolve from the emitted YAML. The emitter rejects unknown fields and incomplete pins. Continuum validates the profiles and image identities.
 
 ```sh
-node .generated/build/author.js \
-  --runtime-inputs /absolute/private/runtime-inputs.json \
-  > /absolute/private/r05-emitted.yaml
+projects/typed-dsl/.toolchain/node/bin/node projects/typed-dsl/.generated/build/author.js \
+  --runtime-inputs "$PRIVATE/runtime-inputs.json" > "$PRIVATE/r05-emitted.yaml"
 ```
 
-After [physical-host admission](../guides/smoke_runner_isolation.md) use `python3 continuum.py /absolute/private/r05-emitted.yaml` from the repository root. The `647c3f7` pilot completed the three-VM case. Candidate evidence still requires emitted bytes, source revision, resolved profiles and pins, CLI and benchmark outcomes, effective resource and `4g` link checks and owned teardown.
+[Check the plan offline](../guides/developer_walkthrough.md#plan-two-vms-offline) and complete [host admission](../guides/smoke_runner_isolation.md). Use a fresh results path separate from `base_path`.
+
+```sh
+python3 continuum.py "$PRIVATE/r05-emitted.yaml" --output-dir "$PRIVATE/results"
+```
+
+On exit zero, set `RUN` to the directory containing the printed `result.json`. Use the [MQTT reader](../../projects/fastcontinuum-2023/analysis.py) to check acceptance and teardown and regenerate the measurements from native logs.
+
+```sh
+python3 - "$RUN" <<'PY'
+import runpy
+import sys
+
+read = runpy.run_path("projects/fastcontinuum-2023/analysis.py")["read_measurements"]
+result, metadata, rows = read(sys.argv[1])
+print(result["counts"])
+print("Measurement rows", len(rows))
+print("Complete marginal series", metadata["marginal_records_complete"])
+PY
+```
+
+Compare sent, processed and received counts with the requested 1,500 images. Check the profiles and pins in `experiment_lock.json`, effective resources, [directed links](../guides/NETWORK.md) and guest removal against live inventory. Keep the emitted YAML, source revision and complete run directory private.
+
+The [development pilot](../development/rework_release_handoff.md#workload-and-serving-evidence) at `647c3f7` completed 1,500 requests at a configured 5 Hz over 300 seconds. The reader reproduced 9,000 measurement rows across six series. These series lack shared message IDs. The guest clocks were uncalibrated, so this pilot cannot establish one-way latency.
